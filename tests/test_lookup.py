@@ -490,7 +490,7 @@ class LookupHttpTests(ServerHarness):
             stdout = io.StringIO()
             with patch.dict(os.environ, {'ORCHESTRA_HTTP_TOKEN': self.coordinator}), \
                     patch.object(sys, 'stdout', stdout):
-                rc = http_client.main(['--base-url', base_url, '--token', self.coordinator,
+                rc = http_client.main(['--base-url', base_url, '--token=' + self.coordinator,
                                        'lookup', self.area, '--file', str(qfile)])
             self.assertEqual(0, rc)
             parsed = json.loads(stdout.getvalue())
@@ -501,7 +501,7 @@ class LookupHttpTests(ServerHarness):
             stdout2 = io.StringIO()
             with patch.object(sys, 'stdin', io.StringIO(json.dumps({'q': 'venue'}))), \
                     patch.object(sys, 'stdout', stdout2):
-                rc2 = http_client.main(['--base-url', base_url, '--token', self.coordinator,
+                rc2 = http_client.main(['--base-url', base_url, '--token=' + self.coordinator,
                                         'lookup', self.area, '--stdin'])
             self.assertEqual(0, rc2)
             self.assertEqual('lookup-v1', json.loads(stdout2.getvalue())['schema'])
@@ -516,6 +516,41 @@ class LookupHttpTests(ServerHarness):
             example_body = json.loads(out.stdout.strip())
             example_res = self.expect(200, self.lookup(self.area, example_body, token=self.coordinator))
             self.assertEqual('lookup-v1', example_res['schema'])
+
+    def test_http_client_lookup_accepts_dash_leading_token_with_equals_form(self):
+        # kittrial-5bb.713: secrets.token_urlsafe(32) starts with '-' 1 in 64 times;
+        # the '--token=' + token form must succeed end-to-end for lookup --file and --stdin.
+        import http_auth
+        fixed_token = '-dash-lookup-token-' + 'a' * 24
+        fixed_csrf = 'dash-lookup-csrf-' + 'b' * 26
+        with patch.object(http_auth, 'new_token', side_effect=[fixed_token, fixed_csrf]):
+            dash_token = self.login('alex', 'alex-lookup-pass')[0]
+        self.assertEqual(fixed_token, dash_token)
+        self.assertTrue(dash_token.startswith('-'))
+
+        with TemporaryDirectory(dir=os.environ.get('TMPDIR')) as td:
+            qfile = Path(td) / 'query.json'
+            qfile.write_text(json.dumps({'q': 'venue', 'limit': 5}), encoding='utf-8')
+            base_url = f'http://127.0.0.1:{self.port}'
+
+            stdout = io.StringIO()
+            with patch.object(sys, 'stdout', stdout):
+                rc = http_client.main(['--base-url', base_url, '--token=' + dash_token,
+                                       'lookup', self.area, '--file', str(qfile)])
+            self.assertEqual(0, rc)
+            parsed = json.loads(stdout.getvalue())
+            self.assertEqual('lookup-v1', parsed['schema'])
+            self.assertGreaterEqual(len(parsed['items']), 1)
+
+            stdout2 = io.StringIO()
+            with patch.object(sys, 'stdin', io.StringIO(json.dumps({'q': 'venue'}))), \
+                    patch.object(sys, 'stdout', stdout2):
+                rc2 = http_client.main(['--base-url', base_url, '--token=' + dash_token,
+                                        'lookup', self.area, '--stdin'])
+            self.assertEqual(0, rc2)
+            parsed2 = json.loads(stdout2.getvalue())
+            self.assertEqual('lookup-v1', parsed2['schema'])
+            self.assertGreaterEqual(len(parsed2['items']), 1)
 
     def test_task_brief_carries_compact_lookup_hint_without_answer_text(self):
         created = self.expect(201, self.create_task(self.coordinator, self.area, 'Brief hint fixture'))
