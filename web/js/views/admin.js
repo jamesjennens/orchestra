@@ -23,7 +23,7 @@ function resetPolicy(policy) {
   if (policy) {
     return { optional: false, revoke: true, text: 'Office policy always revokes agent credentials when this reset is used.' };
   }
-  return { optional: false, revoke: true, text: 'The installation policy determines whether agent credentials are revoked when this reset is used.' };
+  return { optional: false, revoke: true, text: 'The installation policy could not be read. Agent credentials will be revoked when this reset is used.' };
 }
 
 function agentCredentialPolicyPanel(ctx, onPolicy) {

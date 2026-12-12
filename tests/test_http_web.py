@@ -3282,5 +3282,20 @@ class AccountChangeReviewR6NodeTests(unittest.TestCase):
         self.assertEqual({'ok': True, 'checks': 'policy order, confirmation lifetime, preview markers'}, observed)
 
 
+class AccountChangeReviewR7NodeTests(unittest.TestCase):
+    def test_failed_policy_read_says_and_sends_revocation(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        tests = Path(__file__).resolve().parent
+        done = run_node_module(self, node, 'await import(process.argv[1])',
+                               (tests / 'web_account_change_review_r7.mjs').as_uri(),
+                               (tests / 'web_dom_shim.mjs').as_uri(),
+                               (WEB / 'js' / 'views' / 'admin.js').as_uri())
+        self.assertEqual(0, done.returncode, done.stderr[-3000:])
+        observed = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual({'ok': True, 'checks': 'failed policy read says and sends revocation'}, observed)
+
+
 if __name__ == '__main__':
     unittest.main()

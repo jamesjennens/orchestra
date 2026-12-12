@@ -4641,7 +4641,8 @@ class Service:
 
     @staticmethod
     def _names_agent(event, agent_id):
-        if event.get('agent_id') == agent_id or agent_id in (event.get('agent_ids') or []):
+        if (event.get('agent_id') == agent_id or agent_id in (event.get('agent_ids') or [])
+                or agent_id in (event.get('owner_agent_ids') or [])):
             return True
         reason = event.get('reason') or ''
         return reason == 'agent ' + agent_id or reason.startswith('agent %s:' % agent_id)
