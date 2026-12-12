@@ -382,6 +382,9 @@ def dispatch(canonical, request, tmp, run=None):
             review_writes = None
         if 'review_writes' in parameters:
             options['review_writes'] = review_writes
+        if 'ci_gate' in parameters:
+            from admin import ci_gate_config
+            options['ci_gate'] = ci_gate_config(canonical.path)
         result = work_execute(canonical.path, actor, 'review', args, items, run, **options)
         return envelope(0, json.dumps(result, ensure_ascii=False) + '\n')
     if action in ('work', 'handoff'):

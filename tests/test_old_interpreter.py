@@ -27,11 +27,14 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'admin.py': SERVER, 'office_service.py': SERVER, 'http_service.py': SERVER, 'tools/office_verify.py': SERVER,
           'interview_links.py': OWN, 'interview_store.py': OWN,
           'capabilities.py': OWN, 'http_client.py': OWN, 'lifecycle.py': OWN, 'coordination.py': OWN,
+          'lookup_metrics.py': OWN,
           'requirement_records.py': OWN, 'setup_assistant.py': OWN, 'worker.py': OWN, 'worker_gate.py': OWN,
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,
           'tools/http_security_probe.py': OWN, 'tools/strict_canonical_endpoint.py': OWN,
           'tools/demonstrate_review_targeting.py': OWN, 'tools/read_timing.py': OWN,
-          'tools/authority_audit_check.py': OWN, 'tools/wake_carrier.py': OWN}
+          'tools/fenced_rollback_rehearsal.py': OWN,
+          'tools/authority_audit_check.py': OWN, 'tools/clock_shift_run.py': OWN,
+          'tools/wake_carrier.py': OWN, 'tools/stack_trial.py': OWN}
 ENTRY_POINTS = tuple(ADVICE)
 #: These libraries carry and exercise the same check without defining a command-line interface.
 GUARDED_MODULES = ('interview_links.py', 'interview_store.py')
@@ -64,9 +67,12 @@ MODULES = ('actor_names.py',
            'tools/interfaces_manifest.py',  # kittrial-5bb.618 slice 1: library-only; imported by tools/office_release.py
            'tools/interfaces_build.py',  # kittrial-5bb.618 slice 2: library-only; imported by office_release's build()
            'invites.py',  # kittrial-5bb.578: library-only; imported by http_service
+           'lookup.py', 'lookup_sources.py',
+           'external_lanes.py',  # kittrial-5bb.668: library-only; imported by review_workflow, work and admin
+           'jjbp_interface_drafts.py',  # library-only staging configuration and provenance
            'keyed_entries.py', 'keyed_records.py', 'lane_state.py', 'lanes.py', 'lifecycle_audit.py', 'nudges.py', 'lifecycle_voids.py', 'native.py', 'nudge_messages.py',
            'office_dolt.py',  # kittrial-5bb.520: library-only (no __main__ block); imported by office_service and admin
-           'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py',
+           'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py', 'owner_todos.py',
            'program_links.py',  # kittrial-5bb.446: library-only (no __main__ block); imported by reference_records and http_service
            'decision_attest.py',  # kittrial-5bb.454 r2: library-only
            'program_decisions.py',  # kittrial-5bb.454: library-only (no __main__ block); imported by program_view's callers and trace_read

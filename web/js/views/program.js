@@ -130,6 +130,10 @@ function interfaceState(row) {
   if (row.attribution) {
     parts.push(`(${attributionText(row.attribution, row.attribution_verified)})`);
   }
+  const origin = row.proposal_origin;
+  if (origin && origin.route === 'ssh-jjbp-staging') {
+    parts.push(`(SSH via JJBP staging, ${origin.principal})`);
+  }
   const pending = row.pending_draft;
   if (pending && pending.revision !== undefined && pending.revision !== null
       && (pending.revision !== row.revision || row.lifecycle !== 'draft')) {

@@ -66,6 +66,7 @@ class Chain:
         return run
 
     def approve_as(self,actor,operators=(OPERATOR,),**settings):
+        settings.setdefault('ci_gate',{'mode':'off'})
         return rw.execute(self.rows,TASK,actor,approve(),self.run_as(actor),operators=list(operators),**settings)
 
 

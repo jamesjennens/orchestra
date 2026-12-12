@@ -37,6 +37,9 @@ UNAVAILABLE = 'Host notes unavailable; retry with the same request id. An operat
 ENROLLMENT_UNAVAILABLE = ('Host-note enrollment is unreadable or invalid; '
                           'an operator must repair the enrollment metadata.')
 OWNER_FACTS_SCOPE = 'owner-facts'
+LOOKUP_SCOPE = 'lookup'
+LOOKUP_FORBIDDEN = 'Project lookup is not available to this principal in this project'
+OWNER_TODOS_SCOPE = 'owner-todos'
 FORBIDDEN = 'Host coordinator notes are not available to this principal in this project'
 OPERATIONS = ('send', 'inbox', 'sent', 'reply', 'noted', 'wait')
 PROJECT = re.compile(r'[a-z][a-z0-9]{1,23}\Z')
@@ -72,9 +75,9 @@ def private_text(path, limit=FRAME_MAX):
 def enrollment_file(root, scope):
     if scope == 'notes':
         return location(root) / 'enrollment.json'
-    if scope == OWNER_FACTS_SCOPE:
-        return location(root) / 'owner-facts-enrollment.json'
-    raise ValueError('Choose notes or owner-facts enrollment')
+    if scope in (OWNER_FACTS_SCOPE, LOOKUP_SCOPE, OWNER_TODOS_SCOPE):
+        return location(root) / (scope + '-enrollment.json')
+    raise ValueError('Choose notes, owner-facts, lookup or owner-todos enrollment')
 
 
 def _read_enrollment(root, scope):
@@ -285,6 +288,62 @@ def parse(args, attachments):
             **({'due_at': a['due_at']} if a['due_at'] is not None else {})}
 
 
+def owner_todo_payload(payload):
+    from owner_todos import REPLY_ID
+    from waiting import is_fingerprint
+
+    if not isinstance(payload, dict):
+        raise Refusal(422, 'Invalid host owner to-do operation')
+    op = payload.get('operation')
+    fields = {'add': {'request_id', 'body'}, 'wait': {'since', 'timeout'}, 'seen': {'note'}, 'inbox': set()}
+    if not isinstance(op, str) or op not in fields or set(payload) != fields[op] | {'operation'}:
+        raise Refusal(422, 'Invalid host owner to-do operation')
+    if op == 'add':
+        key = payload['request_id']
+        if not isinstance(payload['body'], dict) or not isinstance(key, str) or not re.fullmatch(
+                r'[A-Za-z0-9._:/-]{8,128}', key):
+            raise Refusal(422, 'Supply --request-id and one transported --file with the to-do object')
+    elif op == 'wait':
+        since, timeout = payload['since'], payload['timeout']
+        if ((since is not None and not is_fingerprint(since))
+                or type(timeout) not in (int, float) or not 0 <= timeout <= WAIT_MAX
+                or (since is None and timeout != 0)):
+            raise Refusal(422, 'Supply a wait fingerprint and timeout from 0 to 50 seconds')
+    elif op == 'seen' and (not isinstance(payload['note'], str) or not re.fullmatch(REPLY_ID, payload['note'])):
+        raise Refusal(422, 'Name one addressed owner reply')
+    return payload
+
+
+def parse_owner_todo(args, attachments):
+    if (not isinstance(attachments, dict) or any(not isinstance(token, str) or '\0' in token for token in args)):
+        raise Refusal(422, 'Invalid host owner to-do arguments')
+    parser = Parser(add_help=False, allow_abbrev=False)
+    commands = parser.add_subparsers(dest='operation', required=True)
+    add = commands.add_parser('add', allow_abbrev=False)
+    add.add_argument('--request-id', required=True)
+    add.add_argument('file')
+    commands.add_parser('inbox', allow_abbrev=False)
+    commands.add_parser('seen', allow_abbrev=False).add_argument('note')
+    wait = commands.add_parser('wait', allow_abbrev=False)
+    wait.add_argument('--since')
+    wait.add_argument('--timeout', type=float, default=0)
+    payload = vars(parser.parse_args([token for token in args if token != '--json']))
+    if payload['operation'] == 'add':
+        name = payload.pop('file')
+        key = name.partition(':')[2]
+        item = attachments.get(key)
+        if (not name.startswith('@attachment:') or set(attachments) != {key} or not isinstance(item, dict)
+                or item.get('flag') not in ('--file', '-f') or not isinstance(item.get('text'), str)):
+            raise Refusal(422, 'Supply one transported --file with the to-do object')
+        try:
+            payload['body'] = record_json.loads(item['text'], object_pairs_hook=unique)
+        except ValueError:
+            raise Refusal(422, 'Supply one JSON object with unique fields') from None
+    elif attachments:
+        raise Refusal(422, 'Only add takes a to-do file')
+    return owner_todo_payload(payload)
+
+
 def unique(pairs):
     out = {}
     for k, v in pairs:
@@ -424,7 +483,9 @@ class Manager:
                 raise ValueError()
             if not notes_scope:
                 from owner_ledger import INSTANCE_MARKER, PENDING_MARKER, REQUIRED_MARKER
-                keys = (INSTANCE_MARKER, PENDING_MARKER, REQUIRED_MARKER, 'projects')
+                from owner_todos import EXPECTED
+                keys = (INSTANCE_MARKER, PENDING_MARKER, REQUIRED_MARKER, EXPECTED,
+                        'projects', 'users', 'memberships')
                 if any(value.get(k) != self.service.state.get(k) for k in keys):
                     raise ValueError()
                 return
@@ -494,6 +555,10 @@ class Manager:
     def execute(self, request):
         if isinstance(request, dict) and request.get('scope') == OWNER_FACTS_SCOPE:
             return self.owner_facts(request)
+        if isinstance(request, dict) and request.get('scope') == LOOKUP_SCOPE:
+            return self.lookup(request)
+        if isinstance(request, dict) and request.get('scope') == OWNER_TODOS_SCOPE:
+            return self.owner_todos(request)
         if not isinstance(request, dict) or set(request) != {'project', 'principal', 'actor', 'projects', 'payload'}:
             raise Refusal(422, 'Invalid host notes request')
         payload = request['payload']
@@ -528,6 +593,130 @@ class Manager:
             except HttpError as error:
                 raise Refusal(error.status, error.message) from None
             authorize(self.root, request, scope=OWNER_FACTS_SCOPE)
+            return result
+
+    def _lookup_sources(self, project, actor, kinds):
+        provider = getattr(self, 'lookup_sources_provider', None)
+        if callable(provider):
+            return provider(project, actor, kinds)
+        import admin
+        import lookup_sources
+        import native
+        from endpoint import environment
+        path = admin.project_dir(self.root, project)
+        operators = admin.operators(self.root, strict=True)
+        def bounded_run(argv, max_bytes, timeout):
+            return native.run_bounded(native.argv(self.root, path, actor, argv),
+                                      environment(self.root), max_bytes, timeout=timeout)
+        with self.service.store.lock:
+            state_snapshot = {
+                key: dict(self.service.state.get(key) or {})
+                for key in ('users', 'projects', 'memberships', 'agents', 'credentials', 'sessions')
+            }
+            if isinstance(state_snapshot.get('memberships'), dict):
+                state_snapshot['memberships'] = {
+                    pid: dict(members) if isinstance(members, dict) else members
+                    for pid, members in state_snapshot['memberships'].items()
+                }
+        return lookup_sources.read(path, project, run=bounded_run, state=state_snapshot,
+                                   operators=operators, kinds=kinds)
+
+    def lookup(self, request):
+        from http_auth import HttpError
+        import lookup
+        from owner_facts import OwnerFacts
+        if set(request) != {'scope', 'project', 'principal', 'actor', 'projects', 'payload'}:
+            raise Refusal(422, 'Invalid host lookup request')
+        try:
+            query = lookup.validate_query(request['payload'])
+        except HttpError as error:
+            raise Refusal(error.status, error.message) from None
+        project = request['project']
+        requested = query['kinds'] or lookup.ALL_KINDS
+
+        def check_owner_scope():
+            try:
+                authorize(self.root, request, scope=OWNER_FACTS_SCOPE)
+            except Refusal as error:
+                if error.status == 403:
+                    return False
+                raise
+            return True
+
+        with locked(self.root), self.service.store.lock:
+            authorize(self.root, request, scope=LOOKUP_SCOPE)
+            self.preflight(notes_scope=False)
+            if not OwnerFacts(self.service).active(project):
+                raise Refusal(404, 'Project not found')
+            can_owner_facts = check_owner_scope()
+            authorized = tuple(k for k in requested if k != 'owner-statement' or can_owner_facts)
+            if not authorized:
+                raise Refusal(403, LOOKUP_FORBIDDEN)
+            native_kinds = tuple(k for k in authorized if k in lookup.NATIVE_KINDS)
+
+        # Native export runs outside locks; live enrollment and state are re-checked below.
+        native_results = self._lookup_sources(project, request['actor'], native_kinds) if native_kinds else {}
+
+        with locked(self.root), self.service.store.lock:
+            authorize(self.root, request, scope=LOOKUP_SCOPE)
+            self.preflight(notes_scope=False)
+            if not OwnerFacts(self.service).active(project):
+                raise Refusal(404, 'Project not found')
+            can_owner_facts = check_owner_scope()
+            authorized = tuple(k for k in requested if k != 'owner-statement' or can_owner_facts)
+            if not authorized:
+                raise Refusal(403, LOOKUP_FORBIDDEN)
+            sources = {}
+            for kind in authorized:
+                if kind in lookup.NATIVE_KINDS:
+                    sources[kind] = native_results.get(kind, {
+                        'status': 'unavailable', 'issues': ['snapshot-unavailable'], 'generation': None, 'items': []})
+                elif kind == 'owner-statement':
+                    need_history = bool(query['history'] or (
+                        query['statuses'] and any(s in ('superseded', 'withdrawn', 'history') for s in query['statuses'])))
+                    try:
+                        raw_owner = OwnerFacts(self.service).host_lookup_read(
+                            project, request['principal'],
+                            id_filter=query['id'] if query['id'] and query['id'].startswith('of-') else None,
+                            subject_id=query['subject_id'], history=need_history,
+                            stated_after=query['stated_after_day'], stated_before=query['stated_before_day'])
+                        sources[kind] = lookup.owner_facts_to_source(project, raw_owner, history=query['history'])
+                    except HttpError as error:
+                        if error.status == 503 and error.code == 'owner_ledger_unavailable':
+                            sources[kind] = {'status': 'unavailable', 'issues': ['owner-ledger-unavailable'],
+                                             'generation': None, 'items': []}
+                        else:
+                            raise Refusal(error.status, error.message) from None
+            try:
+                result = lookup.search_sources(
+                    project, query, sources,
+                    principal_key='host:' + request['principal'],
+                    cursor_key=self.service.state['cursor_key'])
+            except HttpError as error:
+                raise Refusal(error.status, error.message) from None
+            authorize(self.root, request, scope=LOOKUP_SCOPE)
+            return result
+
+    def owner_todos(self, request):
+        if set(request) != {'scope', 'project', 'principal', 'actor', 'projects', 'payload'}:
+            raise Refusal(422, 'Invalid host owner to-do request')
+        payload = owner_todo_payload(request['payload'])
+        if payload['operation'] == 'wait' and payload['since'] is not None:
+            return self.wait(request, scope=OWNER_TODOS_SCOPE, read=self.owner_todos_once)
+        return self.owner_todos_once(request)
+
+    def owner_todos_once(self, request):
+        from http_auth import HttpError
+        from owner_todos import OwnerTodos
+        project, principal, payload = request['project'], request['principal'], request['payload']
+        with locked(self.root), self.service.store.lock:
+            authorize(self.root, request, scope=OWNER_TODOS_SCOPE)
+            self.preflight(notes_scope=False)
+            try:
+                result = OwnerTodos(self.service).host_effect(project, principal, payload)
+            except HttpError as error:
+                raise Refusal(error.status, error.message) from None
+            authorize(self.root, request, scope=OWNER_TODOS_SCOPE)
             return result
 
     def pass_once(self, request):
@@ -615,10 +804,10 @@ class Manager:
         from http_auth import now_iso
         return now_iso(self.service._now())
 
-    def wait(self, request):
+    def wait(self, request, *, scope='notes', read=None):
         from waiting import bounded_pause
         p = request['payload']; identity = (request['principal'], request['project'])
-        with locked(self.root): authorize(self.root, request)
+        with locked(self.root): authorize(self.root, request, scope=scope)
         with self.guard:
             if identity in self.waiters or len(self.waiters) >= WAITERS_MAX:
                 raise Refusal(429, 'Host notes wait capacity reached; retry later')
@@ -629,7 +818,7 @@ class Manager:
             while True:
                 if self.stopped.is_set(): raise Refusal(503, UNAVAILABLE)
                 began = time.monotonic()
-                view = self.pass_once(request)
+                view = (read or self.pass_once)(request)
                 cost = max(cost, time.monotonic() - began)
                 changed = p['since'] != view['fingerprint']
                 pause = bounded_pause(deadline, cost, WAIT_INTERVAL)
@@ -644,8 +833,8 @@ def start(root, service, pairing):
     """Opt-in Linux listener. No grant means no listener and no changed worker behavior."""
     if os.name != 'posix' or not hasattr(socket, 'AF_UNIX'):
         raise Refusal(503, 'Host notes listener is Linux-only')
-    document = read_enrollment(root)
-    if not any(document['grants'].values()) and not any(read_enrollment(root, OWNER_FACTS_SCOPE)['grants'].values()):
+    if not any(any(read_enrollment(root, scope)['grants'].values())
+               for scope in ('notes', OWNER_FACTS_SCOPE, LOOKUP_SCOPE, OWNER_TODOS_SCOPE)):
         return None
     read_key(root)
     import socketserver

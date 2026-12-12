@@ -392,6 +392,24 @@ its lifecycle report reflects the correction. Upgrade to a restore-capable kit t
 recover the retained complete generation.
 
 
+### Fenced credentials: restore and rollback (kittrial-5bb.607)
+
+- **Rolling back** below the fenced credentials leaves them in the state file under their own keys. The
+  older kit cannot use them (401), and it keeps them as they are.
+- **Rolling forward** again: the new kit sees that another kit wrote the state, and suspends every fenced
+  credential. With the service stopped, decide them: `admin.py fenced-credentials confirm` to keep them, or
+  `admin.py fenced-credentials revoke` to end them. Revoke them if anything was revoked, disabled or
+  restored on the older kit that should also apply to them: the older kit could not see them, so it changed
+  nothing in them.
+- **Restoring** with `--credentials revoke` on the new kit revokes them too. A restore made by an older kit
+  cannot, but the roll-forward suspension above catches it, even when the restored bytes are identical to the
+  live ones: the new kit's record names the file's identity (inode, mtime, size and device) as well as its
+  sha256, and an older kit's restore always writes a new file. (An earlier note said a content hash was enough;
+  it is not, for exactly that byte-equal case.)
+- **Hand copies fail closed:** a state file put in place by `install`, `cp -a` or `rsync -a`, or an office
+  copied to a new disk, is a new file, so its fenced credentials are suspended until you confirm or revoke them.
+  A `mv` within one filesystem keeps them trusted.
+
 ### Web integration marks: restore and rollback
 
 `restore-new SRC DST` requires an unused destination with a DIFFERENT project
@@ -2193,6 +2211,49 @@ Both settings govern new writes. Stored records still carry the added fields
 after disabling their switch, so use a compatible reader when rolling back
 after an opt-in write.
 
+### Contributions carried for an external builder lane (kittrial-5bb.668)
+
+Some builders work from file briefs and have no kit actor in the project: external file-route lanes such as
+`fablerev`, `zcbuild` or `agyim`. A listed operator can CARRY such a lane's delivery as a structured
+contribution. The contribution's author is still the carrier, the actor who wrote it. The builder lane is
+recorded beside it in `carried_for`, with the lane's vendor and model family taken from the operator-kept list.
+
+**The lane list.** Each project keeps one file, `external-lanes.json`, holding each lane's name, vendor and model
+family. Only an operator changes it, and every change is audited in the file with what it was before and after:
+
+```sh
+python3 admin.py external-lanes list   --project P --actor OPERATOR
+python3 admin.py external-lanes set    --project P --name zcbuild --vendor zai --model-family glm --actor OPERATOR
+python3 admin.py external-lanes remove --project P --name zcbuild --actor OPERATOR
+```
+
+**The setting.** `external_builder_contributions` is OFF by default. A kit built before this one fails closed on
+a task carrying a carried contribution ("Malformed contribution-review history"), so turn it on only when every kit
+that reads this tracker understands it. It is operator-only and audited:
+
+```sh
+python3 admin.py external-builder-contributions status|on|off --actor OPERATOR
+```
+
+**The rules.**
+
+- **Who may carry.** A carried contribution (`"carried_for": {"lane": NAME}` on `contribute`) needs the setting
+  on AND `independent_approval` on.
+  - The carrier must be the task's assignee and a listed operator.
+  - The lane must be on the list, and must not be a known actor. On the CLI route that means the session registry
+    and the accounts and agents; on the web route, the accounts and agents. A lane with an actor contributes itself.
+  - An unreadable list or registry refuses.
+  - The vendor is never sent: the server stamps it from the list.
+  - A follow-on names the same lane.
+- **Approval.** Approving a carried contribution names the reviewer lane from the same list
+  (`"reviewer_lane": {"lane": NAME}`).
+  - It is REFUSED when the reviewer lane's vendor is the builder lane's vendor.
+  - It is refused when `independent_approval` is off.
+  - It is refused for the carrier's, the assignee's or the builder lane's party.
+  - The gates after approval (reviewed, integrated, the merge slot) apply the same rules.
+- **Uncarried contributions are unchanged.** The cross-model note stays advisory for them.
+- **The web service's own project store** (no tracker) does not record carried contributions.
+
 ### Checkpoint provenance write switch
 
 kittrial-5bb.1 lets a checkpoint record which activity it incorporated (per-entry
@@ -3744,8 +3805,8 @@ translates `RecursionError` on deeply nested JSON payloads to a clean
 `ValueError` before any write across all `admin.py` commands that read JSON
 through it (including `reference-apply` and `capability-apply`, while strict
 duplicate-key decoding remains scoped to `interface-apply`; other routes are
-tracked under `kittrial-5bb.627`). No new web, SSH, or cross-project grant is
-added. Exact retries with the same `operation_id`, actor, and bytes reconcile
+tracked under `kittrial-5bb.627`). This host command does not grant any remote
+authority. Exact retries with the same `operation_id`, actor, and bytes reconcile
 idempotently; fresh `operation_id`s targeting an already-written revision are
 refused without writing a new receipt, **except** for `accept` under
 `kittrial-5bb.424`:
@@ -3766,6 +3827,118 @@ view carry `attribution_verified` / `proposed_attribution_verified` (and
 `[unverified]` in the web table), which reflect whether the already-named
 attribution author is currently on the host operator allowlist without exposing
 the allowlist itself.
+
+#### JJBP staging interface drafts
+
+The route ships off. It is confined to the single JJBP staging wrapper and
+allows the bound JJBP coordinator to propose a new draft or revise that actor's
+own never-accepted draft. The only defining area is `jjbp`. The program
+interface mutex, project lock, current program link and exact revision/hash
+checks also apply to this route. The program coordinator accepts through
+authenticated HTTP after reviewing the exact draft, as a separate actor and
+party. Ordinary endpoints and verification or acceptance over SSH continue to
+refuse writes.
+
+The deployment operator rolls out the route in this order:
+
+1. Install the kit with the switch absent or off. Have the deployment operator
+   inspect the installed wrapper's entire command guard and every branch it
+   admits before changing the wrapper or installing the forced line. Preserve
+   the guard. Parse `key_projects` as a frozen set and `key_principal` from the
+   server's forced-command launch arguments, using the usual endpoint's
+   duplicate-principal validation. In the permitted interface branch, call
+   `endpoint.execute_jjbp_staging` with the server's runtime root, request, the
+   wrapper's own canonical path and both host-parsed bindings. On every other
+   permitted branch, pass both of the same bindings to `endpoint.execute`.
+   Confirm that every branch refuses projects outside the binding and actors
+   outside the principal's registry. The supplied wrapper path must resolve to
+   the running Python main file before the endpoint dispatches the request.
+   Staging admission checks the running file against the configured wrapper,
+   including when it rechecks under the project write lock. Use the staging
+   wrapper as the program started by the forced command and inspect the
+   resolved target of any symlink used to name it.
+2. Inspect the actual forced line with the PM. It must be dedicated to this
+   wrapper, with one named principal and exactly the program project and
+   `jjbp`. Check that the program's session registry binds the one JJBP
+   coordinator actor to that principal. The coordinator actor must stay off
+   the deployment operator list. James installs the dedicated forced line.
+3. Ensure the installation's service account owns a regular
+   `deployment.private.json` at mode 0600 before configuring the route. As that
+   account, use
+   `admin.py --root ROOT jjbp-interface-drafts --actor OPERATOR --file OPTIONS.json`.
+   The options object holds exactly `enabled` (boolean), `wrapper` (absolute
+   path to the installed `staging_endpoint.py`), `program` (project ID),
+   `principal` and `coordinator` (the exact actor). Stage and inspect the
+   configuration with `enabled: false`. Set it true only after the forced
+   path and registry bindings have been checked. The command replaces
+   `deployment.private.json` at mode 0600 and records the acting operator,
+   timestamp and before/after settings in `jjbp_interface_drafts_audit`.
+   For read-back, inspect `jjbp_interface_drafts` and its audit in the private
+   file as the service account. Keep the host-generated `proof_secret` private.
+4. Verify an eligible draft on the dedicated route and refusal of the same
+   operation over the ordinary endpoint. Check the native author and
+   `proposal_origin` in `interface get` and the PM's HTTP detail read. The
+   verified origin appears as text in the program interface table. Confirm
+   that web acceptance names the exact reviewed revision and hash.
+
+Each draft has a host-private, signed binding under
+`<project>/.interface-ssh-provenance/<digest>.json` (directory 0700, file
+0600). The binding ties the route and principal to the program, native anchor,
+author and comment, revision and hash. Staging web acceptance requires an
+enabled route and the complete matching binding. Turning the route off
+blocks staging proposals, revisions and acceptance under the staging authority.
+Existing drafts stay readable. Whenever the staging setting does not name this
+program and enabled coordinator (absent, disabled, re-pointed coordinator, or
+re-pointed program), the lineage decision is made once per target independently
+of author type over `(V, target]`, where `V` is the most recent revision
+accepted through the operator route (`admin.py interface-apply`) with verified
+staging provenance by an independent configured host operator (or revisions
+`1..target` when no such `V` exists): any retained binding in scope, or any
+invalid or symlinked `.interface-ssh-provenance` directory, blocks web
+acceptance for that target. A verified web acceptance does **not** advance `V`,
+and an unverified rollback escape-hatch acceptance leaves `V` unchanged so later
+web-only cycles of that interface remain blocked and require `interface-apply`
+even if the route is later re-enabled. Once a staged revision has been accepted
+through `admin.py interface-apply` with verified staging provenance (while the
+route is enabled and the binding verifies for an independent operator), later
+web-only cycles after `V` are no longer blocked by the earlier binding. After a
+rollback or configuration change, a configured host operator (listed in
+`deployment.private.json`'s `operators`, without adding the staging coordinator
+to `operators` and without `void-record`) may accept a bound target revision or
+a ruled Case C operator-authored superseding draft in its cycle via `admin.py
+interface-apply` (optionally with `--reason`, single-line plain text); unbound
+successors by a web author with standing are refused, no coordinator may accept
+its own staged revision (via the hatch or via operator standing), and with no
+configured operator `interface-apply` refuses. Every `interface-apply` accept of
+a cycle containing bound revisions writes an audit record naming the operator,
+revision, target, bound revisions, and reason to stdout, the acceptance receipt,
+and a native comment on the anchor (whichever standing passed); completing an
+interrupted accept via `admin.py interface-reconcile --disposition complete`
+preserves the audit record, `staging_provenance_verified`, and accepting route
+and writes the native audit comment idempotently. Lineages without a binding in
+scope use the ordinary author standing rule. When the route
+is configured, incomplete, missing or edited evidence blocks this proposer from
+web acceptance. Retry an uncertain staging write using the same operation ID and
+content. An operator must reconcile the lineage when another author has written
+its current draft before the staging coordinator can proceed. The audit
+directory is included in the coordination backup. Restore it alongside the
+original project's native rows and preserve the deployment's private
+configuration. Restoring as a new project does not transfer staging authority.
+
+To roll back, use the same operator command with `enabled: false` before
+changing the wrapper or kit. The 75ecc0a7, 986aa976 and 5f8c1714 kits read
+existing `interface-entry-v1` drafts and their native author. Preserve the original
+new-kit backup and the private deployment configuration for a later new-kit
+restore. The old coordination validator refuses a sidecar with an
+`.interface-ssh-provenance/<digest>.json` entry with `Invalid coordination
+backup path`. To restore with the older kit, use a separate copy of the
+complete native backup, coordination sidecar and journal snapshot for the
+same generation. In `backups/PROJECT.coordination.json` on that copy, remove
+only the `.interface-ssh-provenance/<digest>.json` entries from `files`. If the
+restore will use `backups/PROJECT.coordination.last-complete.json` on the copy,
+make the same change there. Retain all other file entries and sidecar fields.
+Use the sanitized copy for the older-kit restore. The preserved original
+retains the signed evidence for a future new-kit restore.
 
 ### Interface attribution: one-way format, upgrade and rollback
 
@@ -4161,7 +4334,7 @@ coverage rules continue to govern lifecycle changes.
 
 ## Waiting list unreadable-task handling (`waits-unreadable`)
 
-- **Shared fail-visible reporting across `work lanes` and `waiting` (kittrial-5bb.613):** When a single task holds a comment with an unparseable `created_at` or a missing comment `id`, neither `work lanes` nor `waiting` / `waiting --metrics` fails the whole project read. Both surfaces use the same flag (`waits-unreadable`) and sanitized reason (`<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never emitting the raw malformed timestamp). On `waiting` and `waiting --metrics`, unreadable tasks appear in the additive top-level `unreadable` list (`unreadable_count`, each entry carrying `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`) outside `items`, `total`, `silent`, and metrics buckets; `waiting` excludes closed tasks while `waiting --metrics` includes closed tasks in `unreadable` because daily metrics span closed episodes. `own` scope sees only its own tasks (not broken tasks held by another lane), `--on-me` surfaces them to coordinators, the lane's owner, and the holder, `--all`/`--metrics` show all in scope, and `--role coordinator` shows them while other roles return `[]`.
+- **Shared fail-visible reporting across `work lanes` and `waiting` (kittrial-5bb.613, reconciled in kittrial-5bb.644):** When a single task holds a comment with an unparseable `created_at` or a missing comment `id`, neither `work lanes` nor `waiting` / `waiting --metrics` fails the whole project read. Both surfaces use the same flag (`waits-unreadable`) and sanitized reason (`<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never emitting the raw malformed timestamp; `waits.unreadable_wait_reason`). The lanes board keeps the row on its declared state, flagged. `waiting` lists the row (kittrial-5bb.644): it is recomputed tolerantly and its wait or silent-lane record carries `warnings: ["waits-unreadable"]` with the reason; the read reports the task in the additive top-level `unreadable_tasks` list (`unreadable_tasks_count`, each entry carrying `task`, `lane`, `actor`, and `reason`), and a wait whose start does not parse is served under `stale` with `timestamp_unparseable` true. Only a task that cannot be read even tolerantly is dropped - excluded from `items`, `total`, `silent`, and metrics buckets - and then reported in the additive top-level `unreadable` list (`unreadable_count`, each entry carrying `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`). For both lists, `waiting` excludes closed tasks while `waiting --metrics` includes closed tasks because daily metrics span closed episodes; `own` scope sees only its own tasks (not broken tasks held by another lane), `--on-me` surfaces them to coordinators, the lane's owner, and the holder, `--all`/`--metrics` show all in scope, and `--role coordinator` shows them while other roles return `[]`. A delivered contribution whose review record carries a blank native stamp keeps a fail-visible wait flagged `review_history_damaged` (kittrial-5bb.644); operator reconciliation (`admin.py void-record`) is the remedy.
 
 ## Native `bd` environment and `git >= 2.31` (`beads.role`)
 

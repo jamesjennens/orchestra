@@ -99,7 +99,10 @@ def _lifecycle_body_file(path):
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError('Lifecycle request file exceeds 1 MiB')
-    text = raw.decode('utf-8-sig')
+    return _lifecycle_body_text(raw.decode('utf-8-sig'))
+
+
+def _lifecycle_body_text(text):
     depth = 0
     quoted = escaped = False
     for char in text:
@@ -1140,6 +1143,16 @@ def _build_parser():
                             help='read only the step ledger: the writes still owed, in order')
     ledger.add_argument('project');ledger.add_argument('task')
     ledger.add_argument('--target', help='target branch to compare with the held merge slot')
+    todo = sub.add_parser('owner-todo', help='manage private owner to-dos and addressed replies')
+    todo.add_argument('operation', choices=('list', 'get', 'add', 'answer', 'close', 'cancel',
+                                            'reopen', 'promote', 'reassign', 'inbox', 'seen'))
+    todo.add_argument('--project')
+    todo.add_argument('--id')
+    todo.add_argument('--status', choices=('open', 'archive'))
+    todo.add_argument('--limit', type=int)
+    todo.add_argument('--cursor')
+    todo.add_argument('--file', help='JSON request body for writes')
+    todo.add_argument('--idempotency-key', help='reuse exactly this key after an uncertain result')
     facts = sub.add_parser('owner-facts', help='read, capture or publish owner statements')
     facts.add_argument('operation', choices=('list', 'mine', 'get', 'record', 'safety-review', 'publish',
                                              'supersede', 'withdraw', 'import', 'provision'))
@@ -1153,6 +1166,22 @@ def _build_parser():
     facts.add_argument('--cursor')
     facts.add_argument('--file', help='JSON request body, including the manifest for import')
     facts.add_argument('--idempotency-key')
+    lkp = sub.add_parser('lookup', help='search project decisions, requirements and available owner facts')
+    lkp.add_argument('project')
+    lkp.add_argument('--file', help='UTF-8 JSON lookup query file (keeps query text out of argv)')
+    lkp.add_argument('--stdin', action='store_true', help='read JSON lookup query body from stdin')
+    lkp.add_argument('--q', help='search text (1..160 Unicode characters, up to 8 terms)')
+    lkp.add_argument('--id', dest='record_id', help='explicit record ID or key')
+    lkp.add_argument('--kind', action='append', choices=('decision', 'requirement', 'owner-statement'), dest='kinds')
+    lkp.add_argument('--subject-id', help='filter owner statements by stable owner subject ID')
+    lkp.add_argument('--status', action='append', help='filter by status (repeatable)')
+    lkp.add_argument('--stated-after', help='lower ISO date or UTC timestamp bound')
+    lkp.add_argument('--stated-before', help='upper ISO date or UTC timestamp bound')
+    lkp.add_argument('--history', action='store_true', help='include historical/withdrawn tombstones where supported')
+    lkp.add_argument('--limit', type=int)
+    lkp.add_argument('--cursor')
+    lkp.add_argument('--credential',
+                     help='use this worker/agent credential for the call; pass it as --credential=VALUE')
     ref = sub.add_parser('ref', help='read or mutate project reference records')
     ref.add_argument('project')
     ref.add_argument('operation', choices=('list', 'find', 'get', 'propose', 'revise', 'accept', 'retire'))
@@ -1331,6 +1360,33 @@ def main(argv=None):
         if args.command == 'ledger':
             print(json.dumps(client.ledger(args.project, args.task, args.target), indent=2))
             return 0
+        if args.command == 'owner-todo':
+            op = args.operation
+            if op not in ('list', 'inbox') and not args.project:
+                parser.error('owner-todo %s requires --project' % op)
+            project = '/v1/projects/' + quote(args.project or '', safe='')
+            base = project + '/owner-todos' if args.project else '/v1/me/owner/todos'
+            if op == 'inbox':
+                result = client.request('GET', '/v1/me/notes')
+            elif op == 'list':
+                query = urlencode({k: v for k, v in vars(args).items()
+                                   if k in ('status', 'limit', 'cursor') and v is not None})
+                result = client.request('GET', base + ('?' + query if query else ''))
+            else:
+                if op != 'add' and not args.id:
+                    parser.error('owner-todo %s requires --id' % op)
+                item = quote(args.id or '', safe='')
+                if op == 'get':
+                    result = client.request('GET', base + '/' + item)
+                elif op == 'seen':
+                    result = client.request('POST', project + '/owner-replies/' + item + '/seen', {})
+                else:
+                    if not args.file or not args.idempotency_key:
+                        parser.error('owner-todo %s requires --file and --idempotency-key' % op)
+                    path = base if op == 'add' else '%s/%s/%s' % (base, item, op)
+                    result = client.request('POST', path, _lifecycle_body_file(args.file), key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
+            return 0
         if args.command == 'owner-facts':
             op = args.operation
             if op not in ('mine', 'provision') and not args.project:
@@ -1359,6 +1415,44 @@ def main(argv=None):
                         if not args.idempotency_key and not (op == 'import' and body.get('dry_run') is True):
                             parser.error('owner-facts %s requires --idempotency-key' % op)
                         result = client.request('POST', base, body, key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == 'lookup':
+            if args.file and args.stdin:
+                parser.error('lookup takes at most one of --file or --stdin')
+            if args.file:
+                body = _lifecycle_body_file(args.file)
+            elif args.stdin:
+                raw_in = sys.stdin.read(65537)
+                if len(raw_in.encode('utf-8')) > 65536:
+                    parser.error('lookup stdin body exceeds 64 KiB')
+                try:
+                    body = _lifecycle_body_text(raw_in)
+                except ValueError as exc:
+                    parser.error(str(exc))
+            else:
+                body = {}
+                if args.q is not None:
+                    body['q'] = args.q
+                if args.record_id is not None:
+                    body['id'] = args.record_id
+                if args.kinds:
+                    body['kinds'] = args.kinds
+                if args.subject_id is not None:
+                    body['subject_id'] = args.subject_id
+                if args.status:
+                    body['status'] = args.status
+                if args.stated_after is not None:
+                    body['stated_after'] = args.stated_after
+                if args.stated_before is not None:
+                    body['stated_before'] = args.stated_before
+                if args.history:
+                    body['history'] = True
+                if args.limit is not None:
+                    body['limit'] = args.limit
+                if args.cursor is not None:
+                    body['cursor'] = args.cursor
+            result = client.request('POST', '/v1/projects/%s/lookup' % quote(args.project, safe=''), body)
             print(json.dumps(result, indent=2))
             return 0
         if args.command == 'ref':

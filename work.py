@@ -1,4 +1,5 @@
 """Review/contribution transport and bounded current work queues."""
+import external_lanes
 import argparse
 import json
 from datetime import datetime, timezone
@@ -221,6 +222,7 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
                  '--recent', '--last', '--kind', '--role', '--silent-hours', '--silent-limit', '--silent-offset', '--days',
+                 '--stale-offset', '--max-age',
                  '--until', '--reason', '--episode', '--request-id'}
 
 #: At most this many request ids are named per work item (a review record holds at most 20 items).
@@ -697,7 +699,7 @@ def help_payload(action='work'):
                    '[--since-checkpoint | --since-my-checkpoint] [--kind comment|event] [--cursor TOKEN] '
                    '[--body-budget BYTES]',
         'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | checkpoint TASK --directions [--offset N] [--limit N]',
-        'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+        'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--stale-offset N] [--max-age N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
     }
     payload = {'schema_version': 1, 'contract': CONTRACT_VERSION, 'command': action,
                'usage': usage.get(action, action),
@@ -977,7 +979,7 @@ def help_options(action):
         ]
     if action == 'waiting':
         return [
-            {'flag': '--on-me', 'description': 'show waits addressed to your actor or any live role you hold (plus silent lanes if you coordinate or own them)'},
+            {'flag': '--on-me', 'description': 'show the waits addressed to you exactly (your actor, a reviewer name on a pending request, or a live role you hold) (plus silent lanes if you coordinate or own them); --role or --all for the broader authority view'},
             {'flag': '--all', 'description': 'show all open waits and silent lanes in scope (oldest first)'},
             {'flag': '--role ROLE', 'description': 'filter waits by waited-on role or actor id'},
             {'flag': '--silent-hours N', 'description': 'silent-lane inactivity threshold in hours 1..168 (default 4)'},
@@ -987,6 +989,8 @@ def help_options(action):
             {'flag': '--offset N', 'description': 'waits page offset >= 0 (default 0)'},
             {'flag': '--silent-limit N', 'description': 'silent lanes per page 1..200 (defaults to --limit)'},
             {'flag': '--silent-offset N', 'description': 'silent lanes page offset >= 0 (default 0)'},
+            {'flag': '--stale-offset N', 'description': 'stale waits page offset >= 0 (default 0): a wait older than 14 days, or without a readable start, is listed under stale, oldest first, not in items'},
+            {'flag': '--max-age N', 'description': 'list only waits at most N hours old (1..8760); older waits are dropped and counted in aged_out_count. Default: the waiting_max_age_hours config value, else no bound'},
             {'flag': '--request-id ID', 'description': 'idempotency key for waiting snooze retries (requires a principal-bound SSH key)'},
             *common,
         ]
@@ -1156,7 +1160,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     checkpoint_states={}
     attention_snapshots={}
     attention_selections={}
-    from waits import _AuthorityResolver, _http_project_role_members, _task_episodes_and_waits, load_frozen_ledger
+    from waits import (_AuthorityResolver, _http_project_role_members, _task_episodes_and_waits, load_frozen_ledger,
+                       project_event_times, project_terminal_statuses)
     project = project_id or (journal.name if journal is not None else '')
     authority = _AuthorityResolver(project, operators, owners, authority_state)
     coordinators = set(authority.operators) | _http_project_role_members(
@@ -1166,6 +1171,9 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     coordinator_allowed = comment_authority or (lambda who: authority.matches(who, 'coordinator'))
     now = now if now is not None else datetime.now(timezone.utc)
     wait_ledger = None
+    # kittrial-5bb.644 r5: the waiting read's G1 terminal statuses and G2 event times, on this path too.
+    wait_terminal_statuses = project_terminal_statuses(journal)
+    wait_event_times = None
     deadlines = []
     candidates = []
     wake_complete = True
@@ -1446,10 +1454,13 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                 (state == 'none' and checkpoint_data and checkpoint_data.get('history'))):
             if wait_ledger is None:
                 wait_ledger = load_frozen_ledger(journal)
+            if wait_event_times is None:
+                wait_event_times = project_event_times(rows)
             try:
                 open_waits, episodes = _task_episodes_and_waits(
                     row, project, now, authority, review=review, ledger=wait_ledger,
                     checkpoint_data=checkpoint_data, snapshot=full,
+                    terminal_statuses=wait_terminal_statuses, event_times=wait_event_times,
                 )
             except (ValueError, TypeError, KeyError):
                 wait_read = False
@@ -1725,11 +1736,20 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
+def pin_tool_model(payload,std_extracted):
+    """(tool, model) of a contribution's standards pin. kittrial-5bb.668: a carried contribution's model is the builder
+    lane's LISTED model family, labelled as listed, never the carrier's declaration (C4)."""
+    carried=payload.get('carried_for')
+    if isinstance(carried,dict) and isinstance(carried.get('model_family'),str):
+        return 'listed for lane %s'%carried['lane'],carried['model_family']
+    return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
+
+
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
-            attention_now=None):
+            attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1741,7 +1761,13 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     ``lanes_scope`` is the route's lanes isolation (kittrial-5bb.263): ``'all'`` on the
     host route and the bound-key coordinator route, ``'own'`` for a bound key whose actor
     is not a configured operator, so a lane sees only its own board row. It defaults to
-    ``'all'``, so every existing caller is unchanged."""
+    ``'all'``, so every existing caller is unchanged.
+
+    ``waiting_now`` (kittrial-5bb.644 r3) is the clock of the ``waiting`` read when the
+    caller has one: the 14-day cut that moves a wait to the stale group reads it, so a
+    test that dates its rows against a fixed clock gives that clock here instead of
+    depending on the wall-clock date. ``None`` (every server and CLI caller) reads the
+    wall clock."""
     # Help is recognised anywhere as a standalone token and never touches the
     # native export, the coordination lock or an attachment.
     if help_requested(args):
@@ -1780,7 +1806,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             from sessions import read_registry
             return waits_read(rows,actor,read_registry(path),args,operators=operators,
                               journal=path,scope=lanes_scope,project=path.name,
-                              authority_state=authority_state,identity_names=identity_names)
+                              authority_state=authority_state,identity_names=identity_names,
+                              now=waiting_now)
         if action=='wait':
             # The blocking wait's ONE read per poll (kittrial-5bb.285). The export is already
             # in hand: the worker form needs no further read, and the coordinator form's lane
@@ -1868,7 +1895,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if len(args)!=2 or not args[1].startswith('@attachment:'):raise ValueError('A JSON file attachment is required')
     item=attachments.get(args[1].partition(':')[2],{})
     if not isinstance(item,dict) or item.get('flag') not in ('--file','-f') or not isinstance(item.get('text'),str):raise ValueError('Invalid attachment')
-    payload=record_json.loads(item['text'])
+    from export_requirements import _unique
+    payload=record_json.loads(item['text'],object_pairs_hook=_unique)
     if not isinstance(payload,dict) or payload.get('task')!=task:raise ValueError('Payload task mismatch')
     if action=='handoff':
         from handoff import execute as handoff
@@ -1885,6 +1913,9 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     rows=host_snapshot(rows, run=run, project=path)
     import review_standards
     cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload)
+    # kittrial-5bb.680 (G2): missing/None ci_gate fails closed on approve; never means 'off'.
+    if cleaned_payload.get('operation')=='approve' and ci_gate is None:
+        raise ValueError('approve refused: project CI gate configuration was not supplied; a missing gate fails closed')
     std_store=review_standards.HostStandardsStore(path,path.name,shared_loader=review_standards.host_shared_loader_for(path))
     reg_status,_,_=std_store.inspect_register_raw()
     if reg_status=='none':
@@ -1896,9 +1927,11 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         from review_workflow import execute as review
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         if cleaned_payload.get('operation')=='request-changes':
             # Retry repairs a label update interrupted after the durable review comment.
             run(['update',task,'--remove-label','review-ready','--json'])
@@ -1982,14 +2015,19 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 std_extracted.get('declared_tool'),std_extracted.get('declared_model'))
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         if reg_status=='active' and result.get('comment_id'):
+            stamped=dict(cleaned_payload)
+            if isinstance(cleaned_payload.get('carried_for'),dict):
+                stamped['carried_for']=external_lanes.lookup(external_lanes.load(path),cleaned_payload['carried_for']['lane'])
+            tool,model=pin_tool_model(stamped,std_extracted)
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
-                declared_tool=std_extracted.get('declared_tool'),
-                declared_model=std_extracted.get('declared_model'))
+                declared_tool=tool,declared_model=model)
         return result
 
     if op=='request-changes':
@@ -2036,9 +2074,11 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                             git_timed_out=git_timed_out and not git_tree_avail)
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         run(['update',task,'--remove-label','review-ready','--json'])
         return result
 
@@ -2097,9 +2137,11 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         try:
             result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                           review_writes=review_writes, independent_approval=independent_approval,
+                          external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                          known_names=known_names,
                           coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                           verifiers=verifiers, identity_names=identity_names,
-                          move_coordinator=comment_authority)
+                          move_coordinator=comment_authority, ci_gate=ci_gate)
         except BaseException:
             if staged_signoff is not None:
                 review_standards._safe_unlink(
@@ -2130,9 +2172,11 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
 
     result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                   review_writes=review_writes, independent_approval=independent_approval,
+                  external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                  known_names=known_names,
                   coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                   verifiers=verifiers, identity_names=identity_names,
-                  move_coordinator=comment_authority)
+                  move_coordinator=comment_authority, ci_gate=ci_gate)
     if op=='request-changes':
         # Retry repairs a label update interrupted after the durable review comment.
         run(['update',task,'--remove-label','review-ready','--json'])

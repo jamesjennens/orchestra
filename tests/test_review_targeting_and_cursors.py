@@ -48,7 +48,7 @@ class WrongContributionIdTests(unittest.TestCase):
         return json.dumps({'id': cid})
 
     def send(self, p, actor='worker'):
-        return w.execute([self.issue], 'task-1', actor, p, self.run_native)
+        return w.execute([self.issue], 'task-1', actor, p, self.run_native, ci_gate={'mode': 'off'})
 
     def contribute(self, **extra):
         p = dict(repository='ssh://git.example/project', commit='a'*40, base_commit='b'*40,

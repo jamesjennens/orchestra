@@ -355,6 +355,25 @@ def _wire(project,actor,args,action,path,document=None):
         # Find accepts literal arguments only. Unsupported file flags must reach
         # its closed parser without opening a local file in this standalone client.
         converted, attachments = list(args), {}
+    elif action == 'lookup':
+        # Transport --stdin locally as a bounded attachment so query text never enters argv.
+        stdin_text = None
+        cleaned = []
+        for token in args:
+            if token == '--stdin':
+                if stdin_text is not None:
+                    raise ValueError('Specify --stdin at most once')
+                raw_in = sys.stdin.read(65537)
+                if len(raw_in.encode('utf-8')) > 65536:
+                    raise ValueError('Lookup query exceeds 64 KiB')
+                stdin_text = raw_in
+            else:
+                cleaned.append(token)
+        converted, attachments = _attachments(cleaned)
+        if stdin_text is not None:
+            key = str(len(attachments))
+            attachments[key] = {'flag': '--file', 'text': stdin_text}
+            converted.extend(['--file', '@attachment:' + key])
     else:
         converted,attachments = _attachments(args)
     if document is not None:
@@ -1876,6 +1895,8 @@ CONTRIBUTOR_COMMANDS = (
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
      'bounded, permission-first topic search in this project'),
+    ('lookup [--file FILE | --stdin | --q TEXT | --id ID] [--kind KIND] [--limit N] [--cursor TOKEN] [--json]',
+     'search project decisions, requirements and available owner facts before asking a person'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -1934,7 +1955,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'wait','waiting','find','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 
@@ -1985,6 +2006,7 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
                  '--recent', '--last', '--kind', '--role', '--silent-hours', '--silent-limit', '--silent-offset', '--days',
+                 '--stale-offset', '--max-age',
                  '--until', '--reason', '--episode', '--request-id'}
 
 
@@ -2014,7 +2036,7 @@ _COMMAND_HELP_USAGE = {
                   'checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | '
                   'checkpoint TASK --directions [--offset N] [--limit N]',
     'docs': 'docs [NAME] [--json] | docs --status [--json]',
-    'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+    'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--stale-offset N] [--max-age N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
     'standards': 'standards show [--version N] [--effective] [--json] | standards history [--json] | '
                  'standards lint [--json] | standards draft-propose --file FILE [--reason TEXT] [--json] | '
                  'standards draft-list [--status pending|accepted|rejected] [--json] | '
@@ -2324,6 +2346,13 @@ def main():
     # refusal is what this replaces. No command at all answers the same way.
     if not args or args[:1]==['help']:
         print(contributor_help_text())
+        return 0
+    if args[:2] == ['coordinator', 'owner-todos'] and help_requested(args[2:]):
+        sys.stdout.write('usage: coordinator owner-todos add|inbox|seen|wait [options]\n'
+                         'add: --file LOCAL-JSON --request-id ID\n'
+                         'seen: name one or-ID\n'
+                         'wait: --since FINGERPRINT --timeout 0..50\n'
+                         'Requires a confined project key with owner-todos enrollment.\n')
         return 0
     if args[:2]==['coordinator','owner-facts'] and help_requested(args[2:]):
         sys.stdout.write('usage: coordinator owner-facts list [--subject-id ID] [--status current|history]\n'

@@ -202,8 +202,8 @@ class NoUnguardedParseTests(unittest.TestCase):
         'endpoint.py': (6, 'bd output, host tracker metadata, and the fail-closed dependency guard'),
         'export_requirements.py': (3, 'offline native export rows use bounded parsing before duplicate-field refusal'),
         'handoff.py': (6, 'bd output; request, receipt and recovery files use the guard'),
-        'http_auth.py': (3, "the service's own store"),
-        'http_authority.py': (3, "the service's own store and journal"),
+        'http_auth.py': (3, "the service's own store (kittrial-5bb.607 r2 moved the writer record's parse to http_authority)"),
+        'http_authority.py': (4, "the service's own store and journal, and its writer record (kittrial-5bb.607 r2)"),
         'http_client.py': (3, "the service's answer and caller-local input"),
         # The seventh (kittrial-5bb.592 r5): the endpoint's own work answer over the direct read's rows.
         'http_service.py': (7, "the endpoint's answer and host configuration with bounded native parsing"),
@@ -228,9 +228,9 @@ class NoUnguardedParseTests(unittest.TestCase):
     }
     # Files that parse text somebody else wrote, and have no bare json.loads at all.
     GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'context_find.py', 'feedback.py', 'guidance.py',
-                    'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
+                    'jjbp_interface_drafts.py', 'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
                     'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
-                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'interview_store.py', 'owner_ledger.py', 'work.py')
+                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'interview_store.py', 'lookup.py', 'lookup_metrics.py', 'owner_ledger.py', 'work.py')
 
     def bare(self, path):
         return len(re.findall(r'(?<![A-Za-z_.])json\.loads\(', path.read_text(encoding='utf-8')))
@@ -287,10 +287,15 @@ class NoUnguardedParseTests(unittest.TestCase):
             # The fifteenth (kittrial-5bb.454 r2) reads a `.decision-attests` journal entry for a backup.
             # The sixteenth (kittrial-5bb.500) reads the backed-up web service state document before
             # `restore-new --restore-http-state` creates anything: a damaged or nested one is a refusal.
-            # The seventeenth (kittrial-5bb.500 r2) reads the LIVE state to name what the restore changes;
-            # an unreadable one is said so, and the copy kept aside still holds it.
+            # The seventeenth (kittrial-5bb.500 r2), which read the LIVE state to name what the restore changes, now
+            # reads it through http_authority.load_state_document, the one loader the service and the endpoint share
+            # (kittrial-5bb.607 r2, condition 5); an unreadable one (RecursionError included) is still said so.
+            # The next (kittrial-5bb.680) reads per-project `.ci-gate.json` with duplicate-key
+            # rejection so a malformed or deeply nested gate file fails closed as damaged.
             'admin.py': 19,  # Includes the stopped interview-link state and the private interview backup.
             'context_find.py': 1,  # bounded, duplicate-field-refusing continuation token
+            # kittrial-5bb.668 r2 (Neon 1): the operator-kept external lane list, refusing a name given twice.
+            'external_lanes.py': 1,
             # D2: bounded native history, review VOID and preserved target payload.
             'lifecycle_audit.py': 3,
             # kittrial-5bb.385: rooms.py parses the room record, the index, and each stored
@@ -342,6 +347,8 @@ class NoUnguardedParseTests(unittest.TestCase):
             # and listener.socket (stale Unix socket cleanup) through the guard.
             'office_dolt.py': 1,
             'owner_ledger.py': 1,  # durable routing lists and operation outcomes
+            'lookup.py': 2,  # signed lookup cursor and transported CLI query file
+            'lookup_metrics.py': 1,  # durable project metrics ledger and CLI JSON payload
             'task_files.py': 9,
             # kittrial-5bb.592 r5: the JSON-typed columns of the Agents page's direct read (metadata), one by one.
             'agent_page_direct.py': 1,
@@ -349,6 +356,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             'export_requirements.py': 1, 'feedback.py': 3, 'guidance.py': 3,
             # Bounded schema bytes with duplicate keys refused and exact float lexemes.
             'interface_compatibility.py': 1,
+            'jjbp_interface_drafts.py': 2,  # operator-private setting and the signed draft binding
             'handoff.py': 2, 'http_authority.py': 1, 'http_service.py': 5, 'keyed_records.py': 1,
             'lane_state.py': 1, 'lifecycle.py': 2, 'project_creation.py': 1, 'proposal_records.py': 1,
             'recovery.py': 1, 'requirements.py': 1, 'requirement_governance.py': 1, 'requirement_records.py': 1,
@@ -366,14 +374,17 @@ class NoUnguardedParseTests(unittest.TestCase):
             # .462 also reads an unhonoured comment's time through the guard;
             # that untrusted data can only remove authority, never grant it.
             'delegations.py': 5,
-            'host_notes.py': 4,  # enrollment, private frames, durable-store preflight and save reconciliation
+            'host_notes.py': 5,  # enrollment, private frames, preflight, reconciliation and owner to-do input
             # kittrial-5bb.454 r2: a comment's record, a journal entry and the comment-write receipt.
             # endpoint.py's seventeenth is the same action's request body. r6: the time a comment no journal
             # honours states, which is text nobody has validated.
             'decision_attest.py': 4,
             'review_recommendations.py': 2, 'review_workflow.py': 5,
             'wait_snooze.py': 3,
-            'waits.py': 3,  # kittrial-5bb.598 Slice 1: review comment payload, .escalation-config.json, .wait-escalations ledger
+            # kittrial-5bb.644 H2b: waits.py's fourth is the payload of each review record the
+            # delivery-stamp pre-check (_review_stamp_damage) walks: a comment's text, read
+            # through the guard exactly as review_workflow.records() reads it.
+            'waits.py': 4,  # kittrial-5bb.598 Slice 1: review comment payload, .escalation-config.json, .wait-escalations ledger
             'work.py': 1, 'worker_gate.py': 1})
 
     def test_the_parsers_that_do_not_call_it_directly_reach_it(self):

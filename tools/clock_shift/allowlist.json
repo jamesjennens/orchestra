@@ -1,0 +1,46 @@
+{
+  "tests.test_atomic_temporary_sweep.SweepTemporariesTests.test_a_young_temporary_is_left_for_its_writer": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() in coordination.sweep_temporaries (coordination.py:176, :191); test writes a fresh file without os.utime at tests/test_atomic_temporary_sweep.py:74-78",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_atomic_temporary_sweep.SweepTemporariesTests.test_only_the_exact_temporary_shape_is_removed": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() in coordination.sweep_temporaries (coordination.py:176, :191); test leaves record.json.tmp-12-0123456789abcdef un-backdated without os.utime at tests/test_atomic_temporary_sweep.py:59-72",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_changes_since_checkpoint.TheHistoryReadIsBoundedCase.test_an_aged_history_file_is_pruned_even_when_few_files_exist": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() against 24h HISTORY_MAX_AGE at read_cache.py:410, :418, :425; fixture leaves history-recent.json on kernel time without os.utime at tests/test_changes_since_checkpoint.py:852-854",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_changes_since_checkpoint.TheHistoryReadIsBoundedCase.test_the_history_cache_is_pruned_by_age_and_count": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() against 24h HISTORY_MAX_AGE at read_cache.py:410, :418, :425; cached_task_history writes history file on kernel time (read_cache.py:489) and immediately calls _prune_history (:490), pruning the just-written entry at tests/test_changes_since_checkpoint.py:835-838",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_changes_since_checkpoint.TheReadIsReadOnlyCase.test_the_cache_serves_one_generation_and_refuses_a_tampered_file": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() against 24h HISTORY_MAX_AGE at read_cache.py:410, :418, :425; cached_task_history writes history file on kernel time (read_cache.py:489) and immediately calls _prune_history (:490), pruning the just-written entry before the cache-hit read at tests/test_changes_since_checkpoint.py:510-511",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_coordinator_http_wait.NativeCoordinatorWaitTests.test_comment_scope_ignores_own_writes_on_native_review_and_lane_triggers": {
+    "reason": "standalone parity helper at tests/test_coordinator_http_wait.py:523, :530, :582 strips PYTHONPATH for standalone client.py and its endpoint descendants, comparing their real-time fingerprint against the shifted view of native records",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_coordinator_http_wait.NativeCoordinatorWaitTests.test_native_triggers_cli_parity_own_progress_and_revocation": {
+    "reason": "fresh native bd checkpoint carries unshifted real time while shifted Python sees it as +30 days old, making the lane already quiet at lanes.py:549 / waiting.py:865 before tests/test_coordinator_http_wait.py:627, :631 adds the past deadline",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_lanes_real_bd.RealBdLaneStateTests.test_reposted_wait_shows_current_checkpoint_and_declared_deadline": {
+    "reason": "origin checkpoint carries native bd real timestamp while tests/test_lanes_real_bd.py:156, :177 derives the declared deadline from shifted Python (+30d), hitting the 72-hour cap at waits.py:513, :527",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_review_standards.PortableReviewStandardsUnitTests.test_portable_m1c_dotted_and_boundary_signoff_filenames_and_nonregular_tolerance": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() against 24h STAGED_TTL_SECONDS at review_standards.py:1392; fixture writes orphan on kernel time at tests/test_review_standards.py:3640 and tests a 60s age at :3656",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_task_files_ops.TaskFilesOpsTests.test_purge_removes_withdrawn_closed_orphans_and_old_temp_files_and_writes_its_audit_lines": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() in task_files.purge_plan (task_files.py:1337, :1381); test creates young_orphan without os.utime at tests/test_task_files_ops.py:616",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_waits_real_bd.RealBdWaitingTests.test_open_task_wait_ack_verdict_and_metrics_over_real_bd": {
+    "reason": "native bd writes verdict timestamp on unshifted real clock at tests/test_waits_real_bd.py:115 while shifted waits.py:1497 selects answered episodes within a 7-day shifted window at :138",
+    "added_in": "kittrial-5bb.681"
+  }
+}

@@ -262,6 +262,10 @@ WAIT_SNOOZE_PREFIX = 'Kind: wait-snooze-v1\n'
 # kittrial-5bb.598 Slice 3. Server-side wait escalation notice written only by wait-sweep; reserved
 # here and excluded from lane wake markers (SHOULD-5).
 WAIT_ESCALATION_PREFIX = 'Kind: wait-escalation-v1\n'
+# kittrial-5bb.670 r9 (r8-s1). Native escape-hatch acceptance audit comment written only by
+# admin.py interface-apply / interface-reconcile (interface_records._ensure_escape_hatch_audit_comment).
+# Reserved so the raw `comments add` path can never plant or forge one.
+JJBP_ESCAPE_HATCH_AUDIT_PREFIX = 'JJBP staging escape-hatch acceptance by '
 
 RESERVED = (
     (TASK_ASSIGNMENT_PREFIX, 'task assignment notice', 'the dedicated coordinate assignment operation'),
@@ -320,6 +324,8 @@ RESERVED = (
      'the waiting snooze route (POST /v1/projects/PID/waiting/snooze)'),
     (WAIT_ESCALATION_PREFIX, 'wait escalation record',
      'admin.py wait-sweep on the coordination host'),
+    (JJBP_ESCAPE_HATCH_AUDIT_PREFIX, 'JJBP staging escape-hatch acceptance audit',
+     'admin.py interface-apply or admin.py interface-reconcile on the coordination host'),
 )
 
 PREFIXES = tuple(prefix for prefix, _, _ in RESERVED)
