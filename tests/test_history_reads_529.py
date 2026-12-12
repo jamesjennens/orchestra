@@ -856,40 +856,84 @@ class OldHttpServerDetection529Tests(unittest.TestCase):
         self.assertEqual(404, caught.exception.status)
 
 
-@only_own_tests
 @unittest.skipIf(rb.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
-class RealBdHistoryReads529Tests(rb.RealBdLabelAliasTests):
-    """Transport-contract smoke check against a real pinned bd when available."""
+class RealBdHistoryReads529Tests(unittest.TestCase):
+    """Transport-contract smoke check against a real pinned bd when available.
+
+    Reuses the scratch Dolt + bd fixture helpers from ``test_bd_label_aliases`` without
+    subclassing ``RealBdLabelAliasTests``, so only this class's own test runs.
+    """
+
+    PASSWORD = rb.RealBdLabelAliasTests.PASSWORD
+    READY_TRIES = rb.RealBdLabelAliasTests.READY_TRIES
+    READY_PAUSE = rb.RealBdLabelAliasTests.READY_PAUSE
+    BD_TIMEOUT = rb.RealBdLabelAliasTests.BD_TIMEOUT
+    INIT_TIMEOUT = rb.RealBdLabelAliasTests.INIT_TIMEOUT
+    SQL_TIMEOUT = rb.RealBdLabelAliasTests.SQL_TIMEOUT
+    _free_port = rb.RealBdLabelAliasTests.__dict__['_free_port']
+    _stop_server = rb.RealBdLabelAliasTests.__dict__['_stop_server']
+    _signalled = rb.RealBdLabelAliasTests.__dict__['_signalled']
+    _watch_signals = rb.RealBdLabelAliasTests.__dict__['_watch_signals']
+    _await_server = rb.RealBdLabelAliasTests.__dict__['_await_server']
+    _set_root_password = rb.RealBdLabelAliasTests.__dict__['_set_root_password']
+    setUpClass = rb.RealBdLabelAliasTests.__dict__['setUpClass']
+    tearDownClass = rb.RealBdLabelAliasTests.__dict__['tearDownClass']
+    bd = rb.RealBdLabelAliasTests.bd
 
     def test_real_bd_history_order_since_whole_and_entry_lookup(self):
         import endpoint
-        created = json.loads(self.bd('create', 'Real bd history 529', '--type', 'task', '--json'))
-        tid = created['id']
-        long_body = 'real-bd-whole-' + ('é' * 3000)
-        self.bd('comments', 'add', tid, 'first comment', '--json')
-        self.bd('comments', 'add', tid, long_body, '--json')
+        created_proc = self.bd('create', 'Real bd history 529', '--type', 'task', '--json')
+        self.assertEqual(created_proc.returncode, 0, created_proc.stderr)
+        tid = json.loads(created_proc.stdout)['id']
 
-        reply = endpoint.handle(self.root, {
-            'project': 'pp', 'actor': 'alice', 'action': 'history',
+        long_body = 'real-bd-whole-' + ('é' * 3000)
+        c1_proc = self.bd('comments', 'add', tid, 'first comment', '--json')
+        self.assertEqual(c1_proc.returncode, 0, c1_proc.stderr)
+        c2_proc = self.bd('comments', 'add', tid, long_body, '--json')
+        self.assertEqual(c2_proc.returncode, 0, c2_proc.stderr)
+
+        # Newest-first whole read through the real endpoint + real bd.
+        reply = endpoint.execute(self.root, {
+            'project': 'pp', 'actor': 'op', 'action': 'history',
             'args': [tid, '--order', 'newest', '--whole', '--limit', '10', '--json'],
         })
         self.assertEqual(0, reply['returncode'], reply)
         data = json.loads(reply['stdout'])
         self.assertEqual('newest-first', data['order'])
         self.assertTrue(data['whole'])
-        self.assertEqual(long_body, data['entries'][0]['body'])
-        self.assertEqual(long_body, data['entries'][0]['text'])
-        self.assertEqual(sha256_utf8(long_body), data['entries'][0]['body_sha256'])
+        self.assertGreaterEqual(len(data['entries']), 2)
+        newest = data['entries'][0]
+        self.assertEqual(long_body, newest['body'])
+        self.assertEqual(long_body, newest['text'])
+        self.assertEqual(len(long_body.encode('utf-8')), newest['body_bytes'])
+        self.assertEqual(sha256_utf8(long_body), newest['body_sha256'])
+        self.assertFalse(newest['continued'])
 
-        eid = data['entries'][0]['entry_id']
-        one = endpoint.handle(self.root, {
-            'project': 'pp', 'actor': 'alice', 'action': 'history',
+        # Inclusive --since using the newest comment's timestamp includes that entry.
+        since_reply = endpoint.execute(self.root, {
+            'project': 'pp', 'actor': 'op', 'action': 'history',
+            'args': [tid, '--order', 'newest', '--since', newest['timestamp'],
+                     '--whole', '--limit', '10', '--json'],
+        })
+        self.assertEqual(0, since_reply['returncode'], since_reply)
+        since_data = json.loads(since_reply['stdout'])
+        self.assertEqual(newest['timestamp'], since_data['since'])
+        self.assertTrue(since_data['since_inclusive'])
+        self.assertIn(newest['entry_id'], [e['entry_id'] for e in since_data['entries']])
+
+        # Single-entry lookup by exact exposed entry_id.
+        eid = newest['entry_id']
+        one = endpoint.execute(self.root, {
+            'project': 'pp', 'actor': 'op', 'action': 'history',
             'args': [tid, '--entry-id', eid, '--json'],
         })
         self.assertEqual(0, one['returncode'], one)
         one_data = json.loads(one['stdout'])
         self.assertTrue(one_data['found'])
+        self.assertFalse(one_data['over_limit'])
+        self.assertEqual(eid, one_data['entry_id'])
         self.assertEqual(long_body, one_data['entry']['body'])
+        self.assertEqual(long_body, one_data['entry']['text'])
         self.assertEqual(sha256_utf8(long_body), one_data['entry']['body_sha256'])
 
 
