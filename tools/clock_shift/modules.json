@@ -649,6 +649,7 @@
     "context_find.py": "watermark.computed_at stamp (:1026)",
     "guidance.py": "version/ack/compact/clear/aside stamps (:794, :946, :983, :1101, :1109)",
     "handoff.py": "created_at stamp (:121)",
+    "jjbp_interface_drafts.py": "staging configuration audit event at stamp (:105)",
     "keyed_records.py": "now() UTC stamp used for record at (:53, :693)",
     "lookup_metrics.py": "recorded_at default stamp when the caller omits it; week is caller-supplied (:81)",
     "project_creation.py": "_stamp() and .damaged-<stamp> filename stamps (:98, :771)",

@@ -183,7 +183,8 @@ class AnchoredKind:
     def __init__(self, **values):
         defaults = {'pre_write': lambda payload, run, operators, project=None: None, 'extra_records': {}, 'extra_parsers': {},
                     'supports_retire': False, 'entry_prefixes': None, 'entry_prefix_for': None,
-                    'acceptance_rules': None, 'unsupported_reason': None, 'collecting_content': False}
+                    'acceptance_rules': None, 'unsupported_reason': None, 'collecting_content': False,
+                    'receipt_metadata': lambda receipt: {}}
         defaults.update(values)
         self.__dict__.update(defaults)
         self.entry_prefixes = tuple(self.entry_prefixes or (self.entry_prefix,))
@@ -228,6 +229,7 @@ class AnchoredKind:
             revision_comment=self.entry_comment,
             apply_labels=self.apply_labels,
             result=self.result,
+            receipt_metadata=self.receipt_metadata,
         )
 
     # -- labels and reads -------------------------------------------------------------------
@@ -1053,7 +1055,7 @@ class AnchoredKind:
     # -- write entry points ----------------------------------------------------------------------
 
     def apply_native(self, payload, actor, run, project, operator=False, operators=None,
-                     web_coordinator=False, party_check=None, seen=None, web_service=False):
+                     web_coordinator=False, party_check=None, seen=None, web_service=False, draft_hooks=None):
         """`operators` is the deployment allowlist. On the operator route it authorizes the
         actor (unless `web_coordinator=True`, where the endpoint verified `CAP_COORDINATE`
         and project membership); on both routes it decides which operator voids apply, so
@@ -1070,7 +1072,8 @@ class AnchoredKind:
         outcome = core.apply_native(payload, actor, run, project,
                                     self.write_spec(operators, run, party_check=party_check, seen=seen,
                                                     web_coordinator=web_coordinator),
-                                    operator=operator, operators=operators, web_coordinator=web_coordinator)
+                                    operator=operator, operators=operators, web_coordinator=web_coordinator,
+                                    draft_hooks=draft_hooks)
         if web_coordinator or web_service:
             if payload['operation'] in ('accept', 'retire'):
                 outcome['proposer'] = seen.get('proposer')

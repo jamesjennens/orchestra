@@ -228,7 +228,7 @@ class NoUnguardedParseTests(unittest.TestCase):
     }
     # Files that parse text somebody else wrote, and have no bare json.loads at all.
     GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'context_find.py', 'feedback.py', 'guidance.py',
-                    'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
+                    'jjbp_interface_drafts.py', 'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
                     'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
                     'decision_attest.py', 'delegations.py', 'host_notes.py', 'lookup.py', 'lookup_metrics.py', 'owner_ledger.py', 'work.py')
 
@@ -351,6 +351,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             'export_requirements.py': 1, 'feedback.py': 3, 'guidance.py': 3,
             # Bounded schema bytes with duplicate keys refused and exact float lexemes.
             'interface_compatibility.py': 1,
+            'jjbp_interface_drafts.py': 2,  # operator-private setting and the signed draft binding
             'handoff.py': 2, 'http_authority.py': 1, 'http_service.py': 5, 'keyed_records.py': 1,
             'lane_state.py': 1, 'lifecycle.py': 2, 'project_creation.py': 1, 'proposal_records.py': 1,
             'recovery.py': 1, 'requirements.py': 1, 'requirement_governance.py': 1, 'requirement_records.py': 1,

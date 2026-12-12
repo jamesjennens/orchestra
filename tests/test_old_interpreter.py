@@ -66,6 +66,7 @@ MODULES = ('actor_names.py',
            'invites.py',  # kittrial-5bb.578: library-only; imported by http_service
            'lookup.py', 'lookup_sources.py',
            'external_lanes.py',  # kittrial-5bb.668: library-only; imported by review_workflow, work and admin
+           'jjbp_interface_drafts.py',  # library-only staging configuration and provenance
            'keyed_entries.py', 'keyed_records.py', 'lane_state.py', 'lanes.py', 'lifecycle_audit.py', 'nudges.py', 'lifecycle_voids.py', 'native.py', 'nudge_messages.py',
            'office_dolt.py',  # kittrial-5bb.520: library-only (no __main__ block); imported by office_service and admin
            'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py',

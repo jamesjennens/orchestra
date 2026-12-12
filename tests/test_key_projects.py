@@ -533,15 +533,16 @@ class ListingTests(unittest.TestCase):
         action walk): the project gate is the FIRST statement of endpoint.execute - before
         any action is answered - and execute is the only call path from a request into an
         action, so no action can be answered before the gate whatever is added later."""
-        source = (KIT/'endpoint.py').read_text(encoding='utf-8')
-        body = source[source.index('\ndef execute('):source.index('\ndef main(')]
-        first = next(line.strip() for line in body.split('\n')[2:] if line.strip())
-        self.assertTrue(first.startswith('key_project_refusal('),
-                        'the gate must be execute\'s first statement, found: %r' % first)
-        # No other function in endpoint.py dispatches an action, and every caller of
-        # execute (main's stdin loop is the one) goes through it: the module's own calls.
         import ast
+        source = (KIT/'endpoint.py').read_text(encoding='utf-8')
         tree = ast.parse(source)
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        first = functions['execute'].body[0]
+        self.assertIsInstance(first, ast.Expr)
+        self.assertIsInstance(first.value, ast.Call)
+        self.assertIsInstance(first.value.func, ast.Name)
+        self.assertEqual(first.value.func.id, 'key_project_refusal')
+        # Every local launch enters execute. Path resolution remains behind its gate.
         # Nested helpers are lexical closures of the gated dispatcher, not entry points.
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and node.name not in ('execute','_execute'):
@@ -566,21 +567,42 @@ class ListingTests(unittest.TestCase):
                        and isinstance(node.ctx,ast.Load) and node.id=='_execute']
         self.assertEqual(len(private_loads),1,'the private dispatcher has no alias or alternate entry')
         for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                self.assertNotEqual(node.id, 'execute_jjbp_staging', 'the staging adapter has no local caller or alias')
+            if isinstance(node, ast.Attribute):
+                self.assertNotIn(node.attr, ('execute', 'execute_jjbp_staging'), 'no attribute call path into dispatch')
             if id(node) in inside:
                 continue
             if isinstance(node, ast.Name):
                 self.assertNotEqual(node.id, 'project_dir', 'project_dir reference outside execute')
             if isinstance(node, ast.Attribute):
                 self.assertNotEqual(node.attr, 'project_dir', 'project_dir attribute outside execute')
-        # The structural refusals come before any action is answered, and the reviewer's
-        # probe (an action answered in main() before execute) has no surface: main builds
-        # argv and calls execute once, for every request.
-        self.assertIn('answer=execute(', source)
-        calls = [line for line in source.split('\n') if 'execute(' in line and 'def execute' not in line
-                 and 'session_execute' not in line and 'work_execute' not in line
-                 and 'handoff_execute' not in line and 'briefing_execute' not in line
-                 and 'feedback_execute' not in line and '_execute(' not in line]
-        self.assertTrue(all('answer=execute(' in line for line in calls), calls)
+        # The installed staging adapter forwards a host launch directly. The normal
+        # stdin runner is still the only other local caller, without a dispatch alias.
+        calls = {name: [node for node in ast.walk(function)
+                        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and node.func.id == 'execute']
+                 for name, function in functions.items()}
+        callers = {name: len(nodes) for name, nodes in calls.items() if nodes}
+        self.assertEqual({'execute_jjbp_staging': 1, 'main': 1}, callers)
+        loads = {id(node) for node in ast.walk(tree) if isinstance(node, ast.Name)
+                 and isinstance(node.ctx, ast.Load) and node.id == 'execute'}
+        self.assertEqual(loads, {id(call.func) for nodes in calls.values() for call in nodes})
+        adapter = functions['execute_jjbp_staging']
+        signature = ast.parse('def adapter(root, request, *, wrapper, key_projects, key_principal): pass').body[0]
+        self.assertEqual(ast.dump(signature.args), ast.dump(adapter.args))
+        self.assertEqual([], adapter.decorator_list)
+        self.assertIsNone(adapter.returns)
+        self.assertEqual(2, len(adapter.body))
+        docstring, forwarding = adapter.body
+        self.assertIsInstance(docstring, ast.Expr)
+        self.assertIsInstance(docstring.value, ast.Constant)
+        self.assertIsInstance(docstring.value.value, str)
+        self.assertIsInstance(forwarding, ast.Return)
+        self.assertIs(forwarding.value, calls['execute_jjbp_staging'][0])
+        expected = ast.parse('execute(root, request, key_projects=key_projects, key_principal=key_principal, '
+                             '_jjbp_wrapper=wrapper)', mode='eval').body
+        self.assertEqual(ast.dump(expected), ast.dump(forwarding.value))
 
     def test_a_line_for_another_runtime_and_unknown_things(self):
         other = self.one(self.line(root=self.base/'elsewhere', projects=['alpha']))

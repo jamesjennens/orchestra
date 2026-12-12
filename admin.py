@@ -6330,7 +6330,8 @@ def backup_lock(root,name):
 # kittrial-5bb.126 (open items design, slice 0) adds `.open-item-requests`, which no
 # kit writes yet either. The host-issued `.owner-answers` journal is not a receipt
 # journal: see OWNER_ANSWERS_JOURNAL.
-RECORD_JOURNALS=('.reference-requests','.proposal-requests','.capability-requests','.interface-requests','.interface-transitions','.open-item-requests','.requirement-owner-requests')
+INTERFACE_SSH_PROVENANCE='.interface-ssh-provenance'
+RECORD_JOURNALS=('.reference-requests','.proposal-requests','.capability-requests','.interface-requests','.interface-transitions','.open-item-requests','.requirement-owner-requests',INTERFACE_SSH_PROVENANCE)
 #: The host-issued owner answer and owner decision journal of the open items design
 #: (kittrial-5bb.126, slice 0). Nothing writes it yet. It is backed up when present and
 #: validated by its reader's own validator, open_items.validate_owner_entry, exactly
@@ -6345,7 +6346,8 @@ OWNER_ANSWERS_JOURNAL='.owner-answers'
 #: ``<name>.tmp`` does not match the sweep's shape, so sweeping it is a no-op.
 ATOMIC_SWEEP_DIRECTORIES=('.',)+RESERVATION_JOURNALS+( '.handoffs','.handoff-recoveries',
     '.requirement-backfills','.integration-reverts','.assignee-followons','.lane-fault-clears','.lifecycle-voids',
-    '.web-lifecycle-marks','.history-snapshots',OWNER_ANSWERS_JOURNAL,'.delegations','.decision-attests')
+    '.web-lifecycle-marks','.history-snapshots',OWNER_ANSWERS_JOURNAL,'.delegations','.decision-attests',
+    INTERFACE_SSH_PROVENANCE)
 
 def sweep_project_temporaries(root,name,*,dry_run=False,min_age_seconds=None):
     """Sweep the project directory and every atomic family in it; never touches a live write.
@@ -6378,6 +6380,9 @@ def validate_record_receipt(name,record):
     `key`) are read, never refused. .58 additionally freezes `operation` as a
     nonempty string when present.
     """
+    if name.startswith(INTERFACE_SSH_PROVENANCE+'/'):
+        from jjbp_interface_drafts import validate_entry
+        return validate_entry(record,name.partition('/')[2])
     from requirement_records import validate_receipt
     validate_receipt(record)
     if name.startswith('.interface-transitions/'):
@@ -6407,6 +6412,8 @@ def validate_coordination_files(files):
     for name,record in files.items():
         quarantine = isinstance(name,str) and re.fullmatch(r'\.feedback\.jsonl\.(?:[a-f0-9]{16}|[a-f0-9]{64})\.incomplete',name)
         journal = isinstance(name,str) and re.fullmatch(r'(?:\.coordination-requests|\.handoffs|\.handoff-requests|\.handoff-recoveries|\.requirement-requests|\.requirement-owner-requests|\.requirement-backfills|\.integration-reverts|\.assignee-followons|\.lane-fault-clears|\.delegations|\.lifecycle-voids|\.web-lifecycle-marks|\.reference-requests|\.proposal-requests|\.capability-requests|\.interface-requests|\.interface-transitions|\.open-item-requests|\.owner-answers|\.decision-attests)/[a-f0-9]{64}\.json',name)
+        if isinstance(name,str) and name.startswith(INTERFACE_SSH_PROVENANCE+'/'):
+            journal = re.fullmatch(r'[a-f0-9]{64}\.json',name.partition('/')[2])
         baseline = isinstance(name,str) and name.startswith('.requirements-baselines/')
         if name not in ('.merge-context.json','.claiming.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
         if not isinstance(record,dict):raise ValueError('Invalid coordination record')
@@ -10281,6 +10288,12 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
         if name in (voids.MANIFEST,marks.MANIFEST,voids.ABANDON_FILE) or name.startswith((voids.DIRECTORY+'/',marks.DIRECTORY+'/', '.requirements-baselines/')):
             continue
         target=project_dir(root,destination)/name
+        if name.startswith(INTERFACE_SSH_PROVENANCE+'/'):
+            from jjbp_interface_drafts import _private
+            target.parent.mkdir(mode=0o700,exist_ok=True)
+            _private(target.parent,directory=True)
+            atomic(target,record,mode=0o600)
+            continue
         target.parent.mkdir(exist_ok=True)
         if name.startswith('.handoff-recoveries/'):
             from handoff import validate_recovery
@@ -13547,8 +13560,12 @@ def _main():
         a=sub.add_parser(command,help='offline pinned interface compatibility check; reports remain untrusted',allow_abbrev=False)
         a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
         if command=='interface-report':a.add_argument('--claimed',choices=['additive','breaking','unknown'],default='unknown')
+    a=sub.add_parser('jjbp-interface-drafts',help='configure the one JJBP staging interface draft route (operator allowlist)',
+                     allow_abbrev=False)
+    a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
     a=sub.add_parser('interface-apply',help='apply an interface draft (rev 1), revise (draft rev N+1 on defining area behalf) or accept (operator allowlist)')
     a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True);a.add_argument('--state',help='HTTP authority state for live owner-backed program links')
+    a.add_argument('--reason',default=None,help='audit reason when a configured operator accepts a bound JJBP staging draft')
     a=sub.add_parser('reference-apply',help='accept a reference catalog entry, or a batch of them with items (operator allowlist, F3 evidence)')
     a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
     a=sub.add_parser('proposal-review',help='record a coordinator disposition on a requirement proposal (operator allowlist)')
@@ -14465,6 +14482,12 @@ def _main():
                 print(json.dumps(interface_verification.record(payload,args.actor,run,path,operators=authority,
                     verifiers=listed,repository=repository,trusted=args.command=='interface-verify',
                     independent=bool(configuration.get('independent_approval')),claimed=getattr(args,'claimed',None))))
+    elif args.command=='jjbp-interface-drafts':
+        from jjbp_interface_drafts import configure
+        from keyed_records import require_configured_operator
+        require_configured_operator(args.actor,operators(root,strict=True),'configure JJBP staging interface drafts')
+        payload=read_json_file(args.file,'JJBP staging configuration',encoding='utf-8-sig',strict_keys=True)
+        print(json.dumps(configure(root,args.actor,payload),sort_keys=True))
     elif args.command=='interface-apply':
         import contextlib
         import interface_records
@@ -14489,10 +14512,22 @@ def _main():
             state_path=Path(args.state)
             if state_path.is_symlink() or not state_path.is_file():
                 raise ValueError('Use the existing web service state document')
+        if args.reason is not None:
+            import review_workflow
+            if (not args.reason.strip() or len(args.reason.strip())>500
+                    or any(ord(ch)<32 or ord(ch)==127 for ch in args.reason)):
+                raise ValueError('--reason must be a single-line nonempty string of at most 500 characters')
+            review_workflow.plain_text(args.reason,'--reason')
         state=read_state(args.state) if args.state else {}
         context=interface_records.ProgramContext(args.project,read_project,operators=authority,
             authority_state=state,memberships=state.get('memberships'),users=state.get('users'),
             host_operator=args.actor,breaking_writes=interface_breaking_writes(root))
+        if payload.get('operation')=='accept':
+            from jjbp_interface_drafts import host_escape_hatch
+            context.escape_reason=args.reason.strip() if args.reason else None
+            context.host_escape_hatch=lambda row,revisions,target_rev,host_op: host_escape_hatch(
+                root,path,context.operators,row,revisions,target_rev,host_op
+            )
         with interface_records.context(context):
             interface_records.validate_host_payload(payload)
         context.prepare(payload)
