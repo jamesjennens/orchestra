@@ -1520,6 +1520,61 @@ class WritesTests(GuestCase):
         self.assertEqual(0, len(writes))
         self.assertIsNotNone(self.record(made)['bind_nonce_hash'])
 
+    def test_r4_n3_p2d_refused_csrf_valid_writes_write_nothing_and_keep_bind_nonce(self):
+        made = self.create(check_code=False, label='P2d desk')
+        self.question(made, 'First question?', 'op-q-p2d')
+        nonce = self.nonce()
+        answer, morsel, _headers = self.start(made, nonce=nonce)
+        csrf = answer['csrf']
+        # 422 body validation refusal (Probe P2d): valid CSRF, text=None -> 0 writes, nonce kept.
+        with self.counting() as writes:
+            self.assertRefused(
+                self.write(made, morsel.value, 'answer', {'text': None, 'operation_id': 'op-p2d-null'}, csrf=csrf),
+                422, 'invalid')
+        self.assertEqual(0, len(writes))
+        self.assertIsNotNone(self.record(made)['bind_nonce_hash'])
+        # 429 write-rate refusal right after (same clock): 0 writes, nonce still kept.
+        with self.counting() as writes:
+            self.assertRefused(
+                self.write(made, morsel.value, 'answer', {'text': 'Too fast.', 'operation_id': 'op-p2d-rate'},
+                           csrf=csrf),
+                429, 'interview_rate_limited')
+        self.assertEqual(0, len(writes))
+        self.assertIsNotNone(self.record(made)['bind_nonce_hash'])
+        # 409 message-cap refusal once pacing window passes: 0 writes, nonce still kept.
+        self.clock.advance(interview_links.GUEST_WRITE_INTERVAL + 1)
+        with mock.patch.object(interview_links, 'GUEST_WRITE_LIMIT', 0), self.counting() as writes:
+            self.assertRefused(
+                self.write(made, morsel.value, 'answer', {'text': 'Over cap.', 'operation_id': 'op-p2d-cap'},
+                           csrf=csrf),
+                409, 'conflict')
+        self.assertEqual(0, len(writes))
+        self.assertIsNotNone(self.record(made)['bind_nonce_hash'])
+        # Same-nonce bind retry still succeeds because no write succeeded yet.
+        status, retried, _headers = self.guest('POST', '/v1/interview/bind', self.bind_body(made, nonce=nonce))
+        self.assertEqual(200, status, retried)
+        # On a second link, a refused 422 write keeps the nonce and then a valid write spends it.
+        made2 = self.create(check_code=False, label='P2d spend desk')
+        self.question(made2, 'Second question?', 'op-q-p2d-2')
+        nonce2 = self.nonce()
+        answer2, morsel2, _headers = self.start(made2, nonce=nonce2)
+        with self.counting() as writes:
+            self.assertRefused(
+                self.write(made2, morsel2.value, 'answer', {'text': None, 'operation_id': 'op-p2d-2-null'},
+                           csrf=answer2['csrf']),
+                422, 'invalid')
+        self.assertEqual(0, len(writes))
+        self.assertIsNotNone(self.record(made2)['bind_nonce_hash'])
+        self.clock.advance(interview_links.GUEST_WRITE_INTERVAL + 1)
+        status, posted, _headers = self.write(
+            made2, morsel2.value, 'answer', {'text': 'Accepted answer.', 'operation_id': 'op-p2d-2-ok'},
+            csrf=answer2['csrf'])
+        self.assertEqual(200, status, posted)
+        self.assertIsNone(self.record(made2)['bind_nonce_hash'])
+        self.assertRefused(
+            self.guest('POST', '/v1/interview/bind', self.bind_body(made2, nonce=nonce2)),
+            409, 'link_used')
+
 
 class CsrfTests(GuestCase):
     def test_g20_the_csrf_value_is_each_links_own_and_a_refusal_or_a_closed_link_returns_nothing(self):
