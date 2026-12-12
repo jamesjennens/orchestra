@@ -11,7 +11,7 @@
     "Office always revokes agent credentials",
     "account reset agent policy audit preview"
   ],
-  "summary": "Password change, reset redemption and account disable always revoke sessions and worker credentials. Office always revokes agent credentials; only a validated Home policy with the account-change switch exactly false keeps them. Reset issuance freezes the issuing superuser's permitted choice on the token, redemption offers no override, and current policy can only tighten it. Legacy or malformed token choices and unreadable effective policies revoke, and a failed browser policy read says that reset will revoke them. Dedicated token-validated and authenticated preview routes return only agent/credential IDs, agent names and intended dispositions without mutation; reset-issue audit records projected IDs and final audit records actual revoked and kept IDs with exact affected agent IDs. Owner-disable history and project agent audit also match the complete owned-agent set, including agents without a live credential. All selected narrowings share one locked whole-state save and reconcile carries revoked/used narrowings. Kept credentials of disabled owners remain unusable.",
+  "summary": "Account changes revoke sessions and worker credentials. Office always revokes agent credentials; Home may keep them only when its switch is exactly false. Reset freezes the issuing choice, redemption has no override, and current policy can tighten it. Unreadable policies revoke; failed browser reads retain the newest known policy and say reset revokes. Dedicated previews return agent/credential IDs, names and dispositions without mutation. Python legacy-preview guards match parsed paths, including exact-ID redemption and queries. Browser confirmation expires on input, submissions are serialized, and empty or unmarked previews show errors. Issue audit records projected IDs; final audit records actual IDs. Disable history and project audit match every owned agent, even without a live credential. Selected narrowings save together; kept credentials of disabled owners remain unusable. Final password, reset-issue and disable routes refuse unknown fields.",
   "requirements": [],
   "anchors": [
     "docs/HTTP_DEPLOYMENT.md#password-rule",
@@ -29,6 +29,7 @@
     "http_auth.py::Service.disable_user",
     "http_auth.py::Service._revoke_credentials_for",
     "http_auth.py::Service._names_agent",
+    "http_client.py::Client.request",
     "http_service.py::ApiHandler.account_password",
     "http_service.py::ApiHandler.account_reset",
     "http_service.py::ApiHandler._account_reset_redeem",

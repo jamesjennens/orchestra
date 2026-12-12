@@ -5,6 +5,8 @@
 // argv: shim URL, admin.js URL, auth.js URL. Prints one JSON object of observations; the
 // Python test asserts on it. The fake api records every call, so "sends nothing" is a
 // counted fact, not an absence of a visible message.
+import assert from 'node:assert/strict';
+
 const [shimUrl, adminUrl, authUrl] = process.argv.slice(2);
 const { Element } = await import(shimUrl);
 Element.prototype.showModal = function () { this.open = true; };
@@ -24,7 +26,10 @@ function context(minimum) {
       superuser: false, password_min_length: minimum },
     options: {},
     api: {
-      changePassword: async (...args) => { calls.push(['change', ...args]); return { id: 'usr_alex', changed: true, preview: true }; },
+      changePassword: async (...args) => {
+        calls.push(['change', ...args]);
+        return args[3] === true ? { id: 'usr_alex', changed: true, preview: true } : { id: 'usr_alex', changed: true };
+      },
       redeemReset: async (...args) => { calls.push(['redeem', ...args]); return { id: 'usr_alex', password_set: true }; },
     },
     root: document.createElement('div'),
@@ -105,7 +110,7 @@ const elementWithId = (id) => { const el = document.createElement('input'); el.s
   out.accountFocus = focusedId();
 }
 {
-  const { form, before } = await accountPage(1);
+  const { page, form, before } = await accountPage(1);
   out.accountHintDefault = hintOf(form, 'next');
   fill(form, { current: 'old', next: '', confirm: '' });
   await form.dispatch('submit');
@@ -126,6 +131,7 @@ const elementWithId = (id) => { const el = document.createElement('input'); el.s
     next: form.querySelector('#next').value,
     statusHidden: form.querySelector('#account-status').hidden,
     status: form.querySelector('#account-status').textContent,
+    sameForm: page.querySelector('form') === form,
   };
 }
 {
@@ -138,6 +144,10 @@ const elementWithId = (id) => { const el = document.createElement('input'); el.s
   fill(form, { current: 'old', next: 'abcde', confirm: 'abcde' });
   await submitAccount(form, 'Change password');
   out.accountFiveCharsCalls = calls.length - before;
+  assert.deepEqual(calls.slice(before), [
+    ['change', 'usr_alex', 'old', 'abcde', true],
+    ['change', 'usr_alex', 'old', 'abcde'],
+  ]);
   out.accountFiveCharsMessage = form.querySelector('#account-status').textContent;
 }
 {

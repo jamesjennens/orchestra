@@ -225,14 +225,19 @@ class Client:
 
     # -- wire ------------------------------------------------------------------
     def request(self, method, path, body=None, *, key=None, anonymous=False, headers=None):
-        preview_path = path == '/v1/accounts/reset/redeem' or (
-            path.startswith('/v1/accounts/') and path.endswith(('/password', '/disable')))
+        parsed = urlsplit(path)
+        segments = parsed.path.split('/')
+        preview_path = parsed.path == '/v1/accounts/reset/redeem' or (
+            len(segments) == 5 and segments[:3] == ['', 'v1', 'accounts'] and segments[3]
+            and segments[4] in ('password', 'disable')) or (
+            len(segments) == 6 and segments[:3] == ['', 'v1', 'accounts'] and segments[3]
+            and segments[4:] == ['reset', 'redeem'])
         if method == 'POST' and preview_path and isinstance(body, dict) and 'preview' in body \
                 and type(body['preview']) is not bool:
             raise TypeError('preview must be a boolean')
         if method == 'POST' and preview_path and isinstance(body, dict) and body.get('preview') is True:
             # Legacy preview calls must never reach a released server's mutation route.
-            path += '/preview'
+            path = parsed._replace(path=parsed.path + '/preview').geturl()
             body = dict(body)
             body.pop('preview')
         headers = dict(headers or {})

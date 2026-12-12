@@ -4537,7 +4537,13 @@ authority, password and ownership guards. Previews reveal nothing for an invalid
 mismatched reset token and never let the requester choose a disposition. The browser shows
 this impact and requires a separate explicit confirmation before the final mutation. If
 that final request is throttled after confirmation, resubmitting unchanged inputs retries
-the final request rather than consuming another preview attempt.
+the final request rather than consuming another preview attempt. Any input edit expires
+that confirmation, and a form never starts a second submission while one is in flight.
+
+Compatibility: the final password-change, reset-issue and account-disable routes now
+refuse unknown top-level JSON body fields with 422 `invalid_payload` instead of ignoring
+them. Released browser and Python clients send only the documented fields; third-party
+integrations must remove any extra fields before upgrading.
 
 Reset-issue audit entries record the frozen policy choice and projected credential/agent
 IDs under `projected_*` keys, plus whether issuing withdrew a previous reset. Final

@@ -2977,7 +2977,7 @@ class PasswordPageCase(unittest.TestCase):
         }, {k: v for k, v in observed.items() if k not in FOCUS_KEYS})
 
     def test_change_password_cancel_leaves_form_without_success(self):
-        self.assertEqual({'next': 'x', 'statusHidden': True, 'status': ''},
+        self.assertEqual({'next': 'x', 'statusHidden': True, 'status': '', 'sameForm': True},
                          self._observed()['accountOneCharCancel'])
 
     def test_sign_in_cursor_opens_in_the_username_box(self):
@@ -3283,18 +3283,50 @@ class AccountChangeReviewR6NodeTests(unittest.TestCase):
 
 
 class AccountChangeReviewR7NodeTests(unittest.TestCase):
-    def test_failed_policy_read_says_and_sends_revocation(self):
+    def _run(self, group):
         node = shutil.which('node')
         if not node:
             self.skipTest('node is not installed')
         tests = Path(__file__).resolve().parent
-        done = run_node_module(self, node, 'await import(process.argv[1])',
-                               (tests / 'web_account_change_review_r7.mjs').as_uri(),
-                               (tests / 'web_dom_shim.mjs').as_uri(),
-                               (WEB / 'js' / 'views' / 'admin.js').as_uri())
+        with mock.patch.dict(os.environ, {'R7_ONLY': group}):
+            done = run_node_module(self, node, 'await import(process.argv[1])',
+                                   (tests / 'web_account_change_review_r7.mjs').as_uri(),
+                                   (tests / 'web_dom_shim.mjs').as_uri(),
+                                   (WEB / 'js' / 'views' / 'admin.js').as_uri(),
+                                   (WEB / 'js' / 'views' / 'auth.js').as_uri())
         self.assertEqual(0, done.returncode, done.stderr[-3000:])
         observed = json.loads(done.stdout.strip().splitlines()[-1])
-        self.assertEqual({'ok': True, 'checks': 'failed policy read says and sends revocation'}, observed)
+        self.assertEqual({'ok': True, 'checks': 'r7 policy state, confirmation lifetime and preview feedback'}, observed)
+
+    def test_failed_policy_read_says_and_sends_revocation(self):
+        self._run('fallback')
+
+    def test_failed_refresh_retains_saved_home_policy(self):
+        self._run('policy-refresh')
+
+    def test_late_panel_read_does_not_replace_newer_row_policy(self):
+        self._run('policy-late')
+
+    def test_password_edit_restore_expires_confirmation(self):
+        self._run('account-edit')
+
+    def test_password_double_submit_has_one_final(self):
+        self._run('account-double')
+
+    def test_redemption_edit_restore_expires_confirmation(self):
+        self._run('redemption-edit')
+
+    def test_redemption_double_submit_has_one_final(self):
+        self._run('redemption-double')
+
+    def test_empty_password_preview_has_visible_error(self):
+        self._run('empty-password')
+
+    def test_empty_redemption_preview_has_visible_error(self):
+        self._run('empty-redemption')
+
+    def test_empty_disable_preview_has_visible_error(self):
+        self._run('empty-disable')
 
 
 if __name__ == '__main__':

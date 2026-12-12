@@ -1,12 +1,15 @@
 """Regression pins for the account-change r7 security review."""
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
+import http_client
 from test_http_agents import AgentHarness
 
 
@@ -67,6 +70,56 @@ class AccountChangeReviewR7Tests(AgentHarness):
                     self.assertIn('preview must be a boolean', answer.data['error']['message'])
                     self.assertEqual(original_password, self.service.state['users'][user_id]['password'])
                     self.assertFalse(self.service.state['users'][user_id]['disabled'])
+
+
+class ClientRouteGuardR7Tests(unittest.TestCase):
+    def test_r6_client_route_guard_parses_queries_and_exact_id_redemption(self):
+        client = http_client.Client('http://127.0.0.1:8080')
+        paths = (
+            '/v1/accounts/usr%201/password',
+            '/v1/accounts/usr%201/disable',
+            '/v1/accounts/reset/redeem',
+            '/v1/accounts/usr%201/reset/redeem',
+        )
+        for path in paths:
+            for suffix in ('', '?source=preview-test'):
+                for value in (1, 'true', 'false', None, 0):
+                    with self.subTest(path=path, suffix=suffix, value=value), \
+                            mock.patch.object(client, '_connection') as connection:
+                        with self.assertRaisesRegex(TypeError, 'preview must be a boolean'):
+                            client.request('POST', path + suffix, {'preview': value})
+                        connection.assert_not_called()
+
+        class Connection:
+            status = 200
+
+            def __init__(self):
+                self.calls = []
+
+            def request(self, method, path, body=None, headers=None):
+                self.calls.append((method, path, json.loads(body)))
+
+            def getresponse(self):
+                return self
+
+            def read(self):
+                return b'{}'
+
+            def getheaders(self):
+                return []
+
+            def close(self):
+                pass
+
+        for path in paths:
+            for suffix in ('', '?source=preview-test'):
+                with self.subTest(preview=True, path=path, suffix=suffix):
+                    connection = Connection()
+                    with mock.patch.object(client, '_connection', return_value=connection):
+                        client.request('POST', path + suffix, {'preview': True, 'other': 'kept'})
+                    base, separator, query = path.partition('?')
+                    expected = base + '/preview' + (separator + query if separator else suffix)
+                    self.assertEqual([('POST', expected, {'other': 'kept'})], connection.calls)
 
 
 if __name__ == '__main__':
