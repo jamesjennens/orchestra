@@ -459,7 +459,7 @@ def _pack_history_cursor(cursor, project_id, task_id, newest, *, since=None, kin
     try:
         from briefing import HISTORY_SNAPSHOT_RULES_VERSION, untoken
         c = untoken(cursor)
-        if (not isinstance(c, dict) or c.get('v') != 1 or c.get('kind') != 'history'
+        if (not isinstance(c, dict) or c.get('v') != HISTORY_SNAPSHOT_RULES_VERSION or c.get('kind') != 'history'
                 or c.get('project') != str(project_id) or c.get('task') != str(task_id)
                 or c.get('since') != since or c.get('entry_kind') != kind
                 or bool(c.get('whole', False)) != bool(whole)
@@ -487,9 +487,20 @@ def _pack_history_cursor(cursor, project_id, task_id, newest, *, since=None, kin
 
 def _unpack_history_cursor(packed, project_id, task_id, newest, *, since=None, kind=None, whole=False):
     """Restore a canonical ``briefing.history_page`` token from :func:`_pack_history_cursor`."""
-    if packed is None or isinstance(packed, str):
+    if packed is None:
+        return None
+    from briefing import HISTORY_SNAPSHOT_RULES_VERSION, token, untoken
+    if isinstance(packed, str):
+        # String continuations (including pre-r3 kind=comment/kind=event default cursors)
+        # must carry the current rules generation; pre-r4 strings get the restart error (r5).
+        try:
+            c = untoken(packed)
+        except ValueError:
+            raise conflict('History snapshot unavailable/expired; restart history without a cursor') from None
+        if (not isinstance(c, dict) or c.get('kind') != 'history'
+                or type(c.get('v')) is not int or c.get('v') != HISTORY_SNAPSHOT_RULES_VERSION):
+            raise conflict('History snapshot unavailable/expired; restart history without a cursor')
         return packed
-    from briefing import HISTORY_SNAPSHOT_RULES_VERSION, token
     if not isinstance(packed, list) or len(packed) not in (3, 4, 5, 6):
         raise conflict('Invalid cursor')
     # Pre-r4 packed cursors lacked the trailing integer rules_version element.
@@ -506,7 +517,7 @@ def _unpack_history_cursor(packed, project_id, task_id, newest, *, since=None, k
         digest = base64.urlsafe_b64decode(padded.encode('ascii')).hex()
         if len(digest) != 64:
             raise ValueError('bad snapshot digest')
-        c = {'v': 1, 'kind': 'history', 'project': str(project_id), 'task': str(task_id),
+        c = {'v': HISTORY_SNAPSHOT_RULES_VERSION, 'kind': 'history', 'project': str(project_id), 'task': str(task_id),
              'snapshot': digest, 'since': since, 'index': index, 'offset': start}
         if newest:
             c['order'] = 'newest'
@@ -2631,7 +2642,7 @@ class InProcessBackend:
         3. ``<task>-e<trimmed + global_index>`` (identical to :meth:`_wait_activity_marker`
            before any 5000-entry trim, and never aliases a different entry after a trim).
         """
-        from activity import parse_moment, utc_text
+        from activity import normalize_history_entry_id, parse_moment, utc_text
         from briefing import HISTORY_ENTRY_ID_MAX
         with self.service.store.lock:
             task = self._task(project_id, task_id)
@@ -2640,7 +2651,7 @@ class InProcessBackend:
             raw_cid_map = dict(self.state.get('event_comment_ids') or {})
             cid_map = {
                 int(k): v for k, v in raw_cid_map.items()
-                if isinstance(k, int) or (isinstance(k, str) and k.isdigit())
+                if type(k) is int or (isinstance(k, str) and k.isascii() and k.isdigit())
             }
             events_snap = [
                 (global_idx, dict(event))
@@ -2687,9 +2698,20 @@ class InProcessBackend:
             if action == 'comment' and is_record_comment(detail):
                 continue
 
+            # Require one uniform entry identity across every multi-fragment group (r5).
+            if len(grp) > 1:
+                first_eid = ev0.get('entry_id')
+                if (not isinstance(first_eid, str) or not first_eid
+                        or any(ev.get('entry_id') != first_eid for _i, ev in grp[1:])):
+                    continue
+
             has_fragment_body = any('body' in ev for _i, ev in grp)
             if has_fragment_body:
-                ordered = sorted(enumerate(grp), key=lambda pair: (pair[1][1].get('body_offset') or 0, pair[0]))
+                # Validate offset and body types BEFORE sorting so malformed rows never raise 500 (r5).
+                if any(type(ev.get('body_offset', 0)) is not int or not isinstance(ev.get('body'), str)
+                       for _i, ev in grp):
+                    continue
+                ordered = sorted(enumerate(grp), key=lambda pair: (pair[1][1].get('body_offset', 0), pair[0]))
                 ordered_raws = [ev for _pos, (_i, ev) in ordered]
                 # Drop incomplete fragment groups (e.g., first fragment evicted by a 5000-event
                 # trim) so an entry ID never returns a truncated body with a new SHA-256 (r4).
@@ -2707,7 +2729,7 @@ class InProcessBackend:
                     complete = False
                 if complete:
                     total_chars = ordered_raws[0].get('body_total_chars')
-                    if isinstance(total_chars, int) and total_chars != expected_offset:
+                    if total_chars is not None and (type(total_chars) is not int or total_chars != expected_offset):
                         complete = False
                 if not complete:
                     continue
@@ -2741,9 +2763,10 @@ class InProcessBackend:
                             if c_author == actor and c_time == ev_time:
                                 matching_positions.append(pos)
                     if matching_positions:
-                        if trimmed > 0 and len(matching_positions) > unmapped_counts.get(key, 0):
-                            # Evicted duplicate comment cannot be separated from survivor; refuse
-                            # to assign a `-c` ID that could alias a different entry.
+                        if ((detail is None and len(matching_positions) > 1)
+                                or (trimmed > 0 and len(matching_positions) > unmapped_counts.get(key, 0))):
+                            # Evicted duplicate comment or same-second unmapped detail-less ambiguity
+                            # cannot be separated; refuse to assign a `-c` ID that could mis-associate.
                             if any(is_record_comment(unclaimed_comments[p].get('text')) for p in matching_positions):
                                 continue
                             ambiguous_after_trim = True
@@ -2771,17 +2794,9 @@ class InProcessBackend:
                 continue
 
             if ev0.get('entry_id'):
-                raw_eid = str(ev0['entry_id']).strip()
-                if raw_eid and len(raw_eid) <= HISTORY_ENTRY_ID_MAX and '\x00' not in raw_eid:
-                    entry_id = raw_eid
-                else:
-                    # Bound overlong explicit legacy IDs deterministically to HISTORY_ENTRY_ID_MAX
-                    # so every emitted ID round-trips through GET /history/entry (kittrial-5bb.529 r4).
-                    eid_digest = hashlib.sha256(str(ev0['entry_id']).encode('utf-8')).hexdigest()
-                    prefix = raw_eid.replace('\x00', '')[:HISTORY_ENTRY_ID_MAX - len(eid_digest) - 6]
-                    entry_id = '%s~sha:%s' % (prefix, eid_digest)
+                entry_id = normalize_history_entry_id(ev0['entry_id'], HISTORY_ENTRY_ID_MAX)
             elif matched_comment is not None and not ambiguous_after_trim:
-                entry_id = '%s-c%s' % (task_id, matched_comment['id'])
+                entry_id = normalize_history_entry_id('%s-c%s' % (task_id, matched_comment['id']), HISTORY_ENTRY_ID_MAX)
             else:
                 entry_id = '%s-e%d' % (task_id, seq0)
 
@@ -2819,17 +2834,18 @@ class InProcessBackend:
     def task_history(self, project_id, task_id, limit, offset, canonical=None,
                      recent=False, since_checkpoint=False, kind=None,
                      since_my_checkpoint=False, my_actor=None, latest_checkpoint=False,
-                     authority=None, order=None, since=None, whole=False):
+                     authority=None, order=None, since=None, whole=False, opt_in=False):
         """The task's events, oldest first or (``recent``/``order=newest``) newest first.
 
         Default reads keep the legacy raw-event shape and ``canonical_cursor: None`` (so
         ``truncated`` behaves identically to the released kit). Opt-in reads using
-        ``order=``, ``since=`` or ``whole=true`` apply inclusive timezone-aware ``since``,
-        canonical sort/tie-break, reserved-comment exclusion, whole-body 64 KiB / 1 MiB
-        caps with ``body`` + ``text`` alias + ``body_sha256``, and snapshot-bound cursors.
+        ``order=``, ``since=`` or ``whole=`` (including explicit ``whole=false``) apply
+        inclusive timezone-aware ``since``, canonical sort/tie-break, reserved-comment
+        exclusion, whole-body 64 KiB / 1 MiB caps with ``body`` + ``text`` alias +
+        ``body_sha256``, and snapshot-bound cursors.
         """
-        opt_in = (order is not None) or (since is not None) or bool(whole)
-        if not opt_in:
+        is_opt_in = bool(opt_in) or (order is not None) or (since is not None) or bool(whole)
+        if not is_opt_in:
             with self.service.store.lock:
                 task = self._task(project_id, task_id)
                 self._refuse_record_anchor_row(task)
@@ -2873,7 +2889,7 @@ class InProcessBackend:
             return result
 
         from activity import parse_moment
-        from briefing import HISTORY_WHOLE_ENTRY_BYTES, whole_history_entry
+        from briefing import HISTORY_SNAPSHOT_RULES_VERSION, HISTORY_WHOLE_ENTRY_BYTES, whole_history_entry
         pairs = self._task_history_entries(project_id, task_id)
         checkpoint = None
         if since_checkpoint or since_my_checkpoint or latest_checkpoint:
@@ -2921,6 +2937,9 @@ class InProcessBackend:
             pairs = pairs[::-1]
         snap = request_hash([e for _raws, e in pairs])[:16]
         if canonical is not None:
+            if isinstance(canonical, dict) and canonical.get('m') == 'mem':
+                if type(canonical.get('rv')) is not int or canonical.get('rv') != HISTORY_SNAPSHOT_RULES_VERSION:
+                    raise conflict('History snapshot unavailable/expired; restart history without a cursor')
             if (not isinstance(canonical, dict) or canonical.get('m') != 'mem'
                     or canonical.get('snap') != snap
                     or type(canonical.get('o')) is not int
@@ -2938,7 +2957,10 @@ class InProcessBackend:
             while idx < len(pairs) and len(selected) < limit:
                 _raws, entry = pairs[idx]
                 item, body_bytes, over = whole_history_entry(entry)
-                skip_tok = {'m': 'mem', 'snap': snap, 'o': idx + 1} if (idx + 1) < len(pairs) else None
+                skip_tok = (
+                    {'m': 'mem', 'snap': snap, 'o': idx + 1, 'rv': HISTORY_SNAPSHOT_RULES_VERSION}
+                    if (idx + 1) < len(pairs) else None
+                )
                 if over:
                     if selected:
                         break
@@ -2963,12 +2985,19 @@ class InProcessBackend:
                 selected.append(item)
                 used += item_bytes
                 idx += 1
-            next_cursor_token = {'m': 'mem', 'snap': snap, 'o': idx} if idx < len(pairs) else None
+            next_cursor_token = (
+                {'m': 'mem', 'snap': snap, 'o': idx, 'rv': HISTORY_SNAPSHOT_RULES_VERSION}
+                if idx < len(pairs) else None
+            )
         else:
             chunk = pairs[start_idx:start_idx + limit]
-            selected = [raw for raw_group, _e in chunk for raw in raw_group]
+            selected = [dict(raw, entry_id=entry['entry_id'])
+                        for raw_group, entry in chunk for raw in raw_group]
             next_idx = start_idx + len(chunk)
-            next_cursor_token = {'m': 'mem', 'snap': snap, 'o': next_idx} if next_idx < len(pairs) else None
+            next_cursor_token = (
+                {'m': 'mem', 'snap': snap, 'o': next_idx, 'rv': HISTORY_SNAPSHOT_RULES_VERSION}
+                if next_idx < len(pairs) else None
+            )
 
         result = {'items': selected, 'total': len(pairs),
                   'canonical_cursor': next_cursor_token, 'activity_cursor': None}
@@ -5937,7 +5966,7 @@ class EndpointBackend:
     def task_history(self, project_id, task_id, limit, offset, canonical=None,
                      recent=False, since_checkpoint=False, kind=None,
                      since_my_checkpoint=False, my_actor=None, latest_checkpoint=False,
-                     authority=None, order=None, since=None, whole=False):
+                     authority=None, order=None, since=None, whole=False, opt_in=False):
         """Page the canonical snapshot cursor, never asking for more than its limit.
 
         ``recent`` reads the same snapshot newest first (the canonical ``--recent``, whose
@@ -18568,7 +18597,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             kind=selection['kind'], since_my_checkpoint=since_my_checkpoint,
             my_actor=ctx.principal.actor or ctx.principal.user_id,
             latest_checkpoint=latest_checkpoint, authority=authority,
-            order=order, since=since, whole=whole)
+            order=order, since=since, whole=whole, opt_in=selection['opt_in'])
         if result.get('over_limit'):
             info = result.get('over_limit_entry') or {}
             entry_id = info.get('entry_id') or 'unknown'

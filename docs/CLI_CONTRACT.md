@@ -512,6 +512,11 @@ The web service's `GET /v1/projects/{id}/tasks/{task}/history` gives the same re
 The route assembles each page from canonical pages of at most 20, so its page size may be
 larger than the canonical `--recent` range. Its answer carries `order` and the checkpoint
 keys above; see docs/HTTP_DEPLOYMENT.md ("Reading a task's history, newest first").
+History cursors (`next_cursor`) are **opaque** tokens whose encoding may change between
+releases and that are invalidated by visibility rule-generation changes (an older cursor
+receives `History snapshot unavailable/expired; restart history without a cursor` / HTTP 409,
+and callers must restart without a cursor); default response items, totals, `activity_cursor`,
+and checkpoint fields remain unchanged.
 
 `brief` and each `work` item also carry three additive lifecycle delivery fields
 (kittrial-5bb.107 item 7, rev2 item 6.1). `deployed_delivery` is the delivery a passed

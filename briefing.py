@@ -7,7 +7,7 @@ import record_json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from activity import build_entries, parse_moment, utc_text
+from activity import HISTORY_ENTRY_ID_MAX, build_entries, normalize_history_entry_id, parse_moment, utc_text
 from field_limits import MAX_ATTACHMENT_BYTES, check_text
 from claim_limit import actor_holds
 from lifecycle import project_facts
@@ -43,9 +43,7 @@ HISTORY_BUDGET_MIN,HISTORY_BUDGET_MAX=256,8000
 HISTORY_WHOLE_ENTRY_BYTES=MAX_ATTACHMENT_BYTES
 #: Aggregate encoded JSON payload cap per opt-in whole-body page (1 MiB).
 HISTORY_WHOLE_PAGE_BYTES=1024*1024
-#: Upper bound on an exact history entry ID (161-char issue ID + '-c' + prefixed comment ID).
-HISTORY_ENTRY_ID_MAX=512
-#: Visibility-rules version stored in saved .history-snapshots files and bound into HTTP cursors (kittrial-5bb.529 r4).
+#: Visibility-rules version stored in saved .history-snapshots files and bound into cursors (kittrial-5bb.529 r4/r5).
 HISTORY_SNAPSHOT_RULES_VERSION=2
 #: Entry kinds a history read can select server-side (kittrial-5bb.8).
 HISTORY_KINDS=('comment','event')
@@ -2891,7 +2889,7 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
     c=None
     if cursor:
         c=untoken(cursor)
-        if not isinstance(c,dict) or not HISTORY_CURSOR_BASE<=set(c)<=HISTORY_CURSOR_KEYS or type(c['v']) is not int or c['v']!=1 or c['kind']!='history':raise ValueError('Invalid history cursor')
+        if not isinstance(c,dict) or not HISTORY_CURSOR_BASE<=set(c)<=HISTORY_CURSOR_KEYS or type(c['v']) is not int or c['v'] not in (1,HISTORY_SNAPSHOT_RULES_VERSION) or c['kind']!='history':raise ValueError('Invalid history cursor')
         if (c['project'],c['task'],c['snapshot'])!=(project,task,digest):raise ValueError('Cursor snapshot/scope mismatch')
         if since is not None and since!=c['since']:raise ValueError('Cursor --since mismatch')
         if c.get('order','oldest') not in HISTORY_ORDERS:raise ValueError('Invalid history cursor')
@@ -2950,7 +2948,7 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
     def _make_cursor(pos,off):
         if pos<0 if order=='newest' else pos>=len(entries):
             return None
-        return token({'v':1,'kind':'history','project':project,'task':task,'snapshot':digest,
+        return token({'v':HISTORY_SNAPSHOT_RULES_VERSION,'kind':'history','project':project,'task':task,'snapshot':digest,
                       'since':since,'index':pos,'offset':off,**extra})
     def _build_result(items_list,next_tok,blim,over_info):
         res={'task':task,'snapshot':digest,'since':since,'since_inclusive':True,
@@ -3576,6 +3574,8 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         if not file.exists():raise ValueError('History snapshot unavailable/expired; restart history without a cursor')
         saved=_read_history_snapshot(file)
         if not isinstance(saved,dict) or saved.get('rules_version')!=HISTORY_SNAPSHOT_RULES_VERSION:
+            raise ValueError('History snapshot unavailable/expired; restart history without a cursor')
+        if type(c.get('v')) is not int or c.get('v')!=HISTORY_SNAPSHOT_RULES_VERSION:
             raise ValueError('History snapshot unavailable/expired; restart history without a cursor')
         data=saved['data']
         if content_hash(data)!=digest:raise ValueError('History cache integrity mismatch')

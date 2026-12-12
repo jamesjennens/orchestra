@@ -2205,7 +2205,11 @@ previous page did not return, at any page size).
   `recent=N`, or the oldest for `limit=N`) and never skips ahead. The cursor stores a
   compact binding digest and packs the canonical history token without repeating route
   identifiers, staying well under the 512-character `MAX_CURSOR` limit even for the
-  longest valid project and task IDs (kittrial-5bb.368).
+  longest valid project and task IDs (kittrial-5bb.368). History cursors (`next_cursor`)
+  are **opaque** tokens whose encoding may change between releases and that are
+  invalidated by visibility rule-generation changes: an older cursor receives HTTP 409
+  (`History snapshot unavailable/expired; restart history without a cursor`) and the
+  caller must restart the read without a cursor.
 - **Newest first with `limit` (`order=oldest|newest`, kittrial-5bb.529):** `order=newest&limit=N`
   (or `order=oldest&limit=N`) selects direction while keeping `limit` (1..100). `order` accepts
   only `oldest` or `newest` (no `asc`/`desc` aliases) and cannot be combined with `recent`.
@@ -2222,8 +2226,10 @@ previous page did not return, at any page size).
   length), `body_total_chars`, and lowercase `body_sha256` over the exact returned UTF-8 bytes.
   `text` is carried alongside `body` as a compatibility alias on `whole=true` `/history` items and
   on `/history/entry`, and is removed no earlier than 0.2.0.
-  Default `/history`, `/brief`, `/wait`, `GET /tasks/{id}`, and `POST /comments` payloads remain
-  unchanged.
+  Default `/history` responses remain byte-identical in items, totals, `activity_cursor`,
+  and checkpoint fields (only the opaque `next_cursor` value in a paginated default
+  response may change between releases or across rule-generation changes); `/brief`,
+  `/wait`, `GET /tasks/{id}`, and `POST /comments` payloads remain unchanged.
 - **Fetch one entry by id (`GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID`,
   kittrial-5bb.529):** returns one whole entry using the exact `entry_id` exposed by `/history`,
   sharing `/history`'s authorization gate (`CAP_READ`), record-anchor refusal, reserved-comment
@@ -2235,9 +2241,10 @@ previous page did not return, at any page size).
 - **In-memory backend (`--backend inprocess`) default vs opt-in differences:** default `/history`
   (without `order`, `since`, or `whole`) keeps the released raw-event shape (`detail`, `action`,
   `time`, no `entry_id`, `next_cursor: null` with `truncated: true` past page 1). Opt-in reads
-  (`order=`, `since=`, or `whole=true`) normalize order/filtering and support signed snapshot-bound
-  `next_cursor` pagination; `whole=true` and `/history/entry` return canonicalized entries with
-  `entry_id`, `body`, `text`, `body_bytes`, and `body_sha256`.
+  (`order=`, `since=`, or `whole=`, including explicit `whole=false`) apply logical visibility,
+  normalize order/filtering and support signed snapshot-bound `next_cursor` pagination;
+  `whole=true` and `/history/entry` return canonicalized entries with `entry_id`, `body`, `text`,
+  `body_bytes`, and `body_sha256`.
 - **Old-server detection (kittrial-5bb.529):** unknown query keys on `/history` remain ignored for
   compatibility with released clients. When any new selector (`order`, `since`, or `whole`) is
   passed, a supporting server includes `history_capabilities: ["order", "since", "whole", "entry"]`

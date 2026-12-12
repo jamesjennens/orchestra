@@ -37,6 +37,26 @@ COMMENT_KIND='comment'
 EVENT_KIND='event'
 COVERAGE_SOURCES=['comments','native-state-events']
 IDENTITY_FIELDS=('entry_id','kind','issue_id','timestamp','author','body','event_title')
+HISTORY_ENTRY_ID_MAX=512
+
+def normalize_history_entry_id(raw_value,max_len=HISTORY_ENTRY_ID_MAX):
+    """Map a history entry ID to a bounded, disjoint, immediately addressable ID (kittrial-5bb.529 r5).
+
+    Values pass through verbatim only when non-empty, unchanged by ``.strip()``,
+    ``<= max_len``, NUL-free, and free of ``~sha:``. Every other value hashes the
+    exact raw value into the disjoint ``<prefix>~sha:<sha256>`` range with NULs
+    removed before whitespace stripping so distinct raw IDs never collide and
+    emitted IDs never carry surrounding whitespace.
+    """
+    raw=str(raw_value)
+    if raw and raw==raw.strip() and len(raw)<=max_len and '\x00' not in raw and '~sha:' not in raw:
+        return raw
+    digest=hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    sep='~sha:'
+    max_prefix=max(0,max_len-len(sep)-len(digest))
+    clean=raw.replace('\x00','').replace(sep,'~').strip()
+    prefix=clean[:max_prefix].strip()
+    return f'{prefix}{sep}{digest}'
 
 def parse_moment(value,label='timestamp'):
     """Timezone-aware ISO-8601 text -> aware UTC datetime; naive or malformed text fails clearly."""
@@ -116,7 +136,7 @@ def build_entries(rows,since=None,seen=None):
             # Keep those comments under their actual event issue identity.
         for comment in row.get('comments') or []:
             if not isinstance(comment,dict) or comment.get('id') is None:raise ValueError(f'{issue_id}: comment entry without an id')
-            comment_id=str(comment['id']);label=f'{issue_id}-c{comment_id}'
+            comment_id=str(comment['id']);label=normalize_history_entry_id(f'{issue_id}-c{comment_id}')
             moment=parse_moment(comment.get('created_at'),f'{label} created_at')
             found.append((moment,issue_id,comment_order(comment_id),{'entry_id':label,'kind':COMMENT_KIND,'issue_id':issue_id,'issue_title':row.get('title') or '','author':comment.get('author') or 'unknown','timestamp':utc_text(moment),'body':comment.get('text') or ''}))
     found.sort(key=lambda item:item[:3])
