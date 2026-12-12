@@ -5,12 +5,13 @@
 //   max 6 in flight); NEVER calls GET /v1/accounts.
 // Roles are never changed here: the Projects column links to each project's People section (#/p/{pid}/people).
 // "New person" (superuser only) lives here, and its optional "Add to project" calls setProjectMember (one-route rule (a)).
-import { h } from '../dom.js';
-import { pageHead, empty, field, setFieldError, formValues, act, errorState, loading } from '../ui.js';
+import { h, toast } from '../dom.js';
+import { pageHead, empty, field, setFieldError, formValues, act, errorState, loading, describe } from '../ui.js';
 import { isOwner, ROLE_NAMES, setProjectMember } from './project.js';
 
 export const MAX_PEOPLE_PROJECTS = 50;
 export const MAX_CONCURRENT_MEMBER_READS = 6;
+export const MEMBER_READ_TIMEOUT_MS = 15000;
 export const PEOPLE_FILTER_KEYS = ['project', 'role', 'active', 'q'];
 
 const ALL = 'all';
@@ -102,19 +103,134 @@ export function countLine(rows, f, { projectName = (pid) => pid } = {}) {
   return text;
 }
 
-async function runBounded(items, limit, worker) {
-  const results = new Array(items.length);
-  let cursor = 0;
-  const count = Math.min(limit, items.length);
-  async function next() {
-    while (cursor < items.length) {
-      const index = cursor;
-      cursor += 1;
-      results[index] = await worker(items[index], index);
+const apiPools = new WeakMap();
+
+function createMemberPool() {
+  let inFlight = 0;
+  let activeController = null;
+  const queue = [];
+
+  const drain = () => {
+    while (inFlight < MAX_CONCURRENT_MEMBER_READS && queue.length) {
+      const job = queue.shift();
+      if (job.isCancelled()) {
+        job.resolve(null);
+        continue;
+      }
+      inFlight += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        inFlight -= 1;
+        drain();
+      };
+      Promise.resolve().then(() => job.run(release)).then(job.resolve, job.reject);
     }
+  };
+
+  return {
+    replaceController(next) {
+      if (activeController && activeController !== next && !activeController.signal.aborted) {
+        try { activeController.abort(); } catch { /* ignore */ }
+      }
+      activeController = next;
+    },
+    clearController(ctrl) {
+      if (activeController === ctrl) activeController = null;
+    },
+    schedule(isCancelled, run) {
+      return new Promise((resolve, reject) => {
+        if (isCancelled()) { resolve(null); return; }
+        queue.push({ isCancelled, run, resolve, reject });
+        drain();
+      });
+    },
+  };
+}
+
+function getMemberPool(api) {
+  if (!api || typeof api !== 'object') return createMemberPool();
+  let pool = apiPools.get(api);
+  if (!pool) {
+    pool = createMemberPool();
+    apiPools.set(api, pool);
   }
-  await Promise.all(Array.from({ length: count }, next));
-  return results;
+  return pool;
+}
+
+function readMembersWithDeadline(ctx, pid, timeoutMs, loadSignal, releaseSlot) {
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  let settled = false;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  return new Promise((resolve, reject) => {
+    const onLoadAbort = () => {
+      clearTimer();
+      if (ctrl && !ctrl.signal.aborted) {
+        try { ctrl.abort(); } catch { /* ignore */ }
+      }
+      if (!settled) {
+        settled = true;
+        const err = new Error('Member read superseded');
+        err.name = 'AbortError';
+        err.superseded = true;
+        reject(err);
+      }
+    };
+
+    if (loadSignal) {
+      if (loadSignal.aborted) {
+        onLoadAbort();
+        releaseSlot();
+        return;
+      }
+      loadSignal.addEventListener('abort', onLoadAbort, { once: true });
+    }
+
+    const detach = () => {
+      clearTimer();
+      if (loadSignal) loadSignal.removeEventListener('abort', onLoadAbort);
+    };
+
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        detach();
+        if (ctrl && !ctrl.signal.aborted) {
+          try { ctrl.abort(); } catch { /* ignore */ }
+        }
+        releaseSlot();
+        const err = new Error('Member read timed out');
+        err.name = 'TimeoutError';
+        reject(err);
+      }, timeoutMs);
+    }
+
+    Promise.resolve()
+      .then(() => ctx.api.members(pid, ctrl ? { signal: ctrl.signal } : undefined))
+      .then((data) => {
+        releaseSlot();
+        if (settled) return;
+        settled = true;
+        detach();
+        resolve(data);
+      }, (err) => {
+        releaseSlot();
+        if (settled) return;
+        settled = true;
+        detach();
+        reject(err);
+      });
+  });
 }
 
 function mergePeople({ accounts, memberResults }) {
@@ -165,8 +281,38 @@ function mergePeople({ accounts, memberResults }) {
 }
 
 export async function list(ctx) {
-  const su = Boolean(ctx.me && ctx.me.superuser);
+  const initialMe = ctx.me || null;
+  const viewerId = initialMe && initialMe.id ? initialMe.id : null;
+  const su = Boolean(initialMe && initialMe.superuser);
   const view = typeof ctx.currentView === 'function' ? ctx.currentView() : null;
+  const isCurrent = () => {
+    if (view !== null && typeof ctx.currentView === 'function' && ctx.currentView() !== view) return false;
+    if (initialMe) {
+      if (!ctx.me) return false;
+      if (viewerId !== null && ctx.me.id !== viewerId) return false;
+      if (Boolean(ctx.me.superuser) !== su) return false;
+    }
+    return true;
+  };
+  const pool = getMemberPool(ctx.api);
+  const timeoutMs = (ctx.options && typeof ctx.options.memberReadTimeoutMs === 'number')
+    ? ctx.options.memberReadTimeoutMs
+    : MEMBER_READ_TIMEOUT_MS;
+  let loadSeq = 0;
+  let currentController = null;
+  const abortCurrentLoad = () => {
+    loadSeq += 1;
+    if (currentController) {
+      const ctrl = currentController;
+      currentController = null;
+      if (!ctrl.signal.aborted) {
+        try { ctrl.abort(); } catch { /* ignore */ }
+      }
+      pool.clearController(ctrl);
+    }
+  };
+  if (typeof ctx.onLeave === 'function') ctx.onLeave(abortCurrentLoad);
+
   const remembered = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;
   const projects = Array.isArray(ctx.projects) ? ctx.projects : [];
   const projectById = (pid) => projects.find((p) => p.id === pid) || null;
@@ -175,6 +321,9 @@ export async function list(ctx) {
   let f = readPeopleFilters(ctx.query, { remembered, held: projects.map((p) => p.id) });
   let state = {
     loaded: false,
+    accountsLoaded: !su,
+    completedCount: 0,
+    pendingProjectIds: new Set(),
     error: null,
     people: [],
     truncated: false,
@@ -271,6 +420,11 @@ export async function list(ctx) {
       nodes.push(h('div', { class: 'banner warn', role: 'status', 'data-people-failed': 'true' },
         `Could not load members for: ${state.failedProjects.join(', ')}. People from other projects are shown below.`));
     }
+    if (!state.loaded && state.pendingProjectIds.size > 0 && (state.completedCount > 0 || state.accountsLoaded)) {
+      const remaining = state.pendingProjectIds.size;
+      nodes.push(h('div', { class: 'banner info', role: 'status', 'data-people-loading': 'true' },
+        `Still reading ${remaining} more ${remaining === 1 ? 'project' : 'projects'}…`));
+    }
     noticesHost.replaceChildren(...nodes);
   }
 
@@ -291,25 +445,37 @@ export async function list(ctx) {
   }
 
   function draw() {
+    if (!isCurrent()) return;
     renderShowing();
     renderNotices();
-    if (!state.loaded) return;
     if (state.error) {
       countHost.replaceChildren();
       tableHost.removeAttribute('aria-busy');
       tableHost.replaceChildren(h('div', { class: 'panel-body' }, errorState(state.error, load)));
       return;
     }
+    const targetPending = f.project !== ALL && state.pendingProjectIds.has(f.project);
+    const hasPartialData = state.loaded || state.completedCount > 0 || (su && state.accountsLoaded);
+    if (targetPending || !hasPartialData) {
+      countHost.replaceChildren();
+      tableHost.setAttribute('aria-busy', 'true');
+      tableHost.replaceChildren(h('div', { class: 'panel-body' }, loading('Loading people…')));
+      return;
+    }
     const rows = filterPeople(state.people, f);
     countHost.replaceChildren(h('p', { class: 'small muted', 'data-people-count': '' }, countLine(rows, f, { projectName })));
-    tableHost.removeAttribute('aria-busy');
+    if (state.loaded) tableHost.removeAttribute('aria-busy');
+    else tableHost.setAttribute('aria-busy', 'true');
     if (!rows.length) {
       tableHost.replaceChildren(h('div', { class: 'panel-body' }, empty('No matching people', 'Adjust the filters or choose show all projects.')));
       return;
     }
+    const tableProps = state.loaded
+      ? { class: 'stack-narrow', 'data-people-table': '' }
+      : { class: 'stack-narrow', 'data-people-table-partial': '' };
     tableHost.replaceChildren(
       h('div', { class: 'table-wrap' },
-        h('table', { class: 'stack-narrow', 'data-people-table': '' },
+        h('table', tableProps,
           h('thead', null,
             h('tr', null,
               h('th', { scope: 'col' }, 'Name'),
@@ -325,33 +491,105 @@ export async function list(ctx) {
   }
 
   async function load() {
+    if (!isCurrent()) return;
+    abortCurrentLoad();
+    const myLoad = ++loadSeq;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    currentController = ctrl;
+    pool.replaceController(ctrl);
+    const isLoadCurrent = () => isCurrent() && loadSeq === myLoad;
+
     const { selected, truncated, totalProjects } = selectProjectsForPeople(projects, f.project);
+    const pendingProjectIds = new Set(selected.map((p) => p.id));
     let accounts = [];
+    const memberResults = new Array(selected.length);
+    const pagedProjects = [];
+    const failedProjects = [];
+    let completedCount = 0;
+
+    state = {
+      loaded: !su && selected.length === 0,
+      accountsLoaded: !su,
+      completedCount: 0,
+      pendingProjectIds,
+      error: null,
+      people: [],
+      truncated,
+      totalProjects,
+      pagedProjects,
+      failedProjects,
+    };
+
+    const publish = () => {
+      if (!isLoadCurrent()) return;
+      const people = mergePeople({ accounts, memberResults: memberResults.filter(Boolean) });
+      state = {
+        loaded: state.accountsLoaded && pendingProjectIds.size === 0,
+        accountsLoaded: state.accountsLoaded,
+        completedCount,
+        pendingProjectIds,
+        error: null,
+        people,
+        truncated,
+        totalProjects,
+        pagedProjects: pagedProjects.slice(),
+        failedProjects: failedProjects.slice(),
+      };
+      draw();
+    };
+
     if (su) {
       try {
         const answer = await ctx.api.accounts();
+        if (!isLoadCurrent()) return;
         accounts = (answer && Array.isArray(answer.items)) ? answer.items : [];
+        state.accountsLoaded = true;
+        publish();
       } catch (error) {
-        state = { loaded: true, error, people: [], truncated, totalProjects, pagedProjects: [], failedProjects: [] };
+        if (!isLoadCurrent()) return;
+        state = {
+          loaded: true,
+          accountsLoaded: false,
+          completedCount: 0,
+          pendingProjectIds: new Set(),
+          error,
+          people: [],
+          truncated,
+          totalProjects,
+          pagedProjects: [],
+          failedProjects: [],
+        };
         draw();
         return;
       }
+    } else if (selected.length === 0) {
+      publish();
+      return;
     }
-    const pagedProjects = [];
-    const failedProjects = [];
-    const memberResults = await runBounded(selected, MAX_CONCURRENT_MEMBER_READS, async (proj) => {
-      try {
-        const data = await ctx.api.members(proj.id);
-        if (data && data.next_cursor) pagedProjects.push(proj.name || proj.id);
-        return { project: proj, items: (data && Array.isArray(data.items)) ? data.items : [], failed: false };
-      } catch {
-        failedProjects.push(proj.name || proj.id);
-        return { project: proj, items: [], failed: true };
+
+    await Promise.all(selected.map((proj, index) => pool.schedule(() => !isLoadCurrent(), async (releaseSlot) => {
+      if (!isLoadCurrent()) {
+        releaseSlot();
+        return;
       }
-    });
-    const people = mergePeople({ accounts, memberResults });
-    state = { loaded: true, error: null, people, truncated, totalProjects, pagedProjects, failedProjects };
-    draw();
+      try {
+        const data = await readMembersWithDeadline(ctx, proj.id, timeoutMs, ctrl ? ctrl.signal : null, releaseSlot);
+        if (!isLoadCurrent()) return;
+        if (data && data.next_cursor) pagedProjects.push(proj.name || proj.id);
+        memberResults[index] = { project: proj, items: (data && Array.isArray(data.items)) ? data.items : [], failed: false };
+      } catch (err) {
+        if (!isLoadCurrent() || (err && err.superseded)) return;
+        failedProjects.push(proj.name || proj.id);
+        memberResults[index] = { project: proj, items: [], failed: true };
+      }
+      pendingProjectIds.delete(proj.id);
+      completedCount += 1;
+      publish();
+    })));
+    if (currentController === ctrl) {
+      currentController = null;
+      pool.clearController(ctrl);
+    }
   }
 
   // Superuser-only "New person" panel (moved from People & access, §3.1 / GO condition 4).
@@ -384,6 +622,7 @@ export async function list(ctx) {
 
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
+      if (!isCurrent()) return;
       const v = formValues(form);
       const username = (v['u-username'] || '').trim().toLowerCase();
       if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(username)) {
@@ -393,20 +632,24 @@ export async function list(ctx) {
       const displayName = (v['u-name'] || '').trim() || username;
       const submitBtn = form.querySelector('button[type=submit]') || form.querySelector('button');
       const created = await act(submitBtn, () => ctx.api.createAccount(username, displayName), {
-        success: 'Account created',
         onError: (e) => {
+          if (!isCurrent()) return true;
           if (e.status === 409 || e.status === 422) { setFieldError(form, 'u-username', e.message); return true; }
           return false;
         },
       }).catch(() => null);
-      if (!created) return;
+      if (!created || !isCurrent()) return;
+      toast('Account created');
       const chosenProject = projSel ? projSel.value : '';
       const chosenRole = roleSel ? roleSel.value : 'contributor';
       if (chosenProject && created.id) {
-        await act(submitBtn, () => setProjectMember(ctx, chosenProject, created.id, chosenRole), {
-          success: `${created.display_name || username} added to ${projectName(chosenProject)} as ${chosenRole}`,
+        const added = await act(submitBtn, () => setProjectMember(ctx, chosenProject, created.id, chosenRole), {
+          onError: () => (!isCurrent()),
         }).catch(() => null);
+        if (!isCurrent()) return;
+        if (added) toast(`${created.display_name || username} added to ${projectName(chosenProject)} as ${chosenRole}`);
       }
+      if (!isCurrent()) return;
       if (typeof form.reset === 'function') form.reset();
       if (projSel && roleSel) { projSel.value = ''; roleSel.disabled = true; }
       load();
