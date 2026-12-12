@@ -6589,6 +6589,12 @@ class EndpointBackend:
                               'contribution_id': row.get('contribution_id'),
                               'pending_review_items': row.get('pending_review_items')},
                              **self._attention_fields(row))
+            # r3 (M1d): the move fields _queue_item_from_row keeps, so move_decision reads the same row facts.
+            if isinstance(row.get('claimable'), bool):
+                converted['claimable'] = row['claimable']
+            for field in ('next_actor_id', 'due_at', 'move_source', 'move_needs_triage', 'plan_answer_pending'):
+                if field in row:
+                    converted[field] = row[field]
             if actor_holds(row.get('owner'), actor):
                 own.append(converted)
             elif row.get('review_request') is True:
@@ -12660,10 +12666,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                     else:
                         owner = self._held_read(budget, owner_rows, project_id, actor)
                         self._worker_budget_check(budget)
-                        if recover and not owner.get('complete'):
+                        # r3 (M1b): a truncated owner read cannot rule out a named review or an own move.
+                        if not owner.get('complete'):
                             raise self._worker_hold_unavailable('This project read was incomplete')
                         named = {row.get('id') for row in owner.get('named') or [] if isinstance(row, dict)}
                         if recover:
+                            if project_id in coordinable:
+                                # r3 (M1c): a plan answer this coordinator owes on a task it does not hold is a
+                                # move no owner read lists; past the snapshot's bound it is unknown.
+                                raise self._worker_hold_unavailable('Part of a project could not be read')
+                            # Not coordinating here, the agent's moves are its own rows and its named reviews
+                            # (move_decision), both complete in the owner read, so they stand for the project.
                             partial = True
                             tasks = [row for row in (owner.get('own') or []) + (owner.get('named') or [])
                                      if isinstance(row, dict)]
@@ -12727,10 +12740,18 @@ class ApiHandler(BaseHTTPRequestHandler):
         view = waiting.worker_view(rows, claiming=claiming, empty_message=empty_message)
         if since is not None:
             view['changed'] = since != view['fingerprint']
-        if partial and not view.get('changed'):
+        notes = None
+        if partial:
             # r2 (R11): rows past a snapshot's bound other than the owner's and named ones are unknown; only an
-            # established change may answer.
-            raise self._worker_hold_unavailable('Part of a project could not be read')
+            # established change may answer. r3 (M1a): judged on the answer's final fingerprint, notes folded in,
+            # on a copy, so the answer's own fields keep their order.
+            self._worker_budget_check(budget)
+            notes = self._held_read(budget, self._notes_waking, ctx.principal, projects=self._wait_notes())
+            final = dict(view)
+            self._fold_notes(final, notes, since)
+            if not final.get('changed'):
+                raise self._worker_hold_unavailable('Part of a project could not be read')
+        self._worker_budget_check(budget)       # r3 (N2): before any wake-log I/O
         # kittrial-5bb.397: one bounded host log per project, written only for the actor
         # this credential resolves to. Any error is a warning on the answer, never a
         # failed wait; no tracker record is written.  It runs on every poll, exactly as
@@ -12751,9 +12772,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 project_rows))
         if warnings:
             view['warnings'] = warnings
-        self._worker_budget_check(budget)
-        self._fold_notes(view, self._held_read(budget, self._notes_waking, ctx.principal,
-                                               projects=self._wait_notes()), since)
+        if notes is None:
+            self._worker_budget_check(budget)
+            notes = self._held_read(budget, self._notes_waking, ctx.principal, projects=self._wait_notes())
+        self._fold_notes(view, notes, since)
         self._fold_owner_replies(view, ctx.principal, since)
         # r2 (R4): the budget covers the whole pass, its last read included, before it can be accepted.
         self._worker_budget_check(budget)
@@ -12814,19 +12836,27 @@ class ApiHandler(BaseHTTPRequestHandler):
         raise busy()
 
     def _worker_rebuild(self, ctx, agent, scope, prior_wait):
-        """One pass of a worker hold under the fresh scope: the same budget and coverage rules, the same wait block."""
+        """One pass of a worker hold under the fresh scope: the same budget and coverage rules, the same wait block.
+
+        r3 (M3): an answer that held nothing (no eligible project at the time) is still a hold's answer: if the fresh
+        scope has a project, it is answered as one held pass with a full wait block, never as a plain poll."""
         self._wait_scope_at_read = scope
-        self._wait_held = None
         actor = agent.get('actor') or agent.get('id')
         since = ctx.query.get('since')
         if not self._worker_entitled(agent):
             return self._worker_pass(ctx, agent, actor, since)
         status, view = self._worker_pass(ctx, agent, actor, since,
                                          budget=time.monotonic() + self.WORKER_READ_BUDGET)
-        view['wait'] = dict(prior_wait or {}, timed_out=not view.get('changed'))
+        wait = dict(prior_wait) if isinstance(prior_wait, dict) else self._worker_wait_block(
+            getattr(self, '_wait_hold_began', None) or time.monotonic())
+        view['wait'] = dict(wait, timed_out=not view.get('changed'))
         view['manual_cadence'] = self.WORKER_HOLD_CADENCE
-        self._wait_held = 'worker'
         return status, view
+
+    def _worker_wait_block(self, began):
+        return {'blocked': True, 'timed_out': True, 'seconds': round(time.monotonic() - began, 1),
+                'deadline_kind': 'soft', 'scan_floor_seconds': self.WAIT_INTERVAL,
+                'read_budget_seconds': int(self.WORKER_READ_BUDGET)}
 
     def _agent_coordinator_wait(self, ctx, agent):
         """Live project grants bound this read, never the service's host identity."""
@@ -12963,6 +12993,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         with that refusal; losing the last eligible project ends it with the ordinary empty answer) and clears the
         request's read memos. Nothing but the slot and the connection is held while it sleeps. The slot is released
         on every exit."""
+        # r3 (M3): every answer from here on is this hold's, so final validation rebuilds it as a held pass.
+        self._wait_held = 'worker'
+        self._wait_hold_began = time.monotonic()
         if not self._worker_entitled(agent):
             return self._worker_pass(ctx, agent, actor, since)
         key = ctx.principal.credential_id
@@ -12984,6 +13017,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     break
                 if time.monotonic() + cost > deadline:       # the actual clock, after the sleep
                     break
+                completion, scope_read = self._wait_completion, self._wait_scope_at_read
                 self._wait_completion = None
                 self.service.begin_request_clock()
                 agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
@@ -12993,16 +13027,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._agent_own_cache = {}
                 if not self._worker_entitled(agent):
                     return self._worker_pass(ctx, agent, actor, since)
+                if time.monotonic() + cost > deadline:
+                    # r3 (S1): the renewed decision itself ran into the deadline, so no scan starts. The answer is
+                    # the last pass's, under the scope it was read with; final validation rebuilds it if that
+                    # scope has changed since.
+                    self._wait_completion, self._wait_scope_at_read = completion, scope_read
+                    break
                 scan_began = time.monotonic()
                 status, view = self._worker_pass(ctx, agent, actor, since,
                                                  budget=scan_began + self.WORKER_READ_BUDGET)
                 cost = max(cost, time.monotonic() - scan_began)
-            view['wait'] = {'blocked': True, 'timed_out': not view.get('changed'),
-                            'seconds': round(time.monotonic() - began, 1), 'deadline_kind': 'soft',
-                            'scan_floor_seconds': self.WAIT_INTERVAL,
-                            'read_budget_seconds': int(self.WORKER_READ_BUDGET)}
+            view['wait'] = dict(self._worker_wait_block(began), timed_out=not view.get('changed'))
             view['manual_cadence'] = self.WORKER_HOLD_CADENCE
-            self._wait_held = 'worker'
             return status, view
         finally:
             self._wait_slots.release(key)
@@ -14527,6 +14563,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # kittrial-5bb.207 r2 (R5): on the opt-in hold a failed guidance read is unresolved coverage.
                 raise self._worker_hold_unavailable('The guidance read failed') from None
             return None
+        if strict and isinstance(block, dict) and block.get('unreadable'):
+            # r3 (M2): the guidance reader reports a store it could not read instead of raising (brief_block).
+            # An unbound block is a read that succeeded (the operator withheld the text) and is not refused here.
+            raise self._worker_hold_unavailable('The guidance read failed')
         item = block.get('item') if isinstance(block, dict) else None
         return item if isinstance(item, dict) else None
 
