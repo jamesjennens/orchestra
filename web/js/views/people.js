@@ -620,6 +620,94 @@ export async function list(ctx) {
       projSel.addEventListener('change', syncRoleDisabled);
     }
 
+    const createOutcomeHost = h('div', { 'data-new-person-outcome': '' });
+
+    function renderMembershipRefusal({ createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName, reason }) {
+      createOutcomeHost.replaceChildren(
+        h('div', { class: 'banner crit', role: 'alert', 'data-membership-outcome': 'refused' },
+          h('p', null,
+            `Account created for ${createdLabel} (${createdUsername}), but adding them to ${chosenProjectName} as ${chosenRole} failed: ${reason}`),
+          h('div', { class: 'actions' },
+            h('a', { class: 'btn', href: ctx.href(`/p/${chosenProject}/people`) }, `Open ${chosenProjectName}’s People page`),
+            h('button', { type: 'button', class: 'ghost', onclick: () => createOutcomeHost.replaceChildren() }, 'Dismiss'))));
+    }
+
+    function renderMembershipUncertain({ created, createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName, note = null }) {
+      const noteEl = note ? h('p', { class: 'small' }, note) : null;
+      const retryBtn = h('button', { type: 'button', class: 'primary', 'data-action': 'retry-membership' }, `Retry adding to ${chosenProjectName}`);
+      const checkBtn = h('button', { type: 'button', 'data-action': 'check-membership' }, 'Check membership');
+      retryBtn.addEventListener('click', async () => {
+        if (!isCurrent()) return;
+        const outcome = await attemptMembership({ created, createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName, button: retryBtn });
+        if (!isCurrent()) return;
+        if (outcome && outcome.ok) load();
+      });
+      checkBtn.addEventListener('click', async () => {
+        if (!isCurrent()) return;
+        checkBtn.disabled = true;
+        try {
+          const data = await ctx.api.members(chosenProject);
+          if (!isCurrent()) return;
+          const items = (data && Array.isArray(data.items)) ? data.items : [];
+          const found = items.find((m) => m && m.user_id === created.id);
+          if (found) {
+            createOutcomeHost.replaceChildren(
+              h('div', { class: 'banner info', role: 'status', 'data-membership-outcome': 'confirmed' },
+                `Confirmed: ${createdLabel} (${createdUsername}) is a member of ${chosenProjectName} (${found.role}).`));
+            load();
+            return;
+          }
+          const detail = data && data.next_cursor
+            ? `${createdLabel} was not on the first page of ${chosenProjectName}. Open the project’s People page or retry adding them.`
+            : `${createdLabel} is not yet listed in ${chosenProjectName}. You can retry adding them without re-creating the account.`;
+          renderMembershipUncertain({ created, createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName, note: detail });
+        } catch {
+          if (!isCurrent()) return;
+          renderMembershipUncertain({
+            created, createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName,
+            note: `Could not read ${chosenProjectName} right now. Try checking again or retry adding them.`,
+          });
+        } finally {
+          checkBtn.disabled = false;
+        }
+      });
+      createOutcomeHost.replaceChildren(
+        h('div', { class: 'banner crit', role: 'alert', 'data-membership-outcome': 'uncertain' },
+          h('p', null,
+            `Account created for ${createdLabel} (${createdUsername}), but the server could not confirm whether adding them to ${chosenProjectName} as ${chosenRole} succeeded. Do not create the account again; check or retry this membership below.`),
+          noteEl,
+          h('div', { class: 'actions' },
+            retryBtn,
+            checkBtn,
+            h('a', { class: 'btn', href: ctx.href(`/p/${chosenProject}/people`) }, `Open ${chosenProjectName}’s People page`),
+            h('button', { type: 'button', class: 'ghost', onclick: () => createOutcomeHost.replaceChildren() }, 'Dismiss'))));
+    }
+
+    async function attemptMembership({ created, createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName, button }) {
+      if (button) button.disabled = true;
+      try {
+        await (() => setProjectMember(ctx, chosenProject, created.id, chosenRole))();
+        if (!isCurrent()) return { ok: false, stale: true };
+        createOutcomeHost.replaceChildren();
+        toast(`${createdLabel} added to ${chosenProjectName} as ${chosenRole}`);
+        return { ok: true };
+      } catch (error) {
+        if (!isCurrent()) return { ok: false, stale: true };
+        const uncertain = Boolean(error && (error.uncertain || error.status === 0 || error.status >= 500 || error.name === 'TimeoutError'));
+        if (uncertain) {
+          renderMembershipUncertain({ created, createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName });
+        } else {
+          renderMembershipRefusal({
+            createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName,
+            reason: describe(error),
+          });
+        }
+        return { ok: false, uncertain };
+      } finally {
+        if (button) button.disabled = false;
+      }
+    }
+
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (!isCurrent()) return;
@@ -630,6 +718,11 @@ export async function list(ctx) {
       }
       setFieldError(form, 'u-username', '');
       const displayName = (v['u-name'] || '').trim() || username;
+      // F01: capture project and role at submission time before awaiting account creation.
+      const chosenProject = projSel ? projSel.value : '';
+      const chosenRole = roleSel ? (roleSel.value || 'contributor') : 'contributor';
+      const chosenProjectName = chosenProject ? projectName(chosenProject) : '';
+      createOutcomeHost.replaceChildren();
       const submitBtn = form.querySelector('button[type=submit]') || form.querySelector('button');
       const created = await act(submitBtn, () => ctx.api.createAccount(username, displayName), {
         onError: (e) => {
@@ -640,24 +733,20 @@ export async function list(ctx) {
       }).catch(() => null);
       if (!created || !isCurrent()) return;
       toast('Account created');
-      const chosenProject = projSel ? projSel.value : '';
-      const chosenRole = roleSel ? roleSel.value : 'contributor';
-      if (chosenProject && created.id) {
-        const added = await act(submitBtn, () => setProjectMember(ctx, chosenProject, created.id, chosenRole), {
-          onError: () => (!isCurrent()),
-        }).catch(() => null);
-        if (!isCurrent()) return;
-        if (added) toast(`${created.display_name || username} added to ${projectName(chosenProject)} as ${chosenRole}`);
-      }
-      if (!isCurrent()) return;
       if (typeof form.reset === 'function') form.reset();
       if (projSel && roleSel) { projSel.value = ''; roleSel.disabled = true; }
+      const createdLabel = created.display_name || displayName || username;
+      const createdUsername = created.username || username;
+      if (chosenProject && created.id) {
+        await attemptMembership({ created, createdLabel, createdUsername, chosenProject, chosenRole, chosenProjectName, button: submitBtn });
+        if (!isCurrent()) return;
+      }
       load();
     });
 
     newPersonPanel = h('section', { class: 'panel', 'data-panel': 'new-person' },
       h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'New person')),
-      h('div', { class: 'panel-body' }, form));
+      h('div', { class: 'panel-body' }, form, createOutcomeHost));
   }
 
   buildFilters();
