@@ -1729,7 +1729,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
-            attention_now=None,dispatch_context=None):
+            attention_now=None,dispatch_context=None,reconcile_only=False):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1878,26 +1878,25 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                     idx += 1
                 else:
                     raise ValueError('Unknown work board argument: ' + tok)
+            import dispatch_authority
             dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
-            eff_board_scope = dctx.get('board_scope') or lanes_scope
+            area_store = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
+            board_decision = dispatch_authority.decision_from_dispatch_context(
+                dctx, actor=actor, area_project=path.name, area_store=area_store,
+                operators=operators, owners=owners,
+            )
+            eff_board_scope = dctx.get('board_scope') or board_decision.board_read_scope or lanes_scope
             lanes_payload = lanes_read(rows, actor, read_registry(path), lanes_args, operators=operators,
                                        journal=path, scope=eff_board_scope, comment_authority=comment_authority,
                                        project=path.name, authority_state=authority_state)
-            area_store = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
-            r3_b = dctx.get('r3_state')
-            prog_store = dctx.get('program_store') if r3_b == 'LIVE' else None
+            prog_store = dctx.get('program_store') if board_decision.r3_state == 'LIVE' else None
             readable_area_stores = dctx.get('readable_area_stores')
             return dispatch_board.read_board(
                 area_store, program_store=prog_store, lanes_payload=lanes_payload,
                 project_id=path.name, scope=eff_board_scope, actor=actor,
                 lane_filter=lane_filter, area_filter=area_filter,
                 readable_area_stores=readable_area_stores,
-                r3_state=r3_b,
-                linked_program=dctx.get('program'),
-                authority_state=dctx.get('authority_state') or authority_state,
-                operators=operators,
-                web_operators=dctx.get('web_operators'),
-                owners=dctx.get('owners') or (owners() if callable(owners) else owners),
+                decision=board_decision,
             )
         return queue(rows,actor,args,path/'.handoff-requests', operators=operators, journal=path,
                      reference_attention=True, verifiers=verifiers,
@@ -2019,32 +2018,25 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                     dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
                     d_area = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
                     d_prog = dctx.get('program_store')
-                    caller_princ = dispatch_authority.principal_from_dispatch_context(dctx, actor=actor)
+                    rec_decision = dispatch_authority.decision_from_dispatch_context(
+                        dctx, actor=actor, area_project=d_area.project_id, area_store=d_area,
+                        operators=operators, owners=dctx.get('owners') or owners_map,
+                    )
                     dispatch_pairing.check_pairing(
                         stage='recommend',
                         project=d_area.project_id,
                         task_id=task,
                         area_board=d_area.read_raw(),
                         program_board=(d_prog.read_raw() if d_prog is not None else dctx.get('unlink_program_board')),
-                        link_state=dctx.get('link_state'),
-                        link_accepted_at=dctx.get('link_accepted_at'),
-                        linked_program=dctx.get('program') or (d_prog.project_id if d_prog is not None else None),
-                        program_ref_count=dctx.get('program_ref_count'),
-                        program_ever=bool(dctx.get('program_ever')),
                         native_labels=dispatch_pairing.extract_native_labels(issue_row),
                         contribution_id=cleaned_payload['contribution'],
                         commit=cleaned_payload['commit'],
                         reviewer_actor=actor,
                         builder_actor=contrib.get('author'),
-                        caller_principal=caller_princ,
                         override_decision_id=cleaned_payload.get('override_decision_id'),
                         operation_id=cleaned_payload.get('operation_id'),
-                        caller_is_pm=bool(dctx.get('is_pm')),
                         decision_loader=dctx.get('decision_loader'),
-                        authority_state=dctx.get('authority_state'),
-                        operators=operators,
-                        web_operators=dctx.get('web_operators'),
-                        owners=dctx.get('owners') or owners_map,
+                        decision=rec_decision,
                     )
                     valid_ids=review_standards.collect_valid_item_ids_for_contribution(
                         issue_row,contrib['comment_id'],cleaned_payload)
@@ -2075,15 +2067,21 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 std_store.commit_recommendation(cleaned_payload['operation_id'],rec_res['comment_id'],committed_rec)
         return rec_res
 
+    if reconcile_only and op!='contribute':
+        return None
+
     if op=='contribute':
-        if reg_status=='active':
+        if not reconcile_only and reg_status=='active':
             review_standards.validate_declared_tool_model(
                 std_extracted.get('declared_tool'),std_extracted.get('declared_model'))
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority, dispatch_context=dispatch_context)
+                      move_coordinator=comment_authority, dispatch_context=dispatch_context,
+                      **({'reconcile_only': True} if reconcile_only else {}))
+        if reconcile_only and result is None:
+            return None
         if reg_status=='active' and result.get('comment_id'):
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
@@ -2148,11 +2146,17 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         already_landed=(review_standards._is_valid_identity(op_id)
                         and review_standards.has_approve_operation_id(issue_row,cleaned_payload.get('contribution'),op_id))
         staged_signoff=None
+        dctx_app = dispatch_context if isinstance(dispatch_context, dict) else {}
+        import dispatch_board as _db_app
+        d_area_app = dctx_app.get('area_store') or _db_app.HostDispatchStore(path, path.name)
+        approve_decision = dispatch_authority.decision_from_dispatch_context(
+            dctx_app, actor=actor, area_project=d_area_app.project_id, area_store=d_area_app,
+            operators=operators, owners=dctx_app.get('owners') or owners_map,
+        )
         if (not already_landed
                 and not (coordinator_writes and not verified_web_authority
-                         and not dispatch_authority.approve_operator_allowed(
-                             actor, dispatch_context=dispatch_context, operators=operators,
-                             owners=owners, target_project=path.name,
+                         and not approve_decision.approve_operator_allowed(
+                             actor, owners=owners,
                              allow_unscoped_host=(dispatch_context is None)))
                 and review_standards._is_valid_identity(op_id)
                 and not rstate.get('pending_requests')
@@ -2165,58 +2169,33 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                          and git_observation.get('contribution_id') in (None,contrib['comment_id'])
                          and git_observation.get('commit') in (None,ccommit) else None)
             from review_recommendations import pairing_projection
-            # kittrial-5bb.687.1 S1 (S7 / R5-01 / R8 / C06): run vendor-pairing BEFORE evaluate_approval_signoff / stage_signoff
-            # using the ONE shared recommendation projection (carries author_verified and author_party) for BOTH pairing AND standards!
-            import dispatch_board
+            # kittrial-5bb.687.1 S1 (S7 / R5-01 / R8 / C06 / D10): run vendor-pairing BEFORE evaluate_approval_signoff / stage_signoff
+            # using the ONE shared recommendation projection (carries verified author_verified and author_party) for BOTH pairing AND standards!
             import dispatch_pairing
-            dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
-            d_area = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
-            d_prog = dctx.get('program_store')
+            d_prog = dctx_app.get('program_store')
             pairing_recs = pairing_projection(issue_row, rstate)
-            approver_princ = dispatch_authority.principal_from_dispatch_context(dctx, actor=actor)
             pr_pre = dispatch_pairing.check_pairing(
                 stage='approve',
-                project=d_area.project_id,
+                project=d_area_app.project_id,
                 task_id=task,
-                area_board=d_area.read_raw(),
-                program_board=(d_prog.read_raw() if d_prog is not None else dctx.get('unlink_program_board')),
-                link_state=dctx.get('link_state'),
-                link_accepted_at=dctx.get('link_accepted_at'),
-                linked_program=dctx.get('program') or (d_prog.project_id if d_prog is not None else None),
-                program_ref_count=dctx.get('program_ref_count'),
-                program_ever=bool(dctx.get('program_ever')),
+                area_board=d_area_app.read_raw(),
+                program_board=(d_prog.read_raw() if d_prog is not None else dctx_app.get('unlink_program_board')),
                 native_labels=dispatch_pairing.extract_native_labels(issue_row),
                 contribution_id=contrib.get('comment_id') or cleaned_payload.get('contribution'),
                 commit=contrib.get('commit'),
                 builder_actor=contrib.get('author'),
                 approver_actor=actor,
-                approver_principal=approver_princ,
                 standing_recommendations=pairing_recs,
                 same_party_fn=_same_party_pair,
                 override_decision_id=cleaned_payload.get('override_decision_id'),
                 operation_id=op_id,
-                caller_is_pm=bool(dctx.get('is_pm')),
-                decision_loader=dctx.get('decision_loader'),
-                authority_state=dctx.get('authority_state'),
-                operators=operators,
-                web_operators=dctx.get('web_operators'),
-                owners=dctx.get('owners') or owners_map,
+                decision_loader=dctx_app.get('decision_loader'),
+                decision=approve_decision,
             )
             pairing_active = bool(pr_pre.get('active'))
-            eff_std_owners = dctx.get('owners') or owners_map
-            eff_std_r3 = dctx.get('r3_state')
-            eff_std_prog = dctx.get('program') or (d_prog.project_id if d_prog is not None else None)
             def _std_same_party(left_ref, right_ref):
-                return dispatch_authority.is_same_party(
-                    left_ref, right_ref,
-                    area_project=d_area.project_id,
-                    linked_program=eff_std_prog,
-                    r3_state=eff_std_r3,
-                    authority_state=dctx.get('authority_state'),
-                    operators=operators,
-                    web_operators=dctx.get('web_operators'),
-                    owners=eff_std_owners,
-                    extra_same_party_fn=_same_party_pair,
+                return approve_decision.is_same_party(
+                    left_ref, right_ref, extra_same_party_fn=_same_party_pair,
                 )
             standing_recs=[]
             for p_rec in pairing_recs:
@@ -2225,26 +2204,21 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                     continue
                 if issue_row.get('assignee') and _same_party_pair(r_author,issue_row.get('assignee')):
                     continue
-                # D10 / R8: Compare verified author_party against builder/assignee/approver!
-                r_party = dispatch_authority.resolve_verified_recommendation_party(
-                    p_rec,
-                    area_project=d_area.project_id,
-                    linked_program=eff_std_prog,
-                    r3_state=eff_std_r3,
-                    authority_state=dctx.get('authority_state'),
-                    operators=operators,
-                    web_operators=dctx.get('web_operators'),
-                    owners=eff_std_owners,
-                )
+                # D10 / Q4 / R8: Compare and attach verified author_party on projected recommendation!
+                r_party = approve_decision.resolve_verified_recommendation_party(p_rec)
                 if pairing_active and p_rec.get('author_verified') is True and r_party == dispatch_authority.PARTY_UNKNOWN:
                     continue
+                rec_copy = dict(p_rec)
                 if r_party != dispatch_authority.PARTY_UNKNOWN:
-                    r_party_ser = dispatch_authority.serialize_party(r_party)
+                    r_party_ser = approve_decision.serialize_party(r_party)
                     if contrib.get('author') and _std_same_party(r_party_ser, contrib.get('author')):
                         continue
                     if issue_row.get('assignee') and _std_same_party(r_party_ser, issue_row.get('assignee')):
                         continue
-                standing_recs.append(dict(p_rec))
+                    rec_copy['author_party'] = r_party_ser
+                else:
+                    rec_copy['author_party'] = None
+                standing_recs.append(rec_copy)
             valid_ids=review_standards.collect_valid_item_ids_for_contribution(
                 issue_row,contrib['comment_id'],cleaned_payload)
             staged_signoff=review_standards.evaluate_approval_signoff(

@@ -398,49 +398,34 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
         area_board = area_store.read_raw()
         prog_board = (prog_store.read_raw() if prog_store is not None
                       else dctx.get('unlink_program_board'))
-        caller_princ = dispatch_authority.principal_from_dispatch_context(dctx, actor=actor)
+        rec_decision = dispatch_authority.decision_from_dispatch_context(
+            dctx, actor=actor, area_project=area_store.project_id, area_store=area_store,
+            operators=operators, owners=dctx.get('owners'),
+        )
         pr = dispatch_pairing.check_pairing(
             stage='recommend',
             project=area_store.project_id,
             task_id=task,
             area_board=area_board,
             program_board=prog_board,
-            link_state=dctx.get('link_state'),
-            link_accepted_at=dctx.get('link_accepted_at'),
-            linked_program=dctx.get('program') or (prog_store.project_id if prog_store is not None else None),
-            program_ref_count=dctx.get('program_ref_count'),
-            program_ever=bool(dctx.get('program_ever')),
             native_labels=dispatch_pairing.extract_native_labels(issue),
             contribution_id=payload['contribution'],
             commit=payload['commit'],
             reviewer_actor=actor,
             builder_actor=contribution.get('author'),
-            caller_principal=caller_princ,
             override_decision_id=payload.get('override_decision_id'),
             operation_id=payload.get('operation_id'),
-            caller_is_pm=bool(dctx.get('is_pm')),
             decision_loader=dctx.get('decision_loader'),
-            authority_state=dctx.get('authority_state'),
-            operators=operators,
-            web_operators=dctx.get('web_operators'),
-            owners=dctx.get('owners'),
+            decision=rec_decision,
         )
         if pr.get('active'):
             board_active = True
             rev_lane = pr['reviewer_lane']
-            incoming_verified = dispatch_authority.derive_author_verified(caller_princ, rev_lane)
+            incoming_verified = rec_decision.derive_author_verified(rev_lane)
             to_write['reviewer_lane'] = rev_lane
             to_write['reviewer_vendor'] = pr['reviewer_vendor']
             to_write['author_verified'] = incoming_verified
-            to_write['author_party'] = dispatch_authority.serialize_party(
-                dispatch_authority.derive_party(
-                    caller_princ,
-                    operators=operators,
-                    web_operators=dctx.get('web_operators'),
-                    owners=dctx.get('owners'),
-                    authority_state=dctx.get('authority_state'),
-                )
-            )
+            to_write['author_party'] = rec_decision.serialize_party()
             pairing_override_used = pr.get('override_used')
 
     # One standing recommendation for a contribution from each actor (kittrial-5bb.154),

@@ -6917,12 +6917,12 @@ def inspect_review_git_prelock(
         and actor is not None
     ):
         import dispatch_authority
-        if not dispatch_authority.approve_operator_allowed(
+        std_decision = dispatch_authority.decision_from_dispatch_context(
+            dispatch_context, actor=actor, area_project=name, operators=operators, owners=owners,
+        )
+        if not std_decision.approve_operator_allowed(
             actor,
-            dispatch_context=dispatch_context,
-            operators=operators,
             owners=owners,
-            target_project=name,
             allow_unscoped_host=(dispatch_context is None),
         ):
             return None

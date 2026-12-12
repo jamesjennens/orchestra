@@ -7,7 +7,10 @@ import csv
 import re
 
 from lifecycle import DIMENSIONS, ENABLED, LIVE
-from reserved_comments import _bd_scan, _parse_go_bool, expand_bd_attachments, write_targets
+from reserved_comments import (
+    _bd_scan, _parse_go_bool, bd_label_writes, expand_bd_attachments,
+    parse_pflag_labels, write_targets,
+)
 
 NAMES = frozenset((*DIMENSIONS, 'lifecycle-scope', ENABLED, LIVE))
 ADVICE = 'Use the dedicated lifecycle action (lifecycle.py record); no native write was attempted.'
@@ -31,16 +34,11 @@ def reserved_label(label):
 
 
 def labels(value):
-    # pflag StringSlice uses CSV, including quoted fields and repeated flags.
-    if not isinstance(value, str):
-        refuse('an incomplete label value cannot be checked')
+    # pflag StringSlice uses CSV, including quoted fields and repeated flags (shared with reserved_comments).
     try:
-        parsed = list(csv.reader([value], strict=True))
-    except (csv.Error, TypeError):
-        refuse('an ambiguous label value cannot be checked')
-    if len(parsed) != 1:
-        refuse('an ambiguous label value cannot be checked')
-    return [item.strip() for item in parsed[0]]
+        return parse_pflag_labels(value)
+    except ValueError as err:
+        refuse(str(err))
 
 
 def event_shape(row):
@@ -112,8 +110,12 @@ def guard(args, attachments, read):
     names = {name for name, _ in flags}
     if any(name == '--stdin' and _parse_go_bool(value) is not False for name, value in flags):
         refuse('a stdin description is not available to the guard')
-    for name, value in flags:
-        if name in _LABEL_FLAGS and any(reserved_label(v) for v in labels(value)):
+    try:
+        label_writes = bd_label_writes(args, attachments=attachments, strict_unknown=True)
+    except ValueError:
+        refuse('the write effect cannot be resolved')
+    for _, parsed_labels in label_writes:
+        if any(reserved_label(v) for v in parsed_labels):
             refuse('lifecycle dimension, scope, enabled and live labels require a lifecycle write')
     bodies = [value for name, value in flags if name in ('--description', '--body-file')]
     if '--body-file' in names and len(bodies) != 1:

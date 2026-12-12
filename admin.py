@@ -11562,6 +11562,76 @@ class _OnceFlag(argparse.Action):
                              'last one, silently.'%(option_string or self.dest))
         setattr(namespace,self.dest,values)
 
+def dispatch_reconcile_pending(root,project,*,operation_id,task_id,actor,operators=None,now=None):
+    """Host-only operator repair reconciling a pending security latch (Q2 / D12).
+
+    Verifies:
+    (1) Caller is a listed host operator via dispatch_authority.decide_authority(backend='admin', ...);
+    (2) OperationJournal entry for `operation_id` exists in state 'unknown' or 'committed';
+    (3) `task_id` exists in native `bd` for `project`;
+    (4) Pending key `create-op-<operation_id>` is present on the area dispatch board;
+    then atomically latches `sticky_security[task_id]` and resolves the pending key under the project lock.
+    """
+    import dispatch_authority
+    import dispatch_board
+    import endpoint
+    import export_requirements
+    import http_authority
+
+    root_p=Path(root)
+    ops=operators if operators is not None else endpoint.configured_operators(root_p)
+    princ=dispatch_authority.Principal(
+        route='host',kind='host',verified_id=actor if isinstance(actor,str) and actor else None,
+        actor=actor,verified=bool(isinstance(actor,str) and actor),
+    )
+    dec=dispatch_authority.decide_authority(
+        backend='admin',principal_evidence=princ,area_project=project,
+        target_project=project,target_scope='area',operators=ops,
+    )
+    if not actor or not dec.is_operator:
+        raise ValueError('dispatch-reconcile-pending refused: --actor %r is not a listed host operator'%(actor,))
+    if not isinstance(operation_id,str) or not operation_id.strip():
+        raise ValueError('dispatch-reconcile-pending requires a non-empty --operation-id')
+    if not isinstance(task_id,str) or not task_id.strip():
+        raise ValueError('dispatch-reconcile-pending requires a non-empty --task-id')
+    op_id=operation_id.strip()
+    tid=task_id.strip()
+    area_path=project_dir(root_p,project)
+    if not (area_path/'.beads'/'metadata.json').is_file():
+        raise ValueError('Unknown/uninitialized project: %s'%project)
+
+    journal=http_authority.OperationJournal(endpoint.journal_path(area_path))
+    entry=journal.lookup(op_id)
+    if not isinstance(entry,dict) or entry.get('state') not in ('unknown','committed'):
+        raise ValueError('dispatch-reconcile-pending refused: operation_id %r is not in unknown or committed journal state'%(op_id,))
+
+    import native
+    out,_=native.split(native.run(native.argv(root_p,area_path,actor,['show',tid,'--json']),
+                                  endpoint.environment(root_p)))
+    rows=export_requirements.parse_json(out) if out.strip() else []
+    row=rows[0] if isinstance(rows,list) and rows else (rows if isinstance(rows,dict) else None)
+    if not isinstance(row,dict) or row.get('id')!=tid:
+        raise ValueError('dispatch-reconcile-pending refused: task %r not found in project %s'%(tid,project))
+
+    pending_key='create-op-'+op_id
+    area_store=dispatch_board.HostDispatchStore(area_path,project)
+    with endpoint.held_coordination_lock(area_path,shared=False):
+        snap=area_store.read_raw()
+        if not isinstance(snap,dict) or pending_key not in (snap.get('pending_security_latches') or {}):
+            raise ValueError('dispatch-reconcile-pending refused: pending latch %r not found on %s'%(pending_key,project))
+        dispatch_board.reconcile_pending_security_latch(
+            area_store,pending_key,tid,caller=actor,source='label',now=now,
+        )
+    return {
+        'project':project,
+        'operation_id':op_id,
+        'pending_key':pending_key,
+        'task_id':tid,
+        'journal_state':entry.get('state'),
+        'reconciled':True,
+    }
+
+
 def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=None,
                   inflight_file=None,dry_run=False,operators=None,now=None):
     """Host-only initial migration seed from .689 Kind: dispatch-board-v1 comment or file (kittrial-5bb.687.1 S1).
@@ -11582,7 +11652,15 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
         route='host',kind='host',verified_id=actor if isinstance(actor,str) and actor else None,
         actor=actor,verified=bool(isinstance(actor,str) and actor),
     )
-    if not actor or not dispatch_authority.has_operator_standing(seed_princ,operators=ops):
+    seed_dec=dispatch_authority.decide_authority(
+        backend='admin',
+        principal_evidence=seed_princ,
+        area_project=project,
+        target_project=project,
+        target_scope='area',
+        operators=ops,
+    )
+    if not actor or not seed_dec.is_operator:
         raise ValueError('dispatch-seed refused: --actor %r is not a listed host operator'%(actor,))
     seed_writer_auth=dispatch_authority.serialize_writer_authority(
         dispatch_authority.Principal(route='admin',kind='admin',verified_id=actor,actor=actor,verified=True),
@@ -12279,6 +12357,12 @@ def _main():
     a.add_argument('--program',default=None,action=_OnceFlag)
     a.add_argument('--seed-inflight-attributions',default=None,dest='inflight_file',action=_OnceFlag)
     a.add_argument('--dry-run',action='store_true',dest='dry_run')
+    a=sub.add_parser('dispatch-reconcile-pending',allow_abbrev=False,
+                     help='host-only operator repair reconciling an unknown/committed pending security latch to its created bd task (Q2/D12)')
+    a.add_argument('--actor',required=True,action=_OnceFlag)
+    a.add_argument('--project',required=True,action=_OnceFlag)
+    a.add_argument('--operation-id',required=True,dest='operation_id',action=_OnceFlag)
+    a.add_argument('--task-id',required=True,dest='task_id',action=_OnceFlag)
     args=p.parse_args()
     # kittrial-5bb.454 (the trust boundary): no host command acts under an HTTP-shaped actor or a look-alike. Asked
     # first, before the root or anything else is looked at, of the value of the command's own --actor option however
@@ -12380,6 +12464,10 @@ def _main():
         res=dispatch_seed(root,args.project,actor=args.actor,seed_file=args.seed_file,
                           from_task=args.from_task,program=args.program,
                           inflight_file=args.inflight_file,dry_run=args.dry_run)
+        print(json.dumps(res,indent=2,sort_keys=True))
+    elif args.command=='dispatch-reconcile-pending':
+        res=dispatch_reconcile_pending(root,args.project,operation_id=args.operation_id,
+                                       task_id=args.task_id,actor=args.actor)
         print(json.dumps(res,indent=2,sort_keys=True))
     elif args.command=='standards':
         import review_standards

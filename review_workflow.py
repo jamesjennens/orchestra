@@ -3271,7 +3271,7 @@ def open_review_requests_by(rows, actor, operators=None, journal=None):
 
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None, move_coordinator=None, dispatch_context=None):
+            verifiers=None, identity_names=None, move_coordinator=None, dispatch_context=None, reconcile_only=False):
     """Validate, CAS and append once; return receipt and projected review state.
 
     ``journal`` is the project directory holding the host-issued
@@ -3340,22 +3340,22 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
         dispatch_area_store = dispatch_board.HostDispatchStore(jpath, jpath.name)
     dispatch_prog_store = dctx.get('program_store')
     dispatch_unlink_prog_board = dctx.get('unlink_program_board')
-    dispatch_program_ever = bool(dctx.get('program_ever'))
-    dispatch_link_state = dctx.get('link_state')
-    dispatch_link_accepted_at = dctx.get('link_accepted_at')
-    dispatch_program_ref_count = dctx.get('program_ref_count')
-    dispatch_linked_program = dctx.get('program') or (
-        dispatch_prog_store.project_id if dispatch_prog_store is not None else None
-    )
     import dispatch_authority
-    dispatch_caller_principal = dispatch_authority.principal_from_dispatch_context(dctx, actor=actor)
+    review_decision = dispatch_authority.decision_from_dispatch_context(
+        dctx,
+        actor=actor,
+        area_project=(dispatch_area_store.project_id if dispatch_area_store is not None else None),
+        area_store=dispatch_area_store,
+        operators=operators,
+        owners=owners,
+    )
 
     # Exact retries remain recoverable after ownership changes or later revisions,
     # including after the write switch is turned off: the record already exists.
     for p, c in ordered:
         if p['operation_id'] == payload['operation_id']:
             if _retry_matches(p, payload) and c['author'] == actor:
-                # kittrial-5bb.687.1 S1 (C2): run idempotent build-attribution hook on reconciled exact-retry contribute
+                # kittrial-5bb.687.1 S1 (C2 / B10): run idempotent build-attribution hook on reconciled exact-retry contribute
                 if p['operation'] == 'contribute' and dispatch_area_store is not None:
                     import dispatch_board
                     import dispatch_pairing
@@ -3366,21 +3366,16 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                         commit=p['commit'],
                         actor=actor,
                         native_labels=dispatch_pairing.extract_native_labels(issue),
-                        program_store=dispatch_prog_store,
-                        link_state=dispatch_link_state,
-                        link_accepted_at=dispatch_link_accepted_at,
-                        program_ref_count=dispatch_program_ref_count,
-                        writer_principal=dispatch_caller_principal,
-                        authority_state=dctx.get('authority_state'),
-                        operators=operators,
-                        web_operators=dctx.get('web_operators'),
-                        owners=dctx.get('owners'),
+                        decision=review_decision,
                     )
                 answer = dict(comment_id=str(c['id']), reconciled=True, **receipt(state, rows, task))
                 if party_problem:
                     answer['warnings'] = list(answer.get('warnings') or []) + [party_problem]
                 return open_items_advice(answer, p['operation'], state, task)
             raise ValueError('Operation ID already used with different payload or actor')
+    # B10: reconcile-only path NEVER writes a new native comment if the committed record was not found.
+    if reconcile_only:
+        return None
     # Staged rollout (item 3): a new-shaped write is refused unless this
     # installation turned the switch on. Reads are unaffected.
     if new_write_requested(payload) and not review_writes:
@@ -3495,25 +3490,15 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 task_id=task,
                 area_board=area_board,
                 program_board=(prog_board if prog_board is not None else dispatch_unlink_prog_board),
-                link_state=dispatch_link_state,
-                link_accepted_at=dispatch_link_accepted_at,
-                linked_program=dispatch_linked_program,
-                program_ref_count=dispatch_program_ref_count,
-                program_ever=dispatch_program_ever,
                 native_labels=dispatch_pairing.extract_native_labels(issue),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
                 commit=contrib.get('commit'),
                 reviewer_actor=payload['reviewer'],
                 builder_actor=contrib.get('author'),
-                caller_principal=dispatch_caller_principal,
                 override_decision_id=payload.get('override_decision_id'),
                 operation_id=payload.get('operation_id'),
-                caller_is_pm=bool(dctx.get('is_pm')),
                 decision_loader=dctx.get('decision_loader'),
-                authority_state=dctx.get('authority_state'),
-                operators=operators,
-                web_operators=dctx.get('web_operators'),
-                owners=dctx.get('owners'),
+                decision=review_decision,
             )
             pairing_override_used = pr.get('override_used')
     # The assignee an approval is judged against is recorded server-side, from the
@@ -3530,12 +3515,9 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
         # refusal writes nothing.
         if independent_approval or coordinator_writes:
             contribution=state.get('contribution') or {}
-            if coordinator_writes and not verified_web_authority and not dispatch_authority.approve_operator_allowed(
+            if coordinator_writes and not verified_web_authority and not review_decision.approve_operator_allowed(
                 actor,
-                dispatch_context=dispatch_context,
-                operators=operators,
                 owners=owners,
-                target_project=(dispatch_area_store.project_id if dispatch_area_store is not None else None),
                 allow_unscoped_host=(dispatch_context is None and dispatch_area_store is None),
             ):
                 raise CoordinatorRuleRefusal('approve refused: the installation setting coordinator_writes is on, so only a '
@@ -3578,27 +3560,17 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 task_id=task,
                 area_board=area_board,
                 program_board=prog_board,
-                link_state=dispatch_link_state,
-                link_accepted_at=dispatch_link_accepted_at,
-                linked_program=dispatch_linked_program,
-                program_ref_count=dispatch_program_ref_count,
-                program_ever=dispatch_program_ever,
                 native_labels=dispatch_pairing.extract_native_labels(issue),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
                 commit=contrib.get('commit'),
                 builder_actor=contrib.get('author'),
                 approver_actor=actor,
-                approver_principal=dispatch_caller_principal,
                 standing_recommendations=standing_recs,
                 same_party_fn=lambda l, r: same_party(l, r, eff_owners),
                 override_decision_id=payload.get('override_decision_id'),
                 operation_id=payload.get('operation_id'),
-                caller_is_pm=bool(dctx.get('is_pm')),
                 decision_loader=dctx.get('decision_loader'),
-                authority_state=dctx.get('authority_state'),
-                operators=operators,
-                web_operators=dctx.get('web_operators'),
-                owners=eff_owners,
+                decision=review_decision,
             )
             pairing_override_used = pr.get('override_used')
         payload = dict(payload, **{ASSIGNEE_SNAPSHOT: issue.get('assignee')})
@@ -3626,8 +3598,19 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                                      operators, journal, owners)
     if payload['operation'] == 'contribute':
         verify_bundle_attachment(payload, journal, task)
+        # A1 / D07: Check dispatch activation (INDETERMINATE) & P4 standing BEFORE native `comments add`
+        # so any PairingRefusal stays pre-effect (writes NO comment and leaves operation_id UNSPENT!).
+        if dispatch_area_store is not None:
+            import dispatch_pairing as _dp_pre
+            _act_pre = _dp_pre.evaluate_board_activation(decision=review_decision, item_label=task)
+            if _act_pre.active and review_decision.principal is not None and review_decision.principal.is_p4:
+                raise _dp_pre.PairingRefusal(
+                    'Pairing refused for %s: unverified SSH key (P4) is refused pairing-gated operations on an active board; '
+                    'enable bound_keys_only and use a principal-bound key.' % task,
+                    status=403, code='forbidden',
+                )
     result = json.loads(run(['comments', 'add', task, PREFIX + canonical_bytes(payload).decode(), '--json']))
-    # kittrial-5bb.687.1 S1 (X2): post-write contribute hook inside execute() covering BOTH
+    # kittrial-5bb.687.1 S1 (X2 / D07 / B10): post-write contribute hook inside execute() covering BOTH
     # work.py reg_status=='none' and reg_status!='none' with result['id'] committed.
     if payload['operation'] == 'contribute' and dispatch_area_store is not None:
         import dispatch_board
@@ -3639,15 +3622,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
             commit=payload['commit'],
             actor=actor,
             native_labels=dispatch_pairing.extract_native_labels(issue),
-            program_store=dispatch_prog_store,
-            link_state=dispatch_link_state,
-            link_accepted_at=dispatch_link_accepted_at,
-            program_ref_count=dispatch_program_ref_count,
-            writer_principal=dispatch_caller_principal,
-            authority_state=dctx.get('authority_state'),
-            operators=operators,
-            web_operators=dctx.get('web_operators'),
-            owners=dctx.get('owners'),
+            decision=review_decision,
         )
     if pairing_override_used is not None and dispatch_area_store is not None:
         import dispatch_board

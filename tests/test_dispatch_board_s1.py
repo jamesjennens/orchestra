@@ -342,6 +342,92 @@ def _make_program_link_rows(program_id, area_id, *, owner_id='usr_d0000000000000
     return prog_item, area_item
 
 
+def _decision_from_raw(
+    *,
+    project='',
+    area_board=None,
+    program_board=None,
+    linked_program=None,
+    link_state=None,
+    link_accepted_at=None,
+    program_ref_count=None,
+    program_ever=False,
+    corrupt_reason=None,
+    r3_state=None,
+    caller_is_pm=False,
+    principal=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
+):
+    """Test-only helper (R-Q2(2a)): construct AuthorityDecision directly from the exact raw values
+    an existing unit test passed to dispatch_pairing before B3 removed raw kwargs."""
+    import dispatch_authority as da
+    ev = da.LinkEvidence(
+        discovery='active_candidate',
+        area_board=area_board,
+        program_board=program_board,
+        unlink_program_board=program_board,
+        linked_program=linked_program,
+        link_state=link_state,
+        link_accepted_at=link_accepted_at,
+        program_ref_count=program_ref_count,
+        program_ever_history=bool(program_ever),
+        corrupt_reason=corrupt_reason,
+    )
+    eff_r3 = r3_state
+    if eff_r3 is None:
+        eff_r3 = da.derive_r3_link_state(
+            area_project=project,
+            area_board=area_board,
+            program_board=program_board,
+            linked_program=linked_program,
+            link_state=link_state,
+            link_accepted_at=link_accepted_at,
+            program_ref_count=program_ref_count,
+            program_ever=bool(program_ever),
+            corrupt_reason=corrupt_reason,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+    activation = da._derive_activation(project, eff_r3, ev)
+    party = (
+        da.derive_party(
+            principal, operators=operators, web_operators=web_operators,
+            owners=owners, authority_state=authority_state,
+        )
+        if principal is not None else da.PARTY_UNKNOWN
+    )
+    return da.AuthorityDecision(
+        backend='canonical',
+        pm_ceiling=True,
+        principal=principal,
+        party=party,
+        evidence=ev,
+        r3_state=eff_r3,
+        activation=activation,
+        area_project=project,
+        target_project=project,
+        target_scope='area',
+        is_operator=False,
+        is_pm=bool(caller_is_pm),
+        is_area_coord=bool(caller_is_pm),
+        is_own_area_coord=bool(caller_is_pm),
+        can_write_build_attribution=bool(caller_is_pm),
+        can_write_review_attribution_local=bool(caller_is_pm),
+        can_write_review_attribution_shared=bool(caller_is_pm),
+        is_verified_contributor=False,
+        board_read_scope='all' if caller_is_pm else 'own',
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
+    )
+
+
 def _base_authority_state(*, pm_user='usr_a000000000000001', area_coord='usr_b000000000000001',
                           area_b_coord='usr_c000000000000001', owner_user='usr_d000000000000001',
                           worker_user='usr_e000000000000001', area='kittrial', area_b='bigblue',
@@ -1545,11 +1631,13 @@ class DispatchBoardS1Tests(unittest.TestCase):
                     run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
                 )
             # An authenticated .668 on_behalf_of recommendation satisfies pairing without review-attribution-v1!
+            _ab_668 = area_store.read_raw()
+            _pb_668 = prog_store.read_raw()
             ok_668 = dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-1',
                 contribution_id=cid, commit=SHA1,
-                area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-                link_state='linked', program_ref_count=1, linked_program='program', native_labels=[],
+                area_board=_ab_668, program_board=_pb_668,
+                native_labels=[],
                 builder_actor='opusw-actor', approver_actor='coord-B',
                 standing_recommendations=[{
                     'author': 'coord-carrier',
@@ -1561,7 +1649,11 @@ class DispatchBoardS1Tests(unittest.TestCase):
                     'contribution': cid,
                     'commit': SHA1,
                 }],
-                authority_state=self.auth_state, operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=_ab_668, program_board=_pb_668,
+                    link_state='linked', program_ref_count=1, linked_program='program',
+                    authority_state=self.auth_state, operators=['host-op'],
+                ),
             )
             self.assertTrue(ok_668['allowed'])
 
@@ -2094,22 +2186,26 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertIsNotNone(snap_u['unlinked'])
         self.assertEqual(snap_u['unlinked']['decision_ref'], unlink_ref)
         act_retired = dispatch_pairing.evaluate_board_activation(
-            project='kittrial',
-            area_board=dict(snap_u, pairing_ever_active=True),
-            program_board=prog_store.read_raw(),
-            link_state='superseded',
-            authority_state=self.auth_state,
+            decision=_decision_from_raw(
+                project='kittrial',
+                area_board=dict(snap_u, pairing_ever_active=True),
+                program_board=prog_store.read_raw(),
+                link_state='superseded',
+                authority_state=self.auth_state,
+            ),
         )
         self.assertFalse(act_retired['active'], 'C3: unlink wins over pairing_ever_active while not linked')
 
         # C3 test 1: A live re-link ('linked') INVALIDATES the unlink -> pairing active again!
         act_relinked = dispatch_pairing.evaluate_board_activation(
-            project='kittrial',
-            area_board=snap_u,
-            program_board=prog_store.read_raw(),
-            link_state='linked', program_ref_count=1,
-            linked_program='program',
-            authority_state=self.auth_state,
+            decision=_decision_from_raw(
+                project='kittrial',
+                area_board=snap_u,
+                program_board=prog_store.read_raw(),
+                link_state='linked', program_ref_count=1,
+                linked_program='program',
+                authority_state=self.auth_state,
+            ),
         )
         self.assertTrue(act_relinked['active'], 'C3: live re-link invalidates dispatch-unlink-v1')
 
@@ -2124,10 +2220,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )
         with self.assertRaises(dispatch_pairing.PairingRefusal) as inv_err:
             dispatch_pairing.evaluate_board_activation(
-                project='kittrial',
-                area_board=snap_u,
-                program_board=prog_store.read_raw(),
-                link_state='superseded',
+                decision=_decision_from_raw(
+                    project='kittrial',
+                    area_board=snap_u,
+                    program_board=prog_store.read_raw(),
+                    link_state='superseded',
+                ),
             )
         self.assertEqual(inv_err.exception.code, 'non_live_link',
                          'C3: lane-set listing area invalidates dispatch-unlink-v1')
@@ -2468,9 +2566,11 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )
         # While still unlinked & not linked: inactive
         self.assertFalse(dispatch_pairing.evaluate_board_activation(
-            project='bigblue', area_board=area_c3.read_raw(), program_board=prog_store.read_raw(),
-            link_state='left', link_accepted_at='2026-12-09T11:00:00Z',
-            authority_state=self.auth_state,
+            decision=_decision_from_raw(
+                project='bigblue', area_board=area_c3.read_raw(), program_board=prog_store.read_raw(),
+                link_state='left', link_accepted_at='2026-12-09T11:00:00Z',
+                authority_state=self.auth_state,
+            ),
         )['active'])
         # Observe a live re-link -> durably retires the old unlink!
         dispatch_board.retire_unlink_if_linked(
@@ -2480,8 +2580,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
         # Later link loss again -> MUST REFUSE non_live_link (old unlink cannot resurrect!)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as rev_err:
             dispatch_pairing.evaluate_board_activation(
-                project='bigblue', area_board=area_c3.read_raw(), program_board=prog_store.read_raw(),
-                link_state='left',
+                decision=_decision_from_raw(
+                    project='bigblue', area_board=area_c3.read_raw(), program_board=prog_store.read_raw(),
+                    link_state='left',
+                ),
             )
         self.assertEqual(rev_err.exception.code, 'non_live_link')
         # Also even WITHOUT retire_unlink_if_linked write, a re-link acceptance timestamp AFTER unlinked_at invalidates it!
@@ -2493,8 +2595,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
         }
         with self.assertRaises(dispatch_pairing.PairingRefusal) as ts_err:
             dispatch_pairing.evaluate_board_activation(
-                project='bigblue', area_board=snap_stale, program_board=prog_store.read_raw(),
-                link_state='left', link_accepted_at='2026-12-09T13:05:00Z',
+                decision=_decision_from_raw(
+                    project='bigblue', area_board=snap_stale, program_board=prog_store.read_raw(),
+                    link_state='left', link_accepted_at='2026-12-09T13:05:00Z',
+                ),
             )
         self.assertEqual(ts_err.exception.code, 'non_live_link')
 
@@ -2744,20 +2848,25 @@ class DispatchBoardS1Tests(unittest.TestCase):
             ),
         }
         with self.assertRaises(dispatch_pairing.PairingRefusal) as wr_err:
+            _pb_cx4 = prog_h.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-sec-x',
                 contribution_id=cid_b, commit=SHA1,
-                area_board=sec_board, program_board=prog_h.read_raw(),
-                link_state='linked', program_ref_count=1, linked_program='program',
+                area_board=sec_board, program_board=_pb_cx4,
                 native_labels=['security'],
                 builder_actor='opusw-actor', approver_actor='coord-1',
                 standing_recommendations=[{
                     'author': 'agyneon-actor', 'contribution': cid_b, 'commit': SHA1,
                     'reviewer_lane': 'agyneon', 'reviewer_vendor': 'google', 'author_verified': True,
+                    'author_party': ['principal', 'lane:agyneon'],
                 }],
                 override_decision_id=wr_ref, operation_id='op-sec-wr',
-                caller_is_pm=True, decision_loader=wr_loader, authority_state=self.auth_state,
-                operators=['host-op'],
+                decision_loader=wr_loader,
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=sec_board, program_board=_pb_cx4,
+                    link_state='linked', program_ref_count=1, linked_program='program',
+                    caller_is_pm=True, authority_state=self.auth_state, operators=['host-op'],
+                ),
             )
         self.assertEqual(wr_err.exception.code, 'override_refused',
                          'cx4: same-vendor override naming an already-qualifying non-builder lane must NOT bypass security-two-vendor')
@@ -2787,7 +2896,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
             area['lanes']['review'] = dict(lane_id='review', vendor=vendor, actor='reviewer')
             args = dict(stage='approve', project=project, task_id=task, contribution_id=contribution,
                         commit=commit, builder_actor='builder', approver_actor='approver',
-                        area_board=area, standing_recommendations=[rec], operators=['host-op'])
+                        area_board=area, standing_recommendations=[rec],
+                        decision=_decision_from_raw(project=project, area_board=area, operators=['host-op']))
             if vendor == 'anthropic':
                 self.assertTrue(dispatch_pairing.check_pairing(**args)['allowed'])
             else:
@@ -3072,22 +3182,39 @@ class DispatchBoardS1Tests(unittest.TestCase):
             self.assertEqual(dctx_sup['link_state'], 'superseded')
             self.assertFalse(dctx_sup['is_pm'], 'r2-2: endpoint must NOT grant PM standing on superseded link')
 
-        # Direct has_pm_standing checks: requires LIVE ('linked') link to count program coordinator grant!
-        self.assertTrue(dispatch_board.has_pm_standing(
-            actor='progcoord', user_id=prog_coord_uid, linked_program='program', link_state='linked',
-            program_ref_count=1, area_project='kittrial', authority_state=st.state, operators=['host-op'],
-        ))
+        # Direct decide_authority().is_pm checks (R-Q2(2c)): requires LIVE ('linked') link to count program coordinator grant!
+        import dispatch_authority as _da_r22
+        _progcoord_p = _da_r22.Principal(
+            'web', 'session', prog_coord_uid, 'progcoord', user_id=prog_coord_uid, verified=True,
+        )
+        self.assertTrue(_da_r22.decide_authority(
+            backend='canonical', principal_evidence=_progcoord_p,
+            area_project='kittrial', target_project='kittrial', target_scope='area',
+            evidence=_da_r22.LinkEvidence(
+                discovery='active_candidate', linked_program='program', link_state='linked', program_ref_count=1,
+            ),
+            authority_state=st.state, operators=['host-op'],
+        ).is_pm)
         for non_live in ('superseded', 'one-sided', 'left', 'proposed'):
             with self.subTest(non_live_pm_standing=non_live):
-                self.assertFalse(dispatch_board.has_pm_standing(
-                    actor='progcoord', user_id=prog_coord_uid, linked_program='program', link_state=non_live,
-                    area_project='kittrial', authority_state=st.state, operators=['host-op'],
-                ), 'r2-2: program coordinator grant must NOT count when link_state=%r' % (non_live,))
+                self.assertFalse(_da_r22.decide_authority(
+                    backend='canonical', principal_evidence=_progcoord_p,
+                    area_project='kittrial', target_project='kittrial', target_scope='area',
+                    evidence=_da_r22.LinkEvidence(
+                        discovery='active_candidate', linked_program='program', link_state=non_live,
+                    ),
+                    authority_state=st.state, operators=['host-op'],
+                ).is_pm, 'r2-2: program coordinator grant must NOT count when link_state=%r' % (non_live,))
         # Standalone area agent-coordinator MUST NOT get PM standing either!
-        self.assertFalse(dispatch_board.has_pm_standing(
-            actor=area_agent_id, user_id=None, linked_program=None, link_state=None,
-            area_project='kittrial', authority_state=st.state, operators=['host-op'],
-        ))
+        self.assertFalse(_da_r22.decide_authority(
+            backend='canonical',
+            principal_evidence=_da_r22.Principal('host', 'host', area_agent_id, area_agent_id, verified=True),
+            area_project='kittrial', target_project='kittrial', target_scope='area',
+            evidence=_da_r22.LinkEvidence(
+                discovery='active_candidate', linked_program=None, link_state=None, program_ref_count=0,
+            ),
+            authority_state=st.state, operators=['host-op'],
+        ).is_pm)
 
         # (b) FC-4: Durable unlink retirement write error MUST propagate (never be swallowed)!
         area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
@@ -3168,7 +3295,9 @@ class DispatchBoardS1Tests(unittest.TestCase):
 
         # (a) FC-7: Direct is_task_security(native_labels=None) refuses fail-closed
         with self.assertRaises(dispatch_pairing.PairingRefusal) as sec_unk:
-            dispatch_pairing.is_task_security(task_id='kit-unk', native_labels=None)
+            dispatch_pairing.is_task_security(
+                task_id='kit-unk', native_labels=None, decision=_decision_from_raw(),
+            )
         self.assertEqual(sec_unk.exception.code, 'labels_unreadable')
 
         # Host endpoint dispatch-board enqueue with failing native `show` MUST refuse (not treat labels as ())!
@@ -3505,17 +3634,22 @@ class DispatchBoardS1Tests(unittest.TestCase):
             author_id='usr_a000000000000001', state=self.auth_state,
         )
         with self.assertRaises(dispatch_pairing.PairingRefusal) as bad_ov:
+            _pb_bad = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-bad-ov',
-                area_board=area_snap, program_board=prog_store.read_raw(), link_state='linked', program_ref_count=1,
-                linked_program='program', contribution_id='c1', commit=commit_sha,
+                area_board=area_snap, program_board=_pb_bad,
+                contribution_id='c1', commit=commit_sha,
                 builder_actor='hkbuild', approver_actor='host-op',
                 standing_recommendations=[{'author': 'hkbuild', 'contribution': 'c1', 'commit': commit_sha,
                                            'reviewer_lane': 'hkbuild', 'reviewer_vendor': 'anthropic',
                                            'author_verified': True}],
-                override_decision_id=dec_ref, operation_id='app-bad-ov', caller_is_pm=True,
+                override_decision_id=dec_ref, operation_id='app-bad-ov',
                 decision_loader=lambda dp, di: (dec_row, self.program_dir),
-                authority_state=self.auth_state, operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=area_snap, program_board=_pb_bad,
+                    link_state='linked', program_ref_count=1, linked_program='program',
+                    caller_is_pm=True, authority_state=self.auth_state, operators=['host-op'],
+                ),
             )
         self.assertEqual(bad_ov.exception.code, 'override_refused')
 
@@ -3835,27 +3969,41 @@ class DispatchBoardS1Tests(unittest.TestCase):
         # Confirm area_owner has NO membership in 'program'
         self.assertNotIn(area_owner, self.auth_state['memberships']['program'])
 
-        # 1. Program-linked area (live AND non-live): area owner MUST NOT have PM standing!
+        # 1. Program-linked area (live AND non-live): area owner MUST NOT have PM standing! (R-Q2(2c))
+        import dispatch_authority as _da_m2
+        _area_owner_p = _da_m2.Principal('web', 'session', area_owner, area_owner, user_id=area_owner, verified=True)
         self.assertFalse(
-            dispatch_board.has_pm_standing(
-                user_id=area_owner, linked_program='program', link_state='linked', program_ref_count=1,
-                area_project='kittrial', authority_state=self.auth_state,
-            ),
+            _da_m2.decide_authority(
+                backend='canonical', principal_evidence=_area_owner_p,
+                area_project='kittrial', target_project='kittrial', target_scope='area',
+                evidence=_da_m2.LinkEvidence(
+                    discovery='active_candidate', linked_program='program', link_state='linked', program_ref_count=1,
+                ),
+                authority_state=self.auth_state,
+            ).is_pm,
             'r3-m2: area owner not in program must NOT have PM standing in linked area',
         )
         self.assertFalse(
-            dispatch_board.has_pm_standing(
-                user_id=area_owner, linked_program='program', link_state='superseded',
-                area_project='kittrial', authority_state=self.auth_state,
-            ),
+            _da_m2.decide_authority(
+                backend='canonical', principal_evidence=_area_owner_p,
+                area_project='kittrial', target_project='kittrial', target_scope='area',
+                evidence=_da_m2.LinkEvidence(
+                    discovery='active_candidate', linked_program='program', link_state='superseded',
+                ),
+                authority_state=self.auth_state,
+            ).is_pm,
             'r3-m2: area owner must NOT have PM standing when non-live program.member-of exists',
         )
         # 2. Standalone area (NO program.member-of at all): area owner DOES have PM standing (kills A03!)
         self.assertTrue(
-            dispatch_board.has_pm_standing(
-                user_id=area_owner, linked_program=None, link_state=None,
-                area_project='kittrial', authority_state=self.auth_state,
-            ),
+            _da_m2.decide_authority(
+                backend='canonical', principal_evidence=_area_owner_p,
+                area_project='kittrial', target_project='kittrial', target_scope='area',
+                evidence=_da_m2.LinkEvidence(
+                    discovery='active_candidate', linked_program=None, link_state=None, program_ref_count=0,
+                ),
+                authority_state=self.auth_state,
+            ).is_pm,
             'r3-m2/A03: standalone area owner (no program.member-of) must retain PM standing',
         )
 
@@ -3998,16 +4146,24 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )['comment_id']
         same_fn = lambda l, r: bool(l and r) and ({l, r} <= {'opusw-actor', 'builder-alt'} or l == r)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as p02_err:
+            _ab_p02 = area_store.read_raw()
+            _pb_p02 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-p02',
-                area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-                link_state='linked', program_ref_count=1, linked_program='program', native_labels=[], contribution_id=cid, commit=SHA1,
+                area_board=_ab_p02, program_board=_pb_p02,
+                native_labels=[], contribution_id=cid, commit=SHA1,
                 builder_actor='opusw-actor', approver_actor='coord-B',
                 standing_recommendations=[{
                     'author': 'builder-alt', 'contribution': cid, 'commit': SHA1,
                     'reviewer_lane': 'codexrev', 'reviewer_vendor': 'openai', 'author_verified': True,
+                    'author_party': ['actor', 'builder-alt'],
                 }],
-                same_party_fn=same_fn, authority_state=self.auth_state, operators=['host-op'],
+                same_party_fn=same_fn,
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=_ab_p02, program_board=_pb_p02,
+                    link_state='linked', program_ref_count=1, linked_program='program',
+                    authority_state=self.auth_state, operators=['host-op'],
+                ),
             )
         self.assertEqual(p02_err.exception.code, 'insufficient_reviews')
 
@@ -4023,22 +4179,34 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )
         loader_o1 = lambda p, d: (d2, self.program_dir) if (p, d) == ('program', 'dec-o1') else (None, None)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as o01_err:
+            _ab_o1 = area_store.read_raw()
+            _pb_o1 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='request-review', project='kittrial', task_id='kit-p02',
-                area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-                link_state='linked', program_ref_count=1, linked_program='program', native_labels=[],
+                area_board=_ab_o1, program_board=_pb_o1, native_labels=[],
                 contribution_id=cid, commit=SHA1, reviewer_actor='hkbuild-actor',
                 override_decision_id=ref1, operation_id='op-o1-old',
-                caller_is_pm=True, decision_loader=loader_o1, authority_state=self.auth_state,
+                decision_loader=loader_o1,
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=_ab_o1, program_board=_pb_o1,
+                    link_state='linked', program_ref_count=1, linked_program='program',
+                    caller_is_pm=True, authority_state=self.auth_state,
+                ),
             )
         self.assertEqual(o01_err.exception.code, 'override_refused')
+        _ab_o1b = area_store.read_raw()
+        _pb_o1b = prog_store.read_raw()
         ok_o1 = dispatch_pairing.check_pairing(
             stage='request-review', project='kittrial', task_id='kit-p02',
-            area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-            link_state='linked', program_ref_count=1, linked_program='program', native_labels=[],
+            area_board=_ab_o1b, program_board=_pb_o1b, native_labels=[],
             contribution_id=cid, commit=SHA1, reviewer_actor='hkbuild-actor',
             override_decision_id=ref2, operation_id='op-o1-cur',
-            caller_is_pm=True, decision_loader=loader_o1, authority_state=self.auth_state,
+            decision_loader=loader_o1,
+            decision=_decision_from_raw(
+                project='kittrial', area_board=_ab_o1b, program_board=_pb_o1b,
+                link_state='linked', program_ref_count=1, linked_program='program',
+                caller_is_pm=True, authority_state=self.auth_state,
+            ),
         )
         self.assertTrue(ok_o1['allowed'])
 
@@ -4049,13 +4217,19 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )
         loader_o4 = lambda p, d: (d_other, self.program_dir) if (p, d) == ('program', 'dec-o4') else (None, None)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as o04_err:
+            _ab_o4 = area_store.read_raw()
+            _pb_o4 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='request-review', project='kittrial', task_id='kit-p02',
-                area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-                link_state='linked', program_ref_count=1, linked_program='program', native_labels=[],
+                area_board=_ab_o4, program_board=_pb_o4, native_labels=[],
                 contribution_id=cid, commit=SHA1, reviewer_actor='hkbuild-actor',
                 override_decision_id=ref_other, operation_id='op-o4-mismatch',
-                caller_is_pm=True, decision_loader=loader_o4, authority_state=self.auth_state,
+                decision_loader=loader_o4,
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=_ab_o4, program_board=_pb_o4,
+                    link_state='linked', program_ref_count=1, linked_program='program',
+                    caller_is_pm=True, authority_state=self.auth_state,
+                ),
             )
         self.assertEqual(o04_err.exception.code, 'override_refused')
 
@@ -4245,6 +4419,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             # Removing native label later does NOT downgrade security!
             self.assertTrue(dispatch_pairing.is_task_security(
                 task_id='kit-child-1', area_board=snap1, native_labels=[],
+                decision=_decision_from_raw(area_board=snap1),
             ))
 
             # 2. Control: create --parent kit-sec --no-inherit-labels -> MUST NOT latch!
@@ -4749,10 +4924,13 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 'unlinked': unl, 'pairing_ever_active': False,
             }
             act_on = dispatch_pairing.evaluate_board_activation(
-                project='kittrial', area_board=board_active, program_board=prog_board_rev3,
-                link_state=ls, link_accepted_at=None,
-                linked_program='program' if ls else None, item_label='kit-1',
-                operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=board_active, program_board=prog_board_rev3,
+                    link_state=ls, link_accepted_at=None,
+                    linked_program='program' if ls else None,
+                    operators=['host-op'],
+                ),
+                item_label='kit-1',
             )
             self.assertTrue(act_on['active'], 'L01/E1: active local lane must keep pairing active despite unlink')
             self.assertTrue(act_on['retired'], 'E1: R3 state stays RETIRED even with active local lane')
@@ -4765,10 +4943,13 @@ class DispatchBoardS1Tests(unittest.TestCase):
                     'unlinked': unl, 'pairing_ever_active': False,
                 }
                 act_off = dispatch_pairing.evaluate_board_activation(
-                    project='kittrial', area_board=board_off, program_board=prog_board_rev3,
-                    link_state=ls, link_accepted_at=None,
-                    linked_program='program' if ls else None, item_label='kit-1',
-                    operators=['host-op'],
+                    decision=_decision_from_raw(
+                        project='kittrial', area_board=board_off, program_board=prog_board_rev3,
+                        link_state=ls, link_accepted_at=None,
+                        linked_program='program' if ls else None,
+                        operators=['host-op'],
+                    ),
+                    item_label='kit-1',
                 )
                 self.assertFalse(act_off['active'])
                 self.assertTrue(act_off['retired'])
@@ -4880,18 +5061,31 @@ class DispatchBoardS1Tests(unittest.TestCase):
             'id': 'usr_f000000000000001', 'name': 'area-owner', 'disabled': False, 'superuser': False,
         }
         owner_auth['memberships'].setdefault('kittrial', {})['usr_f000000000000001'] = 'owner'
+        import dispatch_authority as _da_r4x7
+        _r4x7_owner_p = _da_r4x7.Principal(
+            'web', 'session', 'usr_f000000000000001', 'usr_f000000000000001',
+            user_id='usr_f000000000000001', verified=True,
+        )
         self.assertFalse(
-            dispatch_board.has_pm_standing(
-                user_id='usr_f000000000000001', linked_program=None, link_state='proposed',
-                area_project='kittrial', authority_state=owner_auth,
-            ),
+            _da_r4x7.decide_authority(
+                backend='canonical', principal_evidence=_r4x7_owner_p,
+                area_project='kittrial', target_project='kittrial', target_scope='area',
+                evidence=_da_r4x7.LinkEvidence(
+                    discovery='active_candidate', linked_program=None, link_state='proposed',
+                ),
+                authority_state=owner_auth,
+            ).is_pm,
             'R4X7: area owner must NOT get PM standing while link_state is proposed (non-None)',
         )
         self.assertTrue(
-            dispatch_board.has_pm_standing(
-                user_id='usr_f000000000000001', linked_program=None, link_state=None,
-                area_project='kittrial', authority_state=owner_auth,
-            ),
+            _da_r4x7.decide_authority(
+                backend='canonical', principal_evidence=_r4x7_owner_p,
+                area_project='kittrial', target_project='kittrial', target_scope='area',
+                evidence=_da_r4x7.LinkEvidence(
+                    discovery='active_candidate', linked_program=None, link_state=None, program_ref_count=0,
+                ),
+                authority_state=owner_auth,
+            ).is_pm,
             'control: standalone area owner (linked_program=None, link_state=None) holds PM standing',
         )
 
@@ -5090,17 +5284,14 @@ class AuthorityModelV32Tests(unittest.TestCase):
         rw_src = (kit_dir / 'review_workflow.py').read_text(encoding='utf-8')
         self.assertIn('dispatch_authority', rw_src, 'review_workflow.py must delegate approve operator check to dispatch_authority')
 
-        # dispatch_board.py must NOT define inline PM logic (any compat wrapper must only delegate to dispatch_authority)
+        # R-Q2(2c): dispatch_board.has_pm_standing wrapper is DELETED (zero raw-standing entry points outside dispatch_authority.py)
         db_src = (kit_dir / 'dispatch_board.py').read_text(encoding='utf-8')
         db_tree = ast.parse(db_src, filename='dispatch_board.py')
-        for node in ast.walk(db_tree):
-            if isinstance(node, ast.FunctionDef) and node.name == 'has_pm_standing':
-                calls = [
-                    (c.func.attr if isinstance(c.func, ast.Attribute) else getattr(c.func, 'id', None))
-                    for c in ast.walk(node) if isinstance(c, ast.Call)
-                ]
-                self.assertIn('has_pm_standing', calls, 'dispatch_board.has_pm_standing must delegate to dispatch_authority')
-                self.assertNotIn('listed_operator_actor', calls)
+        db_has_pm_defs = [
+            node for node in ast.walk(db_tree)
+            if isinstance(node, ast.FunctionDef) and node.name == 'has_pm_standing'
+        ]
+        self.assertEqual(db_has_pm_defs, [], 'R-Q2(2c): dispatch_board.has_pm_standing must be deleted')
 
         # Launcher pin (§1): SSH launcher sets ORCHESTRA_VIA_SSH; web launcher passes --authority-store
         fc_src = (kit_dir / 'ssh_forced_command.py').read_text(encoding='utf-8')
@@ -5644,11 +5835,14 @@ class AuthorityModelV32Tests(unittest.TestCase):
     # --- R5-06 (R6 / R5): Discovery uses store marker semantics AND scopes to area ---
     @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r6_r5_06_no_read_shortcut_both_topologies(self):
-        """r5-06-no-read-shortcut-discovery (R6 / R5):
+        """r5-06-no-read-shortcut-discovery (R6 / R5 / R-Q1 B4 option b):
         (1) Shared-only area linked to a program with a dangling .dispatch-board.json symlink MUST
             discover the link and refuse corrupt_registry (not skip reference read);
-        (2) Unpaired area with an UNRELATED project's .dispatch-board/ journal MUST perform ZERO
-            reference reads so a failed export does not block its ordinary review."""
+        (2a) Unpaired area on a truly board-free root (no board marker anywhere under root/projects)
+             MUST perform ZERO reference reads (returncode 0, export_calls == []);
+        (2b) Unpaired area when sibling board markers exist under root/projects runs the reference
+             read (B4 option b) and MUST fail closed on mocked export OSError: clear refusal,
+             no comment/record written, and operation_id NOT spent."""
         import dispatch_pairing
         import endpoint
         import reference_records
@@ -5679,33 +5873,12 @@ class AuthorityModelV32Tests(unittest.TestCase):
             self.assertEqual(c_err.exception.code, 'corrupt_registry')
         dangling.unlink()
 
-        # Topology 2: unpaired area with failing export + unrelated project 'other' having .dispatch-board/ journal
+        # Topology 2a (R-Q1): Truly board-free root (no board marker anywhere under root/projects) -> ZERO ref reads!
         unpaired = self.projects / 'unpaired'
         other = self.projects / 'other'
         for d in (unpaired, other):
             (d / '.beads').mkdir(parents=True, exist_ok=True)
             (d / '.beads' / 'metadata.json').write_text('{"schema_version": 1}\n', encoding='utf-8')
-        # Give 'other' a real board + journal (unrelated to 'unpaired')
-        import dispatch_board
-        other_store = dispatch_board.HostDispatchStore(other, 'other')
-        dispatch_board.lane_set(
-            other_store,
-            {'lane_id': 'othlane', 'actor': 'oth-actor', 'unix_user': 'oth1', 'account': 'acc-oth',
-             'vendor': 'google', 'model': 'm1', 'route': 'orchestra', 'snapshot_only': False,
-             'done_path_pattern': None, 'owner_scope': 'area:other', 'areas': ['other'],
-             'restrictions': [], 'active': True},
-            caller='host-op', is_pm=True, now='2026-12-09T10:00:00Z',
-        )
-        # Also test a journal-only unrelated project 'other2'
-        other2 = self.projects / 'other2'
-        (other2 / '.beads').mkdir(parents=True, exist_ok=True)
-        (other2 / '.beads' / 'metadata.json').write_text('{"schema_version": 1}\n', encoding='utf-8')
-        (other2 / '.dispatch-board').mkdir(exist_ok=True)
-        j_entry = {'schema_version': 1, 'kind': 'dispatch-capacity-v1', 'project': 'other2',
-                   'capacity': {'account': 'a', 'note': 'n', 'expires_at': '2030-01-01T00:00:00Z'}}
-        j_bytes = dispatch_board.canonical_bytes(j_entry)
-        j_name = hashlib.sha256(j_bytes).hexdigest() + '.json'
-        (other2 / '.dispatch-board' / j_name).write_bytes(j_bytes)
 
         export_calls = []
         def fail_export(argv, env=None, timeout=None):
@@ -5720,8 +5893,46 @@ class AuthorityModelV32Tests(unittest.TestCase):
         with mock.patch.object(endpoint.native, 'run', side_effect=fail_export), \
              mock.patch.object(work, 'execute', return_value={'ok': True}):
             ans = endpoint.execute(self.root, req_att)
-        self.assertEqual(ans.get('returncode'), 0, 'R5-06 Topology 2: unrelated board journal must not block unpaired review')
-        self.assertEqual(export_calls, [], 'R5-06 Topology 2: unpaired area must perform ZERO reference reads')
+        self.assertEqual(ans.get('returncode'), 0, 'R5-06 Topology 2a: board-free install must not block unpaired review')
+        self.assertEqual(export_calls, [], 'R5-06 Topology 2a: board-free install must perform ZERO reference reads')
+
+        # Topology 2b (R-Q1 / B4 option b): Sibling board markers present -> reference read runs,
+        # and mocked export OSError MUST fail closed (clear refusal, nothing written, operation_id NOT spent).
+        import dispatch_board
+        import http_authority
+        other_store = dispatch_board.HostDispatchStore(other, 'other')
+        dispatch_board.lane_set(
+            other_store,
+            {'lane_id': 'othlane', 'actor': 'oth-actor', 'unix_user': 'oth1', 'account': 'acc-oth',
+             'vendor': 'google', 'model': 'm1', 'route': 'orchestra', 'snapshot_only': False,
+             'done_path_pattern': None, 'owner_scope': 'area:other', 'areas': ['other'],
+             'restrictions': [], 'active': True},
+            caller='host-op', is_pm=True, now='2026-12-09T10:00:00Z',
+        )
+        other2 = self.projects / 'other2'
+        (other2 / '.beads').mkdir(parents=True, exist_ok=True)
+        (other2 / '.beads' / 'metadata.json').write_text('{"schema_version": 1}\n', encoding='utf-8')
+        (other2 / '.dispatch-board').mkdir(exist_ok=True)
+        j_entry = {'schema_version': 1, 'kind': 'dispatch-capacity-v1', 'project': 'other2',
+                   'capacity': {'account': 'a', 'note': 'n', 'expires_at': '2030-01-01T00:00:00Z'}}
+        j_bytes = dispatch_board.canonical_bytes(j_entry)
+        j_name = hashlib.sha256(j_bytes).hexdigest() + '.json'
+        (other2 / '.dispatch-board' / j_name).write_bytes(j_bytes)
+
+        work_called = []
+        req_att_op = dict(req_att, operation_id='op-r506-b4-unspent')
+        with mock.patch.object(endpoint.native, 'run', side_effect=fail_export), \
+             mock.patch.object(work, 'execute', side_effect=lambda *a, **kw: work_called.append(1) or {'ok': True}):
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as b4_err:
+                endpoint.execute(self.root, req_att_op)
+        self.assertEqual(b4_err.exception.status, 503,
+                         'R-Q1 Topology 2b: export OSError with sibling markers must fail closed 503')
+        self.assertEqual(b4_err.exception.code, 'link_unreadable')
+        self.assertTrue(export_calls, 'R-Q1 Topology 2b: sibling markers must trigger reference read')
+        self.assertEqual(work_called, [], 'R-Q1 Topology 2b: refusal must write no comment/record')
+        j_unp = http_authority.OperationJournal(endpoint.journal_path(unpaired))
+        self.assertIsNone(j_unp.lookup('op-r506-b4-unspent'),
+                          'R-Q1 Topology 2b: failed export refusal must NOT spend operation_id')
 
     # --- R5-07 (R7 / R7a): Security latch resolves references BEFORE native write, NO nested locks ---
     @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
@@ -5965,9 +6176,11 @@ class AuthorityModelV32Tests(unittest.TestCase):
         )
         self.assertEqual(r3, 'RETIRED')
         act = dispatch_pairing.evaluate_board_activation(
-            project='kittrial', area_board=snap, program_board=prog_store.read_raw(),
-            linked_program='program', link_state='left', link_accepted_at='2026-12-09T10:00:00Z',
-            authority_state=su_auth, operators=['host-op'],
+            decision=_decision_from_raw(
+                project='kittrial', area_board=snap, program_board=prog_store.read_raw(),
+                linked_program='program', link_state='left', link_accepted_at='2026-12-09T10:00:00Z',
+                authority_state=su_auth, operators=['host-op'],
+            ),
         )
         self.assertTrue(act['active'], 'E1/L01: RETIRED with active local lane keeps pairing ON over area own lanes')
         self.assertTrue(act['retired'])
@@ -5993,30 +6206,39 @@ class AuthorityModelV32Tests(unittest.TestCase):
         snap2 = area_store.read_raw()
         # Only shared-lane recommend (codexrev) -> refused in RETIRED (program lanes excluded!)
         with self.assertRaises(dispatch_pairing.PairingRefusal):
+            _pb_e1 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-e1',
-                area_board=snap2, program_board=prog_store.read_raw(),
-                linked_program='program', link_state='left', link_accepted_at='2026-12-09T10:00:00Z',
+                area_board=snap2, program_board=_pb_e1,
                 native_labels=(), contribution_id='cmt_e1', commit=SHA1,
                 builder_actor='opusw-actor', approver_actor='usr_b000000000000001',
                 standing_recommendations=[{
                     'author': 'codexrev-actor', 'contribution': 'cmt_e1', 'commit': SHA1,
                     'reviewer_lane': 'codexrev', 'reviewer_vendor': 'openai', 'author_verified': True,
                 }],
-                authority_state=su_auth, operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=snap2, program_board=_pb_e1,
+                    linked_program='program', link_state='left', link_accepted_at='2026-12-09T10:00:00Z',
+                    authority_state=su_auth, operators=['host-op'],
+                ),
             )
-        # Local-lane recommend (agyneon) -> ALLOWED in RETIRED!
+        # Local-lane recommend (agyneon) -> ALLOWED in RETIRED! (R-Q3/D10: add author_party)
+        _pb_e1b = prog_store.read_raw()
         ok_loc = dispatch_pairing.check_pairing(
             stage='approve', project='kittrial', task_id='kit-e1',
-            area_board=snap2, program_board=prog_store.read_raw(),
-            linked_program='program', link_state='left', link_accepted_at='2026-12-09T10:00:00Z',
+            area_board=snap2, program_board=_pb_e1b,
             native_labels=(), contribution_id='cmt_e1', commit=SHA1,
             builder_actor='opusw-actor', approver_actor='usr_b000000000000001',
             standing_recommendations=[{
                 'author': 'agyneon-actor', 'contribution': 'cmt_e1', 'commit': SHA1,
                 'reviewer_lane': 'agyneon', 'reviewer_vendor': 'google', 'author_verified': True,
+                'author_party': ['principal', 'lane:agyneon'],
             }],
-            authority_state=su_auth, operators=['host-op'],
+            decision=_decision_from_raw(
+                project='kittrial', area_board=snap2, program_board=_pb_e1b,
+                linked_program='program', link_state='left', link_accepted_at='2026-12-09T10:00:00Z',
+                authority_state=su_auth, operators=['host-op'],
+            ),
         )
         self.assertTrue(ok_loc['allowed'])
 
@@ -6065,23 +6287,33 @@ class AuthorityModelV32Tests(unittest.TestCase):
         )
         # Web PM (P1) tries to approve -> E5: same operator party -> REFUSED!
         with self.assertRaises(dispatch_pairing.PairingRefusal) as e5_err:
+            _ab_e5 = area_store.read_raw()
+            _pb_e5 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-e5',
-                area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-                linked_program='program', link_state='linked', program_ref_count=1, native_labels=(),
+                area_board=_ab_e5, program_board=_pb_e5, native_labels=(),
                 contribution_id='cmt_e5', commit=SHA1,
                 builder_actor='opusw-actor', approver_actor='usr_a000000000000001',
-                approver_principal=pm_p1, authority_state=self.auth_state, operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=_ab_e5, program_board=_pb_e5,
+                    linked_program='program', link_state='linked', program_ref_count=1,
+                    principal=pm_p1, authority_state=self.auth_state, operators=['host-op'],
+                ),
             )
         self.assertEqual(e5_err.exception.code, 'insufficient_reviews')
         # Non-PM area coordinator (P1) approves -> distinct party -> ALLOWED!
+        _ab_e5b = area_store.read_raw()
+        _pb_e5b = prog_store.read_raw()
         ok_ac = dispatch_pairing.check_pairing(
             stage='approve', project='kittrial', task_id='kit-e5',
-            area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-            linked_program='program', link_state='linked', program_ref_count=1, native_labels=(),
+            area_board=_ab_e5b, program_board=_pb_e5b, native_labels=(),
             contribution_id='cmt_e5', commit=SHA1,
             builder_actor='opusw-actor', approver_actor='usr_b000000000000001',
-            approver_principal=ac_p1, authority_state=self.auth_state, operators=['host-op'],
+            decision=_decision_from_raw(
+                project='kittrial', area_board=_ab_e5b, program_board=_pb_e5b,
+                linked_program='program', link_state='linked', program_ref_count=1,
+                principal=ac_p1, authority_state=self.auth_state, operators=['host-op'],
+            ),
         )
         self.assertTrue(ok_ac['allowed'])
 
@@ -6135,13 +6367,17 @@ class AuthorityModelV32Tests(unittest.TestCase):
 
         # Positive control: writer still holds area coord standing -> approves!
         snap = area_store.read_raw()
+        _pb_r12_1 = prog_store.read_raw()
         ok = dispatch_pairing.check_pairing(
             stage='approve', project='kittrial', task_id='kit-r12',
-            area_board=snap, program_board=prog_store.read_raw(),
-            linked_program='program', link_state='linked', program_ref_count=1, native_labels=(),
+            area_board=snap, program_board=_pb_r12_1, native_labels=(),
             contribution_id='cmt_r12', commit=SHA1,
             builder_actor='opusw-actor', approver_actor='usr_c000000000000001',
-            approver_principal=other_p1, authority_state=self.auth_state, operators=['host-op'],
+            decision=_decision_from_raw(
+                project='kittrial', area_board=snap, program_board=_pb_r12_1,
+                linked_program='program', link_state='linked', program_ref_count=1,
+                principal=other_p1, authority_state=self.auth_state, operators=['host-op'],
+            ),
         )
         self.assertTrue(ok['allowed'])
 
@@ -6149,13 +6385,17 @@ class AuthorityModelV32Tests(unittest.TestCase):
         demoted = copy.deepcopy(self.auth_state)
         demoted['memberships']['kittrial']['usr_b000000000000001'] = 'viewer'
         with self.assertRaises(dispatch_pairing.PairingRefusal):
+            _pb_r12_2 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-r12',
-                area_board=snap, program_board=prog_store.read_raw(),
-                linked_program='program', link_state='linked', program_ref_count=1, native_labels=(),
+                area_board=snap, program_board=_pb_r12_2, native_labels=(),
                 contribution_id='cmt_r12', commit=SHA1,
                 builder_actor='opusw-actor', approver_actor='usr_c000000000000001',
-                approver_principal=other_p1, authority_state=demoted, operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=snap, program_board=_pb_r12_2,
+                    linked_program='program', link_state='linked', program_ref_count=1,
+                    principal=other_p1, authority_state=demoted, operators=['host-op'],
+                ),
             )
 
         # (2) Stored-name-only record (writer_authority stripped) -> counts NOTHING!
@@ -6163,13 +6403,17 @@ class AuthorityModelV32Tests(unittest.TestCase):
         key = dispatch_pairing.attribution_key('kittrial', 'kit-r12', 'cmt_r12', SHA1)
         snap_bare['review_attributions'][key][0].pop('writer_authority', None)
         with self.assertRaises(dispatch_pairing.PairingRefusal):
+            _pb_r12_3 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-r12',
-                area_board=snap_bare, program_board=prog_store.read_raw(),
-                linked_program='program', link_state='linked', program_ref_count=1, native_labels=(),
+                area_board=snap_bare, program_board=_pb_r12_3, native_labels=(),
                 contribution_id='cmt_r12', commit=SHA1,
                 builder_actor='opusw-actor', approver_actor='usr_c000000000000001',
-                approver_principal=other_p1, authority_state=self.auth_state, operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=snap_bare, program_board=_pb_r12_3,
+                    linked_program='program', link_state='linked', program_ref_count=1,
+                    principal=other_p1, authority_state=self.auth_state, operators=['host-op'],
+                ),
             )
 
         # (3) P4-written record -> counts NOTHING!
@@ -6178,24 +6422,32 @@ class AuthorityModelV32Tests(unittest.TestCase):
             'route': 'ssh', 'kind': 'key', 'verified_id': None, 'party': ['unknown'], 'verified': False, 'actor': 'host-op',
         }
         with self.assertRaises(dispatch_pairing.PairingRefusal):
+            _pb_r12_4 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-r12',
-                area_board=snap_p4, program_board=prog_store.read_raw(),
-                linked_program='program', link_state='linked', program_ref_count=1, native_labels=(),
+                area_board=snap_p4, program_board=_pb_r12_4, native_labels=(),
                 contribution_id='cmt_r12', commit=SHA1,
                 builder_actor='opusw-actor', approver_actor='usr_c000000000000001',
-                approver_principal=other_p1, authority_state=self.auth_state, operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=snap_p4, program_board=_pb_r12_4,
+                    linked_program='program', link_state='linked', program_ref_count=1,
+                    principal=other_p1, authority_state=self.auth_state, operators=['host-op'],
+                ),
             )
 
         # (4) Authority read error (authority_state=None for P1 record) -> counts NOTHING (R5)!
         with self.assertRaises(dispatch_pairing.PairingRefusal):
+            _pb_r12_5 = prog_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-r12',
-                area_board=snap, program_board=prog_store.read_raw(),
-                linked_program='program', link_state='linked', program_ref_count=1, native_labels=(),
+                area_board=snap, program_board=_pb_r12_5, native_labels=(),
                 contribution_id='cmt_r12', commit=SHA1,
                 builder_actor='opusw-actor', approver_actor='usr_c000000000000001',
-                approver_principal=other_p1, authority_state=None, operators=['host-op'],
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=snap, program_board=_pb_r12_5,
+                    linked_program='program', link_state='linked', program_ref_count=1,
+                    principal=other_p1, authority_state=None, operators=['host-op'],
+                ),
             )
 
     def test_r6_v32_A_live_pm_refused_local_lane_review_attribution(self):
@@ -6908,14 +7160,20 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
                 self.assertEqual(res4['review_state'], 'awaiting-integration')
                 # NEG: replay same override with different operation_id is refused
                 with self.assertRaises(dispatch_pairing.PairingRefusal):
+                    _ab_m7 = store.read_raw()
                     dispatch_pairing.check_pairing(
                         stage='approve', project='kittrial', task_id='kit-m7-ov',
-                        area_board=store.read_raw(), program_board=None,
+                        area_board=_ab_m7, program_board=None,
                         native_labels=(), contribution_id=con4, commit=sha,
-                        builder_actor='agyneon', approver_actor='host-op', approver_principal=p5,
+                        builder_actor='agyneon', approver_actor='host-op',
                         standing_recommendations=(), override_decision_id=dec_ref,
-                        operation_id='op-a4-replay', caller_is_pm=True,
-                        decision_loader=loader, authority_state=self.auth_state, operators=['host-op'], owners=owners,
+                        operation_id='op-a4-replay',
+                        decision_loader=loader,
+                        decision=_decision_from_raw(
+                            project='kittrial', area_board=_ab_m7, program_board=None,
+                            caller_is_pm=True, principal=p5,
+                            authority_state=self.auth_state, operators=['host-op'], owners=owners,
+                        ),
                     )
 
     def test_r6_matrix_group8_scope_r5_faults_durable_writes_dispatch_writer_and_r7a(self):
@@ -6988,8 +7246,8 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
             )
         # (h) labels unknown (None) -> fails closed (PairingRefusal; never defaults to False!)
         with self.assertRaises(dispatch_pairing.PairingRefusal):
-            dispatch_pairing.is_task_security(task_id='t1', native_labels=None)
-        self.assertFalse(dispatch_pairing.is_task_security(task_id='t1', native_labels=()))
+            dispatch_pairing.is_task_security(task_id='t1', native_labels=None, decision=_decision_from_raw())
+        self.assertFalse(dispatch_pairing.is_task_security(task_id='t1', native_labels=(), decision=_decision_from_raw()))
         # (i) journal unreadable / symlink -> HostDispatchStore.read_raw fails closed
         if os.name != 'nt':
             sym_area = root / 'projects' / 'symarea'
@@ -7476,16 +7734,20 @@ class AuthorityModelR7Tests(unittest.TestCase):
         # (2a) INDETERMINATE NEVER returns active=False (even with zero lanes/flags)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as ind_err:
             dispatch_pairing.evaluate_board_activation(
-                project='kittrial', area_board=None, program_board=None,
-                linked_program='program', link_state=None, program_ref_count=1,
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=None, program_board=None,
+                    linked_program='program', link_state=None, program_ref_count=1,
+                ),
             )
         self.assertEqual(ind_err.exception.code, 'non_live_link')
 
         # (2b) Initialized empty registry (no lanes, pairing_ever_active=False) MUST be active=True
         empty_reg = dispatch_board.empty_board('kittrial')
         act_empty = dispatch_pairing.evaluate_board_activation(
-            project='kittrial', area_board=empty_reg, program_board=None,
-            linked_program=None, link_state=None, program_ref_count=0,
+            decision=_decision_from_raw(
+                project='kittrial', area_board=empty_reg, program_board=None,
+                linked_program=None, link_state=None, program_ref_count=0,
+            ),
         )
         self.assertTrue(act_empty['active'], 'C02/R6: initialized empty registry lacks proof of non-pairing -> active')
 
@@ -7946,6 +8208,7 @@ class AuthorityModelR7Tests(unittest.TestCase):
         self.assertTrue(
             dispatch_pairing.is_task_security(
                 task_id='kit-created-unknown', native_labels=(), area_board=snap_after,
+                decision=_decision_from_raw(area_board=snap_after),
             ),
             'C05: unresolved pending latch after failed create ID extraction must classify task as security=True',
         )
@@ -8117,14 +8380,18 @@ class AuthorityModelR7Tests(unittest.TestCase):
         p1_codex_same = da.Principal('web', 'session', 'usr_e000000000000004', 'different-display-name',
                                      user_id='usr_e000000000000004', verified=True)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as party_err:
+            _ab_std1 = area_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-std1',
                 contribution_id=cid, commit=SHA1,
-                area_board=area_store.read_raw(), program_board=None,
+                area_board=_ab_std1, program_board=None,
                 native_labels=(), builder_actor='opusw-actor', approver_actor='different-display-name',
-                approver_principal=p1_codex_same,
                 standing_recommendations=proj,
-                authority_state=self.auth_state, operators=['host-op'], owners={},
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=_ab_std1, program_board=None,
+                    principal=p1_codex_same,
+                    authority_state=self.auth_state, operators=['host-op'], owners={},
+                ),
             )
         self.assertEqual(party_err.exception.code, 'insufficient_reviews',
                          'C06: stored author_party must exclude approver sharing verified party even with different actor name')
@@ -8754,12 +9021,8 @@ class AuthorityModelR7Tests(unittest.TestCase):
             tree = ast.parse(pyfile.read_text(encoding='utf-8'), filename=pyfile.name)
             for node in ast.walk(tree):
                 if isinstance(node, ast.FunctionDef) and node.name in s1_authority_defs:
-                    # dispatch_board.has_pm_standing is only allowed as a thin delegator to dispatch_authority!
-                    if pyfile.name == 'dispatch_board.py' and node.name == 'has_pm_standing':
-                        body_src = ast.unparse(node) if hasattr(ast, 'unparse') else ''
-                        self.assertIn('dispatch_authority', body_src)
-                        continue
-                    self.fail('C12/§6 AST pin: %s redefines S1 authority primitive %s' % (pyfile.name, node.name))
+                    # R-Q2(2c): dispatch_board.has_pm_standing is deleted; ZERO exemptions outside dispatch_authority.py!
+                    self.fail('C12/§6/R-Q2(2c) AST pin: %s redefines S1 authority primitive %s' % (pyfile.name, node.name))
 
         # (2) endpoint.execute must forward ALL FOUR kwargs to check_route_exclusivity
         ep_tree = ast.parse((kit_dir / 'endpoint.py').read_text(encoding='utf-8'), filename='endpoint.py')
@@ -8805,10 +9068,14 @@ class AuthorityModelR7Tests(unittest.TestCase):
                 and id(n) not in docs and ('endpoint.py' in n.value or 'endpoint.execute' in n.value)
                 for n in ast.walk(tree)
             )
-            if imp or lit:
+            cfg_ep = (
+                any(isinstance(n, ast.Constant) and n.value == 'endpoint' and id(n) not in docs for n in ast.walk(tree))
+                and any(isinstance(n, ast.Constant) and n.value == '--root' and id(n) not in docs for n in ast.walk(tree))
+            )
+            if imp or lit or cfg_ep:
                 launchers_found.add(rel)
         expected_launchers = {
-            'admin.py', 'dispatch_board.py', 'http_service.py', 'office_service.py',
+            'admin.py', 'client.py', 'dispatch_board.py', 'http_service.py', 'office_service.py',
             'onboarding.py', 'setup_assistant.py', 'ssh_forced_command.py', 'worker.py',
             'tools/http_rev3_probe.py', 'tools/http_rev4_probe.py', 'tools/http_rev5_probe.py',
             'tools/read_timing.py', 'tools/strict_canonical_endpoint.py',
@@ -9427,7 +9694,7 @@ class AuthorityModelR8Tests(unittest.TestCase):
         self.assertFalse(
             dispatch_pairing.is_task_security(
                 task_id='kit-ordinary', native_labels=(), area_board=merged,
-                project='kittrial', r3_state='STANDALONE',
+                decision=_decision_from_raw(project='kittrial', area_board=merged, r3_state='STANDALONE'),
             ),
             'D06: unrelated ordinary task must stay non-security after restoring backup taken during resolved pending latch',
         )
@@ -9758,13 +10025,18 @@ class AuthorityModelR8Tests(unittest.TestCase):
             # No author_party! And 'legacy-alias' is NOT in users, owners, or operators!
         }
         with self.assertRaises(dispatch_pairing.PairingRefusal) as leg_err:
+            _ab_d10 = area_store.read_raw()
             dispatch_pairing.check_pairing(
                 stage='approve', project='kittrial', task_id='kit-d10',
-                area_board=area_store.read_raw(), link_state=None, program_ref_count=0,
+                area_board=_ab_d10,
                 native_labels=(), contribution_id='c1', commit=SHA1,
-                builder_actor='opusw-actor', approver_actor='ac-actor', approver_principal=ac_da,
+                builder_actor='opusw-actor', approver_actor='ac-actor',
                 standing_recommendations=[legacy_rec],
-                authority_state=self.auth_state, operators=['host-op'], owners={},
+                decision=_decision_from_raw(
+                    project='kittrial', area_board=_ab_d10, link_state=None, program_ref_count=0,
+                    principal=ac_da,
+                    authority_state=self.auth_state, operators=['host-op'], owners={},
+                ),
             )
         self.assertEqual(leg_err.exception.code, 'insufficient_reviews',
                          'D10: unbound legacy verified recommendation without verified party must NOT count')
@@ -10105,13 +10377,22 @@ class AuthorityModelR8Tests(unittest.TestCase):
         finally:
             tmp_path.unlink(missing_ok=True)
 
-        # Sibling discovery on bigblue (no own board) with atomic temp in kittrial's journal_dir (no snapshot)
+        # R-Q1 (B4 option b): Sibling discovery on bigblue (no own board) with atomic temp in orphanproj's
+        # journal_dir AND kittrial's board present returns True (active_candidate) without raising;
+        # on a truly board-free root (no board markers anywhere under root/projects) returns False!
         orphan_dir = self.projects / 'orphanproj'
         (orphan_dir / '.dispatch-board').mkdir(parents=True, exist_ok=True)
         (orphan_dir / '.dispatch-board' / tmp_fname).write_text('{"partial": true', encoding='utf-8')
-        self.assertFalse(
+        self.assertTrue(
             dispatch_board.area_may_have_board(self.root, self.area_b_dir, 'bigblue'),
-            'D13: area_may_have_board must tolerate coordination.atomic temp in unrelated sibling journal',
+            'R-Q1/B4/D13: area_may_have_board must return True when sibling markers exist while tolerating atomic tmp',
+        )
+        bf_root = self.tmp / 'bf-root'
+        bf_area = bf_root / 'projects' / 'bigblue'
+        (bf_area / '.beads').mkdir(parents=True, exist_ok=True)
+        self.assertFalse(
+            dispatch_board.area_may_have_board(bf_root, bf_area, 'bigblue'),
+            'R-Q1/B4: area_may_have_board must return False on a truly board-free root',
         )
 
         # Non-atomic junk filename MUST still be rejected!
@@ -10163,12 +10444,17 @@ class AuthorityModelR8Tests(unittest.TestCase):
                     and id(n) not in docs and ('endpoint.py' in n.value or 'endpoint.execute' in n.value)
                     for n in ast.walk(tree)
                 )
-                if imp or lit:
+                cfg_ep = (
+                    any(isinstance(n, ast.Constant) and n.value == 'endpoint' and id(n) not in docs for n in ast.walk(tree))
+                    and any(isinstance(n, ast.Constant) and n.value == '--root' and id(n) not in docs for n in ast.walk(tree))
+                )
+                if imp or lit or cfg_ep:
                     found.add(rel)
             return found
 
         expected_callers = {
             'admin.py',
+            'client.py',
             'dispatch_board.py',
             'http_service.py',
             'office_service.py',
@@ -10465,15 +10751,22 @@ class AuthorityModelR9Tests(unittest.TestCase):
             str(self.root), service=svc,
         )
 
-        def _direct_endpoint(action, project_id, actor, args, *, authority=None,
-                             require_authority=False, extra=None, operation_id=None, route=None, timeout=None):
+        def _direct_endpoint(action, project_id, actor, args, attachments=None, *, authority=None,
+                             require_authority=False, extra=None, operation_id=None, route=None, timeout=None,
+                             lanes_scope=None, account_identity=None, **_unused):
             req = {'project': project_id, 'actor': actor, 'action': action, 'args': list(args)}
+            if attachments is not None:
+                req['attachments'] = attachments
             if authority is not None:
                 req['authority'] = authority
             if operation_id is not None:
                 req['operation_id'] = operation_id
             if route is not None:
                 req['route'] = route
+            if lanes_scope is not None:
+                req['lanes_scope'] = lanes_scope
+            if account_identity is not None:
+                req['account_identity'] = account_identity
             if extra:
                 req.update(extra)
             acfg = endpoint.AuthorityConfig(str(st_path), str(st_path) + '.lock', ep_backend.actor_namespace)
@@ -10482,14 +10775,30 @@ class AuthorityModelR9Tests(unittest.TestCase):
                 'bigblue': [{'id': 'bigblue-m', 'title': 'm', 'status': 'open', 'labels': []}],
                 'program': [{'id': 'program-m', 'title': 'm', 'status': 'open', 'labels': []}],
             }
-            def _fake_native(argv, env=None, timeout=None):
+            def _fake_native(argv, env=None, timeout=None, **_kw):
                 if callable(native_run_hook):
                     hooked = native_run_hook(argv, env=env, timeout=timeout)
                     if hooked is not None:
                         return hooked
                 pdir = Path(argv[argv.index('--directory') + 1]).name
+                rows_p = native_rows.get(pdir, [])
+                if 'comments' in argv and 'add' in argv:
+                    tid_c = argv[argv.index('add') + 1]
+                    cid_c = 'cmt_can_%d' % (sum(len(r.get('comments') or []) for r in rows_p) + 1)
+                    act_c = argv[argv.index('--actor') + 1] if '--actor' in argv else 'actor'
+                    for r in rows_p:
+                        if r.get('id') == tid_c:
+                            r.setdefault('comments', []).append({
+                                'id': cid_c, 'author': act_c, 'text': argv[-2], 'created_at': '2026-12-09T14:00:00Z',
+                            })
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({'id': cid_c}) + '\n', stderr='')
+                if 'show' in argv:
+                    s_idx = argv.index('show')
+                    want = [tok for tok in argv[s_idx + 1:] if not tok.startswith('-')]
+                    matched = [r for r in rows_p if not want or r.get('id') in want]
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(matched) + '\n', stderr='')
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout='\n'.join(json.dumps(r) for r in native_rows.get(pdir, [])) + '\n', stderr=''
+                    argv, 0, stdout='\n'.join(json.dumps(r) for r in rows_p) + '\n', stderr=''
                 )
             links_map = prog_links_map if prog_links_map is not None else {}
             def _fake_links(rows, ops=None):
@@ -10500,6 +10809,7 @@ class AuthorityModelR9Tests(unittest.TestCase):
                             return {'schema_version': 1, 'items': items}
                 return {'schema_version': 1, 'items': []}
             with mock.patch.object(endpoint.native, 'run', side_effect=_fake_native), \
+                 mock.patch.object(endpoint.subprocess, 'run', side_effect=_fake_native), \
                  mock.patch.object(reference_records, 'links', side_effect=_fake_links):
                 try:
                     return endpoint.execute(
@@ -10679,7 +10989,14 @@ class AuthorityModelR9Tests(unittest.TestCase):
 
         # (1) Canonical HTTP POST lane-set holds authority lock DURING write_snapshot_and_journal
         links_map = self._live_link_items('program', 'kittrial')
-        svc, _, handler = self._make_canonical_http_handler(prog_links_map=links_map)
+        d08_rows = {
+            'kittrial': [
+                {'id': 'kittrial-m', 'title': 'm', 'status': 'open', 'labels': []},
+                {'id': 'kit-d08', 'title': 'D08 task', 'status': 'open', 'labels': []},
+            ],
+            'program': [{'id': 'program-m', 'title': 'm', 'status': 'open', 'labels': []}],
+        }
+        svc, _, handler = self._make_canonical_http_handler(prog_links_map=links_map, native_rows_by_proj=d08_rows)
         auth_lock_path = Path(str(svc.store.path) + '.lock')
         seen_locked_web = []
         orig_write = dispatch_board.HostDispatchStore.write_snapshot_and_journal
@@ -10737,9 +11054,13 @@ class AuthorityModelR9Tests(unittest.TestCase):
         )
 
         # (3) A4 / Q6(b): coordinator reference-apply (single and items batch) touching program.* takes EX interface_lock
+        (self.program_dir / '.sessions.json').write_text(
+            json.dumps({'schema_version': 1, 'records': {}, 'owners': {'host-op': 'person:host-op'}}),
+            encoding='utf-8',
+        )
         for label, payload in (
-            ('single', {'key': 'program.area.kittrial', 'operation': 'retire', 'reason': 'r'}),
-            ('batch', {'items': [{'key': 'program.area.kittrial', 'operation': 'retire', 'reason': 'r'}]}),
+            ('single', {'key': 'program.area.kittrial', 'operation': 'accept', 'reason': 'r'}),
+            ('batch', {'items': [{'key': 'program.area.kittrial', 'reason': 'r'}]}),
         ):
             ex_seen = []
             orig_apply = reference_records.apply_native if label == 'single' else reference_records.apply_batch
@@ -10753,12 +11074,13 @@ class AuthorityModelR9Tests(unittest.TestCase):
             }
             patch_name = 'apply_native' if label == 'single' else 'apply_batch'
             with mock.patch.object(reference_records, patch_name, side_effect=_spy_ref):
-                out_ref = endpoint.execute(self.root, req_ref)
+                out_ref = endpoint.execute(self.root, req_ref, key_principal='person:host-op')
             self.assertEqual(out_ref.get('returncode'), 0, 'A4 (%s): reference-apply failed: %r' % (label, out_ref))
             self.assertEqual(ex_seen, [True],
                              'A4 (%s): coordinator reference-apply touching program.* must hold EX interface_lock' % label)
 
         # (4) B5: per_item_lock with authority_config (needs_authority_lock) acquires project lock BEFORE authority lock
+        import contextlib
         lock_order = []
         acfg_b5 = endpoint.AuthorityConfig(store=str(custom_state), lock=str(custom_lock))
         orig_fl = endpoint.http_authority.file_lock if hasattr(endpoint, 'http_authority') else None
@@ -10774,9 +11096,10 @@ class AuthorityModelR9Tests(unittest.TestCase):
             'project': 'kittrial', 'actor': 'host-op', 'action': 'coordinator',
             'operation_id': 'op-b5-batch-1',
             'args': ['reference-apply', '@attachment:0'],
-            'attachments': {'0': {'flag': '--file', 'text': json.dumps({'items': [{'key': 'ref.other', 'operation': 'accept'}]})}},
+            'attachments': {'0': {'flag': '--file', 'text': json.dumps({'items': [{'key': 'ref.other'}]})}},
         }
         with mock.patch.object(_ha_b5, 'file_lock', side_effect=_trace_file_lock), \
+             mock.patch.object(endpoint, 'coordinator_refusal', return_value=None), \
              mock.patch.object(reference_records, 'apply_batch', return_value={'items': [{'result': 'accepted'}]}):
             out_b5 = endpoint.execute(self.root, req_b5, authority_config=acfg_b5)
         self.assertEqual(out_b5.get('returncode'), 0)
@@ -11011,8 +11334,8 @@ class AuthorityModelR9Tests(unittest.TestCase):
 
         # Register 2 lanes (anthropic builder + google reviewer) on standalone in-process board
         for lane in (
-            self._sample_local_lane('opusw', 'opusw-actor', 'anthropic'),
-            self._sample_local_lane('agyneon', 'agyneon-actor', 'google'),
+            self._sample_local_lane('opusw', 'usr_e000000000000001', 'anthropic'),
+            self._sample_local_lane('agyneon', 'usr_e000000000000003', 'google'),
         ):
             with mock.patch.object(handler, '_json_body', return_value=lane):
                 c, _ = handler.project_dispatch_write(mock.Mock(params={'pid': 'kittrial', 'op': 'lane-set'}, principal=ac_p))
@@ -11032,14 +11355,14 @@ class AuthorityModelR9Tests(unittest.TestCase):
                         'D05: child of parent missing labels field MUST be latched sticky_security')
 
         # Contribute + 1 reviewer recommend -> approve MUST refuse (security requires 2 vendors)
-        backend.state['tasks'][child_id]['assignee'] = 'opusw-actor'
+        backend.state['tasks'][child_id]['assignee'] = 'usr_e000000000000001'
         c_res = backend._review_add(opus_p, 'kittrial', {
             'task_id': child_id, 'operation': 'contribute', 'operation_id': 'op-d05-c',
             'commit': SHA1, 'base_commit': BASE_SHA, 'bundle_sha256': BUNDLE_SHA, 'summary': 'work',
         })
-        cid = c_res['comment_id']
-        backend._recommend(agy_p, 'kittrial', {
-            'task_id': child_id, 'operation_id': 'op-d05-r', 'contribution': cid,
+        cid = c_res.get('comment_id') or c_res['contribution']['id']
+        backend._review_add(agy_p, 'kittrial', {
+            'task_id': child_id, 'operation': 'recommend', 'operation_id': 'op-d05-r', 'contribution': cid,
             'commit': SHA1, 'verdict': 'approve', 'summary': 'ok', 'items': [],
         })
         with self.assertRaises(http_service.HttpError) as app_err:
@@ -11078,10 +11401,10 @@ class AuthorityModelR9Tests(unittest.TestCase):
             authority_state=self.auth_state, now='2026-12-09T10:02:00Z',
         )
         _, _, h_can = self._make_canonical_http_handler(native_rows_by_proj={'kittrial': [c_row]})
-        app_ctx = mock.Mock(
-            params={'pid': 'kittrial', 'tid': 'kit-d05-c'}, principal=ac_p,
-            payload={'operation': 'approve', 'contribution': 'cmt_d05_c', 'previous': 'cmt_d05_c', 'summary': 'ship'},
-            idempotency_key=None, route_target=None, authorize=None,
+        app_ctx = http_service.RouteContext(
+            ac_p,
+            {'operation': 'approve', 'operation_id': 'op-d05-can', 'contribution': 'cmt_d05_c', 'previous': 'cmt_d05_c', 'summary': 'ship'},
+            {}, {'pid': 'kittrial', 'tid': 'kit-d05-c'}, 'req-d05', None, 'a' * 64, 'session', True, None,
         )
         with self.assertRaises(http_service.HttpError) as can_err:
             h_can.reviews_add(app_ctx)
@@ -11276,15 +11599,15 @@ class AuthorityModelR9Tests(unittest.TestCase):
         # Set up clean standalone active board on bigblue
         bb_store = dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue')
         dispatch_board.lane_set(
-            bb_store, self._sample_local_lane('opusw', 'opusw-actor', 'anthropic', area='bigblue'),
+            bb_store, self._sample_local_lane('opusw', 'usr_e000000000000001', 'anthropic', area='bigblue'),
             caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z',
         )
-        t_b10 = _make_fake_bd_rows('bb-b10', assignee='opusw-actor')[0]
+        t_b10 = _make_fake_bd_rows('bb-b10', assignee='usr_e000000000000001')[0]
         b10_comments = []
         def _native_b10(argv, env=None, timeout=None):
             if 'comments' in argv and 'add' in argv:
                 cid_b = 'cmt_b10_%d' % (len(b10_comments) + 1)
-                co = {'id': cid_b, 'author': 'opusw-actor', 'text': argv[-2], 'created_at': '2026-12-09T13:00:00Z'}
+                co = {'id': cid_b, 'author': 'usr_e000000000000001', 'text': argv[-2], 'created_at': '2026-12-09T13:00:00Z'}
                 b10_comments.append(co)
                 t_b10['comments'].append(co)
                 return subprocess.CompletedProcess(argv, 0, json.dumps({'id': cid_b}) + '\n', '')
@@ -11293,11 +11616,11 @@ class AuthorityModelR9Tests(unittest.TestCase):
         st_b10 = self._write_http_state(path=self.tmp / 'http-b10.json')
         acfg_b10 = endpoint.AuthorityConfig(store=str(st_b10), lock=str(st_b10) + '.lock')
         req_b10 = {
-            'project': 'bigblue', 'actor': 'opusw-actor', 'action': 'review',
+            'project': 'bigblue', 'actor': 'usr_e000000000000001', 'action': 'review',
             'operation_id': 'op-b10-retry',
             'args': ['bb-b10', '@attachment:0'],
             'attachments': {'0': {'flag': '--file', 'text': json.dumps(c_pay_b10)}},
-            'authority': {'via': 'session', 'user_id': 'usr_e000000000000001', 'session_hash': 'sess_opus_r9', 'project': 'bigblue', 'capability': 'write'},
+            'authority': {'via': 'session', 'user_id': 'usr_e000000000000001', 'session_hash': 'sess_opus_r9', 'project': 'bigblue', 'capability': http_authority.CAP_REVIEWS},
         }
         # Give usr_e000000000000001 contributor on bigblue
         import http_auth
@@ -11332,7 +11655,14 @@ class AuthorityModelR9Tests(unittest.TestCase):
         import http_service
 
         links_map = self._live_link_items('program', 'kittrial')
-        svc, _, handler = self._make_canonical_http_handler(prog_links_map=links_map)
+        d08_rows = {
+            'kittrial': [
+                {'id': 'kittrial-m', 'title': 'm', 'status': 'open', 'labels': []},
+                {'id': 'kit-d08', 'title': 'D08 task', 'status': 'open', 'labels': []},
+            ],
+            'program': [{'id': 'program-m', 'title': 'm', 'status': 'open', 'labels': []}],
+        }
+        svc, _, handler = self._make_canonical_http_handler(prog_links_map=links_map, native_rows_by_proj=d08_rows)
         pm1_p = http_service.Principal('usr_a000000000000001', 'usr_a000000000000001', False, 'session', 'usr_a000000000000001', session_hash='sess_pm_r9')
         pm2_p = http_service.Principal('usr_a000000000000002', 'usr_a000000000000002', False, 'session', 'usr_a000000000000002', session_hash='sess_pm2_r9')
         ac_p = http_service.Principal('usr_b000000000000001', 'usr_b000000000000001', False, 'session', 'usr_b000000000000001', session_hash='sess_ac_r9')
@@ -11516,11 +11846,12 @@ class AuthorityModelR9Tests(unittest.TestCase):
             'task_id': t['id'], 'operation': 'contribute', 'operation_id': 'op-d10-c',
             'commit': SHA1, 'base_commit': BASE_SHA, 'bundle_sha256': BUNDLE_SHA, 'summary': 'work',
         })
-        cid = c_res['comment_id']
+        cid = c_res.get('comment_id') or c_res['contribution']['id']
         # Inject legacy verified recommendation lacking author_party whose author IS a live user in auth_state!
         backend.state.setdefault('recommendations', {})[t['id']] = [{
             'id': 'rec_leg_1', 'operation_id': 'op-d10-r', 'actor': 'usr_e000000000000003',
-            'contribution': cid, 'commit': SHA1, 'verdict': 'approve', 'summary': 'ok',
+            'contribution_id': cid, 'after': 1, 'created_at': '2026-12-09T12:00:00Z',
+            'commit': SHA1, 'verdict': 'approve', 'summary': 'ok',
             'reviewer_lane': 'agyneon', 'reviewer_vendor': 'google', 'author_verified': True,
         }]
         with self.assertRaises(http_service.HttpError) as d10_err:
@@ -11644,6 +11975,7 @@ class AuthorityModelR9Tests(unittest.TestCase):
         import http_authority
         import reference_records
 
+        self._write_http_state()
         area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
         prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
         dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
@@ -11695,7 +12027,8 @@ class AuthorityModelR9Tests(unittest.TestCase):
         dispatch_board.record_pending_security_latch(
             area_store, 'create-op-' + op_id, caller='host-op', source='label', now='2026-12-09T10:10:00Z',
         )
-        with mock.patch.object(admin.native, 'run',
+        import native as _nat_q2
+        with mock.patch.object(_nat_q2, 'run',
                                return_value=subprocess.CompletedProcess(['bd'], 0, json.dumps([{'id': 'kit-q2-1', 'title': 'S', 'labels': ['security']}]) + '\n', '')):
             rep = admin.dispatch_reconcile_pending(
                 self.root, 'kittrial', operation_id=op_id, task_id='kit-q2-1', actor='host-op',
@@ -11776,12 +12109,14 @@ class AuthorityModelR9Tests(unittest.TestCase):
         opus_p = http_service.Principal('usr_e000000000000001', 'opusw-actor', False, 'session', 'usr_e000000000000001', session_hash='sess_opus_r9')
 
         # (1a) Canonical board-free GET /board (200), contribute (201), approve (201)
-        t_bf = _make_fake_bd_rows('kit-bf-r9', assignee='opusw-actor')[0]
+        t_bf = _make_fake_bd_rows('kit-bf-r9', assignee='usr_e000000000000001')[0]
         def _hook_bf(argv, env=None, timeout=None):
             if 'comments' in argv and 'add' in argv:
                 cid_x = 'cmt_bf_%d' % (len(t_bf['comments']) + 1)
                 t_bf['comments'].append({'id': cid_x, 'author': argv[argv.index('--actor') + 1], 'text': argv[-2], 'created_at': '2026-12-09T10:00:00Z'})
                 return subprocess.CompletedProcess(argv, 0, json.dumps({'id': cid_x}) + '\n', '')
+            if 'show' in argv:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([t_bf]) + '\n', '')
             return subprocess.CompletedProcess(argv, 0, json.dumps(t_bf) + '\n', '')
 
         _, _, h_can = self._make_canonical_http_handler(native_run_hook=_hook_bf)
@@ -11789,18 +12124,20 @@ class AuthorityModelR9Tests(unittest.TestCase):
         st_b, _ = h_can.project_board(mock.Mock(params={'pid': 'kittrial'}, query={}, principal=ac_p))
         self.assertEqual(st_b, 200, 'D15/A1: canonical GET /board on board-free project must return 200')
 
-        c_ctx = mock.Mock(
-            params={'pid': 'kittrial', 'tid': 'kit-bf-r9'}, principal=opus_p,
-            payload={'operation': 'contribute', 'commit': SHA1, 'base_commit': BASE_SHA, 'bundle_sha256': BUNDLE_SHA, 'summary': 'work'},
-            idempotency_key='ik-bf-c', route_target=None, authorize=None,
+        c_pay_bf = {k: v for k, v in _contribute_payload('kit-bf-r9', 'op-bf-c', SHA1).items()
+                    if k not in ('task', 'schema_version')}
+        c_ctx = http_service.RouteContext(
+            opus_p,
+            c_pay_bf,
+            {}, {'pid': 'kittrial', 'tid': 'kit-bf-r9'}, 'req-bf-c', 'ik-bf-c', 'b' * 64, 'session', True, None,
         )
         st_c, body_c = h_can.reviews_add(c_ctx)
         self.assertEqual(st_c, 201, 'A1: canonical contribute on board-free project must return 201')
-        cid_bf = body_c['comment_id']
-        a_ctx = mock.Mock(
-            params={'pid': 'kittrial', 'tid': 'kit-bf-r9'}, principal=ac_p,
-            payload={'operation': 'approve', 'contribution': cid_bf, 'previous': cid_bf, 'summary': 'ship'},
-            idempotency_key='ik-bf-a', route_target=None, authorize=None,
+        cid_bf = body_c.get('comment_id') or body_c['contribution']['id']
+        a_ctx = http_service.RouteContext(
+            ac_p,
+            {'operation': 'approve', 'operation_id': 'op-bf-a', 'contribution': cid_bf, 'previous': cid_bf, 'summary': 'ship'},
+            {}, {'pid': 'kittrial', 'tid': 'kit-bf-r9'}, 'req-bf-a', 'ik-bf-a', 'c' * 64, 'session', True, None,
         )
         st_a, _ = h_can.reviews_add(a_ctx)
         self.assertEqual(st_a, 201, 'A1: canonical approve on board-free project must return 201')
@@ -11810,12 +12147,13 @@ class AuthorityModelR9Tests(unittest.TestCase):
         st_in['program_links'] = {'kittrial': {'program': 'program', 'link_state': 'linked'}}
         _, backend_i, handler_i, _ = self._make_inprocess_http_handler(state=st_in)
         ti = backend_i._task_create(ac_p, 'kittrial', {'title': 'Linked board-free'})
-        backend_i.state['tasks'][ti['id']]['assignee'] = 'opusw-actor'
+        backend_i.state['tasks'][ti['id']]['assignee'] = 'usr_e000000000000001'
         res_ok = backend_i._review_add(opus_p, 'kittrial', {
             'task_id': ti['id'], 'operation': 'contribute', 'operation_id': 'op-b1-ok',
             'commit': SHA1, 'base_commit': BASE_SHA, 'bundle_sha256': BUNDLE_SHA, 'summary': 'ok',
         })
-        self.assertTrue(res_ok.get('comment_id'), 'A2/B1: linked board-free in-process contribute must succeed')
+        self.assertTrue(res_ok.get('comment_id') or (res_ok.get('contribution') or {}).get('id'),
+                        'A2/B1: linked board-free in-process contribute must succeed')
 
         # Paired B1 negative: add ANY dispatch_boards entry -> 409 non_live_link (kills mutant c!)
         other_store_i = backend_i._dispatch_store('program', writable=True)

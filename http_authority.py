@@ -1382,9 +1382,14 @@ def file_lock(path, timeout=60.0, poll=0.02, shared=False):
     """
     held = getattr(_LOCAL, 'held', None)
     if held is None:
-        held = _LOCAL.held = set()
+        held = _LOCAL.held = {}
+    elif isinstance(held, set):
+        held = _LOCAL.held = {k: 'EX' for k in held}
     key = os.path.abspath(str(path))
+    mode = 'SH' if shared else 'EX'
     if key in held:
+        if held[key] == 'SH' and not shared:
+            raise RuntimeError('Cannot upgrade shared file_lock to exclusive on the same thread: %s' % key)
         yield
         return
     directory = os.path.dirname(key)
@@ -1410,11 +1415,11 @@ def file_lock(path, timeout=60.0, poll=0.02, shared=False):
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Timed out waiting for lock %s' % key)
                 time.sleep(poll)
-        held.add(key)
+        held[key] = mode
         try:
             yield
         finally:
-            held.discard(key)
+            held.pop(key, None)
     finally:
         try:
             handle.seek(0)
@@ -3220,7 +3225,7 @@ def block_mismatch_denial(request, authority_config):
 
 def run_guarded(request, journal_path, effect, authority_config=None,
                 require_authority=False, runner=None, journal_options=None, account_identity=False,
-                identity_check=None):
+                identity_check=None, require_authority_lock=False, reconcile_unknown=None):
     """Run one canonical mutation through the live-authority and identity boundary.
 
     Returns the canonical response envelope (the same shape ``endpoint.py`` emits).
@@ -3275,7 +3280,8 @@ def run_guarded(request, journal_path, effect, authority_config=None,
     # so skipping it weakens no authority check; every request that validates
     # authority, reserves an identity or runs an identity check still takes it.
     needs_authority_lock = lock_path is not None and bool(
-        authority is not None or operation_id or account_identity or identity_check is not None)
+        require_authority_lock or authority is not None or operation_id or account_identity
+        or identity_check is not None)
     context = file_lock(lock_path) if needs_authority_lock else _no_lock()
     with context:
         if trusted and authority is not None:
@@ -3333,8 +3339,23 @@ def run_guarded(request, journal_path, effect, authority_config=None,
                     # stored without a time (by a kit from before the time was kept).
                     stored = entry.get('envelope')
                     return dict(stored, replayed=True) if isinstance(stored, dict) else stored
-                # The prior attempt reserved the identity and its outcome is unknown:
-                # preserve uncertainty rather than repeating a possibly committed effect.
+                # The prior attempt reserved the identity and its outcome is unknown.
+                # B10: when caller supplies a reconcile-only handler (never repeating the native write),
+                # try reconciling from committed native state and committing the journal receipt.
+                if callable(reconcile_unknown):
+                    try:
+                        rec_env = reconcile_unknown(entry)
+                    except Exception:
+                        rec_env = None
+                    if isinstance(rec_env, dict) and rec_env.get('returncode') in (None, 0):
+                        stamp_write(rec_env)
+                        try:
+                            journal.complete(operation_id, rec_env, request_hash, principal)
+                        except JournalFull:
+                            return _envelope(124, stderr='Operation committed but the journal could '
+                                                         'not retain the response; reconcile canonical '
+                                                         'state before retrying.\n')
+                        return rec_env
                 return _envelope(124, stderr='Operation identity reserved; outcome unknown. '
                                              'Reconcile canonical state before retrying.\n')
             try:

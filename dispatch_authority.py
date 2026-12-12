@@ -209,6 +209,41 @@ def _verify_web_identity(authority_state, descriptor, *, now=None, raw_now=None)
     return False, None, {}
 
 
+def verify_web_actor_binding(authority_config, request):
+    """Fail-fast web actor-head binding check for S1 board actions (consolidates endpoint.py:2307-2327).
+
+    Verifies live session/credential liveness and that the http actor id matches the descriptor's
+    user_id or agent_id without requiring direct area CAP_READ/CAP_COORDINATE first (so Q1 web_operators
+    and Q2 LIVE program PMs reach decide_authority under lock). Grants NO standing on its own.
+    Returns None when valid, or an endpoint error envelope dict (returncode=126) on refusal.
+    """
+    import http_authority as _ha_db
+    _head_db = _ha_db.http_actor_id(request.get('actor'))
+    if _head_db is None:
+        return None
+    _auth_db = request.get('authority')
+    if not isinstance(_auth_db, dict):
+        return {'returncode': 126, 'stdout': '', 'stderr': 'Live authority descriptor required\n', 'authority_status': 401}
+    _desc_db = {k: v for k, v in _auth_db.items() if k not in ('store', 'lock')}
+    try:
+        _st_db = _ha_db.read_state(authority_config.store)
+    except _ha_db.AuthorityDenied as _den_db:
+        return {'returncode': 126, 'stdout': '', 'stderr': '%s\n' % _den_db.message, 'authority_status': _den_db.status}
+    _ok_id, _, _info_db = _verify_web_identity(_st_db, _desc_db)
+    if not _ok_id:
+        return {'returncode': 126, 'stdout': '', 'stderr': 'Authentication is no longer valid\n', 'authority_status': 401}
+    _allowed_db = {_info_db.get('user_id')}
+    if _info_db.get('agent_id'):
+        _allowed_db.add(_info_db['agent_id'])
+    if _head_db not in _allowed_db:
+        return {
+            'returncode': 126, 'stdout': '',
+            'stderr': 'The actor is not the account or agent the live-authority descriptor names\n',
+            'authority_status': 403,
+        }
+    return None
+
+
 def verify_inprocess_principal_live(principal, authority_state, *, now=None, raw_now=None):
     """Verify an in-process http_auth.Principal's live session/credential under lock (C11)."""
     if principal is None or not isinstance(authority_state, dict):
@@ -1023,11 +1058,10 @@ def resolve_verified_recommendation_party(
     web_operators=None,
     owners=None,
 ):
-    """D10 / R8: Resolve a verified party for a recommendation without bare-name fallback.
+    """D10 / Q4 / R8: Resolve the historically proven verified party for a recommendation.
 
-    Prefers stored verified `rec['author_party']`. For legacy `author_verified=True` rows lacking
-    `author_party`, requires affirmative binding evidence in `authority_state['users']`, `owners`,
-    or `operators` — NEVER falling back to `('name', ...)` (returns `PARTY_UNKNOWN` when unproven).
+    Requires stored verified `rec['author_party']` (never `PARTY_UNKNOWN` and never `('name', ...)`).
+    Zero fallback to current `authority_state['users']`, `owners`, or `operators` (PM ruling Q4).
     """
     if not isinstance(rec, dict):
         return PARTY_UNKNOWN
@@ -1037,31 +1071,6 @@ def resolve_verified_recommendation_party(
         if dp == PARTY_UNKNOWN or (isinstance(dp, tuple) and dp and dp[0] == 'name'):
             return PARTY_UNKNOWN
         return dp
-    author = rec.get('author') or rec.get('actor')
-    if not isinstance(author, str) or not author.strip():
-        return PARTY_UNKNOWN
-    # Affirmative binding checks only (never name fallback!)
-    if isinstance(authority_state, dict):
-        users = authority_state.get('users') or {}
-        if author in users and isinstance(users.get(author), dict):
-            p, _, _ = _party_and_meta(
-                author, area_project=area_project, linked_program=linked_program,
-                r3_state=r3_state, authority_state=authority_state,
-                operators=operators, web_operators=web_operators, owners=owners,
-            )
-            if p != PARTY_UNKNOWN and p[0] != 'name':
-                return p
-    if isinstance(owners, dict) and isinstance(owners.get(author), str) and owners[author].strip():
-        p, _, _ = _party_and_meta(
-            author, area_project=area_project, linked_program=linked_program,
-            r3_state=r3_state, authority_state=authority_state,
-            operators=operators, web_operators=web_operators, owners=owners,
-        )
-        if p != PARTY_UNKNOWN and p[0] != 'name':
-            return p
-    ops = normalize_operators(operators)
-    if author in ops:
-        return PARTY_OPERATOR
     return PARTY_UNKNOWN
 
 
@@ -1396,3 +1405,541 @@ def derive_r3_link_state(
         return 'STANDALONE'
 
     return 'INDETERMINATE'
+
+
+# --- Single S1 Authority Decision (r9 v3 §1, §3, §5, B3, Q5) ---
+
+VALID_BACKENDS = ('canonical', 'inprocess', 'admin')
+VALID_DISCOVERY = ('proven_unpaired', 'active_candidate', 'inprocess_unverified', 'unreadable')
+
+
+@dataclass(frozen=True)
+class LinkEvidence:
+    """Frozen server-side link & board discovery evidence fed into decide_authority()."""
+
+    discovery: str = 'active_candidate'
+    area_board: Optional[dict] = None
+    program_board: Optional[dict] = None
+    unlink_program_board: Optional[dict] = None
+    linked_program: Optional[str] = None
+    link_state: Optional[str] = None
+    link_accepted_at: Optional[str] = None
+    program_ref_count: Optional[int] = None
+    program_ever_history: bool = False
+    corrupt_reason: Optional[str] = None
+    area_ref_version: Optional[str] = None
+    program_ref_version: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BoardActivation:
+    """Frozen activation verdict derived inside decide_authority().
+
+    Supports both attribute access (`act.active`) and mapping access (`act['active']`, `act.get(...)`).
+    """
+
+    active: bool
+    retired: bool = False
+    r3_state: str = 'STANDALONE'
+    local_only: bool = False
+    reason: Optional[str] = None
+    refusal_code: Optional[str] = None
+    refusal_status: int = 409
+    refusal_template: Optional[str] = None
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+    def raise_if_refused(self, item_label='<item>'):
+        if self.refusal_code is not None:
+            msg = (self.refusal_template or 'Pairing refused for %s') % (item_label,)
+            raise PairingRefusal(msg, status=self.refusal_status, code=self.refusal_code)
+
+
+def _has_active_local_lane(area_board):
+    if not isinstance(area_board, dict):
+        return False
+    for lane in (area_board.get('lanes') or {}).values():
+        if isinstance(lane, dict) and lane.get('active', True):
+            return True
+    return False
+
+
+def _derive_activation(area_project, r3_state, evidence):
+    if evidence.corrupt_reason:
+        return BoardActivation(
+            active=True, retired=False, r3_state='INDETERMINATE', local_only=False,
+            reason='corrupt_registry',
+            refusal_code='corrupt_registry', refusal_status=409,
+            refusal_template=(
+                'Pairing refused for %%s: configured dispatch board registry cannot be verified (%s); '
+                'repair or re-target the registry before proceeding.' % (evidence.corrupt_reason,)
+            ),
+        )
+    if evidence.discovery == 'unreadable':
+        return BoardActivation(
+            active=True, retired=False, r3_state='INDETERMINATE', local_only=False,
+            reason='link_unreadable',
+            refusal_code='link_unreadable', refusal_status=503,
+            refusal_template=(
+                'Pairing refused for %%s: program link references for area %s cannot be verified.'
+                % (area_project,)
+            ),
+        )
+    area_board = evidence.area_board
+    program_board = evidence.program_board if evidence.linked_program else evidence.unlink_program_board
+    if isinstance(area_board, dict) and area_board.get('project') not in (None, area_project):
+        return BoardActivation(
+            active=True, retired=False, r3_state='INDETERMINATE', local_only=False,
+            reason='corrupt_registry',
+            refusal_code='corrupt_registry', refusal_status=409,
+            refusal_template=(
+                'Pairing refused for %%s: configured dispatch board registry cannot be verified '
+                '(project mismatch: board is for %r, current project is %r); '
+                'repair or re-target the registry before proceeding.'
+                % (area_board.get('project'), area_project)
+            ),
+        )
+    if (isinstance(program_board, dict) and evidence.linked_program
+            and program_board.get('project') not in (None, evidence.linked_program)):
+        return BoardActivation(
+            active=True, retired=False, r3_state='INDETERMINATE', local_only=False,
+            reason='corrupt_registry',
+            refusal_code='corrupt_registry', refusal_status=409,
+            refusal_template=(
+                'Pairing refused for %%s: configured program dispatch board registry cannot be verified '
+                '(project mismatch: board is for %r, linked program is %r); '
+                'repair or re-target the registry before proceeding.'
+                % (program_board.get('project'), evidence.linked_program)
+            ),
+        )
+    if r3_state == 'RETIRED':
+        if _has_active_local_lane(area_board):
+            return BoardActivation(
+                active=True, retired=True, r3_state='RETIRED',
+                local_only=True, reason='dispatch-unlink-v1-local-active',
+            )
+        return BoardActivation(
+            active=False, retired=True, r3_state='RETIRED',
+            local_only=False, reason='dispatch-unlink-v1',
+        )
+    if r3_state == 'INDETERMINATE':
+        detail = evidence.link_state or (
+            'inprocess_unverified' if evidence.discovery == 'inprocess_unverified' else 'missing'
+        )
+        return BoardActivation(
+            active=True, retired=False, r3_state='INDETERMINATE', local_only=False,
+            reason=detail,
+            refusal_code='non_live_link', refusal_status=409,
+            refusal_template=(
+                'Pairing refused for %%s: program link for area %s is indeterminate (%s); '
+                'pairing cannot be bypassed by dropping or breaking the link '
+                '(retire only via PM-attested dispatch-unlink-v1).' % (area_project, detail)
+            ),
+        )
+    if r3_state == 'LIVE':
+        if area_board is not None or evidence.program_board is not None:
+            return BoardActivation(active=True, retired=False, r3_state='LIVE', local_only=False)
+        return BoardActivation(active=False, retired=False, r3_state='LIVE', local_only=False)
+    # STANDALONE
+    if area_board is not None:
+        return BoardActivation(active=True, retired=False, r3_state='STANDALONE', local_only=True)
+    return BoardActivation(
+        active=False, retired=False, r3_state='STANDALONE', local_only=False,
+        reason=('proven_unpaired' if evidence.discovery == 'proven_unpaired' else None),
+    )
+
+
+@dataclass(frozen=True)
+class AuthorityDecision:
+    """Single frozen S1 authority decision derived by decide_authority() (r9 v3 §1)."""
+
+    backend: str
+    pm_ceiling: bool
+    principal: Optional[Principal]
+    party: tuple
+    area_project: str
+    target_project: Optional[str]
+    target_scope: str
+    evidence: LinkEvidence
+    r3_state: str
+    activation: BoardActivation
+    is_operator: bool
+    is_pm: bool
+    is_area_coord: bool
+    is_own_area_coord: bool
+    can_write_build_attribution: bool
+    can_write_review_attribution_local: bool
+    can_write_review_attribution_shared: bool
+    is_verified_contributor: bool
+    board_read_scope: Optional[str]
+    board_read_refusal_message: Optional[str] = None
+    authority_state: Optional[dict] = None
+    operators: object = None
+    web_operators: object = None
+    owners: Optional[dict] = None
+
+    def require_board_read_scope(self):
+        if self.board_read_refusal_message is not None:
+            raise PairingRefusal(self.board_read_refusal_message, status=403, code='forbidden')
+        return self.board_read_scope or 'own'
+
+    def recheck_stored_writer(self, record, required_standing, *, target_project=None):
+        if not self.pm_ceiling and required_standing in ('pm', 'review_attribution_writer_shared'):
+            return False
+        linked_prog = self.evidence.linked_program if self.pm_ceiling else None
+        return recheck_stored_writer(
+            record,
+            required_standing,
+            area_project=self.area_project,
+            linked_program=linked_prog,
+            r3_state=self.r3_state,
+            target_project=target_project or self.area_project,
+            authority_state=self.authority_state,
+            operators=self.operators,
+            web_operators=self.web_operators,
+            owners=self.owners,
+        )
+
+    def is_same_party(self, left, right, *, extra_same_party_fn=None):
+        linked_prog = self.evidence.linked_program if self.pm_ceiling else None
+        return is_same_party(
+            left,
+            right,
+            area_project=self.area_project,
+            linked_program=linked_prog,
+            r3_state=self.r3_state,
+            authority_state=self.authority_state,
+            operators=self.operators,
+            web_operators=self.web_operators,
+            owners=self.owners,
+            extra_same_party_fn=extra_same_party_fn,
+        )
+
+    def derive_author_verified(self, reviewer_lane):
+        return derive_author_verified(self.principal, reviewer_lane)
+
+    def decision_attester_counts(self, decision_project, role, author=None):
+        if not self.pm_ceiling:
+            return False
+        return decision_attester_counts(
+            decision_project,
+            role,
+            author=author,
+            area_project=self.area_project,
+            linked_program=self.evidence.linked_program,
+            r3_state=self.r3_state,
+            authority_state=self.authority_state,
+            web_operators=self.web_operators,
+        )
+
+    def approve_operator_allowed(self, actor, *, owners=None, allow_unscoped_host=False):
+        eff_owners = owners if owners is not None else self.owners
+        if callable(eff_owners):
+            from review_workflow import owner_map
+            eff_owners = owner_map(eff_owners)
+        princ = self.principal
+        if princ is None:
+            if not allow_unscoped_host or os.environ.get(VIA_SSH_ENV):
+                return False
+            princ = Principal(route='host', kind='host', verified_id=actor, actor=actor, verified=bool(actor))
+        return has_operator_standing(
+            princ,
+            target_project=self.area_project,
+            operators=self.operators,
+            web_operators=self.web_operators,
+            owners=eff_owners,
+            authority_state=self.authority_state,
+        )
+
+    def resolve_verified_recommendation_party(self, rec):
+        return resolve_verified_recommendation_party(
+            rec,
+            area_project=self.area_project,
+            linked_program=(self.evidence.linked_program if self.pm_ceiling else None),
+            r3_state=self.r3_state,
+            authority_state=self.authority_state,
+            operators=self.operators,
+            web_operators=self.web_operators,
+            owners=self.owners,
+        )
+
+    def serialize_writer_authority(self):
+        return serialize_writer_authority(
+            self.principal,
+            operators=self.operators,
+            web_operators=self.web_operators,
+            owners=self.owners,
+            authority_state=self.authority_state,
+        )
+
+    def serialize_party(self, party=None):
+        return serialize_party(self.party if party is None else party)
+
+
+def decision_from_dispatch_context(
+    dispatch_context,
+    *,
+    actor=None,
+    area_project=None,
+    area_store=None,
+    operators=None,
+    owners=None,
+):
+    """Return the pre-derived AuthorityDecision from dispatch_context, or derive one via decide_authority
+    for direct unit-test callers that invoke review/work helpers without endpoint._resolve_dispatch_context."""
+    dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
+    existing = dctx.get('decision')
+    if isinstance(existing, AuthorityDecision):
+        return existing
+    eff_owners = dctx.get('owners') if isinstance(dctx.get('owners'), dict) else owners
+    if callable(eff_owners):
+        try:
+            from review_workflow import owner_map
+            eff_owners = owner_map(eff_owners)
+        except Exception:
+            eff_owners = None
+    eff_area_store = dctx.get('area_store') or area_store
+    eff_project = area_project or (eff_area_store.project_id if eff_area_store is not None else None) or ''
+    area_snap = eff_area_store.read_raw() if (eff_area_store is not None and eff_area_store.exists()) else None
+    prog_store = dctx.get('program_store')
+    prog_snap = prog_store.read_raw() if (prog_store is not None and prog_store.exists()) else None
+    unlink_prog_snap = dctx.get('unlink_program_board')
+    linked_prog = dctx.get('program') or (prog_store.project_id if prog_store is not None else None)
+    prog_ever = bool(dctx.get('program_ever'))
+    link_state = dctx.get('link_state')
+    ref_cnt = dctx.get('program_ref_count')
+    if area_snap is None and prog_snap is None and unlink_prog_snap is None and not prog_ever and link_state is None and not ref_cnt:
+        disc = 'proven_unpaired'
+        if ref_cnt is None:
+            ref_cnt = 0
+    else:
+        disc = dctx.get('discovery') or 'active_candidate'
+    ev = LinkEvidence(
+        discovery=disc,
+        area_board=area_snap,
+        program_board=prog_snap,
+        unlink_program_board=unlink_prog_snap,
+        linked_program=linked_prog,
+        link_state=link_state,
+        link_accepted_at=dctx.get('link_accepted_at'),
+        program_ref_count=ref_cnt,
+        program_ever_history=prog_ever,
+        corrupt_reason=dctx.get('corrupt_reason'),
+    )
+    princ = dctx.get('principal')
+    if not isinstance(princ, Principal):
+        princ = principal_from_dispatch_context(dctx, actor=actor)
+    dec = decide_authority(
+        backend='canonical',
+        principal_evidence=princ,
+        area_project=eff_project,
+        target_project=eff_project,
+        target_scope='area',
+        evidence=ev,
+        authority_state=dctx.get('authority_state'),
+        operators=operators,
+        web_operators=dctx.get('web_operators'),
+        owners=eff_owners,
+        requested_scope=dctx.get('board_scope'),
+    )
+    if dctx.get('is_pm') is True and not dec.is_pm and dec.r3_state != 'INDETERMINATE':
+        import dataclasses
+        dec = dataclasses.replace(dec, is_pm=True, is_area_coord=True)
+    return dec
+
+
+def decide_authority(
+    *,
+    backend,
+    principal_evidence,
+    area_project,
+    target_project=None,
+    target_scope='area',
+    evidence=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
+    requested_scope=None,
+):
+    """ONE single S1 authority derivation function across canonical, inprocess, and admin backends."""
+    if backend not in VALID_BACKENDS:
+        raise ValueError('Invalid authority backend %r' % (backend,))
+    if target_scope not in ('area', 'shared'):
+        raise ValueError('Invalid target_scope %r' % (target_scope,))
+    pm_ceiling = (backend != 'inprocess')
+    ev = evidence if isinstance(evidence, LinkEvidence) else LinkEvidence()
+    if ev.discovery not in VALID_DISCOVERY:
+        raise ValueError('Invalid discovery state %r' % (ev.discovery,))
+
+    # Normalize principal_evidence into a verified Principal (server-side only, R1)
+    if isinstance(principal_evidence, Principal):
+        princ = principal_evidence
+    elif isinstance(principal_evidence, dict):
+        if backend == 'inprocess':
+            princ = resolve_inprocess_principal(
+                principal_evidence.get('principal'), authority_state=authority_state,
+            )
+        else:
+            princ = resolve_endpoint_principal(
+                actor=principal_evidence.get('actor'),
+                project=area_project,
+                authority_config=principal_evidence.get('authority_config'),
+                request=principal_evidence.get('request'),
+                authority_state=authority_state,
+                via_ssh=principal_evidence.get('via_ssh'),
+                key_projects=principal_evidence.get('key_projects'),
+                key_principal=principal_evidence.get('key_principal'),
+                owners=owners,
+                owners_loader=principal_evidence.get('owners_loader'),
+                capability=principal_evidence.get('capability'),
+                fallback_uid=principal_evidence.get('fallback_uid'),
+                verify_project_capability=principal_evidence.get('verify_project_capability', True),
+            )
+    elif principal_evidence is None:
+        princ = None
+    else:
+        princ = resolve_inprocess_principal(principal_evidence, authority_state=authority_state)
+
+    eff_prog_board = ev.program_board if ev.linked_program else ev.unlink_program_board
+    if ev.corrupt_reason or ev.discovery == 'unreadable':
+        r3_state = 'INDETERMINATE'
+    elif (ev.discovery == 'proven_unpaired' and not ev.program_ever_history
+            and ev.area_board is None and ev.corrupt_reason is None):
+        r3_state = 'STANDALONE'
+    elif ev.discovery == 'inprocess_unverified':
+        r3_state = 'INDETERMINATE'
+    else:
+        r3_state = derive_r3_link_state(
+            area_project=area_project,
+            area_board=ev.area_board,
+            program_board=eff_prog_board,
+            linked_program=(ev.linked_program if pm_ceiling else None),
+            link_state=ev.link_state,
+            link_accepted_at=ev.link_accepted_at,
+            program_ref_count=ev.program_ref_count,
+            program_ever=ev.program_ever_history,
+            corrupt_reason=ev.corrupt_reason,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+
+    # On inprocess, shared scope ALWAYS fails closed as INDETERMINATE (D11 / decision-711)
+    if not pm_ceiling and target_scope == 'shared':
+        r3_state = 'INDETERMINATE'
+
+    activation = _derive_activation(area_project, r3_state, ev)
+    eff_linked = ev.linked_program if pm_ceiling else None
+    eff_target = target_project if target_project is not None else (
+        eff_linked if (target_scope == 'shared' and eff_linked) else area_project
+    )
+
+    is_op = has_operator_standing(
+        princ,
+        target_project=eff_target,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
+        authority_state=authority_state,
+    )
+    if pm_ceiling:
+        is_pm_val = has_pm_standing(
+            princ,
+            area_project=area_project,
+            linked_program=eff_linked,
+            r3_state=r3_state,
+            target_project=eff_target,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+    else:
+        # Q5 / decision-711: pm_ceiling=False clamps is_pm to False for EVERY principal on inprocess!
+        is_pm_val = False
+
+    is_own_ac = has_area_coordinator_standing(
+        princ,
+        area_project=area_project,
+        linked_program=None,
+        r3_state=r3_state,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
+        include_live_pm=False,
+    )
+    if pm_ceiling:
+        is_ac = has_area_coordinator_standing(
+            princ,
+            area_project=area_project,
+            linked_program=eff_linked,
+            r3_state=r3_state,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+            include_live_pm=True,
+        )
+    else:
+        is_ac = is_own_ac
+
+    verified_contrib = is_verified_contributor(princ)
+    can_build_attr = bool(verified_contrib and (is_ac or is_pm_val))
+    can_rev_attr_local = bool(verified_contrib and is_own_ac)
+    can_rev_attr_shared = bool(pm_ceiling and verified_contrib and is_pm_val)
+
+    party = derive_party(
+        princ, operators=operators, web_operators=web_operators,
+        owners=owners, authority_state=authority_state,
+    )
+
+    board_scope = None
+    board_refusal_msg = None
+    if princ is None or princ.is_p4:
+        if activation.active:
+            board_refusal_msg = (
+                'Board read refused: unverified SSH key (P4) may not read an active dispatch board; '
+                'enable bound_keys_only and use a principal-bound key.'
+            )
+        else:
+            board_scope = 'own'
+    elif requested_scope == 'own':
+        board_scope = 'own'
+    elif is_op or is_pm_val or is_ac:
+        board_scope = 'all'
+    else:
+        board_scope = 'own'
+
+    return AuthorityDecision(
+        backend=backend,
+        pm_ceiling=pm_ceiling,
+        principal=princ,
+        party=party,
+        area_project=area_project,
+        target_project=eff_target,
+        target_scope=target_scope,
+        evidence=ev,
+        r3_state=r3_state,
+        activation=activation,
+        is_operator=bool(is_op),
+        is_pm=bool(is_pm_val),
+        is_area_coord=bool(is_ac),
+        is_own_area_coord=bool(is_own_ac),
+        can_write_build_attribution=can_build_attr,
+        can_write_review_attribution_local=can_rev_attr_local,
+        can_write_review_attribution_shared=can_rev_attr_shared,
+        is_verified_contributor=bool(verified_contrib),
+        board_read_scope=board_scope,
+        board_read_refusal_message=board_refusal_msg,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
+    )

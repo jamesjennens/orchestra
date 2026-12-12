@@ -904,64 +904,83 @@ LABEL_WRITE_FLAGS = {
 }
 
 
-def _label_values(args):
-    """Label values written by create/update label flags in an argv list."""
-    command = args[0] if args and isinstance(args[0], str) else None
-    flags = LABEL_WRITE_FLAGS.get(command)
-    if not flags:
+def parse_pflag_labels(value):
+    """Parse a pflag StringSlice CSV label value strictly (shared by bd_label_writes and raw_lifecycle)."""
+    import csv
+    if not isinstance(value, str):
+        raise ValueError('an incomplete label value cannot be checked')
+    try:
+        parsed = list(csv.reader([value], strict=True))
+    except (csv.Error, TypeError):
+        raise ValueError('an ambiguous label value cannot be checked') from None
+    if len(parsed) != 1:
+        raise ValueError('an ambiguous label value cannot be checked')
+    return [item.strip() for item in parsed[0]]
+
+
+def _is_label_like_token(token):
+    if not isinstance(token, str) or not token.startswith('-'):
+        return False
+    if token.startswith(('--label', '--add-label', '--set-labels', '--remove-label')):
+        return True
+    if len(token) >= 2 and token[0] == '-' and token[1] != '-':
+        body = token[1:].partition('=')[0]
+        if body.startswith('l') or ('l' in body and set(body.partition('l')[0]) <= set('qv')):
+            return True
+    return False
+
+
+def bd_label_writes(args, attachments=None, *, strict_unknown=True):
+    """ONE pflag-faithful bd label-write parser (A3 / B2 / D04).
+
+    Shared by sticky-security latch detection, reserved_label_in_args, _guard_reserved_labels,
+    and raw_lifecycle.guard. Built on _bd_scan, LABEL_WRITE_FLAGS, and pflag StringSlice CSV
+    splitting. Fails closed (ValueError) on unknown flags, incomplete values, malformed CSV,
+    or unparseable label-like tokens.
+    Returns list of (flag_name, [label, ...]) pairs.
+    """
+    if not isinstance(args, (list, tuple)) or not args:
         return []
-    table = _short_flag_table(command)
-    values = []
-    index = 0
-    end_of_flags = False
-    while index < len(args):
-        token = args[index]
-        if not isinstance(token, str):
-            index += 1
-            continue
-        if end_of_flags:
-            index += 1
-            continue
-        if token == '--':
-            end_of_flags = True
-            index += 1
-            continue
-        if token.startswith('--'):
-            name, sep, value = token.partition('=')
-            if name in flags:
-                if sep:
-                    values.append(value)
-                else:
-                    index += 1
-                    if index < len(args) and isinstance(args[index], str):
-                        values.append(args[index])
-            index += 1
-            continue
-        if len(token) > 1 and token.startswith('-'):
-            body = token[1:]
-            end = body.find('=')
-            chars = body[:end] if end != -1 else body
-            attached = body[end + 1:] if end != -1 else None
-            for position, ch in enumerate(chars):
-                if ch == 'l' and command == 'create':
-                    if attached is not None and position == len(chars) - 1:
-                        values.append(attached)
-                    elif position < len(chars) - 1:
-                        values.append(chars[position + 1:])
-                    else:
-                        index += 1
-                        if index < len(args) and isinstance(args[index], str):
-                            values.append(args[index])
-                    break
-                spec = table.get(ch) if table else None
-                if spec == 'bool':
-                    continue
-                # A value-taking (or unknown) shorthand consumes the rest.
-                break
-            index += 1
-            continue
-        index += 1
-    return values
+    args_list = list(args)
+    command = args_list[0] if isinstance(args_list[0], str) else None
+    label_flags = LABEL_WRITE_FLAGS.get(command)
+    if not label_flags:
+        return []
+    expanded = expand_bd_attachments(args_list, attachments) if attachments is not None else args_list
+    flags, _, unknown = _bd_scan(expanded, command)
+    if unknown:
+        if strict_unknown or any(_is_label_like_token(tok) for tok in unknown):
+            raise ValueError('Refusing bd %s: unresolvable or malformed label-affecting flag(s): %s'
+                             % (command, ', '.join(str(u) for u in unknown)))
+    writes = []
+    for name, value in flags:
+        if name in label_flags:
+            if value is None:
+                raise ValueError('Refusing bd %s: incomplete label flag %s cannot be checked' % (command, name))
+            writes.append((name, parse_pflag_labels(value)))
+    return writes
+
+
+def bd_adds_security_label(args, attachments=None):
+    """Return True iff bd create/update writes label 'security' (case-insensitive exact match, A3/B2)."""
+    if not isinstance(args, (list, tuple)) or not args:
+        return False
+    command = args[0] if isinstance(args[0], str) else None
+    if command not in ('create', 'update'):
+        return False
+    adding_flags = ('-l', '--label', '--labels') if command == 'create' else ('--add-label', '--set-labels')
+    for name, labels_list in bd_label_writes(args, attachments=attachments, strict_unknown=True):
+        if name in adding_flags and any(lbl.lower() == 'security' for lbl in labels_list):
+            return True
+    return False
+
+
+def _label_values(args):
+    """Compat wrapper returning raw label items via bd_label_writes."""
+    out = []
+    for _, labels_list in bd_label_writes(args, strict_unknown=False):
+        out.extend(labels_list)
+    return out
 
 
 def reserved_label(label):
@@ -1149,13 +1168,13 @@ def hide_records(rows):
     return shown
 
 
-def reserved_label_in_args(args):
-    """First reserved-namespace label written by a create/update label flag."""
+def reserved_label_in_args(args, attachments=None):
+    """First reserved-namespace label written by a create/update label flag (uses bd_label_writes)."""
     if not isinstance(args, list):
         return None
-    for value in _label_values(args):
-        for part in value.split(','):
-            label = reserved_label(part.strip())
+    for _, labels_list in bd_label_writes(args, attachments=attachments, strict_unknown=False):
+        for part in labels_list:
+            label = reserved_label(part)
             if label is not None:
                 return label
     return None
