@@ -2516,6 +2516,31 @@ def atomic_private_write(path, text):
     return path
 
 
+def atomic_private_write_bytes(path, content):
+    """Write raw bytes to a private file atomically at mode 0600 without newline translation."""
+    import tempfile
+    path=Path(path)
+    fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'.',dir=str(path.parent))
+    try:
+        with os.fdopen(fd,'wb') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp,0o600)
+        os.replace(tmp,path)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+    try:  # POSIX: make the rename durable; not available on every platform.
+        dir_fd=os.open(str(path.parent),os.O_RDONLY)
+        try: os.fsync(dir_fd)
+        finally: os.close(dir_fd)
+    except OSError:
+        pass
+    return path
+
+
 def environment(root):
     """Environment for the runtime's own binaries; every path stays under ``root``.
 
@@ -6620,7 +6645,7 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                             raise ValueError('The interviews backup %s must be a regular file or absent'%member.name)
                         if member.is_file():
                             target=staging/member.name
-                            atomic_private_write(target,read_regular_text(member))
+                            atomic_private_write_bytes(target,read_regular_text(member,raw=True))
                             if suffix==INTERVIEWS_SUFFIX:
                                 staged_interviews_file=target
                             else:
