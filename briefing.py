@@ -43,6 +43,8 @@ HISTORY_BUDGET_MIN,HISTORY_BUDGET_MAX=256,8000
 HISTORY_WHOLE_ENTRY_BYTES=MAX_ATTACHMENT_BYTES
 #: Aggregate encoded JSON payload cap per opt-in whole-body page (1 MiB).
 HISTORY_WHOLE_PAGE_BYTES=1024*1024
+#: Upper bound on an exact history entry ID (161-char issue ID + '-c' + prefixed comment ID).
+HISTORY_ENTRY_ID_MAX=512
 #: Entry kinds a history read can select server-side (kittrial-5bb.8).
 HISTORY_KINDS=('comment','event')
 #: Directions a history page can be read in; the released kit always wrote oldest-first.
@@ -106,13 +108,22 @@ def task_row(rows,task):
     return found[0]
 
 def snapshot(rows,project,task,exclude=None):
-    from reserved_comments import is_record_comment
+    from reserved_comments import is_record_anchor,is_record_comment
     issue=task_row(rows,task)
     # Reference/proposal/settings/capability record comments never reach a history,
-    # brief or checkpoint read, on an anchor or on any other task (kittrial-5bb.64).
-    selected=[dict(issue,comments=[c for c in (issue.get('comments') or [])
-                                   if not isinstance(c,dict) or ((c.get('id') is None or str(c.get('id'))!=exclude) and not is_record_comment(c.get('text')))])]
-    selected.extend(r for r in rows if r.get('issue_type')=='event' and r['id']!=task and any(d.get('type')=='parent-child' and d.get('depends_on_id')==task for d in (r.get('dependencies') or [])))
+    # brief or checkpoint read, on an anchor, the task row or any child event row
+    # (kittrial-5bb.64, kittrial-5bb.529 r3).
+    def _visible_comments(row,skip_id=None):
+        return [c for c in (row.get('comments') or [])
+                if not isinstance(c,dict) or ((skip_id is None or c.get('id') is None or str(c.get('id'))!=skip_id)
+                                              and not is_record_comment(c.get('text')))]
+    selected=[dict(issue,comments=_visible_comments(issue,skip_id=exclude))]
+    selected.extend(
+        dict(r,comments=_visible_comments(r))
+        for r in rows
+        if r.get('issue_type')=='event' and r['id']!=task and not is_record_anchor(r)
+        and any(d.get('type')=='parent-child' and d.get('depends_on_id')==task for d in (r.get('dependencies') or []))
+    )
     entries=build_entries(selected)
     # Titles live in task state; history carries immutable entry content, not a
     # repeated unbounded task description/title on every comment.
@@ -2798,7 +2809,7 @@ def whole_history_entry(entry):
 
     Returns ``(item_or_none, body_bytes, over_limit)``. The per-entry UTF-8 cap reuses
     ``HISTORY_WHOLE_ENTRY_BYTES`` (``MAX_ATTACHMENT_BYTES``, 64 KiB). ``body`` is the
-    canonical field; ``text`` is kept as a one-release compatibility alias (dropped in 0.2.0).
+    canonical field; ``text`` is kept as a compatibility alias (removed no earlier than 0.2.0).
     """
     body=entry['body']
     raw_bytes=body.encode('utf-8')
@@ -2819,7 +2830,7 @@ def history_entry(data,project,task,entry_id):
     legacy bodies (``found: True, over_limit: True``).
     """
     if data.get('project')!=project or data.get('task')!=task:raise ValueError('History scope mismatch')
-    if not isinstance(entry_id,str) or not entry_id.strip() or len(entry_id)>200 or '\x00' in entry_id:
+    if not isinstance(entry_id,str) or not entry_id.strip() or len(entry_id)>HISTORY_ENTRY_ID_MAX or '\x00' in entry_id:
         raise ValueError('History --entry-id must be a non-empty entry ID')
     wanted=entry_id.strip()
     digest=content_hash(data)
@@ -2923,27 +2934,87 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
     if order=='oldest':
         if index>len(entries) or (index==len(entries) and start) or (index<len(entries) and start>len(entries[index]['body'])):raise ValueError('Invalid cursor position')
     elif index>=0 and (index>=len(entries) or start>len(entries[index]['body'])):raise ValueError('Invalid cursor position')
+    coverage,unverified,note=checkpoint_gaps(data,checkpoint,mine=mine) if use_checkpoint else (None,0,None)
+    act_cursor=activity_cursor(data)
+    coverage_text='Snapshot of exported comments and native task events, not every database mutation. Continue this snapshot or restart for new activity.'
+    # The released token shape is unchanged for a plain oldest-first page; the extra
+    # keys appear only when a direction or filter is actually in force.
+    extra={}
+    if order=='newest':extra['order']='newest'
+    if entry_kind is not None:extra['entry_kind']=entry_kind
+    if checkpoint_id is not None:extra['scp']=checkpoint_id
+    if mine:extra['mcp']=True
+    if whole:extra['whole']=True
+    def _make_cursor(pos,off):
+        if pos<0 if order=='newest' else pos>=len(entries):
+            return None
+        return token({'v':1,'kind':'history','project':project,'task':task,'snapshot':digest,
+                      'since':since,'index':pos,'offset':off,**extra})
+    def _build_result(items_list,next_tok,blim,over_info):
+        res={'task':task,'snapshot':digest,'since':since,'since_inclusive':True,
+             'order':'newest-first' if order=='newest' else 'oldest-first',
+             'kind':entry_kind,'since_checkpoint':checkpoint_id,
+             # Whose checkpoint is the baseline, when, and what it cannot show: a reader
+             # must be able to tell from this answer alone what it was not shown
+             # (kittrial-5bb.8 review, F1/F3).
+             'checkpoint_author':clip(checkpoint['comment'].get('author'),96) if checkpoint else None,
+             'checkpoint_timestamp':checkpoint['comment'].get('created_at') if checkpoint else None,
+             'checkpoint_coverage':coverage,'unverified_entries':unverified,'checkpoint_note':note,
+             'snapshot_entries':len(data['entries']),'total_entries':len(entries),
+             'omitted_entries':len(data['entries'])-len(entries),
+             'entries':items_list,'next_cursor':next_tok,'activity_cursor':act_cursor,
+             'coverage':coverage_text}
+        if whole:
+            res['whole']=True
+            res['byte_limited']=blim
+            if over_info is not None:
+                res['over_limit']=True
+                res['over_limit_entry']=over_info
+        return res
     page=[];byte_limited=False;over_limit_info=None
     if whole:
         page_cap=whole_page_bytes if whole_page_bytes is not None else HISTORY_WHOLE_PAGE_BYTES
-        used_bytes=2
+        # Charge the actual final pretty-printed JSON encoding (including envelope + captured_at
+        # + conservative next_cursor) so emitted bytes never exceed page_cap (kittrial-5bb.529 r3).
+        _CAPTURED_PROBE='2026-01-01T00:00:00.000000+00:00'
+        def _final_encoded_bytes(items_list,next_pos):
+            probe_cur=_make_cursor(next_pos,0)
+            cand=_build_result(items_list,probe_cur,True,None)
+            cand['captured_at']=_CAPTURED_PROBE
+            return len((json.dumps(cand,ensure_ascii=False,indent=2)+'\n').encode('utf-8'))
+        base_bytes=_final_encoded_bytes([],index)
+        est_bytes=base_bytes
         while 0<=index<len(entries) and len(page)<limit:
             entry=entries[index]
             item,body_bytes,over=whole_history_entry(entry)
+            next_pos=index+(-1 if order=='newest' else 1)
             if over:
                 if page:break
-                over_limit_info={'entry_id':entry['entry_id'],'body_bytes':body_bytes,'limit_bytes':HISTORY_WHOLE_ENTRY_BYTES}
+                over_limit_info={'entry_id':entry['entry_id'],'body_bytes':body_bytes,
+                                 'limit_bytes':HISTORY_WHOLE_ENTRY_BYTES,
+                                 'skip_cursor':_make_cursor(next_pos,0)}
                 break
-            item_bytes=len(json.dumps(item,ensure_ascii=False).encode('utf-8'))+(1 if page else 0)
-            if used_bytes+item_bytes>page_cap:
-                if page or page_cap<HISTORY_WHOLE_PAGE_BYTES:
-                    byte_limited=True
+            item_est=len(json.dumps(item,ensure_ascii=False,indent=2).encode('utf-8'))+64
+            if est_bytes+item_est>page_cap-1024:
+                exact=_final_encoded_bytes(page+[item],next_pos)
+                if exact>page_cap:
+                    if page:
+                        byte_limited=True
+                        break
+                    over_limit_info={'entry_id':entry['entry_id'],'body_bytes':body_bytes,
+                                     'limit_bytes':min(HISTORY_WHOLE_ENTRY_BYTES,page_cap),
+                                     'skip_cursor':_make_cursor(next_pos,0)}
                     break
-                over_limit_info={'entry_id':entry['entry_id'],'body_bytes':body_bytes,'limit_bytes':HISTORY_WHOLE_ENTRY_BYTES}
-                break
+                est_bytes=exact
+            else:
+                est_bytes+=item_est
             page.append(item)
-            used_bytes+=item_bytes
-            index+=-1 if order=='newest' else 1;start=0
+            index=next_pos;start=0
+        # Final exact safety check against the real next_cursor.
+        while len(page)>1 and _final_encoded_bytes(page,index)>page_cap:
+            page.pop()
+            index+=1 if order=='newest' else -1
+            byte_limited=True
     else:
         remaining=body_budget
         while 0<=index<len(entries) and len(page)<limit and remaining>0:
@@ -2963,39 +3034,8 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
             remaining-=max(1,len(json.dumps(fragment,ensure_ascii=False).encode())-2)
             if end<len(body):start=end;break
             index+=-1 if order=='newest' else 1;start=0
-    # The released token shape is unchanged for a plain oldest-first page; the extra
-    # keys appear only when a direction or filter is actually in force.
-    extra={}
-    if order=='newest':extra['order']='newest'
-    if entry_kind is not None:extra['entry_kind']=entry_kind
-    if checkpoint_id is not None:extra['scp']=checkpoint_id
-    if mine:extra['mcp']=True
-    if whole:extra['whole']=True
-    exhausted=index<0 if order=='newest' else index>=len(entries)
-    next_value=None if (exhausted or over_limit_info is not None) else token(
-        {'v':1,'kind':'history','project':project,'task':task,'snapshot':digest,
-         'since':since,'index':index,'offset':start,**extra})
-    coverage,unverified,note=checkpoint_gaps(data,checkpoint,mine=mine) if use_checkpoint else (None,0,None)
-    result={'task':task,'snapshot':digest,'since':since,'since_inclusive':True,
-            'order':'newest-first' if order=='newest' else 'oldest-first',
-            'kind':entry_kind,'since_checkpoint':checkpoint_id,
-            # Whose checkpoint is the baseline, when, and what it cannot show: a reader
-            # must be able to tell from this answer alone what it was not shown
-            # (kittrial-5bb.8 review, F1/F3).
-            'checkpoint_author':clip(checkpoint['comment'].get('author'),96) if checkpoint else None,
-            'checkpoint_timestamp':checkpoint['comment'].get('created_at') if checkpoint else None,
-            'checkpoint_coverage':coverage,'unverified_entries':unverified,'checkpoint_note':note,
-            'snapshot_entries':len(data['entries']),'total_entries':len(entries),
-            'omitted_entries':len(data['entries'])-len(entries),
-            'entries':page,'next_cursor':next_value,'activity_cursor':activity_cursor(data),
-            'coverage':'Snapshot of exported comments and native task events, not every database mutation. Continue this snapshot or restart for new activity.'}
-    if whole:
-        result['whole']=True
-        result['byte_limited']=byte_limited
-        if over_limit_info is not None:
-            result['over_limit']=True
-            result['over_limit_entry']=over_limit_info
-    return result
+    next_value=None if over_limit_info is not None else _make_cursor(index,start)
+    return _build_result(page,next_value,byte_limited,over_limit_info)
 
 class Parser(argparse.ArgumentParser):
     hints={}
@@ -3571,6 +3611,12 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          standards_active_person=standards_active_person,
                          include_standards=not a.no_standards)
             return json.dumps(result,ensure_ascii=False,indent=2)+'\n' if a.json else format_brief(result)
+        if action=='history':
+            from coordination import is_merge_slot
+            from reserved_comments import is_record_anchor
+            issue=task_row(rows,a.task)
+            if is_record_anchor(issue) or is_merge_slot(issue):
+                raise ValueError('Task not found: record anchor')
         data=snapshot(rows,project,a.task)
         if action=='history' and getattr(a,'entry_id',None) is not None:
             result=history_entry(data,project,a.task,a.entry_id)

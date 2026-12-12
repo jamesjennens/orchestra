@@ -854,7 +854,23 @@ class Client:
                 expected_order = 'newest-first' if order == 'newest' else 'oldest-first'
                 supported = data.get('order') == expected_order
             if supported and since is not None:
-                supported = isinstance(data.get('since'), str) and data.get('since_inclusive') is True
+                echoed = data.get('since')
+                if not isinstance(echoed, str) or data.get('since_inclusive') is not True:
+                    supported = False
+                else:
+                    from datetime import datetime, timezone
+                    def _parse_utc(value):
+                        text = value.strip()
+                        if text.endswith(('Z', 'z')):
+                            text = text[:-1] + '+00:00'
+                        dt = datetime.fromisoformat(text)
+                        if dt.tzinfo is None or dt.utcoffset() is None:
+                            raise ValueError('naive timestamp')
+                        return dt.astimezone(timezone.utc)
+                    try:
+                        supported = _parse_utc(echoed) == _parse_utc(since)
+                    except (ValueError, OverflowError):
+                        supported = False
             if supported and whole is not None:
                 supported = data.get('whole') is bool(whole)
             if not supported:
@@ -866,7 +882,10 @@ class Client:
         return data
 
     def history_entry(self, project, task, entry_id):
-        """Fetch one logical history entry by exact ``entry_id`` (kittrial-5bb.529)."""
+        """Fetch one logical history entry by exact ``entry_id`` from ``/history`` (kittrial-5bb.529).
+
+        Pass an ``entry_id`` returned by :meth:`history` (not a ``/wait`` activity marker).
+        """
         qs = '?' + urlencode({'entry_id': entry_id})
         return self.request('GET', '/v1/projects/%s/tasks/%s/history/entry%s'
                             % (quote(project, safe=''), quote(task, safe=''), qs))

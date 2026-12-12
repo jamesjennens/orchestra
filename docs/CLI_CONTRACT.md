@@ -503,10 +503,11 @@ The web service's `GET /v1/projects/{id}/tasks/{task}/history` gives the same re
 - `since=<ISO-8601 with offset>` filters inclusively before `total` and page selection;
 - `whole=true` delivers whole unfragmented entries capped at `MAX_ATTACHMENT_BYTES` (64 KiB UTF-8)
   per entry and 1 MiB encoded JSON per page, with canonical `body`, `body_bytes`, `body_sha256`,
-  and a one-release `text` compatibility alias dropped in release **0.2.0** (opt-in responses echo
+  and a compatibility `text` alias removed no earlier than 0.2.0 (opt-in responses echo
   `history_capabilities` so clients can detect older servers that ignore unknown query keys); and
 - `GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID` fetches one whole entry under
-  the same `CAP_READ`, record-anchor, and reserved-comment gate.
+  the same `CAP_READ`, record-anchor, and reserved-comment gate (pass an `entry_id` from `/history`;
+  `/wait` activity markers are not history entry IDs).
 
 The route assembles each page from canonical pages of at most 20, so its page size may be
 larger than the canonical `--recent` range. Its answer carries `order` and the checkpoint

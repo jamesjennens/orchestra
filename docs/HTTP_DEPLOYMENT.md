@@ -2217,16 +2217,27 @@ previous page did not return, at any page size).
 - **Whole unfragmented entries (`whole=true`, kittrial-5bb.529):** returns whole logical entries
   (no chunks; `continued: false`) bounded at `MAX_ATTACHMENT_BYTES` (64 KiB UTF-8) per entry and
   1 MiB of encoded JSON per page, with a continuation cursor at the next whole entry or HTTP 413
-  (`payload_too_large`) for an over-limit legacy entry. Each whole item carries canonical `body`,
-  `body_bytes` (UTF-8 byte length), `body_total_chars`, and lowercase `body_sha256` over the exact
-  returned UTF-8 bytes. `text` is carried alongside `body` as a one-release compatibility alias on
-  `whole=true` `/history` items and on `/history/entry`, and will be dropped in release **0.2.0**.
+  (`payload_too_large`, including a skip `next_cursor` in `error.detail` when later entries exist)
+  for an over-limit legacy entry. Each whole item carries canonical `body`, `body_bytes` (UTF-8 byte
+  length), `body_total_chars`, and lowercase `body_sha256` over the exact returned UTF-8 bytes.
+  `text` is carried alongside `body` as a compatibility alias on `whole=true` `/history` items and
+  on `/history/entry`, and is removed no earlier than 0.2.0.
   Default `/history`, `/brief`, `/wait`, `GET /tasks/{id}`, and `POST /comments` payloads remain
   unchanged.
 - **Fetch one entry by id (`GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID`,
   kittrial-5bb.529):** returns one whole entry using the exact `entry_id` exposed by `/history`,
   sharing `/history`'s authorization gate (`CAP_READ`), record-anchor refusal, reserved-comment
   exclusion, and canonical snapshot (404 when absent or hidden, 413 if over `MAX_ATTACHMENT_BYTES`).
+  Note: `/wait` activity markers (`wait_newer_activity_marker`, `newer_activity_marker`) are opaque
+  change-detection tokens, **not** history entry IDs (their prefixes are not guaranteed to match
+  `/history` IDs after an in-process event trim); always pass an `entry_id` from `/history` to
+  `/history/entry`.
+- **In-memory backend (`--backend inprocess`) default vs opt-in differences:** default `/history`
+  (without `order`, `since`, or `whole`) keeps the released raw-event shape (`detail`, `action`,
+  `time`, no `entry_id`, `next_cursor: null` with `truncated: true` past page 1). Opt-in reads
+  (`order=`, `since=`, or `whole=true`) normalize order/filtering and support signed snapshot-bound
+  `next_cursor` pagination; `whole=true` and `/history/entry` return canonicalized entries with
+  `entry_id`, `body`, `text`, `body_bytes`, and `body_sha256`.
 - **Old-server detection (kittrial-5bb.529):** unknown query keys on `/history` remain ignored for
   compatibility with released clients. When any new selector (`order`, `since`, or `whole`) is
   passed, a supporting server includes `history_capabilities: ["order", "since", "whole", "entry"]`
