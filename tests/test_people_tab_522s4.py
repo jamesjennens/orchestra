@@ -288,6 +288,183 @@ class R5FiltersShowingLineAndUnknownActive(unittest.TestCase):
         self.assertIn('1 with unknown status', out.get('nonSuActiveNoCount') or '')
 
 
+class R6Slice4R2ReviewFixes(unittest.TestCase):
+    def test_f01_create_uses_captured_project_and_role_when_edited_during_post(self):
+        # F01 MUST: changing project/role selectors during pending POST must not redirect the follow-up PUT.
+        f01 = observations(self).get('r2F01') or {}
+        self.assertEqual([['PUT', '/v1/projects/a/members/new', {'role': 'viewer'}]], f01.get('puts'))
+        joined = ' '.join(f01.get('addedToasts') or [])
+        self.assertIn('Project a', joined)
+        self.assertIn('viewer', joined)
+        self.assertNotIn('Project b', joined)
+
+    def test_f02_late_account_create_continuation_does_not_call_accounts_under_next_viewer(self):
+        # F02 MUST: a held POST completing after sign-out and sign-in as a regular user must drop all continuations.
+        f02 = observations(self).get('r2F02') or {}
+        self.assertEqual(['superuser'], f02.get('accountGets1'))
+        self.assertEqual(['a'], f02.get('currentRows1'))
+        self.assertEqual(['superuser'], f02.get('accountGets2'))
+        self.assertEqual([], f02.get('memberPuts2'))
+        self.assertEqual(['a'], f02.get('currentRows2'))
+
+    def test_f03_membership_refusal_403_keeps_created_account_and_names_failed_project(self):
+        # F03 MUST (403): retain created identity and name the failed project add on the page.
+        res = (observations(self).get('r2F03') or {}).get('res403') or {}
+        self.assertEqual(1, res.get('posts'))
+        self.assertEqual([['PUT', '/v1/projects/a/members/u403', {'role': 'viewer'}]], res.get('puts'))
+        alerts = res.get('pageAlerts') or []
+        self.assertTrue(alerts, 'Expected a persistent inline alert after 403 membership refusal')
+        alert_text = ' '.join(alerts)
+        self.assertIn('Alice Refused', alert_text)
+        self.assertIn('Project a', alert_text)
+        self.assertIn('viewer', alert_text)
+        self.assertNotIn('press the same button again', alert_text.lower())
+        self.assertFalse(res.get('hasRetryBtn'))
+
+    def test_f03_membership_uncertain_503_allows_retry_and_check_without_recreating_account(self):
+        # F03 MUST (503): retain created account and offer checking or retrying THAT membership alone.
+        f03 = observations(self).get('r2F03') or {}
+        retry = f03.get('res503Retry') or {}
+        alerts = retry.get('alertsBeforeRetry') or []
+        self.assertTrue(alerts, 'Expected a persistent inline alert after 503 membership failure')
+        alert_text = ' '.join(alerts)
+        self.assertIn('Bob Uncertain', alert_text)
+        self.assertIn('Project a', alert_text)
+        self.assertIn('viewer', alert_text)
+        self.assertNotIn('press the same button again', alert_text.lower())
+        for t in (retry.get('toastsAfter503') or []):
+            self.assertNotIn('press the same button again', t.lower())
+        self.assertTrue(retry.get('hadRetryBtn'))
+        self.assertTrue(retry.get('hadCheckBtn'))
+        self.assertEqual(1, retry.get('postsAfterRetry'))
+        self.assertEqual([
+            ['PUT', '/v1/projects/a/members/u503', {'role': 'viewer'}],
+            ['PUT', '/v1/projects/a/members/u503', {'role': 'viewer'}],
+        ], retry.get('putsAfterRetry'))
+        self.assertTrue(retry.get('idempotencyKeysMatch'))
+        self.assertEqual([], retry.get('alertsAfterRetry'))
+
+        chk = f03.get('res503Check') or {}
+        self.assertTrue(chk.get('hadCheckBtn'))
+        self.assertEqual(1, chk.get('postsAfterCheck'))
+        self.assertEqual(1, chk.get('putsAfterCheck'))
+        self.assertEqual([], chk.get('alertsAfterCheck'))
+        self.assertIn('Project a', chk.get('outcomeText') or '')
+
+    def test_f04a_completed_rows_show_while_peer_stalls_and_deadline_surfaces_failure(self):
+        # F04(a) MUST: completed rows show while another project stalls; a deadline turns a stalled read into a notice.
+        f04 = observations(self).get('r2F04') or {}
+        self.assertEqual(['b'], f04.get('rowsWhilePending'))
+        self.assertFalse(f04.get('loadingTextWhilePending'))
+        self.assertEqual(['b'], f04.get('rowsAfterRelease'))
+        self.assertEqual(['b'], f04.get('deadlineRows'))
+        self.assertIn('Project a', f04.get('deadlineFailed') or '')
+        self.assertEqual(0, f04.get('deadlineBusy'))
+
+    def test_f04b_navigate_away_and_return_caps_in_flight_at_6_and_stops_superseded_work(self):
+        # F04(b) MUST: leaving and returning never exceeds 6 in-flight reads page-wide and stops superseded work.
+        f04 = observations(self).get('r2F04') or {}
+        self.assertEqual(6, f04.get('readsBeforeLeave'))
+        self.assertLessEqual(f04.get('peakOnReturn', 99), 6)
+        self.assertLessEqual(f04.get('totalReadsB', 99), 16)
+        visible = f04.get('visibleB') or []
+        self.assertEqual(10, len(visible))
+        self.assertTrue(all(x.startswith('new-') for x in visible), visible)
+
+    def test_f04c_older_load_finishing_after_post_create_refresh_does_not_overwrite_rows(self):
+        # F04(c) MUST: only the current load may publish; an older load finishing last cannot wipe newer rows.
+        f04 = observations(self).get('r2F04') or {}
+        self.assertEqual(['new'], f04.get('afterCreate'))
+        self.assertEqual(['new'], f04.get('afterOlderRead'))
+
+    def test_f05_f10_exact_50_has_no_cut_and_51_unread_project_is_stable_with_link(self):
+        # F05 MUST + F10 exact-50 boundary (kills R_exact50_false_cut):
+        # 50 projects => 50 reads, no cut notice; 51 projects => unread p51 shows 'not loaded here' + link, no count, stable across reload.
+        f05 = observations(self).get('r2F05') or {}
+        e50 = f05.get('exact50') or {}
+        self.assertEqual(50, e50.get('reads'))
+        self.assertLessEqual(e50.get('peak', 99), 6)
+        self.assertFalse(e50.get('truncated'))
+        self.assertEqual(50, e50.get('rows'))
+
+        self.assertEqual(0, f05.get('addedCalls'))
+        before = f05.get('beforeReload') or {}
+        self.assertIsNone(before.get('count'))
+        self.assertEqual([], before.get('rows'))
+        self.assertIn('not loaded', (before.get('unreadText') or '').lower())
+        self.assertIn('#/p/p51/people', before.get('unreadLinks') or [])
+
+        after = f05.get('afterReload') or {}
+        self.assertEqual(50, after.get('reads'))
+        self.assertEqual(['p51'], after.get('omittedAfterReload'))
+        self.assertIsNone(after.get('count'))
+        self.assertEqual([], after.get('rows'))
+        self.assertIn('not loaded', (after.get('unreadText') or '').lower())
+        self.assertIn('#/p/p51/people', after.get('unreadLinks') or [])
+
+    def test_f06_project_index_503_shows_failure_with_retry_and_no_count(self):
+        # F06 MUST: GET /v1/projects 503 must not look like an empty installation; show failure + retry + no count.
+        f06 = observations(self).get('r2F06') or {}
+        failed = f06.get('whileFailed') or {}
+        self.assertIs(False, failed.get('projectsRead'))
+        self.assertIsNone(failed.get('count'))
+        self.assertFalse(failed.get('hasEmptyCopy'))
+        self.assertTrue(failed.get('alerts'))
+        self.assertIn('project', ' '.join(failed.get('alerts') or []).lower())
+        self.assertTrue(failed.get('hasRetryBtn'))
+
+        recovered = f06.get('afterRetry') or {}
+        self.assertIs(True, recovered.get('projectsRead'))
+        self.assertEqual([], recovered.get('alerts'))
+        self.assertEqual(['a', 'b'], sorted(recovered.get('rows') or []))
+
+    def test_f07_paged_notice_truthfully_notes_first_page_in_both_places(self):
+        # F07 SHOULD: paged notice must not promise 'to see everyone' and must truthfully state only first page is shown in both places.
+        f07 = observations(self).get('r2F07') or {}
+        notice = f07.get('notice') or ''
+        self.assertIn('Project paged', notice)
+        self.assertNotIn('to see everyone', notice.lower())
+        self.assertIn('first page', notice.lower())
+        self.assertEqual(1, f07.get('reads'))
+        self.assertFalse(f07.get('cursorSent'))
+
+    def test_f08a_project_id_all_is_distinct_from_all_projects_and_preserves_override(self):
+        # F08(a) SHOULD: project ID 'all' must not collide with All projects; ?project=all override stays intact.
+        f08 = observations(self).get('r2F08') or {}
+        vals = f08.get('optionValues') or []
+        self.assertEqual(3, len(vals))
+        self.assertEqual(len(vals), len(set(vals)), f'Duplicate option values: {vals}')
+        self.assertIsNotNone(f08.get('specificAllValue'))
+        self.assertEqual(['all'], f08.get('specificRows'))
+        self.assertIn('Project all', f08.get('specificShowing') or '')
+        self.assertEqual(['all'], f08.get('reloadedRows'))
+        self.assertIn('Project all', f08.get('reloadedShowing') or '')
+        self.assertEqual(['all', 'b'], sorted(f08.get('overrideRows') or []))
+        self.assertIsNone(f08.get('overrideShowing'))
+
+    def test_f08b_unlisted_project_in_hash_shows_unavailable_state_without_count(self):
+        # F08(b) SHOULD: unlisted project ID in bookmark hash must show unavailable state without false zero or dropdown mismatch.
+        f08 = observations(self).get('r2F08') or {}
+        before = f08.get('unlistedBefore') or {}
+        self.assertEqual([], [p for p in (before.get('reads') or []) if 'unlisted' in p])
+        self.assertNotEqual('all', before.get('dropdown'))
+        self.assertIn('unavailable', (before.get('showing') or '').lower())
+        self.assertIsNone(before.get('count'))
+        self.assertTrue(before.get('unavailableText'))
+        after = f08.get('unlistedAfter') or {}
+        self.assertEqual(['a', 'b'], sorted(after.get('rows') or []))
+        self.assertIsNone(after.get('showing'))
+        self.assertEqual(0, after.get('addedCalls'))
+
+    def test_f09_f10_change_button_focuses_selector_and_retains_focus_on_load(self):
+        # F09 SHOULD + F10 focus (kills R_drop_change_focus):
+        # focused Showing 'change' control survives read completion and activating it focuses the project filter.
+        f09 = observations(self).get('r2F09') or {}
+        self.assertTrue(f09.get('retained'))
+        self.assertTrue(f09.get('activeStayedOnButton'))
+        self.assertTrue(f09.get('activeMovedToProjectSelect'))
+
+
 class TheHarnessRanEverySection(unittest.TestCase):
     def test_no_section_failed(self):
         self.assertEqual({}, observations(self).get('errors'))

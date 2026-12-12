@@ -475,4 +475,573 @@ await section('adminUsers', async () => {
   };
 });
 
+// -- 8. Slice 4 r2: router- and form-driven checks for F01-F10 -------------------------------------------------
+const r2Turn = () => new Promise((done) => setImmediate(done));
+const r2Gate = () => {
+  let release;
+  const promise = new Promise((done) => { release = done; });
+  return { promise, release };
+};
+const r2Ok = (data) => ({ status: 200, data });
+const r2Fail = (status, message = 'Fixture read or write refused') => ({ status, data: { error: { message } } });
+const r2Proj = (id) => ({ id, name: 'Project ' + id, role: 'owner', archived: false, usable: true });
+const r2Member = (id, fields = {}) => ({ user_id: id, username: id, display_name: id, role: 'viewer', ...fields });
+const r2Page = (id) => r2Ok({ items: [r2Member(id)] });
+const r2Attr = (root, key, value) => root.all((el) => (value === undefined
+  ? key in el.attributes : el.attributes[key] === value));
+const r2Rows = (root) => r2Attr(root, 'data-person').map((el) => el.attributes['data-person']);
+const r2Msg = (root, key) => (r2Attr(root, key)[0] ? r2Attr(root, key)[0].textContent : null);
+const r2Filter = (root, key) => r2Attr(root, 'data-people-filter', key)[0] || null;
+const r2Toasts = () => document.body.all((el) => el.className === 'toast' || el.className.startsWith('toast ')).map((e) => e.textContent);
+
+async function r2Choose(root, key, value) {
+  const el = r2Filter(root, key);
+  if (!el) return false;
+  el.value = value;
+  await el.dispatch(key === 'q' ? 'input' : 'change');
+  await r2Turn();
+  return true;
+}
+
+async function r2Boot({
+  ids = ['a', 'b'], su = false, hash = '#/people', remembered = null,
+  projectsError = null, projectsFn = null,
+  read = r2Page, accounts = () => r2Ok({ items: [] }), write = null,
+  extraOptions = {},
+} = {}) {
+  location.hash = hash;
+  const calls = [];
+  let inFlight = 0;
+  let peak = 0;
+  const storage = new Storage();
+  if (remembered) routes.rememberProject(storage, 'tester', remembered);
+  const root = document.createElement('div');
+  document.body.appendChild(root);
+  const transport = async (method, path, headers, body) => {
+    const url = new URL(path, 'http://fixture.invalid');
+    const p = url.pathname;
+    const parsedBody = body ? JSON.parse(body) : null;
+    calls.push([method, path, parsedBody, headers ? { ...headers } : {}]);
+    if (method !== 'GET') return write ? write(method, p, parsedBody, headers || {}) : r2Ok({});
+    if (p === '/v1/sessions/current') return r2Ok({ user: { id: 'tester', superuser: su }, csrf_token: 'fixture' });
+    if (p === '/v1/projects') {
+      if (projectsFn) return projectsFn();
+      return projectsError ? r2Fail(projectsError) : r2Ok({ items: ids.map(r2Proj) });
+    }
+    if (p === '/v1/accounts') return accounts();
+    const details = /^\/v1\/projects\/([^/]+)$/.exec(p);
+    if (details) return r2Ok({ ...r2Proj(details[1]), role: 'viewer' });
+    const match = /^\/v1\/projects\/([^/]+)\/members$/.exec(p);
+    if (match) {
+      peak = Math.max(++inFlight, peak);
+      try { return await read(match[1]); } finally { inFlight -= 1; }
+    }
+    return r2Ok({ items: [] });
+  };
+  const ctx = await app.start(root, { storage, transport, ...extraOptions });
+  await r2Turn();
+  return {
+    root, calls, ctx,
+    peak: () => peak,
+    reads: () => calls.filter(([m, p]) => m === 'GET' && p.includes('/members')),
+  };
+}
+
+// F01: create form captures project and role at submission even if controls change during pending POST
+await section('r2_f01_capturedCreate', async () => {
+  const wait = r2Gate();
+  let made = false;
+  const f = await r2Boot({
+    su: true,
+    accounts: () => r2Ok({ items: made ? [{ id: 'new', username: 'new', display_name: 'New Person', disabled: false }] : [] }),
+    read: () => r2Ok({ items: [] }),
+    write: async (m) => {
+      if (m === 'POST') { await wait.promise; made = true; return r2Ok({ id: 'new', username: 'new', display_name: 'New Person' }); }
+      return r2Ok({});
+    },
+  });
+  const toastsBefore = r2Toasts().length;
+  await r2Attr(f.root, 'data-action', 'new-person')[0].dispatch('click');
+  f.root.querySelector('#u-username').value = 'new';
+  f.root.querySelector('#u-name').value = 'New Person';
+  const select = f.root.querySelector('#u-project');
+  select.value = 'a';
+  await select.dispatch('change');
+  f.root.querySelector('#u-role').value = 'viewer';
+  const submit = f.root.querySelector('form').dispatch('submit');
+  select.value = 'b';
+  await select.dispatch('change');
+  f.root.querySelector('#u-role').value = 'owner';
+  wait.release();
+  await submit;
+  await settle();
+  const puts = f.calls.filter(([m]) => m === 'PUT').map(([m, p, b]) => [m, p, b]);
+  out.r2F01 = {
+    puts,
+    addedToasts: r2Toasts().slice(toastsBefore),
+    rows: r2Rows(f.root),
+  };
+});
+
+// F02: late async continuations under a later user's session never call GET /v1/accounts or PUT members
+await section('r2_f02_continuationGuard', async () => {
+  // (a) account-only POST held across signOut -> regular user signIn -> /people
+  const reply1 = r2Gate();
+  let signedInAs1 = 'superuser';
+  const accountGets1 = [];
+  const f1 = await r2Boot({
+    su: true,
+    ids: ['a'],
+    accounts: () => {
+      accountGets1.push(signedInAs1);
+      return signedInAs1 === 'superuser' ? r2Ok({ items: [] }) : r2Fail(403);
+    },
+    read: (id) => r2Page(id),
+    write: async (method, path) => {
+      if (path === '/v1/accounts') { await reply1.promise; return r2Ok({ id: 'created' }); }
+      if (method === 'DELETE') { signedInAs1 = null; return r2Ok({}); }
+      if (path === '/v1/sessions') {
+        signedInAs1 = 'member';
+        return r2Ok({ user: { id: 'fixture-member', superuser: false }, session: { csrf_token: 'fixture' } });
+      }
+      return r2Ok({});
+    },
+  });
+  await settle();
+  f1.root.querySelector('#u-username').value = 'created';
+  const submitted1 = f1.root.querySelector('form').dispatch('submit');
+  await f1.ctx.signOut();
+  f1.root.querySelector('#username').value = 'fixture-member';
+  f1.root.querySelector('#password').value = 'fixture';
+  await f1.root.querySelector('form').dispatch('submit');
+  f1.ctx.go('/people');
+  await settle();
+  reply1.release();
+  await submitted1;
+  await settle();
+
+  // (b) account + project POST held across signOut -> regular user signIn -> /people must NOT issue PUT member either
+  const reply2 = r2Gate();
+  let signedInAs2 = 'superuser';
+  const accountGets2 = [];
+  const memberPuts2 = [];
+  const f2 = await r2Boot({
+    su: true,
+    ids: ['a'],
+    accounts: () => {
+      accountGets2.push(signedInAs2);
+      return signedInAs2 === 'superuser' ? r2Ok({ items: [] }) : r2Fail(403);
+    },
+    read: (id) => r2Page(id),
+    write: async (method, path) => {
+      if (path === '/v1/accounts') { await reply2.promise; return r2Ok({ id: 'created2' }); }
+      if (method === 'PUT' && path.includes('/members/')) { memberPuts2.push([signedInAs2, path]); return r2Fail(403); }
+      if (method === 'DELETE') { signedInAs2 = null; return r2Ok({}); }
+      if (path === '/v1/sessions') {
+        signedInAs2 = 'member';
+        return r2Ok({ user: { id: 'fixture-member', superuser: false }, session: { csrf_token: 'fixture' } });
+      }
+      return r2Ok({});
+    },
+  });
+  await settle();
+  f2.root.querySelector('#u-username').value = 'created2';
+  const sel2 = f2.root.querySelector('#u-project');
+  sel2.value = 'a';
+  await sel2.dispatch('change');
+  f2.root.querySelector('#u-role').value = 'viewer';
+  const submitted2 = f2.root.querySelector('form').dispatch('submit');
+  await f2.ctx.signOut();
+  f2.root.querySelector('#username').value = 'fixture-member';
+  f2.root.querySelector('#password').value = 'fixture';
+  await f2.root.querySelector('form').dispatch('submit');
+  f2.ctx.go('/people');
+  await settle();
+  reply2.release();
+  await submitted2;
+  await settle();
+
+  out.r2F02 = {
+    accountGets1,
+    currentRows1: r2Rows(f1.root),
+    accountGets2,
+    memberPuts2,
+    currentRows2: r2Rows(f2.root),
+  };
+});
+
+// F03: membership step 2 outcomes (definite refusal 403; uncertain 503 with retry-alone and check-alone)
+await section('r2_f03_membershipOutcome', async () => {
+  // 403 definite refusal
+  let made403 = false;
+  const f403 = await r2Boot({
+    su: true,
+    accounts: () => r2Ok({ items: made403 ? [{ id: 'u403', username: 'alice403', display_name: 'Alice Refused', disabled: false }] : [] }),
+    read: () => r2Ok({ items: [] }),
+    write: async (m) => {
+      if (m === 'POST') { made403 = true; return r2Ok({ id: 'u403', username: 'alice403', display_name: 'Alice Refused' }); }
+      return r2Fail(403, 'Not allowed to add members to Project a');
+    },
+  });
+  const toastsBefore403 = r2Toasts().length;
+  f403.root.querySelector('#u-username').value = 'alice403';
+  f403.root.querySelector('#u-name').value = 'Alice Refused';
+  f403.root.querySelector('#u-project').value = 'a';
+  await f403.root.querySelector('#u-project').dispatch('change');
+  f403.root.querySelector('#u-role').value = 'viewer';
+  await f403.root.querySelector('form').dispatch('submit');
+  await settle();
+  const res403 = {
+    posts: f403.calls.filter(([m]) => m === 'POST').length,
+    puts: f403.calls.filter(([m]) => m === 'PUT').map(([m, p, b]) => [m, p, b]),
+    pageAlerts: r2Attr(f403.root, 'role', 'alert').map((e) => e.textContent),
+    hasRetryBtn: r2Attr(f403.root, 'data-action', 'retry-membership').length > 0,
+    addedToasts: r2Toasts().slice(toastsBefore403),
+    rows: r2Rows(f403.root),
+  };
+
+  // 503 uncertain -> retry THAT membership alone (reusing idempotency key, never re-POSTing account)
+  let made503 = false;
+  let putAttempt503 = 0;
+  const f503 = await r2Boot({
+    su: true,
+    accounts: () => r2Ok({ items: made503 ? [{ id: 'u503', username: 'bob503', display_name: 'Bob Uncertain', disabled: false }] : [] }),
+    read: (id) => (id === 'a' && putAttempt503 >= 2
+      ? r2Ok({ items: [r2Member('u503', { username: 'bob503', display_name: 'Bob Uncertain', role: 'viewer' })] })
+      : r2Ok({ items: [] })),
+    write: async (m) => {
+      if (m === 'POST') { made503 = true; return r2Ok({ id: 'u503', username: 'bob503', display_name: 'Bob Uncertain' }); }
+      putAttempt503 += 1;
+      if (putAttempt503 === 1) return r2Fail(503, 'Temporary outage');
+      return r2Ok({ ok: true });
+    },
+  });
+  const toastsBefore503 = r2Toasts().length;
+  f503.root.querySelector('#u-username').value = 'bob503';
+  f503.root.querySelector('#u-name').value = 'Bob Uncertain';
+  f503.root.querySelector('#u-project').value = 'a';
+  await f503.root.querySelector('#u-project').dispatch('change');
+  f503.root.querySelector('#u-role').value = 'viewer';
+  await f503.root.querySelector('form').dispatch('submit');
+  await settle();
+  const alertsBeforeRetry = r2Attr(f503.root, 'role', 'alert').map((e) => e.textContent);
+  const toastsAfter503 = r2Toasts().slice(toastsBefore503);
+  const retryBtn = r2Attr(f503.root, 'data-action', 'retry-membership')[0] || null;
+  const checkBtnPresent = r2Attr(f503.root, 'data-action', 'check-membership').length > 0;
+  if (retryBtn) {
+    await retryBtn.dispatch('click');
+    await settle();
+  }
+  const puts503 = f503.calls.filter(([m]) => m === 'PUT');
+  const res503Retry = {
+    alertsBeforeRetry,
+    toastsAfter503,
+    hadRetryBtn: Boolean(retryBtn),
+    hadCheckBtn: checkBtnPresent,
+    postsAfterRetry: f503.calls.filter(([m]) => m === 'POST').length,
+    putsAfterRetry: puts503.map(([m, p, b]) => [m, p, b]),
+    idempotencyKeysMatch: puts503.length === 2
+      && Boolean(puts503[0][3]['Idempotency-Key'])
+      && puts503[0][3]['Idempotency-Key'] === puts503[1][3]['Idempotency-Key'],
+    alertsAfterRetry: r2Attr(f503.root, 'role', 'alert').map((e) => e.textContent),
+  };
+
+  // 503 uncertain -> check membership alone (confirms already committed without re-POST or re-PUT)
+  let madeChk = false;
+  let committedChk = false;
+  const fChk = await r2Boot({
+    su: true,
+    accounts: () => r2Ok({ items: madeChk ? [{ id: 'uchk', username: 'cara503', display_name: 'Cara Check', disabled: false }] : [] }),
+    read: (id) => (id === 'a' && committedChk
+      ? r2Ok({ items: [r2Member('uchk', { username: 'cara503', display_name: 'Cara Check', role: 'viewer' })] })
+      : r2Ok({ items: [] })),
+    write: async (m) => {
+      if (m === 'POST') { madeChk = true; return r2Ok({ id: 'uchk', username: 'cara503', display_name: 'Cara Check' }); }
+      committedChk = true;
+      return r2Fail(503, 'Connection lost after write');
+    },
+  });
+  fChk.root.querySelector('#u-username').value = 'cara503';
+  fChk.root.querySelector('#u-name').value = 'Cara Check';
+  fChk.root.querySelector('#u-project').value = 'a';
+  await fChk.root.querySelector('#u-project').dispatch('change');
+  fChk.root.querySelector('#u-role').value = 'viewer';
+  await fChk.root.querySelector('form').dispatch('submit');
+  await settle();
+  const checkBtn = r2Attr(fChk.root, 'data-action', 'check-membership')[0] || null;
+  if (checkBtn) {
+    await checkBtn.dispatch('click');
+    await settle();
+  }
+  const res503Check = {
+    hadCheckBtn: Boolean(checkBtn),
+    postsAfterCheck: fChk.calls.filter(([m]) => m === 'POST').length,
+    putsAfterCheck: fChk.calls.filter(([m]) => m === 'PUT').length,
+    alertsAfterCheck: r2Attr(fChk.root, 'role', 'alert').map((e) => e.textContent),
+    outcomeText: r2Msg(fChk.root, 'data-new-person-outcome'),
+  };
+
+  out.r2F03 = { res403, res503Retry, res503Check };
+});
+
+// F04: load ownership, progressive rows while peer stalls, deadline, page-wide cap <= 6, older load ignored
+await section('r2_f04_loadOwnership', async () => {
+  // (a1) completed rows show immediately while peer stalls
+  const hang = r2Gate();
+  const fa = await r2Boot({ read: (id) => (id === 'a' ? hang.promise : r2Page(id)) });
+  await r2Choose(fa.root, 'project', 'b');
+  const rowsWhilePending = r2Rows(fa.root);
+  const loadingTextWhilePending = fa.root.textContent.includes('Loading people');
+  hang.release(r2Page('old'));
+  await r2Turn();
+  const rowsAfterRelease = r2Rows(fa.root);
+
+  // (a2) deadline turns a stalled read into the existing per-project failure notice
+  const stall = r2Gate();
+  const fd = await r2Boot({
+    read: (id) => (id === 'a' ? stall.promise : r2Page(id)),
+    extraOptions: { memberReadTimeoutMs: 40 },
+  });
+  await pause(120);
+  const deadlineRows = r2Rows(fd.root);
+  const deadlineFailed = r2Msg(fd.root, 'data-people-failed');
+  const deadlineBusy = r2Attr(fd.root, 'aria-busy', 'true').length;
+  stall.release(r2Page('late'));
+  await r2Turn();
+
+  // (b) navigate away and return keeps peak <= 6 and stops superseded work
+  const wait = r2Gate();
+  let old = true;
+  const ids10 = Array.from({ length: 10 }, (_, i) => 'n' + i);
+  const fb = await r2Boot({
+    ids: ids10,
+    read: async (id) => {
+      const tag = old ? 'old-' : 'new-';
+      await wait.promise;
+      return r2Page(tag + id);
+    },
+  });
+  const readsBeforeLeave = fb.reads().length;
+  fb.ctx.go('/missing-fixture-route');
+  await r2Turn();
+  old = false;
+  fb.ctx.go('/people');
+  await r2Turn();
+  const peakOnReturn = fb.peak();
+  wait.release();
+  await settle();
+  const fbRows = r2Rows(fb.root);
+
+  // (c) older initial load finishing after post-create refresh does not overwrite newer rows
+  const waitC = r2Gate();
+  let accountsReads = 0;
+  const fc = await r2Boot({
+    su: true,
+    ids: ['a'],
+    accounts: () => r2Ok({ items: ++accountsReads === 1 ? [] : [{ id: 'new', username: 'new', display_name: 'new' }] }),
+    read: () => (accountsReads === 1 ? waitC.promise : r2Ok({ items: [] })),
+    write: () => r2Ok({ id: 'new', username: 'new', display_name: 'new' }),
+  });
+  fc.root.querySelector('#u-username').value = 'new';
+  await fc.root.querySelector('form').dispatch('submit');
+  await settle();
+  const afterCreate = r2Rows(fc.root);
+  waitC.release(r2Ok({ items: [] }));
+  await settle();
+  const afterOlderRead = r2Rows(fc.root);
+
+  out.r2F04 = {
+    rowsWhilePending,
+    loadingTextWhilePending,
+    rowsAfterRelease,
+    deadlineRows,
+    deadlineFailed,
+    deadlineBusy,
+    readsBeforeLeave,
+    peakOnReturn,
+    totalReadsB: fb.reads().length,
+    visibleB: fbRows,
+    afterCreate,
+    afterOlderRead,
+  };
+});
+
+// F05 + F10: exact 50 has no cut notice; 51-project unread selection shows 'not loaded here' with link and is stable on reload
+await section('r2_f05_f10_boundaryAndUnread', async () => {
+  // Exact 50 projects -> 50 reads, peak <= 6, NO truncation notice (kills R_exact50_false_cut)
+  const ids50 = Array.from({ length: 50 }, (_, i) => 'p' + (i + 1));
+  const f50 = await r2Boot({ ids: ids50, read: async (id) => { await r2Turn(); return r2Page(id); } });
+  for (let i = 0; i < 60; i += 1) {
+    if (r2Attr(f50.root, 'data-people-table').length) break;
+    await r2Turn();
+  }
+  const exact50 = {
+    reads: f50.reads().length,
+    peak: f50.peak(),
+    truncated: Boolean(r2Msg(f50.root, 'data-people-truncated')),
+    rows: r2Rows(f50.root).length,
+  };
+
+  // 51 projects -> p1..p50 loaded, choosing p51 adds 0 reads, shows 'not loaded here' + link, no count, and reload is identical
+  const ids51 = Array.from({ length: 51 }, (_, i) => 'p' + (i + 1));
+  const f51 = await r2Boot({ ids: ids51, read: async (id) => { await r2Turn(); return r2Page(id); } });
+  for (let i = 0; i < 60; i += 1) {
+    if (r2Attr(f51.root, 'data-people-table').length) break;
+    await r2Turn();
+  }
+  const callsBeforeSelect = f51.calls.length;
+  await r2Choose(f51.root, 'project', 'p51');
+  const addedCalls = f51.calls.length - callsBeforeSelect;
+  const hashAtCut = location.hash;
+  const beforeReload = {
+    count: r2Msg(f51.root, 'data-people-count'),
+    rows: r2Rows(f51.root),
+    unreadText: r2Msg(f51.root, 'data-people-unread'),
+    unreadLinks: r2Attr(f51.root, 'data-people-unread')[0]
+      ? r2Attr(f51.root, 'data-people-unread')[0].all((e) => e.tagName === 'A').map((a) => a.attributes.href)
+      : [],
+  };
+
+  const fresh51 = await r2Boot({ ids: ids51, hash: hashAtCut, read: async (id) => { await r2Turn(); return r2Page(id); } });
+  for (let i = 0; i < 60; i += 1) {
+    if (fresh51.reads().length >= 50 && (r2Attr(fresh51.root, 'data-people-unread').length || r2Attr(fresh51.root, 'data-people-table').length)) break;
+    await r2Turn();
+  }
+  const omittedAfterReload = ids51.filter((id) => !fresh51.reads().some(([, p]) => p.includes('/' + id + '/')));
+  const afterReload = {
+    reads: fresh51.reads().length,
+    omittedAfterReload,
+    count: r2Msg(fresh51.root, 'data-people-count'),
+    rows: r2Rows(fresh51.root),
+    unreadText: r2Msg(fresh51.root, 'data-people-unread'),
+    unreadLinks: r2Attr(fresh51.root, 'data-people-unread')[0]
+      ? r2Attr(fresh51.root, 'data-people-unread')[0].all((e) => e.tagName === 'A').map((a) => a.attributes.href)
+      : [],
+  };
+  out.r2F05 = { exact50, addedCalls, hashAtCut, beforeReload, afterReload };
+});
+
+// F06: project index 503 shows failure with retry and no count, then recovers on retry
+await section('r2_f06_projectIndexFailure', async () => {
+  let failProjects = true;
+  const f = await r2Boot({
+    ids: ['a', 'b'],
+    projectsFn: () => (failProjects ? r2Fail(503, 'Directory down') : r2Ok({ items: ['a', 'b'].map(r2Proj) })),
+    read: (id) => r2Page(id),
+  });
+  await settle();
+  const whileFailed = {
+    projectsRead: f.ctx.projectsRead,
+    count: r2Msg(f.root, 'data-people-count'),
+    alerts: r2Attr(f.root, 'role', 'alert').map((e) => e.textContent),
+    hasEmptyCopy: f.root.textContent.includes('No matching people'),
+    hasRetryBtn: r2Attr(f.root, 'data-action', 'retry-projects').length > 0,
+  };
+  failProjects = false;
+  const retryBtn = r2Attr(f.root, 'data-action', 'retry-projects')[0] || null;
+  if (retryBtn) {
+    await retryBtn.dispatch('click');
+    await settle();
+  }
+  const afterRetry = {
+    projectsRead: f.ctx.projectsRead,
+    alerts: r2Attr(f.root, 'role', 'alert').map((e) => e.textContent),
+    rows: r2Rows(f.root),
+    count: r2Msg(f.root, 'data-people-count'),
+  };
+  out.r2F06 = { whileFailed, afterRetry };
+});
+
+// F07: paged notice truthfully describes first-page limit in both places without following cursors
+await section('r2_f07_pagedNotice', async () => {
+  const items = Array.from({ length: 100 }, (_, i) => r2Member('person' + i));
+  const f = await r2Boot({ ids: ['paged'], read: () => r2Ok({ items, next_cursor: 'page2', total: 101 }) });
+  await settle();
+  out.r2F07 = {
+    notice: r2Msg(f.root, 'data-people-paged'),
+    reads: f.reads().length,
+    cursorSent: f.calls.some(([, p]) => p.includes('cursor=')),
+  };
+});
+
+// F08: project ID 'all' encoded distinctly while keeping ?project=all override; unlisted hash shows unavailable
+await section('r2_f08_filterValues', async () => {
+  // (a) project id 'all'
+  const fAll = await r2Boot({ ids: ['all', 'b'] });
+  const options = r2Filter(fAll.root, 'project').all((e) => e.tagName === 'OPTION').map((o) => [o.value, o.textContent.trim()]);
+  const specificAllOpt = options.find(([v, label]) => v !== 'all' && label.includes('Project all')) || null;
+  let specificRows = null;
+  let specificShowing = null;
+  let specificHash = null;
+  let reloadedRows = null;
+  let reloadedShowing = null;
+  if (specificAllOpt) {
+    await r2Choose(fAll.root, 'project', specificAllOpt[0]);
+    specificRows = r2Rows(fAll.root);
+    specificShowing = r2Msg(fAll.root, 'data-showing');
+    specificHash = location.hash;
+    const reloaded = await r2Boot({ ids: ['all', 'b'], hash: specificHash });
+    reloadedRows = r2Rows(reloaded.root);
+    reloadedShowing = r2Msg(reloaded.root, 'data-showing');
+  }
+  // public ?project=all override with remembered project still works
+  const fOverride = await r2Boot({ ids: ['all', 'b'], remembered: 'b', hash: '#/people?project=all' });
+
+  // (b) unlisted project ID in hash
+  const fUnlisted = await r2Boot({ ids: ['a', 'b'], hash: '#/people?project=unlisted' });
+  const unlistedReads = fUnlisted.reads().map(([, p]) => p);
+  const unlistedBefore = {
+    showing: r2Msg(fUnlisted.root, 'data-showing'),
+    dropdown: r2Filter(fUnlisted.root, 'project').value,
+    count: r2Msg(fUnlisted.root, 'data-people-count'),
+    unavailableText: r2Msg(fUnlisted.root, 'data-people-unavailable'),
+    reads: unlistedReads,
+  };
+  const callsBeforeClear = fUnlisted.calls.length;
+  const clearBtn = r2Attr(fUnlisted.root, 'data-action', 'show-all')[0]
+    || r2Attr(fUnlisted.root, 'data-action', 'show-all-unavailable')[0] || null;
+  if (clearBtn) {
+    await clearBtn.dispatch('click');
+    await r2Turn();
+  }
+  const unlistedAfter = {
+    rows: r2Rows(fUnlisted.root),
+    showing: r2Msg(fUnlisted.root, 'data-showing'),
+    addedCalls: fUnlisted.calls.length - callsBeforeClear,
+  };
+
+  out.r2F08 = {
+    optionValues: options.map(([v]) => v),
+    specificAllValue: specificAllOpt ? specificAllOpt[0] : null,
+    specificRows,
+    specificShowing,
+    specificHash,
+    reloadedRows,
+    reloadedShowing,
+    overrideRows: r2Rows(fOverride.root),
+    overrideShowing: r2Msg(fOverride.root, 'data-showing'),
+    unlistedBefore,
+    unlistedAfter,
+  };
+});
+
+// F09 + F10: focused Showing 'change' control survives read completion, and clicking 'change' focuses project selector
+await section('r2_f09_f10_focus', async () => {
+  const wait = r2Gate();
+  const f = await r2Boot({ hash: '#/people?role=viewer', read: () => wait.promise });
+  const button = r2Attr(f.root, 'data-action', 'change-filters')[0];
+  button.focus();
+  wait.release(r2Page('test'));
+  await settle();
+  const retained = f.root.all((el) => el === button).length > 0;
+  const activeStayedOnButton = document.activeElement === button;
+  await button.dispatch('click');
+  const activeMovedToProjectSelect = document.activeElement === r2Filter(f.root, 'project');
+  out.r2F09 = {
+    retained,
+    activeStayedOnButton,
+    activeMovedToProjectSelect,
+  };
+});
+
 console.log(JSON.stringify(out));
