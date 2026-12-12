@@ -497,7 +497,16 @@ The web service's `GET /v1/projects/{id}/tasks/{task}/history` gives the same re
 - its `since_my_checkpoint=true` is this `--since-my-checkpoint` (the caller's own newest
   checkpoint as the baseline, under the same `CAP_READ` gate and cursor binding); and
 - `latest_checkpoint=true` answers the newest checkpoint's keys with no entries and takes
-  no other selector.
+  no other selector;
+- `order=oldest|newest` selects direction with `limit` (no `asc`/`desc` aliases; comments-only
+  newest-first reads use `/history?kind=comment&order=newest`);
+- `since=<ISO-8601 with offset>` filters inclusively before `total` and page selection;
+- `whole=true` delivers whole unfragmented entries capped at `MAX_ATTACHMENT_BYTES` (64 KiB UTF-8)
+  per entry and 1 MiB encoded JSON per page, with canonical `body`, `body_bytes`, `body_sha256`,
+  and a one-release `text` compatibility alias dropped in release **0.2.0** (opt-in responses echo
+  `history_capabilities` so clients can detect older servers that ignore unknown query keys); and
+- `GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID` fetches one whole entry under
+  the same `CAP_READ`, record-anchor, and reserved-comment gate.
 
 The route assembles each page from canonical pages of at most 20, so its page size may be
 larger than the canonical `--recent` range. Its answer carries `order` and the checkpoint

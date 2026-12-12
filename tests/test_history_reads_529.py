@@ -392,14 +392,18 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
 
     def test_entry_lookup_wrong_project_refused_404(self):
         alex, project_a, task_a = self._project_and_task('proj a task')
-        project_b = self.create_project(alex, 'Other Project')
+        admin = self.admin_token()
+        project_b = self.create_project(admin, 'Other Project')
         _seed_canonical_task(self.canonical_root, task_a, [
             {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'only-in-a'},
         ])
         ok = self._entry(alex, project_a, task_a, '%s-c1' % task_a)
         self.assertEqual(200, ok.status, ok.data)
+        # Requesting task_a's entry under another project (ungranted or nonexistent) is refused.
         resp = self._entry(alex, project_b, task_a, '%s-c1' % task_a)
         self.assertIn(resp.status, (403, 404), resp.data)
+        missing_proj = self._entry(alex, 'no-such-project', task_a, '%s-c1' % task_a)
+        self.assertIn(missing_proj.status, (403, 404), missing_proj.data)
 
     def test_entry_lookup_hidden_record_anchor_and_reserved_comment_refused_404(self):
         alex, project, task = self._project_and_task('normal task')
@@ -410,7 +414,9 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
              'text': 'Kind: reference-entry-v1\n{"key": "ref.secret"}'},
         ])
         _seed_canonical_task(self.canonical_root, anchor, [
-            {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'anchor body'},
+            {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z',
+             'text': 'Kind: reference-entry-v1\n{"key": "ref.anchor"}'},
+            {'id': '2', 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'anchor body'},
         ], labels=['reference'], status='closed')
 
         # Positive control: ordinary comment on the normal task is readable.
@@ -422,7 +428,7 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
         self.assertEqual(404, res_comment.status, res_comment.data)
 
         # Record-anchor task is refused 404 on /history/entry just like /history.
-        res_anchor = self._entry(alex, project, anchor, '%s-c1' % anchor)
+        res_anchor = self._entry(alex, project, anchor, '%s-c2' % anchor)
         self.assertEqual(404, res_anchor.status, res_anchor.data)
 
     def test_entry_lookup_denied_reader_refused(self):
@@ -492,10 +498,10 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
         ])
         real_endpoint = self.backend._endpoint
 
-        def old_endpoint(action, project_id, actor, args, **kwargs):
+        def old_endpoint(action, project_id, actor, args, *rest, **kwargs):
             if action == 'history' and any(f in args for f in ('--whole', '--order', '--entry-id', '--whole-budget')):
                 return {'returncode': 2, 'stdout': '', 'stderr': 'ValueError: unrecognized arguments: %s\n' % ' '.join(args)}
-            return real_endpoint(action, project_id, actor, args, **kwargs)
+            return real_endpoint(action, project_id, actor, args, *rest, **kwargs)
 
         with mock.patch.object(self.backend, '_endpoint', side_effect=old_endpoint):
             r_whole = self._history(alex, project, task, {'whole': 'true', 'limit': 5})
@@ -536,6 +542,24 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
         self.assertEqual(200, opt.status, opt.data)
         self.assertEqual(plain.data['activity_cursor'], opt.data['activity_cursor'])
         self.assertIn('history_capabilities', opt.data)
+
+        # Positive control: http_client.Client succeeds against the new server with new modes + entry lookup.
+        cli = http_client.Client('http://127.0.0.1:%d' % self.port).use_credential(alex)
+        cli_hist = cli.history(project, task, limit=5, order='newest',
+                               since='2026-02-01T00:00:01Z', whole=True)
+        self.assertEqual('newest-first', cli_hist['order'])
+        self.assertTrue(cli_hist['whole'])
+        self.assertEqual(['two', 'one'], [i['body'] for i in cli_hist['items']])
+        cli_one = cli.history_entry(project, task, '%s-c2' % task)
+        self.assertEqual('two', cli_one['entry']['body'])
+        self.assertEqual(sha256_utf8('two'), cli_one['entry']['body_sha256'])
+
+        # Preserved checkpoint/delta semantics (since_checkpoint=true + whole=true).
+        cp_resp = self._history(alex, project, task, {'since_checkpoint': 'true', 'whole': 'true', 'limit': 5})
+        self.assertEqual(200, cp_resp.status, cp_resp.data)
+        self.assertIn('checkpoint_coverage', cp_resp.data)
+        self.assertIn('unverified_entries', cp_resp.data)
+        self.assertTrue(cp_resp.data['whole'])
 
 
 class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
@@ -724,6 +748,23 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         self.assertEqual(marker_before, self.backend._wait_activity_marker(task_obj))
         self.assertNotIn('entry_id', self.backend.state['events'][other_idx])
 
+        # Default /v1/agents/me/wait payload and fingerprint are unchanged and carry no opt-in history keys.
+        made_agent = self.request('POST', '/v1/agents',
+                                  {'name': 'WaitBot', 'working_directory': '/tmp/waitbot',
+                                   'projects': [self.project]},
+                                  token=self.admin, key='m529-wait-agent-01')
+        self.assertEqual(201, made_agent.status, made_agent.data)
+        secret = made_agent.data['credential']['secret']
+        wait1 = self.request('GET', '/v1/agents/me/wait?timeout=0', token=secret)
+        self.assertEqual(200, wait1.status, wait1.data)
+        self._history(self.admin, {'order': 'newest', 'whole': 'true', 'limit': 10})
+        self._entry(self.admin, '%s-e%d' % (self.task, other_idx))
+        wait2 = self.request('GET', '/v1/agents/me/wait?timeout=0', token=secret)
+        self.assertEqual(200, wait2.status, wait2.data)
+        self.assertEqual(wait1.data.get('fingerprint'), wait2.data.get('fingerprint'))
+        self.assertNotIn('history_capabilities', json.dumps(wait2.data))
+        self.assertNotIn('body_sha256', json.dumps(wait2.data))
+
     def test_inmemory_reserved_comment_hidden_from_whole_and_entry_lookup(self):
         ev_idx = len(self.backend.state['events'])
         self.backend.state['events'].append({
@@ -736,6 +777,16 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         w = self._history(self.admin, {'whole': 'true', 'limit': 50})
         self.assertEqual(200, w.status, w.data)
         self.assertNotIn('%s-e%d' % (self.task, ev_idx), [i['entry_id'] for i in w.data['items']])
+
+    def test_inmemory_entry_lookup_wrong_project_refused_404_even_for_member_of_both_projects(self):
+        project_b = self.create_project(self.admin, 'Mem529-Other')
+        posted = self.request('POST', '/v1/projects/%s/tasks/%s/comments' % (self.project, self.task),
+                              {'text': 'scoped-to-project-a'}, token=self.admin, key='m529-proj-scope-1')
+        self.assertEqual(201, posted.status, posted.data)
+        eid = '%s-c%s' % (self.task, posted.data['comment']['id'])
+        self.assertEqual(200, self._entry(self.admin, eid, project=self.project).status)
+        wrong = self._entry(self.admin, eid, project=project_b)
+        self.assertEqual(404, wrong.status, wrong.data)
 
 
 class OldHttpServerDetection529Tests(unittest.TestCase):

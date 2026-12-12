@@ -1,13 +1,14 @@
 """Compact task state, explicit checkpoints and lossless snapshot history pages."""
 import argparse
 import base64
+import hashlib
 import json
 import record_json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from activity import build_entries, parse_moment, utc_text
-from field_limits import check_text
+from field_limits import MAX_ATTACHMENT_BYTES, check_text
 from claim_limit import actor_holds
 from lifecycle import project_facts
 from requirements import _unique_object, canonical_bytes, content_hash
@@ -37,16 +38,21 @@ BRIEF_ITEM_OFFSET_MIN=0
 BRIEF_ITEM_LIMIT_MIN,BRIEF_ITEM_LIMIT_MAX=1,CHECKPOINT_ITEMS_MAX
 HISTORY_LIMIT_MIN,HISTORY_LIMIT_MAX=1,20
 HISTORY_BUDGET_MIN,HISTORY_BUDGET_MAX=256,8000
+#: Per-entry UTF-8 byte cap for opt-in whole-body history and single-entry reads
+#: (kittrial-5bb.529: reuses MAX_ATTACHMENT_BYTES, 64 KiB, with no second literal).
+HISTORY_WHOLE_ENTRY_BYTES=MAX_ATTACHMENT_BYTES
+#: Aggregate encoded JSON payload cap per opt-in whole-body page (1 MiB).
+HISTORY_WHOLE_PAGE_BYTES=1024*1024
 #: Entry kinds a history read can select server-side (kittrial-5bb.8).
 HISTORY_KINDS=('comment','event')
 #: Directions a history page can be read in; the released kit always wrote oldest-first.
 HISTORY_ORDERS=('oldest','newest')
-#: A released history cursor has exactly the base keys. order/entry_kind/scp are the
-#: additive filters (kittrial-5bb.8); they are omitted while they are at their defaults
-#: so a plain page still emits the token the released kit wrote, and every old cursor
-#: still reads as oldest-first.
+#: A released history cursor has exactly the base keys. order/entry_kind/scp/mcp/whole are the
+#: additive filters (kittrial-5bb.8, kittrial-5bb.529); they are omitted while they are at
+#: their defaults so a plain page still emits the token the released kit wrote, and every old
+#: cursor still reads as oldest-first.
 HISTORY_CURSOR_BASE={'v','kind','project','task','snapshot','since','index','offset'}
-HISTORY_CURSOR_EXTRA={'order','entry_kind','scp','mcp'}
+HISTORY_CURSOR_EXTRA={'order','entry_kind','scp','mcp','whole'}
 HISTORY_CURSOR_KEYS=HISTORY_CURSOR_BASE|HISTORY_CURSOR_EXTRA
 FIELD_NAME_LIMIT=60
 FIELD_NAME_COUNT=8
@@ -2787,32 +2793,87 @@ def checkpoint_gaps(data,checkpoint,mine=False):
             'before the checkpoint, CANNOT be seen here. Run '
             'checkpoint '+data['task']+' --verify or read the whole history before trusting this read alone.')
 
+def whole_history_entry(entry):
+    """Project one canonical history entry as a whole unfragmented item (kittrial-5bb.529).
+
+    Returns ``(item_or_none, body_bytes, over_limit)``. The per-entry UTF-8 cap reuses
+    ``HISTORY_WHOLE_ENTRY_BYTES`` (``MAX_ATTACHMENT_BYTES``, 64 KiB). ``body`` is the
+    canonical field; ``text`` is kept as a one-release compatibility alias (dropped in 0.2.0).
+    """
+    body=entry['body']
+    raw_bytes=body.encode('utf-8')
+    body_bytes=len(raw_bytes)
+    if body_bytes>HISTORY_WHOLE_ENTRY_BYTES:
+        return None,body_bytes,True
+    item={'entry_id':entry['entry_id'],'kind':entry['kind'],'timestamp':entry['timestamp'],
+          'author':clip(entry['author'],96),'body':body,'text':body,
+          'body_bytes':body_bytes,'body_total_chars':len(body),
+          'body_sha256':hashlib.sha256(raw_bytes).hexdigest(),'continued':False}
+    return item,body_bytes,False
+
+def history_entry(data,project,task,entry_id):
+    """Look up one logical entry by exact ``entry_id`` from a canonical snapshot (kittrial-5bb.529).
+
+    Reuses the exact ``snapshot()`` entries (so record-comment exclusion and canonical IDs
+    match ``history_page``). Distinguishes known-absent (``found: False``) from over-limit
+    legacy bodies (``found: True, over_limit: True``).
+    """
+    if data.get('project')!=project or data.get('task')!=task:raise ValueError('History scope mismatch')
+    if not isinstance(entry_id,str) or not entry_id.strip() or len(entry_id)>200 or '\x00' in entry_id:
+        raise ValueError('History --entry-id must be a non-empty entry ID')
+    wanted=entry_id.strip()
+    digest=content_hash(data)
+    found=next((e for e in data['entries'] if e['entry_id']==wanted),None)
+    if found is None:
+        return {'task':task,'snapshot':digest,'found':False,'over_limit':False,
+                'entry_id':wanted,'entry':None,'activity_cursor':activity_cursor(data)}
+    item,body_bytes,over=whole_history_entry(found)
+    if over:
+        return {'task':task,'snapshot':digest,'found':True,'over_limit':True,
+                'entry_id':found['entry_id'],'body_bytes':body_bytes,
+                'limit_bytes':HISTORY_WHOLE_ENTRY_BYTES,'entry':None,
+                'activity_cursor':activity_cursor(data)}
+    return {'task':task,'snapshot':digest,'found':True,'over_limit':False,
+            'entry_id':found['entry_id'],'entry':item,'activity_cursor':activity_cursor(data)}
+
 def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=4000,
-                 recent=None,kind=None,since_checkpoint=False,actor=None,since_my_checkpoint=False):
+                 recent=None,kind=None,since_checkpoint=False,actor=None,since_my_checkpoint=False,
+                 order=None,whole=False,whole_page_bytes=None):
     """One page of an immutable snapshot, oldest-first or newest-first.
 
     ``recent`` (the CLI's ``--recent``/``--last``) pages the same snapshot newest-first
-    and is the page size for that direction; each body is still delivered in body
-    order, so a fragmented body reconstructs without gaps or duplicates and the
-    continuation cursor walks toward older entries. ``kind`` filters entries by
-    comment/event. ``since_checkpoint`` selects the activity the newest valid checkpoint
+    and is the page size for that direction; ``order`` (``oldest`` or ``newest``) chooses
+    the direction with ``limit``. Each fragmented body is delivered in body order so it
+    reconstructs without gaps or duplicates. ``whole=True`` returns whole unfragmented
+    entries (bounded by ``HISTORY_WHOLE_ENTRY_BYTES`` = ``MAX_ATTACHMENT_BYTES`` per entry
+    and ``HISTORY_WHOLE_PAGE_BYTES`` = 1 MiB encoded JSON per page) with canonical ``body``,
+    one-release ``text`` alias, ``body_bytes`` and ``body_sha256``. ``kind`` filters entries
+    by comment/event. ``since_checkpoint`` selects the activity the newest valid checkpoint
     did not incorporate; ``since_my_checkpoint`` uses this actor's own newest valid
-    checkpoint instead of the newest one by anyone. Cursors bind the direction and both
-    filters; a cursor written by the released kit has no direction key and keeps its
-    oldest-first meaning, and unknown cursor keys are still refused.
+    checkpoint instead of the newest one by anyone. Cursors bind direction, mode and
+    filters; a cursor written by the released kit keeps its oldest-first meaning, and
+    unknown cursor keys are still refused.
     """
     # `--recent` is validated before `--limit`: parse_args mirrors the recent value into
     # the page size, so a caller that asked for too many newest entries must hear about
     # --recent (the option it gave), not about the internal limit (kittrial-5bb.8 review, F7).
     if recent is not None and (type(recent) is not int or not HISTORY_LIMIT_MIN<=recent<=HISTORY_LIMIT_MAX):
         raise ValueError('History --recent/--last must be %d..%d' % (HISTORY_LIMIT_MIN,HISTORY_LIMIT_MAX))
+    if order is not None and order not in HISTORY_ORDERS:
+        raise ValueError('History --order must be oldest or newest')
+    if order is not None and recent is not None:
+        raise ValueError('History: use --order with --limit, or --recent/--last, not both')
     if type(limit) is not int or not HISTORY_LIMIT_MIN<=limit<=HISTORY_LIMIT_MAX:raise ValueError('History limit must be %d..%d' % (HISTORY_LIMIT_MIN,HISTORY_LIMIT_MAX))
     if recent is not None:limit=recent
     if kind is not None and kind not in HISTORY_KINDS:raise ValueError('History --kind must be one of '+', '.join(HISTORY_KINDS))
     if type(body_budget) is not int or not HISTORY_BUDGET_MIN<=body_budget<=HISTORY_BUDGET_MAX:raise ValueError('History body budget must be %d..%d' % (HISTORY_BUDGET_MIN,HISTORY_BUDGET_MAX))
+    if whole_page_bytes is not None and (type(whole_page_bytes) is not int or not 1<=whole_page_bytes<=HISTORY_WHOLE_PAGE_BYTES):
+        raise ValueError('History --whole-budget must be 1..%d' % HISTORY_WHOLE_PAGE_BYTES)
     if data.get('project')!=project or data.get('task')!=task:raise ValueError('History scope mismatch')
     if since_my_checkpoint and not actor:raise ValueError('History --since-my-checkpoint requires a caller actor')
-    digest=content_hash(data);index=0;start=0;order='oldest'
+    digest=content_hash(data);index=0;start=0
+    requested_order=order
+    effective_order='newest' if (recent is not None or requested_order=='newest') else 'oldest'
     since=utc_text(parse_moment(since,'--since')) if since is not None else None
     c=None
     if cursor:
@@ -2823,12 +2884,16 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
         if c.get('order','oldest') not in HISTORY_ORDERS:raise ValueError('Invalid history cursor')
         if c.get('entry_kind') is not None and c['entry_kind'] not in HISTORY_KINDS:raise ValueError('Invalid history cursor')
         if 'mcp' in c and not isinstance(c['mcp'],bool):raise ValueError('Invalid history cursor')
+        if 'whole' in c and not isinstance(c['whole'],bool):raise ValueError('Invalid history cursor')
         if recent is not None and c.get('order','oldest')!='newest':raise ValueError('Cursor direction mismatch: this cursor continues an oldest-first page')
+        if requested_order is not None and requested_order!=c.get('order','oldest'):raise ValueError('Cursor direction mismatch')
+        if bool(whole)!=bool(c.get('whole',False)):raise ValueError('Cursor --whole mismatch')
         if kind is not None and kind!=c.get('entry_kind'):raise ValueError('Cursor --kind mismatch')
         since=c['since'];index=c['index'];start=c['offset']
         if type(index) is not int or type(start) is not int or index<0 or start<0:raise ValueError('Invalid cursor position')
-        order='newest' if (recent is not None or c.get('order')=='newest') else 'oldest'
-    elif recent is not None:order='newest'
+        if bool(c.get('whole')) and start!=0:raise ValueError('Invalid cursor position')
+        effective_order='newest' if (recent is not None or requested_order=='newest' or c.get('order')=='newest') else 'oldest'
+    order=effective_order
     entry_kind=kind if kind is not None else (c.get('entry_kind') if c is not None else None)
     # Resolve the checkpoint only when one is asked for, so an ordinary history read
     # never starts refusing because a checkpoint chain is corrupt. ``mine`` records that
@@ -2858,24 +2923,46 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
     if order=='oldest':
         if index>len(entries) or (index==len(entries) and start) or (index<len(entries) and start>len(entries[index]['body'])):raise ValueError('Invalid cursor position')
     elif index>=0 and (index>=len(entries) or start>len(entries[index]['body'])):raise ValueError('Invalid cursor position')
-    page=[];remaining=body_budget
-    while 0<=index<len(entries) and len(page)<limit and remaining>0:
-        entry=entries[index];body=entry['body'];end=min(len(body),start+remaining)
-        # Budget JSON-encoded body bytes, not just characters: Unicode/control
-        # characters must not unexpectedly inflate the transport response.
-        lo,hi=start,end
-        while lo<hi:
-            mid=(lo+hi+1)//2
-            if len(json.dumps(body[start:mid],ensure_ascii=False).encode())<=remaining+2:lo=mid
-            else:hi=mid-1
-        end=lo
-        if end==start and start<len(body):break
-        fragment=body[start:end]
-        page.append({'entry_id':entry['entry_id'],'kind':entry['kind'],'timestamp':entry['timestamp'],'author':clip(entry['author'],96),
-                     'body':fragment,'body_offset':start,'body_total_chars':len(body),'continued':end<len(body)})
-        remaining-=max(1,len(json.dumps(fragment,ensure_ascii=False).encode())-2)
-        if end<len(body):start=end;break
-        index+=-1 if order=='newest' else 1;start=0
+    page=[];byte_limited=False;over_limit_info=None
+    if whole:
+        page_cap=whole_page_bytes if whole_page_bytes is not None else HISTORY_WHOLE_PAGE_BYTES
+        used_bytes=2
+        while 0<=index<len(entries) and len(page)<limit:
+            entry=entries[index]
+            item,body_bytes,over=whole_history_entry(entry)
+            if over:
+                if page:break
+                over_limit_info={'entry_id':entry['entry_id'],'body_bytes':body_bytes,'limit_bytes':HISTORY_WHOLE_ENTRY_BYTES}
+                break
+            item_bytes=len(json.dumps(item,ensure_ascii=False).encode('utf-8'))+(1 if page else 0)
+            if used_bytes+item_bytes>page_cap:
+                if page or page_cap<HISTORY_WHOLE_PAGE_BYTES:
+                    byte_limited=True
+                    break
+                over_limit_info={'entry_id':entry['entry_id'],'body_bytes':body_bytes,'limit_bytes':HISTORY_WHOLE_ENTRY_BYTES}
+                break
+            page.append(item)
+            used_bytes+=item_bytes
+            index+=-1 if order=='newest' else 1;start=0
+    else:
+        remaining=body_budget
+        while 0<=index<len(entries) and len(page)<limit and remaining>0:
+            entry=entries[index];body=entry['body'];end=min(len(body),start+remaining)
+            # Budget JSON-encoded body bytes, not just characters: Unicode/control
+            # characters must not unexpectedly inflate the transport response.
+            lo,hi=start,end
+            while lo<hi:
+                mid=(lo+hi+1)//2
+                if len(json.dumps(body[start:mid],ensure_ascii=False).encode())<=remaining+2:lo=mid
+                else:hi=mid-1
+            end=lo
+            if end==start and start<len(body):break
+            fragment=body[start:end]
+            page.append({'entry_id':entry['entry_id'],'kind':entry['kind'],'timestamp':entry['timestamp'],'author':clip(entry['author'],96),
+                         'body':fragment,'body_offset':start,'body_total_chars':len(body),'continued':end<len(body)})
+            remaining-=max(1,len(json.dumps(fragment,ensure_ascii=False).encode())-2)
+            if end<len(body):start=end;break
+            index+=-1 if order=='newest' else 1;start=0
     # The released token shape is unchanged for a plain oldest-first page; the extra
     # keys appear only when a direction or filter is actually in force.
     extra={}
@@ -2883,11 +2970,13 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
     if entry_kind is not None:extra['entry_kind']=entry_kind
     if checkpoint_id is not None:extra['scp']=checkpoint_id
     if mine:extra['mcp']=True
+    if whole:extra['whole']=True
     exhausted=index<0 if order=='newest' else index>=len(entries)
-    next_value=None if exhausted else token({'v':1,'kind':'history','project':project,'task':task,'snapshot':digest,
-                                             'since':since,'index':index,'offset':start,**extra})
+    next_value=None if (exhausted or over_limit_info is not None) else token(
+        {'v':1,'kind':'history','project':project,'task':task,'snapshot':digest,
+         'since':since,'index':index,'offset':start,**extra})
     coverage,unverified,note=checkpoint_gaps(data,checkpoint,mine=mine) if use_checkpoint else (None,0,None)
-    return {'task':task,'snapshot':digest,'since':since,'since_inclusive':True,
+    result={'task':task,'snapshot':digest,'since':since,'since_inclusive':True,
             'order':'newest-first' if order=='newest' else 'oldest-first',
             'kind':entry_kind,'since_checkpoint':checkpoint_id,
             # Whose checkpoint is the baseline, when, and what it cannot show: a reader
@@ -2900,6 +2989,13 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
             'omitted_entries':len(data['entries'])-len(entries),
             'entries':page,'next_cursor':next_value,'activity_cursor':activity_cursor(data),
             'coverage':'Snapshot of exported comments and native task events, not every database mutation. Continue this snapshot or restart for new activity.'}
+    if whole:
+        result['whole']=True
+        result['byte_limited']=byte_limited
+        if over_limit_info is not None:
+            result['over_limit']=True
+            result['over_limit_entry']=over_limit_info
+    return result
 
 class Parser(argparse.ArgumentParser):
     hints={}
@@ -2917,16 +3013,31 @@ def parse_args(action,args):
     elif action=='history':
         parser.add_argument('--limit',type=int);parser.add_argument('--since');parser.add_argument('--cursor');parser.add_argument('--body-budget',type=int,default=4000)
         parser.add_argument('--recent',type=int);parser.add_argument('--last',type=int)
+        parser.add_argument('--order',choices=list(HISTORY_ORDERS))
+        parser.add_argument('--whole',action='store_true')
+        parser.add_argument('--whole-budget',type=int)
+        parser.add_argument('--entry-id')
         parser.add_argument('--kind',choices=list(HISTORY_KINDS));parser.add_argument('--since-checkpoint',action='store_true')
         parser.add_argument('--since-my-checkpoint',action='store_true')
     else:raise ValueError('Unknown briefing action')
     parsed=parser.parse_args(args);identity(parsed.task)
     if action=='history':
+        if parsed.entry_id is not None:
+            conflicts=[name for name,val in (('--limit',parsed.limit),('--recent',parsed.recent),('--last',parsed.last),
+                                             ('--order',parsed.order),('--since',parsed.since),('--cursor',parsed.cursor),
+                                             ('--kind',parsed.kind),('--whole',parsed.whole or None),
+                                             ('--whole-budget',parsed.whole_budget),
+                                             ('--since-checkpoint',parsed.since_checkpoint or None),
+                                             ('--since-my-checkpoint',parsed.since_my_checkpoint or None)) if val is not None]
+            if conflicts:raise ValueError('History --entry-id takes no other selector: '+', '.join(conflicts))
+            return parsed
         # --recent and --last are two spellings of the same newest-first read
         # (kittrial-5bb.8); either one is the page size for that direction.
         if parsed.recent is not None and parsed.last is not None and parsed.recent!=parsed.last:raise ValueError('History: --recent and --last are the same option; give one value')
         parsed.recent=parsed.recent if parsed.recent is not None else parsed.last
         if parsed.recent is not None and parsed.limit is not None:raise ValueError('History: use --limit or --recent/--last, not both')
+        if parsed.recent is not None and parsed.order is not None:raise ValueError('History: use --order with --limit, or --recent/--last, not both')
+        if parsed.whole_budget is not None and not parsed.whole:raise ValueError('History: --whole-budget requires --whole')
         if parsed.limit is None:parsed.limit=parsed.recent if parsed.recent is not None else 5
         if parsed.since_my_checkpoint:
             parsed.since_checkpoint=True
@@ -3460,7 +3571,11 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          standards_active_person=standards_active_person,
                          include_standards=not a.no_standards)
             return json.dumps(result,ensure_ascii=False,indent=2)+'\n' if a.json else format_brief(result)
-        data=snapshot(rows,project,a.task);digest=content_hash(data);cache.mkdir(exist_ok=True)
+        data=snapshot(rows,project,a.task)
+        if action=='history' and getattr(a,'entry_id',None) is not None:
+            result=history_entry(data,project,a.task,a.entry_id)
+            return json.dumps(result,ensure_ascii=False,indent=2)+'\n'
+        digest=content_hash(data);cache.mkdir(exist_ok=True)
         file=cache/(digest+'.json')
         if file.is_symlink():raise ValueError('Invalid snapshot path')
         if not file.exists():
@@ -3468,7 +3583,9 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
             atomic(file,{'captured_at':datetime.now(timezone.utc).isoformat(),'data':data})
         saved=_read_history_snapshot(file)
     result=history_page(data,project,a.task,a.limit,a.since,a.cursor,a.body_budget,a.recent,a.kind,a.since_checkpoint,
-                        actor=actor,since_my_checkpoint=a.since_my_checkpoint)
+                        actor=actor,since_my_checkpoint=a.since_my_checkpoint,
+                        order=getattr(a,'order',None),whole=bool(getattr(a,'whole',False)),
+                        whole_page_bytes=getattr(a,'whole_budget',None))
     result['captured_at']=saved['captured_at']
     # JSON for both modes keeps fragments and opaque continuation cursors exact.
     return json.dumps(result,ensure_ascii=False,indent=2)+'\n'

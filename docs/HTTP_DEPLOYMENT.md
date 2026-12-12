@@ -2206,6 +2206,34 @@ previous page did not return, at any page size).
   compact binding digest and packs the canonical history token without repeating route
   identifiers, staying well under the 512-character `MAX_CURSOR` limit even for the
   longest valid project and task IDs (kittrial-5bb.368).
+- **Newest first with `limit` (`order=oldest|newest`, kittrial-5bb.529):** `order=newest&limit=N`
+  (or `order=oldest&limit=N`) selects direction while keeping `limit` (1..100). `order` accepts
+  only `oldest` or `newest` (no `asc`/`desc` aliases) and cannot be combined with `recent`.
+  For comments-only newest-first reads (there is no `GET /comments` route), use
+  `GET /v1/projects/{id}/tasks/{task}/history?kind=comment&order=newest&limit=N`.
+- **Inclusive lower time bound (`since=`, kittrial-5bb.529):** `since=<ISO-8601 timestamp with offset>`
+  (such as `2026-02-01T10:00:00Z` or `2026-02-01T12:00:00+02:00`) filters entries inclusively before
+  `total` and page selection, reusing the canonical timezone normalization and tie-break.
+- **Whole unfragmented entries (`whole=true`, kittrial-5bb.529):** returns whole logical entries
+  (no chunks; `continued: false`) bounded at `MAX_ATTACHMENT_BYTES` (64 KiB UTF-8) per entry and
+  1 MiB of encoded JSON per page, with a continuation cursor at the next whole entry or HTTP 413
+  (`payload_too_large`) for an over-limit legacy entry. Each whole item carries canonical `body`,
+  `body_bytes` (UTF-8 byte length), `body_total_chars`, and lowercase `body_sha256` over the exact
+  returned UTF-8 bytes. `text` is carried alongside `body` as a one-release compatibility alias on
+  `whole=true` `/history` items and on `/history/entry`, and will be dropped in release **0.2.0**.
+  Default `/history`, `/brief`, `/wait`, `GET /tasks/{id}`, and `POST /comments` payloads remain
+  unchanged.
+- **Fetch one entry by id (`GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID`,
+  kittrial-5bb.529):** returns one whole entry using the exact `entry_id` exposed by `/history`,
+  sharing `/history`'s authorization gate (`CAP_READ`), record-anchor refusal, reserved-comment
+  exclusion, and canonical snapshot (404 when absent or hidden, 413 if over `MAX_ATTACHMENT_BYTES`).
+- **Old-server detection (kittrial-5bb.529):** unknown query keys on `/history` remain ignored for
+  compatibility with released clients. When any new selector (`order`, `since`, or `whole`) is
+  passed, a supporting server includes `history_capabilities: ["order", "since", "whole", "entry"]`
+  plus echoed mode fields (`order`, `since`/`since_inclusive`, `whole`) in the JSON response;
+  `http_client.Client.history` refuses an unconfirmed 200 from an older server. Against an older
+  canonical endpoint that does not recognize the new history flags, the HTTP service answers 501
+  (`not_implemented`).
 - **Every answer** says `order` (`oldest-first` or `newest-first`; `null` for the
   `latest_checkpoint=true` read, which has no entries) and `truncated`.
   `truncated` is true, with one sentence in `truncated_note`, when entries exist that the

@@ -811,10 +811,65 @@ class Client:
         query = urlencode({key: value for key, value in filters.items() if value is not None})
         return self.request('GET', path + ('?' + query if query else ''))
 
-    def history(self, project, task, limit=None, cursor=None):
-        return self.request('GET', '/v1/projects/%s/tasks/%s/history%s'
-                            % (quote(project, safe=''), quote(task, safe=''),
-                               _query(limit, cursor)))
+    def history(self, project, task, limit=None, cursor=None, *, order=None, since=None,
+                whole=None, recent=None, kind=None, since_checkpoint=False,
+                since_my_checkpoint=False, latest_checkpoint=False):
+        params = {}
+        if limit is not None:
+            params['limit'] = limit
+        if cursor:
+            params['cursor'] = cursor
+        if recent is not None:
+            params['recent'] = recent
+        if order is not None:
+            params['order'] = order
+        if since is not None:
+            params['since'] = since
+        if whole is not None:
+            params['whole'] = 'true' if whole else 'false'
+        if kind is not None:
+            params['kind'] = kind
+        if since_checkpoint:
+            params['since_checkpoint'] = 'true'
+        if since_my_checkpoint:
+            params['since_my_checkpoint'] = 'true'
+        if latest_checkpoint:
+            params['latest_checkpoint'] = 'true'
+        qs = ('?' + urlencode(params)) if params else ''
+        data = self.request('GET', '/v1/projects/%s/tasks/%s/history%s'
+                            % (quote(project, safe=''), quote(task, safe=''), qs))
+        # kittrial-5bb.529 condition 4: older released servers ignore unknown query keys and
+        # return 200 with the old behaviour. Refuse an unconfirmed 200 when any new mode is requested.
+        requested = []
+        if order is not None:
+            requested.append('order')
+        if since is not None:
+            requested.append('since')
+        if whole is not None:
+            requested.append('whole')
+        if requested:
+            caps = data.get('history_capabilities') if isinstance(data, dict) else None
+            supported = isinstance(caps, list) and all(mode in caps for mode in requested)
+            if supported and order is not None:
+                expected_order = 'newest-first' if order == 'newest' else 'oldest-first'
+                supported = data.get('order') == expected_order
+            if supported and since is not None:
+                supported = isinstance(data.get('since'), str) and data.get('since_inclusive') is True
+            if supported and whole is not None:
+                supported = data.get('whole') is bool(whole)
+            if not supported:
+                raise HttpApiError(
+                    501, 'unsupported_server',
+                    'Server does not support history mode(s) %s (answered 200 without capability '
+                    'confirmation); upgrade the HTTP service' % ', '.join(requested),
+                )
+        return data
+
+    def history_entry(self, project, task, entry_id):
+        """Fetch one logical history entry by exact ``entry_id`` (kittrial-5bb.529)."""
+        qs = '?' + urlencode({'entry_id': entry_id})
+        return self.request('GET', '/v1/projects/%s/tasks/%s/history/entry%s'
+                            % (quote(project, safe=''), quote(task, safe=''), qs))
 
     def add_feedback(self, project, text, source_task=None, evidence=None, actor=None, key=None):
         return self.request('POST', '/v1/projects/%s/feedback' % quote(project, safe=''),

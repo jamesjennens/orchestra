@@ -38,3 +38,6 @@ DESCRIPTION_TOO_LONG = ('Task description is too long: at most %d characters. Ke
 NOTES_MAX = DESCRIPTION_MAX
 NOTES_TOO_LONG = ('Task note is too long: at most %d characters. Keep the note short and '
                   'link a longer repository document from it.' % NOTES_MAX)
+# One 64 KiB UTF-8 bound shared by comment writes, attachments, and whole-body history reads
+# (kittrial-5bb.529 condition 3: reuse MAX_ATTACHMENT_BYTES without a second literal).
+MAX_ATTACHMENT_BYTES = 65536
