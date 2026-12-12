@@ -1575,6 +1575,28 @@ class WritesTests(GuestCase):
             self.guest('POST', '/v1/interview/bind', self.bind_body(made2, nonce=nonce2)),
             409, 'link_used')
 
+    def test_r5_n3_already_paused_pause_spends_bind_nonce(self):
+        one = self.create(check_code=False, label='Paused nonce desk')
+        answer1, morsel1, _headers = self.start(one)
+        status, paused1, _headers = self.write(
+            one, morsel1.value, 'pause', {'operation_id': 'op-pause-1'}, csrf=answer1['csrf'])
+        self.assertEqual((200, True), (status, paused1['paused']))
+        self.assertEqual(['pause'], [line['kind'] for line in self.lines(one)])
+        # Reissue a new link on the already-paused interview and bind it; send pause as the first post-bind request.
+        _status, two = self.act('reissue', one, expect=201)
+        nonce2 = self.nonce()
+        answer2, morsel2, _headers = self.start(two, nonce=nonce2)
+        self.assertIsNotNone(self.record(two)['bind_nonce_hash'])
+        status, paused2, _headers = self.write(
+            two, morsel2.value, 'pause', {'operation_id': 'op-pause-2'}, csrf=answer2['csrf'])
+        self.assertEqual((200, {'line': None, 'paused': True, 'replayed': False}), (status, paused2))
+        self.assertEqual(['pause'], [line['kind'] for line in self.lines(two)])
+        self.assertIsNone(self.record(two)['bind_nonce_hash'])
+        self.assertIsNone(self.record(two)['bind_nonce_until'])
+        self.assertRefused(
+            self.guest('POST', '/v1/interview/bind', self.bind_body(two, nonce=nonce2)),
+            409, 'link_used')
+
 
 class CsrfTests(GuestCase):
     def test_g20_the_csrf_value_is_each_links_own_and_a_refusal_or_a_closed_link_returns_nothing(self):
