@@ -183,6 +183,9 @@ if (selected('policy-late')) {
   const afterLateRead = await dialogFor(button(users, 'Reset password').dispatch('click'));
   assert(afterLateRead.dialog.textContent.includes('Home policy permits keeping'),
     'A late panel read must not replace the newer row policy');
+  const panel = users.all((element) => element.attributes['aria-labelledby'] === 'agent-policy-heading')[0];
+  assert.equal(panel.querySelector('#agent-policy-profile').value, 'home');
+  assert.equal(panel.querySelector('input[name=agent_credential_days]').value, '365');
   assert.equal(dispositionControls(afterLateRead.dialog).length, 1);
   await answer(afterLateRead, 'Cancel');
   clearDialogs();
@@ -192,6 +195,199 @@ const impact = {
   id: 'usr_alex', preview: true, revoke_agent_credentials_on_account_change: true,
   agent_credentials: [],
 };
+
+if (selected('policy-initial-order')) for (const scenario of [
+  { row: 'office', panel: 'office', first: 'row' },
+  { row: 'home', panel: 'office', first: 'row' },
+  { row: 'home', panel: 'office', first: 'panel' },
+]) {
+  const panelRead = deferred();
+  const rowRead = deferred();
+  const office = makePolicy('office', true);
+  const home = makePolicy('home', false);
+  let reads = 0;
+  const context = {
+    me: { id: 'usr_root', username: 'root', superuser: true },
+    api: {
+      accounts: async () => ({ items: [{
+        id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,
+        projects_created: 0, projects_held: [], project_grant: null,
+      }] }),
+      agentCredentialPolicy: async () => {
+        reads += 1;
+        return reads === 1 ? panelRead.promise : rowRead.promise;
+      },
+    },
+  };
+  const users = await admin.users(context);
+  await waitFor(() => reads === 2, 'Expected both initial policy reads');
+  const first = scenario.first === 'row' ? rowRead : panelRead;
+  const second = scenario.first === 'row' ? panelRead : rowRead;
+  first.resolve({ policy: scenario.first === 'row' ? scenario.row === 'home' ? home : office : scenario.panel === 'home' ? home : office });
+  await pause();
+  await pause();
+  second.resolve({ policy: scenario.first === 'row' ? scenario.panel === 'home' ? home : office : scenario.row === 'home' ? home : office });
+  await pause();
+  await pause();
+  const panel = users.all((element) => element.attributes['aria-labelledby'] === 'agent-policy-heading')[0];
+  const profile = panel.querySelector('#agent-policy-profile');
+  assert(profile, 'The policy panel must draw after either initial read order');
+  assert.equal(profile.value, scenario.row, 'The panel must use the newest shared policy');
+  assert.equal(panel.querySelector('input[name=agent_credential_days]').value, scenario.row === 'home' ? '365' : '30');
+}
+
+function policyPage(api) {
+  return {
+    me: { id: 'usr_root', username: 'root', superuser: true },
+    api: {
+      accounts: async () => ({ items: [{
+        id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,
+        projects_created: 0, projects_held: [], project_grant: null,
+      }] }),
+      ...api,
+    },
+  };
+}
+function policyPanel(page) {
+  return page.all((element) => element.attributes['aria-labelledby'] === 'agent-policy-heading')[0];
+}
+function assertPolicyEditor(page, profile) {
+  const panel = policyPanel(page);
+  assert.equal(panel.querySelector('#agent-policy-profile').value, profile);
+  assert.equal(panel.querySelector('input[name=agent_credential_days]').value, profile === 'home' ? '365' : '30');
+}
+function newAccountForm(page) {
+  return page.querySelector('#u-username').parentNode.parentNode.parentNode;
+}
+
+if (selected('policy-save-read')) {
+  const office = makePolicy('office', true);
+  const home = makePolicy('home', false);
+  const rowRead = deferred();
+  const save = deferred();
+  let reads = 0;
+  let updates = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => {
+      reads += 1;
+      return reads <= 2 ? { policy: office } : rowRead.promise;
+    },
+    updateAgentCredentialPolicy: async () => { updates += 1; return save.promise; },
+    createAccount: async () => ({ id: 'usr_new' }),
+    issueReset: async () => ({ reset_value: 'unused' }),
+  });
+  const users = await admin.users(context);
+  await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
+  fill(newAccountForm(users), { 'u-username': 'new-user', 'u-name': 'New User' });
+  await newAccountForm(users).dispatch('submit');
+  await waitFor(() => reads === 3, 'Expected row refresh read');
+  policyPanel(users).querySelector('#agent-policy-profile').value = 'home';
+  policyPanel(users).querySelector('#agent-policy-reason').value = 'Save Home across a row read';
+  const submitting = policyPanel(users).querySelector('form').dispatch('submit');
+  await waitFor(() => updates === 1, 'Expected policy save');
+  rowRead.resolve({ policy: office });
+  await pause();
+  await pause();
+  save.resolve({ policy: home });
+  await submitting;
+  await pause();
+  assertPolicyEditor(users, 'home');
+  const pending = await dialogFor(button(users, 'Reset password').dispatch('click'));
+  assert(pending.dialog.textContent.includes('Home policy permits keeping'));
+  await answer(pending, 'Cancel');
+  clearDialogs();
+}
+
+if (selected('policy-row-refresh')) {
+  const office = makePolicy('office', true);
+  const home = makePolicy('home', false);
+  let reads = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => {
+      reads += 1;
+      return { policy: reads <= 2 ? office : home };
+    },
+    createAccount: async () => ({ id: 'usr_new' }),
+    issueReset: async () => ({ reset_value: 'unused' }),
+  });
+  const users = await admin.users(context);
+  await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
+  fill(newAccountForm(users), { 'u-username': 'new-user', 'u-name': 'New User' });
+  await newAccountForm(users).dispatch('submit');
+  await waitFor(() => reads === 3, 'Expected row refresh read');
+  await pause();
+  assertPolicyEditor(users, 'home');
+  const pending = await dialogFor(button(users, 'Reset password').dispatch('click'));
+  assert(pending.dialog.textContent.includes('Home policy permits keeping'));
+  await answer(pending, 'Cancel');
+  clearDialogs();
+}
+
+if (selected('policy-save-overlap')) {
+  const office = makePolicy('office', true);
+  const home = makePolicy('home', false);
+  const firstSave = deferred();
+  let updates = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => ({ policy: office }),
+    updateAgentCredentialPolicy: async () => {
+      updates += 1;
+      if (updates === 1) return firstSave.promise;
+      throw new Error('synthetic second save failure');
+    },
+    issueReset: async () => ({ reset_value: 'unused' }),
+  });
+  const users = await admin.users(context);
+  await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
+  policyPanel(users).querySelector('#agent-policy-profile').value = 'home';
+  policyPanel(users).querySelector('#agent-policy-reason').value = 'First overlapping save';
+  const first = policyPanel(users).querySelector('form').dispatch('submit');
+  await waitFor(() => updates === 1, 'Expected first policy save');
+  policyPanel(users).querySelector('#agent-policy-reason').value = 'Second overlapping save';
+  const second = policyPanel(users).querySelector('form').dispatch('submit');
+  await pause();
+  assert.equal(updates, 1, 'Policy saves must be serialized');
+  firstSave.resolve({ policy: home });
+  await first;
+  await second;
+  assertPolicyEditor(users, 'home');
+  const pending = await dialogFor(button(users, 'Reset password').dispatch('click'));
+  assert(pending.dialog.textContent.includes('Home policy permits keeping'));
+  await answer(pending, 'Cancel');
+  clearDialogs();
+}
+
+if (selected('disable-policy-change')) {
+  const office = makePolicy('office', true);
+  const home = makePolicy('home', false);
+  const calls = [];
+  let finals = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => ({ policy: office }),
+    updateAgentCredentialPolicy: async () => ({ policy: home }),
+    disableAccount: async (...args) => {
+      calls.push(args);
+      if (args[1] === true) return impact;
+      finals += 1;
+      if (finals === 1) throw { status: 429, message: 'Wait' };
+      return { id: 'usr_alex', disabled: true };
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
+  await waitFor(() => button(users, 'Disable'), 'Expected disable button');
+  const first = await dialogFor(button(users, 'Disable').dispatch('click'));
+  await answer(first, 'Disable account');
+  assert.equal(calls.length, 2);
+  policyPanel(users).querySelector('#agent-policy-profile').value = 'home';
+  policyPanel(users).querySelector('#agent-policy-reason').value = 'Change policy after disable retry';
+  await policyPanel(users).querySelector('form').dispatch('submit');
+  const second = await dialogFor(button(users, 'Disable').dispatch('click'));
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2][1], true, 'A policy change must require a fresh disable preview');
+  await answer(second, 'Cancel');
+  clearDialogs();
+}
 
 if (selected('account-edit')) {
   const calls = [];
@@ -317,6 +513,160 @@ if (selected('redemption-double')) {
   clearDialogs();
 }
 
+if (selected('account-preview-edit')) {
+  const preview = deferred();
+  const calls = [];
+  let finals = 0;
+  const context = {
+    me: { id: 'usr_alex', username: 'alex', superuser: false, password_min_length: 1 },
+    api: {
+      changePassword: async (...args) => {
+        calls.push(args);
+        if (args[3] === true) return preview.promise;
+        finals += 1;
+        return { id: 'usr_alex', changed: true };
+      },
+    },
+  };
+  const account = await admin.account(context);
+  const form = account.querySelector('form');
+  fill(form, { current: 'old-password', next: 'new-password', confirm: 'new-password' });
+  const pending = form.dispatch('submit');
+  await waitFor(() => calls.length === 1, 'Expected password preview');
+  form.querySelector('#current').value = 'edited-password';
+  await form.querySelector('#current').dispatch('input');
+  preview.resolve(impact);
+  await pause();
+  await pause();
+  assert.equal(dialogs().length, 0, 'An edited preview must not open confirmation');
+  await pending;
+  assert.equal(finals, 0);
+  assert.equal(dialogs().length, 0, 'An edited preview must not open confirmation');
+  assert.equal(form.querySelector('#current').value, 'edited-password');
+}
+
+if (selected('account-confirm-edit')) {
+  let finals = 0;
+  const context = {
+    me: { id: 'usr_alex', username: 'alex', superuser: false, password_min_length: 1 },
+    api: {
+      changePassword: async (...args) => {
+        if (args[3] === true) return impact;
+        finals += 1;
+        return { id: 'usr_alex', changed: true };
+      },
+    },
+  };
+  const account = await admin.account(context);
+  const form = account.querySelector('form');
+  fill(form, { current: 'old-password', next: 'new-password', confirm: 'new-password' });
+  const pending = form.dispatch('submit');
+  const dialog = await waitFor(() => dialogs().at(-1), 'Expected password confirmation');
+  form.querySelector('#next').value = 'edited-password';
+  await form.querySelector('#next').dispatch('input');
+  await button(dialog, 'Change password').dispatch('click');
+  await pending;
+  assert.equal(finals, 0, 'Confirmation must expire when a field edit intervenes');
+  clearDialogs();
+}
+
+if (selected('redemption-preview-edit')) {
+  const preview = deferred();
+  let finals = 0;
+  const { context, form } = redemptionContext(async () => { finals += 1; return { id: 'usr_alex' }; });
+  context.api.redeemReset = async (...args) => {
+    context.calls.push(args);
+    if (args[3] === true) return preview.promise;
+    finals += 1;
+    return { id: 'usr_alex' };
+  };
+  const pending = form.dispatch('submit');
+  await waitFor(() => context.calls.length === 1, 'Expected redemption preview');
+  form.querySelector('#code').value = 'edited-code';
+  await form.querySelector('#code').dispatch('input');
+  preview.resolve(impact);
+  await pause();
+  await pause();
+  assert.equal(dialogs().length, 0, 'An edited preview must not open confirmation');
+  await pending;
+  assert.equal(finals, 0);
+  assert.equal(dialogs().length, 0, 'An edited redemption preview must not open confirmation');
+  assert.equal(form.querySelector('#code').value, 'edited-code');
+}
+
+if (selected('redemption-confirm-edit')) {
+  let finals = 0;
+  const { form } = redemptionContext(async () => { finals += 1; return { id: 'usr_alex' }; });
+  const pending = form.dispatch('submit');
+  const dialog = await waitFor(() => dialogs().at(-1), 'Expected redemption confirmation');
+  form.querySelector('#code').value = 'edited-code';
+  await form.querySelector('#code').dispatch('input');
+  await button(dialog, 'Set password').dispatch('click');
+  await pending;
+  assert.equal(finals, 0, 'Redemption confirmation must expire when a field edit intervenes');
+  clearDialogs();
+}
+
+if (selected('account-final-error')) {
+  const calls = [];
+  const context = {
+    me: { id: 'usr_alex', username: 'alex', superuser: false, password_min_length: 1 },
+    api: {
+      changePassword: async (...args) => {
+        calls.push(args);
+        if (args[3] === true) return impact;
+        throw { status: 500, message: 'Synthetic final failure' };
+      },
+    },
+  };
+  const account = await admin.account(context);
+  const form = account.querySelector('form');
+  fill(form, { current: 'old-password', next: 'new-password', confirm: 'new-password' });
+  await answer(await dialogFor(form.dispatch('submit')), 'Change password');
+  const retried = await dialogFor(form.dispatch('submit'));
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2][3], true, 'A non-429 final failure must require a fresh preview');
+  await answer(retried, 'Cancel');
+  clearDialogs();
+}
+
+if (selected('redemption-final-edit')) {
+  const final = deferred();
+  const { context, form } = redemptionContext(() => final.promise);
+  const pending = form.dispatch('submit');
+  const dialog = await waitFor(() => dialogs().at(-1), 'Expected redemption confirmation');
+  await button(dialog, 'Set password').dispatch('click');
+  await waitFor(() => context.calls.length === 2, 'Expected final redemption');
+  form.querySelector('#code').value = 'edited-code';
+  await form.querySelector('#code').dispatch('input');
+  form.querySelector('#code').value = 'original-code';
+  await form.querySelector('#code').dispatch('input');
+  final.reject({ status: 429, message: 'Wait' });
+  await pending;
+  const retried = await dialogFor(form.dispatch('submit'));
+  assert.equal(context.calls.length, 3);
+  assert.equal(context.calls[2][3], true, 'An edit during the final request must expire confirmed redemption');
+  await answer(retried, 'Cancel');
+  clearDialogs();
+}
+
+if (selected('password-preview-errors')) for (const status of [401, 422]) {
+  const context = {
+    me: { id: 'usr_alex', username: 'alex', superuser: false, password_min_length: 1 },
+    api: { changePassword: async () => { throw { status, message: 'Synthetic preview refusal' }; } },
+  };
+  const account = await admin.account(context);
+  const form = account.querySelector('form');
+  fill(form, { current: 'old-password', next: 'new-password', confirm: 'new-password' });
+  await form.dispatch('submit');
+  const field = status === 401 ? 'current' : 'next';
+  assert.equal(form.querySelector('#' + field + '-error').hidden, false);
+  assert.equal(form.querySelector('#' + field + '-error').textContent, status === 401
+    ? 'That is not your current password.' : 'Synthetic preview refusal');
+  assert.equal(form.querySelector('#account-status').hidden, true);
+  assert.equal(dialogs().length, 0);
+}
+
 if (selected('empty-password')) for (const empty of [null, {}]) {
   const context = {
     me: { id: 'usr_alex', username: 'alex', superuser: false, password_min_length: 1 },
@@ -328,6 +678,9 @@ if (selected('empty-password')) for (const empty of [null, {}]) {
   await form.dispatch('submit');
   assert.equal(form.querySelector('#account-status').hidden, false);
   assert(form.querySelector('#account-status').textContent.includes('preview response was not valid'));
+  assert.equal(form.querySelector('#current').value, 'old-password');
+  assert.equal(form.querySelector('#next').value, 'new-password');
+  assert.equal(form.querySelector('#confirm').value, 'new-password');
   assert.equal(dialogs().length, 0);
 }
 
@@ -339,6 +692,10 @@ if (selected('empty-redemption')) for (const empty of [null, {}]) {
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].hidden, false);
   assert(alerts[0].textContent.includes('preview response was not valid'));
+  assert.equal(form.querySelector('#account').value, 'alex');
+  assert.equal(form.querySelector('#code').value, 'original-code');
+  assert.equal(form.querySelector('#new_password').value, 'new-password');
+  assert.equal(form.querySelector('#confirm_password').value, 'new-password');
   assert.equal(dialogs().length, 0);
 }
 
@@ -359,7 +716,10 @@ if (selected('empty-disable')) for (const empty of [null, {}]) {
   await waitFor(() => button(users, 'Disable'), 'Expected disable button');
   await button(users, 'Disable').dispatch('click');
   assert.equal(calls.length, 1);
-  assert(users.textContent.includes('The account disable preview response was not valid. The account has not been disabled.'));
+  const banner = users.all((element) => element.attributes.role === 'alert'
+    && element.textContent.includes('The account disable preview response was not valid.'))[0];
+  assert(banner, 'Expected the critical disable preview banner');
+  assert.equal(banner.hidden, false);
   assert.equal(dialogs().length, 0);
 }
 

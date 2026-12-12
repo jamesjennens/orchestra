@@ -43,7 +43,7 @@ import secrets
 import ssl
 import sys
 import tempfile
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 
 DESIGN_DOCUMENT_MAX_BYTES = 1024 * 1024
@@ -225,9 +225,12 @@ class Client:
 
     # -- wire ------------------------------------------------------------------
     def request(self, method, path, body=None, *, key=None, anonymous=False, headers=None):
+        if path.startswith('//'):
+            path = '/' + path.lstrip('/')
         parsed = urlsplit(path)
-        segments = parsed.path.split('/')
-        preview_path = parsed.path == '/v1/accounts/reset/redeem' or (
+        canonical_path = unquote(parsed.path)
+        segments = canonical_path.split('/')
+        preview_path = canonical_path == '/v1/accounts/reset/redeem' or (
             len(segments) == 5 and segments[:3] == ['', 'v1', 'accounts'] and segments[3]
             and segments[4] in ('password', 'disable')) or (
             len(segments) == 6 and segments[:3] == ['', 'v1', 'accounts'] and segments[3]
@@ -235,6 +238,9 @@ class Client:
         if method == 'POST' and preview_path and isinstance(body, dict) and 'preview' in body \
                 and type(body['preview']) is not bool:
             raise TypeError('preview must be a boolean')
+        if method == 'POST' and preview_path and '%' in parsed.path and not (
+                isinstance(body, dict) and body.get('preview') is True):
+            raise ValueError('account change request path must be canonical')
         if method == 'POST' and preview_path and isinstance(body, dict) and body.get('preview') is True:
             # Legacy preview calls must never reach a released server's mutation route.
             path = parsed._replace(path=parsed.path + '/preview').geturl()

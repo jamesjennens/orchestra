@@ -3307,17 +3307,53 @@ class AccountChangeReviewR7NodeTests(unittest.TestCase):
     def test_late_panel_read_does_not_replace_newer_row_policy(self):
         self._run('policy-late')
 
+    def test_initial_row_read_first_still_draws_latest_policy(self):
+        self._run('policy-initial-order')
+
+    def test_committed_save_wins_over_row_read(self):
+        self._run('policy-save-read')
+
+    def test_row_refresh_updates_policy_editor_and_dialog(self):
+        self._run('policy-row-refresh')
+
+    def test_overlapping_policy_saves_are_serialized(self):
+        self._run('policy-save-overlap')
+
+    def test_policy_change_requires_new_disable_preview(self):
+        self._run('disable-policy-change')
+
     def test_password_edit_restore_expires_confirmation(self):
         self._run('account-edit')
 
     def test_password_double_submit_has_one_final(self):
         self._run('account-double')
 
+    def test_password_edit_during_preview_drops_result(self):
+        self._run('account-preview-edit')
+
+    def test_password_edit_during_confirmation_drops_result(self):
+        self._run('account-confirm-edit')
+
+    def test_password_non429_final_requires_new_preview(self):
+        self._run('account-final-error')
+
+    def test_password_preview_refusal_uses_field_not_banner(self):
+        self._run('password-preview-errors')
+
     def test_redemption_edit_restore_expires_confirmation(self):
         self._run('redemption-edit')
 
     def test_redemption_double_submit_has_one_final(self):
         self._run('redemption-double')
+
+    def test_redemption_edit_during_preview_drops_result(self):
+        self._run('redemption-preview-edit')
+
+    def test_redemption_edit_during_confirmation_drops_result(self):
+        self._run('redemption-confirm-edit')
+
+    def test_redemption_edit_during_final_requires_new_preview(self):
+        self._run('redemption-final-edit')
 
     def test_empty_password_preview_has_visible_error(self):
         self._run('empty-password')

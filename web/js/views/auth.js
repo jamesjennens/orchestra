@@ -111,13 +111,17 @@ export function redeem(ctx) {
     h('button', { type: 'submit', class: 'primary' }, 'Set password'));
   let confirmedRedemption = null;
   let submitting = false;
-  form.addEventListener('input', () => { confirmedRedemption = null; });
+  let inputRevision = 0;
+  const edited = () => { inputRevision += 1; confirmedRedemption = null; };
+  form.addEventListener('input', edited);
+  for (const control of form.querySelectorAll('input')) control.addEventListener('input', edited);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (submitting) return;
     submitting = true;
     try {
       const v = formValues(form);
+      const submittedRevision = inputRevision;
       const tooShort = passwordTooShort(ctx.me, v.new_password);
       if (tooShort) return setFieldError(form, 'new_password', tooShort);
       setFieldError(form, 'new_password', '');
@@ -133,6 +137,7 @@ export function redeem(ctx) {
         } else {
           confirmedRedemption = null;
           const preview = await ctx.api.redeemReset(inputs.account, inputs.code, inputs.password, true);
+          if (submittedRevision !== inputRevision) return;
           if (!preview || preview.preview !== true) {
             status.textContent = 'The password preview response was not valid. Your password has not been changed.';
             status.hidden = false;
@@ -144,7 +149,7 @@ export function redeem(ctx) {
             body: `The reset code is valid. ${agentImpact(preview)} All existing sessions will be signed out.`,
             confirmLabel: 'Set password',
           });
-          if (!confirmed) return;
+          if (!confirmed || submittedRevision !== inputRevision) return;
           confirmedRedemption = inputs;
           await finalRedeem();
         }

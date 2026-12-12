@@ -32,17 +32,19 @@ class AccountChangeReviewR7Tests(AgentHarness):
                              {'role': 'owner'}, token=self.admin)
         self.assertIn(added.status, (200, 201), added.data)
         agent_id, _, made = self.agent_secret(token, name='Revoked Kestrel', projects=[project])
-        credential_id = made['credential']['id']
-        revoked = self.request('POST', '/v1/agents/%s/credentials/%s/revoke' % (agent_id, credential_id),
-                               {}, token=token)
-        self.assertIn(revoked.status, (200, 204), revoked.data)
+        second_agent_id, _, second_made = self.agent_secret(token, name='Revoked Falcon', projects=[project])
+        for owned_id, credential in ((agent_id, made['credential']), (second_agent_id, second_made['credential'])):
+            revoked = self.request('POST', '/v1/agents/%s/credentials/%s/revoke'
+                                   % (owned_id, credential['id']), {}, token=token)
+            self.assertIn(revoked.status, (200, 204), revoked.data)
 
         disabled = self.request('POST', '/v1/accounts/%s/disable' % user_id, {}, token=self.admin)
         self.assertEqual(200, disabled.status, disabled.data)
         event = next(event for event in reversed(self.service.state['audit'])
                      if event['action'] == 'accounts.disable' and event['outcome'] == 'committed')
         self.assertEqual([], event['agent_ids'])
-        self.assertEqual([agent_id], event['owner_agent_ids'])
+        self.assertEqual({agent_id, second_agent_id}, set(event['owner_agent_ids']))
+        self.assertEqual(2, len(event['owner_agent_ids']))
 
         history = self.request('GET', '/v1/agents/%s/history' % agent_id, token=self.admin)
         self.assertEqual(200, history.status, history.data)
@@ -52,6 +54,20 @@ class AccountChangeReviewR7Tests(AgentHarness):
         self.assertTrue(any(row.get('action') == 'accounts.disable'
                             and row.get('agent', {}).get('id') == agent_id
                             for row in audit.data['items']), audit.data)
+
+    def test_r7_multi_slash_previews_use_the_real_preview_route_without_change(self):
+        user_id, _, password = self.make_user('multi-slash-r7')
+        original_password = self.service.state['users'][user_id]['password']
+        client = http_client.Client('http://127.0.0.1:%s' % self.port)
+        client.token = self.admin
+        for prefix in ('//', '////'):
+            with self.subTest(prefix=prefix):
+                answer = client.request('POST', prefix + '/v1/accounts/%s/password' % user_id,
+                                        {'current_password': password,
+                                         'new_password': 'multi-slash-r7-new-password',
+                                         'preview': True})
+                self.assertIs(True, answer['preview'])
+                self.assertEqual(original_password, self.service.state['users'][user_id]['password'])
 
     def test_r6_03_final_password_and_disable_reject_non_bool_previews_without_change(self):
         user_id, token, password = self.make_user('preview-r7')
@@ -76,12 +92,20 @@ class ClientRouteGuardR7Tests(unittest.TestCase):
     def test_r6_client_route_guard_parses_queries_and_exact_id_redemption(self):
         client = http_client.Client('http://127.0.0.1:8080')
         paths = (
+            '/v1/accounts/usr_123/password',
+            '/v1/accounts/usr_123/disable',
+            '/v1/accounts/reset/redeem',
+            '/v1/accounts/usr_123/reset/redeem',
+        )
+        multi_slash = tuple(prefix + path for path in paths for prefix in ('//', '////'))
+        encoded = (
             '/v1/accounts/usr%201/password',
             '/v1/accounts/usr%201/disable',
-            '/v1/accounts/reset/redeem',
             '/v1/accounts/usr%201/reset/redeem',
+            '/v1/accounts/usr_123/pass%77ord',
+            '/%76%31/accounts/usr_123/disable',
         )
-        for path in paths:
+        for path in paths + multi_slash + encoded:
             for suffix in ('', '?source=preview-test'):
                 for value in (1, 'true', 'false', None, 0):
                     with self.subTest(path=path, suffix=suffix, value=value), \
@@ -111,15 +135,24 @@ class ClientRouteGuardR7Tests(unittest.TestCase):
             def close(self):
                 pass
 
-        for path in paths:
+        for path in paths + multi_slash + encoded:
             for suffix in ('', '?source=preview-test'):
                 with self.subTest(preview=True, path=path, suffix=suffix):
                     connection = Connection()
+                    body = {'preview': True, 'other': 'kept'}
                     with mock.patch.object(client, '_connection', return_value=connection):
-                        client.request('POST', path + suffix, {'preview': True, 'other': 'kept'})
+                        client.request('POST', path + suffix, body)
+                    self.assertEqual({'preview': True, 'other': 'kept'}, body)
                     base, separator, query = path.partition('?')
-                    expected = base + '/preview' + (separator + query if separator else suffix)
+                    expected = '/' + base.lstrip('/') + '/preview' + (separator + query if separator else suffix)
                     self.assertEqual([('POST', expected, {'other': 'kept'})], connection.calls)
+
+        for path in encoded:
+            with self.subTest(noncanonical=True, path=path, value=False), \
+                    mock.patch.object(client, '_connection') as connection:
+                with self.assertRaisesRegex(ValueError, 'canonical'):
+                    client.request('POST', path, {'preview': False})
+                connection.assert_not_called()
 
 
 if __name__ == '__main__':

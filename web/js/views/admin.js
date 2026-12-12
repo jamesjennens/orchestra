@@ -26,8 +26,8 @@ function resetPolicy(policy) {
   return { optional: false, revoke: true, text: 'The installation policy could not be read. Agent credentials will be revoked when this reset is used.' };
 }
 
-function agentCredentialPolicyPanel(ctx, onPolicy, policyVersion) {
-  if (typeof ctx.api.agentCredentialPolicy !== 'function') return null;
+function agentCredentialPolicyPanel(ctx, readPolicy, savePolicy) {
+  if (typeof ctx.api.agentCredentialPolicy !== 'function') return { node: null, refresh() {} };
   const body = h('div', { class: 'panel-body stack' });
   const panel = h('section', { class: 'panel', hidden: true, 'aria-labelledby': 'agent-policy-heading' },
     h('div', { class: 'panel-head' }, h('h2', { class: 'small', id: 'agent-policy-heading' }, 'Agent credential policy')), body);
@@ -41,8 +41,9 @@ function agentCredentialPolicyPanel(ctx, onPolicy, policyVersion) {
     ['revoke_agent_credentials_on_account_change', 'Revoke agent credentials by default on account changes'],
   ];
 
-  let revision = 0;
+  let saveQueue = Promise.resolve();
   function draw(policy) {
+    if (!policy) return;
     const profile = field({ id: 'agent-policy-profile', label: 'Profile', type: 'select', value: policy.profile,
       options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile applies its defaults.' });
     const custom = h('fieldset', { class: 'stack' }, h('legend', null, 'Effective settings'),
@@ -60,8 +61,6 @@ function agentCredentialPolicyPanel(ctx, onPolicy, policyVersion) {
     selector.addEventListener('change', () => { custom.disabled = selector.value !== policy.profile; });
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      const submitted = ++revision;
-      const expected = policyVersion();
       const values = formValues(form);
       const changes = { profile: values['agent-policy-profile'], reason: values['agent-policy-reason'] };
       if (changes.profile === policy.profile) {
@@ -70,28 +69,26 @@ function agentCredentialPolicyPanel(ctx, onPolicy, policyVersion) {
           changes[name] = name === 'revoke_agent_credentials_on_account_change' && policy.profile === 'office' ? true : values[name] === 'on';
         }
       }
-      const answer = await act(button, () => ctx.api.updateAgentCredentialPolicy(changes), { success: 'Policy saved' }).catch(() => null);
-      if (answer && submitted === revision && onPolicy(answer.policy, expected)) draw(answer.policy);
+      const run = async () => {
+        await act(button, () => savePolicy(changes), { success: 'Policy saved' }).catch(() => null);
+      };
+      saveQueue = saveQueue.then(run, run);
+      await saveQueue;
     });
     panel.hidden = false;
     body.replaceChildren(h('p', { class: 'small muted' }, source[policy.source], '. Zero turns off a warning band.'), form);
   }
 
   async function load() {
-    const loading = ++revision;
-    const expected = policyVersion();
-    try {
-      const policy = (await ctx.api.agentCredentialPolicy()).policy;
-      if (loading !== revision || !onPolicy(policy, expected)) return;
-      draw(policy);
-    } catch (error) {
-      if (loading !== revision || error.status === 404) return;
+    try { await readPolicy(); }
+    catch (error) {
+      if (error.status === 404) return;
       panel.hidden = false;
       body.replaceChildren(errorState(error, load));
     }
   }
   load();
-  return panel;
+  return { node: panel, refresh: draw };
 }
 
 export async function users(ctx) {
@@ -103,22 +100,36 @@ export async function users(ctx) {
   const filter = h('input', { type: 'search', id: 'user-filter', placeholder: 'Filter by name or username', 'aria-label': 'Filter people' });
   let all = [];
   let accountPolicy = null;
-  let accountPolicyRevision = 0;
+  let policyReadSequence = 0;
+  let policyReadAccepted = 0;
+  let policySaveEpoch = 0;
+  let refreshPolicyPanel = () => {};
   const disableConfirmations = new Map();
-  function publishPolicy(policy, expected) {
-    if (expected !== accountPolicyRevision) return false;
+  function publishPolicy(policy) {
     accountPolicy = policy;
-    accountPolicyRevision += 1;
-    return true;
+    disableConfirmations.clear();
+    refreshPolicyPanel();
+  }
+  async function readPolicy() {
+    const reading = ++policyReadSequence;
+    const saveEpoch = policySaveEpoch;
+    const policy = (await ctx.api.agentCredentialPolicy()).policy;
+    if (reading > policyReadAccepted && saveEpoch === policySaveEpoch) {
+      policyReadAccepted = reading;
+      publishPolicy(policy);
+    } else refreshPolicyPanel();
+    return accountPolicy;
+  }
+  async function savePolicy(changes) {
+    const answer = await ctx.api.updateAgentCredentialPolicy(changes);
+    policySaveEpoch += 1;
+    publishPolicy(answer.policy);
+    return accountPolicy;
   }
   async function load() {
     try { all = (await ctx.api.accounts()).items; } catch (error) { host.replaceChildren(errorState(error, load)); return; }
     if (typeof ctx.api.agentCredentialPolicy === 'function') {
-      const reading = accountPolicyRevision;
-      try {
-        const policy = (await ctx.api.agentCredentialPolicy()).policy;
-        publishPolicy(policy, reading);
-      } catch {}
+      try { await readPolicy(); } catch {}
     }
     draw();
   }
@@ -244,6 +255,8 @@ export async function users(ctx) {
     if (created) { form.reset(); load(); }
   });
 
+  const policyPanel = agentCredentialPolicyPanel(ctx, readPolicy, savePolicy);
+  refreshPolicyPanel = () => policyPanel.refresh(accountPolicy);
   return h('div', { class: 'stack' },
     pageHead({ title: 'People & access', lede: 'Create accounts, reset passwords and disable access. Project membership is managed in each project’s settings.' }),
     h('div', { class: 'toolbar' }, filter),
@@ -251,7 +264,7 @@ export async function users(ctx) {
     host,
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'New account')), h('div', { class: 'panel-body' }, form)),
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants),
-    agentCredentialPolicyPanel(ctx, publishPolicy, () => accountPolicyRevision));
+    policyPanel.node);
 }
 
 export async function account(ctx) {
@@ -264,13 +277,17 @@ export async function account(ctx) {
     h('div', null, h('button', { type: 'submit', class: 'primary' }, 'Change password')));
   let confirmedPassword = null;
   let submitting = false;
-  form.addEventListener('input', () => { confirmedPassword = null; });
+  let inputRevision = 0;
+  const edited = () => { inputRevision += 1; confirmedPassword = null; };
+  form.addEventListener('input', edited);
+  for (const control of form.querySelectorAll('input')) control.addEventListener('input', edited);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (submitting) return;
     submitting = true;
     try {
       const v = formValues(form);
+      const submittedRevision = inputRevision;
       const tooShort = passwordTooShort(ctx.me, v.next);
       if (tooShort) return setFieldError(form, 'next', tooShort);
       setFieldError(form, 'next', '');
@@ -291,7 +308,7 @@ export async function account(ctx) {
         } else {
           confirmedPassword = null;
           const preview = await act(button, () => ctx.api.changePassword(ctx.me.id, v.current, v.next, true), { onError });
-          if (preview === undefined) return;
+          if (submittedRevision !== inputRevision || preview === undefined) return;
           if (!preview || preview.preview !== true) {
             status.textContent = 'The password preview response was not valid. Your password has not been changed.';
             status.hidden = false;
@@ -303,7 +320,7 @@ export async function account(ctx) {
             body: `All sessions will be signed out. ${agentImpact(preview)}`,
             confirmLabel: 'Change password',
           });
-          if (!confirmed) return;
+          if (!confirmed || submittedRevision !== inputRevision) return;
           confirmedPassword = { current: v.current, next: v.next };
           done = await act(button, finalChange, { onError });
         }

@@ -9,9 +9,10 @@
     "password reset agent impact preview",
     "account reset preview policy confirmation",
     "Office always revokes agent credentials",
-    "account reset agent policy audit preview"
+    "account reset agent policy audit preview",
+    "agent credential lifetime policy profile admin"
   ],
-  "summary": "Account changes revoke sessions and worker credentials. Office always revokes agent credentials; Home may keep them only when its switch is exactly false. Reset freezes the issuing choice, redemption has no override, and current policy can tighten it. Unreadable policies revoke; failed browser reads retain the newest known policy and say reset revokes. Dedicated previews return agent/credential IDs, names and dispositions without mutation. Python legacy-preview guards match parsed paths, including exact-ID redemption and queries. Browser confirmation expires on input, submissions are serialized, and empty or unmarked previews show errors. Issue audit records projected IDs; final audit records actual IDs. Disable history and project audit match every owned agent, even without a live credential. Selected narrowings save together; kept credentials of disabled owners remain unusable. Final password, reset-issue and disable routes refuse unknown fields.",
+  "summary": "Account changes revoke sessions and worker credentials. Office always revokes agent credentials; Home may keep them only when its switch is exactly false. Reset freezes the issuing choice, redemption has no override, and current policy can tighten it. Unreadable policies revoke; failed reads retain the newest known policy and say reset revokes. Settled reads draw the latest shared policy in editor and dialogs; committed saves beat older reads, saves serialize, and policy changes clear disable consent. Client guards normalize leading slashes, reject encoded account-change targets and preserve caller bodies. Field edits invalidate outstanding previews and confirmations. Dedicated previews expose IDs, names and dispositions without mutation. Python guards match parsed paths, including exact-ID redemption and queries; empty or unmarked previews show errors and retain inputs. Issue audit records projected IDs; final audit records actual IDs. Disable history and project audit match every owned agent, even without a live credential. Selected narrowings save together; disabled owners' kept credentials stay unusable. Final password, reset-issue and disable routes refuse unknown fields.",
   "requirements": [],
   "anchors": [
     "docs/HTTP_DEPLOYMENT.md#password-rule",
