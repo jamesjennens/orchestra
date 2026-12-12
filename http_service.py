@@ -12740,15 +12740,18 @@ class ApiHandler(BaseHTTPRequestHandler):
         view = waiting.worker_view(rows, claiming=claiming, empty_message=empty_message)
         if since is not None:
             view['changed'] = since != view['fingerprint']
-        notes = None
+        notes = replies = None
         if partial:
             # r2 (R11): rows past a snapshot's bound other than the owner's and named ones are unknown; only an
-            # established change may answer. r3 (M1a): judged on the answer's final fingerprint, notes folded in,
-            # on a copy, so the answer's own fields keep their order.
+            # established change may answer. r3 (M1a): judged on the answer's final fingerprint, notes (and the
+            # owner replies, rc-207r2 m5) folded in, on a copy, so the answer's own fields keep their order.
             self._worker_budget_check(budget)
             notes = self._held_read(budget, self._notes_waking, ctx.principal, projects=self._wait_notes())
+            self._worker_budget_check(budget)
+            replies = self._held_read(budget, self._owner_replies, ctx.principal)
             final = dict(view)
             self._fold_notes(final, notes, since)
+            self._fold_owner_replies(final, ctx.principal, since, replies)
             if not final.get('changed'):
                 raise self._worker_hold_unavailable('Part of a project could not be read')
         self._worker_budget_check(budget)       # r3 (N2): before any wake-log I/O
@@ -12759,12 +12762,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         import wake_log
         warnings = []
         for project_id, project_rows, project_move_rows in project_reads:
+            # rc-207r2 m3: a slow lookup or observation of one project starts no I/O for the next.
+            self._worker_budget_check(budget)
             try:
                 project_dir = self.backend.wake_project_dir(project_id)
             except (OSError, ValueError):
                 project_dir = None
             if project_dir is None:
                 continue
+            self._worker_budget_check(budget)
             warnings.extend(wake_log.observe(
                 project_dir, actor, since,
                 dict(view, items=waiting.movement(project_move_rows),
@@ -12775,8 +12781,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         if notes is None:
             self._worker_budget_check(budget)
             notes = self._held_read(budget, self._notes_waking, ctx.principal, projects=self._wait_notes())
+        if replies is None:
+            self._worker_budget_check(budget)
+            replies = self._held_read(budget, self._owner_replies, ctx.principal)
         self._fold_notes(view, notes, since)
-        self._fold_owner_replies(view, ctx.principal, since)
+        self._fold_owner_replies(view, ctx.principal, since, replies)
         # r2 (R4): the budget covers the whole pass, its last read included, before it can be accepted.
         self._worker_budget_check(budget)
         view['agent'] = agent.get('id')
@@ -12802,6 +12811,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         held = getattr(self, '_wait_held', None)
         capacity = self._wait_completion is not None and self._wait_completion[0] == 'busy'
         prior_wait = response.get('wait') if isinstance(response, dict) else None
+        rebuild_budget = None       # rc-207r2 m1: one read budget for every rebuild of this reply
         for _attempt in range(3):
             # kittrial-5bb.207 addendum 2 (P3): each attempt is a fresh pass clock, primed outside the store lock by
             # agent_wait_authority, so the final validation judges expiry now, not at the request's first reading.
@@ -12822,7 +12832,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._request_reads = {}
             self._agent_own_cache = {}
             if held == 'worker':
-                status, response = self._worker_rebuild(ctx, agent, scope, prior_wait)
+                if rebuild_budget is None:
+                    rebuild_budget = time.monotonic() + self.WORKER_READ_BUDGET
+                status, response = self._worker_rebuild(ctx, agent, scope, prior_wait, rebuild_budget)
                 continue
             query = ctx.query
             try:
@@ -12835,18 +12847,27 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._wait_held = held
         raise busy()
 
-    def _worker_rebuild(self, ctx, agent, scope, prior_wait):
+    def _worker_rebuild(self, ctx, agent, scope, prior_wait, budget):
         """One pass of a worker hold under the fresh scope: the same budget and coverage rules, the same wait block.
 
         r3 (M3): an answer that held nothing (no eligible project at the time) is still a hold's answer: if the fresh
-        scope has a project, it is answered as one held pass with a full wait block, never as a plain poll."""
+        scope has a project, it is answered as one held pass with a full wait block, never as a plain poll.
+        rc-207r2 m1: the held pass reads inside a wait place, taken again here (the hold released its own when it
+        answered; a busy credential or server is the hold's ordinary 503), and every rebuild of one reply spends the
+        one ``budget`` the finalizer opened, so a reply stays within its timeout and two read budgets."""
         self._wait_scope_at_read = scope
         actor = agent.get('actor') or agent.get('id')
         since = ctx.query.get('since')
         if not self._worker_entitled(agent):
             return self._worker_pass(ctx, agent, actor, since)
-        status, view = self._worker_pass(ctx, agent, actor, since,
-                                         budget=time.monotonic() + self.WORKER_READ_BUDGET)
+        key = ctx.principal.credential_id
+        if not self._take_wait_slot(key):
+            raise busy('This credential already holds a wait, or the server has no room for another hold. '
+                       'Poll without timeout, or try again shortly.', retry_after=5)
+        try:
+            status, view = self._worker_pass(ctx, agent, actor, since, budget=budget)
+        finally:
+            self._wait_slots.release(key)
         wait = dict(prior_wait) if isinstance(prior_wait, dict) else self._worker_wait_block(
             getattr(self, '_wait_hold_began', None) or time.monotonic())
         view['wait'] = dict(wait, timed_out=not view.get('changed'))
@@ -13348,9 +13369,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         if since is not None:
             view['changed'] = since != view['fingerprint']
 
-    def _fold_owner_replies(self, view, principal, since):
+    def _owner_replies(self, principal):
+        return owner_todos.OwnerTodos(self.service).read_replies(principal, pointers=True)
+
+    def _fold_owner_replies(self, view, principal, since, replies=None):
         import waiting
-        replies = owner_todos.OwnerTodos(self.service).read_replies(principal, pointers=True)
+        if replies is None:
+            replies = self._owner_replies(principal)
         if replies:
             view['owner_replies'] = replies
             view['fingerprint'] = waiting.digest([view['fingerprint'], 'owner-replies',
