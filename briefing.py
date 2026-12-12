@@ -45,6 +45,8 @@ HISTORY_WHOLE_ENTRY_BYTES=MAX_ATTACHMENT_BYTES
 HISTORY_WHOLE_PAGE_BYTES=1024*1024
 #: Upper bound on an exact history entry ID (161-char issue ID + '-c' + prefixed comment ID).
 HISTORY_ENTRY_ID_MAX=512
+#: Visibility-rules version stored in saved .history-snapshots files and bound into HTTP cursors (kittrial-5bb.529 r4).
+HISTORY_SNAPSHOT_RULES_VERSION=2
 #: Entry kinds a history read can select server-side (kittrial-5bb.8).
 HISTORY_KINDS=('comment','event')
 #: Directions a history page can be read in; the released kit always wrote oldest-first.
@@ -2858,7 +2860,7 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
     reconstructs without gaps or duplicates. ``whole=True`` returns whole unfragmented
     entries (bounded by ``HISTORY_WHOLE_ENTRY_BYTES`` = ``MAX_ATTACHMENT_BYTES`` per entry
     and ``HISTORY_WHOLE_PAGE_BYTES`` = 1 MiB encoded JSON per page) with canonical ``body``,
-    one-release ``text`` alias, ``body_bytes`` and ``body_sha256``. ``kind`` filters entries
+    compatibility ``text`` alias (removed no earlier than 0.2.0), ``body_bytes`` and ``body_sha256``. ``kind`` filters entries
     by comment/event. ``since_checkpoint`` selects the activity the newest valid checkpoint
     did not incorporate; ``since_my_checkpoint`` uses this actor's own newest valid
     checkpoint instead of the newest one by anyone. Cursors bind direction, mode and
@@ -2979,7 +2981,9 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
         _CAPTURED_PROBE='2026-01-01T00:00:00.000000+00:00'
         def _final_encoded_bytes(items_list,next_pos):
             probe_cur=_make_cursor(next_pos,0)
-            cand=_build_result(items_list,probe_cur,True,None)
+            # Charge byte_limited=False (5 bytes, >= True's 4 bytes) so an exhausted page
+            # never overshoots page_cap by 1 byte (kittrial-5bb.529 r4).
+            cand=_build_result(items_list,probe_cur,False,None)
             cand['captured_at']=_CAPTURED_PROBE
             return len((json.dumps(cand,ensure_ascii=False,indent=2)+'\n').encode('utf-8'))
         base_bytes=_final_encoded_bytes([],index)
@@ -2994,8 +2998,9 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
                                  'limit_bytes':HISTORY_WHOLE_ENTRY_BYTES,
                                  'skip_cursor':_make_cursor(next_pos,0)}
                 break
-            item_est=len(json.dumps(item,ensure_ascii=False,indent=2).encode('utf-8'))+64
-            if est_bytes+item_est>page_cap-1024:
+            item_json=json.dumps(item,ensure_ascii=False,indent=2)
+            item_est=len(item_json.encode('utf-8'))+4*(item_json.count('\n')+1)+4
+            if est_bytes+item_est>page_cap-2048:
                 exact=_final_encoded_bytes(page+[item],next_pos)
                 if exact>page_cap:
                     if page:
@@ -3010,11 +3015,6 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
                 est_bytes+=item_est
             page.append(item)
             index=next_pos;start=0
-        # Final exact safety check against the real next_cursor.
-        while len(page)>1 and _final_encoded_bytes(page,index)>page_cap:
-            page.pop()
-            index+=1 if order=='newest' else -1
-            byte_limited=True
     else:
         remaining=body_budget
         while 0<=index<len(entries) and len(page)<limit and remaining>0:
@@ -3574,7 +3574,10 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         file=cache/(digest+'.json')
         if file.is_symlink():raise ValueError('Invalid snapshot path')
         if not file.exists():raise ValueError('History snapshot unavailable/expired; restart history without a cursor')
-        saved=_read_history_snapshot(file);data=saved['data']
+        saved=_read_history_snapshot(file)
+        if not isinstance(saved,dict) or saved.get('rules_version')!=HISTORY_SNAPSHOT_RULES_VERSION:
+            raise ValueError('History snapshot unavailable/expired; restart history without a cursor')
+        data=saved['data']
         if content_hash(data)!=digest:raise ValueError('History cache integrity mismatch')
     else:
         rows=exported_rows(run)
@@ -3612,6 +3615,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          include_standards=not a.no_standards)
             return json.dumps(result,ensure_ascii=False,indent=2)+'\n' if a.json else format_brief(result)
         if action=='history':
+            # Anchor flips on cursor continuations are gated on the live row in HTTP; anchors are one-way (reserved_comments.py:1020-1022).
             from coordination import is_merge_slot
             from reserved_comments import is_record_anchor
             issue=task_row(rows,a.task)
@@ -3624,10 +3628,12 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         digest=content_hash(data);cache.mkdir(exist_ok=True)
         file=cache/(digest+'.json')
         if file.is_symlink():raise ValueError('Invalid snapshot path')
-        if not file.exists():
+        saved=_read_history_snapshot(file) if file.exists() else None
+        if not isinstance(saved,dict) or saved.get('rules_version')!=HISTORY_SNAPSHOT_RULES_VERSION:
             from coordination import atomic
-            atomic(file,{'captured_at':datetime.now(timezone.utc).isoformat(),'data':data})
-        saved=_read_history_snapshot(file)
+            atomic(file,{'captured_at':datetime.now(timezone.utc).isoformat(),
+                         'rules_version':HISTORY_SNAPSHOT_RULES_VERSION,'data':data})
+            saved=_read_history_snapshot(file)
     result=history_page(data,project,a.task,a.limit,a.since,a.cursor,a.body_budget,a.recent,a.kind,a.since_checkpoint,
                         actor=actor,since_my_checkpoint=a.since_my_checkpoint,
                         order=getattr(a,'order',None),whole=bool(getattr(a,'whole',False)),

@@ -457,7 +457,7 @@ def _pack_history_cursor(cursor, project_id, task_id, newest, *, since=None, kin
     if cursor is None or not isinstance(cursor, str):
         return cursor
     try:
-        from briefing import untoken
+        from briefing import HISTORY_SNAPSHOT_RULES_VERSION, untoken
         c = untoken(cursor)
         if (not isinstance(c, dict) or c.get('v') != 1 or c.get('kind') != 'history'
                 or c.get('project') != str(project_id) or c.get('task') != str(task_id)
@@ -477,6 +477,9 @@ def _pack_history_cursor(cursor, project_id, task_id, newest, *, since=None, kin
             packed.append(scp)
             if mcp:
                 packed.append(True)
+        # Trailing int rules_version binds visibility rules inside the signed cursor without
+        # altering the [snap_b64, index, offset, ...] prefix layout (kittrial-5bb.529 r4).
+        packed.append(HISTORY_SNAPSHOT_RULES_VERSION)
         return packed
     except Exception:
         return cursor
@@ -486,13 +489,19 @@ def _unpack_history_cursor(packed, project_id, task_id, newest, *, since=None, k
     """Restore a canonical ``briefing.history_page`` token from :func:`_pack_history_cursor`."""
     if packed is None or isinstance(packed, str):
         return packed
-    if not isinstance(packed, list) or len(packed) not in (3, 4, 5):
+    from briefing import HISTORY_SNAPSHOT_RULES_VERSION, token
+    if not isinstance(packed, list) or len(packed) not in (3, 4, 5, 6):
         raise conflict('Invalid cursor')
-    snap_b64, index, start = packed[0], packed[1], packed[2]
+    # Pre-r4 packed cursors lacked the trailing integer rules_version element.
+    if len(packed) == 3 or type(packed[-1]) is not int:
+        raise conflict('History snapshot unavailable/expired; restart history without a cursor')
+    if packed[-1] != HISTORY_SNAPSHOT_RULES_VERSION:
+        raise conflict('History snapshot unavailable/expired; restart history without a cursor')
+    body = packed[:-1]
+    snap_b64, index, start = body[0], body[1], body[2]
     if not isinstance(snap_b64, str) or type(index) is not int or type(start) is not int:
         raise conflict('Invalid cursor')
     try:
-        from briefing import token
         padded = snap_b64 + '=' * (-len(snap_b64) % 4)
         digest = base64.urlsafe_b64decode(padded.encode('ascii')).hex()
         if len(digest) != 64:
@@ -505,15 +514,15 @@ def _unpack_history_cursor(packed, project_id, task_id, newest, *, since=None, k
             c['entry_kind'] = kind
         if whole:
             c['whole'] = True
-        if len(packed) >= 4 and packed[3] is not None:
-            scp = packed[3]
+        if len(body) >= 4 and body[3] is not None:
+            scp = body[3]
             if not isinstance(scp, str):
                 raise ValueError('bad scp')
             if scp.startswith('~'):
                 scp = str(task_id) + '-' + scp[1:]
             c['scp'] = scp
-        if len(packed) == 5:
-            if packed[4] is not True:
+        if len(body) == 5:
+            if body[4] is not True:
                 raise ValueError('bad mcp')
             c['mcp'] = True
         return token(c)
@@ -1463,12 +1472,11 @@ class InProcessBackend:
             if argv[:1] == ['show']:
                 return json.dumps(dict(task, issue_type=task.get('issue_type') or 'task'))
             if argv[:2] == ['comments', 'add'] and len(argv) >= 4:
-                moment = now_iso(self.service._now())
                 record = dict(id='comment_' + secrets.token_hex(8), issue_id=task['id'], author=actor,
-                              text=argv[3], created_at=moment)
+                              text=argv[3], created_at=now_iso(self.service._now()))
                 task.setdefault('comments', []).append(record)
                 self._event(project_id, task['id'], 'comment', principal, actor,
-                            moment=moment, comment_id=record['id'])
+                            comment_id=record['id'])
                 return json.dumps(record)
             raise ValueError('unexpected native command')
         try:
@@ -1478,19 +1486,19 @@ class InProcessBackend:
             raise files_error(refusal) from None
         return dict(result, status=status)
 
-    def _event(self, project_id, task_id, action, principal, actor=None, *, moment=None, comment_id=None):
+    def _event(self, project_id, task_id, action, principal, actor=None, *, comment_id=None):
         with self.service.store.lock:
             events = self.state.setdefault('events', [])
-            moment = moment or now_iso(self.service._now())
+            moment = now_iso(self.service._now())
             trimmed = int(self.state.get('events_trimmed') or 0)
             seq = trimmed + len(events)
             events.append({'time': moment, 'project': project_id,
                            'task': task_id, 'action': action, 'user_id': principal.user_id,
                            'actor': actor or principal.actor})
             if comment_id is not None:
-                # Side-index keeps exact event-to-comment association across trims without
-                # adding keys to stored event dicts (kittrial-5bb.529 r3).
-                self.state.setdefault('event_comment_ids', {})[seq] = comment_id
+                # Side-index uses JSON-durable string keys so associations survive Store reload
+                # without adding keys to stored event dicts (kittrial-5bb.529 r4).
+                self.state.setdefault('event_comment_ids', {})[str(seq)] = comment_id
             task = self.state['tasks'].get(task_id) if task_id else None
             if isinstance(task, dict):
                 task['updated_at'] = moment
@@ -1503,8 +1511,13 @@ class InProcessBackend:
                 self.state['events_trimmed'] = new_trimmed
                 cid_map = self.state.get('event_comment_ids')
                 if isinstance(cid_map, dict):
-                    for old_seq in [k for k in cid_map if isinstance(k, int) and k < new_trimmed]:
-                        del cid_map[old_seq]
+                    for old_k in list(cid_map):
+                        try:
+                            old_seq = int(old_k)
+                        except (TypeError, ValueError):
+                            continue
+                        if old_seq < new_trimmed:
+                            del cid_map[old_k]
 
     def _task(self, project_id, task_id):
         task = self.state['tasks'].get(task_id)
@@ -1585,13 +1598,12 @@ class InProcessBackend:
     def _task_comment(self, principal, project_id, payload):
         task = self._task(project_id, payload['task_id'])
         # The disposable backend uses the task's existing native-shaped comments.
-        moment = now_iso(self.service._now())
         record = dict(id='comment_' + secrets.token_hex(8), issue_id=task['id'],
                       author=principal.actor, text=payload['text'],
-                      created_at=moment)
+                      created_at=now_iso(self.service._now()))
         task.setdefault('comments', []).append(record)
         self._event(project_id, task['id'], 'comment', principal,
-                    moment=moment, comment_id=record['id'])
+                    comment_id=record['id'])
         self.state['events'][-1]['detail'] = record['text']
         return record
 
@@ -2620,11 +2632,16 @@ class InProcessBackend:
            before any 5000-entry trim, and never aliases a different entry after a trim).
         """
         from activity import parse_moment, utc_text
+        from briefing import HISTORY_ENTRY_ID_MAX
         with self.service.store.lock:
             task = self._task(project_id, task_id)
             self._refuse_record_anchor_row(task)
             trimmed = int(self.state.get('events_trimmed') or 0)
-            cid_map = dict(self.state.get('event_comment_ids') or {})
+            raw_cid_map = dict(self.state.get('event_comment_ids') or {})
+            cid_map = {
+                int(k): v for k, v in raw_cid_map.items()
+                if isinstance(k, int) or (isinstance(k, str) and k.isdigit())
+            }
             events_snap = [
                 (global_idx, dict(event))
                 for global_idx, event in enumerate(self.state.get('events') or [])
@@ -2670,9 +2687,38 @@ class InProcessBackend:
             if action == 'comment' and is_record_comment(detail):
                 continue
 
+            has_fragment_body = any('body' in ev for _i, ev in grp)
+            if has_fragment_body:
+                ordered = sorted(enumerate(grp), key=lambda pair: (pair[1][1].get('body_offset') or 0, pair[0]))
+                ordered_raws = [ev for _pos, (_i, ev) in ordered]
+                # Drop incomplete fragment groups (e.g., first fragment evicted by a 5000-event
+                # trim) so an entry ID never returns a truncated body with a new SHA-256 (r4).
+                expected_offset = 0
+                complete = True
+                for ev in ordered_raws:
+                    frag_offset = ev.get('body_offset', 0)
+                    frag_body = ev.get('body')
+                    if (type(frag_offset) is not int or frag_offset != expected_offset
+                            or not isinstance(frag_body, str)):
+                        complete = False
+                        break
+                    expected_offset += len(frag_body)
+                if complete and ordered_raws[-1].get('continued'):
+                    complete = False
+                if complete:
+                    total_chars = ordered_raws[0].get('body_total_chars')
+                    if isinstance(total_chars, int) and total_chars != expected_offset:
+                        complete = False
+                if not complete:
+                    continue
+                body_text = ''.join(ev['body'] for ev in ordered_raws)
+            else:
+                ordered_raws = [ev for _i, ev in grp]
+                body_text = None
+
             matched_comment = None
             ambiguous_after_trim = False
-            if action == 'comment' and not ev0.get('entry_id'):
+            if action == 'comment' and not ev0.get('entry_id') and not has_fragment_body:
                 mapped_cid = cid_map.get(seq0)
                 if mapped_cid is not None:
                     matched_comment = comments_by_id.get(mapped_cid)
@@ -2707,26 +2753,37 @@ class InProcessBackend:
                             if is_record_comment(matched_comment.get('text')):
                                 continue
 
+            if not has_fragment_body:
+                if action == 'comment':
+                    if isinstance(detail, str):
+                        body_text = detail
+                    elif matched_comment is not None and not ambiguous_after_trim and isinstance(matched_comment.get('text'), str):
+                        body_text = matched_comment['text']
+                    else:
+                        # Unresolved detail-less comment event: visibility cannot be established,
+                        # so suppress on opt-in reads rather than emitting an empty-body entry (r4).
+                        continue
+                else:
+                    body_text = detail if isinstance(detail, str) else (str(action) if action else '')
+
+            # Classify every logical comment on its assembled body before emitting or hashing (r4).
+            if action == 'comment' and is_record_comment(body_text):
+                continue
+
             if ev0.get('entry_id'):
-                entry_id = str(ev0['entry_id'])
+                raw_eid = str(ev0['entry_id']).strip()
+                if raw_eid and len(raw_eid) <= HISTORY_ENTRY_ID_MAX and '\x00' not in raw_eid:
+                    entry_id = raw_eid
+                else:
+                    # Bound overlong explicit legacy IDs deterministically to HISTORY_ENTRY_ID_MAX
+                    # so every emitted ID round-trips through GET /history/entry (kittrial-5bb.529 r4).
+                    eid_digest = hashlib.sha256(str(ev0['entry_id']).encode('utf-8')).hexdigest()
+                    prefix = raw_eid.replace('\x00', '')[:HISTORY_ENTRY_ID_MAX - len(eid_digest) - 6]
+                    entry_id = '%s~sha:%s' % (prefix, eid_digest)
             elif matched_comment is not None and not ambiguous_after_trim:
                 entry_id = '%s-c%s' % (task_id, matched_comment['id'])
             else:
                 entry_id = '%s-e%d' % (task_id, seq0)
-
-            has_fragment_body = any('body' in ev for _i, ev in grp)
-            if has_fragment_body:
-                ordered = sorted(enumerate(grp), key=lambda pair: (pair[1][1].get('body_offset') or 0, pair[0]))
-                ordered_raws = [ev for _pos, (_i, ev) in ordered]
-                body_text = ''.join(ev.get('body') or '' for ev in ordered_raws)
-            elif action == 'comment':
-                ordered_raws = [ev for _i, ev in grp]
-                body_text = detail if isinstance(detail, str) else (
-                    matched_comment.get('text') if matched_comment and isinstance(matched_comment.get('text'), str)
-                    else '')
-            else:
-                ordered_raws = [ev for _i, ev in grp]
-                body_text = detail if isinstance(detail, str) else (str(action) if action else '')
 
             raw_time = ev0.get('time') or (matched_comment.get('created_at') if matched_comment else '') or ''
             try:
@@ -5851,10 +5908,16 @@ class EndpointBackend:
         """Run canonical ``history`` via endpoint, mapping anchor refusals to 404 and old-endpoint flag refusals to 501."""
         reply = self._endpoint('history', project_id, actor, argv, **run_options)
         code = reply.get('returncode') if isinstance(reply, dict) else None
+        fault = reply.get('fault') if isinstance(reply, dict) else None
         stderr = (reply.get('stderr') or '') if isinstance(reply, dict) else ''
-        if code == 2 and 'Task not found: record anchor' in stderr:
+        last_line = stderr.strip().splitlines()[-1].strip() if stderr.strip() else ''
+        # Preserve structured faults (tracker -> 503, unreadable-rows, merge-slot, os-error)
+        # ahead of anchor / old-endpoint refusal mapping (kittrial-5bb.529 r4).
+        if fault is None and code == 2 and last_line == 'ValueError: Task not found: record anchor':
             raise not_found('Task not found')
-        if opt_in and code == 2 and ('unrecognized arguments' in stderr or 'Unknown action' in stderr):
+        if fault is None and code == 2 and last_line == 'ValueError: History snapshot unavailable/expired; restart history without a cursor':
+            raise conflict('History snapshot unavailable/expired; restart history without a cursor')
+        if fault is None and opt_in and code == 2 and ('unrecognized arguments' in stderr or 'Unknown action' in stderr):
             raise not_implemented(
                 'The canonical endpoint is older than this HTTP service and does not support '
                 'this history mode; install the same kit for both'
@@ -18401,7 +18464,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         (``_authorize_task_history_read``: ``CAP_READ`` + record-anchor refusal) and the
         same backend snapshot / reserved-comment exclusion. Returns the whole unfragmented
         body capped at ``MAX_ATTACHMENT_BYTES`` (64 KiB UTF-8; 413 if over limit) with
-        canonical ``body``, one-release ``text`` alias (dropped in 0.2.0), ``body_bytes``
+        canonical ``body``, compatibility ``text`` alias (removed no earlier than 0.2.0), ``body_bytes``
         and lowercase ``body_sha256``.
         """
         pid, tid = self._authorize_task_history_read(ctx)
@@ -18459,7 +18522,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         inclusively with a timezone-aware ISO-8601 timestamp before total/page selection;
         ``whole=true`` returns whole unfragmented entries capped at ``MAX_ATTACHMENT_BYTES``
         (64 KiB UTF-8) per entry and 1 MiB encoded JSON per page with canonical ``body``,
-        one-release ``text`` alias (dropped in 0.2.0), ``body_bytes`` and ``body_sha256``
+        compatibility ``text`` alias (removed no earlier than 0.2.0), ``body_bytes`` and ``body_sha256``
         (kittrial-5bb.529). Unknown query keys continue to be ignored for compatibility
         with released clients; opt-in responses confirm support via ``history_capabilities``.
 
