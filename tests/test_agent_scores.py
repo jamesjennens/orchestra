@@ -839,6 +839,7 @@ class Slice2WarmReadAndSummaryTests(unittest.TestCase):
             ]))
         return out
 
+    @NO_PINNED_CACHE
     def test_warm_read_answers_cold_without_an_export_on_absent_other_window_stale_or_symlinked(self):
         run = FakeRun(self._rows(1))
         gen = {'v': 'a' * 32, 'asks': 0}
@@ -890,6 +891,7 @@ class Slice2WarmReadAndSummaryTests(unittest.TestCase):
             self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30, now=NOW))
         self.assertEqual(1, run.exports)
 
+    @NO_PINNED_CACHE
     def test_warm_read_binds_the_generation_the_context_and_the_pinned_directory(self):
         run = FakeRun(self._rows(1))
         st1 = {'agents': {'a1': {'actor': 'lane-a', 'tool': 'claude-code', 'model': 'glm-5.4',

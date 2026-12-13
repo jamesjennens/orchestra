@@ -1794,6 +1794,7 @@ class BriefScoresTests(unittest.TestCase):
             for key in ('assignee_score', 'reviewer_score', 'score_state'):
                 self.assertNotIn(key, other)
 
+    @unittest.skipIf(not __import__('read_cache')._dir_fds(), 'the scores cache needs directory descriptors')
     def test_execute_brief_takes_the_transports_scope_and_holds_a_library_caller_to_the_operator_rule(self):
         """The transport (endpoint.py) hands the brief its lanes scope, plan 5.1; a library caller that
         names none, or a nonsense word, is held to the kit's one operator rule, which is never wider."""
@@ -1844,6 +1845,7 @@ class BriefScoresTests(unittest.TestCase):
                                  (lambda bob: (bob['score_state'], shown(bob)))(brief('bob/reviewer', ['nobody'], score_scope='own')))
                 self.assertEqual(nothing, brief('somebody', ['nobody'], score_scope='own'))
 
+    @unittest.skipIf(not __import__('read_cache')._dir_fds(), 'the scores cache needs directory descriptors')
     def test_no_scores_reads_no_snapshot_and_names_no_lane_even_when_warm(self):
         """``brief TASK --no-scores``: the HTTP service reads its briefs with it and attaches the block
         itself, once, under its own caller's live rule; so this brief reads no snapshot, asks for no
@@ -1888,6 +1890,37 @@ class BriefScoresTests(unittest.TestCase):
             self.assertEqual('warm', plain['score_state'])
             self.assertEqual(1, read.call_count)
             self.assertEqual(['context'], asked)
+
+    def test_unpinned_cache_directory_answers_cold_everywhere(self):
+        """Coordinator ruling 01a26eb0 (Option A): where directories cannot be pinned (Windows,
+        ``read_cache.pin_cache_directory`` -> ``(None, 'unsupported')``), both the scores read and
+        the brief answer cold with correct cold values and no export beyond the cold path."""
+        import agent_scores
+        import read_cache
+        data = self._task_with_open_request()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / PROJECT
+            project_dir.mkdir()
+            exports = []
+            def run(cmd):
+                if cmd and cmd[0] == 'export':
+                    exports.append(list(cmd))
+                return '\n'.join(json.dumps(r) for r in data) + '\n'
+            with patch.object(read_cache, 'pin_cache_directory', return_value=(None, 'unsupported')), \
+                    patch.object(read_cache, 'project_generation', return_value='a' * 32):
+                scores = agent_scores.cached_project_scores(root, project_dir, run, days=30)
+                self.assertFalse(scores['coverage']['cache_hit'])
+                self.assertEqual(1, len(exports))
+                self.assertIsNone(agent_scores.read_warm_project_scores(root, project_dir, days=30))
+                self.assertEqual(1, len(exports))
+                out = json.loads(b.execute(root, project_dir, PROJECT, 'coord-1', 'brief',
+                                           [TASK, '--json'], {}, run, operators=['coord-1']))
+                self.assertEqual('cold', out['score_state'])
+                self.assertIsNone(out.get('assignee_score'))
+                self.assertIsNone(out.get('reviewer_score'))
+                # Brief itself runs one export for the task rows; the warm-score check runs none.
+                self.assertEqual(2, len(exports))
 
     def test_the_context_is_asked_once_only_for_a_caller_who_may_see_a_lane_and_binds_the_snapshot(self):
         """``score_context`` gives the brief the fold's non-tracker inputs; the warm read is asked for
