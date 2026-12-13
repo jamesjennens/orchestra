@@ -3969,11 +3969,13 @@ def _waiting_actor_audit(root, warnings=None):
     if not path.is_file():
         return []
     try:
-        document = json.loads(path.read_text(encoding='utf-8'))
+        # read_json_file names the file on a damaged or nested document (RecursionError included)
+        # and adds no parse site of its own, so the guard-usage pins stay as they are.
+        document = read_json_file(path, 'the waiting-actor-writes audit')
         entries = document['entries']
         if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
             raise ValueError('entries are not a list of objects')
-    except (OSError, ValueError, KeyError, TypeError, UnicodeError) as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         if warnings is not None:
             warnings.append('WARNING: the waiting-actor-writes audit file %s is unreadable (%s); no flip time is '
                             'known, so the warning week cannot start and nothing is refused'
