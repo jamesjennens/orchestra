@@ -1440,6 +1440,11 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
             got = self._entry(alex, project, t3, eid)
             self.assertEqual((200, exp_body), (got.status, (got.data or {}).get('entry', {}).get('body')))
 
+        # (W4) N3 boundary at exact composed length 512 with trailing space stays verbatim (kills f_n3_bound_at_512_too).
+        at_512_ws = 'L' * (briefing_mod.HISTORY_ENTRY_ID_MAX - len(t1) - 3) + ' '
+        self.assertEqual(briefing_mod.HISTORY_ENTRY_ID_MAX, len('%s-c%s' % (t1, at_512_ws)))
+        self.assertEqual('%s-c%s' % (t1, at_512_ws), activity_mod.history_comment_entry_id(t1, at_512_ws))
+
         # (E2d/E3d, c3) Short canonical lone-surrogate comment IDs (high U+D800 and low U+DC00).
         t4 = self.create_task(alex, project, 'r7 c3 short surrogate', key='r7-c3-surr').data['id']
         _seed_canonical_task(self.canonical_root, t4, [
@@ -1448,6 +1453,9 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
         ])
         exp_hi = activity_mod.normalize_history_entry_id('%s-ca\ud800' % t4)
         exp_lo = activity_mod.normalize_history_entry_id('%s-ca\udc00' % t4)
+        for raw_surr, exp_surr in (('%s-ca\ud800' % t4, exp_hi), ('%s-ca\udc00' % t4, exp_lo)):
+            self.assertIn('~sha:', exp_surr, raw_surr)
+            self.assertFalse(any('\ud800' <= ch <= '\udfff' for ch in exp_surr), exp_surr)
         self.assertNotEqual(exp_hi, exp_lo)
         for params, exp_order in (
             ({'whole': 'true', 'limit': 20}, [exp_hi, exp_lo]),
