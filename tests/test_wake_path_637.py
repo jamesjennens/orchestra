@@ -4252,5 +4252,183 @@ class WakePathR22MergePinsTests(ServerHarness):
         self.assertIsNotNone(orig_tasks)
 
 
+class WakePathR22ReviewFixesTests(unittest.TestCase):
+    """Tests-first pins for codexrev r21 items R21-04 (unconditional handoff owner check) and R21-05 (fold grant check)."""
+
+    def test_r22_r21_04_grant_listed_agent_without_owner_excluded_from_handoff(self):
+        """R21-04: a grant-listed agent record with no owner is absent from both outgoing handoff maps."""
+        import threading
+        from unittest import mock
+        import http_service
+
+        base = 1_800_000_000.0
+        old_iso = datetime.fromtimestamp(base - 15 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        fresh_iso = datetime.fromtimestamp(base - 10, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        class _FakeStore:
+            lock = threading.Lock()
+            path = Path('/tmp/unused-state.json')
+            lock_path = Path('/tmp/unused-state.lock')
+
+        def _run_handoff(state_dict):
+            class _FakeService:
+                store = _FakeStore()
+                credential_ttl = 30 * 86400
+
+                def __init__(self):
+                    self.state = state_dict
+                    self._agent_last_write_at = {'ag-owned': fresh_iso, 'ag-no-owner': fresh_iso}
+                    self._agent_activity = {'ag-owned': object(), 'ag-no-owner': object()}
+
+                def _expiry_now(self):
+                    return base
+
+                def _raw_now(self):
+                    return base
+
+                def _now(self):
+                    return base
+
+                def _agent_last_seen(self, rec):
+                    return fresh_iso if rec.get('id') in self._agent_activity else rec.get('last_seen_at')
+
+                def bind_actor(self, principal, _arg):
+                    return principal.actor
+
+            svc = _FakeService()
+            backend = object.__new__(http_service.EndpointBackend)
+            backend.service = svc
+            captured = {}
+
+            def _fake_endpoint(action, project, actor, args, **kwargs):
+                captured['extra'] = kwargs.get('extra')
+                return {'returncode': 0, 'stdout': json.dumps({'form': 'coordinator', 'triggers': {}, 'items': []}), 'stderr': ''}
+
+            principal = type('P', (), {
+                'user_id': 'u1', 'via': 'credential', 'credential_id': 'c1',
+                'session_hash': None, 'actor': 'coord-1',
+            })()
+            with mock.patch.object(backend, '_endpoint', side_effect=_fake_endpoint):
+                backend.coordinator_wait('pp', principal, 15)
+            wk = (captured.get('extra') or {}).get('wake_context') or {}
+            return wk.get('last_seen_at') or {}, wk.get('last_write_at') or {}
+
+        # Case 1: users + memberships present; ag-no-owner lacks 'owner' while ag-owned has eligible owner u1
+        seen_map, writes_map = _run_handoff({
+            'users': {'u1': {'id': 'u1', 'disabled': False}},
+            'memberships': {'pp': {'u1': 'owner'}},
+            'agents': {
+                'ag-owned': {'id': 'ag-owned', 'owner': 'u1', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
+                'ag-no-owner': {'id': 'ag-no-owner', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
+            },
+        })
+        self.assertEqual(fresh_iso, seen_map.get('ag-owned'))
+        self.assertEqual(fresh_iso, writes_map.get('ag-owned'))
+        self.assertNotIn('ag-no-owner', seen_map,
+                         f'Grant-listed agent with no owner must be absent from last_seen_at: {seen_map}')
+        self.assertNotIn('ag-no-owner', writes_map,
+                         f'Grant-listed agent with no owner must be absent from last_write_at: {writes_map}')
+
+        # Case 2: incomplete state with no 'users' map fails closed for both
+        seen_incomplete, writes_incomplete = _run_handoff({
+            'agents': {
+                'ag-owned': {'id': 'ag-owned', 'owner': 'u1', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
+                'ag-no-owner': {'id': 'ag-no-owner', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
+            },
+        })
+        self.assertEqual({}, seen_incomplete)
+        self.assertEqual({}, writes_incomplete)
+
+    def test_r22_r21_05_fold_project_grant_check_independent_of_retirement_zero_sidecar_reads(self):
+        """R21-05: explicit project, eligible owner, missing agent grant, with either stale retirement flag
+        or disabled holder -> fold makes zero sidecar reads (kills deletion of work.py project-grant check)."""
+        import tempfile
+        from unittest import mock
+        import wake_status
+        import work
+
+        base = 1_800_000_000.0
+        persisted_old = datetime.fromtimestamp(base - 1500, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = wake_status.WakeStatusStore(root)
+            store.write('ag-1', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }, now=base - 1800)
+
+            real_read = wake_status.WakeStatusStore.read
+            cases = (
+                ('stale_retirement_flag', True, False, []),
+                ('disabled_holder', False, True, ['holder_retired']),
+            )
+            for label, enabled, retired, flags in cases:
+                with self.subTest(case=label):
+                    reads = []
+
+                    def _counting_read(self_store, agent_id, _orig=real_read):
+                        reads.append(agent_id)
+                        return _orig(self_store, agent_id)
+
+                    board = {'items': [{
+                        'lane': 'ag-1', 'actor': 'ag-1', 'holder_retired': retired,
+                        'held': [{'task': 'pp-1', 'whose_move': 'holder', 'flags': list(flags)}],
+                    }]}
+                    auth_missing_grant = {
+                        'users': {'u1': {'id': 'u1', 'disabled': False}},
+                        'memberships': {'pp': {'u1': 'owner'}, 'qq': {'u1': 'owner'}},
+                        'agents': {'ag-1': {'id': 'ag-1', 'owner': 'u1', 'enabled': enabled,
+                                            'projects': ['qq'], 'last_seen_at': persisted_old}},
+                        'credentials': {'c1': {
+                            'id': 'c1', 'agent_id': 'ag-1', 'revoked': False,
+                            'expires_at': base + 3600, 'agent_raw_expires_at': base + 3600,
+                        }},
+                    }
+                    with mock.patch.object(wake_status.WakeStatusStore, 'read', _counting_read):
+                        out = work._enrich_coordinator_lanes_wake(
+                            board, auth_missing_grant, root,
+                            wake_context={'now': base, 'raw_now': base, 'last_write_at': {}, 'last_seen_at': {}},
+                            project_id='pp',
+                        )
+                    self.assertEqual(0, len(reads),
+                                     f'Fold must make zero sidecar reads when project grant is missing ({label}): {reads}')
+                    self.assertIsNone(out['items'][0].get('agent_not_awake'),
+                                      f'Fold must not enrich missing-grant holder ({label}): {out}')
+
+            # Positive control: still granted 'pp', disabled holder -> reads sidecar and reports agent-disabled
+            ctrl_reads = []
+
+            def _ctrl_read(self_store, agent_id, _orig=real_read):
+                ctrl_reads.append(agent_id)
+                return _orig(self_store, agent_id)
+
+            ctrl_board = {'items': [{
+                'lane': 'ag-1', 'actor': 'ag-1', 'holder_retired': True,
+                'held': [{'task': 'pp-1', 'whose_move': 'holder', 'flags': ['holder_retired']}],
+            }]}
+            auth_still_granted = {
+                'users': {'u1': {'id': 'u1', 'disabled': False}},
+                'memberships': {'pp': {'u1': 'owner'}, 'qq': {'u1': 'owner'}},
+                'agents': {'ag-1': {'id': 'ag-1', 'owner': 'u1', 'enabled': False,
+                                    'projects': ['pp', 'qq'], 'last_seen_at': persisted_old}},
+                'credentials': {'c1': {
+                    'id': 'c1', 'agent_id': 'ag-1', 'revoked': False,
+                    'expires_at': base + 3600, 'agent_raw_expires_at': base + 3600,
+                }},
+            }
+            with mock.patch.object(wake_status.WakeStatusStore, 'read', _ctrl_read):
+                ctrl_out = work._enrich_coordinator_lanes_wake(
+                    ctrl_board, auth_still_granted, root,
+                    wake_context={'now': base, 'raw_now': base, 'last_write_at': {}, 'last_seen_at': {}},
+                    project_id='pp',
+                )
+            self.assertEqual(['ag-1'], ctrl_reads)
+            self.assertIs(True, ctrl_out['items'][0].get('agent_not_awake'))
+            self.assertEqual('agent-disabled', ctrl_out['items'][0].get('wake_reason'))
+
+
 if __name__ == '__main__':
     unittest.main()
