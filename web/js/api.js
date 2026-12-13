@@ -55,13 +55,16 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     if (buildListener) { try { buildListener(value, knownBuild); } catch { /* the page's banner is not the API's concern */ } }
   }
 
-  async function call(method, path, { body, params, key } = {}) {
+  async function call(method, path, { body, params, key, signal } = {}) {
     const headers = { Accept: 'application/json' };
     const mutating = method !== 'GET';
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (mutating && csrf) headers['X-CSRF-Token'] = csrf;
     if (mutating && key) headers['Idempotency-Key'] = key;
-    const response = await transport(method, path + query(params), headers, body === undefined ? undefined : JSON.stringify(body));
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const response = signal
+      ? await transport(method, path + query(params), headers, payload, signal)
+      : await transport(method, path + query(params), headers, payload);
     if (response) noteBuild(response.build);
     if (response.status === 204) return null;
     const data = response.data;
@@ -574,7 +577,7 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     // Superuser only: the records this server will not serve, to confirm or archive.
     unconfirmedProjects: () => call('GET', '/v1/projects/unconfirmed'),
     confirmProject: (pid) => mutate('POST', `/v1/projects/${pid}/confirm`, {}),
-    members: (pid) => call('GET', `/v1/projects/${pid}/members`, { params: { limit: 100 } }),
+    members: (pid, options) => call('GET', `/v1/projects/${pid}/members`, options && options.signal ? { params: { limit: 100 }, signal: options.signal } : { params: { limit: 100 } }),
     setMember: (pid, uid, role) => mutate('PUT', `/v1/projects/${pid}/members/${uid}`, { role }),
     // The agents that work in a project, as its owner sees them, and the coordinator grant (kittrial-5bb.209).
     projectAgents: (pid) => call('GET', `/v1/projects/${pid}/agents`),
@@ -743,16 +746,29 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
 }
 
 // Real transport: same-origin fetch; cookies are sent automatically and never read.
-export async function fetchTransport(method, path, headers, body) {
+export async function fetchTransport(method, path, headers, body, signal) {
   let response;
   try {
-    response = await fetch(path, { method, headers, body, credentials: 'same-origin', cache: 'no-store' });
+    const init = { method, headers, body, credentials: 'same-origin', cache: 'no-store' };
+    if (signal) init.signal = signal;
+    response = await fetch(path, init);
   } catch (error) {
+    if (error && error.name === 'AbortError') {
+      return { status: 0, data: { error: { code: 'timeout', message: 'The request timed out.' } } };
+    }
     // Network failure: the write may or may not have happened.
     return { status: 0, data: { error: { code: 'network', message: 'The server could not be reached. Your change may not have been saved; retry to check.' } } };
   }
   let data = null;
-  const text = await response.text();
+  let text = '';
+  try {
+    text = await response.text();
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      return { status: 0, data: { error: { code: 'timeout', message: 'The request timed out.' } } };
+    }
+    return { status: 0, data: { error: { code: 'network', message: 'The server could not be reached. Your change may not have been saved; retry to check.' } } };
+  }
   if (text) { try { data = JSON.parse(text); } catch { data = null; } }
   let build = null;
   try { build = response.headers.get('X-Orchestra-Build'); } catch { build = null; }
