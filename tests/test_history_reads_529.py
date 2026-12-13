@@ -1257,14 +1257,16 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
         self.assertIn('~sha:', overlong_eid)
         got_overlong = self._entry(alex, project, task, overlong_eid)
         self.assertEqual((200, 'overlong-id'), (got_overlong.status, got_overlong.data.get('entry', {}).get('body')))
-        # Opt-in canonical reads emit the same IDs as the default read for the three unchanged spellings.
+        # Opt-in canonical reads normalize ws, NUL and ~sha: IDs into the disjoint ~sha: range.
+        import activity as activity_mod
         opt_in = self._history(alex, project, task, {'whole': 'true', 'limit': 20})
         self.assertEqual(200, opt_in.status, opt_in.data)
-        self.assertEqual([by_body['ws-id'], by_body['nul-id'], by_body['sha-id']],
+        self.assertEqual([activity_mod.normalize_history_entry_id(by_body['ws-id']),
+                          activity_mod.normalize_history_entry_id(by_body['nul-id']),
+                          activity_mod.normalize_history_entry_id(by_body['sha-id'])],
                          [i['entry_id'] for i in opt_in.data['items'][:3]])
 
         # The bound function itself: only an ID longer than 512 moves to the hashed range.
-        import activity as activity_mod
         fn = activity_mod.history_comment_entry_id
         at_limit = 'x' * (512 - len(task) - 2)
         self.assertEqual('%s-c%s' % (task, at_limit), fn(task, at_limit))
@@ -1551,12 +1553,15 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         self.assertIn('server_time', posted.data)
         cid = posted.data['comment']['id']
 
-        # 2. Explicit entry_id on a fixture event -> keeps explicit entry_id
+        # 2. Explicit entry_id on a fixture event -> seq-bound variant ID (c1)
+        import activity as activity_mod
+        explicit_seq = int(self.backend.state.get('events_trimmed') or 0) + len(self.backend.state['events'])
         self.backend.state['events'].append({
             'time': '2026-03-01T00:05:00Z', 'project': self.project, 'task': self.task,
             'action': 'custom', 'user_id': 'u_admin', 'actor': 'admin',
             'detail': 'explicit-detail', 'entry_id': 'explicit-id-42',
         })
+        explicit_id = activity_mod.history_entry_id_variant('explicit-id-42', explicit_seq)
         # 3. Older event-only comment with no task['comments'] record -> gets <task>-e<index>
         ev_idx = len(self.backend.state['events'])
         self.backend.state['events'].append({
@@ -1572,14 +1577,14 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         self.assertEqual(200, whole.status, whole.data)
         ids = {item['entry_id']: item for item in whole.data['items']}
         self.assertIn('%s-c%s' % (self.task, cid), ids)
-        self.assertIn('explicit-id-42', ids)
+        self.assertIn(explicit_id, ids)
         self.assertIn('%s-e%d' % (self.task, ev_idx), ids)
         self.assertEqual(snapshot_keys, [set(e.keys()) for e in self.backend.state['events']])
 
         # Each of the 3 IDs is directly fetchable via /history/entry.
         for eid, expected_body in (
             ('%s-c%s' % (self.task, cid), 'hello-native-comment'),
-            ('explicit-id-42', 'explicit-detail'),
+            (explicit_id, 'explicit-detail'),
             ('%s-e%d' % (self.task, ev_idx), 'legacy-event-only-comment'),
         ):
             r = self._entry(self.admin, eid)
@@ -1839,10 +1844,13 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
             self.assertFalse(res['found'])
 
     def test_r3_inmemory_fragmented_legacy_entries_reassembled_and_order_preserved(self):
+        import activity as activity_mod
         events = [e for e in self.backend.state['events']
                   if not (e.get('project') == self.project and e.get('task') == self.task)]
+        e10_seq = None
         for n in range(12):
             if n == 10:
+                e10_seq = int(self.backend.state.get('events_trimmed') or 0) + len(events)
                 for frag_idx, text in enumerate(('part-0-', 'part-1-', 'part-2')):
                     events.append({'time': '2026-02-01T00:00:10Z', 'project': self.project, 'task': self.task,
                                    'action': 'note-010', 'entry_id': 'e-10', 'body': text,
@@ -1853,20 +1861,21 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
                                'action': 'note-%03d' % n, 'entry_id': 'e-%d' % n, 'body': 'body-%d' % n,
                                'body_offset': 0, 'continued': False, 'user_id': None, 'actor': 'alex'})
         self.backend.state['events'] = events
+        e10_id = activity_mod.history_entry_id_variant('e-10', e10_seq)
 
         # Whole mode assembles e-10 into ONE logical entry with exact body and SHA-256.
         whole = self._history(self.admin, {'order': 'newest', 'whole': 'true', 'limit': 5})
         self.assertEqual(200, whole.status, whole.data)
         self.assertEqual(12, whole.data['total'])
-        e10 = next(i for i in whole.data['items'] if i['entry_id'] == 'e-10')
+        e10 = next(i for i in whole.data['items'] if i['entry_id'] == e10_id)
         self.assertEqual('part-0-part-1-part-2', e10['body'])
         self.assertEqual('part-0-part-1-part-2', e10['text'])
         self.assertEqual(20, e10['body_bytes'])
         self.assertEqual(sha256_utf8('part-0-part-1-part-2'), e10['body_sha256'])
-        self.assertEqual(1, sum(1 for i in whole.data['items'] if i['entry_id'] == 'e-10'))
+        self.assertEqual(1, sum(1 for i in whole.data['items'] if i['entry_id'] == e10_id))
 
         # Entry lookup hashes the assembled whole body, not the action name.
-        one = self._entry(self.admin, 'e-10')
+        one = self._entry(self.admin, e10_id)
         self.assertEqual(200, one.status, one.data)
         self.assertEqual('part-0-part-1-part-2', one.data['entry']['body'])
         self.assertEqual(sha256_utf8('part-0-part-1-part-2'), one.data['entry']['body_sha256'])
@@ -1874,7 +1883,7 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         # Non-whole opt-in newest-first keeps fragments of e-10 in [0, 7, 14] body order.
         non_whole = self._history(self.admin, {'order': 'newest', 'limit': 3})
         self.assertEqual(200, non_whole.status, non_whole.data)
-        frags = [i for i in non_whole.data['items'] if i.get('entry_id') == 'e-10']
+        frags = [i for i in non_whole.data['items'] if i.get('entry_id') == e10_id]
         self.assertEqual([0, 7, 14], [f['body_offset'] for f in frags])
         self.assertEqual(['part-0-', 'part-1-', 'part-2'], [f['body'] for f in frags])
 
@@ -1977,6 +1986,7 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         self.assertNotIn('frag-res-1', ids)
 
     def test_r4_inmemory_trim_splitting_fragment_group_returns_404_never_partial_body(self):
+        import activity as activity_mod
         events = self.backend.state['events']
         events[:] = [
             {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
@@ -1988,7 +1998,8 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
             {'project': self.project, 'task': 'other', 'action': 'note'}
             for _ in range(4998)
         )
-        before = self._entry(self.admin, 'frag-split')
+        frag_id = activity_mod.history_entry_id_variant('frag-split', 0)
+        before = self._entry(self.admin, frag_id)
         self.assertEqual(200, before.status, before.data)
         self.assertEqual('AB', before.data['entry']['body'])
         self.assertEqual(sha256_utf8('AB'), before.data['entry']['body_sha256'])
@@ -1997,11 +2008,11 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         principal = self.service.authenticate(self.admin)
         self.backend._event(self.project, None, 'note', principal)
 
-        after = self._entry(self.admin, 'frag-split')
+        after = self._entry(self.admin, frag_id)
         self.assertEqual(404, after.status, after.data)
         whole = self._history(self.admin, {'whole': 'true', 'limit': 50})
         self.assertEqual(200, whole.status, whole.data)
-        self.assertNotIn('frag-split', [i['entry_id'] for i in whole.data['items']])
+        self.assertNotIn(frag_id, [i['entry_id'] for i in whole.data['items']])
 
     def test_r4_inmemory_overlong_explicit_legacy_entry_id_bounded_and_addressable(self):
         import briefing as briefing_mod
@@ -2313,9 +2324,10 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
             {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
              'time': '2026-01-01T00:00:04Z', 'entry_id': 'good-entry', 'detail': 'still-visible'},
         ]
+        import activity as activity_mod
         page = self._history(self.admin, {'whole': 'true', 'limit': 20})
         self.assertEqual(200, page.status, page.data)
-        self.assertEqual([('good-entry', 'still-visible')],
+        self.assertEqual([(activity_mod.history_entry_id_variant('good-entry', 5), 'still-visible')],
                          [(i['entry_id'], i['body']) for i in page.data['items']])
         for dropped in ('bad-off', 'bool-total', 'entry-A', 'entry-B'):
             self.assertEqual(404, self._entry(self.admin, dropped).status, dropped)
@@ -2422,18 +2434,18 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         self.assertNotIn('dup', ids)
         self.assertEqual(404, self._entry(self.admin, 'dup').status)
         # The displaced ID is the hashed range with a deterministic disambiguator, the raw ID plus
-        # the event's own seq: '<prefix>#<seq>~sha:<sha256 of the exact raw ID>'.
-        self.assertEqual('%s-e%d#%d~sha:%s' % (t, base + 1, base, sha256_utf8('%s-e%d' % (t, base + 1))),
+        # the event's own seq: '<prefix>~sha:<sha256 of the exact raw ID>~e<seq>'.
+        self.assertEqual('%s-e%d~sha:%s~e%d' % (t, base + 1, sha256_utf8('%s-e%d' % (t, base + 1)), base),
                          by_body['EXPLICIT-LOOKS-LIKE-E'])
-        self.assertEqual('%s-c%s#%d~sha:%s' % (t, cid, base + 3, sha256_utf8('%s-c%s' % (t, cid))),
+        self.assertEqual('%s-c%s~sha:%s~e%d' % (t, cid, sha256_utf8('%s-c%s' % (t, cid)), base + 3),
                          by_body['EXPLICIT-LOOKS-LIKE-C'])
-        self.assertEqual('dup#%d~sha:%s' % (base + 2, sha256_utf8('dup')), by_body['DUP-FIRST'])
-        self.assertEqual('dup#%d~sha:%s' % (base + 4, sha256_utf8('dup')), by_body['DUP-SECOND'])
-        self.assertEqual('dup#%d~sha:%s' % (base + 6, sha256_utf8('dup')), by_body['DUP-THIRD'])
+        self.assertEqual('dup~sha:%s~e%d' % (sha256_utf8('dup'), base + 2), by_body['DUP-FIRST'])
+        self.assertEqual('dup~sha:%s~e%d' % (sha256_utf8('dup'), base + 4), by_body['DUP-SECOND'])
+        self.assertEqual('dup~sha:%s~e%d' % (sha256_utf8('dup'), base + 6), by_body['DUP-THIRD'])
         lookalike_long = '%s-c%s' % (t, long_cid)
-        long_note = '#%d' % (base + 7)
-        self.assertEqual('%s%s~sha:%s' % (lookalike_long[:512 - len('~sha:') - 64 - len(long_note)], long_note,
-                                          sha256_utf8(lookalike_long)),
+        long_note = '~e%d' % (base + 7)
+        self.assertEqual('%s~sha:%s%s' % (lookalike_long[:512 - len('~sha:') - 64 - len(long_note)],
+                                          sha256_utf8(lookalike_long), long_note),
                          by_body['EXPLICIT-LOOKS-LIKE-LONG-C'])
 
         for item in items:
@@ -2513,23 +2525,25 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         for raw_eid in ('dup', '%s-e5' % t, '%s-cX' % t, '%s-cY' % t, '%s-e' % t):
             self.assertNotIn(raw_eid, ids, raw_eid)
             self.assertEqual(404, self._entry(self.admin, raw_eid).status, raw_eid)
-        # Single clean IDs keep their spelling.
+        # Explicit IDs take Form X (<prefix>~sha:<sha256>~e<seq>) so no ID can change owner across trim.
+        import activity as activity_mod
         by_body = {i['body']: i['entry_id'] for i in items}
         for raw_eid in ('padded', 'nul', 'ok-1', 'ok-2', '%s-' % t):
-            self.assertEqual(raw_eid, by_body['BODY-%02d' % corpus.index(raw_eid)])
+            self.assertEqual(activity_mod.history_entry_id_variant(raw_eid, corpus.index(raw_eid)),
+                             by_body['BODY-%02d' % corpus.index(raw_eid)])
         for idx in (0, 1, 2):
-            self.assertEqual('dup#%d~sha:%s' % (idx, sha256_utf8('dup')), by_body['BODY-%02d' % idx])
+            self.assertEqual('dup~sha:%s~e%d' % (sha256_utf8('dup'), idx), by_body['BODY-%02d' % idx])
         # A repeated PADDED ID: each holder's variant is hashed over its exact raw value, padding included.
         pad_indices = [idx for idx, raw in enumerate(corpus) if raw == ' pad ']
         self.assertEqual(2, len(pad_indices))
         for idx in pad_indices:
-            self.assertEqual('pad#%d~sha:%s' % (idx, sha256_utf8(' pad ')), by_body['BODY-%02d' % idx])
+            self.assertEqual('pad~sha:%s~e%d' % (sha256_utf8(' pad '), idx), by_body['BODY-%02d' % idx])
         # The verbatim range still refuses `~sha:` (rc-529r4 D1 a), whether or not N1 would disambiguate
         # a collision: a stored digest form is hashed again, never emitted as spelled.
         crafted = 'padded~sha:' + sha256_utf8('padded')
         self.assertNotIn(crafted, ids)
         self.assertEqual(
-            'padded~' + sha256_utf8('padded') + '~sha:' + sha256_utf8(crafted),
+            'padded~' + sha256_utf8('padded') + '~sha:' + sha256_utf8(crafted) + '~e%d' % corpus.index(crafted),
             by_body['BODY-%02d' % corpus.index(crafted)],
         )
 
@@ -2556,7 +2570,7 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         self.assertEqual(44, len(read_before))
         self.assertEqual(44, len({eid for eid, _b in read_before}))
         self.assertNotIn('dup', [eid for eid, _b in read_before])
-        late_variant = 'dup#%d~sha:%s' % (late_seq, sha256_utf8('dup'))
+        late_variant = 'dup~sha:%s~e%d' % (sha256_utf8('dup'), late_seq)
         self.assertEqual((late_variant, 'LATE-DUP'), next(p for p in read_before if p[1] == 'LATE-DUP'))
 
         # A trim driven from another task evicts the oldest 31 events: the task-created event,
@@ -2582,11 +2596,12 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
             if got.status == 200:
                 self.assertEqual(body, got.data['entry']['body'],
                                  'a previously read ID (%r) now names a different entry' % eid[:50])
-        # The surviving holder is now the only one, so it takes the base 'dup', which no entry
-        # emitted before; the variant it had before is gone (404), never another entry.
-        self.assertEqual(('dup', 'LATE-DUP'), next(p for p in read_after if p[1] == 'LATE-DUP'))
-        self.assertEqual(404, self._entry(self.admin, late_variant).status)
-        self.assertEqual(('late-unique', 'LATE-UNIQUE'), next(p for p in read_after if p[1] == 'LATE-UNIQUE'))
+        # The surviving holder keeps its Form X ID across the trim, and bare 'dup' stays 404 (c1).
+        import activity as activity_mod
+        self.assertEqual((late_variant, 'LATE-DUP'), next(p for p in read_after if p[1] == 'LATE-DUP'))
+        self.assertEqual(404, self._entry(self.admin, 'dup').status)
+        self.assertEqual((activity_mod.history_entry_id_variant('late-unique', late_seq + 1), 'LATE-UNIQUE'),
+                         next(p for p in read_after if p[1] == 'LATE-UNIQUE'))
 
     def test_r6_inmemory_n2_same_second_detailless_comments_pair_in_order(self):
         # N2 (529r5-n2-same-second-comments): same-actor, same-second, detail-less comment events
@@ -2741,12 +2756,14 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
             resp = self._history(self.admin, qs)
             self.assertEqual(200, resp.status, (qs, resp.data))
             self.assertEqual(emitted_ids, [i['entry_id'] for i in resp.data['items']])
-        # Direct normalize_history_entry_id check on lone surrogates.
+        # Direct normalize_history_entry_id check on lone surrogates; explicit events emit Form X.
         direct_ids = [activity_mod.normalize_history_entry_id(raw_eid) for raw_eid, _b in raws]
-        self.assertEqual(emitted_ids, direct_ids)
-        for item, (raw_eid, _body) in zip(items, raws):
-            self.assertEqual('~sha:' + hashlib.sha256(raw_eid.encode('utf-8', 'surrogatepass')).hexdigest(),
-                             item['entry_id'][-69:])
+        expected_variants = [activity_mod.history_entry_id_variant(raw_eid, idx) for idx, (raw_eid, _b) in enumerate(raws)]
+        self.assertEqual(expected_variants, emitted_ids)
+        for idx, (direct_eid, item, (raw_eid, _body)) in enumerate(zip(direct_ids, items, raws)):
+            digest = hashlib.sha256(raw_eid.encode('utf-8', 'surrogatepass')).hexdigest()
+            self.assertEqual('~sha:' + digest, direct_eid[-69:])
+            self.assertTrue(item['entry_id'].endswith('~sha:%s~e%d' % (digest, idx)), item['entry_id'])
         # The canonical producer (activity.build_entries) bounds an overlong comment ID that holds a
         # lone surrogate the same way: hashed, and encodable.
         row = {'id': 'trial-task', 'title': 'T', 'comments': [
@@ -2796,9 +2813,9 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         whole = self._history(self.admin, {'whole': 'true', 'limit': 20})
         self.assertEqual(200, whole.status, whole.data)
         self.assertEqual(len(padded_cases), len(whole.data['items']))
-        for item, (raw_eid, exp_body) in zip(whole.data['items'], padded_cases):
+        for idx, (item, (raw_eid, exp_body)) in enumerate(zip(whole.data['items'], padded_cases)):
             eid = item['entry_id']
-            self.assertTrue(eid.endswith('~sha:' + sha256_utf8(raw_eid)), (raw_eid, eid))
+            self.assertTrue(eid.endswith('~sha:%s~e%d' % (sha256_utf8(raw_eid), idx)), (raw_eid, eid))
             got = self._entry(self.admin, eid)
             self.assertEqual((200, exp_body), (got.status, got.data.get('entry', {}).get('body')))
 
@@ -2832,9 +2849,10 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
             {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
              'time': '2026-01-01T00:00:04Z', 'entry_id': 'frag-ok-control', 'detail': 'still-here'},
         ]
+        import activity as activity_mod
         page = self._history(self.admin, {'whole': 'true', 'limit': 20})
         self.assertEqual(200, page.status, page.data)
-        self.assertEqual([('frag-ok-control', 'still-here')],
+        self.assertEqual([(activity_mod.history_entry_id_variant('frag-ok-control', 7), 'still-here')],
                          [(i['entry_id'], i['body']) for i in page.data['items']])
         for dropped in ('frag-3a', 'frag-3b', '%s-e3' % self.task, '%s-e5' % self.task):
             self.assertEqual(404, self._entry(self.admin, dropped).status, dropped)
