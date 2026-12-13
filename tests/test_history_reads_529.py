@@ -1323,6 +1323,149 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
             self.assertIn("e.get('entry_id') != history_comment_entry_id(task, cid)", source)
             self.assertNotIn("!= f'{task}-c{cid}'", source)
 
+    def test_r7_canonical_c2_c3_optin_normalized_ids_and_no_lookup_strip_aliasing(self):
+        # c2 + c3 + GO conditions 2 & 3:
+        # - Default canonical /history keeps N3 raw spellings for <=512 IDs.
+        # - Opt-in canonical /history (whole=true, order=, since=) and /history/entry normalize
+        #   every entry ID through normalize_history_entry_id (whitespace, NUL, ~sha:, lone
+        #   surrogates short or overlong, >512).
+        # - Lookup /history/entry does NOT strip entry_id (trailing space -> 404, blank/NUL -> 400).
+        # - Explicit whole=false alone (no order/since) stays on the default endpoint path (no new
+        #   protocol flag) and lookup fails closed (404/400) for odd IDs rather than aliasing.
+        import activity as activity_mod
+        import briefing as briefing_mod
+
+        # (E3a) Padded twin '7' vs '7 ', plus blank/NUL/trailing-space lookup guards.
+        alex, project, t1 = self._project_and_task('r7 c2 padded twin')
+        _seed_canonical_task(self.canonical_root, t1, [
+            {'id': '7', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'BODY-SEVEN'},
+            {'id': '7 ', 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'BODY-SEVEN-PADDED'},
+        ])
+        raw_seven = '%s-c7' % t1
+        raw_padded = '%s-c7 ' % t1
+        norm_padded = activity_mod.normalize_history_entry_id(raw_padded)
+        self.assertIn('~sha:', norm_padded)
+
+        default_p = self._history(alex, project, t1, {'limit': 20})
+        self.assertEqual(200, default_p.status, default_p.data)
+        self.assertEqual([raw_seven, raw_padded], [i['entry_id'] for i in default_p.data['items']])
+
+        for params, exp_ids in (
+            ({'whole': 'true', 'limit': 20}, [raw_seven, norm_padded]),
+            ({'order': 'oldest', 'limit': 20}, [raw_seven, norm_padded]),
+            ({'order': 'newest', 'limit': 20}, [norm_padded, raw_seven]),
+            ({'since': '2020-01-01T00:00:00Z', 'limit': 20}, [raw_seven, norm_padded]),
+        ):
+            with self.subTest(case='e3a', params=params):
+                r = self._history(alex, project, t1, params)
+                self.assertEqual(200, r.status, r.data)
+                self.assertEqual(exp_ids, [i['entry_id'] for i in r.data['items']])
+
+        for eid, exp_body in ((raw_seven, 'BODY-SEVEN'), (norm_padded, 'BODY-SEVEN-PADDED')):
+            got = self._entry(alex, project, t1, eid)
+            self.assertEqual((200, exp_body), (got.status, (got.data or {}).get('entry', {}).get('body')))
+        # Lookup never strips: raw trailing space must answer 404, never 200 BODY-SEVEN.
+        self.assertEqual(404, self._entry(alex, project, t1, raw_padded).status)
+        self.assertEqual(400, self._entry(alex, project, t1, '').status)
+        self.assertEqual(400, self._entry(alex, project, t1, '   ').status)
+        self.assertEqual(400, self._entry(alex, project, t1, '%s-ca\x00b' % t1).status)
+
+        # Explicit whole=false alone keeps N3 default spelling (no new endpoint flag); lookup of
+        # the raw padded spelling fails closed with 404 (never returns BODY-SEVEN).
+        wf = self._history(alex, project, t1, {'whole': 'false', 'limit': 20})
+        self.assertEqual(200, wf.status, wf.data)
+        self.assertEqual([raw_seven, raw_padded], [i['entry_id'] for i in wf.data['items']])
+        self.assertEqual(404, self._entry(alex, project, t1, wf.data['items'][1]['entry_id']).status)
+
+        # (E2b) NUL comment ID.
+        t2 = self.create_task(alex, project, 'r7 c2 nul id', key='r7-c2-nul').data['id']
+        _seed_canonical_task(self.canonical_root, t2, [
+            {'id': 'a\x00b', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'BODY-NUL'},
+        ])
+        raw_nul = '%s-ca\x00b' % t2
+        norm_nul = activity_mod.normalize_history_entry_id(raw_nul)
+        self.assertNotIn('\x00', norm_nul)
+        self.assertIn('~sha:', norm_nul)
+        self.assertEqual([raw_nul], [i['entry_id'] for i in self._history(alex, project, t2, {'limit': 20}).data['items']])
+        for params in (
+            {'whole': 'true', 'limit': 20},
+            {'order': 'oldest', 'limit': 20},
+            {'order': 'newest', 'limit': 20},
+            {'since': '2020-01-01T00:00:00Z', 'limit': 20},
+        ):
+            r = self._history(alex, project, t2, params)
+            self.assertEqual(200, r.status, (params, r.data))
+            self.assertEqual([norm_nul], [i['entry_id'] for i in r.data['items']])
+        got_nul = self._entry(alex, project, t2, norm_nul)
+        self.assertEqual((200, 'BODY-NUL'), (got_nul.status, (got_nul.data or {}).get('entry', {}).get('body')))
+        wf_nul = self._history(alex, project, t2, {'whole': 'false', 'limit': 20})
+        self.assertEqual(200, wf_nul.status, wf_nul.data)
+        self.assertEqual([raw_nul], [i['entry_id'] for i in wf_nul.data['items']])
+        self.assertEqual(400, self._entry(alex, project, t2, raw_nul).status)
+
+        # (E2c/E3c) Overlong comment ID + short twin spelled like its hashed form -> 200 on all opt-in reads.
+        t3 = self.create_task(alex, project, 'r7 c2 crafted twin', key='r7-c2-crafted').data['id']
+        head3 = t3 + '-c'
+        long_cid = 'L' * 600
+        long_hashed = activity_mod.normalize_history_entry_id(head3 + long_cid)
+        crafted_cid = long_hashed[len(head3):]
+        self.assertLessEqual(len(head3 + crafted_cid), briefing_mod.HISTORY_ENTRY_ID_MAX)
+        _seed_canonical_task(self.canonical_root, t3, [
+            {'id': long_cid, 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'BODY-OVERLONG'},
+            {'id': crafted_cid, 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'BODY-TWIN'},
+        ])
+        exp_crafted_id = activity_mod.normalize_history_entry_id(head3 + crafted_cid)
+        self.assertNotEqual(long_hashed, exp_crafted_id)
+        for params, exp_order in (
+            ({'whole': 'true', 'limit': 20}, [long_hashed, exp_crafted_id]),
+            ({'order': 'oldest', 'limit': 20}, [long_hashed, exp_crafted_id]),
+            ({'order': 'newest', 'limit': 20}, [exp_crafted_id, long_hashed]),
+            ({'since': '2020-01-01T00:00:00Z', 'limit': 20}, [long_hashed, exp_crafted_id]),
+        ):
+            with self.subTest(case='e3c', params=params):
+                r = self._history(alex, project, t3, params)
+                self.assertEqual(200, r.status, r.data)
+                self.assertEqual(exp_order, [i['entry_id'] for i in r.data['items']])
+        # Paged walk over the normalized snapshot succeeds cleanly.
+        p1 = self._history(alex, project, t3, {'whole': 'true', 'limit': 1})
+        self.assertEqual(200, p1.status, p1.data)
+        self.assertIsNotNone(p1.data.get('next_cursor'))
+        p2 = self._history(alex, project, t3, {'whole': 'true', 'limit': 1, 'cursor': p1.data['next_cursor']})
+        self.assertEqual(200, p2.status, p2.data)
+        self.assertEqual([long_hashed, exp_crafted_id],
+                         [p1.data['items'][0]['entry_id'], p2.data['items'][0]['entry_id']])
+        for eid, exp_body in ((long_hashed, 'BODY-OVERLONG'), (exp_crafted_id, 'BODY-TWIN')):
+            got = self._entry(alex, project, t3, eid)
+            self.assertEqual((200, exp_body), (got.status, (got.data or {}).get('entry', {}).get('body')))
+
+        # (E2d/E3d, c3) Short canonical lone-surrogate comment IDs (high U+D800 and low U+DC00).
+        t4 = self.create_task(alex, project, 'r7 c3 short surrogate', key='r7-c3-surr').data['id']
+        _seed_canonical_task(self.canonical_root, t4, [
+            {'id': 'a\ud800', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'BODY-SURR-HI'},
+            {'id': 'a\udc00', 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'BODY-SURR-LO'},
+        ])
+        exp_hi = activity_mod.normalize_history_entry_id('%s-ca\ud800' % t4)
+        exp_lo = activity_mod.normalize_history_entry_id('%s-ca\udc00' % t4)
+        self.assertNotEqual(exp_hi, exp_lo)
+        for params, exp_order in (
+            ({'whole': 'true', 'limit': 20}, [exp_hi, exp_lo]),
+            ({'order': 'oldest', 'limit': 20}, [exp_hi, exp_lo]),
+            ({'order': 'newest', 'limit': 20}, [exp_lo, exp_hi]),
+            ({'since': '2020-01-01T00:00:00Z', 'limit': 20}, [exp_hi, exp_lo]),
+        ):
+            with self.subTest(case='e3d', params=params):
+                r = self._history(alex, project, t4, params)
+                self.assertEqual(200, r.status, r.data)
+                got_ids = [i['entry_id'] for i in r.data['items']]
+                self.assertEqual(exp_order, got_ids)
+                for eid in got_ids:
+                    self.assertIn('~sha:', eid)
+                    self.assertFalse(any('\ud800' <= ch <= '\udfff' for ch in eid))
+                    eid.encode('utf-8')
+        for eid, exp_body in ((exp_hi, 'BODY-SURR-HI'), (exp_lo, 'BODY-SURR-LO')):
+            got = self._entry(alex, project, t4, eid)
+            self.assertEqual((200, exp_body), (got.status, (got.data or {}).get('entry', {}).get('body')))
+
 
 class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
     """InMemoryBackend: ordering, since=, whole=, entry IDs, trim safety, and wait markers."""
@@ -2733,6 +2876,511 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
             resp = self._history(self.admin, qs)
             self.assertEqual(200, resp.status, (qs, resp.data))
             self.assertEqual([e[0] for e in emitted], [i['entry_id'] for i in resp.data['items']])
+
+    # -- r7 fail-first pins & F2 mutant pins (InMemoryBackend) ---------------
+    def test_r7_inmemory_c1_explicit_id_lifetime_and_trim_ownership(self):
+        # c1 + GO conditions 1 & 3:
+        # - Every stored explicit entry_id emits Form X: <prefix>~sha:<64 hex>~e<seq> (no '#',
+        #   RFC 3986 unreserved '~e<seq>'), bound to persisted global seq0 = events_trimmed + idx0.
+        # - Lifetime across read -> trim -> Store reload -> second trim: evicted holder returns 404,
+        #   surviving holder keeps the EXACT byte-identical ID every time, bare 'ticket-note' is 404.
+        # - W1: three 'dup' holders across real trim keep global ~e<seq> (kills variant_seq_is_list_index).
+        # - Lookup strip removal on in-process: '<task>-c7 ' answers 404 (not 200 '7'); blank/NUL -> 400.
+        import activity as activity_mod
+        import http_auth
+
+        t = self.task
+        other = self.request('POST', '/v1/projects/%s/tasks' % self.project,
+                             {'title': 'r7-trim-filler'}, token=self.admin, key='r7-c1-life-filler').data['id']
+        principal = self.service.authenticate(self.admin)
+
+        def drive_trim(backend_obj, extra_evict):
+            ev_list = backend_obj.state['events']
+            count = max(0, 5000 - len(ev_list)) + extra_evict
+            for _ in range(count):
+                backend_obj._event(self.project, other, 'task-updated', principal)
+
+        # Stage 1: single holder A ('ticket-note') read alone -> Form X, bare 'ticket-note' -> 404.
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['event_comment_ids'] = {}
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+             'entry_id': 'ticket-note', 'detail': 'FIRST-HOLDER'},
+        ]
+        p_alone = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, p_alone.status, p_alone.data)
+        self.assertEqual(1, len(p_alone.data['items']))
+        id_a = p_alone.data['items'][0]['entry_id']
+        exp_a = 'ticket-note~sha:%s~e0' % sha256_utf8('ticket-note')
+        self.assertEqual(exp_a, id_a)
+        self.assertNotIn('#', id_a)
+        self.assertEqual('~e0', quote('~e0'))
+        self.assertEqual(404, self._entry(self.admin, 'ticket-note').status)
+        got_a = self._entry(self.admin, id_a)
+        self.assertEqual((200, 'FIRST-HOLDER'), (got_a.status, (got_a.data or {}).get('entry', {}).get('body')))
+
+        # Add filler events on `other`, then second holder B ('ticket-note') at seq 21.
+        for _ in range(20):
+            self.backend._event(self.project, other, 'task-updated', principal)
+        seq_b = int(self.backend.state.get('events_trimmed') or 0) + len(self.backend.state['events'])
+        self.assertEqual(21, seq_b)
+        self.backend.state['events'].append({
+            'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': t,
+            'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+            'entry_id': 'ticket-note', 'detail': 'SECOND-HOLDER',
+        })
+        p_both = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, p_both.status, p_both.data)
+        exp_b = 'ticket-note~sha:%s~e%d' % (sha256_utf8('ticket-note'), seq_b)
+        self.assertEqual([(exp_a, 'FIRST-HOLDER'), (exp_b, 'SECOND-HOLDER')],
+                         [(i['entry_id'], i['body']) for i in p_both.data['items']])
+        self.assertEqual(404, self._entry(self.admin, 'ticket-note').status)
+
+        # Stage 2: Trim 1 (real 5000-event trim evicting seq 0..4 -> evicts A, keeps B).
+        drive_trim(self.backend, 5)
+        trimmed_1 = int(self.backend.state.get('events_trimmed') or 0)
+        self.assertEqual(5, trimmed_1)
+        self.assertEqual(404, self._entry(self.admin, id_a).status)
+        self.assertEqual(404, self._entry(self.admin, 'ticket-note').status)
+        got_b1 = self._entry(self.admin, exp_b)
+        self.assertEqual((200, 'SECOND-HOLDER'), (got_b1.status, (got_b1.data or {}).get('entry', {}).get('body')))
+        p_after1 = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual([(exp_b, 'SECOND-HOLDER')], [(i['entry_id'], i['body']) for i in p_after1.data['items']])
+
+        # Stage 3: Store reload -> persisted events_trimmed keeps B's ID byte-identical.
+        self.store.save()
+        reloaded = http_service.InProcessBackend(http_auth.Service(
+            http_auth.Store(self.tmp_path / 'state.json'), public_url='https://office.example.invalid'))
+        self.assertEqual(trimmed_1, int(reloaded.state.get('events_trimmed') or 0))
+        rel_items = [(i['entry_id'], i['body'])
+                     for i in reloaded.task_history(self.project, t, 20, 0, whole=True)['items']]
+        self.assertEqual([(exp_b, 'SECOND-HOLDER')], rel_items)
+        self.assertFalse(reloaded.task_history_entry(self.project, t, id_a)['found'])
+        self.assertFalse(reloaded.task_history_entry(self.project, t, 'ticket-note')['found'])
+        rel_b = reloaded.task_history_entry(self.project, t, exp_b)
+        self.assertTrue(rel_b['found'])
+        self.assertEqual('SECOND-HOLDER', rel_b['entry']['body'])
+
+        # Stage 4: Trim 2 on reloaded backend (evicts 10 more events -> events_trimmed=15, B still survives).
+        drive_trim(reloaded, 10)
+        self.assertEqual(15, int(reloaded.state.get('events_trimmed') or 0))
+        rel_items2 = [(i['entry_id'], i['body'])
+                      for i in reloaded.task_history(self.project, t, 20, 0, whole=True)['items']]
+        self.assertEqual([(exp_b, 'SECOND-HOLDER')], rel_items2)
+        self.assertFalse(reloaded.task_history_entry(self.project, t, id_a)['found'])
+        self.assertFalse(reloaded.task_history_entry(self.project, t, 'ticket-note')['found'])
+        rel_b2 = reloaded.task_history_entry(self.project, t, exp_b)
+        self.assertTrue(rel_b2['found'])
+        self.assertEqual('SECOND-HOLDER', rel_b2['entry']['body'])
+
+        # (W1) Three 'dup' holders at seq 2, 5, 8; real trim evicts seq 0..2 -> surviving seq 5 & 8 keep ~e5/~e8.
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['event_comment_ids'] = {}
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:%02dZ' % n, 'project': self.project, 'task': t,
+             'action': 'comment' if n in (2, 5, 8) else 'note', 'user_id': 'u_admin', 'actor': 'admin',
+             **({'entry_id': 'dup', 'detail': 'HOLDER-%d' % n} if n in (2, 5, 8) else {'detail': 'n%d' % n})}
+            for n in range(10)
+        ]
+        w1_before = {i['body']: i['entry_id'] for i in self._history(self.admin, {'whole': 'true', 'limit': 50}).data['items']}
+        dup_d = sha256_utf8('dup')
+        self.assertEqual('dup~sha:%s~e2' % dup_d, w1_before['HOLDER-2'])
+        self.assertEqual('dup~sha:%s~e5' % dup_d, w1_before['HOLDER-5'])
+        self.assertEqual('dup~sha:%s~e8' % dup_d, w1_before['HOLDER-8'])
+        drive_trim(self.backend, 3)
+        self.assertEqual(3, int(self.backend.state.get('events_trimmed') or 0))
+        w1_after = {i['body']: i['entry_id'] for i in self._history(self.admin, {'whole': 'true', 'limit': 50}).data['items']}
+        self.assertNotIn('HOLDER-2', w1_after)
+        self.assertEqual(404, self._entry(self.admin, w1_before['HOLDER-2']).status)
+        self.assertEqual(w1_before['HOLDER-5'], w1_after['HOLDER-5'])
+        self.assertEqual(w1_before['HOLDER-8'], w1_after['HOLDER-8'])
+        self.assertEqual((200, 'HOLDER-5'), (self._entry(self.admin, w1_before['HOLDER-5']).status,
+                                             self._entry(self.admin, w1_before['HOLDER-5']).data['entry']['body']))
+        self.assertEqual((200, 'HOLDER-8'), (self._entry(self.admin, w1_before['HOLDER-8']).status,
+                                             self._entry(self.admin, w1_before['HOLDER-8']).data['entry']['body']))
+
+        # GO Condition 3 on in-process: lookup does NOT strip entry_id ('<task>-c7 ' -> 404, blank/NUL -> 400).
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['event_comment_ids'] = {'0': '7', '1': '7 '}
+        self.backend.state['tasks'][t]['comments'] = [
+            {'id': '7', 'issue_id': t, 'author': 'admin', 'text': 'MEM-SEVEN', 'created_at': '2026-01-01T00:00:01Z'},
+            {'id': '7 ', 'issue_id': t, 'author': 'admin', 'text': 'MEM-SEVEN-PAD', 'created_at': '2026-01-01T00:00:02Z'},
+        ]
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'MEM-SEVEN'},
+            {'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'MEM-SEVEN-PAD'},
+        ]
+        raw_7 = '%s-c7' % t
+        raw_7_sp = '%s-c7 ' % t
+        norm_7_sp = activity_mod.normalize_history_entry_id(raw_7_sp)
+        self.assertEqual([raw_7, norm_7_sp],
+                         [i['entry_id'] for i in self._history(self.admin, {'whole': 'true', 'limit': 20}).data['items']])
+        self.assertEqual((200, 'MEM-SEVEN'), (self._entry(self.admin, raw_7).status,
+                                              self._entry(self.admin, raw_7).data['entry']['body']))
+        self.assertEqual((200, 'MEM-SEVEN-PAD'), (self._entry(self.admin, norm_7_sp).status,
+                                                  self._entry(self.admin, norm_7_sp).data['entry']['body']))
+        self.assertEqual(404, self._entry(self.admin, raw_7_sp).status)
+        self.assertEqual(400, self._entry(self.admin, '').status)
+        self.assertEqual(400, self._entry(self.admin, '   ').status)
+        self.assertEqual(400, self._entry(self.admin, '%s-ca\x00b' % t).status)
+
+    def test_r7_inmemory_c1_crafted_prefix_and_lookalike_across_real_trim(self):
+        # c1: Form H (<prefix>~sha:<64 hex>) and Form X (<prefix>~sha:<64 hex>~e<seq>) are disjoint
+        # for EVERY crafted prefix (B1 overlong 513, B2 leading-space 444, B3 / trim_reassigns_fallback
+        # mapped overlong comment + explicit look-alike, plus '~sha:sha:' / '~sh\ud800a:' sanitization).
+        import activity as activity_mod
+        import http_auth
+
+        t = self.task
+        other = self.request('POST', '/v1/projects/%s/tasks' % self.project,
+                             {'title': 'r7-crafted-filler'}, token=self.admin, key='r7-c1-craft-filler').data['id']
+        principal = self.service.authenticate(self.admin)
+        cut = 512 - len('~sha:') - 64
+
+        def drive_trim(extra_evict):
+            ev_list = self.backend.state['events']
+            for _ in range(max(0, 5000 - len(ev_list)) + extra_evict):
+                self.backend._event(self.project, other, 'task-updated', principal)
+
+        # (B1 & B2) Crafted overlong (513) and padded (444) IDs ending in '#0' or '~e0' at the cut.
+        for label, raw in (
+            ('B1-hash', 'a' * (cut - 2) + '#0' + 'z' * 70),
+            ('B1-tilde', 'a' * (cut - 3) + '~e0' + 'z' * 70),
+            ('B2-hash', ' ' + 'a' * (cut - 2) + '#0'),
+            ('B2-tilde', ' ' + 'a' * (cut - 3) + '~e0'),
+        ):
+            with self.subTest(case=label):
+                self.backend.state['events_trimmed'] = 0
+                self.backend.state['event_comment_ids'] = {}
+                self.backend.state['events'][:] = [
+                    {'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': t,
+                     'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+                     'entry_id': raw, 'detail': 'HOLDER-A'},
+                    {'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': t,
+                     'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+                     'entry_id': raw, 'detail': 'HOLDER-B'},
+                ]
+                form_h = activity_mod.normalize_history_entry_id(raw)
+                before = {i['body']: i['entry_id']
+                          for i in self._history(self.admin, {'whole': 'true', 'limit': 20}).data['items']}
+                id_a, id_b = before['HOLDER-A'], before['HOLDER-B']
+                self.assertNotEqual(form_h, id_a)
+                self.assertNotEqual(form_h, id_b)
+                self.assertNotEqual(id_a, id_b)
+                self.assertTrue(id_a.endswith('~sha:%s~e0' % sha256_utf8(raw)), id_a)
+                self.assertTrue(id_b.endswith('~sha:%s~e1' % sha256_utf8(raw)), id_b)
+                self.assertEqual(1, id_a.count('~sha:'))
+                self.assertEqual(1, id_b.count('~sha:'))
+                self.assertLessEqual(len(id_a), 512)
+                self.assertLessEqual(len(id_b), 512)
+                self.assertEqual(404, self._entry(self.admin, form_h).status)
+
+                # Real trim evicts seq 0 (HOLDER-A); HOLDER-B keeps its exact Form X ID.
+                drive_trim(1)
+                self.assertEqual(404, self._entry(self.admin, id_a).status)
+                self.assertEqual(404, self._entry(self.admin, form_h).status)
+                got_b = self._entry(self.admin, id_b)
+                self.assertEqual((200, 'HOLDER-B'), (got_b.status, (got_b.data or {}).get('entry', {}).get('body')))
+                # Store reload preserves exact IDs.
+                self.store.save()
+                reloaded = http_service.InProcessBackend(http_auth.Service(
+                    http_auth.Store(self.tmp_path / 'state.json'), public_url='https://office.example.invalid'))
+                self.assertFalse(reloaded.task_history_entry(self.project, t, id_a)['found'])
+                rb_got = reloaded.task_history_entry(self.project, t, id_b)
+                self.assertTrue(rb_got['found'])
+                self.assertEqual('HOLDER-B', rb_got['entry']['body'])
+
+        # (B3 / test_trim_reassigns_fallback) Mapped overlong comment (Form H) + explicit look-alike (Form X).
+        head = t + '-c'
+        for mark in ('#1', '~e1'):
+            with self.subTest(case='B3-' + mark):
+                cid = 'm' * (cut - len(head) - len(mark)) + mark + 'k' * 70
+                raw_lookalike = head + cid
+                self.backend.state['events_trimmed'] = 0
+                self.backend.state['event_comment_ids'] = {'0': cid}
+                self.backend.state['tasks'][t]['comments'] = [
+                    {'id': cid, 'issue_id': t, 'author': 'admin', 'text': 'REAL-OVERLONG',
+                     'created_at': '2026-01-01T00:00:01Z'},
+                ]
+                self.backend.state['events'][:] = [
+                    {'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': t,
+                     'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'REAL-OVERLONG'},
+                    {'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': t,
+                     'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+                     'entry_id': raw_lookalike, 'detail': 'EXPLICIT-LOOKALIKE'},
+                ]
+                before = {i['body']: i['entry_id']
+                          for i in self._history(self.admin, {'whole': 'true', 'limit': 20}).data['items']}
+                real_id = before['REAL-OVERLONG']
+                look_id = before['EXPLICIT-LOOKALIKE']
+                self.assertNotEqual(real_id, look_id)
+                self.assertTrue(real_id.endswith('~sha:' + sha256_utf8(raw_lookalike)))
+                self.assertTrue(look_id.endswith('~sha:%s~e1' % sha256_utf8(raw_lookalike)))
+                drive_trim(1)
+                self.assertEqual(404, self._entry(self.admin, real_id).status)
+                got_look = self._entry(self.admin, look_id)
+                self.assertEqual((200, 'EXPLICIT-LOOKALIKE'),
+                                 (got_look.status, (got_look.data or {}).get('entry', {}).get('body')))
+
+        # Prefix '~sha:' sanitization: nested '~sha:sha:' and surrogate-split '~sh\ud800a:' leave '~sha:' count == 1.
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['event_comment_ids'] = {'0': '~sha:sha:', '1': '~sh\ud800a:'}
+        self.backend.state['tasks'][t]['comments'] = [
+            {'id': '~sha:sha:', 'issue_id': t, 'author': 'admin', 'text': 'CM-NESTED', 'created_at': '2026-01-01T00:00:01Z'},
+            {'id': '~sh\ud800a:', 'issue_id': t, 'author': 'admin', 'text': 'CM-SURR-SPLIT', 'created_at': '2026-01-01T00:00:02Z'},
+        ]
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'CM-NESTED'},
+            {'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'CM-SURR-SPLIT'},
+            {'time': '2026-01-01T00:00:03Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'entry_id': '~sha:sha:', 'detail': 'EX-NESTED'},
+            {'time': '2026-01-01T00:00:04Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'entry_id': '~sh\ud800a:', 'detail': 'EX-SURR-SPLIT'},
+        ]
+        san_page = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, san_page.status, san_page.data)
+        self.assertEqual(4, len(san_page.data['items']))
+        for item in san_page.data['items']:
+            eid = item['entry_id']
+            self.assertEqual(1, eid.count('~sha:'), eid)
+            self.assertFalse(any('\ud800' <= ch <= '\udfff' for ch in eid), eid)
+            got = self._entry(self.admin, eid)
+            self.assertEqual((200, item['body']), (got.status, (got.data or {}).get('entry', {}).get('body')))
+
+    def test_r7_pin_f2_n2_exact_claims_three_same_second_comments(self):
+        # F2(c) mutant pin: kills all 8 N2 exact-claim bookkeeping mutants (W3 and W7) by assertion FAIL:
+        # f_n2_source_index_not_deleted, f_n2_claims_take_mapped_comments, f_n2_claims_reuse_one_comment,
+        # f_n2_claims_no_break, f_n2_mapped_events_claim_too, f_n2_explicit_id_events_claim_too,
+        # f_n2_claim_ignores_time, f_n2_claim_ignores_author.
+        t = self.task
+        at = '2026-01-01T00:00:10Z'
+        later = '2026-01-01T00:00:20Z'
+        res = 'Kind: reference-entry-v1\n{"key":"r7.w7.secret"}'
+
+        def ev(sec, **kw):
+            row = {'time': '2026-01-01T00:00:%02dZ' % sec, 'project': self.project, 'task': t,
+                   'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin'}
+            row.update(kw)
+            return row
+
+        def run_case(comments, events, cid_map=None):
+            self.backend.state['events_trimmed'] = 0
+            self.backend.state['event_comment_ids'] = dict(cid_map or {})
+            self.backend.state['tasks'][t]['comments'] = list(comments)
+            self.backend.state['events'][:] = list(events)
+            resp = self._history(self.admin, {'whole': 'true', 'limit': 20})
+            self.assertEqual(200, resp.status, resp.data)
+            return sorted((i['entry_id'], i['body']) for i in resp.data['items'])
+
+        # W3 (kills f_n2_source_index_not_deleted): [RECORD-1, 'x', RECORD-2] + [detailless, detailless, detailed 'x'].
+        w3_rows = run_case(
+            [{'id': 'f1', 'issue_id': t, 'author': 'admin', 'text': 'RECORD-1', 'created_at': at},
+             {'id': 'cx', 'issue_id': t, 'author': 'admin', 'text': 'x', 'created_at': at},
+             {'id': 'f2', 'issue_id': t, 'author': 'admin', 'text': 'RECORD-2', 'created_at': at}],
+            [ev(10), ev(10), ev(10, detail='x')],
+        )
+        self.assertEqual(sorted([('%s-cf1' % t, 'RECORD-1'), ('%s-ccx' % t, 'x'), ('%s-cf2' % t, 'RECORD-2')]), w3_rows)
+
+        # W7: time (kills f_n2_claim_ignores_time)
+        with self.subTest(case='time'):
+            rows = run_case(
+                [{'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                 {'id': 'c2', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': later}],
+                [ev(10), ev(20, detail='same')],
+            )
+            self.assertEqual(sorted([('%s-cc1' % t, 'same'), ('%s-cc2' % t, 'same')]), rows)
+
+        # W7: author (kills f_n2_claim_ignores_author)
+        with self.subTest(case='author'):
+            rows = run_case(
+                [{'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                 {'id': 'c2', 'issue_id': t, 'author': 'bob', 'text': 'same', 'created_at': at}],
+                [ev(10), ev(10, detail='same', actor='bob')],
+            )
+            self.assertEqual(sorted([('%s-cc1' % t, 'same'), ('%s-cc2' % t, 'same')]), rows)
+
+        # W7: mapped (kills f_n2_mapped_events_claim_too)
+        with self.subTest(case='mapped'):
+            rows = run_case(
+                [{'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                 {'id': 'c2', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at}],
+                [ev(10, detail='same'), ev(10)],
+                cid_map={'0': 'c1'},
+            )
+            self.assertEqual(sorted([('%s-cc1' % t, 'same'), ('%s-cc2' % t, 'same')]), rows)
+
+        # W7: explicit (kills f_n2_explicit_id_events_claim_too)
+        with self.subTest(case='explicit'):
+            rows = run_case(
+                [{'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at}],
+                [ev(10, detail='same', entry_id='x-1'), ev(10)],
+            )
+            self.assertEqual(2, len(rows), rows)
+            self.assertIn(('%s-cc1' % t, 'same'), rows)
+
+        # W7: two-claims & two-claims-2 (kills f_n2_claims_reuse_one_comment)
+        for label, evs in (
+            ('two-claims', [ev(10, detail='same'), ev(10, detail='same'), ev(10)]),
+            ('two-claims-2', [ev(10, detail='same'), ev(10), ev(10, detail='same')]),
+        ):
+            with self.subTest(case=label):
+                rows = run_case(
+                    [{'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                     {'id': 'c2', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                     {'id': 'f3', 'issue_id': t, 'author': 'admin', 'text': 'RECORD-3', 'created_at': at}],
+                    evs,
+                )
+                self.assertEqual(
+                    sorted([('%s-cc1' % t, 'same'), ('%s-cc2' % t, 'same'), ('%s-cf3' % t, 'RECORD-3')]),
+                    rows,
+                )
+
+        # W7: one-claim (kills f_n2_claims_no_break)
+        with self.subTest(case='one-claim'):
+            rows = run_case(
+                [{'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                 {'id': 'c2', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at}],
+                [ev(10, detail='same'), ev(10)],
+            )
+            self.assertEqual(sorted([('%s-cc1' % t, 'same'), ('%s-cc2' % t, 'same')]), rows)
+
+        # W7: claimed-cid & claimed-cid-2 (kills f_n2_claims_take_mapped_comments)
+        with self.subTest(case='claimed-cid'):
+            rows = run_case(
+                [{'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                 {'id': 'c2', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                 {'id': 'f3', 'issue_id': t, 'author': 'admin', 'text': 'RECORD-3', 'created_at': at}],
+                [ev(10), ev(10, detail='same'), ev(10)],
+                cid_map={'0': 'c1'},
+            )
+            self.assertEqual(
+                sorted([('%s-cc1' % t, 'same'), ('%s-cc2' % t, 'same'), ('%s-cf3' % t, 'RECORD-3')]),
+                rows,
+            )
+        with self.subTest(case='claimed-cid-2'):
+            rows = run_case(
+                [{'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+                 {'id': 'c2', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at}],
+                [ev(10, detail='same'), ev(10), ev(10, detail='same')],
+                cid_map={'0': 'c1'},
+            )
+            self.assertEqual(sorted([('%s-cc1' % t, 'same'), ('%s-cc2' % t, 'same')]), rows)
+
+        # W7: reserved-pair
+        with self.subTest(case='reserved-pair'):
+            rows = run_case(
+                [{'id': 'r1', 'issue_id': t, 'author': 'admin', 'text': res, 'created_at': at},
+                 {'id': 'f2', 'issue_id': t, 'author': 'admin', 'text': 'RECORD-2', 'created_at': at}],
+                [ev(10), ev(10)],
+            )
+            self.assertEqual([('%s-cf2' % t, 'RECORD-2')], rows)
+            self.assertNotIn('r7.w7.secret', json.dumps(rows))
+
+    def test_r7_pin_f2_n2_post_trim_guard_same_second_records(self):
+        # F2(d) mutant pin (W8): kills f_n2_post_trim_guard_removed by assertion FAIL.
+        # After a trim evicts one of two same-second events, the surviving unmapped event must NOT
+        # be mis-paired with the evicted twin's comment ID.
+        t = self.task
+        at = '2026-01-01T00:00:10Z'
+
+        def ev(**kw):
+            row = {'time': at, 'project': self.project, 'task': t,
+                   'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin'}
+            row.update(kw)
+            return row
+
+        # Case 1: two same-second detail-less records.
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['event_comment_ids'] = {}
+        self.backend.state['tasks'][t]['comments'] = [
+            {'id': 'f1', 'issue_id': t, 'author': 'admin', 'text': 'RECORD-1', 'created_at': at},
+            {'id': 'f2', 'issue_id': t, 'author': 'admin', 'text': 'RECORD-2', 'created_at': at},
+        ]
+        self.backend.state['events'][:] = [ev(), ev()]
+        before_dl = [(i['entry_id'], i['body'])
+                     for i in self._history(self.admin, {'whole': 'true', 'limit': 20}).data['items']]
+        self.assertEqual([('%s-cf1' % t, 'RECORD-1'), ('%s-cf2' % t, 'RECORD-2')], before_dl)
+        # Evict event 0 via trim.
+        del self.backend.state['events'][:1]
+        self.backend.state['events_trimmed'] = 1
+        after_dl = [(i['entry_id'], i['body'])
+                    for i in self._history(self.admin, {'whole': 'true', 'limit': 20}).data['items']]
+        self.assertEqual([], after_dl)
+        self.assertEqual(404, self._entry(self.admin, '%s-cf1' % t).status)
+        self.assertEqual(404, self._entry(self.admin, '%s-cf2' % t).status)
+
+        # Case 2: two same-second, same-text detailed comments.
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['event_comment_ids'] = {}
+        self.backend.state['tasks'][t]['comments'] = [
+            {'id': 'c1', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+            {'id': 'c2', 'issue_id': t, 'author': 'admin', 'text': 'same', 'created_at': at},
+        ]
+        self.backend.state['events'][:] = [ev(detail='same'), ev(detail='same')]
+        before_det = [(i['entry_id'], i['body'])
+                      for i in self._history(self.admin, {'whole': 'true', 'limit': 20}).data['items']]
+        self.assertEqual([('%s-cc1' % t, 'same'), ('%s-cc2' % t, 'same')], before_det)
+        del self.backend.state['events'][:1]
+        self.backend.state['events_trimmed'] = 1
+        after_det = [(i['entry_id'], i['body'])
+                     for i in self._history(self.admin, {'whole': 'true', 'limit': 20}).data['items']]
+        self.assertEqual([('%s-e1' % t, 'same')], after_det)
+        self.assertEqual(404, self._entry(self.admin, '%s-cc1' % t).status)
+
+    def test_r7_pin_f2_n6_low_surrogates_and_prefix_strip(self):
+        # F2(e) mutant pin (W5 & W6): kills f_n6_only_high_surrogates, f_n6_prefix_keeps_low_surrogates,
+        # and f_n6_prefix_strip_after_filter_removed by assertion FAIL (0 ERRORs).
+        import activity as activity_mod
+
+        # W5: low surrogates U+DC00..U+DFFF MUST be hashed and MUST leave no surrogate in output.
+        for raw in ('\udc00', '\udfff', 'a\udc00b'):
+            out = activity_mod.normalize_history_entry_id(raw)
+            self.assertIn('~sha:', out, 'low surrogate %r was not hashed' % (raw,))
+            self.assertFalse(any('\ud800' <= ch <= '\udfff' for ch in out),
+                             'output for %r still holds lone surrogate: %r' % (raw, out))
+            self.assertEqual(out, out.strip(), out)
+            self.assertEqual('~sha:' + hashlib.sha256(raw.encode('utf-8', 'surrogatepass')).hexdigest(), out[-69:])
+
+        # W6: surrogates removed from kept prefix MUST drop low surrogates AND re-strip whitespace.
+        for raw, exp_prefix in (
+            ('ab\udc00cd ', 'abcd'),
+            ('ab \udc00', 'ab'),
+            ('ab \ud800', 'ab'),
+            ('\ud800 ab', 'ab'),
+            (' \udc00 ab', 'ab'),
+        ):
+            out = activity_mod.normalize_history_entry_id(raw)
+            self.assertIn('~sha:', out, raw)
+            self.assertFalse(any('\ud800' <= ch <= '\udfff' for ch in out),
+                             'prefix for %r still holds lone surrogate: %r' % (raw, out))
+            self.assertEqual(out, out.strip(), out)
+            self.assertEqual(exp_prefix, out[:-69], (raw, out))
+            out.encode('utf-8')
+
+        # HTTP opt-in round-trip for low-surrogate explicit IDs.
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+             'entry_id': '\udc00', 'detail': 'LOW-BARE'},
+            {'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+             'entry_id': 'ab \udc00', 'detail': 'LOW-SPACE'},
+        ]
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, whole.status, whole.data)
+        self.assertEqual(2, len(whole.data['items']))
+        for item in whole.data['items']:
+            eid = item['entry_id']
+            self.assertFalse(any('\ud800' <= ch <= '\udfff' for ch in eid))
+            self.assertEqual(eid, eid.strip())
+            got = self._entry(self.admin, eid)
+            self.assertEqual((200, item['body']), (got.status, (got.data or {}).get('entry', {}).get('body')))
 
 
 class OldHttpServerDetection529Tests(unittest.TestCase):
