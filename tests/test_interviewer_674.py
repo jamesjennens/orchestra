@@ -37,6 +37,12 @@ def on_disk(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
+def clocks(service):
+    """The live fixture clocks (rc 01a26f83 R4-02): on this base a missing clock is an expired credential, which
+    holds nothing before the interviewer or mixed-scope check runs."""
+    return {'now': service._expiry_now(), 'raw_now': service._raw_now()}
+
+
 class InterviewerCase(carrier.CarrierCase):
     def interviewer(self, name='carl', label='Asker', **more):
         body = dict({'name': label, 'interviews': True}, **more)
@@ -154,7 +160,14 @@ class FenceTests(InterviewerCase):
         state = self.service.state
         credential = state['credentials'][credential_id]
         issuer = state['users'][credential['user_id']]
-        self.assertEqual(frozenset(), http_authority.credential_capabilities(state, credential, issuer, self.project))
+        self.assertEqual(frozenset(), http_authority.credential_capabilities(state, credential, issuer, self.project,
+                                                                             **clocks(self.service)))
+        # The control: a live credential of an UNFLAGGED agent, with the same scopes and clocks, holds read.
+        _secret, ordinary = self.carrier('olive', 'Worker', scopes=('read', 'tasks'))
+        _secret, plain_id = self.plant(ordinary, ['read', 'tasks'])
+        plain = state['credentials'][plain_id]
+        self.assertIn(http_authority.CAP_READ, http_authority.credential_capabilities(
+            state, plain, state['users'][plain['user_id']], self.project, **clocks(self.service)))
 
     def test_an_ordinary_credential_of_a_flagged_agent_passes_no_protected_route(self):
         agent_id = self.made()
@@ -193,7 +206,12 @@ class FenceTests(InterviewerCase):
         state = self.service.state
         credential = state['credentials'][credential_id]
         self.assertEqual(frozenset(), http_authority.credential_capabilities(
-            state, credential, state['users'][credential['user_id']], self.project))
+            state, credential, state['users'][credential['user_id']], self.project, **clocks(self.service)))
+        # The control: the same agent's live rooms-only credential, with the same clocks, holds rooms.post.
+        _secret3, rooms_id = self.plant(agent_id, ['rooms'])
+        rooms = state['credentials'][rooms_id]
+        self.assertIn(http_authority.CAP_ROOMS_POST, http_authority.credential_capabilities(
+            state, rooms, state['users'][rooms['user_id']], self.project, **clocks(self.service)))
 
     def test_the_rooms_and_interview_route_sets_never_overlap(self):
         routes = http_service.FENCED_ROUTES_BY_SCOPE
