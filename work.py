@@ -2089,15 +2089,21 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
         # an owner's worker credential, whose actor reads as the owner's, voids by nobody's
         # standing.
         import time
-        write_set={name for name in (operators or ()) if isinstance(name,str) and name}
-        judged, _raw = authority_clock if authority_clock is not None else (None, None)
-        at = judged if judged is not None else time.time()
-        if isinstance(coordinate_standing, dict) and coordinate_standing.get('holder'):
-            write_set.add(coordinate_standing['holder'])
-            authority = agent_scores.void_authority(
-                coordinate_standing.get('kind'), coordinate_standing['holder'],
-                credential_id=coordinate_standing.get('credential_id'), project=path.name, at=at)
+        _judged, raw = authority_clock if authority_clock is not None else (None, None)
+        at = raw if raw is not None else time.time()
+        if isinstance(coordinate_standing, dict):
+            write_set = set()
+            if coordinate_standing.get('holder'):
+                kind = coordinate_standing.get('kind')
+                if kind != 'agent-self':
+                    write_set.add(coordinate_standing['holder'])
+                authority = agent_scores.void_authority(
+                    kind, coordinate_standing['holder'],
+                    credential_id=coordinate_standing.get('credential_id'), project=path.name, at=at)
+            else:
+                authority = None
         else:
+            write_set = {name for name in (operators or ()) if isinstance(name, str) and name}
             authority = agent_scores.operator_authority(actor, operators, path.name, at=at)
         return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=write_set,
                                          authority=authority)

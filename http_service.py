@@ -3459,22 +3459,31 @@ class InProcessBackend:
             # reads ``usr_.../label`` as the account). What the fold honours at read is the
             # evidence, fixed here: no later grant, role or key moves it.
             authority = None
+            coordinators = set()
             try:
                 self.service.check_authority(principal, project_id, CAP_COORDINATE)
                 if principal.via == 'session':
                     authority = agent_scores.void_authority(
                         'role', principal.user_id, project=project_id, at=self.service._now())
+                    coordinators = {authority['holder']}
                 elif principal.agent_id:
                     authority = agent_scores.void_authority(
                         'agent-grant', principal.agent_id, credential_id=principal.credential_id,
                         project=project_id, at=self.service._now())
+                    coordinators = {authority['holder']}
             except (HttpError, ValueError):
-                pass
+                if principal.agent_id and principal.credential_id:
+                    try:
+                        authority = agent_scores.void_authority(
+                            'agent-self', principal.agent_id, credential_id=principal.credential_id,
+                            project=project_id, at=self.service._now())
+                    except ValueError:
+                        authority = None
             return self._run_score_comment_write(
                 principal, project_id, task, actor,
                 lambda rows, run: agent_scores.execute_void(
                     rows, task['id'], actor, body, run,
-                    coordinators={authority['holder']} if authority else set(), authority=authority))
+                    coordinators=coordinators, authority=authority))
         body.setdefault('operation', agent_scores.ASSESSMENT_OPERATION)
         return self._run_score_comment_write(
             principal, project_id, task, actor,
@@ -5685,6 +5694,7 @@ class EndpointBackend:
         the cold answer, and a configuration that cannot be read is no operator list: the brief
         never fails on a score.
         """
+        import admin
         import agent_scores
         import work
         try:
@@ -5692,7 +5702,7 @@ class EndpointBackend:
         except HttpError:
             return None
         try:
-            operators = admin.operators(self.root)
+            operators = admin.operators(Path(self.root))
         except Exception:
             operators = ()
         with self.service.store.lock:
@@ -15715,9 +15725,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             return out
         read_scope, read_basis, _role = self._lanes_scope(principal, pid)
         own_actors = self.service.agent_own_actors(principal, pid) if read_scope == 'own' else None
-        report = self.backend.scores_read(
-            pid, principal, self._scores_args(30, 100, 0), self._lanes_actor(principal),
-            read_scope, own_actors=own_actors, full=True)
+        try:
+            report = self.backend.scores_read(
+                pid, principal, self._scores_args(30, 100, 0), self._lanes_actor(principal),
+                read_scope, own_actors=own_actors, full=True)
+        except (agent_scores.ScoresBudgetExceeded, HttpError) as exc:
+            out['items'] = [dict(item, score_summary=None) for item in items]
+            out['scores_unavailable'] = (
+                'budget_exceeded' if isinstance(exc, agent_scores.ScoresBudgetExceeded)
+                else 'read_failed')
+            return out
         operator_now = (self._lanes_scope(principal, pid, fresh=True, host_only=True)
                         if read_basis == 'operator' else None)
         with self.service.store.lock:
@@ -15730,7 +15747,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 scope = 'own'
             if scope == 'own':
                 report = agent_scores.rescope_report_own(report, self._own_actors_locked(principal, pid))
-        out['items'] = [dict(item, score_summary=agent_scores.compact_lane_summary(report, item.get('actor')))
+        summary_index = agent_scores.index_lane_summaries(report)
+        out['items'] = [dict(item, score_summary=agent_scores.compact_lane_summary(report, item.get('actor'),
+                                                                                    index=summary_index))
                         for item in items]
         return out
 
@@ -18364,9 +18383,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         read_actor = self._lanes_actor(ctx.principal)
         read_scope, read_basis, _role = self._lanes_scope(ctx.principal, pid)
         read_own = (self.service.agent_own_actors(ctx.principal, pid) if read_scope == 'own' else ())
+        pre_own = (briefing._own_score_keys(read_actor, read_own) if read_scope == 'own' else None)
         snapshot = None
         if hasattr(self.backend, 'warm_scores_read') and any(
-                briefing.lane_scoreable(target, read_scope, set(read_own) | {read_actor})
+                briefing.lane_scoreable(target, read_scope, pre_own)
                 for target in (assignee, reviewer)):
             snapshot = self.backend.warm_scores_read(pid, days=30)
             # An operator basis is the host's, kept by the backend for a while: ask the host again
@@ -18383,15 +18403,19 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if read_scope == 'own' and score_scope == 'all':
                     # Seen under 'own' before the read: the answer cannot be wider than that.
                     score_scope = 'own'
-                own_actors = (self._own_actors_locked(ctx.principal, pid)
-                              if score_scope == 'own' else None)
+                if score_scope == 'own':
+                    post_own = briefing._own_score_keys(read_actor, self._own_actors_locked(ctx.principal, pid))
+                    own_actors = sorted(pre_own & post_own) if pre_own is not None else sorted(post_own)
+                else:
+                    own_actors = None
         else:
-            score_scope, own_actors = read_scope, read_own
+            score_scope, own_actors = read_scope, (sorted(pre_own) if pre_own is not None else None)
+        brief['generated_at'] = now_iso(self.service._now())
         briefing.attach_brief_scores(brief, warm_scores=snapshot, scope=score_scope,
-                                     actor=read_actor, own_actors=own_actors,
+                                     actor=read_actor if own_actors is None else None,
+                                     own_actors=own_actors,
                                      assignee=assignee, reviewer=reviewer,
                                      size_cap=briefing.BRIEF_SCORE_SIZE_CAP, render=False)
-        brief['generated_at'] = now_iso(self.service._now())
         return 200, brief
 
     #: The fields of a checkpoint that may be left out over HTTP, with what is sent for them.

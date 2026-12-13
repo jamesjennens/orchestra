@@ -1806,7 +1806,7 @@ def brief_reviewer(named_requests, requests):
 
 
 def attach_brief_scores(result, *, warm_scores=None, scope='own', actor=None, own_actors=None,
-                        assignee=None, reviewer=None, size_cap=BRIEF_SCORE_SIZE_CAP, full=False,
+                        assignee=None, reviewer=None, size_cap=None, full=False,
                         render=True):
     """Attach optional compact ``assignee_score`` (and ``reviewer_score``) blocks from a warm snapshot.
 
@@ -1824,6 +1824,8 @@ def attach_brief_scores(result, *, warm_scores=None, scope='own', actor=None, ow
     """
     if not isinstance(result, dict):
         return result
+    if size_cap is None:
+        size_cap = BRIEF_SCORE_SIZE_CAP
     import agent_scores
     own_set = _own_score_keys(actor, own_actors)
 
@@ -1833,9 +1835,13 @@ def attach_brief_scores(result, *, warm_scores=None, scope='own', actor=None, ow
     def fits(candidate):
         if full:
             return True
-        if len(json.dumps(candidate, ensure_ascii=False).encode('utf-8')) >= size_cap:
-            return False
-        return not render or len(format_brief(candidate).encode('utf-8')) < size_cap
+        if render:
+            encoded = (json.dumps(candidate, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+            if len(encoded) >= size_cap:
+                return False
+            return len(format_brief(candidate).encode('utf-8')) < size_cap
+        encoded = (json.dumps(candidate, ensure_ascii=False) + '\n').encode('utf-8')
+        return len(encoded) < size_cap
 
     assignee_allowed = allowed(assignee)
     reviewer_allowed = (allowed(reviewer)
@@ -1899,7 +1905,8 @@ def lane_scoreable(target, scope, own_actors=None):
         return False
     if scope == 'all':
         return True
-    return scope == 'own' and review_workflow.author_key(target) in set(own_actors or ())
+    normalized = {review_workflow.author_key(n) for n in (own_actors or ()) if isinstance(n, str) and n}
+    return scope == 'own' and review_workflow.author_key(target) in normalized
 
 def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifiers=None,actor=None,full=False,
           independent_approval=False,owners=None,provenance_writes=True,identity_names=None,
@@ -3501,7 +3508,7 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
 def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
             standards_same_party_pair=None,standards_active_person=None,score_scope=None,
-            score_context=None):
+            score_context=None,score_own_actors=None):
     """Endpoint holds project coordination lock. History caches are disposable.
 
     ``score_scope`` is the lanes scope the transport decided for this caller (``'all'`` or
@@ -3634,7 +3641,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          standards_same_party_pair=standards_same_party_pair,
                          standards_active_person=standards_active_person,
                          include_standards=not a.no_standards,
-                         warm_scores=warm_scores,score_scope=score_scope)
+                         warm_scores=warm_scores,score_scope=score_scope,score_own_actors=score_own_actors)
             return json.dumps(result,ensure_ascii=False,indent=2)+'\n' if a.json else format_brief(result)
         data=snapshot(rows,project,a.task);digest=content_hash(data);cache.mkdir(exist_ok=True)
         file=cache/(digest+'.json')

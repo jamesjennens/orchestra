@@ -294,8 +294,8 @@ class CompromiseListingTests(unittest.TestCase):
         # Made before the stated compromise time: the key was sound then, nothing to review.
         self.assertEqual([], self.listing(self.rows(compromised - timedelta(minutes=1)),
                                           authority_state=registry(compromised)))
-        # The very moment of the compromise counts as after it: a void made then is listed.
-        self.assertEqual(1, len(self.listing(self.rows(compromised), authority_state=registry(compromised))))
+        # Strictly after: a void at the exact compromise moment is NOT listed (s2r5-m4).
+        self.assertEqual(0, len(self.listing(self.rows(compromised), authority_state=registry(compromised))))
         # Revoked, but not as compromised; compromised at an unreadable time; another credential's
         # compromise; a void made under another credential: nothing is listed.
         for state in (registry(), registry('not a time'), registry(compromised, credential='cred-other')):

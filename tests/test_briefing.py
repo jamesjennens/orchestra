@@ -1726,16 +1726,16 @@ class BriefScoresTests(unittest.TestCase):
         data = self._task_with_open_request()
         warm = self._warm_report()
         base = b.brief(data, PROJECT, TASK)
-        base_json = len(json.dumps(base, ensure_ascii=False).encode())
-        # Tight cap that fits base + one score block (~170 B) but not both (~340 B):
+        base_json = len((json.dumps(base, ensure_ascii=False, indent=2) + '\n').encode())
+        # Tight cap that fits base + one score block (~300 B indented) but not both (~600 B):
         # reviewer_score is dropped first and assignee_score is kept.
         one_fits = dict(base)
         b.attach_brief_scores(one_fits, warm_scores=warm, scope='all',
                               assignee='alice/session', reviewer='bob/reviewer',
-                              size_cap=base_json + 260)
+                              size_cap=base_json + 420)
         self.assertIn('assignee_score', one_fits)
         self.assertNotIn('reviewer_score', one_fits)
-        self.assertLess(len(json.dumps(one_fits, ensure_ascii=False).encode()), base_json + 260)
+        self.assertLess(len((json.dumps(one_fits, ensure_ascii=False, indent=2) + '\n').encode()), base_json + 420)
         # Tighter cap where neither fits: both are dropped cleanly.
         none_fits = dict(base)
         b.attach_brief_scores(none_fits, warm_scores=warm, scope='all',

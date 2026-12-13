@@ -573,7 +573,7 @@ class ScoreWriteR7Pins(ScoreWriteR6Pins):
         # own host clock where it carries none.
         void = self.void_body(self.assess())
         moment = float(int(time.time()))
-        written = self.write('void', void, dict(agent_block(http_authority.CAP_REVIEWS), now=moment + 100), AGENT)
+        written = self.write('void', void, dict(agent_block(http_authority.CAP_REVIEWS), now=moment + 100, raw_now=moment + 100), AGENT)
         self.assertEqual(0, written['returncode'], written)
         record = next(c for row in self.tracker.rows for c in row['comments']
                       if c['id'] == json.loads(written['stdout'])['comment_id'])

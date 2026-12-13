@@ -4458,7 +4458,10 @@ compact `score_summary`: `model`, `rounds_avg`, `tasks_approved`, `honest_claims
 in the window carries `null`. The scores cost one scores read of the project, scoped for
 the caller: read under the scope in force before the read, and cut under the one in force
 after it, never wider, with the caller's standing for the roster asked again before the
-page is fixed. A cursor belongs to its whole query: one
+page is fixed. If the scores read fails or runs out of its work budget, the roster still
+answers `200` with `score_summary: null` on every candidate and `scores_unavailable` set
+(`budget_exceeded` or `read_failed`), so task assignment never breaks when only the score
+decoration is unavailable. A cursor belongs to its whole query: one
 minted with `include_scores=true` is stale (409) without it, and the reverse. The Python
 client is `assignment_roster(project, limit, cursor, include_scores=False)` and the
 command is `assignment-roster PROJECT --with-scores`. The assignment form asks for the
@@ -4487,12 +4490,15 @@ three hold:
    read at most once per brief, and only for a caller who may see some lane; a project
    with no snapshot costs the brief one failed open, and one whose snapshot went stale
    with time alone costs one small file read;
-3. the score keys stay under the brief's 6000-byte ceiling. For `brief TASK` the compact
-   brief, as JSON and as rendered text, stays under it: the score keys are the first thing
-   dropped when adding one would reach it. The HTTP brief is measured on its JSON alone,
-   since it has no rendered form and is not held under the ceiling by itself (a checkpoint
-   alone carries it past); there too the score keys are the first thing dropped. In both,
-   the order is the same: the reviewer's block, then the assignee's, then `score_state`.
+3. the score keys stay under the brief's 6000-byte ceiling, measured on the actual
+   serialized UTF-8 bytes returned on the wire. For `brief TASK` the compact brief stays
+   under 6000 bytes as both indented CLI JSON (`indent=2` plus trailing newline) and
+   rendered text: the score keys are the first thing dropped when adding one would reach
+   it. The HTTP brief is measured on its complete wire JSON envelope (including
+   `generated_at` and the trailing newline), since it has no rendered form and is not held
+   under the ceiling by itself (a checkpoint alone carries it past); there too the score
+   keys are the first thing dropped. In both, the order is the same: the reviewer's block,
+   then the assignee's, then `score_state`.
 
 With a warm snapshot the brief says `score_state: "warm"`; a warm snapshot with no row for
 the lane says the same and carries `assignee_score: null` (the lane has no scored activity
@@ -4540,16 +4546,21 @@ name it sends.
 takes an optional `compromised_at` (text: an ISO-8601 moment that is not in the future; a
 credential already revoked can still take the statement, and a second, different time is a
 conflict, 409). The credential views show `compromised_at`, and a credential that carries one
-is never pruned. A void whose evidence stands through that credential and was made at or after
-the stated time is listed in the scores report (`listed_voids`: the void record, the
-assessment, the task, the credential, the agent, both times and `reversed`) and still counts:
-a compromise alone moves no score. Such a void is reversed only by an explicit, recorded
-operator un-void of the void record (`admin.py void-record PROJECT --actor OPERATOR --file
-PAYLOAD`, a `void-record` payload whose target is the void record's own comment id with
-`target_kind: score-assessment-void`), which the fold honours on a host whose operators
-(`ORCHESTRA_OPERATORS`, or the deployment's operator list) name its author; `reversed` then
-reads `true` and the assessment stands again. Under `scope: own` a caller's listing shows
-only the voids their own lanes made.
+is never pruned. A void whose evidence stands through that credential (whether by coordinator
+grant or as the assessor's own void) and was made strictly after the stated time is listed in
+the scores report (`listed_voids`: the void record, the assessment, the task, the credential,
+the agent, both times and `reversed`) and still counts: a compromise alone moves no score. Such
+a void is reversed only by an explicit, recorded operator un-void of the void record
+(`admin.py void-record PROJECT --actor OPERATOR --file PAYLOAD`, a `void-record` payload whose
+target is the void record's own comment id with `target_kind: score-assessment-void`), which
+the fold honours on a host whose operators (`ORCHESTRA_OPERATORS`, or the deployment's operator
+list) name its author; `reversed` then reads `true` and the assessment stands again. Under
+`scope: own` a caller's listing shows only the voids their own lanes made. Legacy evidence-free
+voids written before this model (Slice 2 / kittrial-5bb.669) continue to fold against live
+coordinator standing for backward compatibility; all new voids carry write-time authority
+evidence. Because void authority evidence is self-certifying at read time, the reserved
+comment-prefix gate on raw comment writes is the trust boundary that prevents unverified
+callers from planting forged evidence.
 
 ## 11. Unresolved office decisions (owner, before rollout)
 

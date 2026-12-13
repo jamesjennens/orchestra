@@ -2295,10 +2295,24 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     # (Opus's r6 review, r8): it names no standing and carries no clock; the host's
                     # operators stand by their own evidence and the fold runs on the host clock.
                     trusted = authority_config is not None
-                    read_context['coordinate_standing'] = (
-                        coordinate_standing(read_context['authority_state'], request, name)
-                        if trusted and isinstance(read_context.get('authority_state'), dict)
-                        and isinstance(request, dict) else None)
+                    if trusted:
+                        standing = (coordinate_standing(read_context['authority_state'], request, name)
+                                    if isinstance(read_context.get('authority_state'), dict)
+                                    and isinstance(request, dict) else None)
+                        if standing is None and isinstance(read_context.get('authority_state'), dict) \
+                                and isinstance(request, dict):
+                            auth_d = request.get('authority')
+                            cid = auth_d.get('credential_id') if isinstance(auth_d, dict) else None
+                            crec = (read_context['authority_state'].get('credentials') or {}).get(cid) if cid else None
+                            aid = crec.get('agent_id') if isinstance(crec, dict) else None
+                            if isinstance(auth_d, dict) and auth_d.get('via') == 'credential' \
+                                    and auth_d.get('project') == name and isinstance(aid, str) and aid:
+                                standing = {'kind': 'agent-self', 'holder': aid, 'credential_id': cid}
+                        read_context['coordinate_standing'] = standing if standing is not None else {}
+                    else:
+                        route_op = lanes_scope_for(
+                            actor, operators, key_principal, lanes_owners, key_projects=key_projects) == 'all'
+                        read_context['coordinate_standing'] = None if route_op else {}
                     read_context['authority_clock'] = (
                         descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
                         if trusted else (None, None))
@@ -3429,8 +3443,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     return sessions.owners(path)
                 scope_owners=load_scope_owners
             score_scope=lanes_scope_requested(
-                lanes_scope_for(actor,brief_operators,key_principal,scope_owners),
+                lanes_scope_for(actor,brief_operators,key_principal,scope_owners,key_projects=key_projects),
                 request.get('lanes_scope') if isinstance(request,dict) else None)
+            score_own_actors=scores_own_actors(request,path,actor,authority_config,key_principal,scope_owners)
             # kittrial-5bb.650.4 Slice 2: the brief's warm snapshot is judged by the digest a scores
             # read caches under, so it is handed the fold's non-tracker inputs from the SAME sources
             # the scores action above reads: the authority document of this endpoint's store, the
@@ -3459,6 +3474,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              standards_same_party_pair=std_pair,
                                                              standards_active_person=std_active,
                                                              score_scope=score_scope,
+                                                             score_own_actors=score_own_actors,
                                                              score_context=score_context),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),briefing_effect,

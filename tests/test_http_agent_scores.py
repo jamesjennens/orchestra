@@ -2357,19 +2357,17 @@ class BriefAndRosterScoresTests(ScoresFixture):
         import briefing
         SCORE_KEYS = ('assignee_score', 'reviewer_score', 'score_state')
 
-        def envelope(data):
-            # generated_at is stamped after the attach, and differs per read: not part of what is measured.
-            return {key: value for key, value in data.items() if key != 'generated_at'}
+        def wire_len(data):
+            return len((json.dumps(data, ensure_ascii=False) + '\n').encode('utf-8'))
         self.request_changes_from_blairs_agent('op-s2-rc-0003')
         self.warm()
-        warm = envelope(self.brief(self.alex, self.t1).data)
+        warm = self.brief(self.alex, self.t1).data
         self.assertEqual(set(SCORE_KEYS), {key for key in SCORE_KEYS if key in warm})
         bare = {key: value for key, value in warm.items() if key not in SCORE_KEYS}
-        whole = len(json.dumps(warm, ensure_ascii=False).encode())
+        whole = wire_len(warm)
         self.assertLess(whole, briefing.BRIEF_SCORE_SIZE_CAP)
-        with_assignee = len(json.dumps(dict(bare, score_state='warm', assignee_score=warm['assignee_score']),
-                                       ensure_ascii=False).encode())
-        state_only = len(json.dumps(dict(bare, score_state='warm'), ensure_ascii=False).encode())
+        with_assignee = wire_len(dict(bare, score_state='warm', assignee_score=warm['assignee_score']))
+        state_only = wire_len(dict(bare, score_state='warm'))
         cases = (
             (whole + 1, set(SCORE_KEYS)),
             (whole - 1, {'assignee_score', 'score_state'}),
@@ -2379,11 +2377,14 @@ class BriefAndRosterScoresTests(ScoresFixture):
         for cap, kept in cases:
             with self.subTest(cap=cap):
                 with mock.patch.object(briefing, 'BRIEF_SCORE_SIZE_CAP', cap):
-                    data = envelope(self.brief(self.alex, self.t1).data)
+                    data = self.brief(self.alex, self.t1).data
                 self.assertEqual(kept, {key for key in SCORE_KEYS if key in data})
+                if kept:
+                    self.assertLess(wire_len(data), cap)
                 # What is kept is what the uncapped brief carried, and nothing else of the envelope moved.
                 self.assertEqual({key: warm[key] for key in kept}, {key: data[key] for key in kept})
-                self.assertEqual(bare, {key: value for key, value in data.items() if key not in kept})
+                self.assertEqual({k: v for k, v in bare.items() if k != 'generated_at'},
+                                 {k: v for k, v in data.items() if k not in kept and k != 'generated_at'})
 
 
 if __name__ == '__main__':

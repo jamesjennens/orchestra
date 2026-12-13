@@ -108,7 +108,7 @@ VOID_FIELDS = frozenset({'schema_version', 'operation', 'operation_id', 'task', 
 #: grant an agent holds through one credential, ``operator`` a server-side operator on the host.
 VOID_AUTHORITY_FIELD = 'authority'
 VOID_AUTHORITY_FIELDS = frozenset({'kind', 'holder', 'credential_id', 'project', 'time'})
-VOID_AUTHORITY_KINDS = ('role', 'agent-grant', 'operator')
+VOID_AUTHORITY_KINDS = ('role', 'agent-grant', 'agent-self', 'operator')
 VOID_REVERSED_KIND = 'score-assessment-void'
 REVIEW_MODEL_FIELDS = frozenset({'schema_version', 'operation', 'operation_id', 'task', 'target_comment_id',
                                  'review_operation', 'declared_model'})
@@ -280,7 +280,7 @@ def validate_void_authority(evidence):
         raise ValueError('Invalid score void authority kind')
     if not isinstance(evidence['holder'], str) or not evidence['holder'].strip():
         raise ValueError('Invalid score void authority holder')
-    if evidence['kind'] == 'agent-grant':
+    if evidence['kind'] in ('agent-grant', 'agent-self'):
         if not isinstance(evidence['credential_id'], str) or not evidence['credential_id'].strip():
             raise ValueError('An agent grant stands through one credential: the evidence names none')
     elif evidence['credential_id'] is not None:
@@ -312,7 +312,7 @@ def void_authority(kind, holder, *, credential_id=None, project=None, at=None):
             raise ValueError('Invalid score void authority time')
         at = parsed
     if isinstance(at, datetime):
-        at = at.strftime('%Y-%m-%dT%H:%M:%SZ')
+        at = at.strftime('%Y-%m-%dT%H:%M:%S.%fZ') if at.microsecond else at.strftime('%Y-%m-%dT%H:%M:%SZ')
     evidence = {'kind': kind, 'holder': holder, 'credential_id': credential_id, 'project': project, 'time': at}
     validate_void_authority(evidence)
     return evidence
@@ -322,7 +322,7 @@ def _evidence_names(evidence, author):
     """Whether authority evidence names ``author`` as its holder: an agent's grant is the agent's
     own (a party's key); a role or an operator's is an account's (the standing key, which keeps a
     worker label, so ``usr_.../worker1`` never stands as the account)."""
-    if evidence['kind'] == 'agent-grant':
+    if evidence['kind'] in ('agent-grant', 'agent-self'):
         return _key(evidence['holder']) == _key(author)
     return _standing_key(evidence['holder']) == _standing_key(author)
 
@@ -688,7 +688,7 @@ def execute_void(rows, task, actor, payload, run, coordinators=None, authority=N
     if not is_assessor:
         try:
             validate_void_authority(authority)
-            names_author = _evidence_names(authority, actor)
+            names_author = authority['kind'] != 'agent-self' and _evidence_names(authority, actor)
         except (ValueError, KeyError, TypeError):
             names_author = False
         if not names_author:
@@ -696,6 +696,13 @@ def execute_void(rows, task, actor, payload, run, coordinators=None, authority=N
                 '%s refused: a void by standing must carry the authority evidence of the moment, naming its own '
                 'author as holder; nothing was written.' % what)
         body = canonical_bytes(dict(payload, **{VOID_AUTHORITY_FIELD: dict(authority)}))
+    elif isinstance(authority, dict):
+        try:
+            validate_void_authority(authority)
+            if authority['kind'] in ('agent-grant', 'agent-self') and _evidence_names(authority, actor):
+                body = canonical_bytes(dict(payload, **{VOID_AUTHORITY_FIELD: dict(authority)}))
+        except (ValueError, KeyError, TypeError):
+            pass
     # The retry compares the CALLER'S payload: the stored evidence is the kit's, written under the
     # clock of the first request, and never makes an exact retry another record.
     again = _retry(issue, 'void', payload['operation_id'], actor, canonical_bytes(payload), what,
@@ -1261,6 +1268,10 @@ def _reversed_voids(fold, row):
     bytes preserved, the record after its target), and a void of a void record is an explicit
     un-void. With no operator configured nobody reverses anything. A row the reader cannot read
     reverses nothing either: a read never fails on a recovery record.
+
+    Whether an un-void's validity is fixed when it is made, and whether an un-void may target a
+    void that is not listed, are held for a PM ruling (Slice 2 r5 review, item M5): the record is
+    still judged against the operators configured at the read, as here.
     """
     if not fold.operators:
         return frozenset()
@@ -1279,9 +1290,10 @@ def _void_stands(fold, void, reversed_ids):
     A record the host's operator reversed by a recorded void of the void record counts for nothing.
     Otherwise a void written with authority evidence stands on that evidence alone: valid on its
     face and naming the record's own author, whatever became of the grant, the role, the account
-    or the key since. Evidence that is invalid or names another party counts for nothing and is
-    never redeemed by a live standing. A record written before the model carries no evidence and is
-    judged live against ``coordinators``, as it was.
+    or the key since. ``agent-self`` provenance records a credential's own-assessor void and never
+    confers coordinator standing. Evidence that is invalid or names another party counts for
+    nothing and is never redeemed by a live standing. A record written before the model carries no
+    evidence and is judged live against ``coordinators``, as it was.
     """
     if void['cid'] in reversed_ids:
         return False
@@ -1291,6 +1303,8 @@ def _void_stands(fold, void, reversed_ids):
             evidence = payload[VOID_AUTHORITY_FIELD]
             validate_void_authority(evidence)
         except (ValueError, KeyError, TypeError):
+            return False
+        if evidence['kind'] == 'agent-self':
             return False
         return _evidence_names(evidence, void['author'])
     return _standing_key(void['author']) in fold.coordinators
@@ -1302,7 +1316,8 @@ def _effective(fold, assessments, voids, by_id, subject_key, reversed_ids=frozen
     Self-assessments (the subject's own, by native author) are ignored on read, so a forged one planted
     by an older kit never counts; one whose ``subject_actor`` is not the subject's author is misdirected
     and counts as malformed. An assessment voided by its own assessor is out, and one voided by standing
-    is out while that void stands (:func:`_void_stands`). One that a later standing assessment of the
+    is out while that void stands (:func:`_void_stands`); a recorded operator reversal (``reversed_ids``)
+    is checked before either basis (s2r5-m3). One that a later standing assessment of the
     same assessor names in ``supersedes`` is out; the newest of the rest is the reading.
     """
     standing, self_ignored, voided = [], 0, 0
@@ -1313,7 +1328,8 @@ def _effective(fold, assessments, voids, by_id, subject_key, reversed_ids=frozen
         if _key(entry['p'].get('subject_actor')) != subject_key:
             fold.malformed += 1
             continue
-        if any(_key(void['author']) == _key(entry['author']) or _void_stands(fold, void, reversed_ids)
+        if any(void['cid'] not in reversed_ids
+               and (_key(void['author']) == _key(entry['author']) or _void_stands(fold, void, reversed_ids))
                for void in voids.get(entry['cid']) or ()):
             voided += 1
             continue
@@ -1471,7 +1487,7 @@ def _collect_void_evidence(fold, task, walked):
                 validate_void_authority(evidence)
             except (ValueError, KeyError, TypeError):
                 continue
-            if evidence['kind'] == 'agent-grant' and _evidence_names(evidence, void['author']):
+            if evidence['kind'] in ('agent-grant', 'agent-self') and _evidence_names(evidence, void['author']):
                 fold.void_evidence.append({'task': task, 'assessment_comment_id': target, 'void_comment_id': void['cid'],
                                            'evidence': evidence, 'reversed': void['cid'] in walked['reversed']})
 
@@ -1513,7 +1529,7 @@ def _listed_voids(fold):
         if stated is None:
             continue
         made = moment(evidence['time'])
-        if made is None or made < stated[1]:
+        if made is None or made <= stated[1]:
             continue
         if fold.own is not None and _key(evidence['holder']) not in fold.own:
             continue
@@ -2327,35 +2343,70 @@ def merge_project_scores(entries, *, now=None, days=30, lane=None, model=None, l
     return filter_scores(merged, lane=lane, model=model, limit=limit, offset=offset)
 
 
-def compact_lane_summary(report, actor):
-    """Compact ~150-byte score summary for one lane (assignment picker & brief, Plan §3.3 & §3.4).
-
-    Returns ``None`` when ``actor`` has no score row in ``report['by_lane']``. Never defaults
-    unassessed claims to held: ``honest_claims`` is ``'unassessed'`` whenever ``held + missed == 0``.
-    """
-    if not isinstance(report, dict) or not isinstance(actor, str) or not actor.strip():
-        return None
-    target = _key(actor)
-    lane_row = None
+def index_lane_summaries(report):
+    """Build an O(N+M) lookup index over ``report['by_lane']`` and ``report['by_lane_model']``
+    so callers querying many candidates (e.g. an assignment roster page) avoid quadratic scans."""
+    if not isinstance(report, dict):
+        return {'by_lane': {}, 'primary_model': {}}
+    by_lane = {}
     for row in report.get('by_lane') or ():
-        if isinstance(row, dict) and _key(row.get('actor')) == target:
-            lane_row = row
-            break
-    if lane_row is None:
-        return None
-    # Primary model for this lane in this report: highest activity (rounds + reviews), tie-break name.
-    primary_model = UNSPECIFIED
-    best_rank = None
+        if isinstance(row, dict):
+            key = _key(row.get('actor'))
+            if key and key not in by_lane:
+                by_lane[key] = row
+    best_by_lane = {}
     for pair in report.get('by_lane_model') or ():
-        if not isinstance(pair, dict) or _key(pair.get('actor')) != target:
+        if not isinstance(pair, dict):
+            continue
+        key = _key(pair.get('actor'))
+        if not key:
             continue
         pair_rounds = int((pair.get('rounds') or {}).get('total_rounds', 0) or 0)
         pair_reviews = int((pair.get('reviewer_findings') or {}).get('reviews_completed', 0) or 0)
         mname = pair.get('model') if isinstance(pair.get('model'), str) and pair.get('model') else UNSPECIFIED
         rank = (-(pair_rounds + pair_reviews), mname == UNSPECIFIED, mname)
-        if best_rank is None or rank < best_rank:
-            best_rank = rank
-            primary_model = mname
+        prev = best_by_lane.get(key)
+        if prev is None or rank < prev[0]:
+            best_by_lane[key] = (rank, mname)
+    return {'by_lane': by_lane, 'primary_model': {k: v[1] for k, v in best_by_lane.items()}}
+
+
+def compact_lane_summary(report, actor, index=None):
+    """Compact ~150-byte score summary for one lane (assignment picker & brief, Plan §3.3 & §3.4).
+
+    Returns ``None`` when ``actor`` has no score row in ``report['by_lane']``. Never defaults
+    unassessed claims to held: ``honest_claims`` is ``'unassessed'`` whenever ``held + missed == 0``.
+    Pass ``index=index_lane_summaries(report)`` when summarizing multiple lanes from one report.
+    """
+    if not isinstance(report, dict) or not isinstance(actor, str) or not actor.strip():
+        return None
+    target = _key(actor)
+    if isinstance(index, dict):
+        lane_row = (index.get('by_lane') or {}).get(target)
+        if lane_row is None:
+            return None
+        primary_model = (index.get('primary_model') or {}).get(target, UNSPECIFIED)
+    else:
+        lane_row = None
+        for row in report.get('by_lane') or ():
+            if isinstance(row, dict) and _key(row.get('actor')) == target:
+                lane_row = row
+                break
+        if lane_row is None:
+            return None
+        # Primary model for this lane in this report: highest activity (rounds + reviews), tie-break name.
+        primary_model = UNSPECIFIED
+        best_rank = None
+        for pair in report.get('by_lane_model') or ():
+            if not isinstance(pair, dict) or _key(pair.get('actor')) != target:
+                continue
+            pair_rounds = int((pair.get('rounds') or {}).get('total_rounds', 0) or 0)
+            pair_reviews = int((pair.get('reviewer_findings') or {}).get('reviews_completed', 0) or 0)
+            mname = pair.get('model') if isinstance(pair.get('model'), str) and pair.get('model') else UNSPECIFIED
+            rank = (-(pair_rounds + pair_reviews), mname == UNSPECIFIED, mname)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                primary_model = mname
     rounds = lane_row.get('rounds') or {}
     builder = lane_row.get('builder_findings') or {}
     honest = lane_row.get('honest_totals') or {}
