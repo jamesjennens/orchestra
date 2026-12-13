@@ -60,6 +60,8 @@ EXPECTED_KWONLY = (
     ('ci_gate', None),
     ('external_builder', False),
     ('known_names', None),
+    ('wake_status_root', None),
+    ('wake_context', None),
 )
 
 

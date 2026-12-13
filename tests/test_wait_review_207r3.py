@@ -156,7 +156,8 @@ class M1PartialCoverage(R3Case):
         self.assertEqual((503, '5'), (status, retry), body)
 
     def test_a_named_review_wakes_through_the_real_owner_read(self):
-        second, _second_id = self.agent_with_id('cora', 'Egret')
+        # kittrial-5bb.637 r22 (RULING Q1, Option 1A): carl is an independent owner from cora (Heron).
+        second, _second_id = self.agent_with_id('carl', 'Egret')
         task = self.new_task('for review')
         base = self.base(task)
         self.assertEqual(200, self.request('POST', base + '/claim', {}, token=second).status)
