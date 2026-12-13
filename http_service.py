@@ -6582,14 +6582,14 @@ class EndpointBackend:
         from claim_limit import actor_holds
         own, named = [], []
         for row in page.get('items') or []:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or self._reserved_row(project_id, row):     # rc-207r4 F2b
                 continue
-            # rc-207r3 m2: the review state and count as the project converter reads them, so one canonical row
-            # fingerprints alike whichever read carried it.
-            state, pending = self._wait_row_facts(row)
+            # rc-207r3 m2 / rc-207r4 F2: the review state, count and contribution id as the project converter reads
+            # them, so one canonical row fingerprints alike whichever read carried it.
+            state, pending, contribution_id = self._wait_row_facts(row)
             converted = dict({'id': row.get('task'), 'title': row.get('title'), 'status': row.get('status'),
                               'assignee': row.get('owner'), 'review_state': state,
-                              'contribution_id': row.get('contribution_id'),
+                              'contribution_id': contribution_id,
                               'pending_review_items': pending},
                              **self._attention_fields(row))
             # r3 (M1d): the move fields _queue_item_from_row keeps, so move_decision reads the same row facts.
@@ -6659,22 +6659,28 @@ class EndpointBackend:
 
     @staticmethod
     def _wait_row_facts(row):
-        """A `work` row's review state and open-item count, one normalization for every converter whose rows a wait
-        fingerprints (rc-207r3 m2): the project page's queue item and the owner read's row."""
-        return row.get('review_state') or 'none', row.get('pending_review_items') or 0
+        """A `work` row's review state, open-item count and contribution id: one normalization for every converter
+        whose rows a wait fingerprints (rc-207r3 m2; the id rc-207r4 F2), the project page's queue item and the owner
+        read's row. A false-valued id (absent, null or empty) is no contribution."""
+        return (row.get('review_state') or 'none', row.get('pending_review_items') or 0,
+                row.get('contribution_id') or None)
+
+    @staticmethod
+    def _reserved_row(project_id, row):
+        """The row bd keeps as the project's merge slot. This kit's `work` never lists it; an older endpoint did, and
+        a slot that lost its label would be listed again. No converter offers it (kittrial-5bb.113 review; both
+        converters since rc-207r4 F2b)."""
+        return row.get('task') == '%s%s' % (project_id, MERGE_SLOT_SUFFIX)
 
     def _queue_item_from_row(self, project_id, row, warnings):
         """One `work` row as the service's queue item (shared by the work path and the direct read), or None."""
         if not isinstance(row, dict):
             return None
-        if row.get('task') == '%s%s' % (project_id, MERGE_SLOT_SUFFIX):
-            # The row bd keeps as the project's merge slot. This kit's `work` never
-            # lists it; an older endpoint did, and a slot that lost its label would
-            # be listed again. It is never offered here (kittrial-5bb.113 review).
+        if self._reserved_row(project_id, row):
             return None
-        contribution = ({'id': row.get('contribution_id'), 'commit': row.get('commit'),
-                         'revision': None, 'at': None}
-                        if row.get('contribution_id') else None)
+        state, pending, contribution_id = self._wait_row_facts(row)
+        contribution = ({'id': contribution_id, 'commit': row.get('commit'), 'revision': None, 'at': None}
+                        if contribution_id else None)
         task = {'id': row.get('task'), 'title': row.get('title'),
                 'status': row.get('status'), 'assignee': row.get('owner')}
         row_warnings = [w for w in row.get('integration_warnings') or []
@@ -6682,7 +6688,6 @@ class EndpointBackend:
         for warning in row_warnings:
             if warning not in warnings:
                 warnings.append(warning)
-        state, pending = self._wait_row_facts(row)
         projected = queue_item(project_id, task, state,
                           contribution, pending,
                           integration=row.get('integration'),
@@ -13385,13 +13390,18 @@ class ApiHandler(BaseHTTPRequestHandler):
             view['changed'] = since != view['fingerprint']
 
     def _owner_replies(self, principal):
-        replies = owner_todos.OwnerTodos(self.service).read_replies(principal, pointers=True)
         # rc-207r3 s3: a wait pass answers only the replies of its own decision's note set N (scope[5]: the coordinate
         # right and the account's own owner or coordinator role, the first NOTE_PROJECTS_MAX), the set final validation
         # compares, so a reply it would no longer allow is never answered, past the note cap included.
+        # rc-207r4 F1: N bounds the query itself, before its 50-reply limit (a reply outside N never takes an in-scope
+        # reply's place); an empty N reads nothing. The filter below stays as a second line.
         scope = self._wait_scope_at_read
         if scope is None:
-            return replies
+            return owner_todos.OwnerTodos(self.service).read_replies(principal, pointers=True)
+        if not scope[5]:
+            return []
+        replies = owner_todos.OwnerTodos(self.service, reply_projects_within=scope[5]).read_replies(
+            principal, pointers=True)
         return [reply for reply in replies if reply.get('project') in scope[5]]
 
     def _fold_owner_replies(self, view, principal, since, replies=None):
