@@ -1813,7 +1813,7 @@ def pin_tool_model(payload,std_extracted):
     return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
 
 
-def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
+def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
