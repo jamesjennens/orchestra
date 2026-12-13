@@ -42,8 +42,10 @@ function agentCredentialPolicyPanel(ctx, readPolicy, savePolicy) {
   ];
 
   let saveQueue = Promise.resolve();
+  let acceptedPolicy = null;
   function draw(policy) {
     if (!policy) return;
+    acceptedPolicy = policy;
     const profile = field({ id: 'agent-policy-profile', label: 'Profile', type: 'select', value: policy.profile,
       options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile applies its defaults.' });
     const custom = h('fieldset', { class: 'stack' }, h('legend', null, 'Effective settings'),
@@ -83,6 +85,7 @@ function agentCredentialPolicyPanel(ctx, readPolicy, savePolicy) {
     try { await readPolicy(); }
     catch (error) {
       if (error.status === 404) return;
+      if (acceptedPolicy) { draw(acceptedPolicy); return; }
       panel.hidden = false;
       body.replaceChildren(errorState(error, load));
     }
@@ -103,10 +106,12 @@ export async function users(ctx) {
   let policyReadSequence = 0;
   let policyReadAccepted = 0;
   let policySaveEpoch = 0;
+  let policyRevision = 0;
   let refreshPolicyPanel = () => {};
   const disableConfirmations = new Map();
   function publishPolicy(policy) {
     accountPolicy = policy;
+    policyRevision += 1;
     disableConfirmations.clear();
     refreshPolicyPanel();
   }
@@ -161,8 +166,9 @@ export async function users(ctx) {
           u.id === ctx.me.id ? null : h('button', { type: 'button', class: 'danger', onclick: async (e) => {
             const button = e.currentTarget;
             if (!disableConfirmations.get(u.id)) {
+              const previewRevision = policyRevision;
               const preview = await act(button, () => ctx.api.disableAccount(u.id, true)).catch(() => undefined);
-              if (preview === undefined) return;
+              if (preview === undefined || previewRevision !== policyRevision) return;
               if (!preview || preview.preview !== true) {
                 disableStatus.textContent = 'The account disable preview response was not valid. The account has not been disabled.';
                 disableStatus.hidden = false;
@@ -170,7 +176,8 @@ export async function users(ctx) {
               }
               disableStatus.hidden = true;
               const body = `They are signed out everywhere and their worker credentials stop working immediately. Their records and past work are kept. ${agentImpact(preview, true)}`;
-              if (!(await confirmDialog({ title: `Disable ${u.display_name}?`, body, confirmLabel: 'Disable account', danger: true }))) return;
+              const confirmed = await confirmDialog({ title: `Disable ${u.display_name}?`, body, confirmLabel: 'Disable account', danger: true });
+              if (!confirmed || previewRevision !== policyRevision) return;
               disableConfirmations.set(u.id, true);
             }
             if (disableConfirmations.get(u.id)) {

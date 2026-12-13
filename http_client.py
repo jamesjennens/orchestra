@@ -39,6 +39,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import ssl
 import sys
@@ -47,6 +48,7 @@ from urllib.parse import quote, unquote, urlencode, urlsplit
 
 
 DESIGN_DOCUMENT_MAX_BYTES = 1024 * 1024
+ACCOUNT_CHANGE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z')
 
 
 def _document_from_git(entry, repo):
@@ -238,8 +240,9 @@ class Client:
         if method == 'POST' and preview_path and isinstance(body, dict) and 'preview' in body \
                 and type(body['preview']) is not bool:
             raise TypeError('preview must be a boolean')
-        if method == 'POST' and preview_path and '%' in parsed.path and not (
-                isinstance(body, dict) and body.get('preview') is True):
+        if method == 'POST' and preview_path and (
+                '%' in parsed.path or parsed.path != canonical_path or (
+                    len(segments) in (5, 6) and not ACCOUNT_CHANGE_ID.fullmatch(segments[3]))):
             raise ValueError('account change request path must be canonical')
         if method == 'POST' and preview_path and isinstance(body, dict) and body.get('preview') is True:
             # Legacy preview calls must never reach a released server's mutation route.
