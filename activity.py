@@ -39,6 +39,15 @@ COVERAGE_SOURCES=['comments','native-state-events']
 IDENTITY_FIELDS=('entry_id','kind','issue_id','timestamp','author','body','event_title')
 HISTORY_ENTRY_ID_MAX=512
 
+def _hashed_history_entry_id(raw,max_len,note=''):
+    """``<prefix><note>~sha:<sha256 of the exact raw ID>``, never longer than ``max_len``."""
+    digest=hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    sep='~sha:'
+    max_prefix=max(0,max_len-len(sep)-len(digest)-len(note))
+    clean=raw.replace('\x00','').replace(sep,'~').strip()
+    prefix=clean[:max_prefix].strip()
+    return f'{prefix}{note}{sep}{digest}'
+
 def normalize_history_entry_id(raw_value,max_len=HISTORY_ENTRY_ID_MAX):
     """Map a history entry ID to a bounded, disjoint, immediately addressable ID (kittrial-5bb.529 r5).
 
@@ -51,12 +60,21 @@ def normalize_history_entry_id(raw_value,max_len=HISTORY_ENTRY_ID_MAX):
     raw=str(raw_value)
     if raw and raw==raw.strip() and len(raw)<=max_len and '\x00' not in raw and '~sha:' not in raw:
         return raw
-    digest=hashlib.sha256(raw.encode('utf-8')).hexdigest()
-    sep='~sha:'
-    max_prefix=max(0,max_len-len(sep)-len(digest))
-    clean=raw.replace('\x00','').replace(sep,'~').strip()
-    prefix=clean[:max_prefix].strip()
-    return f'{prefix}{sep}{digest}'
+    return _hashed_history_entry_id(raw,max_len)
+
+def history_entry_id_variant(raw_value,seq,max_len=HISTORY_ENTRY_ID_MAX,attempt=0):
+    """The hashed-range ID of an entry whose own ID cannot be emitted (kittrial-5bb.529 r6, N1).
+
+    A stored entry ID that is spelled like a derived one, or that more than one
+    entry of the same task would emit, is emitted by each such entry as
+    ``<prefix>#<seq>~sha:<sha256 of the exact raw ID>``. It stays in the disjoint
+    ``~sha:`` range of :func:`normalize_history_entry_id` and is deterministic for
+    one stored event (``seq`` is its global event index, which an event trim never
+    moves). ``attempt`` extends the note if a variant would still collide with
+    another emitted ID (for instance an overlong prefix ending in ``#<seq>``).
+    """
+    note='#%d'%seq if attempt<1 else '#%d.%d'%(seq,attempt)
+    return _hashed_history_entry_id(str(raw_value),max_len,note)
 
 def parse_moment(value,label='timestamp'):
     """Timezone-aware ISO-8601 text -> aware UTC datetime; naive or malformed text fails clearly."""

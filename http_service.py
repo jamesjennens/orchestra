@@ -2641,8 +2641,16 @@ class InProcessBackend:
            unambiguous ``(author, created_at, text)`` match for legacy state);
         3. ``<task>-e<trimmed + global_index>`` (identical to :meth:`_wait_activity_marker`
            before any 5000-entry trim, and never aliases a different entry after a trim).
+
+        One emitted ID names exactly one entry of the task (kittrial-5bb.529 r6): a
+        stored ID that more than one entry would emit, and an explicit ID spelled like
+        a derived one (``<task>-c…``/``<task>-e…``), is emitted by none of them in that
+        spelling. Each such entry takes the hashed variant of its own value
+        (``activity.history_entry_id_variant``), so :meth:`task_history_entry` never
+        has two holders of one ID.
         """
-        from activity import normalize_history_entry_id, parse_moment, utc_text
+        from activity import (history_entry_id_variant, normalize_history_entry_id, parse_moment,
+                              utc_text)
         from briefing import HISTORY_ENTRY_ID_MAX
         with self.service.store.lock:
             task = self._task(project_id, task_id)
@@ -2668,6 +2676,15 @@ class InProcessBackend:
         comments_by_id = {c['id']: c for c in comments_snap}
         claimed_cids = set(cid_map.values())
         unclaimed_comments = [c for c in comments_snap if c['id'] not in claimed_cids]
+        # ``unclaimed_source[n]`` is the index of ``unclaimed_comments[n]`` in ``comments_snap``.
+        unclaimed_source = [ci for ci, c in enumerate(comments_snap) if c['id'] not in claimed_cids]
+
+        def matches_detail(comment, ev):
+            """The exact (text, author, time) claim of one detailed comment event."""
+            return (comment.get('text') == ev.get('detail')
+                    and comment.get('author') in (ev.get('actor'), None, '')
+                    and (not comment.get('created_at') or not ev.get('time')
+                         or comment.get('created_at') == ev.get('time')))
 
         # Group already-fragmented legacy events (continued=True sequences) into logical entries.
         groups = []
@@ -2680,6 +2697,23 @@ class InProcessBackend:
         if current:
             groups.append(current)
 
+        # A detailed comment event owns the comment its exact (author, time, text) matches, the
+        # same claim the pairing walk below makes for it. A same-second detail-less event then pairs,
+        # in order, with the comments that are left (kittrial-5bb.529 r6, N2): comments and their
+        # events are appended in lockstep, so in-order pairing is exact at ``trimmed == 0`` and the
+        # ordinary task-file record beside a reserved comment is neither dropped nor duplicated.
+        exact_claims = set()
+        for grp in groups:
+            idx0, ev0 = grp[0]
+            if (ev0.get('action') != 'comment' or ev0.get('entry_id') or ev0.get('detail') is None
+                    or any('body' in ev for _i, ev in grp) or (trimmed + idx0) in cid_map):
+                continue
+            for ci, comment in enumerate(comments_snap):
+                if (ci not in exact_claims and comment['id'] not in claimed_cids
+                        and matches_detail(comment, ev0)):
+                    exact_claims.add(ci)
+                    break
+
         # Count unmapped surviving comment events per (actor, time, detail) so that after a
         # trim we never match a surviving event to an evicted duplicate comment.
         unmapped_counts = {}
@@ -2689,7 +2723,8 @@ class InProcessBackend:
                 key = (ev0.get('actor'), ev0.get('time'), ev0.get('detail'))
                 unmapped_counts[key] = unmapped_counts.get(key, 0) + 1
 
-        pairs = []
+        candidates = []
+        base_counts = {}
         for grp in groups:
             idx0, ev0 = grp[0]
             seq0 = trimmed + idx0
@@ -2760,18 +2795,22 @@ class InProcessBackend:
                                     and (not c_time or not ev_time or c_time == ev_time)):
                                 matching_positions.append(pos)
                         else:
-                            if c_author == actor and c_time == ev_time:
+                            # A detail-less event never takes the comment a detailed event owns (r6, N2).
+                            if (c_author == actor and c_time == ev_time
+                                    and unclaimed_source[pos] not in exact_claims):
                                 matching_positions.append(pos)
                     if matching_positions:
-                        if ((detail is None and len(matching_positions) > 1)
-                                or (trimmed > 0 and len(matching_positions) > unmapped_counts.get(key, 0))):
-                            # Evicted duplicate comment or same-second unmapped detail-less ambiguity
-                            # cannot be separated; refuse to assign a `-c` ID that could mis-associate.
+                        if trimmed > 0 and len(matching_positions) > unmapped_counts.get(key, 0):
+                            # Evicted duplicate comment cannot be separated from its surviving twin:
+                            # refuse to assign a `-c` ID that could mis-associate (r4).
                             if any(is_record_comment(unclaimed_comments[p].get('text')) for p in matching_positions):
                                 continue
                             ambiguous_after_trim = True
                         else:
+                            # In-order pairing (r4, kept by r6): take the first candidate, and suppress
+                            # only this event when that candidate is itself a reserved comment.
                             matched_comment = unclaimed_comments.pop(matching_positions[0])
+                            del unclaimed_source[matching_positions[0]]
                             unmapped_counts[key] = max(0, unmapped_counts.get(key, 1) - 1)
                             if is_record_comment(matched_comment.get('text')):
                                 continue
@@ -2795,23 +2834,56 @@ class InProcessBackend:
 
             if ev0.get('entry_id'):
                 entry_id = normalize_history_entry_id(ev0['entry_id'], HISTORY_ENTRY_ID_MAX)
+                variant_of = str(ev0['entry_id'])
+                # An explicit ID spelled like a derived one (<task>-c… / <task>-e…) is the derived ID of
+                # some other entry of this task, so it never keeps that spelling (r6, N1).
+                lookalike = variant_of.startswith((task_id + '-c', task_id + '-e'))
             elif matched_comment is not None and not ambiguous_after_trim:
                 entry_id = normalize_history_entry_id('%s-c%s' % (task_id, matched_comment['id']), HISTORY_ENTRY_ID_MAX)
+                variant_of, lookalike = entry_id, False
             else:
                 entry_id = '%s-e%d' % (task_id, seq0)
+                variant_of, lookalike = entry_id, False
 
             raw_time = ev0.get('time') or (matched_comment.get('created_at') if matched_comment else '') or ''
             try:
                 ts_norm = utc_text(parse_moment(raw_time, 'event time'))
             except (ValueError, OverflowError):
                 ts_norm = raw_time
-            entry = {
-                'entry_id': entry_id,
+            # The entry_id is assigned after the walk, once every emitted base ID is known (N1).
+            candidates.append((ordered_raws, seq0, entry_id, variant_of, lookalike, {
                 'kind': 'comment' if action == 'comment' else 'event',
                 'timestamp': ts_norm,
                 'author': ev0.get('actor') or ev0.get('user_id') or 'unknown',
                 'body': body_text,
-            }
+            }))
+            if not lookalike:
+                base_counts[entry_id] = base_counts.get(entry_id, 0) + 1
+
+        # One emitted ID names exactly one entry of the task (kittrial-5bb.529 r6, N1). A look-alike
+        # explicit ID never competes for a derived ID (it is not counted in ``base_counts``), and a
+        # stored ID that more than one non-lookalike entry would emit is emitted by none of them in
+        # that spelling: each displaced entry takes ``<prefix>#<seq>~sha:<sha256>``, checked against
+        # every reserved and already-emitted ID so uniqueness holds even for pathological prefixes.
+        # Because no entry keeps the base of a repeated ID, a 5000-event trim that evicts holders
+        # only ever turns a previously read ID into a 404; it never hands it to a different entry.
+        reserved_ids = {
+            base_id for _raws, _seq, base_id, _v, lookalike, _ent in candidates
+            if not lookalike and base_counts[base_id] == 1
+        }
+        emitted_ids = set()
+        pairs = []
+        for ordered_raws, seq0, base_id, variant_of, lookalike, entry in candidates:
+            if not lookalike and base_counts[base_id] == 1:
+                eid = base_id
+            else:
+                attempt = 0
+                eid = history_entry_id_variant(variant_of, seq0, HISTORY_ENTRY_ID_MAX, attempt)
+                while eid in reserved_ids or eid in emitted_ids:
+                    attempt += 1
+                    eid = history_entry_id_variant(variant_of, seq0, HISTORY_ENTRY_ID_MAX, attempt)
+            emitted_ids.add(eid)
+            entry['entry_id'] = eid
             pairs.append((ordered_raws, entry))
         return pairs
 
