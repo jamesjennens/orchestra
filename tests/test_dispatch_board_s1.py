@@ -2503,6 +2503,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
         svc = http_service.Service(http_auth.Store(self.tmp / 'http-board.json'))
         backend = http_service.InProcessBackend(svc)
         svc.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        svc.state.setdefault('users', {})['usr_ac'] = {
+            'id': 'usr_ac', 'username': 'ac-actor', 'display_name': 'AC', 'superuser': False, 'disabled': False,
+        }
+        svc.state.setdefault('memberships', {}).setdefault('kittrial', {})['usr_ac'] = 'coordinator'
         in_area = backend._dispatch_store('kittrial', writable=True)
         dispatch_board.lane_set(
             in_area,
@@ -12931,11 +12935,11 @@ class AuthorityModelR10Tests(unittest.TestCase):
                     return {'schema_version': 1, 'items': list(cur_links['kittrial'])}
             return {'schema_version': 1, 'items': []}
 
-        edited_lane = dict(self._sample_local_lane('agyneon', 'agyneon-actor', vendor='openai'), reason='pm edit')
+        edited_lane = dict(self._sample_local_lane('agyneon', 'agyneon-actor', vendor='openai'), reason='ac edit')
         req_ls = {
-            'project': 'kittrial', 'actor': 'usr_a000000000000001', 'action': 'dispatch-board', 'args': ['lane-set'],
+            'project': 'kittrial', 'actor': 'usr_b000000000000001', 'action': 'dispatch-board', 'args': ['lane-set'],
             'body': edited_lane,
-            'authority': {'user_id': 'usr_a000000000000001', 'session_hash': 'sess_pm_r9', 'via': 'session',
+            'authority': {'user_id': 'usr_b000000000000001', 'session_hash': 'sess_ac_r9', 'via': 'session',
                           'project': 'kittrial', 'capability': 'coordinate'},
         }
         with mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat_a), \
@@ -12943,8 +12947,10 @@ class AuthorityModelR10Tests(unittest.TestCase):
              mock.patch.object(interface_lock, 'held', side_effect=_flip_before_sh):
             with self.assertRaises(dispatch_pairing.PairingRefusal) as g03_err:
                 endpoint.execute(self.root, req_ls, authority_config=acfg)
-        self.assertIn(g03_err.exception.status, (403, 409),
-                      'C01/G03: dispatch-board must refuse when program.area ref is retired before SH hold')
+        self.assertEqual(g03_err.exception.status, 409,
+                         'C01/G03/M01: dispatch-board must refuse 409 when program.area ref is retired before SH hold')
+        self.assertEqual(g03_err.exception.code, 'concurrent_state_change',
+                         'C01/G03/M01: dispatch-board ref drift must report concurrent_state_change')
         self.assertEqual(area_store.read_raw()['lanes']['agyneon']['vendor'], 'google',
                          'C01/G03: local lane vendor must remain unchanged after ref drift')
 
@@ -14012,7 +14018,7 @@ class AuthorityModelR10Tests(unittest.TestCase):
             'schema_version': 1, 'kind': 'build-attribution-v1', 'project': 'kittrial',
             'task_id': 'kit-cp', 'contribution_id': 'cmt_cp', 'commit': SHA1,
             'builder_lane': 'opusw', 'builder_vendor': 'anthropic',
-            'writer_authority': {'route': 'host', 'kind': 'host', 'verified_id': 'host-op', 'actor': 'host-op'},
+            'writer_authority': {'route': 'host', 'kind': 'host', 'verified_id': 'host-op', 'verified': True, 'actor': 'host-op'},
         }
         dec_real = _decision_from_raw(
             project='kittrial', area_board=real_board, program_board=None,
@@ -15078,6 +15084,1206 @@ class AuthorityModelR10Tests(unittest.TestCase):
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
             lock_file.close()
+
+
+class AuthorityModelR11Tests(unittest.TestCase):
+    """Fail-first S1 r11 tests for rc-687s1r10.json, rc-687s1r10-opus.json, and PM ruling N4."""
+
+    setUp = AuthorityModelR9Tests.setUp
+    tearDown = AuthorityModelR9Tests.tearDown
+    _write_http_state = AuthorityModelR9Tests._write_http_state
+    _live_link_items = AuthorityModelR9Tests._live_link_items
+    _sample_local_lane = AuthorityModelR9Tests._sample_local_lane
+    _sample_shared_lane = AuthorityModelR9Tests._sample_shared_lane
+    _make_canonical_http_handler = AuthorityModelR9Tests._make_canonical_http_handler
+    _make_inprocess_http_handler = AuthorityModelR9Tests._make_inprocess_http_handler
+
+    # --- 1. s1r10-g1-parent-parse (GLM G1, MUST; real bd 1.2.2 + M20 + 503 fail-closed) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl and real POSIX bd')
+    def test_r11_01_g1_parent_parse_real_bd_and_fail_closed(self):
+        """s1r10-g1-parent-parse:
+        (a) Real bd 1.2.2 via endpoint.execute(action='bd'):
+            - shape 1: --description -- --parent SEC latches child;
+            - shape 2: --description --parent --parent SEC latches child;
+            - shape 3: --no-inherit-labels --parent NORM --parent SEC refuses (repeated --parent);
+            - negative control (post-'--', kills M20 / _bd_scan '--' drop): create --json ChildNotParent -- --parent SEC does NOT latch;
+        (b) _native_labels failure on an active board fails closed (503) instead of falling back to raw id."""
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import native
+
+        bd_bin = os.environ.get('ORCHESTRA_BD_BIN') or '/opt/orchestra-bd/bin/bd'
+        if not os.path.isfile(bd_bin):
+            self.skipTest('real bd binary not available at %s' % bd_bin)
+
+        root = self.tmp / 'g1_realbd_root'
+        (root / 'bin').mkdir(parents=True)
+        os.symlink(bd_bin, root / 'bin' / 'bd')
+        (root / 'deployment.private.json').write_text(
+            json.dumps({'operators': ['host-op'], 'password': 'test-password'}), encoding='utf-8'
+        )
+        area = root / 'projects' / 'kittrial'
+        area.mkdir(parents=True)
+        env = native.bd_env(dict(os.environ))
+        subprocess.run(
+            [bd_bin, 'init', '--prefix', 'kit', '--quiet', '--non-interactive'],
+            cwd=str(area), env=env, check=True, capture_output=True, text=True,
+        )
+        area_store = dispatch_board.HostDispatchStore(area, 'kittrial')
+        dispatch_board.lane_set(
+            area_store, self._sample_local_lane('opusw', 'opusw-actor', vendor='anthropic'),
+            caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z',
+        )
+        r_norm = endpoint.execute(root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'NormalParent', '--json'],
+        })
+        self.assertEqual(r_norm['returncode'], 0)
+        norm_id = json.loads(r_norm['stdout'])['id']
+
+        r_sec = endpoint.execute(root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'SecParent', '-l', 'security', '--json'],
+        })
+        self.assertEqual(r_sec['returncode'], 0)
+        sec_id = json.loads(r_sec['stdout'])['id']
+        # Remove native security label so sec_id is sticky-only (the exact G1 bypass target)
+        r_rm = endpoint.execute(root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['update', sec_id, '--remove-label', 'security', '--json'],
+        })
+        self.assertEqual(r_rm['returncode'], 0)
+        self.assertIn(sec_id, area_store.read_raw().get('sticky_security') or {})
+
+        # Shape 1: '--' as value of --description MUST NOT terminate flag parsing before --parent
+        r1 = endpoint.execute(root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'ChildBypass1', '--description', '--', '--parent', sec_id, '--json'],
+        })
+        self.assertEqual(r1['returncode'], 0, 'G1 shape 1 must succeed and latch: %r' % (r1,))
+        c1 = json.loads(r1['stdout'])['id']
+        self.assertIn(c1, area_store.read_raw().get('sticky_security') or {},
+                      'G1 shape 1 (--description -- --parent SEC): child MUST be latched in sticky_security')
+
+        # Shape 2: '--parent' as value of --description MUST NOT hide real --parent SEC
+        r2 = endpoint.execute(root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'ChildBypass2', '--description', '--parent', '--parent', sec_id, '--json'],
+        })
+        self.assertEqual(r2['returncode'], 0, 'G1 shape 2 must succeed and latch: %r' % (r2,))
+        c2 = json.loads(r2['stdout'])['id']
+        self.assertIn(c2, area_store.read_raw().get('sticky_security') or {},
+                      'G1 shape 2 (--description --parent --parent SEC): child MUST be latched in sticky_security')
+
+        # Shape 3: repeated --parent MUST be refused fail-closed (never let pflag last-wins hide SEC)
+        with self.assertRaises(dispatch_pairing.PairingRefusal,
+                               msg='G1 shape 3: repeated --parent MUST be refused fail-closed') as r3_err:
+            endpoint.execute(root, {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'args': ['create', 'ChildBypass3', '--no-inherit-labels', '--parent', norm_id, '--parent', sec_id, '--json'],
+            })
+        self.assertEqual(r3_err.exception.status, 422)
+
+        # Negative control (post-'--', kills M20 / _bd_scan '--' stop drop): '--parent SEC' after '--' is positional
+        r_neg = endpoint.execute(root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', '--json', 'ChildNotParent', '--', '--parent', sec_id],
+        })
+        self.assertEqual(r_neg['returncode'], 0, 'G1 post-dashdash control must succeed: %r' % (r_neg,))
+        c_neg = json.loads(r_neg['stdout'])['id']
+        sh_neg = subprocess.run(
+            [bd_bin, '--directory', str(area), '--sandbox', '--actor', 'host-op', 'show', c_neg, '--json'],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        row_neg = json.loads(sh_neg.stdout)
+        if isinstance(row_neg, list):
+            row_neg = row_neg[0]
+        self.assertIsNone(row_neg.get('parent'), 'post-dashdash child must have no bd parent')
+        self.assertNotIn(c_neg, area_store.read_raw().get('sticky_security') or {},
+                         'M20: --parent after -- separator MUST NOT latch child in sticky_security')
+
+        # (b) Fail-closed (503) when _native_labels cannot resolve an abbreviated --parent on an active board
+        abbrev_sec = sec_id.split('-', 1)[1] if '-' in sec_id else sec_id
+        with mock.patch.object(endpoint, '_native_labels', side_effect=ValueError('bd show failed')):
+            with self.assertRaises(dispatch_pairing.PairingRefusal,
+                                   msg='G1: _native_labels failure on active board must fail closed 503') as u503:
+                endpoint.execute(root, {
+                    'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                    'args': ['create', 'ChildUnres', '--no-inherit-labels', '--parent', abbrev_sec, '--json'],
+                })
+        self.assertEqual(u503.exception.status, 503)
+
+    # --- 2. s1r10-g2-request-changes-context (GLM G2, MUST) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r11_02_g2_canonical_request_changes_with_standards_and_board(self):
+        """s1r10-g2-request-changes-context: canonical endpoint.execute(action='review') request-changes
+        on a project with BOTH an active standards register AND a dispatch board must succeed (not 409 missing_decision)."""
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import reference_records
+        import review_standards
+        import review_workflow
+
+        self._write_http_state(self.auth_state)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(
+            area_store, self._sample_local_lane('opusw', 'opusw-actor'),
+            caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z',
+        )
+        std_store = review_standards.HostStandardsStore(self.area_dir, 'kittrial')
+        review_standards.put_register(
+            std_store,
+            {
+                'expected_version': 0, 'reason': 'G2 r11 standards register',
+                'rules': [{
+                    'id': 'STD-1', 'statement': 'ok', 'rationale': 'ok', 'severity': 'should',
+                    'owner': 'person:alice', 'applicability': {'all_changes': True}, 'check': {'kind': 'judgement'},
+                }],
+            },
+            actor='host-op', author_person='host-op', is_person_session=True, is_coordinator_or_owner=True,
+        )
+        c_comment = {
+            'id': 'cmt_g2_c1', 'author': 'opusw-actor', 'created_at': '2026-12-09T10:02:00Z',
+            'text': review_workflow.PREFIX + review_workflow.canonical_bytes(
+                _contribute_payload('kit-g2', 'op-g2-c1', SHA1)
+            ).decode(),
+        }
+        task_row = {'id': 'kit-g2', 'title': 'G2', 'status': 'open', 'assignee': 'opusw-actor', 'labels': [], 'comments': [c_comment]}
+        rc_payload = {
+            'schema_version': 1, 'operation': 'request-changes', 'operation_id': 'op-g2-rc1',
+            'task': 'kit-g2', 'contribution': 'cmt_g2_c1', 'previous': 'cmt_g2_c1',
+            'items': [{'id': 'i1', 'text': 'fix bug'}],
+        }
+        req = {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'review', 'operation_id': 'op-g2-rc1',
+            'args': ['kit-g2', '@attachment:0'], 'attachments': {'0': {'flag': '--file', 'text': json.dumps(rc_payload)}},
+        }
+        def _fake_nat(argv, env=None, timeout=None):
+            if 'comments' in argv and 'add' in argv:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({'id': 'cmt_g2_rc1'}) + '\n', '')
+            if 'show' in argv:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([task_row]) + '\n', '')
+            return subprocess.CompletedProcess(argv, 0, json.dumps(task_row) + '\n', '')
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            try:
+                res = endpoint.execute(self.root, req)
+            except dispatch_pairing.PairingRefusal as err:
+                self.fail('G2: canonical request-changes with active standards + board refused: %s %s %s'
+                          % (err.status, err.code, err))
+        self.assertEqual(res.get('returncode'), 0, 'G2: canonical request-changes must succeed: %r' % (res,))
+
+    # --- 3. s1r10-g3-unlink-board-fresh (GLM G3, MUST; Probe D5 + 503 + Opus A1/A2/A4) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r11_03_g3_unlink_board_fresh_c3_void_and_version_compare(self):
+        """s1r10-g3-unlink-board-fresh + Opus N11(e) A1/A2/A4:
+        (a) GLM Probe D5: RETIRED area runs dispatch-board lane-set while program board voids unlink (C3) between holds -> 409 only;
+        (b) Unlink program board read error under hold #2 inside _authorize_under_lock -> 503 board_unreadable;
+        (c) Opus A1/A2: program_ref_version drift (still LIVE linked) on dispatch-board lane-set -> 409 concurrent_state_change;
+        (d) Opus A4: program_ref_version drift (still LIVE linked) on review write -> 409 concurrent_state_change."""
+        import contextlib
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import http_authority
+        import interface_lock
+        import reference_records
+
+        su_state = copy.deepcopy(self.auth_state)
+        su_state['memberships']['program']['usr_f000000000000001'] = 'owner'
+        st_path = self._write_http_state(su_state)
+        acfg = endpoint.AuthorityConfig(str(st_path), str(st_path) + '.lock')
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(
+            prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('bigblue',)),
+            caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z',
+        )
+        dec_u, _, u_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-g3-unl',
+            'Unlink-dispatch: project=kittrial program=program\n',
+            author_id='usr_f000000000000001', state=su_state,
+        )
+        live_map = self._live_link_items('program', 'kittrial')
+        def _nat_u(argv, env=None, timeout=None):
+            if 'show' in argv and 'dec-g3-unl' in argv:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([dec_u]) + '\n', '')
+            pdir = Path(argv[argv.index('--directory') + 1]).name
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', '')
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_u), \
+             mock.patch.object(reference_records, 'links', side_effect=lambda rows, ops=None: {
+                 'schema_version': 1,
+                 'items': live_map['program'] if any(str(r.get('id', '')).startswith('program-') for r in rows) else live_map['kittrial'],
+             }):
+            u_res = endpoint.execute(self.root, {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'dispatch-board',
+                'args': ['unlink'], 'body': {'program': 'program', 'override_decision_id': u_ref, 'reason': 'retire'},
+            })
+        self.assertEqual(u_res['returncode'], 0)
+
+        # (a) Probe D5: C3 void between hold #1 and hold #2 MUST refuse 409 concurrent_state_change!
+        orig_exec_locked = dispatch_board.execute_locked_mutation
+        voided = [False]
+        def _void_before_hold2(*a, **kw):
+            if not voided[0]:
+                voided[0] = True
+                dispatch_board.lane_set(
+                    prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('bigblue', 'kittrial')),
+                    caller='host-op', is_pm=True, is_area_coord=True, reason='re-add kittrial', now='2026-12-09T10:10:00Z',
+                )
+            return orig_exec_locked(*a, **kw)
+
+        req_ls = {
+            'project': 'kittrial', 'actor': 'usr_b000000000000001', 'action': 'dispatch-board',
+            'args': ['lane-set'], 'body': self._sample_local_lane('locnew', 'locnew-actor'),
+            'authority': {
+                'via': 'session', 'user_id': 'usr_b000000000000001', 'session_hash': 'sess_ac_r9',
+                'project': 'kittrial', 'capability': http_authority.CAP_COORDINATE,
+            },
+        }
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_u), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}), \
+             mock.patch.object(dispatch_board, 'execute_locked_mutation', side_effect=_void_before_hold2):
+            with self.assertRaises(dispatch_pairing.PairingRefusal,
+                                   msg='G3/Probe D5: C3 unlink void between holds must refuse 409') as d5_err:
+                endpoint.execute(self.root, req_ls, authority_config=acfg)
+        self.assertEqual(d5_err.exception.status, 409, 'G3: must expect 409 only')
+        self.assertEqual(d5_err.exception.code, 'concurrent_state_change')
+        self.assertNotIn('locnew', (area_store.read_raw().get('lanes') or {}))
+
+        # (b) Unlink program board read error under hold #2 inside _authorize_under_lock -> 503 board_unreadable
+        dispatch_board.lane_set(
+            prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('bigblue',)),
+            caller='host-op', is_pm=True, is_area_coord=True, reason='restore retired', now='2026-12-09T10:12:00Z',
+        )
+        orig_read_raw = dispatch_board.HostDispatchStore.read_raw
+        prog_reads_b = [0]
+        def _fail_prog_read_hold2(store_self):
+            if store_self.project_id == 'program':
+                prog_reads_b[0] += 1
+                if prog_reads_b[0] >= 2:
+                    raise OSError('unlink program board unreadable under hold #2')
+            return orig_read_raw(store_self)
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_u), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}), \
+             mock.patch.object(dispatch_board.HostDispatchStore, 'read_raw', autospec=True, side_effect=_fail_prog_read_hold2):
+            with self.assertRaises(dispatch_pairing.PairingRefusal,
+                                   msg='G3: unlink program board read error under hold #2 must surface 503') as e503:
+                endpoint.execute(self.root, req_ls, authority_config=acfg)
+        self.assertEqual(e503.exception.status, 503)
+        self.assertEqual(e503.exception.code, 'board_unreadable')
+
+        # (c) & (d) Opus N11(e) A1/A2/A4: program_ref_version drift while link_state stays 'linked' (LIVE)
+        cur_links_v = {'program': list(live_map['program']), 'kittrial': list(live_map['kittrial'])}
+        def _links_v(rows, ops=None):
+            for r in (rows or ()):
+                rid = str(r.get('id', ''))
+                if rid.startswith('program-'):
+                    return {'schema_version': 1, 'items': list(cur_links_v['program'])}
+                if rid.startswith('kittrial-'):
+                    return {'schema_version': 1, 'items': list(cur_links_v['kittrial'])}
+            return {'schema_version': 1, 'items': []}
+
+        sibling_ref = dict(live_map['program'][0], key='program.area.other', id='program-ref-other')
+        orig_held = interface_lock.held
+        bumped_c = [False]
+        @contextlib.contextmanager
+        def _bump_prog_ver_dispatch(root, timeout=interface_lock.TIMEOUT, *, shared=False):
+            if shared and not bumped_c[0]:
+                bumped_c[0] = True
+                cur_links_v['program'] = list(live_map['program']) + [sibling_ref]
+            with orig_held(root, timeout=timeout, shared=shared):
+                yield
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_u), \
+             mock.patch.object(reference_records, 'links', side_effect=_links_v), \
+             mock.patch.object(interface_lock, 'held', side_effect=_bump_prog_ver_dispatch):
+            with self.assertRaises(dispatch_pairing.PairingRefusal,
+                                   msg='A1/A2: program_ref_version drift on dispatch-board must refuse 409') as a2_err:
+                endpoint.execute(self.root, req_ls, authority_config=acfg)
+        self.assertEqual(a2_err.exception.status, 409)
+        self.assertEqual(a2_err.exception.code, 'concurrent_state_change')
+
+        # (d) Review write with program_ref_version drift while still LIVE linked (kills Opus A4!)
+        cur_links_v['program'] = list(live_map['program'])
+        rows_a4 = _make_fake_bd_rows('kittrial-a4', assignee='usr_e000000000000001')
+        comments_a4 = []
+        def _nat_a4(argv, env=None, timeout=None):
+            pdir = Path(argv[argv.index('--directory') + 1]).name
+            if 'comments' in argv and 'add' in argv:
+                comments_a4.append(argv)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({'id': 'cmt_a4'}) + '\n', '')
+            if 'show' in argv:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(rows_a4) + '\n', '')
+            if pdir == 'kittrial':
+                return subprocess.CompletedProcess(argv, 0, '\n'.join(json.dumps(r) for r in rows_a4) + '\n', '')
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', '')
+
+        sh_exits = [0]
+        @contextlib.contextmanager
+        def _bump_prog_ver_review(root, timeout=interface_lock.TIMEOUT, *, shared=False):
+            with orig_held(root, timeout=timeout, shared=shared):
+                yield
+            if shared:
+                sh_exits[0] += 1
+                if sh_exits[0] == 1:
+                    cur_links_v['program'] = list(live_map['program']) + [sibling_ref]
+
+        req_a4 = {
+            'project': 'kittrial', 'actor': 'usr_e000000000000001', 'action': 'review',
+            'args': ['kittrial-a4', '@attachment:0'],
+            'attachments': {'0': {'flag': '--file', 'text': json.dumps(_contribute_payload('kittrial-a4', 'op-a4', SHA1))}},
+            'operation_id': 'op-a4',
+            'authority': {'user_id': 'usr_e000000000000001', 'session_hash': 'sess_opus_r9', 'via': 'session',
+                          'project': 'kittrial', 'capability': 'reviews.write'},
+        }
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_a4), \
+             mock.patch.object(reference_records, 'links', side_effect=_links_v), \
+             mock.patch.object(interface_lock, 'held', side_effect=_bump_prog_ver_review):
+            with self.assertRaises(dispatch_pairing.PairingRefusal,
+                                   msg='A4: program_ref_version drift on review write must refuse 409') as a4_err:
+                endpoint.execute(self.root, req_a4, authority_config=acfg)
+        self.assertEqual(a4_err.exception.status, 409)
+        self.assertEqual(a4_err.exception.code, 'concurrent_state_change')
+        self.assertEqual(comments_a4, [])
+
+    # --- 4. s1r10-g4-board-prefilter (GLM G4, MUST; Probe B1, B2, B3 over HTTP) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r11_04_g4_board_prefilter_b1_b2_b3_over_http(self):
+        """s1r10-g4-board-prefilter over HTTP GET /v1/projects/{pid}/board (EndpointBackend):
+        (B1) P2 credential with live coordinator grant on LIVE program gets HTTP 200 scope='all' (not 404);
+        (B2) unprivileged P2 credential issued by a web_operator gets HTTP 404 WITHOUT entering interface_lock(SH);
+        (B3) coordinator of unrelated project gets HTTP 404 (not 409 existence oracle) on existing INDETERMINATE area."""
+        import contextlib
+        import dispatch_board
+        import http_service
+        import interface_lock
+
+        auth = copy.deepcopy(self.auth_state)
+        auth['projects']['otherproj'] = {'id': 'otherproj', 'name': 'otherproj', 'created_at': '2026-12-01T00:00:00Z'}
+        auth['memberships']['otherproj'] = {}
+        auth['users']['usr_wop0000000000001'] = {
+            'id': 'usr_wop0000000000001', 'username': 'wop', 'display_name': 'Wop', 'superuser': False, 'disabled': False,
+        }
+        auth['users']['usr_oth0000000000001'] = {
+            'id': 'usr_oth0000000000001', 'username': 'oth', 'display_name': 'Oth', 'superuser': False, 'disabled': False,
+        }
+        auth['memberships']['program']['usr_a000000000000001'] = 'owner'
+        auth['memberships']['otherproj']['usr_wop0000000000001'] = 'member'
+        auth['memberships']['otherproj']['usr_oth0000000000001'] = 'coordinator'
+        auth['sessions']['sess_oth'] = {
+            'user_id': 'usr_oth0000000000001', 'revoked': False,
+            'absolute_expires': 4_000_000_000.0, 'idle_expires': 4_000_000_000.0,
+        }
+        auth['agents'] = {
+            'agent_0000000000000001': {
+                'id': 'agent_0000000000000001', 'name': 'prog-pm-agent', 'enabled': True,
+                'owner': 'usr_a000000000000001', 'projects': ['program'], 'scopes': ['read', 'tasks', 'reviews'],
+            },
+            'agent_0000000000000002': {
+                'id': 'agent_0000000000000002', 'name': 'wop-unpriv-agent', 'enabled': True,
+                'owner': 'usr_wop0000000000001', 'projects': ['otherproj'], 'scopes': ['read'],
+            },
+        }
+        auth['coordinator_grants'] = {
+            'program': {'agent_0000000000000001': {'granted_by': 'usr_a000000000000001', 'granted_at': '2026-12-01T00:00:00Z'}},
+        }
+        auth['credentials'] = {
+            'cred_prog_pm': {
+                'id': 'cred_prog_pm', 'user_id': 'usr_a000000000000001', 'agent_id': 'agent_0000000000000001',
+                'project_id': None, 'scopes': ['read', 'tasks', 'reviews'], 'revoked': False,
+                'issued_at': 1_700_000_000.0, 'expires_at': 4_000_000_000.0,
+            },
+            'cred_wop_unpriv': {
+                'id': 'cred_wop_unpriv', 'user_id': 'usr_wop0000000000001', 'agent_id': 'agent_0000000000000002',
+                'project_id': None, 'scopes': ['read'], 'revoked': False,
+                'issued_at': 1_700_000_000.0, 'expires_at': 4_000_000_000.0,
+            },
+        }
+        auth['web_operators'] = ['usr_wop0000000000001']
+        self._write_http_state(auth)
+
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('kittrial',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        live_map = self._live_link_items('program', 'kittrial')
+        def _fake_nat(argv, env=None, timeout=None):
+            pdir = Path(argv[argv.index('--directory') + 1]).name
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', '')
+
+        _, _, handler = self._make_canonical_http_handler(state=auth, native_run_hook=_fake_nat, prog_links_map=live_map)
+        handler.path = '/v1/projects/kittrial/board'
+
+        # (B1) Legitimate P2 program-PM credential -> HTTP 200 scope='all'
+        p2_pm = http_service.Principal(
+            'usr_a000000000000001', 'PM', False, 'credential', 'agent_0000000000000001',
+            credential_id='cred_prog_pm', scopes=('read', 'tasks', 'reviews'), agent_id='agent_0000000000000001',
+        )
+        ctx_b1 = http_service.RouteContext(p2_pm, {}, {}, {'pid': 'kittrial'}, 'req-b1', None, None, 'credential', True, None)
+        try:
+            st_b1, body_b1 = handler.project_board(ctx_b1)
+        except http_service.HttpError as err:
+            self.fail('G4 (B1): legitimate P2 program-PM credential refused HTTP %s %s %s' % (err.status, err.code, err.message))
+        self.assertEqual(st_b1, 200)
+        self.assertEqual(body_b1.get('scope'), 'all')
+
+        # (B2) Unprivileged P2 credential issued by a web_operator -> HTTP 404 with ZERO interface_lock(SH) entry
+        p2_wop = http_service.Principal(
+            'usr_wop0000000000001', 'Wop', False, 'credential', 'agent_0000000000000002',
+            credential_id='cred_wop_unpriv', scopes=('read',), agent_id='agent_0000000000000002',
+        )
+        ctx_b2 = http_service.RouteContext(p2_wop, {}, {}, {'pid': 'kittrial'}, 'req-b2', None, None, 'credential', True, None)
+        orig_held = interface_lock.held
+        if_b2 = []
+        @contextlib.contextmanager
+        def _spy_b2(r, timeout=interface_lock.TIMEOUT, *, shared=False):
+            if_b2.append(shared)
+            with orig_held(r, timeout=timeout, shared=shared):
+                yield
+        with mock.patch.object(interface_lock, 'held', side_effect=_spy_b2):
+            with self.assertRaises(http_service.HttpError) as b2_err:
+                handler.project_board(ctx_b2)
+        self.assertEqual(b2_err.exception.status, 404)
+        self.assertEqual(if_b2, [], 'G4 (B2): web_operator-issued P2 credential MUST NOT enter interface_lock(SH)')
+
+        # (B3) Unrelated-project coordinator on existing INDETERMINATE area vs nonexistent project -> identical 404!
+        dispatch_board.mark_program_ever(area_store, program='program', now='2026-12-09T10:05:00Z')
+        oth_p = http_service.Principal('usr_oth0000000000001', 'Oth', False, 'session', 'usr_oth0000000000001', session_hash='sess_oth')
+        _, _, handler_ind = self._make_canonical_http_handler(state=auth, native_run_hook=_fake_nat, prog_links_map={'kittrial': [], 'program': []})
+        handler_ind.path = '/v1/projects/kittrial/board'
+        ctx_b3_ex = http_service.RouteContext(oth_p, {}, {}, {'pid': 'kittrial'}, 'req-b3-ex', None, None, 'session', True, None)
+        with self.assertRaises(http_service.HttpError) as b3_ex_err:
+            handler_ind.project_board(ctx_b3_ex)
+        handler_ind.path = '/v1/projects/nosuchproj/board'
+        ctx_b3_no = http_service.RouteContext(oth_p, {}, {}, {'pid': 'nosuchproj'}, 'req-b3-no', None, None, 'session', True, None)
+        with self.assertRaises(http_service.HttpError) as b3_no_err:
+            handler_ind.project_board(ctx_b3_no)
+        self.assertEqual(b3_ex_err.exception.status, 404,
+                         'G4 (B3): unrelated-project coordinator on INDETERMINATE area must get 404, not 409 oracle (got %s)'
+                         % b3_ex_err.exception.status)
+        self.assertEqual(b3_ex_err.exception.code, b3_no_err.exception.code)
+        self.assertEqual(b3_ex_err.exception.message, b3_no_err.exception.message)
+
+    # --- 5. s1r10-n1-unlink-retire (Opus N1, MUST) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r11_05_n1_unlink_retires_previous_unlink_no_replay(self):
+        """s1r10-n1-unlink-retire (Opus N1): on a LIVE-linked area with an un-retired unlink record (D_old),
+        a successful canonical unlink with D_new must retire D_old into retired_unlinks so replaying D_old is 409."""
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import reference_records
+
+        su_state = copy.deepcopy(self.auth_state)
+        su_state['memberships']['program']['usr_f000000000000001'] = 'owner'
+        self._write_http_state(su_state)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('bigblue',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:01Z')
+        dec_old, _, old_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-n1-old',
+            'Unlink-dispatch: project=kittrial program=program\n', author_id='usr_f000000000000001', state=su_state,
+        )
+        dec_new, _, new_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-n1-new',
+            'Unlink-dispatch: project=kittrial program=program\n', author_id='usr_f000000000000001', state=su_state,
+        )
+        snap = area_store.read_raw()
+        snap['program_ever'] = True
+        snap['unlinked'] = {
+            'schema_version': 1, 'kind': 'dispatch-unlink-v1', 'project': 'kittrial', 'program': 'program',
+            'program_revision_at_unlink': 1, 'decision_ref': old_ref, 'reason': 'old unlink',
+            'unlinked_by': 'host-op', 'unlinked_at': '2026-12-01T00:00:00Z',
+        }
+        area_store._write_raw_for_test(snap)
+        links_map = self._live_link_items('program', 'kittrial')
+        rows_map = {'dec-n1-old': dec_old, 'dec-n1-new': dec_new}
+        def _fake_nat(argv, env=None, timeout=None):
+            for k, v in rows_map.items():
+                if 'show' in argv and k in argv:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([v]) + '\n', '')
+            pdir = Path(argv[argv.index('--directory') + 1]).name
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', '')
+        def _fake_links(rws, ops=None):
+            for r in (rws or ()):
+                rid = str(r.get('id', ''))
+                if rid.startswith('program-'):
+                    return {'schema_version': 1, 'items': links_map['program']}
+                if rid.startswith('kittrial-'):
+                    return {'schema_version': 1, 'items': links_map['kittrial']}
+            return {'schema_version': 1, 'items': []}
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat), \
+             mock.patch.object(reference_records, 'links', side_effect=_fake_links):
+            res_new = endpoint.execute(self.root, {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'dispatch-board',
+                'args': ['unlink'], 'body': {'program': 'program', 'override_decision_id': new_ref, 'reason': 'new unlink'},
+                'operation_id': 'op-n1-new',
+            })
+        self.assertEqual(res_new.get('returncode'), 0)
+        after = area_store.read_raw()
+        self.assertEqual((after.get('unlinked') or {}).get('decision_ref'), new_ref)
+        retired_refs = [r.get('decision_ref') for r in (after.get('retired_unlinks') or []) if isinstance(r, dict)]
+        self.assertIn(old_ref, retired_refs, 'N1: successful unlink MUST retire previous unlinked decision_ref into retired_unlinks')
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat), \
+             mock.patch.object(reference_records, 'links', side_effect=_fake_links):
+            with self.assertRaises(dispatch_pairing.PairingRefusal,
+                                   msg='N1: replaying already-consumed D_old MUST be refused 409') as rep_err:
+                endpoint.execute(self.root, {
+                    'project': 'kittrial', 'actor': 'host-op', 'action': 'dispatch-board',
+                    'args': ['unlink'], 'body': {'program': 'program', 'override_decision_id': old_ref, 'reason': 'replay'},
+                    'operation_id': 'op-n1-old-replay',
+                })
+        self.assertEqual(rep_err.exception.status, 409)
+        self.assertEqual(rep_err.exception.code, 'override_refused')
+
+    # --- 6. s1r10-n2-restore-newer-pending (Opus N2, MUST) + GLM M09 + Opus D2 ---
+    @unittest.skipIf(os.name == 'nt', 'restore_coordination imports fcntl (POSIX-only)')
+    def test_r11_06_n2_restore_preserves_newer_live_pending_and_m09_d2(self):
+        """s1r10-n2-restore-newer-pending + M09 + D2:
+        (a) Opus N2 reuse sequence via admin.restore_coordination: backup with OLDER resolution (10:02)
+            MUST NOT drop a NEWER live pending latch (10:05) on 1st OR 2nd restore;
+        (b) GLM M09: backup with NEWER resolution (10:10) over older live pending (10:05) reconciles and emits 'reconciled' in stderr;
+        (c) Opus D2: record_pending_security_latch pops stale resolved_pending_security_latches[op_key]."""
+        import admin
+        import contextlib
+        import dispatch_board
+
+        st = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(st, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        k = 'create-op-reuse1'
+        # Attempt 1: pre-latch at 10:01, pre-write refused at 10:02 -> resolved[k] at 10:02
+        dispatch_board.record_pending_security_latch(st, k, caller='host-op', now='2026-12-09T10:01:00Z')
+        dispatch_board.clear_pending_security_latch(st, k, caller='host-op', now='2026-12-09T10:02:00Z')
+        backup_older_res = st.read_raw()
+        self.assertIn(k, backup_older_res.get('resolved_pending_security_latches') or {})
+
+        # Attempt 2 (exact retry at 10:05): P7 pops stale resolved[k] (kills D2!) and writes newer pending[k]
+        dispatch_board.record_pending_security_latch(st, k, caller='host-op', now='2026-12-09T10:05:00Z')
+        live_snap = st.read_raw()
+        self.assertNotIn(k, live_snap.get('resolved_pending_security_latches') or {},
+                         'D2: record_pending_security_latch must pop stale resolved_pending_security_latches[op_key]')
+        self.assertIn(k, live_snap.get('pending_security_latches') or {})
+
+        bak_dir = self.root / 'backups'
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        (bak_dir / 'bakreuse.coordination.json').write_text(json.dumps({
+            'schema_version': 1, 'project': 'kittrial', 'status': 'complete',
+            'files': {'.dispatch-board.json': backup_older_res},
+        }), encoding='utf-8')
+        for run_i in (1, 2):
+            err_buf = io.StringIO()
+            with mock.patch.object(admin, 'run_bd', return_value=''), \
+                 contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(io.StringIO()):
+                admin.restore_coordination(self.root, 'bakreuse', 'kittrial')
+            after = st.read_raw()
+            self.assertIn(k, after.get('pending_security_latches') or {},
+                          'N2 (run %d): restore MUST NOT drop a live pending latch newer than backup resolution' % run_i)
+            self.assertIn(k, err_buf.getvalue(), 'N2 (run %d): restore must report preserved newer live pending' % run_i)
+
+        # (b) GLM M09: backup resolution NEWER than live pending MUST reconcile AND emit 'reconciled' in stderr!
+        k_m09 = 'create-op-m09'
+        dispatch_board.record_pending_security_latch(st, k_m09, caller='host-op', now='2026-12-09T10:05:00Z')
+        live_m09 = st.read_raw()
+        dispatch_board.reconcile_pending_security_latch(st, k_m09, 'kit-m09', caller='host-op', now='2026-12-09T10:10:00Z')
+        bak_m09 = st.read_raw()
+        st._write_raw_for_test(live_m09)
+        (bak_dir / 'bakm09.coordination.json').write_text(json.dumps({
+            'schema_version': 1, 'project': 'kittrial', 'status': 'complete',
+            'files': {'.dispatch-board.json': bak_m09},
+        }), encoding='utf-8')
+        err_m09 = io.StringIO()
+        with mock.patch.object(admin, 'run_bd', return_value=''), \
+             contextlib.redirect_stderr(err_m09), contextlib.redirect_stdout(io.StringIO()):
+            admin.restore_coordination(self.root, 'bakm09', 'kittrial')
+        after_m09 = st.read_raw()
+        self.assertNotIn(k_m09, after_m09.get('pending_security_latches') or {})
+        self.assertIn(k_m09, after_m09.get('resolved_pending_security_latches') or {})
+        self.assertIn('reconciled', err_m09.getvalue().lower(),
+                      'M09: restore reconciling live pending against newer backup resolution must report reconciled in stderr')
+
+    # --- 7. s1r10-g5-bd-post-native + s1r10-n3-post-native (GLM G5 + Opus N3, SHOULD) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r11_07_g5_n3_bd_post_native_redecide_and_locks(self):
+        """s1r10-g5-bd-post-native / s1r10-n3-post-native:
+        (a) GLM Probe E2: area starts RETIRED (inactive); during native 'bd create -l security', program board
+            voids unlink (C3 -> INDETERMINATE). Post-native re-decide MUST latch the created security task;
+        (b) Post-native final latch snapshot MUST hold BOTH interface_lock(SH) AND authority_lock(SH)."""
+        import dispatch_board
+        import endpoint
+        import http_authority
+        import interface_lock
+        import reference_records
+
+        su_state = copy.deepcopy(self.auth_state)
+        su_state['memberships']['program']['usr_f000000000000001'] = 'owner'
+        st_path = self._write_http_state(su_state)
+        auth_lock_path = Path(http_authority.AuthorityConfig(str(st_path)).lock)
+        iface_lock_path = self.root / interface_lock.LOCK_FILE
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('bigblue',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dec_u, _, u_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-g5-unl',
+            'Unlink-dispatch: project=kittrial program=program\n', author_id='usr_f000000000000001', state=su_state,
+        )
+        live_map = self._live_link_items('program', 'kittrial')
+        def _nat_u(argv, env=None, timeout=None):
+            if 'show' in argv and 'dec-g5-unl' in argv:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([dec_u]) + '\n', '')
+            pdir = Path(argv[argv.index('--directory') + 1]).name
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', '')
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_u), \
+             mock.patch.object(reference_records, 'links', side_effect=lambda rows, ops=None: {
+                 'schema_version': 1,
+                 'items': live_map['program'] if any(str(r.get('id', '')).startswith('program-') for r in rows) else live_map['kittrial'],
+             }):
+            self.assertEqual(endpoint.execute(self.root, {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'dispatch-board',
+                'args': ['unlink'], 'body': {'program': 'program', 'override_decision_id': u_ref, 'reason': 'retire'},
+            })['returncode'], 0)
+
+        post_locks = []
+        orig_after_bd = dispatch_board.latch_sticky_security_after_bd
+        def _spy_after_bd(*a, **kw):
+            post_locks.append((
+                _probe_lock_conflict(iface_lock_path, probe_shared=False),
+                _probe_lock_conflict(iface_lock_path, probe_shared=True),
+                _probe_lock_conflict(auth_lock_path, probe_shared=False),
+                _probe_lock_conflict(auth_lock_path, probe_shared=True),
+            ))
+            return orig_after_bd(*a, **kw)
+
+        def _bd_subproc(argv, *a, **kw):
+            with interface_lock.held(self.root, shared=True, timeout=0.5):
+                dispatch_board.lane_set(
+                    prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('bigblue', 'kittrial')),
+                    caller='host-op', is_pm=True, is_area_coord=True, reason='re-activate', now='2026-12-09T10:15:00Z',
+                )
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'id': 'kittrial-sec-gap', 'labels': ['security']}) + '\n', '')
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_u), \
+             mock.patch.object(endpoint.subprocess, 'run', side_effect=_bd_subproc), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}), \
+             mock.patch.object(dispatch_board, 'latch_sticky_security_after_bd', side_effect=_spy_after_bd):
+            res = endpoint.execute(self.root, {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'args': ['create', 'SecGapTask', '-l', 'security', '--json'],
+            })
+        self.assertEqual(res.get('returncode'), 0)
+        snap = area_store.read_raw()
+        self.assertIn('kittrial-sec-gap', snap.get('sticky_security') or {},
+                      'G5/N3: RETIRED->C3-voided flip during native bd create -l security MUST latch created task')
+        self.assertEqual(post_locks, [(True, False, True, False)],
+                         'G5/N3: post-native latch MUST hold BOTH interface_lock(SH) and authority_lock(SH): %r' % (post_locks,))
+
+    # --- 8. s1r10-g6-busy-bounds (GLM G6, SHOULD; Probe F Hold #1 + Hold #2 M24/J3) ---
+    @unittest.skipIf(os.name == 'nt', 'POSIX flock threading busy-bounds test')
+    def test_r11_08_g6_busy_bounds_hold1_and_hold2_timeout(self):
+        """s1r10-g6-busy-bounds:
+        (a) Hold #1 (_resolve_dispatch_context under interface_lock(SH)) bounds .coordination.lock wait and returns 503 Busy;
+        (b) Hold #2 (endpoint.py:3218) bounds .coordination.lock wait through endpoint.execute -> 503 Busy (kills M24 / J3)."""
+        import contextlib
+        import dispatch_board
+        import endpoint
+        import fcntl
+        import interface_lock
+        import reference_records
+        import threading
+        import time
+
+        self._write_http_state(self.auth_state)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        def _fake_nat(argv, env=None, timeout=None):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'id': 'kittrial-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', '')
+
+        # (a) Hold #1 bounded wait (GLM Probe F): hold .coordination.lock EX for 0.6s while TIMEOUT=0.15s
+        lock_ready = threading.Event()
+        release_ev = threading.Event()
+        def _hold_ex():
+            with (self.area_dir / '.coordination.lock').open('a') as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                lock_ready.set()
+                release_ev.wait(timeout=0.7)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        th1 = threading.Thread(target=_hold_ex)
+        th1.start()
+        self.assertTrue(lock_ready.wait(timeout=2.0))
+        try:
+            with mock.patch.object(interface_lock, 'TIMEOUT', 0.15), \
+                 mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat), \
+                 mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+                t0 = time.monotonic()
+                res1 = endpoint.execute(self.root, {
+                    'project': 'kittrial', 'actor': 'host-op', 'action': 'work', 'args': ['board'],
+                })
+                dt1 = time.monotonic() - t0
+        finally:
+            release_ev.set()
+            th1.join(timeout=2.0)
+        self.assertEqual(res1.get('records_status'), 503,
+                         'G6: Hold #1 under interface_lock(SH) MUST time out with 503 Busy (got %r in %.2fs)' % (res1, dt1))
+        self.assertLess(dt1, 0.55, 'G6: Hold #1 must not block until holder releases (took %.2fs)' % dt1)
+
+        # (b) Hold #2 bounded wait through endpoint.execute (kills GLM M24 and Opus J3!)
+        orig_held = interface_lock.held
+        sh_exits = [0]
+        hold2_thread = [None]
+        release_ev2 = threading.Event()
+        @contextlib.contextmanager
+        def _lock_before_hold2(r, timeout=None, *, shared=False):
+            eff_to = interface_lock.TIMEOUT if timeout is None else timeout
+            with orig_held(r, timeout=eff_to, shared=shared):
+                yield
+            if shared:
+                sh_exits[0] += 1
+                if sh_exits[0] == 1:
+                    rdy2 = threading.Event()
+                    def _hold_ex2():
+                        with (self.area_dir / '.coordination.lock').open('a') as fh2:
+                            fcntl.flock(fh2, fcntl.LOCK_EX)
+                            rdy2.set()
+                            release_ev2.wait(timeout=0.7)
+                            fcntl.flock(fh2, fcntl.LOCK_UN)
+                    th2 = threading.Thread(target=_hold_ex2)
+                    th2.start()
+                    hold2_thread[0] = th2
+                    rdy2.wait(timeout=2.0)
+        try:
+            with mock.patch.object(interface_lock, 'TIMEOUT', 0.15), \
+                 mock.patch.object(interface_lock, 'held', side_effect=_lock_before_hold2), \
+                 mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat), \
+                 mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+                t0 = time.monotonic()
+                res2 = endpoint.execute(self.root, {
+                    'project': 'kittrial', 'actor': 'host-op', 'action': 'work', 'args': ['board'],
+                })
+                dt2 = time.monotonic() - t0
+        finally:
+            release_ev2.set()
+            if hold2_thread[0] is not None:
+                hold2_thread[0].join(timeout=2.0)
+        self.assertEqual(res2.get('records_status'), 503,
+                         'M24/J3: Hold #2 under interface_lock(SH) MUST time out with 503 Busy (got %r in %.2fs)' % (res2, dt2))
+        self.assertLess(dt2, 0.55, 'M24/J3: Hold #2 must not block unboundedly (took %.2fs)' % dt2)
+
+    # --- 9. s1r10-g7-pins + s1r10-n11-vacuous-pins (GLM G7/Probe G/M12/M13 + Opus N7/N11/o06) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint/admin imports fcntl (POSIX-only)')
+    def test_r11_09_g7_n11_surviving_mutant_pins_and_probe_g(self):
+        """s1r10-g7-pins + s1r10-n11-vacuous-pins + Opus N7/N12:
+        (a) GLM Probe G: direct InProcessBackend.board_read(member, scope='all', decision=None) clamps to scope='own';
+        (b) GLM G7 / Opus N7: review_standards.inspect_review_git_prelock passes area_store= so None dctx fails closed on board;
+        (c) GLM M12: InProcessBackend recommend captures lane_vendor_provenance on stored recommendation;
+        (d) GLM M13: decision_from_dispatch_context(None) fails closed on a history-only area (no board file);
+        (e) Opus N11(a) (C2+C3): unknown recommend on fixture where fresh recommend WOULD succeed still returns 124 (0 writes);
+        (f) Opus N11(c) (G1): non-None dctx without decision on board-free fixture raises TypeError strictly;
+        (g) Opus N11(d) (P8'): legacy build record with lane_identity_edited=True refused even when live lane is unedited;
+        (h) Opus N12 (o06): admin.dispatch_reconcile_pending rejects abbreviated --task-id mismatching row['id']."""
+        import admin
+        import dispatch_authority as da
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import http_authority
+        import http_service
+        import reference_records
+        import review_standards
+        import review_workflow
+
+        # (a) GLM Probe G: direct InProcessBackend.board_read(member, scope='all', decision=None) clamps to 'own'
+        svc, backend, _handler, _ = self._make_inprocess_http_handler(state=self.auth_state)
+        with svc.store.lock:
+            svc.state['memberships']['kittrial']['usr_e000000000000001'] = 'member'
+            ip_store = backend._dispatch_store('kittrial', writable=True)
+            dispatch_board.lane_set(ip_store, self._sample_local_lane('opusw', 'opusw-actor', vendor='anthropic'),
+                                    caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+            dispatch_board.lane_set(ip_store, self._sample_local_lane('agyneon', 'agyneon-actor', vendor='google'),
+                                    caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:01Z')
+        member_p = http_service.Principal('usr_e000000000000001', 'M1', False, 'session', 'opusw-actor', session_hash='sess_m1')
+        body_g = backend.board_read('kittrial', member_p, [], 'opusw-actor', scope='all')
+        self.assertEqual(body_g.get('scope'), 'own',
+                         'G7/Probe G: direct InProcessBackend.board_read(member, scope="all", decision=None) must clamp to own')
+        self.assertEqual([l['lane_id'] for l in body_g.get('lanes', [])], ['opusw'])
+
+        # (c) GLM M12: InProcessBackend recommend captures lane_vendor_provenance on stored recommendation
+        with svc.store.lock:
+            svc.state['memberships']['kittrial']['usr_c000000000000001'] = 'member'
+            svc.state['users']['usr_c000000000000001'] = {
+                'id': 'usr_c000000000000001', 'username': 'agyneon-actor', 'display_name': 'Agy',
+                'superuser': False, 'disabled': False,
+            }
+            svc.state['sessions']['sess_m12'] = {
+                'user_id': 'usr_c000000000000001', 'revoked': False,
+                'absolute_expires': 4_000_000_000.0, 'idle_expires': 4_000_000_000.0,
+            }
+            t_m12 = backend._task_create(member_p, 'kittrial', {'title': 'M12 task'})
+            tid_m12 = t_m12['id']
+            backend.state['tasks'][tid_m12]['assignee'] = 'opusw-actor'
+            # Contribute first so build_attribution is recorded for opusw (anthropic)
+            c_res_m12 = backend._review_add(member_p, 'kittrial', {
+                'task_id': tid_m12, 'operation': 'contribute', 'operation_id': 'op-m12-c',
+                'commit': SHA1, 'base_commit': BASE_SHA, 'bundle_sha256': BUNDLE_SHA, 'summary': 'build m12',
+            })
+            cid_m12 = c_res_m12['contribution']['id']
+            rev_p_m12 = http_service.Principal('usr_c000000000000001', 'Agy', False, 'session', 'agyneon-actor', session_hash='sess_m12')
+            backend._review_add(rev_p_m12, 'kittrial', {
+                'task_id': tid_m12, 'operation': 'recommend', 'operation_id': 'op-m12-r',
+                'contribution': cid_m12, 'commit': SHA1, 'verdict': 'approve', 'summary': 'lgtm', 'items': [],
+            })
+        rec_saved = (backend.state.get('recommendations') or {}).get(tid_m12, [{}])[-1]
+        self.assertIsInstance(rec_saved.get('lane_vendor_provenance'), dict,
+                              'M12: InProcessBackend recommend MUST capture lane_vendor_provenance on stored record')
+        self.assertEqual(rec_saved['lane_vendor_provenance'].get('vendor'), 'google')
+
+        # (b) GLM G7 / Opus N7: review_standards.inspect_review_git_prelock passes area_store= on approve with None dctx
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('opusw', 'opusw-actor', vendor='anthropic'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor', vendor='google'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:01Z')
+        app_payload_n7 = {
+            'schema_version': 1, 'operation': 'approve', 'operation_id': 'op-n7-app',
+            'task': 'kit-n7', 'contribution': 'cmt_n7', 'previous': 'cmt_n7',
+        }
+        with self.assertRaises(dispatch_pairing.PairingRefusal,
+                               msg='G7/N7: inspect_review_git_prelock with None dctx and board on disk must refuse 409') as n7_err:
+            review_standards.inspect_review_git_prelock(
+                self.root, self.area_dir, 'kittrial', ['kit-n7', '@attachment:0'],
+                {'0': {'flag': '--file', 'text': json.dumps(app_payload_n7)}},
+                lambda _tid: '[]', actor='host-op', operators=['host-op'],
+                coordinator_writes=True, verified_web_authority=False, dispatch_context=None,
+            )
+        self.assertEqual(n7_err.exception.status, 409)
+        self.assertEqual(n7_err.exception.code, 'missing_decision')
+
+        # (d) GLM M13: decision_from_dispatch_context(None) fails closed on a history-only area (no board file!)
+        hist_dir = self.projects / 'histonly'
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        hist_store = dispatch_board.HostDispatchStore(hist_dir, 'histonly')
+        dispatch_board.mark_program_ever(hist_store, program='program', now='2026-12-09T10:00:00Z')
+        # Remove board JSON and journal dir so ONLY the durable program_ever history marker remains!
+        if hist_store.board_path.exists():
+            hist_store.board_path.unlink()
+        if hist_store.journal_dir.exists():
+            shutil.rmtree(hist_store.journal_dir)
+        self.assertFalse(hist_store.exists())
+        self.assertTrue(dispatch_board.read_program_ever_history(hist_dir, 'histonly'))
+        with self.assertRaises(dispatch_pairing.PairingRefusal,
+                               msg='M13: decision_from_dispatch_context(None) must fail closed on history-only area') as m13_err:
+            da.decision_from_dispatch_context(
+                None, actor='host-op', area_project='histonly', area_store=hist_store, operators=['host-op'],
+            )
+        self.assertEqual(m13_err.exception.status, 409)
+        self.assertEqual(m13_err.exception.code, 'missing_decision')
+
+        # (f) Opus N11(c) (G1): non-None dispatch_context without decision on BOARD-FREE fixture MUST raise TypeError!
+        bf_dir = self.projects / 'bfproj_g1'
+        bf_dir.mkdir(parents=True, exist_ok=True)
+        bf_store = dispatch_board.HostDispatchStore(bf_dir, 'bfproj_g1')
+        self.assertFalse(bf_store.exists())
+        with self.assertRaises(TypeError, msg='N11(c)/G1: non-None dctx without decision on board-free area must raise TypeError'):
+            da.decision_from_dispatch_context(
+                {'area_store': bf_store, 'is_pm': True},
+                actor='host-op', area_project='bfproj_g1', area_store=bf_store, operators=['host-op'],
+            )
+
+        # (e) Opus N11(a) (C2+C3): unknown recommend on fixture where a fresh recommend WOULD SUCCEED!
+        self._write_http_state(self.auth_state)
+        rows_c23 = _make_fake_bd_rows('kit-c23', assignee='opusw-actor')
+        cid_c23 = 'cmt_c23_c1'
+        rows_c23[0]['comments'].append({
+            'id': cid_c23, 'author': 'opusw-actor', 'created_at': '2026-12-09T10:05:00Z',
+            'text': review_workflow.PREFIX + review_workflow.canonical_bytes(
+                _contribute_payload('kit-c23', 'op-c23-c1', SHA1)
+            ).decode(),
+        })
+        # Record a valid build attribution so a fresh recommend by agyneon-actor WOULD succeed!
+        dec_c23 = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), caller_is_pm=True, is_area_coord=True,
+            principal=da.Principal(route='host', kind='host', verified_id='host-op', verified=True, actor='host-op'),
+            operators=['host-op'],
+        )
+        dispatch_board.record_contribute_attribution(
+            area_store, task_id='kit-c23', contribution_id=cid_c23, commit=SHA1, actor='opusw-actor',
+            native_labels=(), decision=dec_c23, now='2026-12-09T10:05:00Z',
+        )
+        writes_c23 = []
+        def _nat_c23(argv, env=None, timeout=None):
+            if 'comments' in argv and 'add' in argv:
+                writes_c23.append(argv)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({'id': 'cmt_c23_r1'}) + '\n', '')
+            if 'show' in argv:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(rows_c23) + '\n', '')
+            return subprocess.CompletedProcess(argv, 0, '\n'.join(json.dumps(r) for r in rows_c23) + '\n', '')
+
+        rec_p_c23 = {
+            'schema_version': 1, 'operation': 'recommend', 'operation_id': 'op-c23-rec-ok',
+            'task': 'kit-c23', 'contribution': cid_c23, 'commit': SHA1, 'verdict': 'approve', 'summary': 'lgtm', 'items': [],
+        }
+        req_c23 = {
+            'project': 'kittrial', 'actor': 'agyneon-actor', 'action': 'review',
+            'args': ['kit-c23', '@attachment:0'],
+            'attachments': {'0': {'flag': '--file', 'text': json.dumps(rec_p_c23)}},
+            'operation_id': 'op-c23-rec-ok',
+        }
+        j_c23 = http_authority.OperationJournal(endpoint.journal_path(self.area_dir))
+        j_c23.reserve('op-c23-rec-ok', http_authority.operation_hash(req_c23), http_authority.principal_key(req_c23, False))
+        j_c23.mark_unknown('op-c23-rec-ok')
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_c23), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            res_c23 = endpoint.execute(self.root, req_c23)
+        self.assertEqual(res_c23.get('returncode'), 124,
+                         'N11(a)/C2+C3: unknown recommend on valid fixture MUST return 124, not execute fresh recommend')
+        self.assertEqual(writes_c23, [], 'N11(a)/C2+C3: zero comments may be written on unknown recommend')
+        # Positive control: with a fresh operation_id, the exact same fixture DOES succeed rc=0!
+        rec_p_ctrl = dict(rec_p_c23, operation_id='op-c23-rec-fresh')
+        req_ctrl = dict(req_c23, operation_id='op-c23-rec-fresh',
+                        attachments={'0': {'flag': '--file', 'text': json.dumps(rec_p_ctrl)}})
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat_c23), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            res_ctrl = endpoint.execute(self.root, req_ctrl)
+        self.assertEqual(res_ctrl.get('returncode'), 0, 'N11(a) positive control: fresh recommend must succeed on this fixture')
+
+        # (g) Opus N11(d) (P8'): legacy build record with lane_identity_edited=True refused even when live lane is unedited
+        snap_p8 = area_store.read_raw()
+        snap_p8['lanes']['opusw']['identity_edited'] = False
+        k_p8 = dispatch_pairing.attribution_key('kittrial', 'kit-p8', 'cmt_p8', SHA1)
+        snap_p8['build_attributions'][k_p8] = {
+            'schema_version': 1, 'kind': 'build-attribution-v1', 'project': 'kittrial',
+            'task_id': 'kit-p8', 'contribution_id': 'cmt_p8', 'commit': SHA1,
+            'builder_lane': 'opusw', 'builder_vendor': 'anthropic',
+            'lane_identity_edited': True,
+            'writer_authority': {'route': 'host', 'kind': 'host', 'verified_id': 'host-op', 'verified': True, 'actor': 'host-op'},
+        }
+        dec_p8 = _decision_from_raw(
+            project='kittrial', area_board=snap_p8, authority_state=self.auth_state, operators=['host-op'],
+        )
+        with self.assertRaises(dispatch_pairing.PairingRefusal,
+                               msg="N11(d)/P8': legacy record with lane_identity_edited=True must be refused even on unedited live lane") as p8_err:
+            dispatch_pairing.check_pairing(
+                stage='approve', project='kittrial', task_id='kit-p8',
+                native_labels=(), contribution_id='cmt_p8', commit=SHA1,
+                builder_actor='opusw-actor', approver_actor='ac-actor',
+                standing_recommendations=[{
+                    'author': 'agyneon-actor', 'author_party': ['person', 'usr_c000000000000001'],
+                    'contribution': 'cmt_p8', 'commit': SHA1, 'reviewer_lane': 'agyneon',
+                    'reviewer_vendor': 'google', 'author_verified': True,
+                }],
+                decision=dec_p8,
+            )
+        self.assertEqual(p8_err.exception.code, 'unknown_vendor')
+
+        # (h) Opus N12 (o06): admin.dispatch_reconcile_pending rejects abbreviated --task-id mismatching row['id']
+        dispatch_board.record_pending_security_latch(area_store, 'create-op-o06', caller='host-op', now='2026-12-09T10:20:00Z')
+        j_c23.reserve('o06', 'hash-o06', 'host:host-op')
+        j_c23.mark_unknown('o06')
+        with mock.patch.object(
+            endpoint.native, 'run',
+            return_value=subprocess.CompletedProcess([], 0, json.dumps([{'id': 'kit-1', 'labels': ['security']}]) + '\n', ''),
+        ):
+            with self.assertRaises(ValueError, msg='o06: abbreviated --task-id mismatching row["id"] must be refused'):
+                admin.dispatch_reconcile_pending(
+                    self.root, 'kittrial', operation_id='o06', task_id='1', actor='host-op',
+                )
+
+    # --- 10. PM ruling on N4: default-path pins for all 6 R-Q5 functions ---
+    def test_r11_10_n4_pm_ruling_default_path_pins(self):
+        """RULING-PM-k687s1r10-N4.md condition: pin the default path (calling WITHOUT newly supplied
+        link_state / program_ref_count / r3_state inputs) for every function in the 27 N4 R-Q5 sites."""
+        import dispatch_authority as da
+        import dispatch_board
+        import dispatch_pairing
+        import review_workflow
+
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('opusw', 'opusw-actor', vendor='anthropic'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor', vendor='google'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:01Z')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', vendor='openai', areas=('kittrial',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:02Z')
+
+        # 1. dispatch_board.read_board WITHOUT r3_state -> defaults outside LIVE (STANDALONE), so program board is NOT merged!
+        dec_rb_default = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+            caller_is_pm=True, operators=['host-op'],
+        )
+        self.assertEqual(dec_rb_default.r3_state, 'STANDALONE')
+        rb_out = dispatch_board.read_board(
+            area_store, program_store=prog_store, project_id='kittrial', scope='all',
+            actor='host-op', decision=dec_rb_default, now='2026-12-09T10:05:00Z',
+        )
+        rb_lane_ids = sorted(l['lane_id'] for l in rb_out.get('lanes', []))
+        self.assertEqual(rb_lane_ids, ['agyneon', 'opusw'],
+                         'N4 pin: read_board without r3_state (non-LIVE) must NOT merge program board shared lanes')
+
+        # 2. dispatch_board.attribute_build WITHOUT link_state / program_ref_count
+        p_host = da.Principal(route='host', kind='host', verified_id='host-op', verified=True, actor='host-op')
+        dec_default_pm = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+            caller_is_pm=True, is_area_coord=True, principal=p_host, operators=['host-op'],
+        )
+        enq_n4 = dispatch_board.queue_enqueue(
+            area_store, lane_id='opusw',
+            entry={'entry_id': 'qe-n4-bld', 'area': 'kittrial', 'item': 'kit-n4', 'round': 'r1', 'role': 'build', 'security': False},
+            expected_revision=0, caller='host-op', decision=dec_default_pm, now='2026-12-09T10:05:10Z',
+        )
+        dispatch_board.queue_start(
+            area_store, lane_id='opusw', expected_revision=1, caller='host-op',
+            decision=dec_default_pm, now='2026-12-09T10:05:20Z',
+        )
+        comp_n4 = dispatch_board.queue_complete(
+            area_store, lane_id='opusw', expected_revision=2, caller='host-op', is_pm=True,
+            now='2026-12-09T10:05:30Z',
+        )
+        dec_default_pm = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+            caller_is_pm=True, is_area_coord=True, principal=p_host, operators=['host-op'],
+        )
+        ab_out = dispatch_board.attribute_build(
+            area_store,
+            {'task_id': 'kit-n4', 'contribution_id': 'cmt_n4', 'commit': SHA1,
+             'queue_entry_id': comp_n4['completed']['entry_id']},
+            caller='host-op', program_store=prog_store, decision=dec_default_pm, now='2026-12-09T10:06:00Z',
+        )
+        self.assertEqual(ab_out['builder_lane'], 'opusw')
+        self.assertEqual(ab_out['builder_vendor'], 'anthropic')
+
+        # 3. dispatch_board.attribute_review WITHOUT link_state / program_ref_count
+        enq_n4_r = dispatch_board.queue_enqueue(
+            area_store, lane_id='agyneon',
+            entry={'entry_id': 'qe-n4-rev', 'area': 'kittrial', 'item': 'kit-n4', 'round': 'r1', 'role': 'review', 'security': False},
+            expected_revision=0, caller='host-op', decision=dec_default_pm, now='2026-12-09T10:06:10Z',
+        )
+        dispatch_board.queue_start(
+            area_store, lane_id='agyneon', expected_revision=1, caller='host-op',
+            decision=dec_default_pm, now='2026-12-09T10:06:20Z',
+        )
+        comp_n4_r = dispatch_board.queue_complete(
+            area_store, lane_id='agyneon', expected_revision=2, caller='host-op', is_pm=True,
+            now='2026-12-09T10:06:30Z',
+        )
+        dec_default_pm = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+            caller_is_pm=True, is_area_coord=True, principal=p_host, operators=['host-op'],
+        )
+        ar_out = dispatch_board.attribute_review(
+            area_store,
+            {'task_id': 'kit-n4', 'contribution_id': 'cmt_n4', 'commit': SHA1,
+             'queue_entry_id': comp_n4_r['completed']['entry_id'], 'report_sha256': 'b' * 64},
+            caller='host-op', program_store=prog_store, decision=dec_default_pm, now='2026-12-09T10:07:00Z',
+        )
+        self.assertEqual(ar_out['reviewer_lane'], 'agyneon')
+        self.assertEqual(ar_out['reviewer_vendor'], 'google')
+
+        # 4. dispatch_board.security_clear WITHOUT link_state / program_ref_count
+        dispatch_board.latch_sticky_security(area_store, 'kit-n4-sec', caller='host-op', source='label', now='2026-12-09T10:07:30Z')
+        dec_sc_nonpm = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), caller_is_pm=False,
+            authority_state=self.auth_state,
+        )
+        with self.assertRaises(dispatch_pairing.PairingRefusal):
+            dispatch_board.security_clear(
+                area_store, {'task_id': 'kit-n4-sec', 'reason': 'nope', 'override_decision_id': 'decision:kittrial/d@' + 'a' * 64},
+                caller='usr_b000000000000001', decision=dec_sc_nonpm, now='2026-12-09T10:08:00Z',
+            )
+        su_st = copy.deepcopy(self.auth_state)
+        su_st['memberships']['kittrial']['usr_f000000000000001'] = 'owner'
+        su_st['memberships']['program']['usr_f000000000000001'] = 'owner'
+        dec_sc_row, _, sc_ref = _make_attested_decision(
+            self.area_dir, 'kittrial', 'dec-n4-sc',
+            'Clear-security: project=kittrial task=kit-n4-sec\n',
+            author_id='usr_f000000000000001', state=su_st,
+        )
+        dec_sc_pm = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), caller_is_pm=True,
+            principal=p_host, authority_state=su_st, operators=['host-op'],
+        )
+        sc_out = dispatch_board.security_clear(
+            area_store, {'task_id': 'kit-n4-sec', 'reason': 'pm clear', 'override_decision_id': sc_ref},
+            caller='host-op', decision_loader=lambda _p, _i: (dec_sc_row, self.area_dir),
+            decision=dec_sc_pm, now='2026-12-09T10:08:30Z',
+        )
+        self.assertEqual(sc_out['task_id'], 'kit-n4-sec')
+
+        # 5. review_workflow.execute with dispatch_context carrying _decision_from_raw WITHOUT link_state/program_ref_count
+        # (and pin _decision_from_raw default is_verified_contributor for None vs verified P1 vs P4)
+        p_ver = da.Principal(route='web', kind='session', verified_id='usr_e000000000000001', verified=True,
+                             actor='opusw-actor', user_id='usr_e000000000000001')
+        p_p4 = da.Principal(route='ssh', kind='ssh_unbound', verified_id='ssh:unbound', verified=False, actor='u')
+        self.assertFalse(_decision_from_raw(project='kittrial').is_verified_contributor)
+        self.assertTrue(_decision_from_raw(project='kittrial', principal=p_ver).is_verified_contributor)
+        self.assertFalse(_decision_from_raw(project='kittrial', principal=p_p4).is_verified_contributor)
+
+        rows_rw = _make_fake_bd_rows('kit-n4-rw', assignee='opusw-actor')
+        comments_rw = []
+        def _run_rw(argv):
+            if 'comments' in argv and 'add' in argv:
+                comments_rw.append(argv)
+                return json.dumps({'id': 'cmt_n4_rw1'})
+            return json.dumps(rows_rw)
+        dctx_n4 = {
+            'area_store': area_store, 'program_store': None, 'program': None,
+            'decision': _decision_from_raw(
+                project='kittrial', area_board=area_store.read_raw(), caller_is_pm=False,
+                principal=p_ver, authority_state=self.auth_state,
+            ),
+        }
+        rw_res = review_workflow.execute(
+            rows_rw, 'kit-n4-rw', 'opusw-actor',
+            _contribute_payload('kit-n4-rw', 'op-n4-rw', SHA1), _run_rw,
+            operators=['host-op'], journal=self.area_dir, dispatch_context=dctx_n4,
+        )
+        self.assertEqual(rw_res.get('comment_id'), 'cmt_n4_rw1')
+        self.assertFalse(rw_res.get('reconciled'))
+        self.assertEqual(len(comments_rw), 1)
+
+        # 6. dispatch_board.unlink_area WITHOUT link_state / program_ref_count
+        dec_u_row, _, u_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-n4-u',
+            'Unlink-dispatch: project=kittrial program=program\n',
+            author_id='usr_f000000000000001', state=su_st,
+        )
+        dec_u_nonpm = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+            caller_is_pm=False, authority_state=su_st,
+        )
+        with self.assertRaises(dispatch_pairing.PairingRefusal):
+            dispatch_board.unlink_area(
+                area_store, {'program': 'program', 'reason': 'nope', 'override_decision_id': u_ref},
+                caller='usr_b000000000000001', program_store=prog_store,
+                decision_loader=lambda _p, _i: (dec_u_row, self.program_dir),
+                decision=dec_u_nonpm, now='2026-12-09T10:09:00Z',
+            )
+        dec_u_pm = _decision_from_raw(
+            project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+            caller_is_pm=True, principal=p_host, authority_state=su_st, operators=['host-op'],
+        )
+        u_out = dispatch_board.unlink_area(
+            area_store, {'program': 'program', 'reason': 'n4 unlink pin', 'override_decision_id': u_ref},
+            caller='host-op', program_store=prog_store,
+            decision_loader=lambda _p, _i: (dec_u_row, self.program_dir),
+            decision=dec_u_pm, now='2026-12-09T10:09:30Z',
+        )
+        self.assertEqual(u_out['program'], 'program')
 
 
 if __name__ == '__main__':
