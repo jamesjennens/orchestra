@@ -44,7 +44,7 @@ def _lone_surrogate(text):
     return any('\ud800'<=ch<='\udfff' for ch in text)
 
 def _hashed_history_entry_id(raw,max_len,note=''):
-    """``<prefix><note>~sha:<sha256 of the exact raw ID>``, never longer than ``max_len``."""
+    """``<prefix>~sha:<sha256 of the exact raw ID><note>``, never longer than ``max_len``."""
     try:
         digest=hashlib.sha256(raw.encode('utf-8')).hexdigest()
     except UnicodeEncodeError:
@@ -53,12 +53,16 @@ def _hashed_history_entry_id(raw,max_len,note=''):
         digest=hashlib.sha256(raw.encode('utf-8','surrogatepass')).hexdigest()
     sep='~sha:'
     max_prefix=max(0,max_len-len(sep)-len(digest)-len(note))
-    clean=raw.replace('\x00','').replace(sep,'~').strip()
+    clean=raw.replace('\x00','').strip()
+    while sep in clean:
+        clean=clean.replace(sep,'~').strip()
     prefix=clean[:max_prefix].strip()
     if _lone_surrogate(prefix):
         # An emitted ID is written in a UTF-8 JSON answer, so it cannot carry one (r6, N6).
         prefix=''.join(ch for ch in prefix if not '\ud800'<=ch<='\udfff').strip()
-    return f'{prefix}{note}{sep}{digest}'
+        while sep in prefix:
+            prefix=prefix.replace(sep,'~').strip()
+    return f'{prefix}{sep}{digest}{note}'
 
 def normalize_history_entry_id(raw_value,max_len=HISTORY_ENTRY_ID_MAX):
     """Map a history entry ID to a bounded, disjoint, immediately addressable ID (kittrial-5bb.529 r5).
@@ -78,19 +82,17 @@ def normalize_history_entry_id(raw_value,max_len=HISTORY_ENTRY_ID_MAX):
         return raw
     return _hashed_history_entry_id(raw,max_len)
 
-def history_entry_id_variant(raw_value,seq,max_len=HISTORY_ENTRY_ID_MAX,attempt=0):
-    """The hashed-range ID of an entry whose own ID cannot be emitted (kittrial-5bb.529 r6, N1).
+def history_entry_id_variant(raw_value,seq,max_len=HISTORY_ENTRY_ID_MAX):
+    """The seq-bound hashed ID of a stored explicit entry ID (kittrial-5bb.529 r7, c1).
 
-    A stored entry ID that is spelled like a derived one, or that more than one
-    entry of the same task would emit, is emitted by each such entry as
-    ``<prefix>#<seq>~sha:<sha256 of the exact raw ID>``. It stays in the disjoint
-    ``~sha:`` range of :func:`normalize_history_entry_id` and is deterministic for
-    one stored event (``seq`` is its global event index, which an event trim never
-    moves). ``attempt`` extends the note if a variant would still collide with
-    another emitted ID (for instance an overlong prefix ending in ``#<seq>``).
+    Every stored explicit ``event['entry_id']`` on the in-process backend is emitted as
+    ``<prefix>~sha:<sha256 of the exact raw ID>~e<seq>``, where ``seq`` is the event's
+    persisted global sequence number (``events_trimmed + idx0``). Placing ``~e<seq>``
+    after the 64-hex digest keeps Form X disjoint from both verbatim IDs (Form V, no
+    ``~sha:``) and plain hashed IDs (Form H, ``<prefix>~sha:<64 hex>``), avoids ``#``
+    in URLs, and guarantees an emitted ID never changes owner across trims or reloads.
     """
-    note='#%d'%seq if attempt<1 else '#%d.%d'%(seq,attempt)
-    return _hashed_history_entry_id(str(raw_value),max_len,note)
+    return _hashed_history_entry_id(str(raw_value),max_len,'~e%d'%seq)
 
 def history_comment_entry_id(issue_id,comment_id,max_len=HISTORY_ENTRY_ID_MAX):
     """The ``<issue>-c<comment id>`` entry ID of one comment, bounded (kittrial-5bb.529 r6, N3).

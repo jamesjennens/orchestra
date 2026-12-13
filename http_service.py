@@ -2636,18 +2636,18 @@ class InProcessBackend:
         comments (including detail-less comment events matched to a reserved native
         comment), assembles already-fragmented legacy entries into logical entries before
         ID/body projection, and derives each entry's ID in priority order:
-        1. explicit ``event['entry_id']`` if present;
+        1. explicit ``event['entry_id']`` if present -> seq-bound Form X
+           (``activity.history_entry_id_variant(raw, seq0)`` = ``<prefix>~sha:<sha256>~e<seq0>``);
         2. exact ``<task>-c<comment_id>`` from ``event_comment_ids[seq]`` (or an
-           unambiguous ``(author, created_at, text)`` match for legacy state);
+           unambiguous ``(author, created_at, text)`` match for legacy state), normalized
+           into Form V (verbatim) or Form H (``<prefix>~sha:<sha256>``);
         3. ``<task>-e<trimmed + global_index>`` (identical to :meth:`_wait_activity_marker`
-           before any 5000-entry trim, and never aliases a different entry after a trim).
+           before any 5000-entry trim), normalized into Form V or Form H.
 
-        One emitted ID names exactly one entry of the task (kittrial-5bb.529 r6): a
-        stored ID that more than one entry would emit, and an explicit ID spelled like
-        a derived one (``<task>-c…``/``<task>-e…``), is emitted by none of them in that
-        spelling. Each such entry takes the hashed variant of its own value
-        (``activity.history_entry_id_variant``), so :meth:`task_history_entry` never
-        has two holders of one ID.
+        Forms V, H and X are pairwise disjoint and each entry's ID depends only on its
+        own stored event and persisted global sequence number ``seq0 = trimmed + idx0``
+        (kittrial-5bb.529 r7, c1), so an emitted ID never changes owner across trims or
+        reloads and :meth:`task_history_entry` never has two holders of one ID.
         """
         from activity import (history_entry_id_variant, normalize_history_entry_id, parse_moment,
                               utc_text)
@@ -2723,8 +2723,7 @@ class InProcessBackend:
                 key = (ev0.get('actor'), ev0.get('time'), ev0.get('detail'))
                 unmapped_counts[key] = unmapped_counts.get(key, 0) + 1
 
-        candidates = []
-        base_counts = {}
+        pairs = []
         for grp in groups:
             idx0, ev0 = grp[0]
             seq0 = trimmed + idx0
@@ -2832,59 +2831,30 @@ class InProcessBackend:
             if action == 'comment' and is_record_comment(body_text):
                 continue
 
+            # One-pass, trim-invariant entry ID (kittrial-5bb.529 r7, c1):
+            # - Every stored explicit event['entry_id'] takes Form X (<prefix>~sha:<64 hex>~e<seq0>),
+            #   which is disjoint from Form V (no '~sha:') and Form H (<prefix>~sha:<64 hex>), and
+            #   bound to the event's persisted global sequence number seq0 = trimmed + idx0.
+            # - Derived comment/event IDs take Form V when verbatim-safe, else Form H.
             if ev0.get('entry_id'):
-                entry_id = normalize_history_entry_id(ev0['entry_id'], HISTORY_ENTRY_ID_MAX)
-                variant_of = str(ev0['entry_id'])
-                # An explicit ID spelled like a derived one (<task>-c… / <task>-e…) is the derived ID of
-                # some other entry of this task, so it never keeps that spelling (r6, N1).
-                lookalike = variant_of.startswith((task_id + '-c', task_id + '-e'))
+                entry_id = history_entry_id_variant(ev0['entry_id'], seq0, HISTORY_ENTRY_ID_MAX)
             elif matched_comment is not None and not ambiguous_after_trim:
                 entry_id = normalize_history_entry_id('%s-c%s' % (task_id, matched_comment['id']), HISTORY_ENTRY_ID_MAX)
-                variant_of, lookalike = entry_id, False
             else:
-                entry_id = '%s-e%d' % (task_id, seq0)
-                variant_of, lookalike = entry_id, False
+                entry_id = normalize_history_entry_id('%s-e%d' % (task_id, seq0), HISTORY_ENTRY_ID_MAX)
 
             raw_time = ev0.get('time') or (matched_comment.get('created_at') if matched_comment else '') or ''
             try:
                 ts_norm = utc_text(parse_moment(raw_time, 'event time'))
             except (ValueError, OverflowError):
                 ts_norm = raw_time
-            # The entry_id is assigned after the walk, once every emitted base ID is known (N1).
-            candidates.append((ordered_raws, seq0, entry_id, variant_of, lookalike, {
+            pairs.append((ordered_raws, {
+                'entry_id': entry_id,
                 'kind': 'comment' if action == 'comment' else 'event',
                 'timestamp': ts_norm,
                 'author': ev0.get('actor') or ev0.get('user_id') or 'unknown',
                 'body': body_text,
             }))
-            if not lookalike:
-                base_counts[entry_id] = base_counts.get(entry_id, 0) + 1
-
-        # One emitted ID names exactly one entry of the task (kittrial-5bb.529 r6, N1). A look-alike
-        # explicit ID never competes for a derived ID (it is not counted in ``base_counts``), and a
-        # stored ID that more than one non-lookalike entry would emit is emitted by none of them in
-        # that spelling: each displaced entry takes ``<prefix>#<seq>~sha:<sha256>``, checked against
-        # every reserved and already-emitted ID so uniqueness holds even for pathological prefixes.
-        # Because no entry keeps the base of a repeated ID, a 5000-event trim that evicts holders
-        # only ever turns a previously read ID into a 404; it never hands it to a different entry.
-        reserved_ids = {
-            base_id for _raws, _seq, base_id, _v, lookalike, _ent in candidates
-            if not lookalike and base_counts[base_id] == 1
-        }
-        emitted_ids = set()
-        pairs = []
-        for ordered_raws, seq0, base_id, variant_of, lookalike, entry in candidates:
-            if not lookalike and base_counts[base_id] == 1:
-                eid = base_id
-            else:
-                attempt = 0
-                eid = history_entry_id_variant(variant_of, seq0, HISTORY_ENTRY_ID_MAX, attempt)
-                while eid in reserved_ids or eid in emitted_ids:
-                    attempt += 1
-                    eid = history_entry_id_variant(variant_of, seq0, HISTORY_ENTRY_ID_MAX, attempt)
-            emitted_ids.add(eid)
-            entry['entry_id'] = eid
-            pairs.append((ordered_raws, entry))
         return pairs
 
     def task_history_entry(self, project_id, task_id, entry_id):
@@ -18576,7 +18546,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         from briefing import HISTORY_ENTRY_ID_MAX
         if not isinstance(entry_id, str) or not entry_id.strip() or len(entry_id) > HISTORY_ENTRY_ID_MAX or '\x00' in entry_id:
             raise HttpError(400, 'invalid_request', 'entry_id is required')
-        entry_id = entry_id.strip()
         result = self.backend.task_history_entry(pid, tid, entry_id)
         if not result.get('found'):
             raise not_found('History entry not found')
