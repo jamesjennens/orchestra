@@ -3026,8 +3026,10 @@ class WakePathR20EndpointHeartbeatTests(unittest.TestCase):
 
             def __init__(self):
                 self.state = {
+                    'users': {'u1': {'id': 'u1', 'disabled': False}},
+                    'memberships': {'pp': {'u1': 'owner'}},
                     'agents': {
-                        'ag-1': {'id': 'ag-1', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
+                        'ag-1': {'id': 'ag-1', 'owner': 'u1', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
                     },
                 }
                 self._agent_last_write_at = {}
@@ -3793,10 +3795,12 @@ class WakePathR21ProjectScopeTests(ServerHarness):
 
             def __init__(self):
                 self.state = {
+                    'users': {'u1': {'id': 'u1', 'disabled': False}},
+                    'memberships': {'pp': {'u1': 'owner'}, 'qq': {'u1': 'owner'}},
                     'agents': {
-                        'ag-local': {'id': 'ag-local', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
-                        'ag-foreign-buf': {'id': 'ag-foreign-buf', 'enabled': True, 'projects': ['qq'], 'last_seen_at': old_iso},
-                        'ag-foreign-quiet': {'id': 'ag-foreign-quiet', 'enabled': True, 'projects': ['qq'], 'last_seen_at': old_iso},
+                        'ag-local': {'id': 'ag-local', 'owner': 'u1', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
+                        'ag-foreign-buf': {'id': 'ag-foreign-buf', 'owner': 'u1', 'enabled': True, 'projects': ['qq'], 'last_seen_at': old_iso},
+                        'ag-foreign-quiet': {'id': 'ag-foreign-quiet', 'owner': 'u1', 'enabled': True, 'projects': ['qq'], 'last_seen_at': old_iso},
                     },
                 }
                 self._agent_last_write_at = {'ag-local': fresh_iso, 'ag-foreign-buf': fresh_iso}

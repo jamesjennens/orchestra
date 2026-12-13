@@ -5752,7 +5752,6 @@ class EndpointBackend:
         import http_authority
         with self.service.store.lock:
             agents = self.service.state.get('agents') or {}
-            users = self.service.state.get('users')
             raw_writes = self.service.__dict__.get('_agent_last_write_at') or {}
             writes = {}
             last_seen = {}
@@ -5761,9 +5760,8 @@ class EndpointBackend:
                     continue
                 if project_id not in (rec.get('projects') or ()):
                     continue
-                if 'owner' in rec and isinstance(users, dict):
-                    if not http_authority.account_in_project(self.service.state, rec.get('owner'), project_id):
-                        continue
+                if not http_authority.account_in_project(self.service.state, rec.get('owner'), project_id):
+                    continue
                 seen_iso = self.service._agent_last_seen(rec)
                 if isinstance(seen_iso, str):
                     last_seen[aid] = seen_iso
