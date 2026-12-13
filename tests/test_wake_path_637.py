@@ -2989,5 +2989,478 @@ class WakePathR15NativeCoordinatorWaitTests(_native_grant.RealStackTests):
         self.assertEqual(http_off['fingerprint'], cli_off['fingerprint'])
 
 
+try:
+    import endpoint as _r20_endpoint
+except ImportError:  # endpoint imports fcntl (POSIX-only)
+    _r20_endpoint = None
+
+
+class WakePathR20EndpointHeartbeatTests(unittest.TestCase):
+    """kittrial-5bb.637 r20 R19-01 pins: EndpointBackend carries server-observed _agent_last_seen
+    into the canonical wait fold, while standalone/SSH endpoint ignores forged wake_context/last_seen_at."""
+
+    def test_r20_r19_01_endpoint_handoff_and_fold_unit(self):
+        """Cross-platform pin: EndpointBackend.coordinator_wait passes _agent_last_seen in wake_context
+        and work._enrich_coordinator_lanes_wake honours it over stale persisted last_seen_at."""
+        import tempfile
+        from unittest import mock
+        import http_service
+        import wake_status
+        import work
+
+        base = 1_800_000_000.0
+        old_iso = datetime.fromtimestamp(base - 15 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        fresh_iso = datetime.fromtimestamp(base - 10, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        # 1. EndpointBackend.coordinator_wait carries _agent_last_seen in wake_context['last_seen_at']
+        class _FakeStore:
+            lock = threading.Lock()
+            path = Path('/tmp/unused-state.json')
+            lock_path = Path('/tmp/unused-state.lock')
+
+        class _FakeService:
+            store = _FakeStore()
+            credential_ttl = 30 * 86400
+
+            def __init__(self):
+                self.state = {
+                    'agents': {
+                        'ag-1': {'id': 'ag-1', 'enabled': True, 'projects': ['pp'], 'last_seen_at': old_iso},
+                    },
+                }
+                self._agent_last_write_at = {}
+                self._agent_activity = {'ag-1': object()}
+
+            def _expiry_now(self):
+                return base
+
+            def _raw_now(self):
+                return base
+
+            def _now(self):
+                return base
+
+            def _agent_last_seen(self, rec):
+                return fresh_iso if rec.get('id') == 'ag-1' else rec.get('last_seen_at')
+
+            def bind_actor(self, principal, _arg):
+                return principal.actor
+
+        svc = _FakeService()
+        backend = object.__new__(http_service.EndpointBackend)
+        backend.service = svc
+        captured = {}
+
+        def _fake_endpoint(action, project, actor, args, **kwargs):
+            captured['extra'] = kwargs.get('extra')
+            return {'returncode': 0, 'stdout': json.dumps({'form': 'coordinator', 'triggers': {}, 'items': []}), 'stderr': ''}
+
+        principal = type('P', (), {
+            'user_id': 'u1', 'via': 'credential', 'credential_id': 'c1',
+            'session_hash': None, 'actor': 'coord-1',
+        })()
+        with mock.patch.object(backend, '_endpoint', side_effect=_fake_endpoint):
+            backend.coordinator_wait('pp', principal, 15)
+
+        wk = (captured.get('extra') or {}).get('wake_context') or {}
+        self.assertIsInstance(wk.get('last_seen_at'), dict,
+                              f'EndpointBackend.coordinator_wait must carry last_seen_at in wake_context: {wk}')
+        self.assertEqual(fresh_iso, wk['last_seen_at'].get('ag-1'))
+
+        # 2. work._enrich_coordinator_lanes_wake folds wake_context['last_seen_at'] over stale persisted last_seen_at
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = wake_status.WakeStatusStore(root)
+            store.write('ag-1', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }, now=base - 15 * 60)
+            board = {'items': [{'lane': 'ag-1', 'actor': 'ag-1', 'held': [{'task': 'pp-1', 'whose_move': 'holder'}]}]}
+            auth_stale = {
+                'agents': {'ag-1': {'id': 'ag-1', 'enabled': True, 'last_seen_at': old_iso}},
+                'credentials': {'c1': {
+                    'id': 'c1', 'agent_id': 'ag-1', 'revoked': False,
+                    'expires_at': base + 3600, 'agent_raw_expires_at': base + 3600,
+                }},
+            }
+            # Without last_seen_at in wake_context -> heartbeat-missing
+            out_stale = work._enrich_coordinator_lanes_wake(
+                board, auth_stale, root,
+                wake_context={'now': base, 'raw_now': base, 'last_write_at': {}},
+            )
+            self.assertIs(True, out_stale['items'][0].get('agent_not_awake'))
+            self.assertEqual('heartbeat-missing', out_stale['items'][0].get('wake_reason'))
+
+            # With server-observed last_seen_at in wake_context -> awake
+            out_fresh = work._enrich_coordinator_lanes_wake(
+                board, auth_stale, root,
+                wake_context={'now': base, 'raw_now': base, 'last_write_at': {}, 'last_seen_at': {'ag-1': fresh_iso}},
+            )
+            self.assertFalse(out_fresh['items'][0].get('agent_not_awake'),
+                             f'Buffered server last_seen_at must keep canonical fold awake: {out_fresh}')
+
+            # Non-parseable last_seen_at falls back cleanly to persisted state
+            out_bad = work._enrich_coordinator_lanes_wake(
+                board, auth_stale, root,
+                wake_context={'now': base, 'raw_now': base, 'last_write_at': {}, 'last_seen_at': {'ag-1': 'not-a-date'}},
+            )
+            self.assertIs(True, out_bad['items'][0].get('agent_not_awake'))
+            self.assertEqual('heartbeat-missing', out_bad['items'][0].get('wake_reason'))
+
+    @unittest.skipIf(_r20_endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+    def test_r20_r19_01_endpoint_backend_buffered_last_seen_and_standalone_forged_ignored(self):
+        """R19-01 end-to-end pin on real EndpointBackend + real endpoint.py subprocess:
+        1. Buffered activity stamp with old persisted last_seen_at reads awake on EndpointBackend
+           coordinator wait (matching owner detail and /lanes).
+        2. Standalone/SSH endpoint (no --authority-store) ignores forged wake_context/last_seen_at
+           and still reports heartbeat-missing."""
+        import os
+        import shutil
+        import stat as stat_mod
+        import subprocess
+        import sys
+        import http_service
+        import test_http_review_fixes as _r20_fixes
+
+        kit_dir = Path(__file__).resolve().parents[1]
+        root_holder = {}
+
+        class _EndpointHarness(_r20_fixes.Harness):
+            def make_backend(h):
+                root = h.tmp / 'canonical'
+                (root / 'projects' / 'pp' / '.beads').mkdir(parents=True, exist_ok=True)
+                (root / 'projects' / 'pp' / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+                (root / 'deployment.private.json').write_text(
+                    json.dumps({'password': 'x', 'operators': []}), encoding='utf-8')
+                (root / 'bin').mkdir(parents=True, exist_ok=True)
+                tasks_file = root / 'stub_tasks.json'
+                tasks_file.write_text('[]\n', encoding='utf-8')
+                bd_script = root / 'bin' / 'bd'
+                bd_script.write_text(
+                    f'#!{sys.executable}\n'
+                    'import json, sys\n'
+                    'from pathlib import Path\n'
+                    f'rows = json.loads(Path({str(tasks_file)!r}).read_text(encoding="utf-8"))\n'
+                    'argv = sys.argv[1:]\n'
+                    'if "export" in argv:\n'
+                    '    for r in rows:\n'
+                    '        print(json.dumps(r))\n'
+                    'elif "list" in argv:\n'
+                    '    print(json.dumps(rows))\n'
+                    'else:\n'
+                    '    print("{}")\n',
+                    encoding='utf-8',
+                )
+                os.chmod(str(bd_script), stat_mod.S_IRWXU)
+                root_holder['root'] = root
+                root_holder['tasks_file'] = tasks_file
+                return http_service.EndpointBackend(
+                    sys.executable, str(kit_dir / 'endpoint.py'), str(root), service=h.service,
+                )
+
+        h = _EndpointHarness(methodName='runTest')
+        h.setUp()
+        self.addCleanup(h.tearDown)
+
+        admin = h.admin_token()
+        reg = h.request('POST', '/v1/projects', {'project_id': 'pp', 'name': 'R20Endpoint'}, token=admin)
+        self.assertEqual(201, reg.status, reg.data)
+
+        rw = h.request('POST', '/v1/agents', {
+            'name': 'r20-worker', 'role': 'worker', 'projects': ['pp'],
+            'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+        }, token=admin)
+        self.assertEqual(201, rw.status, rw.data)
+        w_aid = rw.data['agent']['id']
+        w_actor = rw.data['agent']['actor']
+        w_tok = rw.data['credential']['secret']
+
+        rc = h.request('POST', '/v1/agents', {
+            'name': 'r20-coord', 'role': 'worker', 'projects': ['pp'],
+            'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+        }, token=admin)
+        self.assertEqual(201, rc.status, rc.data)
+        c_aid = rc.data['agent']['id']
+        c_tok = rc.data['credential']['secret']
+        self.assertEqual(200, h.request('PUT', f'/v1/projects/pp/agents/{c_aid}/coordinator', {}, token=admin).status)
+
+        now_s = h.service._now()
+        old_iso = datetime.fromtimestamp(now_s - 15 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        fresh_iso = datetime.fromtimestamp(now_s, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        root_holder['tasks_file'].write_text(json.dumps([{
+            'id': 'pp-r20-held', 'title': 'Held by r20-worker', 'issue_type': 'task',
+            'status': 'in_progress', 'assignee': w_actor, 'labels': [], 'comments': [],
+            'created_by': 'admin', 'created_at': old_iso, 'updated_at': old_iso,
+        }]) + '\n', encoding='utf-8')
+
+        # 1. Worker posts awake status (initial auth flushes last_used & last_seen_at to disk)
+        self.assertEqual(200, h.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 12,
+            'poll_seconds': 20, 'status': 'awake', 'reason': None,
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok).status)
+
+        # Age sidecar updated_at and persisted last_seen_at (in memory AND on disk) to 15 min ago
+        sidecar_path = h.service.store.path.parent / 'wake-status' / f'{w_aid}.json'
+        sc_rec = json.loads(sidecar_path.read_text(encoding='utf-8'))
+        sc_rec['updated_at'] = old_iso
+        sidecar_path.write_text(json.dumps(sc_rec) + '\n', encoding='utf-8')
+        h.service.__dict__['_wake_status_store']._cache.clear()
+        with h.service.store.lock:
+            h.service.state['agents'][w_aid]['last_seen_at'] = old_iso
+            disk_state = json.loads(h.service.store.path.read_text(encoding='utf-8'))
+            disk_state['agents'][w_aid]['last_seen_at'] = old_iso
+            h.service.store.path.write_text(json.dumps(disk_state), encoding='utf-8')
+            h.service.store.unsaved_since = None
+
+        # Second auth within ACTIVITY_CADENCE buffers fresh last_seen in _agent_activity without saving disk
+        self.assertEqual(200, h.request('GET', '/v1/agents/me', token=w_tok).status)
+        with h.service.store.lock:
+            self.assertIn(w_aid, h.service._agent_activity)
+            self.assertIsNone(h.service.store.unsaved_since)
+        persisted_after = json.loads(h.service.store.path.read_text(encoding='utf-8'))
+        self.assertEqual(old_iso, persisted_after['agents'][w_aid]['last_seen_at'])
+
+        # Owner detail and HTTP /lanes read awake
+        rg = h.request('GET', f'/v1/agents/{w_aid}', token=admin)
+        self.assertEqual(200, rg.status, rg.data)
+        self.assertEqual('awake', rg.data['wake']['wake_state'])
+        rl = h.request('GET', '/v1/projects/pp/lanes', token=admin)
+        self.assertEqual(200, rl.status, rl.data)
+        lanes_by_actor = {row['actor']: row for row in rl.data['items']}
+        self.assertIn(w_actor, lanes_by_actor)
+        self.assertIsNot(True, lanes_by_actor[w_actor].get('agent_not_awake'))
+
+        # EndpointBackend coordinator wait MUST also read awake (fails on r19 6e4daf2b!)
+        cw = h.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+        self.assertEqual(200, cw.status, cw.data)
+        na = [r for r in (cw.data['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor]
+        self.assertEqual([], na,
+                         f'EndpointBackend coordinator wait must honour buffered _agent_last_seen: {cw.data["triggers"]}')
+
+        # 2. Standalone / SSH endpoint (no --authority-store) MUST ignore forged wake_context / last_seen_at
+        root = root_holder['root']
+        shutil.copyfile(str(h.service.store.path), str(root / 'http-state.json'))
+        (root / 'wake-status').mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(str(sidecar_path), str(root / 'wake-status' / f'{w_aid}.json'))
+        forged_req = {
+            'project': 'pp',
+            'actor': 'ssh-operator',
+            'action': 'wait',
+            'args': ['--coordinator', '--idle-minutes', '15'],
+            'attachments': {},
+            'lanes_scope': 'all',
+            'last_seen_at': {w_aid: fresh_iso},
+            'wake_context': {
+                'now': now_s,
+                'raw_now': now_s,
+                'last_write_at': {w_aid: fresh_iso},
+                'last_seen_at': {w_aid: fresh_iso},
+            },
+        }
+        proc = subprocess.run(
+            [sys.executable, str(kit_dir / 'endpoint.py'), '--root', str(root)],
+            input=json.dumps(forged_req), text=True, encoding='utf-8',
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, f'stderr={proc.stderr!r}')
+        reply = json.loads(proc.stdout)
+        self.assertEqual(0, reply.get('returncode'), reply)
+        standalone_view = json.loads(reply['stdout'])
+        standalone_na = [
+            r for r in (standalone_view['triggers'].get('agent-not-awake') or [])
+            if r.get('actor') == w_actor
+        ]
+        self.assertEqual(1, len(standalone_na),
+                         f'Standalone endpoint must ignore forged last_seen_at: {standalone_view["triggers"]}')
+        self.assertEqual('heartbeat-missing', standalone_na[0].get('reason'))
+
+
+class WakePathR20FutureToolTimeTests(ServerHarness):
+    """kittrial-5bb.637 r20 R19-02 / kittrial-5bb.650.6 pins: future last_tool_at (> server now)
+    is IGNORED and recorded as absent (None), never clamped to now, at both write and evaluate."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+    _wake_payload = WakePathProjectionTests._wake_payload
+
+    def test_r20_r19_02_future_last_tool_at_ignored_at_write_and_views_fire_copilot_no_response(self):
+        """Far-future (2099) and +10 min last_tool_at with older last_wake_at:
+        - POST /me/wake-status returns HTTP 200 and records last_tool_at=None (never clamped to now);
+        - owner (list & detail), project-agent (list & detail), lanes, and coordinator wait all report
+          not-awake / copilot-no-response;
+        - a valid past last_tool_at (last_wake_at <= last_tool_at <= now) keeps awake across restart."""
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _, c_tok), _ = self._setup_project_and_agents()
+        po_uid = self.create_account(admin, 'po-r20-ft', 'PoR20Ft!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{po_uid}',
+                                           {'role': 'owner'}, token=admin).status)
+        po_tok, _, _ = self.login('po-r20-ft', 'PoR20Ft!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator',
+                                           {}, token=admin).status)
+
+        tid = f'{pid}-r20-ft-act'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Actionable task for R19-02',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+
+        now_s = self.service._now()
+        old_wake = datetime.fromtimestamp(now_s - 15 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        plus_10m = datetime.fromtimestamp(now_s + 10 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        far_future = '2099-01-01T00:00:00Z'
+        sidecar_path = self.service.store.path.parent / 'wake-status' / f'{w_aid}.json'
+
+        for label, future_ts in (('far-future-2099', far_future), ('plus-10m', plus_10m)):
+            with self.subTest(case=label):
+                rp = self.request('POST', '/v1/agents/me/wake-status', self._wake_payload(
+                    status='awake', reason=None, last_wake_at=old_wake, last_tool_at=future_ts,
+                ), token=w_tok)
+                self.assertEqual(200, rp.status, rp.data)
+                self.assertIsNone(
+                    (rp.data.get('wake_status') or {}).get('last_tool_at'),
+                    f'{label}: future last_tool_at must be recorded as None, not stored or clamped: {rp.data}',
+                )
+                disk_rec = json.loads(sidecar_path.read_text(encoding='utf-8'))
+                self.assertIsNone(disk_rec.get('last_tool_at'), f'{label}: on-disk sidecar must store last_tool_at=None')
+
+                # Simulate server restart: in-memory _agent_last_write_at is empty
+                self.service.__dict__.pop('_agent_last_write_at', None)
+
+                # Owner list & detail
+                ol = self.request('GET', '/v1/agents?limit=20', token=admin)
+                self.assertEqual(200, ol.status, ol.data)
+                ol_item = next(a for a in ol.data['items'] if a['id'] == w_aid)
+                self.assertEqual(('not-awake', 'copilot-no-response'),
+                                 (ol_item['wake']['wake_state'], ol_item['wake']['wake_reason']))
+
+                od = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+                self.assertEqual(200, od.status, od.data)
+                self.assertEqual(('not-awake', 'copilot-no-response'),
+                                 (od.data['wake']['wake_state'], od.data['wake']['wake_reason']))
+
+                # Project-agent list & detail
+                pl = self.request('GET', f'/v1/projects/{pid}/agents', token=po_tok)
+                self.assertEqual(200, pl.status, pl.data)
+                pl_item = next(a for a in pl.data['items'] if a['id'] == w_aid)
+                self.assertEqual(('not-awake', 'copilot-no-response'),
+                                 (pl_item['wake_state'], pl_item['wake_reason']))
+
+                pd = self.request('GET', f'/v1/projects/{pid}/agents/{w_aid}', token=po_tok)
+                self.assertEqual(200, pd.status, pd.data)
+                self.assertEqual(('not-awake', 'copilot-no-response'),
+                                 (pd.data['agent']['wake_state'], pd.data['agent']['wake_reason']))
+
+                # Lanes
+                rl = self.request('GET', f'/v1/projects/{pid}/lanes', token=po_tok)
+                self.assertEqual(200, rl.status, rl.data)
+                lane = next(row for row in rl.data['items'] if row['actor'] == w_actor)
+                self.assertIs(True, lane.get('agent_not_awake'))
+                self.assertEqual('copilot-no-response', lane.get('wake_reason'))
+
+                # Coordinator wait
+                cw = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+                self.assertEqual(200, cw.status, cw.data)
+                na = [r for r in (cw.data['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor]
+                self.assertEqual(1, len(na), cw.data['triggers'])
+                self.assertEqual('copilot-no-response', na[0].get('reason'))
+
+        # Valid past last_tool_at (last_wake_at <= last_tool_at <= now) keeps awake across restart
+        past_tool = datetime.fromtimestamp(now_s - 5 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        rp_ok = self.request('POST', '/v1/agents/me/wake-status', self._wake_payload(
+            status='awake', reason=None, last_wake_at=old_wake, last_tool_at=past_tool,
+        ), token=w_tok)
+        self.assertEqual(200, rp_ok.status, rp_ok.data)
+        self.assertEqual(past_tool, (rp_ok.data.get('wake_status') or {}).get('last_tool_at'))
+        self.service.__dict__.pop('_agent_last_write_at', None)
+
+        od_ok = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+        self.assertEqual('awake', od_ok.data['wake']['wake_state'])
+        pl_ok = self.request('GET', f'/v1/projects/{pid}/agents', token=po_tok)
+        pl_ok_item = next(a for a in pl_ok.data['items'] if a['id'] == w_aid)
+        self.assertEqual('awake', pl_ok_item['wake_state'])
+        rl_ok = self.request('GET', f'/v1/projects/{pid}/lanes', token=po_tok)
+        lane_ok = next(row for row in rl_ok.data['items'] if row['actor'] == w_actor)
+        self.assertIsNot(True, lane_ok.get('agent_not_awake'))
+
+    def test_r20_r19_02_preexisting_future_last_tool_at_ignored_at_evaluate_and_views(self):
+        """Defense-in-depth at wake_status.evaluate(): pre-existing sidecar on disk carrying future
+        last_tool_at (2099, +10 min, +60s) with older last_wake_at is ignored at evaluation after
+        restart; owner, project-agent and lanes views all report not-awake / copilot-no-response."""
+        import wake_status
+
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        po_uid = self.create_account(admin, 'po-r20-ev', 'PoR20Ev!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{po_uid}',
+                                           {'role': 'owner'}, token=admin).status)
+        po_tok, _, _ = self.login('po-r20-ev', 'PoR20Ev!12345')
+
+        tid = f'{pid}-r20-ev-act'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Actionable task for pre-existing sidecar',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+
+        now_s = self.service._now()
+        now_iso_s = datetime.fromtimestamp(now_s, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        old_wake = datetime.fromtimestamp(now_s - 15 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        plus_10m = datetime.fromtimestamp(now_s + 10 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        plus_60s = datetime.fromtimestamp(now_s + 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        past_tool = datetime.fromtimestamp(now_s - 5 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        far_future = '2099-01-01T00:00:00Z'
+
+        # Seed a real sidecar first so directory/permissions exist
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', self._wake_payload(
+            status='awake', reason=None, last_wake_at=old_wake, last_tool_at=None,
+        ), token=w_tok).status)
+        sidecar_path = self.service.store.path.parent / 'wake-status' / f'{w_aid}.json'
+        wstore = self.service.__dict__['_wake_status_store']
+
+        agent_snap = {
+            'id': w_aid, 'enabled': True, 'last_seen_at': now_iso_s,
+            'credentials': [{'id': 'c1', 'working': True, 'revoked': False}],
+        }
+
+        for label, future_ts in (('2099', far_future), ('plus-10m', plus_10m), ('plus-60s', plus_60s)):
+            with self.subTest(case=label):
+                # Plant pre-existing future last_tool_at directly on disk (bypassing write())
+                rec = json.loads(sidecar_path.read_text(encoding='utf-8'))
+                rec['last_wake_at'] = old_wake
+                rec['last_tool_at'] = future_ts
+                rec['updated_at'] = now_iso_s
+                sidecar_path.write_text(json.dumps(rec) + '\n', encoding='utf-8')
+                wstore._cache.clear()
+                self.service.__dict__.pop('_agent_last_write_at', None)
+
+                # Direct evaluate() ignores future last_tool_at
+                ev = wake_status.evaluate(agent_snap, rec, now=now_s, has_actionable_work=True, last_write_at=None)
+                self.assertEqual(('not-awake', 'copilot-no-response'), (ev['wake_state'], ev['wake_reason']))
+
+                # Server-recorded last_write_at still takes precedence over ignored future last_tool_at
+                ev_srv = wake_status.evaluate(agent_snap, rec, now=now_s, has_actionable_work=True, last_write_at=past_tool)
+                self.assertEqual('awake', ev_srv['wake_state'])
+
+                # HTTP views after restart all report not-awake / copilot-no-response
+                od = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+                self.assertEqual(('not-awake', 'copilot-no-response'),
+                                 (od.data['wake']['wake_state'], od.data['wake']['wake_reason']))
+                pl = self.request('GET', f'/v1/projects/{pid}/agents', token=po_tok)
+                pl_item = next(a for a in pl.data['items'] if a['id'] == w_aid)
+                self.assertEqual(('not-awake', 'copilot-no-response'),
+                                 (pl_item['wake_state'], pl_item['wake_reason']))
+                rl = self.request('GET', f'/v1/projects/{pid}/lanes', token=po_tok)
+                lane = next(row for row in rl.data['items'] if row['actor'] == w_actor)
+                self.assertIs(True, lane.get('agent_not_awake'))
+                self.assertEqual('copilot-no-response', lane.get('wake_reason'))
+
+        # Direct evaluate() with valid past last_tool_at keeps awake across restart
+        rec_past = json.loads(sidecar_path.read_text(encoding='utf-8'))
+        rec_past['last_tool_at'] = past_tool
+        ev_past = wake_status.evaluate(agent_snap, rec_past, now=now_s, has_actionable_work=True, last_write_at=None)
+        self.assertEqual('awake', ev_past['wake_state'])
+
+
 if __name__ == '__main__':
     unittest.main()
