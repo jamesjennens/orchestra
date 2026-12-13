@@ -5681,6 +5681,16 @@ class EndpointBackend:
         with self.service.store.lock:
             writes = {k: v for k, v in (self.service.__dict__.get('_agent_last_write_at') or {}).items()
                       if isinstance(k, str) and isinstance(v, str)}
+            agents = self.service.state.get('agents') or {}
+            buffered = self.service.__dict__.get('_agent_activity') or {}
+            last_seen = {}
+            for aid, rec in agents.items():
+                if not isinstance(aid, str) or not isinstance(rec, dict):
+                    continue
+                if project_id in (rec.get('projects') or ()) or aid in buffered:
+                    seen_iso = self.service._agent_last_seen(rec)
+                    if isinstance(seen_iso, str):
+                        last_seen[aid] = seen_iso
         credential_ttl = getattr(self.service, 'credential_ttl', 30 * 86400)
         reply = self._endpoint('wait', project_id, self.service.bind_actor(principal, None),
                                ['--coordinator', '--idle-minutes', str(idle_minutes)]
@@ -5693,6 +5703,7 @@ class EndpointBackend:
                                        'now': now,
                                        'raw_now': raw_now,
                                        'last_write_at': writes,
+                                       'last_seen_at': last_seen,
                                        'credential_ttl': credential_ttl,
                                    },
                                })

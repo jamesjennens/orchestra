@@ -629,6 +629,12 @@ class WakeStatusStore:
                 # Clamp future-skewed Bridge clocks (WSL2/VM sleep, Opus S-2) to server now
                 # so status/reason reports (window-closed, watch-off) are never lost with 422.
                 norm['last_wake_at'] = now_iso
+        if norm.get('last_tool_at'):
+            lt_dt = _parse_iso(norm['last_tool_at'])
+            if lt_dt is not None and lt_dt > now_dt:
+                # Ignore future-dated last_tool_at (kittrial-5bb.650.6 / .637 r20 R19-02):
+                # record as absent (None), never clamp to now (clamping would satisfy >= last_wake_at).
+                norm['last_tool_at'] = None
         digest = _payload_digest(norm)
         leaf = self._leaf_for(agent_id)
 
@@ -876,7 +882,10 @@ def evaluate(agent_view, sidecar, *, now=None, has_actionable_work=False, last_w
     # 6. Server-detected copilot-no-response: actionable work pending, last_wake_at > 600s ago,
     #    and no kit write since last_wake_at.
     if has_actionable_work and last_wake_dt is not None:
-        write_dt = _parse_iso(last_write_at) or _parse_iso(sidecar.get('last_tool_at'))
+        sidecar_tool_dt = _parse_iso(sidecar.get('last_tool_at'))
+        if sidecar_tool_dt is not None and sidecar_tool_dt > now_dt:
+            sidecar_tool_dt = None
+        write_dt = _parse_iso(last_write_at) or sidecar_tool_dt
         wrote_after_wake = write_dt is not None and write_dt >= last_wake_dt
         if not wrote_after_wake and (now_dt - last_wake_dt).total_seconds() > NOT_AWAKE_THRESHOLD_SECONDS:
             return result('not-awake', 'copilot-no-response',

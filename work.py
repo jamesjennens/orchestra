@@ -1853,6 +1853,8 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
                       if http_authority._finite_clock(ctx.get('credential_ttl')) else (30 * 86400))
     raw_writes = ctx.get('last_write_at') if has_service_writes else {}
     writes = {k: v for k, v in raw_writes.items() if isinstance(k, str) and isinstance(v, str)}
+    raw_seen = ctx.get('last_seen_at') if isinstance(ctx.get('last_seen_at'), dict) else {}
+    seen_map = {k: v for k, v in raw_seen.items() if isinstance(k, str) and isinstance(v, str)}
     creds_all = (authority_state.get('credentials') or {}).values() if isinstance(authority_state.get('credentials'), dict) else ()
     changed = False
     enriched = []
@@ -1885,13 +1887,21 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
             if raw.get('revoked_at') is not None:
                 c_item['revoked_at'] = raw.get('revoked_at')
             creds.append(c_item)
+        persisted_seen = rec.get('last_seen_at')
+        observed_seen = seen_map.get(actor)
+        effective_seen = persisted_seen
+        if observed_seen is not None:
+            obs_dt = wake_status._parse_iso(observed_seen)
+            per_dt = wake_status._parse_iso(persisted_seen)
+            if obs_dt is not None and (per_dt is None or obs_dt >= per_dt):
+                effective_seen = observed_seen
         snap = {
             'id': rec['id'],
             'enabled': bool(rec.get('enabled')),
             'disabled_at': rec.get('disabled_at'),
             'last_credential_ended_at': rec.get('last_credential_ended_at'),
             'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
-            'last_seen_at': rec.get('last_seen_at'),
+            'last_seen_at': effective_seen,
             'credentials': creds,
         }
         # Rule 6 (server-detected copilot-no-response) depends on the HTTP service's in-memory
