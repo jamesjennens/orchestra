@@ -153,7 +153,9 @@ Authority:
   the caller coordinates (the coordinate right and its own owner or coordinator role), the first 50
   sorted. That is the set the last check compares, so a role lost before the reply leaves rebuilds it
   without that project's replies. Replies of a project past the 50 stay readable at `/v1/me/notes`; the
-  wait does not carry them, as it does not carry that project's notes.
+  wait does not carry them, as it does not carry that project's notes. The set bounds the reply read
+  itself, before its 50-reply limit, so newer replies elsewhere never push an in-scope one out; with no
+  such project the wait reads no replies.
 
 Capacity:
 - Admission is taken after the entry authority check and before any project is read. It is shared with
