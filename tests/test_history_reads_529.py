@@ -1199,6 +1199,130 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
         self.assertEqual((200, 'body-long-a'), (ra.status, ra.data.get('entry', {}).get('body')))
         self.assertEqual((200, 'body-long-b'), (rb_resp.status, rb_resp.data.get('entry', {}).get('body')))
 
+    # -- r6 fail-first pins (Canonical, rc-529r5.json) -----------------------
+    def test_r6_canonical_pre_r4_packed_cursor_offset2_refused_409_not_500(self):
+        # Kills o_packed_len3_check_removed by assertion FAIL (409 != 500):
+        # a real pre-r4 3-element packed cursor [snap_b64, index, offset] whose
+        # offset happens to equal HISTORY_SNAPSHOT_RULES_VERSION (2) must return
+        # 409 restart error, never IndexError -> HTTP 500.
+        alex, project, task = self._project_and_task('pre-r4 offset 2')
+        _seed_canonical_task(self.canonical_root, task, [
+            {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'first-body'},
+            {'id': '2', 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'second-body'},
+        ])
+        p1 = self._history(alex, project, task, {'limit': 1})
+        self.assertEqual(200, p1.status, p1.data)
+        self.assertTrue(p1.data.get('next_cursor'))
+        principal = self.service.authenticate(alex)
+        live_state = http_service.read_cursor(
+            principal, project + '/' + task, {'limit': '1'}, p1.data['next_cursor'],
+            key=self.service.cursor_key(),
+        )
+        live_snap_b64 = live_state['x'][0]
+        # Exact 3c470980 3-element packed shape with offset=2 (same int as rules_version=2).
+        pre_r4_offset2 = http_service.make_cursor(
+            principal, project + '/' + task, {'limit': '1'}, 1,
+            [live_snap_b64, 1, 2],
+            key=self.service.cursor_key(),
+        )
+        resp = self._history(alex, project, task, {'limit': 1, 'cursor': pre_r4_offset2})
+        self.assertEqual(409, resp.status, resp.data)
+        self.assertIn('unavailable/expired; restart history', resp.data['error']['message'])
+
+    def test_r6_canonical_n3_default_keeps_short_ws_nul_sha_ids_and_bounds_overlong(self):
+        # N3 ruling (activity.py:139): bound ONLY overlong (>512) comment IDs, leaving
+        # <=512 whitespace, NUL and ~sha: IDs unchanged on default reads (exact base
+        # 4aec2c8f bytes).
+        import briefing as briefing_mod
+
+        alex, project, task = self._project_and_task('n3 odd comment ids')
+        overlong_cid = 'c' * 500
+        _seed_canonical_task(self.canonical_root, task, [
+            {'id': '7 ', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'ws-id'},
+            {'id': 'a\x00b', 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'nul-id'},
+            {'id': 'x~sha:y', 'author': 'alex', 'created_at': '2026-02-01T00:00:03Z', 'text': 'sha-id'},
+            {'id': overlong_cid, 'author': 'alex', 'created_at': '2026-02-01T00:00:04Z', 'text': 'overlong-id'},
+            {'id': '3', 'author': 'alex', 'created_at': '2026-02-01T00:00:05Z', 'text': 'plain-id'},
+        ])
+        # Default /history read keeps <=512 ws, NUL and ~sha: IDs verbatim as on base 4aec2c8f.
+        default_page = self._history(alex, project, task, {'limit': 20})
+        self.assertEqual(200, default_page.status, default_page.data)
+        by_body = {i['body']: i['entry_id'] for i in default_page.data['items']}
+        self.assertEqual('%s-c7 ' % task, by_body['ws-id'])
+        self.assertEqual('%s-ca\x00b' % task, by_body['nul-id'])
+        self.assertEqual('%s-cx~sha:y' % task, by_body['sha-id'])
+        self.assertEqual('%s-c3' % task, by_body['plain-id'])
+        overlong_eid = by_body['overlong-id']
+        self.assertLessEqual(len(overlong_eid), briefing_mod.HISTORY_ENTRY_ID_MAX)
+        self.assertIn('~sha:', overlong_eid)
+        got_overlong = self._entry(alex, project, task, overlong_eid)
+        self.assertEqual((200, 'overlong-id'), (got_overlong.status, got_overlong.data.get('entry', {}).get('body')))
+        # Opt-in canonical reads emit the same IDs as the default read for the three unchanged spellings.
+        opt_in = self._history(alex, project, task, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, opt_in.status, opt_in.data)
+        self.assertEqual([by_body['ws-id'], by_body['nul-id'], by_body['sha-id']],
+                         [i['entry_id'] for i in opt_in.data['items'][:3]])
+
+        # The bound function itself: only an ID longer than 512 moves to the hashed range.
+        import activity as activity_mod
+        fn = activity_mod.history_comment_entry_id
+        at_limit = 'x' * (512 - len(task) - 2)
+        self.assertEqual('%s-c%s' % (task, at_limit), fn(task, at_limit))
+        self.assertNotEqual('%s-c%s' % (task, at_limit + 'y'), fn(task, at_limit + 'y'))
+        self.assertIn('~sha:', fn(task, at_limit + 'y'))
+        self.assertLessEqual(len(fn(task, at_limit + 'y')), 512)
+        self.assertEqual('%s-c7 ' % task, fn(task, '7 '))
+        self.assertEqual('%s-c%s' % (task, 'a~sha:' + '0' * 64), fn(task, 'a~sha:' + '0' * 64))
+        self.assertEqual(overlong_eid, fn(task, overlong_cid))
+
+    def test_r6_canonical_n3_followon_and_waits_route_through_same_comment_id_fn(self):
+        # N3 ruling: followon.py:388, waits.py:1100 and waits.py:1440 route through
+        # the same comment entry-ID function as activity.py:139 so overlong IDs match.
+        import activity as activity_mod
+        import briefing as briefing_mod
+        import followon as followon_mod
+        import waits as waits_mod
+        import test_waits as tw
+
+        t0 = tw.BASE_NOW - timedelta(hours=5)
+
+        with self.subTest(site='followon.py:388'):
+            fo_cid = 'f' * 510
+            fo_issue = {
+                'id': 'trial-task', 'issue_type': 'task', 'title': 'Followon task',
+                'comments': [{'id': fo_cid, 'author': 'coordinator',
+                              'created_at': '2026-02-01T00:00:01Z', 'text': 'followon-body'}],
+            }
+            expected_fo_eid = activity_mod.build_entries([fo_issue])[0]['entry_id']
+            got_fo_eid, got_fo_digest = followon_mod._entry_for(fo_issue, {'comment_id': fo_cid})
+            self.assertEqual(expected_fo_eid, got_fo_eid)
+            self.assertIsNotNone(got_fo_digest)
+            self.assertEqual(64, len(got_fo_digest))
+
+        with self.subTest(site='waits.py:1100'):
+            q_cid = 'q' * 510
+            q_row = tw.make_task('t-r6-q', tw.LANE_A, created_at=t0 - timedelta(hours=1))
+            q_row['comments'].append(tw.make_comment(
+                q_cid, 'Question for the coordinator: does N3 route waits.py:1100?', tw.LANE_A, t0,
+            ))
+            q_res = waits_mod.compute_waits(
+                [q_row], now=tw.BASE_NOW, project=tw.PROJECT, registry=tw.default_reg(), operators=[tw.COORD],
+            )
+            self.assertEqual([('t-r6-q', 'question-comment', q_cid)],
+                             [(w['task'], w['source'], w['origin_id']) for w in q_res['waits']])
+
+        with self.subTest(site='waits.py:1440'):
+            # A valid lane-state record names an anchor of at most lane_state.CHECKPOINT_LIMIT (128)
+            # chars and a task id is at most 161 chars, so `<task>-c<cid>` at the lane-state fallback
+            # is never overlong and this site cannot differ behaviourally. Its routing through the
+            # same function is pinned on the source, as tests/test_old_interpreter.py does.
+            import inspect
+            import lane_state
+            self.assertLessEqual(161 + 2 + lane_state.CHECKPOINT_LIMIT, briefing_mod.HISTORY_ENTRY_ID_MAX)
+            source = inspect.getsource(waits_mod._task_episodes_and_waits)
+            self.assertIn("e.get('entry_id') != history_comment_entry_id(task, cid)", source)
+            self.assertNotIn("!= f'{task}-c{cid}'", source)
+
 
 class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
     """InMemoryBackend: ordering, since=, whole=, entry IDs, trim safety, and wait markers."""
@@ -2087,6 +2211,528 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         self.assertEqual([('%s-cc_ord' % self.task, 'ordinary-same-sec')],
                          [(i['entry_id'], i['body']) for i in r_g5.data['items']])
         self.assertNotIn('sec.secret', r_g5.body.decode('utf-8'))
+
+    # -- r6 fail-first pins (InMemoryBackend, rc-529r5.json) -----------------
+    def test_r6_inmemory_n1_unique_ids_for_derived_lookalikes_and_duplicate_explicits(self):
+        # N1 (529r5-n1-unique-ids): every emitted entry ID must name exactly one
+        # entry in a task across all three collisions (explicit == <task>-e<seq>,
+        # explicit == <task>-c<cid> including overlong -c<cid>, and repeated explicit
+        # IDs), each verified through /history/entry and non-whole opt-in lists.
+        import briefing as briefing_mod
+        t = self.task
+        events = self.backend.state['events']
+        base = len(events) + int(self.backend.state.get('events_trimmed') or 0)
+        cid = 'comment_n1mapped'
+        long_cid = 'c' * 510
+        self.backend.state['tasks'][t].setdefault('comments', []).extend([
+            dict(id=cid, issue_id=t, author='admin', text='REAL-COMMENT',
+                 created_at='2026-01-01T00:00:06Z'),
+            dict(id=long_cid, issue_id=t, author='admin', text='REAL-LONG-COMMENT',
+                 created_at='2026-01-01T00:00:09Z'),
+        ])
+
+        def ev(sec, **kw):
+            row = {'time': '2026-01-01T00:00:%02dZ' % sec, 'project': self.project, 'task': t,
+                   'user_id': 'u_admin', 'actor': 'admin'}
+            row.update(kw)
+            return row
+
+        events.extend([
+            # seq base+0: explicit ID spelled like derived -e<base+1>
+            ev(1, action='comment', detail='EXPLICIT-LOOKS-LIKE-E', entry_id='%s-e%d' % (t, base + 1)),
+            # seq base+1: plain note event (derived ID <task>-e<base+1>)
+            ev(2, action='note', detail='DERIVED-E'),
+            # seq base+2 / base+4 / base+6: repeated explicit ID 'dup'
+            ev(3, action='comment', detail='DUP-FIRST', entry_id='dup'),
+            # seq base+3: explicit ID spelled like derived -c<cid>
+            ev(4, action='comment', detail='EXPLICIT-LOOKS-LIKE-C', entry_id='%s-c%s' % (t, cid)),
+            ev(5, action='comment', detail='DUP-SECOND', entry_id='dup'),
+            # seq base+5: real mapped comment <task>-c<cid>
+            ev(6, action='comment', detail='REAL-COMMENT'),
+            ev(7, action='comment', detail='DUP-THIRD', entry_id='dup'),
+            # seq base+7: explicit ID spelled like overlong derived -c<long_cid>
+            ev(8, action='comment', detail='EXPLICIT-LOOKS-LIKE-LONG-C', entry_id='%s-c%s' % (t, long_cid)),
+            # seq base+8: real mapped comment with overlong <long_cid>
+            ev(9, action='comment', detail='REAL-LONG-COMMENT'),
+        ])
+        cid_map = self.backend.state.setdefault('event_comment_ids', {})
+        cid_map[str(base + 5)] = cid
+        cid_map[str(base + 8)] = long_cid
+
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 50})
+        self.assertEqual(200, whole.status, whole.data)
+        items = whole.data['items']
+        ids = [i['entry_id'] for i in items]
+        self.assertEqual(len(ids), len(set(ids)), 'duplicate emitted IDs within one task: %r' % (ids,))
+
+        # Every emitted entry ID is bounded, NUL-free, strip-stable, and addresses its EXACT own entry.
+        by_body = {i['body']: i['entry_id'] for i in items}
+        for exp_body in (
+            'EXPLICIT-LOOKS-LIKE-E', 'DERIVED-E', 'DUP-FIRST', 'DUP-SECOND', 'DUP-THIRD',
+            'EXPLICIT-LOOKS-LIKE-C', 'REAL-COMMENT', 'EXPLICIT-LOOKS-LIKE-LONG-C', 'REAL-LONG-COMMENT',
+        ):
+            self.assertIn(exp_body, by_body, by_body)
+        # Real derived entries keep their canonical derived IDs. No entry keeps the base of a repeated
+        # stored ID (so a trim that evicts one holder never hands that base to another entry).
+        self.assertEqual('%s-e%d' % (t, base + 1), by_body['DERIVED-E'])
+        self.assertEqual('%s-c%s' % (t, cid), by_body['REAL-COMMENT'])
+        self.assertNotIn('dup', ids)
+        self.assertEqual(404, self._entry(self.admin, 'dup').status)
+        # The displaced ID is the hashed range with a deterministic disambiguator, the raw ID plus
+        # the event's own seq: '<prefix>#<seq>~sha:<sha256 of the exact raw ID>'.
+        self.assertEqual('%s-e%d#%d~sha:%s' % (t, base + 1, base, sha256_utf8('%s-e%d' % (t, base + 1))),
+                         by_body['EXPLICIT-LOOKS-LIKE-E'])
+        self.assertEqual('%s-c%s#%d~sha:%s' % (t, cid, base + 3, sha256_utf8('%s-c%s' % (t, cid))),
+                         by_body['EXPLICIT-LOOKS-LIKE-C'])
+        self.assertEqual('dup#%d~sha:%s' % (base + 2, sha256_utf8('dup')), by_body['DUP-FIRST'])
+        self.assertEqual('dup#%d~sha:%s' % (base + 4, sha256_utf8('dup')), by_body['DUP-SECOND'])
+        self.assertEqual('dup#%d~sha:%s' % (base + 6, sha256_utf8('dup')), by_body['DUP-THIRD'])
+        lookalike_long = '%s-c%s' % (t, long_cid)
+        long_note = '#%d' % (base + 7)
+        self.assertEqual('%s%s~sha:%s' % (lookalike_long[:512 - len('~sha:') - 64 - len(long_note)], long_note,
+                                          sha256_utf8(lookalike_long)),
+                         by_body['EXPLICIT-LOOKS-LIKE-LONG-C'])
+
+        for item in items:
+            eid = item['entry_id']
+            self.assertLessEqual(len(eid), briefing_mod.HISTORY_ENTRY_ID_MAX)
+            self.assertEqual(eid, eid.strip())
+            self.assertNotIn('\x00', eid)
+            got = self._entry(self.admin, eid)
+            self.assertEqual((200, item['body']), (got.status, (got.data or {}).get('entry', {}).get('body')),
+                             'entry_id %r returned wrong entry: %r' % (eid, got.data))
+
+        # Non-whole opt-in reads emit the exact same unique IDs (and newest-first reverses them).
+        for params, expected_ids in (
+            ({'order': 'oldest', 'limit': 50}, ids),
+            ({'order': 'newest', 'limit': 50}, list(reversed(ids))),
+            ({'since': '2020-01-01T00:00:00Z', 'limit': 50}, ids),
+            ({'whole': 'false', 'limit': 50}, ids),
+        ):
+            with self.subTest(params=params):
+                resp = self._history(self.admin, params)
+                self.assertEqual(200, resp.status, resp.data)
+                self.assertEqual(expected_ids, [i['entry_id'] for i in resp.data['items']])
+
+        # A paged walk emits exactly the same IDs, page by page.
+        walked, cur = [], None
+        while True:
+            resp = self._history(self.admin, {'whole': 'true', 'limit': 2, **({'cursor': cur} if cur else {})})
+            self.assertEqual(200, resp.status, resp.data)
+            walked.extend(i['entry_id'] for i in resp.data['items'])
+            cur = resp.data.get('next_cursor')
+            if not cur:
+                break
+        self.assertEqual(ids, walked)
+
+        # The IDs are a function of the stored state: a Store reload emits exactly the same ones.
+        import http_auth
+        self.store.save()
+        reloaded = http_service.InProcessBackend(http_auth.Service(
+            http_auth.Store(self.tmp_path / 'state.json'), public_url='https://office.example.invalid'))
+        reloaded_ids = [i['entry_id'] for i in reloaded.task_history(self.project, self.task, 50, 0, whole=True)['items']]
+        self.assertEqual(ids, reloaded_ids)
+
+    def test_r6_inmemory_n1_hostile_explicit_ids_each_name_one_entry(self):
+        # N1: a fixed hostile corpus (repeats, look-alikes of derived, hashed and variant forms,
+        # padded and NUL twins, overlong twins). Whatever the spelling, the emitted IDs are unique
+        # and each one returns through /history/entry the entry it is listed with.
+        t = self.task
+        corpus = [
+            'dup', 'dup', 'dup',
+            '%s-e5' % t, '%s-cX' % t, ' %s-cY ' % t, '%s-e' % t,
+            'dup#1~sha:' + sha256_utf8('dup'), 'x#1~sha:' + sha256_utf8('x'),
+            'padded~sha:' + sha256_utf8('padded'), 'padded', ' padded ', ' pad ', ' pad ',
+            'e' * 513, ('e' * 513) + ' ',
+            '\x00nul', 'nul\x00', 'nul',
+            'ok-1', 'ok-2', '%s-' % t,
+        ]
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:%02dZ' % (idx % 60), 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+             'entry_id': raw_eid, 'detail': 'BODY-%02d' % idx}
+            for idx, raw_eid in enumerate(corpus)
+        ]
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 50})
+        self.assertEqual(200, whole.status, whole.data)
+        items = whole.data['items']
+        ids = [i['entry_id'] for i in items]
+        self.assertEqual(len(corpus), len(items))
+        self.assertEqual(len(ids), len(set(ids)), ids)
+        for item in items:
+            eid = item['entry_id']
+            self.assertLessEqual(len(eid), 512)
+            self.assertEqual(eid, eid.strip())
+            self.assertNotIn('\x00', eid)
+            got = self._entry(self.admin, eid)
+            self.assertEqual((200, item['body']), (got.status, got.data['entry']['body']), (eid[:50], got.data))
+        # A repeated stored ID and a derived look-alike are emitted by no entry in that spelling.
+        for raw_eid in ('dup', '%s-e5' % t, '%s-cX' % t, '%s-cY' % t, '%s-e' % t):
+            self.assertNotIn(raw_eid, ids, raw_eid)
+            self.assertEqual(404, self._entry(self.admin, raw_eid).status, raw_eid)
+        # Single clean IDs keep their spelling.
+        by_body = {i['body']: i['entry_id'] for i in items}
+        for raw_eid in ('padded', 'nul', 'ok-1', 'ok-2', '%s-' % t):
+            self.assertEqual(raw_eid, by_body['BODY-%02d' % corpus.index(raw_eid)])
+        for idx in (0, 1, 2):
+            self.assertEqual('dup#%d~sha:%s' % (idx, sha256_utf8('dup')), by_body['BODY-%02d' % idx])
+        # A repeated PADDED ID: each holder's variant is hashed over its exact raw value, padding included.
+        pad_indices = [idx for idx, raw in enumerate(corpus) if raw == ' pad ']
+        self.assertEqual(2, len(pad_indices))
+        for idx in pad_indices:
+            self.assertEqual('pad#%d~sha:%s' % (idx, sha256_utf8(' pad ')), by_body['BODY-%02d' % idx])
+        # The verbatim range still refuses `~sha:` (rc-529r4 D1 a), whether or not N1 would disambiguate
+        # a collision: a stored digest form is hashed again, never emitted as spelled.
+        crafted = 'padded~sha:' + sha256_utf8('padded')
+        self.assertNotIn(crafted, ids)
+        self.assertEqual(
+            'padded~' + sha256_utf8('padded') + '~sha:' + sha256_utf8(crafted),
+            by_body['BODY-%02d' % corpus.index(crafted)],
+        )
+
+    def test_r6_inmemory_n1_repeated_explicit_id_after_trim_same_entry_or_404_never_different(self):
+        # N1 with GO-529 ruling 4: no entry keeps the base of a repeated stored ID, so after a
+        # 5000-event trim evicts one holder, every previously read ID returns the SAME entry or a
+        # 404, never a different entry.
+        t = self.task
+        events = self.backend.state['events']
+        base = int(self.backend.state.get('events_trimmed') or 0) + len(events)
+
+        def note(idx, entry_id, detail):
+            return {'time': '2026-01-01T00:00:%02dZ' % (idx % 60), 'project': self.project, 'task': t,
+                    'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+                    'entry_id': entry_id, 'detail': detail}
+
+        events.extend([note(0, 'dup', 'EARLY-DUP')])
+        events.extend(note(1 + n, None, 'FILLER-%02d' % n) for n in range(40))
+        late_seq = base + 41
+        events.extend([note(2, 'dup', 'LATE-DUP'), note(3, 'late-unique', 'LATE-UNIQUE')])
+        before = self._history(self.admin, {'whole': 'true', 'limit': 100})
+        self.assertEqual(200, before.status, before.data)
+        read_before = [(i['entry_id'], i['body']) for i in before.data['items']]
+        self.assertEqual(44, len(read_before))
+        self.assertEqual(44, len({eid for eid, _b in read_before}))
+        self.assertNotIn('dup', [eid for eid, _b in read_before])
+        late_variant = 'dup#%d~sha:%s' % (late_seq, sha256_utf8('dup'))
+        self.assertEqual((late_variant, 'LATE-DUP'), next(p for p in read_before if p[1] == 'LATE-DUP'))
+
+        # A trim driven from another task evicts the oldest 31 events: the task-created event,
+        # EARLY-DUP and FILLER-00..28. LATE-DUP (the last holder of 'dup') survives.
+        other = self.request('POST', '/v1/projects/%s/tasks' % self.project,
+                             {'title': 'trim-filler'}, token=self.admin, key='m529-r6-trim-f').data['id']
+        principal = self.service.authenticate(self.admin)
+        for _ in range(5000 - len(events) + 30):
+            self.backend._event(self.project, other, 'task-updated', principal)
+        self.assertEqual(5000, len(self.backend.state['events']))
+        surviving = [ev for ev in self.backend.state['events'] if ev.get('task') == t]
+        self.assertNotIn('EARLY-DUP', [ev['detail'] for ev in surviving])
+        self.assertIn('LATE-DUP', [ev['detail'] for ev in surviving])
+
+        after = self._history(self.admin, {'whole': 'true', 'limit': 100})
+        self.assertEqual(200, after.status, after.data)
+        read_after = [(i['entry_id'], i['body']) for i in after.data['items']]
+        self.assertEqual(len(surviving), len(read_after))
+        self.assertEqual(len(read_after), len({eid for eid, _b in read_after}))
+        for eid, body in read_before:
+            got = self._entry(self.admin, eid)
+            self.assertIn(got.status, (200, 404), (eid[:50], got.data))
+            if got.status == 200:
+                self.assertEqual(body, got.data['entry']['body'],
+                                 'a previously read ID (%r) now names a different entry' % eid[:50])
+        # The surviving holder is now the only one, so it takes the base 'dup', which no entry
+        # emitted before; the variant it had before is gone (404), never another entry.
+        self.assertEqual(('dup', 'LATE-DUP'), next(p for p in read_after if p[1] == 'LATE-DUP'))
+        self.assertEqual(404, self._entry(self.admin, late_variant).status)
+        self.assertEqual(('late-unique', 'LATE-UNIQUE'), next(p for p in read_after if p[1] == 'LATE-UNIQUE'))
+
+    def test_r6_inmemory_n2_same_second_detailless_comments_pair_in_order(self):
+        # N2 (529r5-n2-same-second-comments): same-actor, same-second, detail-less comment events
+        # (main-era task-file records) must not vanish from opt-in reads. r4's in-order pairing
+        # is kept at trimmed == 0 and only a candidate that is itself reserved is suppressed. A
+        # detailed event owns the comment its exact (author, time, text) matches, so a detail-less
+        # event pairs in order with what is left (that keeps the r4 GLM same-second case right).
+        t = self.task
+        at = '2026-01-01T00:00:10Z'
+        f1_text = 'Kind: task-file-v1\n{"name":"a.txt"}'
+        f2_text = 'Kind: task-file-v1\n{"name":"b.txt"}'
+        res_text = 'Kind: reference-entry-v1\n{"key":"n2.secret"}'
+
+        def detailless(ts):
+            return {'time': ts}
+
+        def detailed(ts, text):
+            return {'time': ts, 'detail': text}
+
+        # The task-created event stays, so totals are the Opus MemG5Probe table's (default 3 / 2).
+        base_events = [dict(ev) for ev in self.backend.state['events']]
+        self.assertEqual(['task-created'], [ev.get('action') for ev in base_events])
+        first_seq = int(self.backend.state.get('events_trimmed') or 0) + len(base_events)
+
+        def seed(comments, events):
+            self.backend.state['events_trimmed'] = 0
+            self.backend.state['event_comment_ids'] = {}
+            self.backend.state['tasks'][t]['comments'] = [
+                dict(id=cid, issue_id=t, author='admin', text=text, created_at=ts)
+                for cid, text, ts in comments
+            ]
+            self.backend.state['events'][:] = base_events + [
+                dict(ev, project=self.project, task=t, action='comment', user_id='u_admin', actor='admin')
+                for ev in events
+            ]
+
+        def read():
+            out = {}
+            for name, qs in (('default', {}), ('whole', {'whole': 'true'}),
+                             ('whole_false', {'whole': 'false'}), ('order', {'order': 'newest'})):
+                r = self._history(self.admin, dict(qs, limit=50))
+                self.assertEqual(200, r.status, (name, r.data))
+                c_items = [i for i in r.data['items'] if i.get('action', i.get('kind')) == 'comment']
+                out[name] = (r.data['total'],
+                             [i['body'] for i in c_items] if name == 'whole' else len(c_items),
+                             r.body.decode('utf-8'))
+            return out
+
+        f1 = ('%s-ccomment_f1' % t, 200, f1_text)
+        f2 = ('%s-ccomment_f2' % t, 200, f2_text)
+        res404 = ('%s-ccomment_res' % t, 404, None)
+        no_derived = [('%s-e%d' % (t, first_seq + n), 404, None) for n in range(2)]
+        cases = [
+            # label, comments, events, expected opt-in (total, whole bodies), /history/entry lookups
+            ('two task-file records, same second',
+             [('comment_f1', f1_text, at), ('comment_f2', f2_text, at)], [detailless(at), detailless(at)],
+             (3, [f1_text, f2_text]), [f1, f2]),
+            ('reserved then task-file record, same second',
+             [('comment_res', res_text, at), ('comment_f1', f1_text, at)], [detailless(at), detailless(at)],
+             (2, [f1_text]), [f1, res404]),
+            ('task-file record then reserved, same second',
+             [('comment_f1', f1_text, at), ('comment_res', res_text, at)], [detailless(at), detailless(at)],
+             (2, [f1_text]), [f1, res404]),
+            ('control: two task-file records, different seconds',
+             [('comment_f1', f1_text, '2026-01-01T00:00:10Z'), ('comment_f2', f2_text, '2026-01-01T00:00:11Z')],
+             [detailless('2026-01-01T00:00:10Z'), detailless('2026-01-01T00:00:11Z')],
+             (3, [f1_text, f2_text]), [f1, f2]),
+            ('reserved then task-file record, same second, ONE event: it pairs with the first candidate',
+             [('comment_res', res_text, at), ('comment_f1', f1_text, at)], [detailless(at)],
+             (1, []), [res404, ('%s-ccomment_f1' % t, 404, None)]),
+            ('task-file record then reserved, same second, ONE event: it pairs with the first candidate',
+             [('comment_f1', f1_text, at), ('comment_res', res_text, at)], [detailless(at)],
+             (2, [f1_text]), [f1, res404]),
+            ('GLM same-second case: detail-less event, then the detailed event of an ordinary comment',
+             [('c_ord', 'ordinary-same-sec', at), ('c_res', res_text, at)],
+             [detailless(at), detailed(at, 'ordinary-same-sec')],
+             (2, ['ordinary-same-sec']),
+             [('%s-cc_ord' % t, 200, 'ordinary-same-sec'), ('%s-cc_res' % t, 404, None)] + no_derived),
+            ('GLM same-second case with ONE candidate: no duplicate of the ordinary comment',
+             [('c_ord', 'ordinary-same-sec', at)], [detailless(at), detailed(at, 'ordinary-same-sec')],
+             (2, ['ordinary-same-sec']), [('%s-cc_ord' % t, 200, 'ordinary-same-sec')] + no_derived),
+            ('detailed reserved event, then a detail-less task-file record, same second',
+             [('c_res', res_text, at), ('c_f1', f1_text, at)], [detailed(at, res_text), detailless(at)],
+             (2, [f1_text]), [('%s-cc_f1' % t, 200, f1_text), ('%s-cc_res' % t, 404, None)] + no_derived),
+        ]
+        for label, comments, events, expected, lookups in cases:
+            with self.subTest(case=label):
+                seed(comments, events)
+                got = read()
+                total, bodies = expected
+                self.assertEqual((total, bodies), got['whole'][:2], got)
+                self.assertEqual((total, len(bodies)), got['whole_false'][:2], got)
+                self.assertEqual((total, len(bodies)), got['order'][:2], got)
+                for mode in ('whole', 'whole_false', 'order'):
+                    self.assertNotIn('n2.secret', got[mode][2], mode)
+                for eid, status, body in lookups:
+                    r = self._entry(self.admin, eid)
+                    self.assertEqual(status, r.status, (eid, r.data))
+                    if status == 200:
+                        self.assertEqual(body, r.data['entry']['body'], eid)
+
+        # The pairing is a function of the stored state: a Store reload reads the two same-second
+        # task-file records the same way.
+        import http_auth
+        seed([('comment_f1', f1_text, at), ('comment_f2', f2_text, at)], [detailless(at), detailless(at)])
+        self.store.save()
+        reloaded = http_service.InProcessBackend(http_auth.Service(
+            http_auth.Store(self.tmp_path / 'state.json'), public_url='https://office.example.invalid'))
+        self.assertEqual([f1_text, f2_text],
+                         [i['body'] for i in reloaded.task_history(self.project, self.task, 50, 0, whole=True)['items']
+                          if i['kind'] == 'comment'][:2])
+        self.assertEqual(['%s-ccomment_f1' % t, '%s-ccomment_f2' % t],
+                         [i['entry_id'] for i in reloaded.task_history(self.project, self.task, 50, 0, whole=True)['items']
+                          if i['kind'] == 'comment'][:2])
+
+    def test_r6_inmemory_n6_lone_surrogate_explicit_ids_no_500_and_addressable(self):
+        # N6 (529r5-n3-n6-notes): lone-surrogate explicit entry IDs (bare, padded,
+        # overlong, embedded) must never raise UnicodeEncodeError / HTTP 500 and
+        # must emit valid UTF-8, bounded, distinct, HTTP-addressable entry IDs.
+        import activity as activity_mod
+        import briefing as briefing_mod
+        raws = [
+            ('\ud800', 'SURR-BARE'),
+            (' \ud800', 'SURR-PADDED'),
+            ('\ud800' * 600, 'SURR-OVERLONG'),
+            ('abc\ud800def', 'SURR-EMBEDDED'),
+            ('\ud801', 'SURR-OTHER'),
+        ]
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:%02dZ' % idx, 'project': self.project, 'task': self.task,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+             'entry_id': raw_eid, 'detail': body}
+            for idx, (raw_eid, body) in enumerate(raws, 1)
+        ]
+        # Every opt-in read must answer HTTP 200 (never 500).
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, whole.status, whole.data)
+        items = whole.data['items']
+        self.assertEqual(len(raws), len(items))
+        emitted_ids = [i['entry_id'] for i in items]
+        self.assertEqual(len(raws), len(set(emitted_ids)), emitted_ids)
+        for item, (_raw, exp_body) in zip(items, raws):
+            eid = item['entry_id']
+            self.assertLessEqual(len(eid), briefing_mod.HISTORY_ENTRY_ID_MAX)
+            self.assertIn('~sha:', eid)
+            self.assertEqual(eid, eid.strip())
+            self.assertNotIn('\x00', eid)
+            eid.encode('utf-8')  # must be valid UTF-8 (no lone surrogates)
+            got = self._entry(self.admin, eid)
+            self.assertEqual((200, exp_body), (got.status, (got.data or {}).get('entry', {}).get('body')))
+        for qs in ({'order': 'oldest', 'limit': 20}, {'whole': 'false', 'limit': 20}):
+            resp = self._history(self.admin, qs)
+            self.assertEqual(200, resp.status, (qs, resp.data))
+            self.assertEqual(emitted_ids, [i['entry_id'] for i in resp.data['items']])
+        # Direct normalize_history_entry_id check on lone surrogates.
+        direct_ids = [activity_mod.normalize_history_entry_id(raw_eid) for raw_eid, _b in raws]
+        self.assertEqual(emitted_ids, direct_ids)
+        for item, (raw_eid, _body) in zip(items, raws):
+            self.assertEqual('~sha:' + hashlib.sha256(raw_eid.encode('utf-8', 'surrogatepass')).hexdigest(),
+                             item['entry_id'][-69:])
+        # The canonical producer (activity.build_entries) bounds an overlong comment ID that holds a
+        # lone surrogate the same way: hashed, and encodable.
+        row = {'id': 'trial-task', 'title': 'T', 'comments': [
+            {'id': 'c' * 600 + '\ud800', 'author': 'alex', 'text': 'canonical-surrogate-body',
+             'created_at': '2026-02-01T00:00:01Z'}]}
+        canonical = activity_mod.build_entries([row])[0]
+        self.assertEqual('canonical-surrogate-body', canonical['body'])
+        self.assertLessEqual(len(canonical['entry_id']), briefing_mod.HISTORY_ENTRY_ID_MAX)
+        self.assertIn('~sha:', canonical['entry_id'])
+        canonical['entry_id'].encode('utf-8')
+        # A lone surrogate spelled in the lookup query is simply not an emitted ID: 404, never 500.
+        spelled = self.request('GET', '/v1/projects/%s/tasks/%s/history/entry?entry_id=%%ED%%A0%%80'
+                               % (self.project, self.task), token=self.admin)
+        self.assertEqual(404, spelled.status, spelled.data)
+
+    def test_r6_pin_n4_distinct_padded_spellings_hash_exact_raw_not_stripped(self):
+        # Kills o_norm_hash_stripped_value (N4) by assertion FAIL:
+        # two different padded spellings of the same core MUST produce distinct
+        # ~sha:<sha256(raw)> digests (never sha256(raw.strip())), both emitted and
+        # both addressable via /history/entry.
+        import activity as activity_mod
+        pairs = [
+            (' dup-id ', ' dup-id'),
+            ('dup-id ', '\tdup-id'),
+            ('x' * 600, ('x' * 600) + ' '),
+        ]
+        for raw_a, raw_b in pairs:
+            norm_a = activity_mod.normalize_history_entry_id(raw_a)
+            norm_b = activity_mod.normalize_history_entry_id(raw_b)
+            self.assertNotEqual(norm_a, norm_b, 'padded spellings collided: %r vs %r' % (raw_a[:20], raw_b[:20]))
+            self.assertTrue(norm_a.endswith('~sha:' + sha256_utf8(raw_a)), norm_a)
+            self.assertTrue(norm_b.endswith('~sha:' + sha256_utf8(raw_b)), norm_b)
+
+        # Over HTTP in one task: both emitted with their exact raw digests and both looked up 200.
+        padded_cases = [
+            (' dup-id ', 'BODY-PAD-BOTH'),
+            (' dup-id', 'BODY-PAD-LEFT'),
+            ('\tdup-id', 'BODY-PAD-TAB'),
+            ('dup-id ', 'BODY-PAD-RIGHT'),
+        ]
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:%02dZ' % idx, 'project': self.project, 'task': self.task,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+             'entry_id': raw_eid, 'detail': body}
+            for idx, (raw_eid, body) in enumerate(padded_cases, 1)
+        ]
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, whole.status, whole.data)
+        self.assertEqual(len(padded_cases), len(whole.data['items']))
+        for item, (raw_eid, exp_body) in zip(whole.data['items'], padded_cases):
+            eid = item['entry_id']
+            self.assertTrue(eid.endswith('~sha:' + sha256_utf8(raw_eid)), (raw_eid, eid))
+            got = self._entry(self.admin, eid)
+            self.assertEqual((200, exp_body), (got.status, got.data.get('entry', {}).get('body')))
+
+    def test_r6_pin_n7_three_fragment_mismatched_tail_and_empty_entry_id_dropped(self):
+        # Kills o_frag_identity_second_only AND o_frag_identity_empty_ok (N7) by assertion FAIL:
+        # (a) a 3-fragment group whose first two entry_ids match ('frag-3a', 'frag-3a') but
+        #     whose third differs ('frag-3b') MUST NOT be emitted;
+        # (b) multi-fragment groups with missing or empty entry_id MUST NOT be emitted.
+        self.backend.state['events'][:] = [
+            # 3-fragment group: A, A, B with contiguous offsets 0, 1, 2.
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:01Z', 'entry_id': 'frag-3a', 'body': 'A',
+             'body_offset': 0, 'continued': True},
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:01Z', 'entry_id': 'frag-3a', 'body': 'B',
+             'body_offset': 1, 'continued': True},
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:01Z', 'entry_id': 'frag-3b', 'body': 'C',
+             'body_offset': 2, 'continued': False},
+            # 2-fragment group with NO entry_id key.
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:02Z', 'body': 'X', 'body_offset': 0, 'continued': True},
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:02Z', 'body': 'Y', 'body_offset': 1, 'continued': False},
+            # 2-fragment group with empty string entry_id.
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:03Z', 'entry_id': '', 'body': 'P', 'body_offset': 0, 'continued': True},
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:03Z', 'entry_id': '', 'body': 'Q', 'body_offset': 1, 'continued': False},
+            # Valid control entry.
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:04Z', 'entry_id': 'frag-ok-control', 'detail': 'still-here'},
+        ]
+        page = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, page.status, page.data)
+        self.assertEqual([('frag-ok-control', 'still-here')],
+                         [(i['entry_id'], i['body']) for i in page.data['items']])
+        for dropped in ('frag-3a', 'frag-3b', '%s-e3' % self.task, '%s-e5' % self.task):
+            self.assertEqual(404, self._entry(self.admin, dropped).status, dropped)
+
+    def test_r6_pin_n7_inmemory_overlong_matched_comment_id_bounded_and_addressable(self):
+        # Kills o_minted_c_id_unnormalized (N7) by assertion FAIL:
+        # an in-process matched comment (mapped or unmapped) whose <task>-c<id> exceeds
+        # 512 chars MUST be emitted bounded (<= 512) and addressable via /history/entry.
+        import briefing as briefing_mod
+        t = self.task
+        cid_mapped = 'm' * 510
+        cid_unmapped = 'u' * 510
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['event_comment_ids'] = {'0': cid_mapped}
+        self.backend.state['tasks'][t]['comments'] = [
+            {'id': cid_mapped, 'issue_id': t, 'author': 'admin',
+             'text': 'MAPPED-OVERLONG-BODY', 'created_at': '2026-01-01T00:00:01Z'},
+            {'id': cid_unmapped, 'issue_id': t, 'author': 'admin',
+             'text': 'UNMAPPED-OVERLONG-BODY', 'created_at': '2026-01-01T00:00:02Z'},
+        ]
+        self.backend.state['events'][:] = [
+            {'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'MAPPED-OVERLONG-BODY'},
+            {'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': t,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'UNMAPPED-OVERLONG-BODY'},
+        ]
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, whole.status, whole.data)
+        self.assertEqual(2, len(whole.data['items']))
+        emitted = [(i['entry_id'], i['body']) for i in whole.data['items']]
+        self.assertNotEqual(emitted[0][0], emitted[1][0])
+        for (eid, body), exp_body in zip(emitted, ('MAPPED-OVERLONG-BODY', 'UNMAPPED-OVERLONG-BODY')):
+            self.assertEqual(exp_body, body)
+            self.assertLessEqual(len(eid), briefing_mod.HISTORY_ENTRY_ID_MAX)
+            self.assertIn('~sha:', eid)
+            got = self._entry(self.admin, eid)
+            self.assertEqual((200, exp_body), (got.status, got.data.get('entry', {}).get('body')))
+        for qs in ({'order': 'oldest', 'limit': 20}, {'whole': 'false', 'limit': 20}):
+            resp = self._history(self.admin, qs)
+            self.assertEqual(200, resp.status, (qs, resp.data))
+            self.assertEqual([e[0] for e in emitted], [i['entry_id'] for i in resp.data['items']])
 
 
 class OldHttpServerDetection529Tests(unittest.TestCase):
