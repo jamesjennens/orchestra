@@ -106,6 +106,9 @@ class AccountChangeReviewR9NodeTests(unittest.TestCase):
     def test_policy_change_during_disable_preview_drops_consent(self):
         self._run('disable-preview-policy-change')
 
+    def test_policy_change_during_disable_confirmation_drops_consent(self):
+        self._run('disable-confirm-policy-change')
+
     def test_save_epoch_changes_when_the_save_completes(self):
         self._run('policy-save-epoch')
 

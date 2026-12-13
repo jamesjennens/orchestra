@@ -169,28 +169,69 @@ if (selected('disable-preview-policy-change')) {
   clearDialogs();
 }
 
+if (selected('disable-confirm-policy-change')) {
+  const home = makePolicy('home', false);
+  const office = makePolicy('office', true);
+  const calls = [];
+  const keepImpact = {
+    id: 'usr_alex', preview: true, revoke_agent_credentials_on_account_change: false,
+    agent_credentials: [{ agent_name: 'Worker', agent_id: 'agt_worker', credential_id: 'cred_one', disposition: 'keep' }],
+  };
+  const context = policyPage({
+    agentCredentialPolicy: async () => ({ policy: home }),
+    updateAgentCredentialPolicy: async () => ({ policy: office }),
+    disableAccount: async (...args) => {
+      calls.push(args);
+      if (args[1] === true) return keepImpact;
+      return { id: 'usr_alex', disabled: true };
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
+  await waitFor(() => button(users, 'Disable'), 'Expected disable button');
+  const stale = button(users, 'Disable').dispatch('click');
+  const dialog = await waitFor(() => dialogs().at(-1), 'Expected disable confirmation');
+  assert(dialog.textContent.includes('keep; unusable'));
+  policyPanel(users).querySelector('#agent-policy-profile').value = 'office';
+  policyPanel(users).querySelector('#agent-policy-reason').value = 'Change policy during disable confirmation';
+  await policyPanel(users).querySelector('form').dispatch('submit');
+  await button(dialog, 'Disable account').dispatch('click');
+  await stale;
+  assert.equal(calls.length, 1, 'A policy change during confirmation must prevent the final request');
+  assert.equal(calls[0][1], true);
+  const fresh = button(users, 'Disable').dispatch('click');
+  const freshDialog = await waitFor(() => dialogs().at(-1), 'Expected a fresh confirmation');
+  await button(freshDialog, 'Cancel').dispatch('click');
+  await fresh;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][1], true);
+  clearDialogs();
+}
+
 if (selected('policy-save-epoch')) {
   const office = makePolicy('office', true);
   const home = makePolicy('home', false);
   const rowRead = deferred();
   const save = deferred();
   let reads = 0;
+  let updates = 0;
   const context = policyPage({
     agentCredentialPolicy: async () => {
       reads += 1;
       return reads <= 2 ? { policy: office } : rowRead.promise;
     },
-    updateAgentCredentialPolicy: async () => save.promise,
+    updateAgentCredentialPolicy: async () => { updates += 1; return save.promise; },
     createAccount: async () => ({ id: 'usr_new' }),
   });
   const users = await admin.users(context);
   await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
   policyPanel(users).querySelector('#agent-policy-profile').value = 'home';
   policyPanel(users).querySelector('#agent-policy-reason').value = 'Pending save';
-  const submitting = policyPanel(users).querySelector('form').dispatch('submit');
   fill(newAccountForm(users), { 'u-username': 'new-user', 'u-name': 'New User' });
   const refreshing = newAccountForm(users).dispatch('submit');
-  await waitFor(() => reads === 3, 'Expected row read during save');
+  await waitFor(() => reads === 3, 'Expected row read before save completion');
+  const submitting = policyPanel(users).querySelector('form').dispatch('submit');
+  await waitFor(() => updates === 1, 'Expected the policy save to start');
   rowRead.resolve({ policy: home });
   await refreshing;
   await pause();
