@@ -107,7 +107,7 @@ def task_row(rows,task):
         raise ValueError('Task %s is malformed: %s'%(task,found[0].get('error') or 'JSON nested too deeply'))
     return found[0]
 
-def snapshot(rows,project,task,exclude=None):
+def snapshot(rows,project,task,exclude=None,normalize_ids=False):
     from reserved_comments import is_record_anchor,is_record_comment
     issue=task_row(rows,task)
     # Reference/proposal/settings/capability record comments never reach a history,
@@ -124,7 +124,7 @@ def snapshot(rows,project,task,exclude=None):
         if r.get('issue_type')=='event' and r['id']!=task and not is_record_anchor(r)
         and any(d.get('type')=='parent-child' and d.get('depends_on_id')==task for d in (r.get('dependencies') or []))
     )
-    entries=build_entries(selected)
+    entries=build_entries(selected,normalize_ids=normalize_ids)
     # Titles live in task state; history carries immutable entry content, not a
     # repeated unbounded task description/title on every comment.
     for entry in entries:entry.pop('issue_title',None)
@@ -2832,7 +2832,7 @@ def history_entry(data,project,task,entry_id):
     if data.get('project')!=project or data.get('task')!=task:raise ValueError('History scope mismatch')
     if not isinstance(entry_id,str) or not entry_id.strip() or len(entry_id)>HISTORY_ENTRY_ID_MAX or '\x00' in entry_id:
         raise ValueError('History --entry-id must be a non-empty entry ID')
-    wanted=entry_id.strip()
+    wanted=entry_id
     digest=content_hash(data)
     found=next((e for e in data['entries'] if e['entry_id']==wanted),None)
     if found is None:
@@ -3621,7 +3621,13 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
             issue=task_row(rows,a.task)
             if is_record_anchor(issue) or is_merge_slot(issue):
                 raise ValueError('Task not found: record anchor')
-        data=snapshot(rows,project,a.task)
+        opt_in_ids=(action=='history' and (
+            getattr(a,'entry_id',None) is not None
+            or getattr(a,'whole',False)
+            or getattr(a,'order',None) is not None
+            or getattr(a,'since',None) is not None
+        ))
+        data=snapshot(rows,project,a.task,normalize_ids=opt_in_ids)
         if action=='history' and getattr(a,'entry_id',None) is not None:
             result=history_entry(data,project,a.task,a.entry_id)
             return json.dumps(result,ensure_ascii=False,indent=2)+'\n'

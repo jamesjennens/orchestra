@@ -95,13 +95,15 @@ def history_entry_id_variant(raw_value,seq,max_len=HISTORY_ENTRY_ID_MAX):
     return _hashed_history_entry_id(str(raw_value),max_len,'~e%d'%seq)
 
 def history_comment_entry_id(issue_id,comment_id,max_len=HISTORY_ENTRY_ID_MAX):
-    """The ``<issue>-c<comment id>`` entry ID of one comment, bounded (kittrial-5bb.529 r6, N3).
+    """The ``<issue>-c<comment id>`` entry ID of one comment on default reads, bounded (kittrial-5bb.529 r6, N3).
 
     Only an ID longer than ``max_len`` moves into the disjoint ``~sha:`` range
     (:func:`normalize_history_entry_id`). Every shorter ID is returned exactly as
     spelled, whitespace, NUL and ``~sha:`` included, so default reads keep their
-    released bytes. :func:`build_entries` emits this ID, and every reader that
-    rebuilds ``<issue>-c<comment id>`` to find that entry builds it here too.
+    released bytes. :func:`build_entries` uses this on default reads (``normalize_ids=False``)
+    and uses :func:`normalize_history_entry_id` on opt-in canonical history reads
+    (``normalize_ids=True``, r7 c2/c3); ``followon.py`` and ``waits.py`` share this
+    function for default-read comment lookups.
     """
     raw=f'{issue_id}-c{comment_id}'
     return normalize_history_entry_id(raw,max_len) if len(raw)>max_len else raw
@@ -165,11 +167,14 @@ def content_hash(entry):
     payload=json.dumps(entry_identity(entry),ensure_ascii=False,sort_keys=True)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
-def build_entries(rows,since=None,seen=None):
+def build_entries(rows,since=None,seen=None,normalize_ids=False):
     """Entries at or after `since` (inclusive), ordered by entry time, issue ID then entry ID.
 
     Comments and native state events are ordered together. With `seen` (stable entry identity ->
     content hash) unchanged identities are suppressed and changed content is returned as a revision.
+    When `normalize_ids` is True (opt-in canonical history reads and `/history/entry`,
+    kittrial-5bb.529 r7 c2/c3), every entry ID is normalized through
+    :func:`normalize_history_entry_id`; otherwise default N3 rules apply.
     """
     titles={}
     for row in rows:
@@ -179,12 +184,15 @@ def build_entries(rows,since=None,seen=None):
         issue_id=str(row.get('id'))
         if is_event(row):
             entry=event_entry(row,issue_id,titles)
+            if normalize_ids:
+                entry['entry_id']=normalize_history_entry_id(entry['entry_id'],HISTORY_ENTRY_ID_MAX)
             found.append((parse_moment(entry['timestamp'],f'{issue_id} created_at'),entry['issue_id'],comment_order(issue_id),entry))
             # Events can themselves receive later corrections or annotations.
             # Keep those comments under their actual event issue identity.
         for comment in row.get('comments') or []:
             if not isinstance(comment,dict) or comment.get('id') is None:raise ValueError(f'{issue_id}: comment entry without an id')
-            comment_id=str(comment['id']);label=history_comment_entry_id(issue_id,comment_id)
+            comment_id=str(comment['id'])
+            label=normalize_history_entry_id(f'{issue_id}-c{comment_id}',HISTORY_ENTRY_ID_MAX) if normalize_ids else history_comment_entry_id(issue_id,comment_id)
             moment=parse_moment(comment.get('created_at'),f'{label} created_at')
             found.append((moment,issue_id,comment_order(comment_id),{'entry_id':label,'kind':COMMENT_KIND,'issue_id':issue_id,'issue_title':row.get('title') or '','author':comment.get('author') or 'unknown','timestamp':utc_text(moment),'body':comment.get('text') or ''}))
     found.sort(key=lambda item:item[:3])

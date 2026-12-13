@@ -2245,15 +2245,28 @@ previous page did not return, at any page size).
   normalize order/filtering and support signed snapshot-bound `next_cursor` pagination;
   `whole=true` and `/history/entry` return canonicalized entries with `entry_id`, `body`, `text`,
   `body_bytes`, and `body_sha256`.
-- **Entry IDs on the in-memory backend (kittrial-5bb.529 r6):** every `entry_id` an opt-in `/history`
-  read emits names exactly one entry of the task. A stored explicit `entry_id` that is spelled like a
-  derived one (`<task>-c…` or `<task>-e…`), or that more than one entry of the same task would emit, is
-  listed for each such entry as `<prefix>#<event seq>~sha:<sha256 of the stored ID>` and in no other
-  form; the same `~sha:` form carries any stored ID that is padded, holds NUL, is longer than 512
-  characters or is not valid Unicode. Pass an `entry_id` to `/history/entry` exactly as `/history`
-  listed it. Comment events that carry no text
-  are paired with their comments in the order both were written, so a comment does not leave an opt-in
-  read because another comment shares its second; only the event of a reserved comment is left out.
+- **Entry IDs on opt-in reads and `/history/entry` (kittrial-5bb.529 r7):**
+  - On the **in-memory backend (`--backend inprocess`)**, every `entry_id` an opt-in `/history`
+    read emits names exactly one entry of the task and never changes owner across a 5000-event trim
+    or store reload. Every stored explicit `event['entry_id']` is emitted as
+    `<prefix>~sha:<sha256 of the exact raw ID>~e<seq>` (where `<seq>` is the event's persisted global
+    sequence number `events_trimmed + idx0`); derived `<task>-c<cid>` and `<task>-e<seq>` IDs stay
+    verbatim when non-empty, strip-stable, `<= 512` chars, NUL-free, `~sha:`-free, and valid UTF-8,
+    and otherwise take `<prefix>~sha:<sha256>`. Comment events that carry no text are paired with
+    their comments in the order both were written **before any trim**, so a comment does not leave an
+    opt-in read because another comment shares its second; only the event of a reserved comment is
+    left out.
+  - On the **canonical backend**, default `/history`, `/brief`, and `/wait` keep N3 short-ID
+    compatibility (bounding only comment IDs longer than 512 characters), while opt-in reads using
+    `order=`, `since=`, or `whole=true` and `/history/entry` normalize every entry ID into the
+    disjoint `<prefix>~sha:<sha256>` range when padded, holding NUL, holding `~sha:`, holding a lone
+    surrogate (short or overlong), or longer than 512 characters. Known limit (follow-up): explicit
+    `whole=false` alone (with no `order` or `since`) stays on the default endpoint path so no new
+    protocol flag is added; its listed canonical IDs keep the N3 default spelling and `/history/entry`
+    fails closed (`404`/`400`) on odd spellings rather than returning a different entry.
+  - On **both backends**, `/history/entry` matches `entry_id` without stripping whitespace (blank or
+    NUL input answers `400`; a trailing-space spelling such as `<task>-c7 ` answers `404`, never
+    comment `7`). Pass an `entry_id` to `/history/entry` exactly as `/history` listed it.
 - **Old-server detection (kittrial-5bb.529):** unknown query keys on `/history` remain ignored for
   compatibility with released clients. When any new selector (`order`, `since`, or `whole`) is
   passed, a supporting server includes `history_capabilities: ["order", "since", "whole", "entry"]`
