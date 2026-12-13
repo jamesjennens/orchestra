@@ -2141,7 +2141,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, dispatch_context=dispatch_context)
         run(['update',task,'--remove-label','review-ready','--json'])
         return result
 

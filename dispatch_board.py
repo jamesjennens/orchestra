@@ -641,19 +641,35 @@ def merge_restored_board_state(live_snap, backup_snap, *, project_id):
             'field': 'sticky_security', 'key': 'security_clears',
             'message': 'WARNING: restore preserved security_clears ledger entries for %s' % project_id,
         })
-    # D06 / B8: Preserve durable resolved_pending_security_latches monotonically AND never let backup
-    # resurrect a pending latch that live state already resolved.
+    # D06 / B8 / C04 / N2: Preserve durable resolved_pending_security_latches monotonically AND never let backup
+    # resurrect a pending latch that live state already resolved, while NEVER letting an older backup resolution
+    # drop a NEWER live pending latch of a reused op_key (Opus N2).
     # B8: resolved_pending_security_latches is the ONLY affirmative evidence to drop a backup pending key!
     live_resolved = live_snap.get('resolved_pending_security_latches') or {}
+    live_resolved_map = live_resolved if isinstance(live_resolved, dict) else {}
     bak_resolved = merged.setdefault('resolved_pending_security_latches', {})
-    if isinstance(live_resolved, dict):
-        for rk, rv in sorted(live_resolved.items()):
-            if bak_resolved.get(rk) != rv:
-                bak_resolved[rk] = copy.deepcopy(rv)
+    for rk, rv in sorted(live_resolved_map.items()):
+        if bak_resolved.get(rk) != rv:
+            bak_resolved[rk] = copy.deepcopy(rv)
     live_pending = live_snap.get('pending_security_latches')
     live_pending_map = live_pending if isinstance(live_pending, dict) else {}
     bak_pending = merged.setdefault('pending_security_latches', {})
-    # Drop a backup pending key ONLY when live state explicitly recorded its resolution.
+
+    def _resolution_is_newer_than_pending(res_rec, pend_rec):
+        if not isinstance(res_rec, dict) or not isinstance(pend_rec, dict):
+            return False
+        res_ts = res_rec.get('resolved_at')
+        pend_ts = pend_rec.get('recorded_at')
+        if not (isinstance(res_ts, str) and res_ts.strip() and isinstance(pend_ts, str) and pend_ts.strip()):
+            return False
+        try:
+            _, res_dt = _parse_moment(res_ts.strip(), 'resolved_at')
+            _, pend_dt = _parse_moment(pend_ts.strip(), 'recorded_at')
+        except Exception:
+            return False
+        return res_dt > pend_dt
+
+    # Drop a backup pending key ONLY when merged resolved_pending_security_latches explicitly recorded its resolution.
     for pk in sorted(list(bak_pending.keys())):
         if pk in bak_resolved:
             bak_pending.pop(pk, None)
@@ -666,24 +682,26 @@ def merge_restored_board_state(live_snap, backup_snap, *, project_id):
                 'field': 'sticky_security', 'key': 'retained_pending:' + str(pk),
                 'message': 'WARNING: restore retained unresolved backup pending security latch %s for %s (no resolution record)' % (pk, project_id),
             })
-    # C04: Preserve any unresolved live pending latches missing from backup, subtracting merged resolved keys!
+    # C04 / N2: Subtract a live pending key ONLY when the live board itself holds its resolution OR the backup
+    # resolution is strictly newer than the live pending recorded_at; otherwise preserve the newer live pending
+    # (and drop the superseded older backup resolution so double-restore remains fail-closed!).
     for pk, pv in sorted(live_pending_map.items()):
         if pk in bak_resolved:
-            bak_pending.pop(pk, None)
-            reports.append({
-                'field': 'sticky_security', 'key': 'reconciled_live_pending:' + str(pk),
-                'message': 'WARNING: restore reconciled live pending security latch %s against backup resolution for %s' % (pk, project_id),
-            })
-            continue
+            if pk in live_resolved_map or _resolution_is_newer_than_pending(bak_resolved.get(pk), pv):
+                bak_pending.pop(pk, None)
+                reports.append({
+                    'field': 'sticky_security', 'key': 'reconciled_live_pending:' + str(pk),
+                    'message': 'WARNING: restore reconciled live pending security latch %s against backup resolution for %s' % (pk, project_id),
+                })
+                continue
+            # Backup resolution is older (or uncomparable) vs live pending: fail closed, keep live pending!
+            bak_resolved.pop(pk, None)
         if bak_pending.get(pk) != pv:
             bak_pending[pk] = copy.deepcopy(pv)
             reports.append({
                 'field': 'sticky_security', 'key': 'pending:' + str(pk),
                 'message': 'WARNING: restore preserved pending security latch %s for %s' % (pk, project_id),
             })
-    for pk in sorted(list(bak_pending.keys())):
-        if pk in bak_resolved:
-            bak_pending.pop(pk, None)
 
     # 3. [B] / C08: unlink records (unlinked + retired_unlinks) never rewound, overwritten, or resurrected
     live_retired = [r for r in (live_snap.get('retired_unlinks') or []) if isinstance(r, dict)]
@@ -2223,6 +2241,17 @@ def unlink_area(
         'unlinked_at': now_str,
         'writer_authority': wa,
     }
+    # N1 / C08: Never overwrite an existing un-retired `unlinked` record (which would drop its
+    # decision_ref from the consumed set); retire it into `retired_unlinks` in the same snapshot write.
+    prev_unlinked = snap.get('unlinked')
+    if isinstance(prev_unlinked, dict):
+        retired_prev = dict(
+            prev_unlinked,
+            retired_at=now_str,
+            retired_reason='superseded-by-unlink',
+            retired_program=program or prev_unlinked.get('program'),
+        )
+        snap.setdefault('retired_unlinks', []).append(retired_prev)
     snap['unlinked'] = rec
     # C3: unlink wins over pairing_ever_active; E4: program_ever stays True (write-once, never cleared!)
     snap['pairing_ever_active'] = False

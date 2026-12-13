@@ -47,7 +47,7 @@ def held(root, timeout=TIMEOUT, *, shared=False):
     root_p = Path(root)
     intent_path = root_p / INTENT_FILE
     main_path = root_p / LOCK_FILE
-    key = os.path.abspath(str(main_path))
+    key = os.path.realpath(str(main_path))
     depths = getattr(_LOCAL, 'held', None)
     if depths is None:
         depths = _LOCAL.held = {}

@@ -6917,8 +6917,12 @@ def inspect_review_git_prelock(
         and actor is not None
     ):
         import dispatch_authority
+        import dispatch_board as _db_std
+        _std_dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
+        _std_area_store = _std_dctx.get('area_store') or _db_std.HostDispatchStore(path, name)
         std_decision = dispatch_authority.decision_from_dispatch_context(
-            dispatch_context, actor=actor, area_project=name, operators=operators, owners=owners,
+            dispatch_context, actor=actor, area_project=name, area_store=_std_area_store,
+            operators=operators, owners=owners,
         )
         if not std_decision.approve_operator_allowed(
             actor,

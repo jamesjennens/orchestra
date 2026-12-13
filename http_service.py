@@ -3646,7 +3646,7 @@ class InProcessBackend:
                 board_decision = decision if decision is not None else self._decide_authority(
                     principal, project_id, requested_scope=scope, allow_proven_unpaired=False,
                 )
-                eff_scope = (board_decision.board_read_scope or scope) if decision is not None else scope
+                eff_scope = board_decision.require_board_read_scope()
                 lanes_payload = self.lanes_read(project_id, principal, list(args), actor, scope=eff_scope)
                 return dispatch_board.read_board(
                     area_ro, program_store=None, lanes_payload=lanes_payload,
@@ -18815,6 +18815,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """kittrial-5bb.687.1 S1 (C03 / C08 / D15 / decision-711 / G09): dispatch board read using board-specific S1 read decision."""
         import dispatch_authority
         import dispatch_pairing
+        import http_authority
         pid = ctx.params['pid']
         refuse_ambiguous_query(urlsplit(self.path).query, ('lane', 'area', 'idle_minutes'))
         idle_minutes = self._lanes_idle_minutes(ctx.query.get('idle_minutes'))
@@ -18870,19 +18871,51 @@ class ApiHandler(BaseHTTPRequestHandler):
                 wops_set = dispatch_authority.configured_web_operators(self.backend.root)
             else:
                 wops_set = frozenset()
+            via_b = getattr(ctx.principal, 'via', None)
             uid_b = getattr(ctx.principal, 'user_id', None)
-            is_su_or_op = bool(getattr(ctx.principal, 'superuser', False) or (uid_b and uid_b in wops_set))
+            # G4 (B2): P2 credentials are never superusers or web_operators (Authority Model §2 / R2).
+            is_su_or_op = bool(
+                via_b != 'credential'
+                and (getattr(ctx.principal, 'superuser', False) or (uid_b and uid_b in wops_set))
+            )
             if not is_su_or_op:
-                # Could be a LIVE program PM (coordinator/owner on some program project) OR have direct area CAP_READ.
+                # Could be a LIVE program PM (P1 coordinator/owner on some program, OR P2 credential
+                # with a live coordinator_grant on some program) OR have direct area CAP_READ.
                 memberships_all = self.service.state.get('memberships') or {}
-                has_any_prog_pm = bool(
-                    getattr(ctx.principal, 'via', None) != 'credential'
-                    and uid_b
-                    and any(
-                        isinstance(pm, dict) and pm.get(uid_b) in ('coordinator', 'owner')
-                        for pm in memberships_all.values()
+                if via_b == 'credential':
+                    # G4 (B1): allow a P2 credential holding a live coordinator_grant on some project to pass pre-filter.
+                    has_any_prog_pm = False
+                    agent_id_b = getattr(ctx.principal, 'agent_id', None)
+                    agents_all = self.service.state.get('agents')
+                    agent_rec = (
+                        agents_all.get(agent_id_b)
+                        if (isinstance(agents_all, dict) and isinstance(agent_id_b, str))
+                        else None
                     )
-                )
+                    if isinstance(agent_rec, dict) and agent_rec.get('enabled'):
+                        owner_uid_b = agent_rec.get('owner')
+                        users_all = self.service.state.get('users') or {}
+                        owner_rec = users_all.get(owner_uid_b) if isinstance(users_all, dict) else None
+                        if isinstance(owner_rec, dict) and not owner_rec.get('disabled'):
+                            for prog_pid in (agent_rec.get('projects') or ()):
+                                if not isinstance(prog_pid, str):
+                                    continue
+                                if not owner_rec.get('superuser'):
+                                    pm_map = memberships_all.get(prog_pid)
+                                    if not isinstance(pm_map, dict) or pm_map.get(owner_uid_b) not in ('owner', 'coordinator'):
+                                        continue
+                                grant_b = http_authority.coordinator_grant(self.service.state, prog_pid, agent_id_b)
+                                if grant_b is not None and http_authority.grant_issuer_holds(self.service.state, prog_pid, grant_b):
+                                    has_any_prog_pm = True
+                                    break
+                else:
+                    has_any_prog_pm = bool(
+                        uid_b
+                        and any(
+                            isinstance(pm, dict) and pm.get(uid_b) in ('coordinator', 'owner')
+                            for pm in memberships_all.values()
+                        )
+                    )
                 if not has_any_prog_pm:
                     # Direct area CAP_READ check raises exact 404/403 before endpoint.py or interface_lock!
                     self._project(ctx, CAP_READ)

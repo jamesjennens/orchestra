@@ -1985,15 +1985,27 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
                               via_ssh=None, project_path=None, area_lock_held=False, request=None,
                               verify_project_capability=True, requested_scope=None,
                               target_scope='area', target_project=None,
-                              authority_lock_held=False, read_only=False):
+                              authority_lock_held=False, read_only=False, lock_timeout=None):
     """Canonical S1 evidence collector + single dispatch_authority.decide_authority() call (r9 v3 §1/§2/§6)."""
     import contextlib
     import dispatch_authority
     import dispatch_board
     import dispatch_pairing
     import http_authority
+    import interface_lock as _iflock_rdc
     import reference_records
+    import time as _time_rdc
     from read_cache import cached_export_rows
+
+    _lock_deadline = (
+        _time_rdc.monotonic() + max(0.0, float(lock_timeout))
+        if lock_timeout is not None
+        else None
+    )
+    def _rem_lock_timeout():
+        if _lock_deadline is None:
+            return None
+        return max(0.0, _lock_deadline - _time_rdc.monotonic())
 
     dispatch_authority.check_route_exclusivity(
         authority_config=authority_config, via_ssh=via_ssh,
@@ -2146,9 +2158,11 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             if area_lock_held:
                 area_rows = cached_export_rows(root, path, _run_proj(path), name)
             else:
-                with held_coordination_lock(path, shared=True):
+                with _call_held_coordination_lock(path, shared=True, timeout=_rem_lock_timeout()):
                     area_rows = cached_export_rows(root, path, _run_proj(path), name)
             area_ref_items = reference_records.links(area_rows, ops).get('items') or []
+        except _iflock_rdc.Busy:
+            raise
         except Exception as err:
             raise dispatch_pairing.PairingRefusal(
                 'Pairing refused: area program link references for %s cannot be verified (%s); '
@@ -2203,11 +2217,13 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             prog_refs_cache[prog_name] = []
             return []
         try:
-            with held_coordination_lock(ppath, shared=True):
+            with _call_held_coordination_lock(ppath, shared=True, timeout=_rem_lock_timeout()):
                 prows = cached_export_rows(root, ppath, _run_proj(ppath), prog_name)
             pitems = reference_records.links(prows, ops).get('items') or []
             prog_refs_cache[prog_name] = pitems
             return pitems
+        except _iflock_rdc.Busy:
+            raise
         except Exception as err:
             raise dispatch_pairing.PairingRefusal(
                 'Pairing refused: program link references for %s cannot be verified (%s); '
@@ -2278,7 +2294,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             if area_lock_held:
                 _do_live_link_markers()
             else:
-                with held_coordination_lock(path, shared=False):
+                with _call_held_coordination_lock(path, shared=False, timeout=_rem_lock_timeout()):
                     _do_live_link_markers()
             area_snap_ro = area_store.read_raw() if area_store.exists() else None
 
@@ -2732,8 +2748,30 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     except PairingRefusal as err:
                         fresh_prog_snap = None
                         fresh_corrupt = str(err)
-                elif fresh_prog_id is None:
-                    fresh_unlink_prog = dctx.get('unlink_program_board')
+                elif fresh_prog_id is None and isinstance(fresh_area_snap, dict):
+                    # G3: Re-read unlink_program_board fresh from disk under hold #2 (never reuse stale hold #1 snapshot!).
+                    unl_f = fresh_area_snap.get('unlinked')
+                    if isinstance(unl_f, dict) and unl_f.get('kind') == 'dispatch-unlink-v1' and isinstance(unl_f.get('program'), str):
+                        try:
+                            up_dir_f = project_dir(root, unl_f['program'])
+                            up_st_f = dispatch_board.HostDispatchStore(up_dir_f, unl_f['program'])
+                            fresh_unlink_prog = up_st_f.read_raw() if up_st_f.exists() else None
+                        except Exception as err:
+                            raise PairingRefusal(
+                                'Dispatch %s refused: unlink program board for %s cannot be read under lock (%s).' % (op, name, err),
+                                status=503, code='board_unreadable',
+                            ) from None
+                if fresh_prog_id is None:
+                    old_unl_prog = dctx.get('unlink_program_board')
+                    old_unl_rev = old_unl_prog.get('revision') if isinstance(old_unl_prog, dict) else None
+                    fresh_unl_rev = fresh_unlink_prog.get('revision') if isinstance(fresh_unlink_prog, dict) else None
+                    if ((old_unl_prog is None) != (fresh_unlink_prog is None)
+                            or old_unl_rev != fresh_unl_rev
+                            or fresh_unlink_prog != old_unl_prog):
+                        raise PairingRefusal(
+                            'Dispatch %s refused: unlink program board changed before lock acquisition for %s; retry.' % (op, name),
+                            status=409, code='concurrent_state_change',
+                        )
 
                 eff_target_f = target_project or name
                 eff_scope_f = 'shared' if (fresh_prog_id and eff_target_f == fresh_prog_id) else 'area'
@@ -2884,19 +2922,18 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     request=request,
                     verify_project_capability=(not is_work_board),
                     requested_scope=(request.get('lanes_scope') if (is_work_board and isinstance(request, dict)) else None),
+                    lock_timeout=(_il_wb.TIMEOUT if pre_active_cand else None),
                 )
             if is_work_board:
                 board_decision = dispatch_ctx['decision']
-                _dp_wb.evaluate_board_activation(decision=board_decision, item_label=name)
-                board_scope_b = board_decision.require_board_read_scope()
                 if authority_config is not None:
                     princ_b = board_decision.principal
                     if princ_b is None or not princ_b.verified:
                         return {'returncode': 126, 'stdout': '', 'stderr': 'Authentication is no longer valid\n', 'authority_status': 401}
-                    # D15: Q1 web_operators, superusers, LIVE program PMs, and area coordinators get scope='all'
-                    # without needing ordinary area CAP_READ; everyone else MUST hold ordinary area CAP_READ
-                    # (so unauthorized outsiders still receive exact 404 Project not found!).
-                    if board_scope_b != 'all':
+                    # D15 / G4 (B3): Q1 web_operators, superusers, LIVE program PMs, and area coordinators have
+                    # standing without ordinary area CAP_READ; everyone else MUST pass CAP_READ BEFORE
+                    # evaluate_board_activation so unrelated-project coordinators get 404 (zero 409 existence oracle!).
+                    if not (board_decision.is_operator or board_decision.is_pm or board_decision.is_area_coord):
                         import http_authority as _ha_b
                         auth_b = request.get('authority') if isinstance(request.get('authority'), dict) else None
                         if auth_b is None:
@@ -2906,6 +2943,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                             _ha_b.decide(dispatch_ctx.get('authority_state'), desc_b)
                         except _ha_b.AuthorityDenied as _den_b:
                             return {'returncode': 126, 'stdout': '', 'stderr': '%s\n' % _den_b.message, 'authority_status': _den_b.status}
+                _dp_wb.evaluate_board_activation(decision=board_decision, item_label=name)
+                board_scope_b = board_decision.require_board_read_scope()
                 dispatch_ctx['board_scope'] = board_scope_b
         if action=='review':
             import review_standards
@@ -3092,13 +3131,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             dispatch_ctx['web_operators'] = web_ops_rl
             dispatch_ctx['unlink_program_board'] = unlink_snap_rl
             if is_work_board:
-                _dp_rl.evaluate_board_activation(decision=fresh_decision, item_label=name)
-                board_scope_rl = fresh_decision.require_board_read_scope()
                 if authority_config is not None:
                     princ_rl = fresh_decision.principal
                     if princ_rl is None or not princ_rl.verified:
                         return {'returncode': 126, 'stdout': '', 'stderr': 'Authentication is no longer valid\n', 'authority_status': 401}
-                    if board_scope_rl != 'all':
+                    if not (fresh_decision.is_operator or fresh_decision.is_pm or fresh_decision.is_area_coord):
                         auth_rl = request.get('authority') if isinstance(request.get('authority'), dict) else None
                         if auth_rl is None:
                             return {'returncode': 126, 'stdout': '', 'stderr': 'Live authority descriptor required\n', 'authority_status': 401}
@@ -3107,6 +3144,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                             _ha_rl.decide(st_rl, desc_rl)
                         except _ha_rl.AuthorityDenied as _den_rl:
                             return {'returncode': 126, 'stdout': '', 'stderr': '%s\n' % _den_rl.message, 'authority_status': _den_rl.status}
+                _dp_rl.evaluate_board_activation(decision=fresh_decision, item_label=name)
+                board_scope_rl = fresh_decision.require_board_read_scope()
                 dispatch_ctx['board_scope'] = board_scope_rl
             return None
 
@@ -5366,18 +5405,33 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         activation_bd = None
 
         def _bd_parent_id(argv_tokens):
-            # G06(a): Stop parsing --parent at '--' (pflag end-of-flags separator)!
-            for idx_t, tok in enumerate(argv_tokens or ()):
-                if tok == '--':
-                    break
-                if tok == '--parent' and idx_t + 1 < len(argv_tokens):
-                    return argv_tokens[idx_t + 1]
-                if tok.startswith('--parent='):
-                    return tok.split('=', 1)[1]
-            return None
+            """G06(a) / G1: Parse --parent via pflag-faithful reserved_comments.bd_flag_values (_bd_scan).
 
-        def _canonical_parent_id(raw_parent_tid, area_snap_cur=None):
-            """G06(a): Canonicalize an abbreviated --parent token via _native_labels when not already canonical."""
+            Refuses repeated --parent or empty --parent fail-closed (status 422) so pflag last-wins
+            or flag-value '--'/'--parent' tokens can never bypass sticky-security parent latching.
+            """
+            import reserved_comments as _rc_par
+            if not argv_tokens or argv_tokens[0] != 'create':
+                return None
+            flags = _rc_par.bd_flag_values(list(argv_tokens), attachments=attachments)
+            parents = [v for fname, v in flags if fname == '--parent']
+            if len(parents) > 1:
+                raise dispatch_pairing.PairingRefusal(
+                    'Refused: multiple --parent flags are ambiguous and not allowed on bd create.',
+                    status=422, code='invalid_field',
+                )
+            if not parents:
+                return None
+            val = parents[0]
+            if not isinstance(val, str) or not val.strip():
+                raise dispatch_pairing.PairingRefusal(
+                    'Refused: --parent flag requires a non-empty task ID.',
+                    status=422, code='invalid_field',
+                )
+            return val.strip()
+
+        def _canonical_parent_id(raw_parent_tid, area_snap_cur=None, *, fail_closed=False):
+            """G06(a) / G1: Canonicalize an abbreviated --parent token via _native_labels; fail closed (503) when required."""
             if not raw_parent_tid or not isinstance(raw_parent_tid, str):
                 return None
             if isinstance(area_snap_cur, dict) and raw_parent_tid in (area_snap_cur.get('sticky_security') or {}):
@@ -5386,9 +5440,15 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 canon_p, _ = _native_labels(root, path, actor, raw_parent_tid)
                 if isinstance(canon_p, str) and canon_p.strip():
                     return canon_p.strip()
-            except Exception:
-                pass
-            return raw_parent_tid
+                raise ValueError('empty canonical parent id returned')
+            except Exception as err:
+                if fail_closed:
+                    raise dispatch_pairing.PairingRefusal(
+                        'Pairing refused: cannot resolve --parent %r on active dispatch board (%s).'
+                        % (raw_parent_tid, err),
+                        status=503, code='parent_unresolvable',
+                    ) from None
+                return None
 
         def _parent_has_sticky_entry(parent_tid, area_snap_cur):
             """Phase-1 conservative trigger: enter Phase 2/3 if parent has ANY sticky_security entry (even cleared:True)
@@ -5409,7 +5469,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
 
         def _run_guarded_bd(checked_argv, assign_note, *, sec_ctx=None, sec_act=None, sec_inherited=False,
                             sec_target_ids=(), pre_bd_hook=None, pre_bd_release=None, require_auth_lock=False,
-                            ssh_auth_lock_path=None):
+                            ssh_auth_lock_path=None, post_state=None):
             runner=_make_bd_runner()
             def bd_effect():
                 import contextlib as _cl_eff
@@ -5488,46 +5548,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 if callable(pre_bd_release):
                     pre_bd_release()
                 answer=runner(checked_argv)
-                # D04 / C02: Gate post-write latch/reconciliation strictly on sec_active and need_latch_now;
-                # reacquire SSH/host authority SH lock around post-native final snapshot write!
-                if sec_ctx is not None and sec_active and need_latch_now and isinstance(answer,dict):
-                    post_auth_cm = (
-                        _ha_eff.file_lock(ssh_auth_lock_path, shared=True)
-                        if (authority_config is None and ssh_auth_lock_path is not None)
-                        else _cl_eff.nullcontext()
-                    )
-                    with post_auth_cm:
-                        if answer.get('returncode')==0:
-                            if checked_argv and checked_argv[0] == 'update':
-                                # D04: Never suppress post-write reconciliation if native output names additional canonical IDs!
-                                out_tids = dispatch_board._extract_task_ids_from_bd([], answer.get('stdout') or '')
-                                missing_tids = [t for t in out_tids if t not in pre_latched_ids]
-                                if missing_tids:
-                                    try:
-                                        dispatch_board.latch_sticky_security_batch(
-                                            sec_ctx['area_store'], missing_tids, caller=actor, source='label',
-                                        )
-                                    except Exception as err:
-                                        raise dispatch_pairing.PairingRefusal(
-                                            'Partial commit: native bd security-label write succeeded, but sticky_security '
-                                            'reconciliation failed for %s: %s' % (', '.join(missing_tids), err),
-                                            status=503, code='latch_failed', partial_commit=True,
-                                            committed_step='native bd security-label write in %s' % name,
-                                        ) from None
-                            else:
-                                dispatch_board.latch_sticky_security_after_bd(
-                                    path, name, checked_argv, answer.get('stdout') or '', actor=actor,
-                                    decision=sec_ctx.get('decision'),
-                                    program_store=sec_ctx.get('program_store'),
-                                    inherited_security=eff_inherited,
-                                    activation=eff_act,
-                                    pending_key=pending_key,
-                                    attachments=attachments,
-                                )
-                        elif pending_key is not None:
-                            dispatch_board.clear_pending_security_latch(
-                                sec_ctx['area_store'], pending_key, caller=actor,
-                            )
+                if isinstance(post_state, dict):
+                    post_state['ran_native'] = True
+                    post_state['need_latch_now'] = need_latch_now
+                    post_state['pre_sec_active'] = sec_active
+                    post_state['eff_inherited'] = eff_inherited
+                    post_state['pending_key'] = pending_key
+                    post_state['pre_latched_ids'] = set(pre_latched_ids)
+                    post_state['checked_argv'] = checked_argv
                 if assign_note and isinstance(answer,dict):
                     answer=dict(answer)
                     answer['stderr']=(answer.get('stderr') or '')+assign_note+'\n'
@@ -5539,22 +5567,27 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                  runner=runner)
 
         canon_parent_p1 = None
+        parent_unresolved_p1 = False
         with held_coordination_lock(path,shared=bd_lock_shared):
             denied,inherited_labels,final_checked,assignment_note,resolved_tids=_run_bd_guards(final)
             if denied is not None:return denied
             inherited_sec = 'security' in {str(lbl).strip().lower() for lbl in (inherited_labels or ())}
-            if not inherited_sec and final_checked and final_checked[0] == 'create':
+            if final_checked and final_checked[0] == 'create':
                 p_tid = _bd_parent_id(final_checked)
-                if p_tid:
+                if p_tid and not inherited_sec:
                     a_st_p1 = dispatch_board.HostDispatchStore(path, name)
                     if a_st_p1.exists():
                         snap_p1 = a_st_p1.read_raw()
-                        canon_parent_p1 = _canonical_parent_id(p_tid, snap_p1)
-                        inherited_sec = _parent_has_sticky_entry(canon_parent_p1, snap_p1)
+                        canon_parent_p1 = _canonical_parent_id(p_tid, snap_p1, fail_closed=False)
+                        if canon_parent_p1 is None:
+                            parent_unresolved_p1 = True
+                        else:
+                            inherited_sec = _parent_has_sticky_entry(canon_parent_p1, snap_p1)
             import reserved_comments
             needs_sec_latch = bool(
                 final_checked and final_checked[0] in ('create','update')
-                and (reserved_comments.bd_adds_security_label(final_checked, attachments=attachments) or inherited_sec)
+                and (reserved_comments.bd_adds_security_label(final_checked, attachments=attachments)
+                     or inherited_sec or parent_unresolved_p1)
             )
             if not needs_sec_latch:
                 return _run_guarded_bd(final_checked, assignment_note)
@@ -5569,6 +5602,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 key_principal=key_principal,
                 project_path=lambda other: project_dir(root, other),
                 area_lock_held=False, request=request,
+                lock_timeout=_il_bd.TIMEOUT,
             )
             dec_pre_bd = dctx_bd['decision']
             area_board_pre = dec_pre_bd.evidence.area_board
@@ -5766,16 +5800,20 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     if not inh_now and final_checked and final_checked[0] == 'create':
                         p_raw_now = _bd_parent_id(final_checked)
                         if p_raw_now:
-                            p_canon_now = canon_parent_p1 or _canonical_parent_id(p_raw_now, area_board_now)
-                            # G06(a)/(b): Evaluate parent security through is_task_security(..., decision=dec_now)
-                            # using canonical parent ID so revoked clears (R12) and abbreviated IDs latch the child!
-                            inh_now = bool(dispatch_pairing.is_task_security(
-                                task_id=p_canon_now,
-                                native_labels=list(inherited_labels or ()),
-                                decision=dec_now,
-                            ))
+                            p_canon_now = canon_parent_p1 or _canonical_parent_id(
+                                p_raw_now, area_board_now, fail_closed=_is_sec_active(activation_now),
+                            )
+                            if p_canon_now:
+                                # G06(a)/(b) / G1: Evaluate parent security through is_task_security(..., decision=dec_now)
+                                # using canonical parent ID so revoked clears (R12) and abbreviated IDs latch the child!
+                                inh_now = bool(dispatch_pairing.is_task_security(
+                                    task_id=p_canon_now,
+                                    native_labels=list(inherited_labels or ()),
+                                    decision=dec_now,
+                                ))
                     return activation_now, inh_now
 
+                p3_post_state = {}
                 res_p3 = _run_guarded_bd(
                     final_checked, assignment_note,
                     sec_ctx=dctx_bd, sec_act=activation_bd, sec_inherited=inherited_sec,
@@ -5784,6 +5822,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     pre_bd_release=_p3_if_stack.close,
                     require_auth_lock=bool(authority_config is not None),
                     ssh_auth_lock_path=(_lock_p3_top if authority_config is None else None),
+                    post_state=p3_post_state,
                 )
                 # D12 / Q2 / C02 / G07: Exact retry of a committed `bd create` with operation_id reconciles any leftover
                 # `create-op-<op_id>` pending latch from the committed receipt WITHOUT creating a 2nd task,
@@ -5817,7 +5856,182 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                             pending_key=pk_rep,
                                             attachments=attachments,
                                         )
-                return res_p3
+        # G5 / N3: Post-native RE-DECIDE + final latch write in strict total lock order
+        # (interface_lock(SH) -> project(EX) -> authority_lock(SH)) AFTER native bd and project(EX) release!
+        if (isinstance(res_p3, dict) and p3_post_state.get('ran_native')
+                and p3_post_state.get('need_latch_now')):
+            import dispatch_authority as _da_pn
+            import http_authority as _ha_pn
+            import reference_records as _rr_pn
+            from read_cache import cached_export_rows as _pn_cached_export_rows
+
+            pn_checked = p3_post_state.get('checked_argv') or final_checked
+            pn_pre_active = bool(p3_post_state.get('pre_sec_active'))
+            pn_pending_key = p3_post_state.get('pending_key')
+            pn_pre_latched = p3_post_state.get('pre_latched_ids') or set()
+            pn_inh = bool(p3_post_state.get('eff_inherited'))
+
+            with _il_bd.held(root, shared=True):
+                with _call_held_coordination_lock(path, shared=False, timeout=_il_bd.TIMEOUT):
+                    _pn_auth_cm = (
+                        _ha_pn.file_lock(_lock_p3_top, shared=True)
+                        if _lock_p3_top is not None
+                        else _cl_bd.nullcontext()
+                    )
+                    with _pn_auth_cm:
+                        if res_p3.get('returncode') == 0:
+                            # Freshly re-decide activation/authority under interface_lock(SH) -> project(EX) -> authority(SH)
+                            pn_dec = dctx_bd.get('decision')
+                            pn_act = None
+                            pn_prog_store = dctx_bd.get('program_store')
+                            pn_may_board = bool(
+                                _area_may_have_board(root, path, name)
+                                or dispatch_board.read_program_ever_history(path, name)
+                            )
+                            if pn_may_board:
+                                try:
+                                    pn_area_snap = dctx_bd['area_store'].read_raw() if dctx_bd['area_store'].exists() else None
+                                    pn_ops = configured_operators(root)
+                                    pn_web_ops = _da_pn.configured_web_operators(root, strict=False)
+                                    pn_owners = None
+                                    try:
+                                        from sessions import owners as _so_pn
+                                        pn_owners = _so_pn(path)
+                                    except (ValueError, OSError):
+                                        pn_owners = dctx_bd.get('owners')
+                                    pn_auth = dctx_bd.get('authority_state')
+                                    if _store_p3_top is not None and (
+                                        authority_config is not None or _store_p3_top.exists() or _store_p3_top.is_symlink()
+                                    ):
+                                        pn_auth = _ha_pn.read_state(_store_p3_top)
+                                    pn_area_refs = dctx_bd.get('area_ref_items') or []
+                                    if (path / '.beads' / 'metadata.json').is_file():
+                                        def _run_area_pn(argv_pn):
+                                            so_pn, _ = native.split(native.run(native.argv(root, path, actor, argv_pn), environment(root)))
+                                            return so_pn
+                                        pn_area_refs = _rr_pn.links(
+                                            _pn_cached_export_rows(root, path, _run_area_pn, name), pn_ops
+                                        ).get('items') or []
+                                    pn_prog_cache = {}
+                                    def _prog_ref_loader_pn(pn_name):
+                                        pp_pn = project_dir(root, pn_name)
+                                        if not (pp_pn / '.beads' / 'metadata.json').is_file():
+                                            pn_prog_cache[pn_name] = []
+                                            return []
+                                        def _run_prog_pn(argv_pp):
+                                            so_pp, _ = native.split(native.run(native.argv(root, pp_pn, actor, argv_pp), environment(root)))
+                                            return so_pp
+                                        pitems_pn = _rr_pn.links(
+                                            _pn_cached_export_rows(root, pp_pn, _run_prog_pn, pn_name), pn_ops
+                                        ).get('items') or []
+                                        pn_prog_cache[pn_name] = pitems_pn
+                                        return pitems_pn
+                                    pn_link = dispatch_board.resolve_program_link(
+                                        name, area_ref_items=pn_area_refs,
+                                        program_ref_loader=_prog_ref_loader_pn, authority_state=pn_auth,
+                                    )
+                                    pn_prog_id = pn_link.get('program')
+                                    pn_prog_snap = None
+                                    pn_unlink_snap = None
+                                    if pn_prog_id:
+                                        pn_pdir = project_dir(root, pn_prog_id)
+                                        pn_prog_store = dispatch_board.HostDispatchStore(pn_pdir, pn_prog_id)
+                                        if pn_prog_store.exists():
+                                            pn_prog_snap = pn_prog_store.read_raw()
+                                    elif isinstance(pn_area_snap, dict):
+                                        unl_pn = pn_area_snap.get('unlinked')
+                                        if (isinstance(unl_pn, dict) and unl_pn.get('kind') == 'dispatch-unlink-v1'
+                                                and isinstance(unl_pn.get('program'), str)):
+                                            up_pn_dir = project_dir(root, unl_pn['program'])
+                                            up_pn_st = dispatch_board.HostDispatchStore(up_pn_dir, unl_pn['program'])
+                                            pn_unlink_snap = up_pn_st.read_raw() if up_pn_st.exists() else None
+                                    pn_ev = _da_pn.LinkEvidence(
+                                        discovery='active_candidate',
+                                        area_board=pn_area_snap,
+                                        program_board=pn_prog_snap,
+                                        unlink_program_board=pn_unlink_snap,
+                                        linked_program=pn_prog_id,
+                                        link_state=pn_link.get('link_state'),
+                                        link_accepted_at=pn_link.get('link_accepted_at'),
+                                        program_ref_count=pn_link.get('program_ref_count'),
+                                        program_ever_history=dispatch_board.read_program_ever_history(path, name) or bool(dctx_bd.get('program_ever')),
+                                        area_ref_version=_ref_items_version(pn_area_refs),
+                                        program_ref_version=(_ref_items_version(pn_prog_cache.get(pn_prog_id))
+                                                             if (pn_prog_id and pn_prog_id in pn_prog_cache) else None),
+                                    )
+                                    pn_dec = _da_pn.decide_authority(
+                                        backend='canonical',
+                                        principal_evidence={
+                                            'actor': actor, 'authority_config': authority_config, 'request': request,
+                                            'via_ssh': None, 'key_projects': key_projects, 'key_principal': key_principal,
+                                        },
+                                        area_project=name, target_project=name, target_scope='area',
+                                        evidence=pn_ev, authority_state=pn_auth,
+                                        operators=pn_ops, web_operators=pn_web_ops, owners=pn_owners,
+                                    )
+                                    if pn_dec.r3_state == 'INDETERMINATE':
+                                        # G5/N3 (Probe E2): C3-voided/INDETERMINATE flip during native bd -> fail-closed latch!
+                                        pn_act = {'active': True, 'r3_state': 'INDETERMINATE'}
+                                    else:
+                                        pn_act = dispatch_pairing.evaluate_board_activation(decision=pn_dec, item_label=name)
+                                    if not pn_inh and pn_checked and pn_checked[0] == 'create':
+                                        p_raw_pn = _bd_parent_id(pn_checked)
+                                        if p_raw_pn:
+                                            p_canon_pn = canon_parent_p1 or _canonical_parent_id(p_raw_pn, pn_area_snap, fail_closed=False)
+                                            if p_canon_pn:
+                                                pn_inh = bool(dispatch_pairing.is_task_security(
+                                                    task_id=p_canon_pn,
+                                                    native_labels=list(inherited_labels or ()),
+                                                    decision=pn_dec,
+                                                ))
+                                except Exception:
+                                    # Post-native re-decide fault after committed native security write -> fail-closed latch!
+                                    pn_act = {'active': True, 'r3_state': 'INDETERMINATE'}
+                            else:
+                                pn_act = {'active': False, 'r3_state': 'STANDALONE'}
+                            pn_should_latch = bool(pn_pre_active or _is_sec_active(pn_act))
+                            if pn_should_latch:
+                                eff_pn_act = pn_act if _is_sec_active(pn_act) else {'active': True}
+                                try:
+                                    if pn_checked and pn_checked[0] == 'update':
+                                        out_tids = dispatch_board._extract_task_ids_from_bd([], res_p3.get('stdout') or '')
+                                        missing_tids = [t for t in out_tids if t not in pn_pre_latched]
+                                        if missing_tids:
+                                            try:
+                                                dispatch_board.latch_sticky_security_batch(
+                                                    dctx_bd['area_store'], missing_tids, caller=actor, source='label',
+                                                )
+                                            except Exception as err:
+                                                raise dispatch_pairing.PairingRefusal(
+                                                    'Partial commit: native bd security-label write succeeded, but sticky_security '
+                                                    'reconciliation failed for %s: %s' % (', '.join(missing_tids), err),
+                                                    status=503, code='latch_failed', partial_commit=True,
+                                                    committed_step='native bd security-label write in %s' % name,
+                                                ) from None
+                                    else:
+                                        dispatch_board.latch_sticky_security_after_bd(
+                                            path, name, pn_checked, res_p3.get('stdout') or '', actor=actor,
+                                            decision=pn_dec,
+                                            program_store=pn_prog_store,
+                                            inherited_security=pn_inh,
+                                            activation=eff_pn_act,
+                                            pending_key=pn_pending_key,
+                                            attachments=attachments,
+                                        )
+                                except Exception as err:
+                                    # Match run_guarded post-write uncertain envelope (rc=124) when post-native latch fails!
+                                    return {
+                                        'returncode': 124,
+                                        'stdout': '',
+                                        'stderr': 'Effect raised after the reservation (%s: %s); '
+                                                  'outcome unknown. Reconcile canonical state before retrying.\n'
+                                                  % (type(err).__name__, err),
+                                    }
+                        elif pn_pending_key is not None:
+                            dispatch_board.clear_pending_security_latch(
+                                dctx_bd['area_store'], pn_pending_key, caller=actor,
+                            )
+        return res_p3
 
 # --- the commands a contributor may run (kittrial-5bb.283) --------------------------------
 # This is a COPY of the table in client.py, kept byte-for-byte equal by tests/test_endpoint_help.py:
