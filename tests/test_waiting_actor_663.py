@@ -123,10 +123,13 @@ class LaneRuleTests(unittest.TestCase):
         self.assertEqual([], lane_state.problems(record, TASK, 'c1', now=FLIP))
 
     def test_the_reader_refuses_the_field_on_a_non_role_or_a_non_wait(self):
-        self.assertTrue(lane_state.problems(dict(WAITING, waiting_on='olive', waiting_on_actor=COORD), TASK))
-        self.assertTrue(lane_state.problems(dict(WAITING, state='working', waiting_on=None,
-                                                 waiting_on_actor=COORD), TASK))
-        self.assertTrue(lane_state.problems(dict(WAITING, waiting_on_actor='bad id!'), TASK))
+        named = 'waiting_on_actor is refused unless waiting_on is a coordinator or reviewer role word'
+        found = lane_state.problems(dict(WAITING, waiting_on='olive', waiting_on_actor=COORD), TASK)
+        self.assertTrue(any(named in sentence for sentence in found), found)
+        found = lane_state.problems(dict(WAITING, state='working', waiting_on=None, waiting_on_actor=COORD), TASK)
+        self.assertTrue(any(named in sentence for sentence in found), found)
+        found = lane_state.problems(dict(WAITING, waiting_on_actor='bad id!'), TASK)
+        self.assertTrue(any('waiting_on_actor must be an actor id' in sentence for sentence in found), found)
 
     def test_the_refusal_names_the_write_instead(self):
         self.assertIn('write waiting_on as', lane_state.resolve_waiting_on_actor(dict(WAITING), TWO)[1])
@@ -255,6 +258,7 @@ class HttpWriterTests(TeamHarness):
         self.backend.waiting_on_actor_root = self.deploy
 
     def test_http_checkpoint_has_no_field_with_the_switch_off(self):
+        self.assertFalse(admin.waiting_on_actor_writes(self.deploy))
         self.claim(self.carl)
         base = self.path('/tasks/%s/checkpoints' % self.task)
         lane = dict(schema_version=1, task=self.task, state='waiting-on-coordinator', waiting_on='coordinator')
@@ -268,9 +272,13 @@ class HttpWriterTests(TeamHarness):
         base = self.path('/tasks/%s/checkpoints' % self.task)
         lane = dict(schema_version=1, task=self.task, state='waiting-on-coordinator', waiting_on='coordinator')
         answer = self.request('POST', base, {'previous': None, 'summary': 'Waiting', 'lane_state': lane}, token=self.carl)
-        self.assertIn(answer.status, (201, 422), answer.data)
-        if answer.status == 201:
-            self.assertIn('waiting_on_actor', answer.data['checkpoint']['lane_state'])
+        self.assertEqual(201, answer.status, answer.data)
+        # Alpha has exactly one owner (the project's coordinator on the board): that is the actor named.
+        members = self.service.state['memberships'][self.project]
+        owners = sorted(uid for uid, role in members.items() if role == 'owner')
+        self.assertEqual(1, len(owners))
+        self.assertEqual(owners[0], answer.data['checkpoint']['lane_state']['waiting_on_actor'])
+        self.assertEqual('coordinator', answer.data['checkpoint']['lane_state']['waiting_on'])
 
 
 class SyntaxTests(unittest.TestCase):

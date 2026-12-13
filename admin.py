@@ -3932,6 +3932,137 @@ def review_writes_command(root, actor, action):
     return {'review_workflow_writes':review_workflow_writes(root),'changed':True},warnings
 
 
+#: kittrial-5bb.663 (A): the switch that lets the checkpoint writers store ``waiting_on_actor``.
+#: It is flipped like ``review_workflow_writes`` (``waiting-actor-writes``): an operator, the
+#: deployment lock, and an audit history whose last ``on`` flip is the warning week's start
+#: (ruling Q5). The history is one JSON file beside the deployment marker.
+WAITING_ACTOR_AUDIT = 'waiting-actor-writes.audit.json'
+WAITING_ACTOR_AUDIT_SCHEMA = 1
+WAITING_ACTOR_AUDIT_MAX = 20
+
+
+def waiting_on_actor_writes(root, warnings=None):
+    """The ``waiting_on_actor_writes`` switch in deployment.private.json. Absent or false is OFF.
+
+    A value that is neither true/false nor absent reads as OFF with a warning, as
+    ``review_workflow_writes`` does (kittrial-5bb.110 item 2).
+    """
+    enabled = False
+    marker = root/'deployment.private.json'
+    if marker.is_file():
+        value = deployment_document(marker).get('waiting_on_actor_writes')
+        if isinstance(value, bool):
+            enabled = value
+        elif value is not None:
+            message = ('deployment waiting_on_actor_writes is %r, not true or false; reading it as off '
+                       '(no waiting_on_actor is written)' % (value,))
+            if warnings is not None:
+                warnings.append('WARNING: ' + message)
+            else:
+                print('WARNING: ' + message, file=sys.stderr)
+    return enabled
+
+
+def _waiting_actor_audit(root, warnings=None):
+    """The audit entries, oldest first; ``[]`` when there is no history, ``None`` when it is unreadable."""
+    path = root/WAITING_ACTOR_AUDIT
+    if not path.is_file():
+        return []
+    try:
+        document = json.loads(path.read_text(encoding='utf-8'))
+        entries = document['entries']
+        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+            raise ValueError('entries are not a list of objects')
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError) as error:
+        if warnings is not None:
+            warnings.append('WARNING: the waiting-actor-writes audit file %s is unreadable (%s); no flip time is '
+                            'known, so the warning week cannot start and nothing is refused'
+                            % (path, type(error).__name__))
+        return None
+    return entries
+
+
+def waiting_on_actor_flip_at(root, warnings=None):
+    """When the switch was last turned on, from its audit record (ruling Q5).
+
+    ``None`` when the switch is off, or when the audit is missing or unreadable. The caller
+    then warns and never refuses (the week never starts).
+    """
+    if not waiting_on_actor_writes(root, warnings=warnings):
+        return None
+    entries = _waiting_actor_audit(root, warnings=warnings)
+    if not entries:
+        return None
+    last = entries[-1]
+    if last.get('waiting_on_actor_writes') is not True:
+        return None
+    from lane_state import parse_moment
+    try:
+        return parse_moment(last.get('set_at'), 'set_at')
+    except ValueError:
+        if warnings is not None:
+            warnings.append('WARNING: the waiting-actor-writes audit records an unreadable flip time; the warning '
+                            'week cannot start and nothing is refused')
+        return None
+
+
+def waiting_actor_writes_command(root, actor, action):
+    """Read or flip ``waiting_on_actor_writes``; returns ``(result, warnings)``.
+
+    Like ``review_writes_command``: the actor must be on the deployment operator allowlist; an
+    action that changes nothing writes nothing; a flip records who, when and the value replaced.
+    """
+    marker = root/'deployment.private.json'
+    if not marker.is_file():
+        raise ValueError('Deployment is not installed; run install first')
+    from recovery import identity
+    actor = identity(actor, 'Invalid actor identity')
+    authority = operators(root, strict=True)
+    if actor not in authority:
+        raise ValueError('waiting-actor-writes requires an actor on the deployment operator allowlist '
+                         '(deployment.private.json operators); ' + actor + ' is not on it')
+    if action == 'status':
+        warnings = []
+        enabled = waiting_on_actor_writes(root, warnings=warnings)
+        flip = waiting_on_actor_flip_at(root, warnings=warnings)
+        return {'waiting_on_actor_writes': enabled, 'flip_at': flip.isoformat() if flip else None,
+                'note': ACTOR_WRITE_OFF_NOTE}, warnings
+    from datetime import datetime, timezone
+    with deployment_config_lock(root):
+        cfg = config(root)
+        previous = waiting_on_actor_writes(root)
+        enabled = action == 'on'
+        if enabled == previous:
+            return {'waiting_on_actor_writes': previous, 'changed': False}, []
+        warnings = []
+        history = _waiting_actor_audit(root, warnings=warnings)
+        if history is None:
+            stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+            aside = root/('%s.damaged-%s' % (WAITING_ACTOR_AUDIT, stamp))
+            os.replace(str(root/WAITING_ACTOR_AUDIT), str(aside))
+            warnings.append('WARNING: the waiting-actor-writes audit file was damaged and has been kept aside as %s; '
+                            'this flip starts a fresh history' % aside)
+            history = []
+        if enabled:
+            cfg['waiting_on_actor_writes'] = True
+        else:
+            cfg.pop('waiting_on_actor_writes', None)
+        atomic_private_write(marker, json.dumps(cfg))
+        entry = {'schema_version': WAITING_ACTOR_AUDIT_SCHEMA, 'waiting_on_actor_writes': bool(enabled),
+                 'set_by': actor, 'set_at': datetime.now(timezone.utc).isoformat(), 'previous': bool(previous)}
+        history = (history + [entry])[-WAITING_ACTOR_AUDIT_MAX:]
+        atomic_private_write(root/WAITING_ACTOR_AUDIT,
+                             json.dumps({'schema_version': WAITING_ACTOR_AUDIT_SCHEMA, 'entries': history}))
+    result = {'waiting_on_actor_writes': waiting_on_actor_writes(root), 'changed': True,
+              'flip_at': entry['set_at'] if enabled else None, 'note': ACTOR_WRITE_OFF_NOTE}
+    return result, warnings
+
+
+#: Shown with every flip and status: the rollback limit, in one sentence.
+ACTOR_WRITE_OFF_NOTE = ('An older kit refuses a record that carries waiting_on_actor (unknown fields); keep this on '
+                        'only once the rollback target reads the field.')
+
+
 def bound_keys_only_audit(cfg):
     """``(entries, damage)`` for the bound-keys-only switch audit in a deployment document.
 
@@ -14006,6 +14137,9 @@ def _main():
     a=sub.add_parser('review-writes',help='read or set the per-installation switch that allows WRITING the new review-workflow record shapes (readers understand them either way; OFF by default)')
     a.add_argument('action',choices=['status','on','off'])
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
+    a=sub.add_parser('waiting-actor-writes',help='read or set the switch that lets lane-state writes store waiting_on_actor (kittrial-5bb.663; OFF by default; the warning week starts at the last on flip)')
+    a.add_argument('action',choices=['status','on','off'])
+    a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
     a=sub.add_parser('ci-gate',help='show, set, migrate audit, or resolve pending transitions for a project\'s .ci-gate.json CI gate (kittrial-5bb.680; CLI-only, operator allowlist)')
     a.add_argument('project',help='project name, or `migrate-audit` for deployment-wide r2 audit migration')
     a.add_argument('action',nargs='?',choices=['show','set','history','migrate-audit','resolve-pending'],default=None)
@@ -15410,6 +15544,10 @@ def _main():
                                                 vendor=args.vendor,model_family=args.model_family)))
     elif args.command=='review-writes':
         result,warnings=review_writes_command(root,args.actor,args.action)
+        for line in warnings:print(line,file=sys.stderr)
+        print(json.dumps(result))
+    elif args.command=='waiting-actor-writes':
+        result,warnings=waiting_actor_writes_command(root,args.actor,args.action)
         for line in warnings:print(line,file=sys.stderr)
         print(json.dumps(result))
     elif args.command=='ci-gate':

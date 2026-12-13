@@ -429,6 +429,16 @@ def review_move(state, task, owned, named_reviewer=False, pending_items=0, redel
     return move, text
 
 
+def project_coordinators(authority, authority_state, project):
+    """The project's coordinators as the lane board counts them (kittrial-5bb.663 A, factored from queue).
+
+    The operators plus the project's ``coordinator`` and ``owner`` members. The board and the
+    lane-state writer (``waiting_on_actor``) both call this, so they name the same coordinator.
+    """
+    from waits import _http_project_role_members
+    return set(authority.operators) | _http_project_role_members(authority_state, project, ('coordinator', 'owner'))
+
+
 def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
     """Provide a named destination only when it matches the effective role."""
     verdict = None
@@ -1176,9 +1186,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                        project_event_times, project_terminal_statuses)
     project = project_id or (journal.name if journal is not None else '')
     authority = _AuthorityResolver(project, operators, owners, authority_state)
-    coordinators = set(authority.operators) | _http_project_role_members(
-        authority_state, project, ('coordinator', 'owner'),
-    )
+    coordinators = project_coordinators(authority, authority_state, project)
     coordinator = next(iter(coordinators)) if len(coordinators) == 1 else None
     coordinator_allowed = comment_authority or (lambda who: authority.matches(who, 'coordinator'))
     now = now if now is not None else datetime.now(timezone.utc)

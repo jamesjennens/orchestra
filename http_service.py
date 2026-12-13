@@ -704,6 +704,9 @@ class InProcessBackend:
     # Disposable local installations use the same opt-in write semantics.
     review_workflow_writes = False
     lane_state_defer_writes = False
+    #: kittrial-5bb.663 (A): the deployment root whose ``waiting_on_actor_writes`` switch the
+    #: checkpoint writer reads (and whose audit gives the flip time). None: the switch is OFF.
+    waiting_on_actor_root = None
     #: Optional project-directory root holding per-project ``.ci-gate.json`` files for
     #: ``--backend inprocess`` (kittrial-5bb.680 G1). Without a configured root, the
     #: disposable in-process backend has no host project directory and reads ``mode: off``.
@@ -1570,6 +1573,34 @@ class InProcessBackend:
         self.state['events'][-1]['detail'] = record['text']
         return record
 
+    def _actor_lane(self, declared, task, project_id):
+        """kittrial-5bb.663 (A): ``(lane, warnings)`` with ``waiting_on_actor`` where one actor resolves.
+
+        Coordinators are the lane board's set (``work.project_coordinators``); reviewers are the
+        invited reviewers of this task's open review request. Nothing is read or added while the
+        switch is off.
+        """
+        import admin, lane_state, work
+        from datetime import datetime, timezone
+        from waits import _AuthorityResolver
+        root = self.waiting_on_actor_root
+        enabled = bool(root is not None and admin.waiting_on_actor_writes(root))
+        flip = admin.waiting_on_actor_flip_at(root) if enabled else None
+        if not isinstance(declared, dict):
+            return declared, []
+        reviewers, coordinators = [], []
+        if enabled:
+            records = self.state.get('contributions', {}).get(task['id'], [])
+            contributions = [r for r in records if r.get('kind') == 'contribution']
+            current = contributions[-1]['id'] if contributions else None
+            reviewers = sorted({str(inv['reviewer']) for inv in self._attention_invitations(records, current)})
+            coordinators = sorted(work.project_coordinators(
+                _AuthorityResolver(project_id, authority_state=self.service.state), self.service.state, project_id))
+        now = datetime.fromtimestamp(self.service._now(), timezone.utc)
+        return lane_state.apply_waiting_on_actor(
+            declared, {'coordinator': coordinators, 'reviewer': reviewers},
+            enabled=enabled, flip_at=flip, now=now)
+
     def _checkpoint_add(self, principal, project_id, payload):
         task = self._task(project_id, payload.get('task_id'))
         checkpoints = self.state.setdefault('checkpoints', {}).setdefault(task['id'], [])
@@ -1591,6 +1622,7 @@ class InProcessBackend:
                   'actor': payload.get('actor') or principal.actor,
                   'open_items': open_items,
                   'created_at': now_iso(self.service._now())}
+        actor_warnings = []
         if 'lane_state' in payload:
             import lane_state
             declared = dict(payload['lane_state']) if isinstance(payload['lane_state'], dict) else payload['lane_state']
@@ -1608,6 +1640,7 @@ class InProcessBackend:
                 lane_state.validate(declared, task['id'], now=moment,
                                     began=lane_state.own_job_write_began(history, record['actor'], moment))
                 lane_state.check_defer_write(declared, self.lane_state_defer_writes)
+                declared, actor_warnings = self._actor_lane(declared, task, project_id)
             except ValueError as error:
                 raise invalid(str(error)) from None
             if (isinstance(declared, dict) and 'not_before' in declared
@@ -1618,7 +1651,10 @@ class InProcessBackend:
         checkpoints.append(record)
         task['version'] += 1
         self._event(project_id, task['id'], 'checkpoint-added', principal, record['actor'])
-        return {'checkpoint': record, 'task_version': task['version']}
+        answer = {'checkpoint': record, 'task_version': task['version']}
+        if actor_warnings:
+            answer['warnings'] = actor_warnings
+        return answer
 
     def approval_basis_advertised(self, project_id=None):
         """Whether this backend's review help lists ``approval_basis`` for ``approve`` (kittrial-5bb.515).

@@ -2242,7 +2242,28 @@ def utc_now():
     from datetime import datetime as _dt, timezone as _tz
     return _dt.now(_tz.utc)
 
-def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=None,*,defer_writes=False):
+def _actor_lane(lane,actor_writes,issue,when):
+    """kittrial-5bb.663 (A): the lane record with ``waiting_on_actor`` where it resolves, and its warnings.
+
+    ``actor_writes`` carries the switch (``enabled``), its flip time from the audit record, the
+    project's coordinators (``work.project_coordinators``) and the operators. The invited reviewers
+    are read from the task's review chain. With the switch off nothing is read and nothing added.
+    """
+    from lane_state import apply_waiting_on_actor
+    enabled=bool(actor_writes.get('enabled'))
+    reviewers=[]
+    if enabled:
+        from review_workflow import project as review_project
+        try:
+            view=review_project(issue,operators=actor_writes.get('operators'))
+            reviewers=[str(item['reviewer']) for item in view.get('pending_review_requests') or []
+                       if isinstance(item,dict) and item.get('reviewer')]
+        except ValueError:
+            reviewers=[]
+    candidates={'coordinator':list(actor_writes.get('coordinators') or []),'reviewer':reviewers}
+    return apply_waiting_on_actor(lane,candidates,enabled=enabled,flip_at=actor_writes.get('flip_at'),now=when)
+
+def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=None,*,defer_writes=False,actor_writes=None):
     # The declared wait state travels BESIDE the checkpoint in the same payload file
     # (kittrial-5bb.263; docs/LANE_BOARD_DESIGN.md section 1). `lane_state` is popped out
     # here, before the checkpoint is validated, so the checkpoint object keeps its closed
@@ -2281,6 +2302,10 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
             if not provenance_writes and any(k in p for k in ('incorporated_digests','provenance','directions')):
                 problems.append(PROVENANCE_OFF)
         raise ValueError(problems_message(problems))
+    # kittrial-5bb.663 (A): resolve the role word to its one actor, with the switch on, before any write.
+    actor_warnings=[]
+    if lane is not None and actor_writes is not None:
+        lane,actor_warnings=_actor_lane(lane,actor_writes,issue,moment_now if moment_now is not None else utc_now())
     from coordination import is_merge_slot,merge_slot_sentence
     if is_merge_slot(issue):raise ValueError(merge_slot_sentence(task)+'; it takes no checkpoint')
     if 'carried' in p or 'direction_owner' in p:raise ValueError(SERVER_DERIVED)
@@ -2314,6 +2339,7 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
                 from lane_state import ensure as ensure_lane_state
                 answer['lane_state']=ensure_lane_state(run,issue.get('comments'),actor,task,lane,str(c['id']),
                                                        now=moment_now,defer_writes=defer_writes)
+            if actor_warnings:answer['warnings']=actor_warnings
             return answer
     if lane is not None:
         from lane_state import check_defer_write
@@ -2398,6 +2424,7 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
         from lane_state import ensure as ensure_lane_state
         answer['lane_state']=ensure_lane_state(run,issue.get('comments'),actor,task,lane,answer['comment_id'],
                                                now=moment_now,defer_writes=defer_writes)
+    if actor_warnings:answer['warnings']=actor_warnings
     return answer
 
 def verify_checkpoint(rows,project,task):
@@ -3411,9 +3438,21 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         payload = record_json.loads(item['text'])
         lane = payload.get('lane_state') if isinstance(payload, dict) else None
         defer_writes = isinstance(lane, dict) and 'defer_reason' in lane and defer_writes_enabled(root)
+        # kittrial-5bb.663 (A): the switch is read from the installation here, as defer_writes is.
+        actor_writes = None
+        if isinstance(lane, dict):
+            from admin import waiting_on_actor_writes, waiting_on_actor_flip_at, operators as configured_operators
+            from waits import _AuthorityResolver
+            from work import project_coordinators
+            ops = configured_operators(root)
+            switch_on = waiting_on_actor_writes(root)
+            actor_writes = dict(enabled=switch_on, operators=ops,
+                                flip_at=waiting_on_actor_flip_at(root) if switch_on else None,
+                                coordinators=sorted(project_coordinators(_AuthorityResolver(project, operators=ops),
+                                                                         None, project)))
         return json.dumps(save_checkpoint(rows,project,args[0],payload,actor,run,
                                           provenance_writes=checkpoint_writes_enabled(root),
-                                          defer_writes=defer_writes))+'\n'
+                                          defer_writes=defer_writes, actor_writes=actor_writes))+'\n'
     a=parse_args(action,args)
     cache=path/'.history-snapshots'
     if cache.is_symlink():raise ValueError('History cache must not be a symlink')
