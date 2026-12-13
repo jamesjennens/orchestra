@@ -62,7 +62,7 @@ class AccountChangeReviewR7Tests(AgentHarness):
         client.token = self.admin
         for prefix in ('//', '////'):
             with self.subTest(prefix=prefix):
-                answer = client.request('POST', prefix + '/v1/accounts/%s/password' % user_id,
+                answer = client.request('POST', prefix + 'v1/accounts/%s/password' % user_id,
                                         {'current_password': password,
                                          'new_password': 'multi-slash-r7-new-password',
                                          'preview': True})
@@ -97,7 +97,7 @@ class ClientRouteGuardR7Tests(unittest.TestCase):
             '/v1/accounts/reset/redeem',
             '/v1/accounts/usr_123/reset/redeem',
         )
-        multi_slash = tuple(prefix + path for path in paths for prefix in ('//', '////'))
+        multi_slash = tuple(prefix + path.lstrip('/') for path in paths for prefix in ('//', '////'))
         encoded = (
             '/v1/accounts/usr%201/password',
             '/v1/accounts/usr%201/disable',
@@ -135,7 +135,7 @@ class ClientRouteGuardR7Tests(unittest.TestCase):
             def close(self):
                 pass
 
-        for path in paths + multi_slash + encoded:
+        for path in paths + multi_slash:
             for suffix in ('', '?source=preview-test'):
                 with self.subTest(preview=True, path=path, suffix=suffix):
                     connection = Connection()
@@ -148,11 +148,12 @@ class ClientRouteGuardR7Tests(unittest.TestCase):
                     self.assertEqual([('POST', expected, {'other': 'kept'})], connection.calls)
 
         for path in encoded:
-            with self.subTest(noncanonical=True, path=path, value=False), \
-                    mock.patch.object(client, '_connection') as connection:
-                with self.assertRaisesRegex(ValueError, 'canonical'):
-                    client.request('POST', path, {'preview': False})
-                connection.assert_not_called()
+            for value in (True, False):
+                with self.subTest(noncanonical=True, path=path, value=value), \
+                        mock.patch.object(client, '_connection') as connection:
+                    with self.assertRaisesRegex(ValueError, 'canonical'):
+                        client.request('POST', path, {'preview': value})
+                    connection.assert_not_called()
 
 
 if __name__ == '__main__':

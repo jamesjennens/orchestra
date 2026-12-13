@@ -719,6 +719,8 @@ if (selected('empty-disable')) for (const empty of [null, {}]) {
   const banner = users.all((element) => element.attributes.role === 'alert'
     && element.textContent.includes('The account disable preview response was not valid.'))[0];
   assert(banner, 'Expected the critical disable preview banner');
+  assert.equal(banner.textContent,
+    'The account disable preview response was not valid. The account has not been disabled.');
   assert.equal(banner.hidden, false);
   assert.equal(dialogs().length, 0);
 }
