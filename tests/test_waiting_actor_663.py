@@ -99,7 +99,8 @@ class LaneRuleTests(unittest.TestCase):
         payload, warnings = lane_state.apply_waiting_on_actor(dict(WAITING), ONE, enabled=False, flip_at=FLIP, now=FLIP)
         self.assertEqual(before, payload)
         self.assertEqual([], warnings)
-        self.assertEqual(lane_state.body(before, TASK, 'c1', now=FLIP), lane_state.body(payload, TASK, 'c1', now=FLIP))
+        pinned = (Path(__file__).resolve().parent / 'fixtures' / 'waiting_actor_base_body.txt').read_text(encoding='utf-8')
+        self.assertEqual(pinned, lane_state.body(payload, TASK, 'c1', now=FLIP))
 
     def test_switch_on_keeps_the_role_word_beside_the_field(self):
         payload, _ = lane_state.apply_waiting_on_actor(dict(WAITING), ONE, enabled=True, flip_at=FLIP, now=FLIP)
@@ -266,18 +267,15 @@ class HttpWriterTests(TeamHarness):
         self.assertEqual(201, answer.status, answer.data)
         self.assertNotIn('waiting_on_actor', answer.data['checkpoint']['lane_state'])
 
-    def test_http_checkpoint_carries_the_field_with_the_switch_on(self):
+    def test_http_checkpoint_with_two_candidates_carries_no_field(self):
+        # The operator ops-1 and the one owner are two candidates on the board: nothing is named (r2 cx01).
         admin.waiting_actor_writes_command(self.deploy, 'ops-1', 'on')
         self.claim(self.carl)
         base = self.path('/tasks/%s/checkpoints' % self.task)
         lane = dict(schema_version=1, task=self.task, state='waiting-on-coordinator', waiting_on='coordinator')
         answer = self.request('POST', base, {'previous': None, 'summary': 'Waiting', 'lane_state': lane}, token=self.carl)
         self.assertEqual(201, answer.status, answer.data)
-        # Alpha has exactly one owner (the project's coordinator on the board): that is the actor named.
-        members = self.service.state['memberships'][self.project]
-        owners = sorted(uid for uid, role in members.items() if role == 'owner')
-        self.assertEqual(1, len(owners))
-        self.assertEqual(owners[0], answer.data['checkpoint']['lane_state']['waiting_on_actor'])
+        self.assertNotIn('waiting_on_actor', answer.data['checkpoint']['lane_state'])
         self.assertEqual('coordinator', answer.data['checkpoint']['lane_state']['waiting_on'])
 
 
