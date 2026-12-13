@@ -2249,9 +2249,9 @@ previous page did not return, at any page size).
   read emits names exactly one entry of the task. A stored explicit `entry_id` that is spelled like a
   derived one (`<task>-c…` or `<task>-e…`), or that more than one entry of the same task would emit, is
   listed for each such entry as `<prefix>#<event seq>~sha:<sha256 of the stored ID>` and in no other
-  form; the same `~sha:` form carries any stored ID that is padded, holds NUL or is longer than 512
-  characters. Pass an `entry_id` to `/history/entry` exactly as `/history` listed it. Comment events
-  that carry no text
+  form; the same `~sha:` form carries any stored ID that is padded, holds NUL, is longer than 512
+  characters or is not valid Unicode. Pass an `entry_id` to `/history/entry` exactly as `/history`
+  listed it. Comment events that carry no text
   are paired with their comments in the order both were written, so a comment does not leave an opt-in
   read because another comment shares its second; only the event of a reserved comment is left out.
 - **Old-server detection (kittrial-5bb.529):** unknown query keys on `/history` remain ignored for
