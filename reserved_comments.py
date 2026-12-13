@@ -2005,11 +2005,18 @@ def is_merge_slot_id(value):
 
 
 def _id_pieces(value):
-    """The ids in a flag value such as ``blocks:a,b`` (a list, each perhaps ``type:id``)."""
+    """The ids in a flag value such as ``blocks:a,b`` (pflag StringSlice CSV, each perhaps ``type:id``)."""
     pieces = []
-    for part in str(value).split(','):
+    if isinstance(value, str):
+        try:
+            parts = parse_pflag_labels(value)
+        except ValueError:
+            parts = value.split(',')
+    else:
+        parts = str(value).split(',')
+    for part in parts:
         part = part.strip()
-        if part.startswith('external:'):
+        if not part or part.startswith('external:'):
             continue
         # An id holds no colon: in `blocks:pp-1` the id is what follows it.
         pieces.append(part.rpartition(':')[2].strip())

@@ -18896,7 +18896,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         owner_uid_b = agent_rec.get('owner')
                         users_all = self.service.state.get('users') or {}
                         owner_rec = users_all.get(owner_uid_b) if isinstance(users_all, dict) else None
-                        if isinstance(owner_rec, dict) and not owner_rec.get('disabled'):
+                        if owner_uid_b == uid_b and isinstance(owner_rec, dict) and not owner_rec.get('disabled'):
                             for prog_pid in (agent_rec.get('projects') or ()):
                                 if not isinstance(prog_pid, str):
                                     continue
