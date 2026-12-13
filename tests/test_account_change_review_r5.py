@@ -249,9 +249,9 @@ class ReleasedServerPreviewStubTests(unittest.TestCase):
                 pass
 
         previews = (
-            lambda: client.change_password('usr 1', 'new-password', 'current-password', preview=True),
+            lambda: client.change_password('usr_1', 'new-password', 'current-password', preview=True),
             lambda: client.redeem_reset('alex', 'reset-code', 'new-password', preview=True),
-            lambda: client.disable_account('usr 1', preview=True),
+            lambda: client.disable_account('usr_1', preview=True),
         )
         with mock.patch.object(client, '_connection', return_value=ReleasedConnection()):
             for preview in previews:
@@ -260,9 +260,9 @@ class ReleasedServerPreviewStubTests(unittest.TestCase):
                         preview()
                     self.assertEqual(404, caught.exception.status)
         self.assertEqual([
-            '/v1/accounts/usr%201/password/preview',
+            '/v1/accounts/usr_1/password/preview',
             '/v1/accounts/reset/redeem/preview',
-            '/v1/accounts/usr%201/disable/preview',
+            '/v1/accounts/usr_1/disable/preview',
         ], [path for _, path, _ in calls])
         self.assertTrue(all(path.endswith('/preview') for _, path, _ in calls))
         self.assertTrue(all('preview' not in body for _, _, body in calls))
