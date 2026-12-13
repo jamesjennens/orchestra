@@ -7183,7 +7183,7 @@ class Service:
             if interviews:
                 return self._create_interviewer_agent(principal, owner_id, clean_name, tool, working_directory,
                                                       machine, notes, projects, scopes, claim_limit, clean_role,
-                                                      request_id, moment)
+                                                      request_id, moment, model=model)
             granted = self._agent_projects(principal, projects, owner_id=owner_id)
             # What the agent may do is kept on its record from here on (kittrial-5bb.208): the
             # list asked for, or the default. Judged before anything is written.
@@ -7239,20 +7239,25 @@ class Service:
         return public
 
     def _create_interviewer_agent(self, principal, owner_id, clean_name, tool, working_directory, machine, notes,
-                                  projects, scopes, claim_limit, clean_role, request_id, moment):
+                                  projects, scopes, claim_limit, clean_role, request_id, moment, model=None):
         """The credentialless creation branch (kittrial-5bb.674; INTERVIEW_LINKS_DESIGN 2.6 [should-1 (1)]). Caller holds
         ``store.lock``. No credential is issued here or ever by an ordinary path (_issue_agent_credential_locked
         refuses one), so ``credential`` and ``setup`` are null and no secret is available."""
         if projects or scopes is not None:
             raise invalid(self.INTERVIEWER_CREATION)
         agent_id = 'agent_' + secrets.token_hex(8)
+        created_at = now_iso(self._now())
         agent = {
             'id': agent_id, 'name': clean_name, 'owner': owner_id, 'created_by': principal.user_id,
-            'tool': tool, 'working_directory': working_directory, 'machine': machine, 'notes': notes,
-            'enabled': True, 'projects': [], 'created_at': now_iso(self._now()),
+            # rc 01a26f83 R4-01: the model fields an ordinary agent starts with, and the same initialisation.
+            'tool': tool, 'model': None, 'model_first_seen_at': None, 'model_history': [],
+            'working_directory': working_directory, 'machine': machine, 'notes': notes,
+            'enabled': True, 'projects': [], 'created_at': created_at,
             'claim_limit': CLAIM_LIMIT_DEFAULT if claim_limit is None else validate_claim_limit(claim_limit),
             'last_seen_at': None, 'scopes': [], 'scopes_source': 'set', 'interviews': True,
         }
+        if model is not None:
+            self._apply_agent_model(agent, model, created_at, tool=tool)
         if clean_role is not None:
             agent['role'] = clean_role
         with self._widening() as change:
