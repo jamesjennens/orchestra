@@ -1826,7 +1826,37 @@ def pin_tool_model(payload,std_extracted):
     return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
 
 
-def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_root, wake_context=None):
+def _wake_agent_id(actor, agents):
+    """Resolve an agent ID from a lane actor or credential sub-label ('<agent_id>/<label>').
+
+    Reuses the namespace-head rule of ``claim_limit.actor_holds`` and ``lanes.holder_retired``.
+    """
+    if not isinstance(actor, str) or not actor:
+        return None
+    head = actor.split('/', 1)[0]
+    if not actor_holds(actor, head):
+        return None
+    return head if isinstance(agents.get(head), dict) else None
+
+
+def _wake_row_project_eligible(row, rec, authority_state, project_id, http_authority):
+    """Whether a held lane row is currently eligible in ``project_id`` for wake enrichment (R20-02).
+
+    Uses ``lanes.py``'s ``holder_retired`` signal plus current project grant / owner membership;
+    a disabled agent that is STILL granted in ``project_id`` keeps ``agent-disabled`` reporting.
+    """
+    if project_id:
+        if project_id not in (rec.get('projects') or ()):
+            return False
+        if not http_authority.account_in_project(authority_state, rec.get('owner'), project_id):
+            return False
+    retired = bool(row.get('holder_retired') or 'holder_retired' in (row.get('flag_tasks') or {}))
+    if retired and (not project_id or rec.get('enabled', False)):
+        return False
+    return True
+
+
+def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_root, wake_context=None, project_id=None):
     """Fold NOT AWAKE held-task web agents into ``lanes_payload`` inside the ONE canonical wait read (kittrial-5bb.637 r14/r15)."""
     if not isinstance(lanes_payload, dict) or not isinstance(authority_state, dict) or wake_status_root is None:
         return lanes_payload
@@ -1836,7 +1866,7 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
         return lanes_payload
     held_web = [row.get('actor') for row in items
                 if isinstance(row, dict) and row.get('held')
-                and isinstance(row.get('actor'), str) and isinstance(agents.get(row.get('actor')), dict)]
+                and _wake_agent_id(row.get('actor'), agents) is not None]
     if not held_web:
         return lanes_payload
     import math
@@ -1863,11 +1893,12 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
             enriched.append(row)
             continue
         actor = row.get('actor')
-        rec = agents.get(actor) if isinstance(actor, str) else None
-        if not isinstance(rec, dict):
+        aid = _wake_agent_id(actor, agents)
+        rec = agents.get(aid) if aid is not None else None
+        if not isinstance(rec, dict) or not _wake_row_project_eligible(row, rec, authority_state, project_id, http_authority):
             enriched.append(row)
             continue
-        sidecar = store.read(actor)
+        sidecar = store.read(aid)
         if not isinstance(sidecar, dict) or sidecar.get('client_kind') != 'vscode-bridge':
             enriched.append(row)
             continue
@@ -1888,7 +1919,7 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
                 c_item['revoked_at'] = raw.get('revoked_at')
             creds.append(c_item)
         persisted_seen = rec.get('last_seen_at')
-        observed_seen = seen_map.get(actor)
+        observed_seen = seen_map.get(aid)
         effective_seen = persisted_seen
         if observed_seen is not None:
             obs_dt = wake_status._parse_iso(observed_seen)
@@ -1915,7 +1946,7 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
         )
         ev = wake_status.evaluate(
             snap, sidecar, now=raw_now, has_actionable_work=has_act,
-            last_write_at=writes.get(actor),
+            last_write_at=writes.get(aid),
         )
         if ev.get('wake_state') == 'not-awake':
             updated = dict(row)
@@ -2048,7 +2079,7 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
                                          operators=operators,journal=path,scope=lanes_scope,comment_authority=comment_authority,
                                          project=path.name,authority_state=authority_state,
                                          comment_caller=comment_caller)
-                lanes_payload=_enrich_coordinator_lanes_wake(lanes_payload,authority_state,wake_status_root,wake_context=wake_context)
+                lanes_payload=_enrich_coordinator_lanes_wake(lanes_payload,authority_state,wake_status_root,wake_context=wake_context,project_id=path.name)
                 queue_payload=queue(rows,actor,['--limit',str(WORK_LIMIT_MAX)],path/'.handoff-requests',
                                     operators=operators,journal=path,reference_attention=False,
                                     verifiers=verifiers,independent_approval=independent_approval,

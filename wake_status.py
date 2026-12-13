@@ -630,9 +630,12 @@ class WakeStatusStore:
                 # so status/reason reports (window-closed, watch-off) are never lost with 422.
                 norm['last_wake_at'] = now_iso
         if norm.get('last_tool_at'):
-            lt_dt = _parse_iso(norm['last_tool_at'])
+            lt_dt = _parse_iso(payload.get('last_tool_at'))
+            if lt_dt is None:
+                lt_dt = _parse_iso(norm['last_tool_at'])
             if lt_dt is not None and lt_dt > now_dt:
-                # Ignore future-dated last_tool_at (kittrial-5bb.650.6 / .637 r20 R19-02):
+                # Ignore future-dated last_tool_at (kittrial-5bb.650.6 / .637 r20 R19-02 / r21 R20-03):
+                # compare the parsed input at its original precision before serialization/digest;
                 # record as absent (None), never clamp to now (clamping would satisfy >= last_wake_at).
                 norm['last_tool_at'] = None
         digest = _payload_digest(norm)

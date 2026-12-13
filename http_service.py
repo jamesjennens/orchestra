@@ -3547,6 +3547,7 @@ class InProcessBackend:
             board = self.lanes_read(project_id, principal, ['--idle-minutes', str(idle_minutes),
                                     '--limit', str(LANES_LIMIT_MAX)], actor, **board_kwargs)
             filtered = self.service.filter_coordinator_wait_lanes(project_id, board)
+            import http_authority
             snaps = {}
             moment = self.service._expiry_now()
             raw_moment = self.service._raw_now() if hasattr(self.service, '_raw_now') else self.service._now()
@@ -3557,30 +3558,40 @@ class InProcessBackend:
                 l_actor = lane.get('actor')
                 if not isinstance(l_actor, str) or l_actor in snaps:
                     continue
-                rec = agents.get(l_actor)
-                if isinstance(rec, dict):
-                    creds = []
-                    for raw in self.service._agent_credentials(rec):
-                        if not isinstance(raw, dict):
-                            continue
-                        c_item = {
-                            'id': raw.get('id'),
-                            'working': bool(self.service._credential_live(raw, moment, raw_moment=raw_moment)),
-                            'revoked': bool(raw.get('revoked')),
-                            'expires_at': self.service.credential_effective_expiry(raw),
-                        }
-                        if raw.get('revoked_at') is not None:
-                            c_item['revoked_at'] = raw.get('revoked_at')
-                        creds.append(c_item)
-                    snaps[l_actor] = {
-                        'id': rec['id'],
-                        'enabled': bool(rec.get('enabled')),
-                        'disabled_at': rec.get('disabled_at'),
-                        'last_credential_ended_at': rec.get('last_credential_ended_at'),
-                        'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
-                        'last_seen_at': self.service._agent_last_seen(rec),
-                        'credentials': creds,
+                head = l_actor.split('/', 1)[0]
+                if not claim_limit.actor_holds(l_actor, head):
+                    continue
+                rec = agents.get(head)
+                if not isinstance(rec, dict):
+                    continue
+                if project_id not in (rec.get('projects') or ()):
+                    continue
+                if not http_authority.account_in_project(self.service.state, rec.get('owner'), project_id):
+                    continue
+                if lane.get('holder_retired') and rec.get('enabled', False):
+                    continue
+                creds = []
+                for raw in self.service._agent_credentials(rec):
+                    if not isinstance(raw, dict):
+                        continue
+                    c_item = {
+                        'id': raw.get('id'),
+                        'working': bool(self.service._credential_live(raw, moment, raw_moment=raw_moment)),
+                        'revoked': bool(raw.get('revoked')),
+                        'expires_at': self.service.credential_effective_expiry(raw),
                     }
+                    if raw.get('revoked_at') is not None:
+                        c_item['revoked_at'] = raw.get('revoked_at')
+                    creds.append(c_item)
+                snaps[l_actor] = {
+                    'id': rec['id'],
+                    'enabled': bool(rec.get('enabled')),
+                    'disabled_at': rec.get('disabled_at'),
+                    'last_credential_ended_at': rec.get('last_credential_ended_at'),
+                    'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+                    'last_seen_at': self.service._agent_last_seen(rec),
+                    'credentials': creds,
+                }
         # Outside self.service.store.lock: fold wake-status sidecars into held-task lanes (kittrial-5bb.637).
         if snaps and isinstance(filtered, dict):
             store = self.service.__dict__.get('_wake_status_store')
@@ -3599,12 +3610,13 @@ class InProcessBackend:
                 if snap is None:
                     enriched_items.append(lane)
                     continue
-                sidecar = store.read(l_actor)
+                aid = snap['id']
+                sidecar = store.read(aid)
                 has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you')
                               for e in (lane.get('held') or []))
                 ev = wake_status.evaluate(
                     snap, sidecar, now=now, has_actionable_work=has_act,
-                    last_write_at=writes.get(l_actor),
+                    last_write_at=writes.get(aid),
                 )
                 if ev.get('wake_state') == 'not-awake':
                     updated = dict(lane)
@@ -5678,19 +5690,27 @@ class EndpointBackend:
         """One canonical wait read: queue and lanes share the endpoint's export."""
         now = self.service._expiry_now()
         raw_now = self.service._raw_now() if hasattr(self.service, '_raw_now') else self.service._now()
+        import http_authority
         with self.service.store.lock:
-            writes = {k: v for k, v in (self.service.__dict__.get('_agent_last_write_at') or {}).items()
-                      if isinstance(k, str) and isinstance(v, str)}
             agents = self.service.state.get('agents') or {}
-            buffered = self.service.__dict__.get('_agent_activity') or {}
+            users = self.service.state.get('users')
+            raw_writes = self.service.__dict__.get('_agent_last_write_at') or {}
+            writes = {}
             last_seen = {}
             for aid, rec in agents.items():
                 if not isinstance(aid, str) or not isinstance(rec, dict):
                     continue
-                if project_id in (rec.get('projects') or ()) or aid in buffered:
-                    seen_iso = self.service._agent_last_seen(rec)
-                    if isinstance(seen_iso, str):
-                        last_seen[aid] = seen_iso
+                if project_id not in (rec.get('projects') or ()):
+                    continue
+                if 'owner' in rec and isinstance(users, dict):
+                    if not http_authority.account_in_project(self.service.state, rec.get('owner'), project_id):
+                        continue
+                seen_iso = self.service._agent_last_seen(rec)
+                if isinstance(seen_iso, str):
+                    last_seen[aid] = seen_iso
+                w_iso = raw_writes.get(aid)
+                if isinstance(w_iso, str):
+                    writes[aid] = w_iso
         credential_ttl = getattr(self.service, 'credential_ttl', 30 * 86400)
         reply = self._endpoint('wait', project_id, self.service.bind_actor(principal, None),
                                ['--coordinator', '--idle-minutes', str(idle_minutes)]
@@ -13487,7 +13507,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         view['credentials'] = creds
         return view
 
-    def _wake_agent_snapshots(self, actors):
+    def _wake_agent_snapshots(self, actors, project_id=None):
+        import http_authority
         wanted = {a for a in actors if isinstance(a, str) and a}
         if not wanted:
             return {}
@@ -13496,17 +13517,26 @@ class ApiHandler(BaseHTTPRequestHandler):
         with self.service.store.lock:
             agents = self.service.state.get('agents') or {}
             for actor in wanted:
-                rec = agents.get(actor)
-                if isinstance(rec, dict):
-                    snaps[actor] = {
-                        'id': rec['id'],
-                        'enabled': bool(rec.get('enabled')),
-                        'disabled_at': rec.get('disabled_at'),
-                        'last_credential_ended_at': rec.get('last_credential_ended_at'),
-                        'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
-                        'last_seen_at': self.service._agent_last_seen(rec),
-                        'credentials': self._wake_credentials_with_revoked_at(rec, moment),
-                    }
+                head = actor.split('/', 1)[0]
+                if not claim_limit.actor_holds(actor, head):
+                    continue
+                rec = agents.get(head)
+                if not isinstance(rec, dict):
+                    continue
+                if project_id is not None:
+                    if project_id not in (rec.get('projects') or ()):
+                        continue
+                    if not http_authority.account_in_project(self.service.state, rec.get('owner'), project_id):
+                        continue
+                snaps[actor] = {
+                    'id': rec['id'],
+                    'enabled': bool(rec.get('enabled')),
+                    'disabled_at': rec.get('disabled_at'),
+                    'last_credential_ended_at': rec.get('last_credential_ended_at'),
+                    'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+                    'last_seen_at': self.service._agent_last_seen(rec),
+                    'credentials': self._wake_credentials_with_revoked_at(rec, moment),
+                }
         return snaps
 
     def _attach_owner_wake(self, agent_item, attention, *, moment=None, wake_snapshot=None):
@@ -13572,7 +13602,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                        if isinstance(row, dict) and row.get('held') and isinstance(row.get('actor'), str)]
         if not held_actors:
             return rows
-        snaps = self._wake_agent_snapshots(held_actors)
+        snaps = self._wake_agent_snapshots(held_actors, project_id=project_id)
         store = self._wake_status_store()
         writes = self.service.__dict__.get('_agent_last_write_at') or {}
         now = self.service._now()
@@ -13586,12 +13616,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             if snap is None:
                 enriched.append(row)
                 continue
-            sidecar = store.read(actor)
+            if row.get('holder_retired') and snap.get('enabled', False):
+                enriched.append(row)
+                continue
+            aid = snap['id']
+            sidecar = store.read(aid)
             has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you')
                           for e in (row.get('held') or []))
             ev = wake_status.evaluate(
                 snap, sidecar, now=now, has_actionable_work=has_act,
-                last_write_at=writes.get(actor),
+                last_write_at=writes.get(aid),
             )
             not_awake = ev.get('wake_state') == 'not-awake'
             updated = dict(row)
