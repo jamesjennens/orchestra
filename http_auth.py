@@ -1641,7 +1641,9 @@ class Store:
             self.save()
 
     #: How long :meth:`save_soon` waits for the state lock the first time (kittrial-5bb.156).
-    SOON_WAIT = 5.0
+    #: A try-lock (kittrial-5bb.596): an optional stamp must not hold ``Store.lock`` behind the
+    #: cross-process file lock while every request's authenticate waits for it.
+    SOON_WAIT = 0.0
 
     def save_soon(self, what='a last-use stamp'):
         """Save, without making the caller wait a minute for it. Returns whether it was saved.
