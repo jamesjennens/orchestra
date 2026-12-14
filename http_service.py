@@ -15012,7 +15012,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     _page_worker_credential_ids = None
 
     def _agent_page_project_reads(self, principal, agents, moment, refresh=None, *, capability=CAP_AGENTS,
-                                  project_id=None):
+                                  only_project=None):
         """Read each page project once, then re-authorize the completed batch.
 
         ``refresh``, when given, is called under the same store lock right after the final authority check, and its
@@ -15021,8 +15021,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         codexrev 6). The complete flag counts only the projects that survived that check.
         The project route (kittrial-5bb.596 r3 F1) passes its one ``project_id`` and its
         ``CAP_PROJECT_ADMIN`` final check, and receives the same loaded page read."""
-        if project_id is not None:
-            projects = {project_id: None}
+        if only_project is not None:
+            projects = {only_project: None}
         else:
             projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
         was_superuser = principal.superuser
@@ -15083,12 +15083,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         # Native reads are finished before taking the authority lock. A lost
         # project contributes neither an attention result nor a timing sample.
         with self.service.store.lock:
-            if project_id is None:
+            if only_project is None:
                 self.service.check_authority(principal, None, capability, moment=moment)
                 if was_superuser and not principal.superuser:
                     raise forbidden('Agent list authority changed')
             else:
-                self.service.check_authority(principal, project_id, capability, moment=moment)
+                self.service.check_authority(principal, only_project, capability, moment=moment)
             final = {pid: read for pid, read in loaded.items()
                      if self._agent_may_read(principal, pid, moment=moment if read['work'] is not None else None)}
             self._agents_page_fallback = [pid for pid in (self._agents_page_fallback or []) if pid in final]
@@ -15595,7 +15595,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         # one per-request row index for every card, and the same Server-Timing phases as /v1/agents.
         page_reads = self._agent_page_project_reads(
             ctx.principal, [{'projects': [pid]}], moment,
-            capability=CAP_PROJECT_ADMIN, project_id=pid)
+            capability=CAP_PROJECT_ADMIN, only_project=pid)
         items = []
         for item in raw_items:
             credential_ids = [c['id'] for c in item.get('credentials') or []
