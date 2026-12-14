@@ -3448,7 +3448,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              git_observation=brief_git_obs,
                                                              standards_same_party_pair=std_pair,
                                                              standards_active_person=std_active,
-                                                             authority_state=_briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
+                                                             # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
+                                                             authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),briefing_effect,
                                authority_config=authority_config,

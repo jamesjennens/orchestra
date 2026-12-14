@@ -2260,7 +2260,11 @@ def _actor_lane(lane,actor_writes,issue,when):
                        if isinstance(item,dict) and item.get('reviewer')]
         except ValueError:
             reviewers=[]
-    candidates={'coordinator':list(actor_writes.get('coordinators') or []),'reviewer':reviewers}
+    coordinators=actor_writes.get('coordinators')
+    if callable(coordinators):
+        # kittrial-5bb.663 r3 F1: the coordinator set is read here, only for a record that is to be written.
+        coordinators=coordinators()
+    candidates={'coordinator':list(coordinators or []),'reviewer':reviewers}
     applied,warnings=apply_waiting_on_actor(lane,candidates,enabled=enabled,flip_at=actor_writes.get('flip_at'),now=when)
     # The audit's own diagnostic (a damaged or disagreeing flip record) reaches the writer (cx08).
     return applied,list(actor_writes.get('flip_warnings') or [])+warnings
@@ -3476,12 +3480,17 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
             ops = configured_operators(root)
             switch_on = waiting_on_actor_writes(root)
             flip_warnings = []
+
+            def coordinators():
+                # kittrial-5bb.663 r3 F1: the snapshot is read only when a lane record is to be WRITTEN (see
+                # _actor_lane). A read, a checkpoint without lane_state and an exact retry never reach it.
+                state = authority_state() if callable(authority_state) else authority_state
+                return sorted(project_coordinators(_AuthorityResolver(project, operators=ops, authority_state=state),
+                                                   state, project))
             actor_writes = dict(enabled=switch_on, operators=ops,
                                 flip_at=waiting_on_actor_flip_at(root, warnings=flip_warnings) if switch_on else None,
                                 flip_warnings=flip_warnings,
-                                coordinators=sorted(project_coordinators(
-                                    _AuthorityResolver(project, operators=ops, authority_state=authority_state),
-                                    authority_state, project)))
+                                coordinators=coordinators)
         return json.dumps(save_checkpoint(rows,project,args[0],payload,actor,run,
                                           provenance_writes=checkpoint_writes_enabled(root),
                                           defer_writes=defer_writes, actor_writes=actor_writes))+'\n'
