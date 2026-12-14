@@ -60,7 +60,7 @@ class AccountChangeReviewR7Tests(AgentHarness):
         original_password = self.service.state['users'][user_id]['password']
         client = http_client.Client('http://127.0.0.1:%s' % self.port)
         client.token = self.admin
-        for prefix in ('//', '////'):
+        for prefix in ('//', '///', '////', '/////'):
             with self.subTest(prefix=prefix):
                 answer = client.request('POST', prefix + 'v1/accounts/%s/password' % user_id,
                                         {'current_password': password,
@@ -97,7 +97,7 @@ class ClientRouteGuardR7Tests(unittest.TestCase):
             '/v1/accounts/reset/redeem',
             '/v1/accounts/usr_123/reset/redeem',
         )
-        multi_slash = tuple(prefix + path.lstrip('/') for path in paths for prefix in ('//', '////'))
+        multi_slash = tuple(prefix + path.lstrip('/') for path in paths for prefix in ('//', '///', '////', '/////'))
         encoded = (
             '/v1/accounts/usr%201/password',
             '/v1/accounts/usr%201/disable',

@@ -310,4 +310,171 @@ if (selected('redemption-preview-edit-restore')) {
   clearDialogs();
 }
 
+const disableRetryMessage = 'The account disable preview is out of date. The account has not been disabled. Choose Disable again.';
+function assertDisableRetry(page) {
+  const status = page.all((element) => element.attributes.role === 'alert')[0];
+  assert(status, 'Expected the disable status alert');
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, disableRetryMessage);
+}
+async function refreshThroughRow(page) {
+  fill(newAccountForm(page), { 'u-username': 'new-user', 'u-name': 'New User' });
+  await newAccountForm(page).dispatch('submit');
+}
+
+if (selected('disable-preview-row-policy-change')) {
+  const preview = deferred();
+  const home = makePolicy('home', false);
+  const office = makePolicy('office', true);
+  const calls = [];
+  let reads = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => {
+      reads += 1;
+      return { policy: reads <= 2 ? home : office };
+    },
+    createAccount: async () => ({ id: 'usr_new' }),
+    disableAccount: async (...args) => {
+      calls.push(args);
+      return args[1] === true ? preview.promise : { id: 'usr_alex', disabled: true };
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => button(users, 'Disable'), 'Expected disable button');
+  const stale = button(users, 'Disable').dispatch('click');
+  await waitFor(() => calls.length === 1, 'Expected disable preview');
+  await refreshThroughRow(users);
+  await waitFor(() => reads === 3, 'Expected another admin policy through the row read');
+  preview.resolve(impact);
+  await stale;
+  assert.equal(calls.length, 1);
+  assert.equal(dialogs().length, 0, 'A stale row-read preview must not ask for consent');
+  assertDisableRetry(users);
+  clearDialogs();
+}
+
+if (selected('disable-confirm-row-policy-change')) {
+  const home = makePolicy('home', false);
+  const office = makePolicy('office', true);
+  const calls = [];
+  let reads = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => {
+      reads += 1;
+      return { policy: reads <= 2 ? home : office };
+    },
+    createAccount: async () => ({ id: 'usr_new' }),
+    disableAccount: async (...args) => {
+      calls.push(args);
+      return args[1] === true ? impact : { id: 'usr_alex', disabled: true };
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => button(users, 'Disable'), 'Expected disable button');
+  const stale = button(users, 'Disable').dispatch('click');
+  const dialog = await waitFor(() => dialogs().at(-1), 'Expected disable confirmation');
+  await refreshThroughRow(users);
+  await waitFor(() => reads === 3, 'Expected another admin policy through the row read');
+  await button(dialog, 'Disable account').dispatch('click');
+  await stale;
+  assert.equal(calls.length, 1, 'A row-read policy change must prevent the final request');
+  assertDisableRetry(users);
+  clearDialogs();
+}
+
+if (selected('disable-preview-same-policy-row-read')) {
+  const preview = deferred();
+  const home = makePolicy('home', false);
+  const calls = [];
+  let reads = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => { reads += 1; return { policy: home }; },
+    createAccount: async () => ({ id: 'usr_new' }),
+    disableAccount: async (...args) => {
+      calls.push(args);
+      return args[1] === true ? preview.promise : { id: 'usr_alex', disabled: true };
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => button(users, 'Disable'), 'Expected disable button');
+  const pending = button(users, 'Disable').dispatch('click');
+  await waitFor(() => calls.length === 1, 'Expected disable preview');
+  await refreshThroughRow(users);
+  await waitFor(() => reads === 3, 'Expected same-policy row read during preview');
+  preview.resolve(impact);
+  const dialog = await waitFor(() => dialogs().at(-1), 'Same policy must keep the preview valid');
+  await button(dialog, 'Disable account').dispatch('click');
+  await pending;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][1], true);
+  assert.equal(calls[1][1], undefined);
+  clearDialogs();
+}
+
+if (selected('disable-confirm-same-policy-row-read')) {
+  const home = makePolicy('home', false);
+  const calls = [];
+  let reads = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => { reads += 1; return { policy: home }; },
+    createAccount: async () => ({ id: 'usr_new' }),
+    disableAccount: async (...args) => {
+      calls.push(args);
+      return args[1] === true ? impact : { id: 'usr_alex', disabled: true };
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => button(users, 'Disable'), 'Expected disable button');
+  const pending = button(users, 'Disable').dispatch('click');
+  const dialog = await waitFor(() => dialogs().at(-1), 'Expected disable confirmation');
+  await refreshThroughRow(users);
+  await waitFor(() => reads === 3, 'Expected same-policy row read during confirmation');
+  await button(dialog, 'Disable account').dispatch('click');
+  await pending;
+  assert.equal(calls.length, 2, 'Same policy must keep open confirmation valid');
+  assert.equal(calls[0][1], true);
+  assert.equal(calls[1][1], undefined);
+  clearDialogs();
+}
+
+if (selected('consecutive-disable-same-policy-row-read')) {
+  const secondRead = deferred();
+  const secondPreview = deferred();
+  const home = makePolicy('home', false);
+  const calls = [];
+  let reads = 0;
+  let previews = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => {
+      reads += 1;
+      return reads === 3 ? secondRead.promise : { policy: home };
+    },
+    disableAccount: async (...args) => {
+      calls.push(args);
+      if (args[1] === true) {
+        previews += 1;
+        return previews === 2 ? secondPreview.promise : impact;
+      }
+      return { id: 'usr_alex', disabled: true };
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => button(users, 'Disable'), 'Expected first disable button');
+  const first = button(users, 'Disable').dispatch('click');
+  const firstDialog = await waitFor(() => dialogs().at(-1), 'Expected first confirmation');
+  await button(firstDialog, 'Disable account').dispatch('click');
+  await first;
+  await waitFor(() => reads === 3, 'Expected the post-disable row read');
+  const second = button(users, 'Disable').dispatch('click');
+  await waitFor(() => previews === 2, 'Expected second consecutive preview');
+  secondRead.resolve({ policy: home });
+  await pause();
+  secondPreview.resolve(impact);
+  const secondDialog = await waitFor(() => dialogs().at(-1), 'Same policy must allow the second confirmation');
+  await button(secondDialog, 'Disable account').dispatch('click');
+  await second;
+  assert.deepEqual(calls.map((args) => args[1]), [true, undefined, true, undefined]);
+  clearDialogs();
+}
+
 console.log(JSON.stringify({ ok: true, checks: 'r9 policy failures, revisions and consent pins' }));

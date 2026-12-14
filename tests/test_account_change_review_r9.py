@@ -74,11 +74,53 @@ class ClientRouteGuardR9Tests(unittest.TestCase):
         )
         for path in paths:
             for preview in (True, False):
-                with self.subTest(path=path, preview=preview), \
+                for suffix in ('', '?source=preview-test'):
+                    with self.subTest(path=path, preview=preview, suffix=suffix), \
+                            mock.patch.object(client, '_connection') as connection:
+                        with self.assertRaisesRegex(ValueError, 'canonical'):
+                            client.request('POST', path + suffix, {'preview': preview})
+                        connection.assert_not_called()
+
+    def test_escaped_separators_in_any_account_post_never_send(self):
+        client = http_client.Client('http://127.0.0.1:8080')
+        paths = (
+            '/v1/accounts/usr%2F1/password',
+            '/v1/accounts/usr%2f1/disable',
+            '/v1/accounts/x%2F..%2Fusr_123/reset/redeem',
+        )
+        for path in paths:
+            for preview in (True, False, 1):
+                for suffix in ('', '?source=preview-test'):
+                    with self.subTest(path=path, preview=preview, suffix=suffix), \
+                            mock.patch.object(client, '_connection') as connection:
+                        with self.assertRaisesRegex(ValueError, 'canonical'):
+                            client.request('POST', path + suffix, {'preview': preview})
+                        connection.assert_not_called()
+
+    def test_raw_controls_in_account_post_targets_never_send(self):
+        client = http_client.Client('http://127.0.0.1:8080')
+        for control in ('\t', '\r', '\n'):
+            path = '/v1/accounts/usr_123' + control + '/password'
+            for preview in (True, False):
+                with self.subTest(control=repr(control), preview=preview), \
                         mock.patch.object(client, '_connection') as connection:
                     with self.assertRaisesRegex(ValueError, 'canonical'):
                         client.request('POST', path, {'preview': preview})
                     connection.assert_not_called()
+
+    def test_account_change_helpers_validate_the_id_before_quoting_or_sending(self):
+        client = http_client.Client('http://127.0.0.1:8080')
+        for user_id in ('usr%2F1', 'usr%2f1', 'x%2F..%2Fusr_123', 'bad id', '-bad', 'a' * 129):
+            for helper in ('change_password', 'disable_account'):
+                for preview in (True, False):
+                    with self.subTest(user_id=user_id, helper=helper, preview=preview), \
+                            mock.patch.object(client, '_connection') as connection:
+                        with self.assertRaisesRegex(ValueError, 'canonical'):
+                            if helper == 'change_password':
+                                client.change_password(user_id, 'new-password', preview=preview)
+                            else:
+                                client.disable_account(user_id, preview=preview)
+                        connection.assert_not_called()
 
 
 class AccountChangeReviewR9NodeTests(unittest.TestCase):
@@ -108,6 +150,21 @@ class AccountChangeReviewR9NodeTests(unittest.TestCase):
 
     def test_policy_change_during_disable_confirmation_drops_consent(self):
         self._run('disable-confirm-policy-change')
+
+    def test_row_read_policy_change_during_preview_asks_again_visibly(self):
+        self._run('disable-preview-row-policy-change')
+
+    def test_row_read_policy_change_during_confirmation_asks_again_visibly(self):
+        self._run('disable-confirm-row-policy-change')
+
+    def test_same_policy_row_read_during_preview_keeps_confirmation_valid(self):
+        self._run('disable-preview-same-policy-row-read')
+
+    def test_same_policy_row_read_during_confirmation_keeps_consent_valid(self):
+        self._run('disable-confirm-same-policy-row-read')
+
+    def test_consecutive_disable_with_same_policy_row_read_asks_and_sends(self):
+        self._run('consecutive-disable-same-policy-row-read')
 
     def test_save_epoch_changes_when_the_save_completes(self):
         self._run('policy-save-epoch')
