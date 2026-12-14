@@ -109,9 +109,13 @@ def snapshot_index(rows):
         rid=row.get('id')
         if isinstance(rid,str):by_id.setdefault(rid,[]).append(row)
         if row.get('issue_type')=='event':
+            seen=set()
             for dep in row.get('dependencies') or []:
                 if isinstance(dep,dict) and dep.get('type')=='parent-child' and isinstance(dep.get('depends_on_id'),str):
-                    events.setdefault(dep['depends_on_id'],[]).append(row)
+                    parent=dep['depends_on_id']
+                    if parent in seen:continue
+                    seen.add(parent)
+                    events.setdefault(parent,[]).append(row)
     return {'by_id':by_id,'events_by_parent':events}
 
 
