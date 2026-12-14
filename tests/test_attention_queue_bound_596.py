@@ -19,6 +19,7 @@ import agent_page_direct as direct  # noqa: E402
 import http_service  # noqa: E402
 import work  # noqa: E402
 from test_work_queue import reviewed_rows  # noqa: E402
+import test_bd_label_aliases as realbd  # noqa: E402
 
 
 def filler(index):
@@ -53,6 +54,8 @@ class AttentionQueueBoundTests(unittest.TestCase):
         self.assertEqual('changes-requested', light['items'][0]['review_state'])
         self.assertEqual(full['items'][0]['whose_move'], light['items'][0]['whose_move'])
 
+    @unittest.skipIf(realbd.BD is None or realbd.endpoint is None or not sys.platform.startswith('linux'),
+                     'requires a real bd binary and the POSIX endpoint on Linux')
     def test_complete_is_honest_and_no_partial_index_is_written(self):
         rows = rows_with_urgent_after_the_bound()
         light_over = self.queue(rows, attention_bound=1000)
@@ -103,6 +106,8 @@ class AttentionQueueBoundTests(unittest.TestCase):
                 if expect_writes:
                     self.assertEqual(['new', 'write'], [name for name, _ in writes])
 
+    @unittest.skipIf(realbd.BD is None or realbd.endpoint is None or not sys.platform.startswith('linux'),
+                     'requires a real bd binary and the POSIX endpoint on Linux')
     def test_direct_read_runs_attention_queue_once_with_the_bound_and_never_the_full_queue(self):
         # r5 M4 gate: removing attention_bound= from _direct_snapshot makes work.queue run without
         # the light dispatch, so attention_queue is never called. The direct read must call
