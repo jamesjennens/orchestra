@@ -131,12 +131,15 @@ class DirectPins(attention.EndpointAttentionTests):
     def test_the_direct_snapshot_pages_and_stops_as_the_work_path_does(self):
         # The same `work` pages through both paging loops give the same snapshot, the over-bound early stop included
         # (review_queue(stop_if_over_bound=True), the page's agent_snapshot). kittrial-5bb.596 r5 S2 / GLM SHOULD-2:
-        # the over-bound cases run through the REAL work projection with more than bound rows (no fake page answer),
-        # and both snapshots must keep complete:false (this kills OM-F2b, a direct snapshot always shown complete).
-        def native_rows(count):
+        # the over-bound cases run through the REAL work projection with more than bound rows (no fake page answer);
+        # r6 restores the three .592 cases, including 'over the bound, none claimable' (no claimable rows), comparing
+        # the work path through review_queue(stop_if_over_bound=True) with _direct_snapshot: complete, the light items
+        # and the item count (this kills OM-F2b, a direct snapshot always shown complete).
+        def native_rows(count, claimable_rows=True):
             return [{'_type': 'issue', 'id': '%s-r%04d' % (self.project, n), 'title': 't%d' % n,
                      'description': '', 'status': 'open', 'priority': 2, 'issue_type': 'task',
-                     'assignee': None, 'created_at': '2026-11-01T00:00:00Z',
+                     'assignee': None if claimable_rows else 'someone-else',
+                     'created_at': '2026-11-01T00:00:00Z',
                      'labels': [], 'dependencies': [], 'comments': []}
                     for n in range(count)]
         bound = self.backend.QUEUE_MAX_PAGES * http_service.MAX_PAGE
@@ -148,7 +151,7 @@ class DirectPins(attention.EndpointAttentionTests):
         config = AuthorityConfig(self.backend.authority_store, self.backend.authority_lock,
                                  self.backend.actor_namespace)
 
-        def full_read(rows):
+        def work_with_rows(rows):
             def read(args):
                 reply = endpoint.execute(
                     Path(self.backend.root),
@@ -157,12 +160,20 @@ class DirectPins(attention.EndpointAttentionTests):
                     authority_config=config, rows=rows)
                 self.assertEqual(0, reply.get('returncode'), reply)
                 return json.loads(reply.get('stdout') or 'null')
-            return read
-        for case, total, expected_complete in (('ends', 3, True),
-                                               ('over the bound, enough claimable', bound + 200, False)):
+
+            def run(action, project_id, actor, args, *rest, **kwargs):
+                self.assertEqual(('work', self.project, self.backend.actor_namespace + '/read'),
+                                 (action, project_id, actor))
+                return read(args)
+            return run
+        for case, total, claimable_rows, expected_complete in (
+                ('ends', 3, True, True),
+                ('over the bound, enough claimable', bound + 200, True, False),
+                ('over the bound, none claimable', bound + 200, False, False)):
             with self.subTest(case):
-                rows = native_rows(total)
-                worked = self.backend._paged_queue(self.project, full_read(rows), True)
+                rows = native_rows(total, claimable_rows)
+                with patch.object(self.backend, '_run', side_effect=work_with_rows(rows)):
+                    worked = self.backend.review_queue(self.project, stop_if_over_bound=True)
                 direct_snapshot, _kept = self.backend._direct_snapshot(self.project, rows)
                 self.assertIs(expected_complete, worked.get('complete'), case)
                 self.assertIs(expected_complete, direct_snapshot.get('complete'), case)
@@ -172,7 +183,10 @@ class DirectPins(attention.EndpointAttentionTests):
                 # (kittrial-5bb.596 r4 S2 / r5: the old oracle compared these and the truncation bug broke complete).
                 self.assertEqual([http_service.agent_page_light_item(item) for item in worked['items']],
                                  direct_snapshot['items'])
-                self.assertEqual(min(total, bound), len(direct_snapshot['items']))
+                self.assertEqual(min(total, bound), len(worked['items']), case)
+                self.assertEqual(min(total, bound), len(direct_snapshot['items']), case)
+                if not claimable_rows:
+                    self.assertTrue(all(item.get('claimable') is False for item in worked['items']), case)
         # (b) for every agent in the fixture, _agent_attention and the page item the route builds are the
         # same from the direct light snapshot as from the work-path rows. Build direct_light through the
         # direct path over the exported rows, not by projecting worked_full (kittrial-5bb.596 r4 S2).
