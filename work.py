@@ -1073,9 +1073,28 @@ def workflow(issue,scopes=None,operators=None,reverts=None,journal=None,invalid_
     return result
 
 
+def _read_request_journal(request_dir):
+    """Validate the handoff request journal once: (pending records, malformed-file errors)."""
+    journal_requests = []
+    journal_errors = []
+    if request_dir and request_dir.is_dir():
+        request_files = sorted(request_dir.glob('*.json'))
+        if len(request_files) > 1000:
+            raise ValueError('Handoff request journal exceeds bounded queue coverage')
+        for request_file in request_files:
+            try:
+                from handoff import read_journal_json, validate_request_record
+                request = read_journal_json(request_file)
+                validate_request_record(request)
+                journal_requests.append(request)
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                journal_errors.append({'path': request_file.name, 'error': str(exc)[:300]})
+    return journal_requests, journal_errors
+
+
 def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operators=None, journal=None,
                     provenance_writes=True, comment_authority=None, owners=None, authority_state=None,
-                    project_id=None, bound=None):
+                    project_id=None, request_dir=None, bound=None):
     """The Agents page's light projection over rows the caller already holds (kittrial-5bb.596 r3 F2).
 
     The same review/claimability/checkpoint facts the full queue projects, but only the fields the
@@ -1100,6 +1119,7 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
     dep_index = dependency_index(rows)
     task_rows = {row['id']: row for row in rows if isinstance(row, dict) and row.get('id')}
     snap_index = snapshot_index(rows)
+    _journal_requests, journal_errors = _read_request_journal(request_dir)
     page_size = WORK_WHOLE_MAX if a.whole else a.limit
     items = []
     checkpoint_states = {}
@@ -1142,6 +1162,10 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
             review = {}
             state = 'error'
         select_state = state
+        if journal_errors:
+            state = 'error'
+            review = dict(review, work_state='error', next_actor='operator',
+                          reconciliation_needed=False, reconciliation_reasons=[])
         if state == 'error' and not review.get('next_actor'):
             review = dict(review, work_state='error', next_actor='operator',
                           reconciliation_needed=False, reconciliation_reasons=[])
@@ -1336,19 +1360,9 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         return attention_queue(rows, actor, a, claiming_state=claiming_state, owner=owner, subject=subject,
                                operators=operators, journal=journal, provenance_writes=provenance_writes,
                                comment_authority=comment_authority, owners=owners,
-                               authority_state=authority_state, project_id=project_id, bound=attention_bound)
-    journal_requests=[];journal_errors=[]
-    if request_dir and request_dir.is_dir():
-        request_files=sorted(request_dir.glob('*.json'))
-        if len(request_files)>1000:raise ValueError('Handoff request journal exceeds bounded queue coverage')
-        for request_file in request_files:
-            try:
-                from handoff import read_journal_json, validate_request_record
-                request=read_journal_json(request_file)
-                validate_request_record(request)
-                journal_requests.append(request)
-            except (OSError,json.JSONDecodeError,ValueError,TypeError) as exc:
-                journal_errors.append({'path':request_file.name,'error':str(exc)[:300]})
+                               authority_state=authority_state, project_id=project_id, request_dir=request_dir,
+                               bound=attention_bound)
+    journal_requests,journal_errors=_read_request_journal(request_dir)
     # kittrial-5bb.339: the classified-events walk is computed ONCE for the whole
     # page and shared by every lifecycle reader (it was paid four times per read on
     # jjbp: 2.1 s of the 4.5 s join).
