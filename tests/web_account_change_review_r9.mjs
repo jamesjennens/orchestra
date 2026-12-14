@@ -477,4 +477,62 @@ if (selected('consecutive-disable-same-policy-row-read')) {
   clearDialogs();
 }
 
+if (selected('policy-all-reads-fail-then-retry')) {
+  const home = makePolicy('home', false);
+  const retryRead = deferred();
+  let reads = 0;
+  const context = policyPage({
+    agentCredentialPolicy: async () => {
+      reads += 1;
+      if (reads <= 2) throw Object.assign(new Error('synthetic policy read failure'), { status: 503 });
+      return retryRead.promise;
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => reads === 2, 'Expected both initial policy reads to fail');
+  await pause();
+  const panel = policyPanel(users);
+  assert.equal(panel.hidden, false);
+  assert(panel.textContent.includes('Could not load'));
+  const retrying = button(panel, 'Try again').dispatch('click');
+  await waitFor(() => reads === 3, 'Expected the retry read');
+  retryRead.resolve({ policy: home });
+  await retrying;
+  assertPolicyEditor(users, 'home');
+  clearDialogs();
+}
+
+if (selected('disable-invalid-preview-after-policy-change')) {
+  const preview = deferred();
+  const home = makePolicy('home', false);
+  const office = makePolicy('office', true);
+  const calls = [];
+  const context = policyPage({
+    agentCredentialPolicy: async () => ({ policy: home }),
+    updateAgentCredentialPolicy: async () => ({ policy: office }),
+    disableAccount: async (...args) => {
+      calls.push(args);
+      return preview.promise;
+    },
+  });
+  const users = await admin.users(context);
+  await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
+  await waitFor(() => button(users, 'Disable'), 'Expected disable button');
+  const pending = button(users, 'Disable').dispatch('click');
+  await waitFor(() => calls.length === 1, 'Expected disable preview');
+  policyPanel(users).querySelector('#agent-policy-profile').value = 'office';
+  policyPanel(users).querySelector('#agent-policy-reason').value = 'Change policy before an invalid preview';
+  await policyPanel(users).querySelector('form').dispatch('submit');
+  preview.resolve(null);
+  await pending;
+  assert.equal(calls.length, 1);
+  assert.equal(dialogs().length, 0);
+  const status = users.all((element) => element.attributes.role === 'alert')[0];
+  assert(status, 'Expected the disable status alert');
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent,
+    'The account disable preview response was not valid. The account has not been disabled.');
+  clearDialogs();
+}
+
 console.log(JSON.stringify({ ok: true, checks: 'r9 policy failures, revisions and consent pins' }));

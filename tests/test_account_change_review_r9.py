@@ -108,6 +108,39 @@ class ClientRouteGuardR9Tests(unittest.TestCase):
                         client.request('POST', path, {'preview': preview})
                     connection.assert_not_called()
 
+    def test_grammar_boundaries_and_encoded_queries_keep_canonical_requests(self):
+        client = http_client.Client('http://127.0.0.1:8080')
+        valid = (
+            '/v1/accounts/' + 'a' * 128 + '/reset/redeem',
+            '/v1/accounts/usr_123/password?q=a%2Fb',
+        )
+        for path in valid:
+            with self.subTest(valid_path=path):
+                connection = mock.Mock()
+                connection.getresponse.return_value.status = 200
+                connection.getresponse.return_value.read.return_value = b'{}'
+                connection.getresponse.return_value.getheaders.return_value = []
+                with mock.patch.object(client, '_connection', return_value=connection):
+                    client.request('POST', path, {'preview': True, 'other': 'kept'})
+                method, sent_path = connection.request.call_args.args[:2]
+                base, separator, query = path.partition('?')
+                self.assertEqual('POST', method)
+                self.assertEqual(base + '/preview' + separator + query, sent_path)
+                self.assertEqual({'other': 'kept'},
+                                 json.loads(connection.request.call_args.kwargs['body']))
+        invalid = (
+            '/v1/accounts/bad id/reset/redeem',
+            '/v1/accounts/-bad/reset/redeem',
+            '/v1/accounts/' + 'a' * 129 + '/reset/redeem',
+        )
+        for path in invalid:
+            for preview in (True, False):
+                with self.subTest(invalid_path=path, preview=preview), \
+                        mock.patch.object(client, '_connection') as connection:
+                    with self.assertRaisesRegex(ValueError, 'canonical'):
+                        client.request('POST', path, {'preview': preview})
+                    connection.assert_not_called()
+
     def test_account_change_helpers_refuse_only_path_changing_ids_before_sending(self):
         client = http_client.Client('http://127.0.0.1:8080')
         hostile = ['usr/1', 'usr\\1', 'usr%2F1', 'usr%2f1', 'x%2F..%2Fusr_123', '.', '..']
@@ -159,6 +192,9 @@ class AccountChangeReviewR9NodeTests(unittest.TestCase):
     def test_saved_policy_survives_a_later_failed_read(self):
         self._run('policy-save-then-read-failure')
 
+    def test_all_failed_policy_reads_show_error_then_retry_draws_editor(self):
+        self._run('policy-all-reads-fail-then-retry')
+
     def test_policy_change_during_disable_preview_drops_consent(self):
         self._run('disable-preview-policy-change')
 
@@ -170,6 +206,9 @@ class AccountChangeReviewR9NodeTests(unittest.TestCase):
 
     def test_row_read_policy_change_during_confirmation_asks_again_visibly(self):
         self._run('disable-confirm-row-policy-change')
+
+    def test_invalid_preview_after_policy_change_shows_not_disabled_banner(self):
+        self._run('disable-invalid-preview-after-policy-change')
 
     def test_same_policy_row_read_during_preview_keeps_confirmation_valid(self):
         self._run('disable-preview-same-policy-row-read')
