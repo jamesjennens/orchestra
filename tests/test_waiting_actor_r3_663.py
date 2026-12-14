@@ -214,6 +214,7 @@ class FlipOrderPins(TempRoot):
             with self.assertRaises(OSError):
                 admin.waiting_actor_writes_command(self.root, 'ops-1', 'on')
         self.assertFalse(admin.waiting_on_actor_writes(self.root))
+        self.assertTrue((self.root / admin.WAITING_ACTOR_AUDIT).is_file(), 'the audit does not record the attempt')
         audit = json.loads((self.root / admin.WAITING_ACTOR_AUDIT).read_text(encoding='utf-8'))
         self.assertTrue(audit['entries'][-1]['waiting_on_actor_writes'])
         result, _ = admin.waiting_actor_writes_command(self.root, 'ops-1', 'on')
