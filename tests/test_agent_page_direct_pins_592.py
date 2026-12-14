@@ -158,7 +158,34 @@ class DirectPins(attention.EndpointAttentionTests):
                 import endpoint
                 with patch.object(endpoint, 'execute', side_effect=over_rows):
                     direct_snapshot, _kept = self.backend._direct_snapshot(self.project, [])
-                self.assertEqual(worked, direct_snapshot)
+                # (a) the same light projection applied to the work-path rows equals the direct light snapshot,
+                # field by field (kittrial-5bb.596 r3 F2).
+                self.assertEqual([http_service.agent_page_light_item(item) for item in worked['items']],
+                                 direct_snapshot['items'])
+        # (b) for every agent in the fixture, _agent_attention and the page item the route builds are the
+        # same from the direct light snapshot as from the work-path rows.
+        worked_full = self.snapshot()
+        direct_light = dict(worked_full,
+                            items=[http_service.agent_page_light_item(item) for item in worked_full['items']])
+        with patch.object(self.backend, 'agent_page_direct', create=True, return_value={}):
+            worked_page = self.page()
+        with patch.object(self.backend, 'agent_page_direct', create=True,
+                          side_effect=lambda pids, **kw: {pid: direct_light for pid in pids}):
+            direct_page = self.page()
+        self.assertEqual(200, worked_page.status, worked_page.data)
+        self.assertEqual(200, direct_page.status, direct_page.data)
+
+        def cards(data):
+            out = {}
+            for item in data['items']:
+                card = dict(item)
+                attention = dict(card.get('attention') or {})
+                attention.pop('computed_at', None)
+                card['attention'] = attention
+                out[card['id']] = card
+            return out
+        self.assertTrue(cards(worked_page.data))
+        self.assertEqual(cards(worked_page.data), cards(direct_page.data))
 
     def test_a_batch_without_the_rows_tag_falls_back_and_leaves_the_index(self):
         # r6, Neon MUST-2 (PM e): an answer with the clock and a matching guard but no '<pid>/rows' gave an empty page
@@ -251,7 +278,8 @@ class DirectPins(attention.EndpointAttentionTests):
         moved = dict(guard, cn=3)
         answer = {'_/clock': [{'t': '2026-12-04 17:00:00.000000'}],
                   '%s/guard' % self.project: [dict(guard)], '%s/rows' % self.project: [],
-                  '%s/guard' % beta: [moved], '%s/rows' % beta: [], '%s/guard' % gamma: [dict(guard)]}
+                  '%s/guard' % beta: [moved], '%s/rows' % beta: [],
+                  '%s/guard' % gamma: [dict(guard)], '%s/rows' % gamma: []}
         answer.update({'%s/dirty' % pid: [{'n': 0}] for pid in (self.project, beta, gamma)})     # r10: committed
         batches = []
         prepared = {}
@@ -263,13 +291,16 @@ class DirectPins(attention.EndpointAttentionTests):
         self.assertEqual(1, len(batches))
         self.assertIsNotNone(got[self.project])
         self.assertIsNone(got[beta])
-        self.assertIsNone(got[gamma])
-        self.assertEqual({beta, gamma}, set(prepared))             # the project read directly needs no rebuild
+        # kittrial-5bb.596 r3 F2: gamma's index is ABSENT and its working set clean, so its rows are read in
+        # the same batch, it gets a direct snapshot and its index is built; beta's guard moved -> work path.
+        self.assertEqual(whole, got[gamma])
+        self.assertEqual({beta}, set(prepared))
         for pid in (beta, gamma):
             self.assertIn("'%s/guard'" % pid, batches[0])
-            self.assertEqual('2026-12-04 17:00:00.000000', prepared[pid][3])
+        self.assertEqual('2026-12-04 17:00:00.000000', prepared[beta][3])
         self.assertEqual([moved], prepared[beta][4])
-        self.assertNotIn("'%s/rows'" % gamma, batches[0])          # no index: its guard only, never its rows
+        self.assertIn("'%s/rows'" % gamma, batches[0])
+        self.assertIsNotNone(direct.read_index(paths[gamma][0]))
         # the page then prepares nothing more: no second batch
         with patch.object(self.backend, 'agent_page_prepare', create=True,
                           side_effect=AssertionError('no second dolt client on a page')), \
@@ -292,7 +323,8 @@ class DirectPins(attention.EndpointAttentionTests):
                         patch.object(self.backend, '_direct_snapshot', return_value=(whole, [])), \
                         patch.object(direct, 'run_batch', side_effect=lambda root, sql, **k: again):
                     self.backend.agent_page_direct([self.project, beta, gamma], prepared=prepared)
-                self.assertEqual({gamma}, set(prepared))
+                # gamma is still read directly (absent + clean), beta keeps the work path (dirty).
+                self.assertEqual(set(), set(prepared))
 
     def test_the_guard_only_preparation_skips_a_dirty_working_set(self):
         # r10 (GLM MUST-1): agent_page_prepare (for callers other than the page) applies the same rule.
