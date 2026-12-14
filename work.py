@@ -1093,11 +1093,12 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
     from reserved_comments import is_record_anchor
     from coordination import is_merge_slot
     from briefing import (checkpoint_state, newer_comment_by_other, assignee_comment_pending,
-                          checkpoint_snapshot, checkpoint_queue_fields, comment_author_allowed)
+                          checkpoint_snapshot, checkpoint_queue_fields, comment_author_allowed, snapshot_index)
     authority = comment_authority or (lambda author: comment_author_allowed(author, operators, owners))
     journal_name = journal.name if journal is not None else (project_id or '')
     dep_index = dependency_index(rows)
     task_rows = {row['id']: row for row in rows if isinstance(row, dict) and row.get('id')}
+    snap_index = snapshot_index(rows)
     page_size = WORK_WHOLE_MAX if a.whole else a.limit
     bound = bound if bound is not None else page_size
     items = []
@@ -1190,12 +1191,12 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
             open_items = None
             blocking_items = None
         full = None
-        if state != 'error' and row.get('status') != 'closed' and row.get('assignee'):
-            try:
-                full = checkpoint_snapshot(rows, row, checkpoint_data or checkpoint_state(row, normalize=False))
-                attention_snapshots[row['id']] = full
-            except (ValueError, TypeError, KeyError, StopIteration):
-                full = None
+        try:
+            full = checkpoint_snapshot(rows, row, checkpoint_data or checkpoint_state(row, normalize=False),
+                                       index=snap_index)
+            attention_snapshots[row['id']] = full
+        except (ValueError, TypeError, KeyError, StopIteration):
+            full = None
         comment_pending = (assignee_comment_pending(row, checkpoint_data, review.get('last_response'), full=full,
                                                     selection_cache=attention_selections, authority=authority,
                                                     comment_caller=None)
@@ -1246,7 +1247,8 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
         task = item['task']
         row = task_rows.get(task, {})
         fields = checkpoint_queue_fields(rows, row, checkpoint_states.get(task), provenance_writes=provenance_writes,
-                                         full=attention_snapshots.get(task), selection_cache=attention_selections)
+                                         full=attention_snapshots.get(task), selection_cache=attention_selections,
+                                         index=snap_index)
         item.update(fields)
     priority = {'changes-requested': 0, 'error': 1, 'awaiting-review': 2, 'legacy-review-ready': 2,
                 'awaiting-integration': 3, 'held': 3}
