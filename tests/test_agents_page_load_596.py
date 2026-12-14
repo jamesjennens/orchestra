@@ -302,15 +302,15 @@ class ProjectRouteCoverageTests(fixes.EndpointCase):
 @unittest.skipIf(realbd.BD is None or realbd.endpoint is None or not sys.platform.startswith('linux'),
                  'requires a real bd binary and the POSIX endpoint on Linux')
 class ColdPageDirectTests(unittest.TestCase):
-    """kittrial-5bb.596 r3 F2 / r4 M1 on a real bd/dolt deployment: P=10 projects all absent-index and cold.
+    """kittrial-5bb.596 r3 F2 / r4 M1 / r5 option A on a real bd/dolt deployment: P=10 projects, absent-index cold.
 
-    Plan tests 4-5 as COUNT gates per C4 (one direct batch, zero work processes, complete:true; no wall-clock
-    assertion), and the absent-vs-damaged index split the coordinator asked to pin. One project (pp) sits AT the
-    page bound's 1,000 rows, so the cold page stays complete:true and builds its index; a separate over-bound
-    project (big, 1,200 rows) pins complete:false and no partial index (r4 M1).
+    One project (pp) has 1,200 open rows, past the page bound's 1,000 rows: the page reports complete:false,
+    takes the work path for pp (one or more work processes) and writes NO index for pp, while the other nine
+    under-bound projects stay direct in the same batch and build their indexes. The complete:true one-batch
+    claim is on the nine under-bound projects (paged as their owner), and Cold1 owns the last 200 pp rows by
+    id (past the bound in the queue's task-id order): its card is unknown/truncated, never idle.
     """
     PROJECTS = 10
-    BIG_ROWS = 1000
     OVER_BOUND_ROWS = 1200
     SMALL_ROWS = 20
     AGENTS = 2
@@ -324,8 +324,8 @@ class ColdPageDirectTests(unittest.TestCase):
         cls._server = None
         try:
             cls.pids = ['pp'] + ['cold%02d' % i for i in range(1, cls.PROJECTS)]
-            cls.big = 'big'
-            for pid in cls.pids[1:] + [cls.big]:
+            cls.under_pids = cls.pids[1:]
+            for pid in cls.pids[1:]:
                 proj = cls.root / 'projects' / pid
                 proj.mkdir(parents=True)
                 init = [str(cls.root / 'bin' / 'bd'), 'init', '--server', '--external', '--server-host', '127.0.0.1',
@@ -335,14 +335,9 @@ class ColdPageDirectTests(unittest.TestCase):
                                       capture_output=True, text=True, timeout=300)
                 if done.returncode:
                     raise AssertionError('bd init %s failed: %s %s' % (pid, done.stdout[-300:], done.stderr[-300:]))
-            for pid in cls.pids + [cls.big]:
+            for pid in cls.pids:
                 proj = cls.root / 'projects' / pid
-                if pid == 'pp':
-                    count = cls.BIG_ROWS
-                elif pid == cls.big:
-                    count = cls.OVER_BOUND_ROWS
-                else:
-                    count = cls.SMALL_ROWS
+                count = cls.OVER_BOUND_ROWS if pid == 'pp' else cls.SMALL_ROWS
                 rows = ''.join(json.dumps({'title': 'task %d' % index, 'status': 'open', 'priority': 2,
                                            'issue_type': 'task', 'assignee': None,
                                            'created_at': '2026-11-01T00:00:00Z'}) + '\n'
@@ -352,7 +347,7 @@ class ColdPageDirectTests(unittest.TestCase):
                                       capture_output=True, text=True, timeout=600)
                 if done.returncode:
                     raise AssertionError('bd import %s failed: %s %s' % (pid, done.stdout[-300:], done.stderr[-300:]))
-            for pid in cls.pids + [cls.big]:
+            for pid in cls.pids:
                 sql = "USE `%s`; CALL DOLT_COMMIT('-Am', 'import');" % pid
                 done = subprocess.run([str(cls.root / 'bin' / 'dolt'), '--host', '127.0.0.1', '--port', str(cls.port),
                                        '--no-tls', '--user', 'root', 'sql', '--result-format', 'json'],
@@ -363,12 +358,20 @@ class ColdPageDirectTests(unittest.TestCase):
             store = http_auth.Store(cls.root / 'state.json')
             user = http_auth.Service.bootstrap_superuser(store, 'root-admin', 'root-admin-password')
             cls.service = http_auth.Service(store)
+            under_id = 'usr_under_admin'
             with store.lock:
                 state = cls.service.state
-                for pid in cls.pids + [cls.big]:
+                under = {'id': under_id, 'username': 'under-admin', 'display_name': 'under-admin',
+                         'password': http_auth.hash_password('under-admin-password'),
+                         'superuser': False, 'disabled': False, 'created_at': '2026-12-14T00:00:00Z'}
+                state['users'][under_id] = under
+                state['usernames']['under-admin'] = under_id
+                for pid in cls.pids:
                     state['projects'][pid] = {'id': pid, 'name': pid, 'created_by': user['id'],
                                               'created_at': '2026-12-14T00:00:00Z', 'archived': False}
                     state['memberships'][pid] = {user['id']: 'owner'}
+                    if pid in cls.under_pids:
+                        state['memberships'][pid][under_id] = 'owner'
                 store.save()
             cls.backend = http_service.EndpointBackend(sys.executable, str(KIT / 'endpoint.py'), str(cls.root),
                                                        service=cls.service)
@@ -383,12 +386,35 @@ class ColdPageDirectTests(unittest.TestCase):
             if status != 201:
                 raise AssertionError('login failed: %s %s' % (status, data))
             cls.token = data['session']['token']
+            cls.cold_agent_ids = []
             for index in range(cls.AGENTS):
                 status, _headers, made = cls.request('POST', '/v1/agents',
                                                      {'name': 'Cold%d' % index, 'working_directory': '/x',
                                                       'projects': cls.pids, 'claim_limit': 50}, token=cls.token)
                 if status != 201:
                     raise AssertionError('agent create failed: %s %s' % (status, made))
+                cls.cold_agent_ids.append(made['agent']['id'])
+            # The under-bound owner and its one agent: a page scoped to the nine projects under the bound.
+            status, _headers, made = cls.request('POST', '/v1/agents',
+                                                 {'name': 'Under0', 'working_directory': '/x',
+                                                  'owner': under_id, 'projects': cls.under_pids,
+                                                  'claim_limit': 50}, token=cls.token)
+            if status != 201:
+                raise AssertionError('under agent create failed: %s %s' % (status, made))
+            status, _headers, data = cls.request('POST', '/v1/sessions',
+                                                 {'username': 'under-admin', 'password': 'under-admin-password'})
+            if status != 201:
+                raise AssertionError('under login failed: %s %s' % (status, data))
+            cls.under_token = data['session']['token']
+            # Cold1 owns the last 200 pp rows by id: past the 1,000-row bound in the queue's task-id order.
+            sql = ("USE `pp`; UPDATE issues SET assignee = '%s' ORDER BY id DESC LIMIT 200; "
+                   "CALL DOLT_COMMIT('-Am', 'assign last 200 pp rows to Cold1');" % cls.cold_agent_ids[1])
+            done = subprocess.run([str(cls.root / 'bin' / 'dolt'), '--host', '127.0.0.1', '--port', str(cls.port),
+                                   '--no-tls', '--user', 'root', 'sql', '--result-format', 'json'],
+                                  input=sql, env=realbd.admin.environment(cls.root), cwd=str(cls.root),
+                                  capture_output=True, text=True, timeout=300)
+            if done.returncode:
+                raise AssertionError('assign pp rows failed: %s' % done.stderr[-300:])
         except BaseException:
             cls.tearDownClass()
             raise
@@ -421,10 +447,10 @@ class ColdPageDirectTests(unittest.TestCase):
             client.close()
 
     def setUp(self):
-        for pid in self.pids + [self.big]:
+        for pid in self.pids:
             (self.root / 'projects' / pid / direct.INDEX_NAME).unlink(missing_ok=True)
 
-    def measure(self, path):
+    def measure(self, path, token=None):
         calls = []
         batches = []
         real_run = self.backend._run
@@ -439,54 +465,80 @@ class ColdPageDirectTests(unittest.TestCase):
             return real_batch(root, sql, timeout=timeout)
         with patch.object(self.backend, '_run', side_effect=run), \
                 patch.object(direct, 'run_batch', side_effect=batch):
-            status, headers, data = self.request('GET', path, token=self.token)
+            status, headers, data = self.request('GET', path, token=token or self.token)
         work = [call for call in calls if call[0] == 'work']
         return status, headers, data, work, batches
 
-    def test_cold_page_one_direct_batch_for_p_projects(self):
+    def test_cold_page_over_bound_keeps_work_path_banner_and_no_partial_index(self):
+        # r5 M1 option A: pp has 1,200 open rows (past the 1,000 bound): complete:false, pp takes the
+        # work path (>=1 work process) and gets no index, while the nine under-bound projects stay
+        # direct in the SAME one batch. Cold1's own last 200 pp rows pass the bound: its card is
+        # truncated/unknown, never idle (GLM lost-agent case).
         status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
         self.assertEqual(200, status, data)
-        self.assertIs(True, data['complete'], data.get('complete'))
-        self.assertEqual(2, len(data['items']))
-        self.assertEqual([], work)
+        self.assertIs(False, data['complete'], data.get('complete'))
+        self.assertEqual(3, len(data['items']))
+        self.assertTrue([c for c in work if c[1] == 'pp'], work)
+        self.assertEqual([], [c for c in work if c[1] != 'pp'], work)
         self.assertEqual(1, len(batches), len(batches))
-        for pid in self.pids:
+        self.assertIsNone(direct.read_index(self.root / 'projects' / 'pp'))
+        self.assertFalse((self.root / 'projects' / 'pp' / direct.INDEX_NAME).exists(),
+                         'a truncated read must not write an index for pp')
+        for pid in self.under_pids:
             self.assertIsNotNone(direct.read_index(self.root / 'projects' / pid), pid)
+        cards = {item['id']: item for item in data['items']}
+        lost = cards[self.cold_agent_ids[1]]['attention']
+        self.assertNotEqual('idle', lost['state'], lost)
+        self.assertIs(True, lost['snapshot_truncated'], lost)
+        self.assertIs(True, lost['own_tasks_truncated'], lost)
         self.assertIn('work;dur=', headers.get('Server-Timing') or headers.get('server-timing') or '')
 
-    def test_project_route_cold_uses_one_direct_batch_and_no_work(self):
-        status, headers, data, work, batches = self.measure('/v1/projects/%s/agents' % self.pids[0])
+    def test_cold_page_under_bound_one_direct_batch_complete_true(self):
+        # The complete:true one-batch claim: the nine under-bound projects on their owner's page.
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100', token=self.under_token)
         self.assertEqual(200, status, data)
-        self.assertEqual(2, data['total'])
+        self.assertIs(True, data['complete'], data.get('complete'))
+        self.assertEqual(1, len(data['items']))
         self.assertEqual([], work)
         self.assertEqual(1, len(batches), len(batches))
-        self.assertIsNotNone(direct.read_index(self.root / 'projects' / self.pids[0]))
+        for pid in self.under_pids:
+            self.assertIsNotNone(direct.read_index(self.root / 'projects' / pid), pid)
+
+    def test_project_route_cold_uses_one_direct_batch_and_no_work(self):
+        target = self.under_pids[0]
+        status, headers, data, work, batches = self.measure('/v1/projects/%s/agents' % target,
+                                                            token=self.under_token)
+        self.assertEqual(200, status, data)
+        self.assertEqual(3, data['total'])
+        self.assertEqual([], work)
+        self.assertEqual(1, len(batches), len(batches))
+        self.assertIsNotNone(direct.read_index(self.root / 'projects' / target))
         timing = headers.get('Server-Timing') or headers.get('server-timing') or ''
         for phase in ('claiming;dur=', 'work;dur=', 'own;dur='):
             self.assertIn(phase, timing, timing)
 
     def test_warm_page_one_direct_batch_and_no_work(self):
-        self.measure('/v1/agents?limit=100')
-        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        self.measure('/v1/agents?limit=100', token=self.under_token)
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100', token=self.under_token)
         self.assertEqual(200, status, data)
         self.assertIs(True, data['complete'], data.get('complete'))
         self.assertEqual([], work)
         self.assertEqual(1, len(batches), len(batches))
-        for pid in self.pids:
+        for pid in self.under_pids:
             self.assertIsNotNone(direct.read_index(self.root / 'projects' / pid), pid)
 
     def test_absent_index_reads_direct_but_damaged_index_falls_back_visibly(self):
         # Absent index on a clean project: direct read, one batch, no work (this is the cold state).
-        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100', token=self.under_token)
         self.assertEqual(200, status, data)
         self.assertIs(True, data['complete'], data.get('complete'))
         self.assertEqual([], work)
         self.assertEqual(1, len(batches))
         # Delete one index -> absent again: still direct, complete true, no work.
-        victim = self.pids[-1]
+        victim = self.under_pids[-1]
         victim_path = self.root / 'projects' / victim / direct.INDEX_NAME
         victim_path.unlink()
-        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100', token=self.under_token)
         self.assertEqual(200, status, data)
         self.assertIs(True, data['complete'], data.get('complete'))
         self.assertEqual([], work)
@@ -494,23 +546,23 @@ class ColdPageDirectTests(unittest.TestCase):
         self.assertIsNotNone(direct.read_index(self.root / 'projects' / victim))
         # A DAMAGED index is not absent: visible work-path fallback (complete false, work process), as .592.
         victim_path.write_text('{damaged', encoding='utf-8')
-        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100', token=self.under_token)
         self.assertEqual(200, status, data)
         self.assertIs(False, data['complete'], data.get('complete'))
         self.assertTrue(work, work)
         self.assertEqual(1, len(batches), len(batches))
 
     def test_over_bound_reads_incompletely_and_writes_no_partial_index(self):
-        # r4 M1: a project past the page bound is read truthfully as incomplete and its index is NOT
-        # written from the truncated page (a complete:true truncation would poison closed_open).
-        big_path = self.root / 'projects' / self.big / direct.INDEX_NAME
-        self.assertIsNone(direct.read_index(self.root / 'projects' / self.big))
-        got = self.backend.agent_page_direct([self.big])
-        snapshot = got.get(self.big)
+        # r4 M1 / r5 option A: a project past the page bound is read truthfully as incomplete and its
+        # index is NOT written from the truncated page (a complete:true truncation would poison closed_open).
+        pp_path = self.root / 'projects' / 'pp' / direct.INDEX_NAME
+        self.assertIsNone(direct.read_index(self.root / 'projects' / 'pp'))
+        got = self.backend.agent_page_direct(['pp'])
+        snapshot = got.get('pp')
         self.assertIsNotNone(snapshot)
         self.assertIs(False, snapshot.get('complete'), snapshot.get('complete'))
-        self.assertIsNone(direct.read_index(self.root / 'projects' / self.big))
-        self.assertFalse(big_path.exists(), 'a truncated read must not write an index')
+        self.assertIsNone(direct.read_index(self.root / 'projects' / 'pp'))
+        self.assertFalse(pp_path.exists(), 'a truncated read must not write an index')
 
 
 if __name__ == '__main__':
