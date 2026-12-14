@@ -15094,10 +15094,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             memo = getattr(self, '_request_reads', None)
             if memo is None:
                 memo = self._request_reads = {}
+            incomplete = []
             for pid, snapshot in direct_reads.items():
                 if pid in authorized and snapshot is not None:
-                    memo[('queue', pid)] = self._independent_queue(snapshot, pid)
-            self._agents_page_fallback = [pid for pid in authorized if direct_reads.get(pid) is None]
+                    # kittrial-5bb.596 r5 M1 (GLM MUST-1 option A): an incomplete direct snapshot
+                    # (stopped at the page bound) is NOT used as the project's queue; the project
+                    # keeps base's work path and the banner, while other projects stay direct in
+                    # the same batch.
+                    if isinstance(snapshot, dict) and snapshot.get('complete') is True:
+                        memo[('queue', pid)] = self._independent_queue(snapshot, pid)
+                    else:
+                        incomplete.append(pid)
+            self._agents_page_fallback = [pid for pid in authorized
+                                          if direct_reads.get(pid) is None or pid in incomplete]
         loaded = {}
         for project_id in projects:
             if project_id not in authorized:
