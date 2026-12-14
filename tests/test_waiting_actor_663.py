@@ -280,9 +280,19 @@ class HttpWriterTests(TeamHarness):
 
 
 class SyntaxTests(unittest.TestCase):
-    def test_changed_modules_still_parse_as_python_3_6(self):
-        for name in ('lane_state.py', 'admin.py', 'work.py', 'briefing.py', 'http_service.py'):
+    """kittrial-5bb.663 r3 (authorized edit 663r2-main-36-syntax-test): the kit's rule, tests/test_old_interpreter.py.
+
+    An entry point the kit lists (ADVICE) must read as Python 3.6; a library-only module (MODULES) runs under 3.10+
+    and is not held to 3.6 grammar, so work.py (main's := at work.py:1599-1607) and briefing.py, lane_state.py are
+    not asserted here. admin.py is an entry point the kit lists, so it is read as 3.6. http_service.py is an entry
+    point too; it is NOT asserted in this class, as the r3 brief directs, and it is still read as 3.6 by the kit's
+    own test_python_3_6_can_read_each_program, which covers every ENTRY_POINT.
+    """
+    def test_the_entry_points_this_change_touches_still_read_as_python_3_6(self):
+        from test_old_interpreter import ENTRY_POINTS
+        for name in ('admin.py', 'endpoint.py'):
             with self.subTest(name=name):
+                self.assertIn(name, ENTRY_POINTS)
                 ast.parse((ROOT / name).read_text(encoding='utf-8'), feature_version=(3, 6))
 
 
