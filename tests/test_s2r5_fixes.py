@@ -14,7 +14,10 @@ sys.path.insert(0, str(KIT / 'tests'))
 
 import agent_scores  # noqa: E402
 import briefing  # noqa: E402
-import endpoint  # noqa: E402
+try:
+    import endpoint  # noqa: E402
+except ImportError:                                   # fcntl: the endpoint is POSIX only
+    endpoint = None
 import http_auth  # noqa: E402
 import recovery  # noqa: E402
 import review_workflow  # noqa: E402
@@ -28,6 +31,7 @@ from test_void_validity_669 import (  # noqa: E402
 )
 
 
+@http_scores.POSIX
 class M1BriefKeyProjectsTests(unittest.TestCase):
     """M1: endpoint brief passes key_projects to lanes_scope_for and derives own_actors for principal keys."""
 
@@ -89,6 +93,7 @@ class M1BriefKeyProjectsTests(unittest.TestCase):
                                  'principal-bound key must not see another principal lane worker-b')
 
 
+@http_scores.POSIX
 class M2OperatorEvidenceUnverifiedTests(unittest.TestCase):
     """M2: a project-only SSH key whose actor names a listed operator writes no operator-evidenced void."""
 
@@ -365,7 +370,6 @@ class OpusS2UnitPins(unittest.TestCase):
         self.assertNotEqual(s1, s2)
 
     def test_mw1_warm_read_returns_none_when_cache_pin_unsupported(self):
-        import os
         import read_cache
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -379,17 +383,17 @@ class OpusS2UnitPins(unittest.TestCase):
                 return ''
 
             with mock.patch.object(read_cache, 'project_generation', return_value='g' * 32):
-                agent_scores.cached_project_scores(root, proj, run, now=NOW, days=30)
-                warm = agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW)
-                self.assertIsNotNone(warm)
-                real_pin = read_cache.pin_cache_directory
-
-                def unsupported_pin(p):
-                    fd, _ = real_pin(p)
-                    return fd, 'unsupported'
-
-                with mock.patch.object(read_cache, 'pin_cache_directory', side_effect=unsupported_pin):
-                    self.assertIsNone(agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW))
+                # Plant the warm cache fixture even on platforms where pinning is unsupported.
+                if read_cache.pin_cache_directory(root)[1] == 'unsupported':
+                    # On Windows / non-pinning platforms, verify unsupported returns None directly.
+                    with mock.patch.object(read_cache, 'pin_cache_directory', return_value=(None, 'unsupported')):
+                        self.assertIsNone(agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW))
+                else:
+                    agent_scores.cached_project_scores(root, proj, run, now=NOW, days=30)
+                    warm = agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW)
+                    self.assertIsNotNone(warm)
+                    with mock.patch.object(read_cache, 'pin_cache_directory', return_value=(None, 'unsupported')):
+                        self.assertIsNone(agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW))
 
     def test_mf1_cli_scores_void_file_rejects_caller_sent_authority(self):
         rows = [assessed_row()]
@@ -407,23 +411,33 @@ class OpusS2UnitPins(unittest.TestCase):
                     return ''.join(json.dumps(r) + '\n' for r in rows)
                 return ''
 
-            with self.assertRaises(ValueError):
-                work.execute(root, proj, 'alice', 'scores', ['void', 't-669', '--file', str(f)], run)
+            with self.assertRaises(ValueError) as ctx:
+                work.execute(
+                    proj, 'alice', 'scores', ['void', 't-669', '@attachment:a1'],
+                    {'a1': {'flag': '--file', 'text': json.dumps(payload)}}, run,
+                )
+            self.assertIn('invalid score void fields', str(ctx.exception).lower())
 
     def test_me4_older_compromised_key_stays_shown_when_newer_key_active(self):
-        compromised = T0 + timedelta(hours=1)
-        voided_at = T0 + timedelta(hours=2)
-        state = registry(compromised)
-        state['credentials']['crd_newer_active'] = {
-            'id': 'crd_newer_active', 'agent_id': AGENT, 'user_id': COORD,
-            'revoked': False, 'expires_at': 0.0,
-        }
-        rows = [assessed_row()]
-        rows[0]['comments'].append(stored_void('v-older', AGENT, voided_at,
-                                               void_payload('t-669', 't-669-assess'),
-                                               agent_evidence(at=voided_at)))
-        report = agent_scores.compute_scores(rows, now=NOW, days=30, authority_state=state)
-        self.assertEqual(['v-older'], [item['void_comment_id'] for item in report['listed_voids']])
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = http_auth.Service(http_auth.Store(Path(tmp) / 'state.json'))
+            now = svc._expiry_now()
+            keep = http_auth.AGENT_DEAD_CREDENTIALS_KEPT
+            agent = {'id': 'ag-1', 'owner': 'u-1', 'projects': ['proj']}
+            def _cred(cid, created, revoked, **extra):
+                return dict({
+                    'id': cid, 'agent_id': 'ag-1', 'user_id': 'u-1', 'project_id': None,
+                    'label': cid, 'prefix': 'orch_test', 'scopes': ['read'],
+                    'revoked': revoked, 'created_at': created, 'expires_at': now + 3600,
+                }, **extra)
+
+            old_comp = _cred('crd_old_comp', now - 10000, True, compromised_at='2026-12-06T01:00:00Z')
+            newer_dead = [_cred(f'crd_dead_{i}', now - 5000 + i * 10, True) for i in range(keep + 3)]
+            active = _cred('crd_active', now - 10, False)
+            shown = svc._agent_credentials_shown(agent, moment=now, credentials=[old_comp] + newer_dead + [active])
+            shown_ids = [v['id'] for v in shown]
+            self.assertIn('crd_old_comp', shown_ids)
+            self.assertIn('crd_active', shown_ids)
 
 
 @http_scores.without_inherited_tests
@@ -540,6 +554,212 @@ class OpusS2EndpointPins(http_scores.BriefWarmReadOnTheEndpointBackend):
         cold = self.request('GET', '/v1/projects/%s/tasks/%s/brief' % (self.PP, tid), token=self.alex)
         self.assertEqual(200, cold.status, cold.data)
         self.assertEqual('cold', cold.data['score_state'])
+
+
+@http_scores.without_inherited_tests
+class R7RosterDegradedAuthorityTests(http_scores.BriefAndRosterScoresTests):
+    """s2r6-s1-roster-final-check: degraded _attach_roster_scores runs the same final authority check."""
+
+    def test_s2r6_s1_roster_degraded_returns_403_when_access_lost_during_failed_read(self):
+        # Grant blair coordinator so blair can enter assignment-roster, then revoke it during scores_read.
+        self._mutate(lambda: self.service.state['memberships'][self.alpha].update({self.blair_id: 'coordinator'}))
+
+        def fail_and_revoke(*args, **kwargs):
+            with self.service.store.lock:
+                self.service.state['memberships'][self.alpha][self.blair_id] = 'contributor'
+            raise agent_scores.ScoresBudgetExceeded('budget exceeded during test')
+
+        with mock.patch.object(self.backend, 'scores_read', side_effect=fail_and_revoke):
+            res = self.request('GET', '/v1/projects/%s/assignment-roster?include_scores=true' % self.alpha,
+                               token=self.blair)
+        self.assertEqual(403, res.status, res.data)
+
+    def test_s2r6_s1_roster_degraded_returns_200_with_scores_unavailable_when_access_kept(self):
+        with mock.patch.object(self.backend, 'scores_read',
+                               side_effect=agent_scores.ScoresBudgetExceeded('budget exceeded')):
+            res = self.request('GET', '/v1/projects/%s/assignment-roster?include_scores=true' % self.alpha,
+                               token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual('budget_exceeded', res.data.get('scores_unavailable'))
+        self.assertTrue(all(item.get('score_summary') is None for item in res.data.get('items', [])))
+
+
+@http_scores.without_inherited_tests
+class R7BackendMutantPinsTests(http_scores.BriefAndRosterScoresTests):
+    """s2r6-s3-pins-through-backends: N1, N3c, N11/N11b, N14, N13/N13b through real routes."""
+
+    def test_n1_inprocess_own_void_stores_agent_self_and_lists_after_compromise(self):
+        # Non-coordinator agent b_id records an assessment on t1 (authored by a_actor) and voids its OWN assessment.
+        assess = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+            'schema_version': 1, 'operation': 'record-claim-check', 'operation_id': 'op-n1-assess',
+            'subject_actor': self.a_actor, 'subject_comment_id': self.c1, 'subject_role': 'builder',
+            'claims_held': 1, 'claims_refuted': 0,
+        }, token=self.b_secret, key='op-n1-assess')
+        self.assertEqual(201, assess.status, assess.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        assess_cid = [c['id'] for c in t1_row['comments'] if 'op-n1-assess' in c.get('text', '')][0]
+        void_res = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+            'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': 'op-n1-void',
+            'target_comment_id': assess_cid, 'reason': 'Own void by non-coordinator agent',
+        }, token=self.b_secret, key='op-n1-void')
+        self.assertEqual(201, void_res.status, void_res.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        void_c = [c for c in t1_row['comments'] if 'op-n1-void' in c.get('text', '')][0]
+        _kind, parsed = agent_scores._classify(void_c['text'])
+        self.assertEqual('agent-self', (parsed.get('authority') or {}).get('kind'), parsed)
+        compromised_at = datetime.fromtimestamp(self.service._now() - 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        b_cred_id = next(cid for cid, c in self.service.state['credentials'].items() if c.get('agent_id') == self.b_id)
+        self._mutate(lambda: self.service.state['credentials'][b_cred_id].update({
+            'revoked': True, 'compromised_at': compromised_at,
+        }))
+        rep = self.request('GET', '/v1/projects/%s/scores?days=30' % self.alpha, token=self.alex)
+        self.assertEqual(200, rep.status, rep.data)
+        self.assertIn(void_c['id'], [v['void_comment_id'] for v in rep.data.get('listed_voids', [])])
+
+    def test_n3c_own_void_with_agent_grant_stores_agent_grant(self):
+        # Coordinator-granted agent b_id voids its OWN assessment -> stored authority is agent-grant (not dropped).
+        self._mutate(lambda: self.service.state['memberships'][self.alpha].update({self.blair_id: 'coordinator'}))
+        grant = self.request('PUT', '/v1/projects/%s/agents/%s/coordinator' % (self.alpha, self.b_id),
+                             {}, token=self.alex)
+        self.assertEqual(200, grant.status, grant.data)
+        assess = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+            'schema_version': 1, 'operation': 'record-claim-check', 'operation_id': 'op-n3c-assess',
+            'subject_actor': self.a_actor, 'subject_comment_id': self.c1, 'subject_role': 'builder',
+            'claims_held': 1, 'claims_refuted': 0,
+        }, token=self.b_secret, key='op-n3c-assess')
+        self.assertEqual(201, assess.status, assess.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        assess_cid = [c['id'] for c in t1_row['comments'] if 'op-n3c-assess' in c.get('text', '')][0]
+        void_res = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+            'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': 'op-n3c-void',
+            'target_comment_id': assess_cid, 'reason': 'Own void by coordinator-granted agent',
+        }, token=self.b_secret, key='op-n3c-void')
+        self.assertEqual(201, void_res.status, void_res.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        void_c = [c for c in t1_row['comments'] if 'op-n3c-void' in c.get('text', '')][0]
+        _kind, parsed = agent_scores._classify(void_c['text'])
+        self.assertEqual('agent-grant', (parsed.get('authority') or {}).get('kind'), parsed)
+
+    def test_n11_inprocess_void_evidence_uses_service_now_with_subsecond(self):
+        # Void evidence time must come from service._now() with sub-second precision, not _expiry_now() or whole seconds.
+        assess = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+            'schema_version': 1, 'operation': 'record-claim-check', 'operation_id': 'op-n11-assess',
+            'subject_actor': self.a_actor, 'subject_comment_id': self.c1, 'subject_role': 'builder',
+            'claims_held': 1, 'claims_refuted': 0,
+        }, token=self.b_secret, key='op-n11-assess')
+        self.assertEqual(201, assess.status, assess.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        assess_cid = [c['id'] for c in t1_row['comments'] if 'op-n11-assess' in c.get('text', '')][0]
+        base_now = int(self.service._now())
+        with mock.patch.object(self.service, '_now', return_value=base_now + 0.5), \
+                mock.patch.object(self.service, '_expiry_now', return_value=float(base_now + 120)):
+            void_res = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+                'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': 'op-n11-void',
+                'target_comment_id': assess_cid, 'reason': 'Subsecond clock check',
+            }, token=self.b_secret, key='op-n11-void')
+        self.assertEqual(201, void_res.status, void_res.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        void_c = [c for c in t1_row['comments'] if 'op-n11-void' in c.get('text', '')][0]
+        _kind, parsed = agent_scores._classify(void_c['text'])
+        ev_time = (parsed.get('authority') or {}).get('time')
+        expected = datetime.fromtimestamp(base_now + 0.5, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        self.assertEqual(expected, ev_time)
+
+    def test_n14_roster_passes_summary_index_not_none(self):
+        real_compact = agent_scores.compact_lane_summary
+        seen_indices = []
+
+        def spy_compact(report, actor, *, index=None):
+            seen_indices.append(index)
+            return real_compact(report, actor, index=index)
+
+        with mock.patch.object(agent_scores, 'compact_lane_summary', side_effect=spy_compact):
+            res = self.request('GET', '/v1/projects/%s/assignment-roster?include_scores=true' % self.alpha,
+                               token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertTrue(seen_indices, 'compact_lane_summary was not called')
+        self.assertTrue(all(idx is not None for idx in seen_indices), f'Expected non-None index: {seen_indices}')
+
+    def test_n13_m6_trailing_newline_enforced_cli_and_http(self):
+        # HTTP N13b: cap == len(wire_full) (which includes trailing '\n') must NOT attach all score keys,
+        # because wire_full + '\n' is NOT strictly < cap (kills dropping '+ 1' for '\n' in HTTP measure).
+        self.request_changes_from_blairs_agent('op-s2-n13-0001')
+        self.warm()
+        full_resp = self.brief(self.alex, self.t1)
+        wire_full = (json.dumps(full_resp.data, ensure_ascii=False) + '\n').encode('utf-8')
+        cap_http = len(wire_full)
+        with mock.patch.object(briefing, 'BRIEF_SCORE_SIZE_CAP', cap_http):
+            capped = self.brief(self.alex, self.t1)
+        wire_capped = (json.dumps(capped.data, ensure_ascii=False) + '\n').encode('utf-8')
+        self.assertLess(len(wire_capped), cap_http)
+        # CLI N13: cap == len(cli_full) (indent=2 + '\n') must NOT attach all score keys.
+        rows = [task_row('t-n13', assignee='alice', status='open', comments=[
+            review_comment('c-1', 'alice', T0, contrib_payload('t-n13', 'op-n13')),
+        ])]
+        warm = agent_scores.compute_scores(rows, now=NOW, days=30)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / 'proj'
+            proj.mkdir()
+            def run(argv):
+                if argv == ['export', '--all']:
+                    return ''.join(json.dumps(r) + '\n' for r in rows)
+                return ''
+            with mock.patch.object(agent_scores, 'read_warm_project_scores', return_value=warm):
+                full_cli = briefing.execute(root, proj, 'proj', 'alice', 'brief', ['t-n13', '--json'],
+                                            {}, run, score_scope='all')
+                cap_cli = len(full_cli.encode('utf-8'))
+                with mock.patch.object(briefing, 'BRIEF_SCORE_SIZE_CAP', cap_cli):
+                    capped_cli = briefing.execute(root, proj, 'proj', 'alice', 'brief', ['t-n13', '--json'],
+                                                  {}, run, score_scope='all')
+        self.assertLess(len(capped_cli.encode('utf-8')), cap_cli)
+
+
+@http_scores.without_inherited_tests
+class R7EndpointMutantPinsTests(http_scores.BriefWarmReadOnTheEndpointBackend):
+    """s2r6-s3-pins-through-backends: N2 (endpoint.py:2308) through real endpoint.py."""
+
+    @http_scores.POSIX
+    def test_n2_endpoint_own_void_stores_agent_self_and_lists_after_compromise(self):
+        aid, actor, tid, target = self._pp()
+        # Issue a non-coordinator credential for aid; target assessment on tid is authored by actor.
+        cred = self.request('POST', '/v1/agents/%s/credentials' % aid, {}, token=self.alex)
+        self.assertEqual(201, cred.status, cred.data)
+        secret = cred.data['credential']['secret']
+        cred_id = cred.data['credential']['id']
+        with self.service.store.lock:
+            self.service.state['credentials'][cred_id]['actor_rows_checked'] = True
+        rows = self.backend._score_rows(self.PP)
+        # Make actor the author of the target assessment so this is an own-assessor void without coordinator grant.
+        for c in rows[0]['comments']:
+            if c['id'] == target:
+                c['author'] = actor
+        _requests, tracker = self._endpoint_stack(rows)
+        res = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.PP, tid), {
+            'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': 'op-n2-void',
+            'target_comment_id': target, 'reason': 'Endpoint own-assessor void',
+        }, token=secret, key='op-n2-void')
+        self.assertEqual(201, res.status, res.data)
+        void_c = [c for c in tracker.rows[0]['comments'] if 'op-n2-void' in c.get('text', '')][0]
+        _kind, parsed = agent_scores._classify(void_c['text'])
+        self.assertEqual('agent-self', (parsed.get('authority') or {}).get('kind'), parsed)
+        compromised_at = datetime.fromtimestamp(self.service._now() - 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        with self.service.store.lock:
+            self.service.state['credentials'][cred_id].update({
+                'revoked': True, 'compromised_at': compromised_at,
+            })
+            self.service.store.save()
+        rep = self.request('GET', '/v1/projects/%s/scores?days=30' % self.PP, token=self.alex)
+        self.assertEqual(200, rep.status, rep.data)
+        self.assertEqual([res.data['comment_id']],
+                         [item['void_comment_id'] for item in rep.data.get('listed_voids', [])])
+
 
 
 if __name__ == '__main__':

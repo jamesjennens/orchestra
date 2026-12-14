@@ -4490,15 +4490,15 @@ three hold:
    read at most once per brief, and only for a caller who may see some lane; a project
    with no snapshot costs the brief one failed open, and one whose snapshot went stale
    with time alone costs one small file read;
-3. the score keys stay under the brief's 6000-byte ceiling, measured on the actual
-   serialized UTF-8 bytes returned on the wire. For `brief TASK` the compact brief stays
-   under 6000 bytes as both indented CLI JSON (`indent=2` plus trailing newline) and
-   rendered text: the score keys are the first thing dropped when adding one would reach
-   it. The HTTP brief is measured on its complete wire JSON envelope (including
-   `generated_at` and the trailing newline), since it has no rendered form and is not held
-   under the ceiling by itself (a checkpoint alone carries it past); there too the score
-   keys are the first thing dropped. In both, the order is the same: the reviewer's block,
-   then the assignee's, then `score_state`.
+3. the score keys are measured against the 6000-byte threshold on the actual serialized
+   UTF-8 bytes returned on the wire (`indent=2` plus trailing newline for CLI JSON,
+   rendered text for CLI text, and the complete wire JSON envelope including `generated_at`
+   and the trailing newline for the HTTP brief). The score keys are the first thing dropped
+   when adding one would reach 6000 bytes, in the order: the reviewer's block, then the
+   assignee's, then `score_state`. The brief envelope as a whole is NOT bounded at 6000
+   bytes: once all score fields are dropped, a score-free envelope can still exceed 6000
+   bytes (measured worst case 6618 bytes in the wire fixture; an overall envelope ceiling
+   is tracked as follow-up `kittrial-5bb.725`).
 
 With a warm snapshot the brief says `score_state: "warm"`; a warm snapshot with no row for
 the lane says the same and carries `assignee_score: null` (the lane has no scored activity
@@ -4557,8 +4557,11 @@ the fold honours on a host whose operators (`ORCHESTRA_OPERATORS`, or the deploy
 list) name its author; `reversed` then reads `true` and the assessment stands again. Under
 `scope: own` a caller's listing shows only the voids their own lanes made. Legacy evidence-free
 voids written before this model (Slice 2 / kittrial-5bb.669) continue to fold against live
-coordinator standing for backward compatibility; all new voids carry write-time authority
-evidence. Because void authority evidence is self-certifying at read time, the reserved
+coordinator standing for backward compatibility. New voids carry write-time authority evidence when
+written with an agent credential (`agent-self` for the assessor's own void, `agent-grant` for a
+void by standing) or by coordinator role/grant standing; a person's own void, a worker
+credential's own void, and a host operator's void store no write-time evidence. Because void
+authority evidence is self-certifying at read time, the reserved
 comment-prefix gate on raw comment writes is the trust boundary that prevents unverified
 callers from planting forged evidence.
 

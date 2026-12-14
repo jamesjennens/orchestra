@@ -15725,28 +15725,33 @@ class ApiHandler(BaseHTTPRequestHandler):
             return out
         read_scope, read_basis, _role = self._lanes_scope(principal, pid)
         own_actors = self.service.agent_own_actors(principal, pid) if read_scope == 'own' else None
+        degraded = None
         try:
             report = self.backend.scores_read(
                 pid, principal, self._scores_args(30, 100, 0), self._lanes_actor(principal),
                 read_scope, own_actors=own_actors, full=True)
         except (agent_scores.ScoresBudgetExceeded, HttpError) as exc:
-            out['items'] = [dict(item, score_summary=None) for item in items]
-            out['scores_unavailable'] = (
+            report = None
+            degraded = (
                 'budget_exceeded' if isinstance(exc, agent_scores.ScoresBudgetExceeded)
                 else 'read_failed')
-            return out
         operator_now = (self._lanes_scope(principal, pid, fresh=True, host_only=True)
                         if read_basis == 'operator' else None)
         with self.service.store.lock:
             moment_after = self.service._expiry_now()
             self.service._refresh_authority(principal, moment=moment_after)
             self.service._check_authority_locked(principal, pid, CAP_COORDINATE, moment=moment_after)
-            scope, _basis, _role = operator_now or self._service_lanes_scope(principal, pid, moment=moment_after)
-            if read_scope == 'own' and scope == 'all':
-                # Read under 'own': the answer cannot be wider than the read.
-                scope = 'own'
-            if scope == 'own':
-                report = agent_scores.rescope_report_own(report, self._own_actors_locked(principal, pid))
+            if degraded is None:
+                scope, _basis, _role = operator_now or self._service_lanes_scope(principal, pid, moment=moment_after)
+                if read_scope == 'own' and scope == 'all':
+                    # Read under 'own': the answer cannot be wider than the read.
+                    scope = 'own'
+                if scope == 'own':
+                    report = agent_scores.rescope_report_own(report, self._own_actors_locked(principal, pid))
+        if degraded is not None:
+            out['items'] = [dict(item, score_summary=None) for item in items]
+            out['scores_unavailable'] = degraded
+            return out
         summary_index = agent_scores.index_lane_summaries(report)
         out['items'] = [dict(item, score_summary=agent_scores.compact_lane_summary(report, item.get('actor'),
                                                                                     index=summary_index))

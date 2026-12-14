@@ -661,7 +661,8 @@ def execute_void(rows, task, actor, payload, run, coordinators=None, authority=N
     (:func:`void_authority`), exact and naming ``actor`` as its holder, and it is stored with the
     record so the fold never asks the live authority again; a void by standing that cannot name
     its standing is refused and nothing is written, an exact retry included. The assessor's own
-    void needs none and stores none. An exact retry reconciles like :func:`execute_assessment`:
+    void needs no standing evidence, but when ``authority`` is supplied with kind ``agent-self``
+    it is stored so compromise listing can surface the agent credential. An exact retry reconciles like :func:`execute_assessment`:
     the same operation id, the same actor and the same CALLER'S payload, the stored evidence
     aside, so a retry under a later clock reconciles to the first record.
     """
@@ -1472,10 +1473,11 @@ def _score_nudges(fold):
 
 
 def _collect_void_evidence(fold, task, walked):
-    """Keep every void written by an agent's grant whose evidence names its author, with the task it
-    stands on and whether an operator reversed it: what the compromise listing reads once the fold
-    is done (kittrial-5bb.669). A void by a role or an operator has no credential to be compromised,
-    and a record whose evidence counts for nothing is listed by nobody."""
+    """Keep every void written by an agent credential (``agent-grant`` or ``agent-self``) whose
+    evidence names its author, with the task it stands on and whether an operator reversed it: what
+    the compromise listing reads once the fold is done (kittrial-5bb.669). A void by a role or an
+    operator has no credential to be compromised, and a record whose evidence counts for nothing is
+    listed by nobody."""
     for voids in walked['voids'].values():
         for void in voids:
             payload = void['p']
@@ -1512,11 +1514,11 @@ def _listed_voids(fold):
     (kittrial-5bb.669).
 
     The decision's one exception: a credential revoked AS COMPROMISED states the time, and a void
-    whose evidence stands through that credential, made at or after it, is listed. The listing
+    whose evidence stands through that credential, made strictly after it, is listed. The listing
     moves no score - the void still stands, and is reversed only by a recorded operator un-void
     (``reversed``) - and under ``scope='own'`` only the void maker's own lane sees its voids. The
     time compared is the evidence's own, the moment the kit judged the standing and wrote the void;
-    a void made at the very moment of the compromise counts as after it. Deterministic order:
+    a void made at or before the moment of the compromise is not listed. Deterministic order:
     by task, assessment and void record.
     """
     compromises = _compromise_times(fold.authority_state)

@@ -7650,7 +7650,7 @@ class Service:
         ``compromised_at`` (kittrial-5bb.669): the revoke states that the key was COMPROMISED, and when. It must
         read as an ISO-8601 moment that is not in the future, else 400 and nothing changes. The time is kept on the
         credential record (``compromised_at``, shown by :meth:`credential_view`, named on the revocation's audit
-        event) and is what the scores fold lists voids by: the voids made with the key at or after it are listed for
+        event) and is what the scores fold lists voids by: the voids made with the key strictly after it are listed for
         review, and no score moves. It is stated ONCE: the same moment again is the retry of a revoke (nothing is
         audited twice), another moment is a conflict (409), and a key already revoked plain takes the statement on
         its record without a second revocation. The record of a compromised credential is never pruned
