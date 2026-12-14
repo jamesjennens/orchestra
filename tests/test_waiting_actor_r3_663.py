@@ -276,7 +276,7 @@ class StatusTests(TempRoot):
         config(self.root, ['ops-1'], False)
         self.audit_text('{broken')
         _, warnings = admin.waiting_actor_writes_command(self.root, 'ops-1', 'status')
-        self.assertTrue(any('damaged' in w for w in warnings), warnings)
+        self.assertTrue(any('audit file' in w and 'no flip time is known' in w for w in warnings), warnings)
 
     def test_status_reports_an_interrupted_on_flip_while_the_switch_is_off(self):
         config(self.root, ['ops-1'], False)

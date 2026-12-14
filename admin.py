@@ -3973,7 +3973,9 @@ def _waiting_actor_audit_problems(document):
     """
     if not isinstance(document, dict):
         return ['the document is not an object']
-    if document.get('schema_version') != WAITING_ACTOR_AUDIT_SCHEMA:
+    # kittrial-5bb.663 r3 F4: an integer, as lane_state.py:381 requires; JSON true is not version 1.
+    if (type(document.get('schema_version')) is not int
+            or document.get('schema_version') != WAITING_ACTOR_AUDIT_SCHEMA):
         return ['schema_version is %r, not %d' % (document.get('schema_version'), WAITING_ACTOR_AUDIT_SCHEMA)]
     entries = document.get('entries')
     if not isinstance(entries, list):
@@ -3982,7 +3984,8 @@ def _waiting_actor_audit_problems(document):
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             return ['entry %d is not an object' % index]
-        if entry.get('schema_version') != WAITING_ACTOR_AUDIT_SCHEMA:
+        if (type(entry.get('schema_version')) is not int
+                or entry.get('schema_version') != WAITING_ACTOR_AUDIT_SCHEMA):
             return ['entry %d has no schema_version %d' % (index, WAITING_ACTOR_AUDIT_SCHEMA)]
         if not isinstance(entry.get('waiting_on_actor_writes'), bool):
             return ['entry %d does not record its switch value as true or false' % index]
@@ -4036,11 +4039,25 @@ def waiting_on_actor_flip_at(root, warnings=None):
     """
     if not waiting_on_actor_writes(root, warnings=warnings):
         return None
-    entries = _waiting_actor_audit(root, warnings=warnings)
+    return _flip_from_audit(True, _waiting_actor_audit(root, warnings=warnings), warnings)
+
+
+def _flip_from_audit(enabled, entries, warnings=None):
+    """The flip time, given the switch value the caller read ONCE and the audit entries (kittrial-5bb.663 r3 F5).
+
+    ``entries`` is ``None`` for an unusable audit (already warned about by ``_waiting_actor_audit``). While the
+    switch is OFF nothing is due, but an audit whose last entry is an ON flip is an interrupted flip, and says so.
+    """
     if entries is None:
         return None
     last = entries[-1] if entries else None
-    if last is None or last.get('waiting_on_actor_writes') is not True:
+    on_last = last is not None and last.get('waiting_on_actor_writes') is True
+    if not enabled:
+        if on_last and warnings is not None:
+            warnings.append('WARNING: the waiting-actor-writes switch is OFF but its audit disagrees with it (the last '
+                            'entry is an ON flip: an interrupted flip); a retry of on or off completes it')
+        return None
+    if not on_last:
         if warnings is not None:
             warnings.append('WARNING: the waiting-actor-writes switch is ON but its audit disagrees with it (the last '
                             'entry is not an ON flip, or there is none); no flip time is known, so the warning week '
@@ -4067,8 +4084,10 @@ def waiting_actor_writes_command(root, actor, action):
                          '(deployment.private.json operators); ' + actor + ' is not on it')
     if action == 'status':
         warnings = []
+        # kittrial-5bb.663 r3 F5: the switch is read once, and the audit is inspected whether it is ON or OFF, as
+        # review_writes_command does, so a damaged or interrupted-flip audit is shown before a flip.
         enabled = waiting_on_actor_writes(root, warnings=warnings)
-        flip = waiting_on_actor_flip_at(root, warnings=warnings)
+        flip = _flip_from_audit(enabled, _waiting_actor_audit(root, warnings=warnings), warnings)
         return {'waiting_on_actor_writes': enabled, 'flip_at': flip.isoformat() if flip else None,
                 'note': ACTOR_WRITE_OFF_NOTE}, warnings
     from datetime import datetime, timezone
@@ -4078,6 +4097,10 @@ def waiting_actor_writes_command(root, actor, action):
         enabled = action == 'on'
         warnings = []
         history = _waiting_actor_audit(root, warnings=warnings)
+        if history is None and not enabled and not previous:
+            # kittrial-5bb.663 r3 F6: 'off' when the switch is already OFF changes nothing, so a damaged audit is left
+            # where it is, as review_writes_command does; the damage is reported above.
+            return {'waiting_on_actor_writes': previous, 'changed': False}, warnings
         if history is None:
             # A damaged audit is kept aside under a name no earlier copy holds (the .N collision rule of
             # review_writes_damage), and the flip starts a fresh history (kittrial-5bb.663 r2 cx09).
