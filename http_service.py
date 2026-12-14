@@ -4129,6 +4129,34 @@ def own_queue_tasks(queue, actor=None):
     return {'tasks':tasks,'complete':bool(queue.get('complete'))}
 
 
+#: The fields the Agents page attention reads from a service queue item (kittrial-5bb.596 r3 F2). The
+#: direct read's light snapshot carries only these; the work path's full rows project to the same shape
+#: through :func:`agent_page_light_item`, one shared projection for the parity pin.
+AGENT_PAGE_LIGHT_ITEM_FIELDS = ('id', 'project_id', 'title', 'status', 'assignee', 'review_state',
+                                'contribution', 'open_requests', 'claimable', 'recommended_by', 'recommended',
+                                'contribution_author', 'pending_review_requests', 'assignment_notices')
+AGENT_PAGE_LIGHT_ATTENTION_FIELDS = (
+    'assignee_comment_pending', 'pending_change_requests', 'open_items', 'blocking_items',
+    'redelivered', 'open_review_items', 'open_review_items_total', 'checkpoint_at', 'newer_activity',
+    'newer_activity_marker', 'newer_activity_fields', 'wait_newer_activity_marker', 'lane_not_before',
+    'newer_activity_by_others', 'newer_activity_own', 'newer_activity_coverage',
+    'unresolved_directions', 'wake_summary')
+
+
+def agent_page_light_item(item):
+    """The light Agents-page view of one service queue item (kittrial-5bb.596 r3 F2).
+
+    The direct read already builds only this much; the work path's full rows are projected through this
+    SAME function in the parity test, so the two cannot drift apart field by field."""
+    if not isinstance(item, dict):
+        return item
+    light = {field: item.get(field) for field in AGENT_PAGE_LIGHT_ITEM_FIELDS}
+    attention = item.get('attention')
+    light['attention'] = ({field: attention.get(field) for field in AGENT_PAGE_LIGHT_ATTENTION_FIELDS}
+                          if isinstance(attention, dict) else attention)
+    return light
+
+
 class EndpointBackend:
     """Production seam: map authorized HTTP operations onto canonical ``endpoint.py``.
 
@@ -7293,22 +7321,27 @@ class EndpointBackend:
         def read(args):
             reply = endpoint.execute(Path(self.root), {'project': project_id, 'actor': self.actor_namespace + '/read',
                                                        'action': 'work', 'args': list(args)},
-                                     authority_config=config, rows=rows, authority_state=authority_state)
+                                     authority_config=config, rows=rows, authority_state=authority_state,
+                                     attention_bound=self.QUEUE_MAX_PAGES * MAX_PAGE)
             if not isinstance(reply, dict) or reply.get('returncode') != 0:
                 raise uncertain('The direct read was refused')
             return json.loads(reply.get('stdout') or 'null')
         snapshot = self._paged_queue(project_id, read, True)
-        kept = [item['id'] for item in snapshot['items']
+        items = [agent_page_light_item(item) for item in snapshot.get('items') or []]
+        light = dict(snapshot, items=items)
+        kept = [item['id'] for item in items
                 if item.get('status') == 'closed' and isinstance(item.get('id'), str)]
-        return snapshot, kept
+        return light, kept
 
     def agent_page_direct(self, project_ids, prepared=None):
-        """kittrial-5bb.592 r5-r7: the authorized projects' queues in ONE read-only dolt process (PM a-f, V1-V6, R1-R5).
+        """kittrial-5bb.592 r5-r7, .596 r3 F2: the authorized projects' queues in ONE read-only dolt process.
 
         {pid: snapshot or None}; None means that project takes the work path for this request. A project is read
         here only with a usable index (same database, same host fingerprints) and a guard that still matches; after a
-        COMPLETE read its index rolls forward to this batch's own moment. ``prepared``, when given, is filled with
-        what the work path needs to rebuild the index of each candidate that falls back, from the SAME batch (its
+        COMPLETE read its index rolls forward to this batch's own moment. A project with an ABSENT index whose working
+        set is clean is read in the SAME batch and its index is built from it, so a cold page costs ONE batch and no
+        work processes; a damaged index or a dirty working set keeps the work path. ``prepared``, when given, is filled
+        with what the work path needs to rebuild the index of each candidate that falls back, from the SAME batch (its
         clock and guard): a page never starts a second dolt client (r7, codexrev 9). Linux only.
         """
         import agent_page_direct as direct
@@ -7316,18 +7349,21 @@ class EndpointBackend:
         if not sys.platform.startswith('linux') or not direct.enabled(Path(self.root)):
             return results                      # r6/r7: Linux-only, and the deployment may turn it off
         candidates = self._direct_candidates(project_ids)
-        chosen, index, others = [], {}, []
+        chosen, cold, index, others = [], [], {}, []
         for pid, (path, database, fingerprint) in candidates.items():
             entry = direct.read_index(path)
             if direct.index_usable(entry, database, fingerprint):
                 chosen.append((pid, database))
                 index[pid] = entry
+            elif direct.index_absent(path):
+                cold.append((pid, database))
             else:
                 others.append((pid, database))
-        if not chosen and not others:
+        if not chosen and not cold and not others:
             return results
         try:
-            answer = direct.run_batch(Path(self.root), direct.build_batch(chosen, index, guard_only=others))
+            answer = direct.run_batch(Path(self.root), direct.build_batch(
+                chosen, index, guard_only=others, cold=cold))
             clock = direct.batch_clock(answer)
         except (direct.DirectReadFailed, KeyError, IndexError, TypeError, ValueError):
             return results
@@ -7341,19 +7377,39 @@ class EndpointBackend:
                     direct.working_set_clean(answer, pid):
                 path, database, fingerprint = candidates[pid]
                 prepared[pid] = (path, database, fingerprint, clock, guard)
+
+        def write_built(pid, guard, kept):
+            path, database, fingerprint = candidates[pid]
+            try:
+                direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
         for pid, _database in others:
             prepare(pid)
-        if not chosen:
-            return results
-        # The live authority document, parsed ONCE for every project's work read (not up to twice per project).
-        try:
-            import http_authority
-            authority_state = http_authority.read_state(self.authority_store)
-        except Exception:                       # noqa: BLE001 - each read then reads it itself, as the work path does
-            authority_state = None
-        if not isinstance(authority_state, dict):
-            authority_state = None
-        for pid, database in chosen:
+        authority_state = None
+        if chosen or cold:
+            try:
+                import http_authority
+                authority_state = http_authority.read_state(self.authority_store)
+            except Exception:                   # noqa: BLE001 - each read then reads it itself, as the work path does
+                authority_state = None
+            if not isinstance(authority_state, dict):
+                authority_state = None
+        # F2: an absent index on a clean working set reads directly from this same batch and builds its index.
+        for pid, _database in cold:
+            guard = answer.get('%s/guard' % pid)
+            if not direct.working_set_clean(answer, pid) or not (isinstance(guard, list) and len(guard) == 1):
+                continue
+            try:
+                snapshot, kept = self._direct_snapshot(pid, direct.export_rows(answer, pid), authority_state)
+            except Exception:                   # noqa: BLE001 - any failure: the work path for this project
+                prepare(pid)
+                continue
+            results[pid] = snapshot
+            if isinstance(snapshot, dict) and snapshot.get('complete') is True:
+                write_built(pid, guard, kept)
+        for pid, _database in chosen:
             guard = answer.get('%s/guard' % pid)
             if not direct.guard_matches(index[pid], guard):
                 prepare(pid)
@@ -7368,13 +7424,8 @@ class EndpointBackend:
                 # r7, codexrev 2: a partial read (the queue truncated at its bound) is shown as partial and never
                 # replaces the index: its kept ids are only a part.
                 continue
-            path, database, fingerprint = candidates[pid]
-            if not direct.index_needs_write(index[pid], kept, clock):
-                continue
-            try:
-                direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
+            if direct.index_needs_write(index[pid], kept, clock):
+                write_built(pid, guard, kept)
         return results
 
     def agent_page_prepare(self, project_ids):

@@ -1934,7 +1934,7 @@ def execute_jjbp_staging(root, request, *, wrapper, key_projects, key_principal)
 
 
 def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-            rows=None,authority_state=None,*,_jjbp_wrapper=None):
+            rows=None,authority_state=None,attention_bound=None,*,_jjbp_wrapper=None):
     key_project_refusal(request,key_projects)
     # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
     # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
@@ -1954,15 +1954,18 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
     import interface_lock
     try:
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
-                        rows=rows,authority_state=authority_state,jjbp_wrapper=_jjbp_wrapper)
+                        rows=rows,authority_state=authority_state,attention_bound=attention_bound,
+                        jjbp_wrapper=_jjbp_wrapper)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-             rows=None,authority_state=None,jjbp_wrapper=None):
+             rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None):
     # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
     if rows is not None and not (isinstance(request,dict) and request.get('action')=='work'):
+        raise ValueError('Rows are given only to the work read')
+    if attention_bound is not None and rows is None:
         raise ValueError('Rows are given only to the work read')
     if isinstance(request,dict) and request.get('action')=='delivery':
         from review_workflow import DELIVERY_SSH_ONLY_HTTP
@@ -2368,6 +2371,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 ci_gate=ci_gate,
                                 # Only the direct read passes rows: every other read's call is as it was.
                                 **({'rows':rows} if rows is not None else {}),
+                                **({'attention_bound':attention_bound} if attention_bound is not None else {}),
                                 **read_context)
             # A handoff request and a decline are recorded in the kit's handoff journal and move
             # nothing in bd, so the runner saw no write; they are writes all the same (review
