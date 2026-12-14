@@ -17,17 +17,19 @@ from test_briefing import rows  # noqa: E402
 class AttentionQueueJournalTests(unittest.TestCase):
     def test_a_malformed_journal_gives_the_same_state_and_claimable_on_both_paths(self):
         data = rows()
+        data[0].update(status='open', assignee=None)
         with tempfile.TemporaryDirectory() as temp:
             journal = Path(temp) / 'requests'
             journal.mkdir()
             (journal / 'corrupt.json').write_text('{not json', encoding='utf-8')
-            normal = work.queue(data, 'alice/session', ['--mine'], request_dir=journal)
-            light = work.queue(data, 'alice/session', ['--mine'], request_dir=journal, attention_bound=1000)
+            normal = work.queue(data, 'alice/session', [], request_dir=journal)
+            light = work.queue(data, 'alice/session', [], request_dir=journal, attention_bound=1000)
         normal_item = normal['items'][0]
         light_item = light['items'][0]
         self.assertEqual(('error', False, 'error', 'operator'),
                          (normal_item['review_state'], normal_item['claimable'],
                           normal_item['work_state'], normal_item['next_actor']))
+        self.assertIs(False, normal_item['claimable'])
         self.assertEqual(
             (normal_item['review_state'], normal_item['claimable']),
             (light_item['review_state'], light_item['claimable']))
