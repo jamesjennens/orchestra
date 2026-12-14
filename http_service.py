@@ -1585,7 +1585,8 @@ class InProcessBackend:
         from waits import _AuthorityResolver
         root = self.waiting_on_actor_root
         enabled = bool(root is not None and admin.waiting_on_actor_writes(root))
-        flip = admin.waiting_on_actor_flip_at(root) if enabled else None
+        flip_warnings = []
+        flip = admin.waiting_on_actor_flip_at(root, warnings=flip_warnings) if enabled else None
         if not isinstance(declared, dict):
             return declared, []
         reviewers, coordinators = [], []
@@ -1593,13 +1594,20 @@ class InProcessBackend:
             records = self.state.get('contributions', {}).get(task['id'], [])
             contributions = [r for r in records if r.get('kind') == 'contribution']
             current = contributions[-1]['id'] if contributions else None
-            reviewers = sorted({str(inv['reviewer']) for inv in self._attention_invitations(records, current)})
+            closed = task.get('status') == 'closed'
+            reviewers = sorted({str(inv['reviewer'])
+                                for inv in self._attention_invitations(records, current, closed=closed)})
+            # The lane board's coordinator set (kittrial-5bb.663 r2 cx01): the installation operators AND the
+            # membership snapshot, the same inputs the board passes to work.project_coordinators.
+            operators = admin.operators(root)
             coordinators = sorted(work.project_coordinators(
-                _AuthorityResolver(project_id, authority_state=self.service.state), self.service.state, project_id))
+                _AuthorityResolver(project_id, operators=operators, authority_state=self.service.state),
+                self.service.state, project_id))
         now = datetime.fromtimestamp(self.service._now(), timezone.utc)
-        return lane_state.apply_waiting_on_actor(
+        applied, warnings = lane_state.apply_waiting_on_actor(
             declared, {'coordinator': coordinators, 'reviewer': reviewers},
             enabled=enabled, flip_at=flip, now=now)
+        return applied, flip_warnings + warnings
 
     def _checkpoint_add(self, principal, project_id, payload):
         task = self._task(project_id, payload.get('task_id'))
@@ -3677,9 +3685,16 @@ class InProcessBackend:
         return dict(row, comments=comments), {'current': (saved[-1], anchor), 'history': []}
 
     @staticmethod
-    def _attention_invitations(records, contribution):
+    def _attention_invitations(records, contribution, closed=False):
+        """The open review invitations of one contribution, by the canonical rules (kittrial-5bb.663 r2 cx11).
+
+        A withdraw closes the contribution's requests (review_workflow: ``reviews.clear()`` on withdraw), and a
+        closed task has none (review_workflow: closure settles them). A new contribution has its own list.
+        """
         from review_workflow import author_key, settle_review_invitations
 
+        if closed:
+            return []
         invitations = {}
         for record in records:
             if record.get('contribution_id') != contribution:
@@ -3692,6 +3707,8 @@ class InProcessBackend:
                 invited = invitations.get(record.get('request'))
                 if invited and author_key(invited['reviewer']) == author_key(record.get('actor')):
                     del invitations[record['request']]
+            elif kind == 'withdraw':
+                invitations.clear()
             else:
                 settle_review_invitations(invitations, kind, contribution, record.get('actor'))
         return list(invitations.values())
@@ -22371,13 +22388,27 @@ def bootstrap_refusal_advice(error, password_min_length=DEFAULT_PASSWORD_MIN):
     return 'Run the command again with a name of 2 to 64 characters of letters, digits, . _ @ -.'
 
 
+def startup_root(args):
+    """The deployment root the backend reads its switches and operators from, or ``None`` (kittrial-5bb.663 r2 Q1).
+
+    ``--root`` is that root for the endpoint backend, and for the disposable in-process backend when it is
+    given. Without it the in-process backend keeps its defaults: the waiting_on_actor switch OFF and no
+    installation operators.
+    """
+    return getattr(args, 'root', None) or None
+
+
 def build_backend(service, args):
     """Select the canonical backend. ``endpoint`` is the documented Linux service."""
     if args.backend == 'endpoint':
         return EndpointBackend(args.endpoint_python, args.endpoint, args.root,
                                service=service, actor_namespace=args.actor_namespace,
                                timeout=args.endpoint_timeout, create_timeout=getattr(args, 'create_timeout', 900))
-    return InProcessBackend(service, getattr(args, 'actor_namespace', None))
+    backend = InProcessBackend(service, getattr(args, 'actor_namespace', None))
+    # The switch is supplied where the backend is built, as the endpoint backend is (kittrial-5bb.663 r2 m1).
+    root = startup_root(args)
+    backend.waiting_on_actor_root = None if root is None else Path(root)
+    return backend
 
 
 def settings_lines(service):
@@ -22624,7 +22655,7 @@ def main(argv=None):
         parser.error(str(error))
     service.LOGINS_PER_ADDRESS = args.logins_per_address
     backend = build_backend(service, args)
-    for line in operator_allowlist_warnings(args.root if args.backend == 'endpoint' else None):
+    for line in operator_allowlist_warnings(startup_root(args)):
         print(line, file=sys.stderr)
     try:
         httpd = create_server(service, backend, host=args.host, port=args.port,

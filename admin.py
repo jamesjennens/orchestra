@@ -3843,7 +3843,8 @@ def remove_private_write_leftovers(root):
         names=os.listdir(root)
     except OSError:
         return removed
-    for target in ('deployment.private.json',AUTHORITY_CHANGES_AUDIT,ACTOR_ADOPTIONS_AUDIT,REVIEW_WRITES_AUDIT,CI_GATE_AUDIT_FILE):
+    for target in ('deployment.private.json',AUTHORITY_CHANGES_AUDIT,ACTOR_ADOPTIONS_AUDIT,REVIEW_WRITES_AUDIT,CI_GATE_AUDIT_FILE,
+                   WAITING_ACTOR_AUDIT):
         alternatives=[r'\.[A-Za-z0-9_]{8}']
         if target==AUTHORITY_CHANGES_AUDIT:alternatives.append(AUTHORITY_CHANGE_COPY_LEFTOVER)
         pattern=re.compile(r'\.'+re.escape(target)+r'(?:'+'|'.join(alternatives)+r')')
@@ -3963,8 +3964,46 @@ def waiting_on_actor_writes(root, warnings=None):
     return enabled
 
 
+def _waiting_actor_audit_problems(document):
+    """Why a waiting-actor audit document is not usable: the sentences, or ``[]`` when it is (cx08).
+
+    One validator serves the status, the flip time and the flip command, so they agree on what a
+    damaged audit is: the schema, the entry shape and every timestamp are checked, not only that
+    the entries are objects.
+    """
+    if not isinstance(document, dict):
+        return ['the document is not an object']
+    if document.get('schema_version') != WAITING_ACTOR_AUDIT_SCHEMA:
+        return ['schema_version is %r, not %d' % (document.get('schema_version'), WAITING_ACTOR_AUDIT_SCHEMA)]
+    entries = document.get('entries')
+    if not isinstance(entries, list):
+        return ['entries is not a list']
+    from lane_state import parse_moment
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            return ['entry %d is not an object' % index]
+        if entry.get('schema_version') != WAITING_ACTOR_AUDIT_SCHEMA:
+            return ['entry %d has no schema_version %d' % (index, WAITING_ACTOR_AUDIT_SCHEMA)]
+        if not isinstance(entry.get('waiting_on_actor_writes'), bool):
+            return ['entry %d does not record its switch value as true or false' % index]
+        if not isinstance(entry.get('previous'), bool):
+            return ['entry %d does not record its previous value as true or false' % index]
+        if not isinstance(entry.get('set_by'), str) or not entry.get('set_by'):
+            return ['entry %d does not name who set it' % index]
+        try:
+            parse_moment(entry.get('set_at'), 'set_at')
+        except ValueError:
+            return ['entry %d has no readable set_at time' % index]
+    return []
+
+
 def _waiting_actor_audit(root, warnings=None):
-    """The audit entries, oldest first; ``[]`` when there is no history, ``None`` when it is unreadable."""
+    """The audit entries, oldest first; ``[]`` when there is no history, ``None`` when it is unusable.
+
+    An unusable audit (unreadable, wrong shape, or a timestamp that does not parse) gives no flip
+    time, so the warning week never starts and nothing is refused; the reason is a diagnostic for
+    the operator and the writer (kittrial-5bb.663 r2 cx08).
+    """
     path = root/WAITING_ACTOR_AUDIT
     if not path.is_file():
         return []
@@ -3972,40 +4011,43 @@ def _waiting_actor_audit(root, warnings=None):
         # read_json_file names the file on a damaged or nested document (RecursionError included)
         # and adds no parse site of its own, so the guard-usage pins stay as they are.
         document = read_json_file(path, 'the waiting-actor-writes audit')
-        entries = document['entries']
-        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
-            raise ValueError('entries are not a list of objects')
     except (OSError, ValueError, KeyError, TypeError) as error:
         if warnings is not None:
             warnings.append('WARNING: the waiting-actor-writes audit file %s is unreadable (%s); no flip time is '
                             'known, so the warning week cannot start and nothing is refused'
                             % (path, type(error).__name__))
         return None
-    return entries
+    problems = _waiting_actor_audit_problems(document)
+    if problems:
+        if warnings is not None:
+            warnings.append('WARNING: the waiting-actor-writes audit file %s is damaged (%s); no flip time is '
+                            'known, so the warning week cannot start and nothing is refused'
+                            % (path, '; '.join(problems)))
+        return None
+    return document['entries']
 
 
 def waiting_on_actor_flip_at(root, warnings=None):
     """When the switch was last turned on, from its audit record (ruling Q5).
 
-    ``None`` when the switch is off, or when the audit is missing or unreadable. The caller
+    ``None`` when the switch is off, or when the audit is missing, damaged, or disagrees with the
+    switch (the switch is on but the last entry is not an ON flip, or there is no entry). The caller
     then warns and never refuses (the week never starts).
     """
     if not waiting_on_actor_writes(root, warnings=warnings):
         return None
     entries = _waiting_actor_audit(root, warnings=warnings)
-    if not entries:
+    if entries is None:
         return None
-    last = entries[-1]
-    if last.get('waiting_on_actor_writes') is not True:
+    last = entries[-1] if entries else None
+    if last is None or last.get('waiting_on_actor_writes') is not True:
+        if warnings is not None:
+            warnings.append('WARNING: the waiting-actor-writes switch is ON but its audit disagrees with it (the last '
+                            'entry is not an ON flip, or there is none); no flip time is known, so the warning week '
+                            'cannot start and nothing is refused')
         return None
     from lane_state import parse_moment
-    try:
-        return parse_moment(last.get('set_at'), 'set_at')
-    except ValueError:
-        if warnings is not None:
-            warnings.append('WARNING: the waiting-actor-writes audit records an unreadable flip time; the warning '
-                            'week cannot start and nothing is refused')
-        return None
+    return parse_moment(last.get('set_at'), 'set_at')
 
 
 def waiting_actor_writes_command(root, actor, action):
@@ -4034,27 +4076,39 @@ def waiting_actor_writes_command(root, actor, action):
         cfg = config(root)
         previous = waiting_on_actor_writes(root)
         enabled = action == 'on'
-        if enabled == previous:
-            return {'waiting_on_actor_writes': previous, 'changed': False}, []
         warnings = []
         history = _waiting_actor_audit(root, warnings=warnings)
         if history is None:
+            # A damaged audit is kept aside under a name no earlier copy holds (the .N collision rule of
+            # review_writes_damage), and the flip starts a fresh history (kittrial-5bb.663 r2 cx09).
             stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
             aside = root/('%s.damaged-%s' % (WAITING_ACTOR_AUDIT, stamp))
+            number = 1
+            while aside.exists():
+                aside = root/('%s.damaged-%s.%d' % (WAITING_ACTOR_AUDIT, stamp, number))
+                number += 1
             os.replace(str(root/WAITING_ACTOR_AUDIT), str(aside))
             warnings.append('WARNING: the waiting-actor-writes audit file was damaged and has been kept aside as %s; '
                             'this flip starts a fresh history' % aside)
             history = []
-        if enabled:
-            cfg['waiting_on_actor_writes'] = True
-        else:
-            cfg.pop('waiting_on_actor_writes', None)
-        atomic_private_write(marker, json.dumps(cfg))
+        agrees = bool(history) and history[-1].get('waiting_on_actor_writes') is True
+        if enabled == previous and (agrees if enabled else not agrees):
+            # Already in the state asked for, and the audit agrees: nothing is written (an exact retry).
+            # A switch that is in the state asked for but whose audit disagrees is completed below.
+            return {'waiting_on_actor_writes': previous, 'changed': False}, warnings
+        # The audit is written first and the switch second (kittrial-5bb.663 r2 cx09). A failure between
+        # the two leaves the switch in its old state with a record of the attempt, and a retry completes the
+        # transition at the retry's own time: no earlier time is ever written for it.
         entry = {'schema_version': WAITING_ACTOR_AUDIT_SCHEMA, 'waiting_on_actor_writes': bool(enabled),
                  'set_by': actor, 'set_at': datetime.now(timezone.utc).isoformat(), 'previous': bool(previous)}
         history = (history + [entry])[-WAITING_ACTOR_AUDIT_MAX:]
         atomic_private_write(root/WAITING_ACTOR_AUDIT,
                              json.dumps({'schema_version': WAITING_ACTOR_AUDIT_SCHEMA, 'entries': history}))
+        if enabled:
+            cfg['waiting_on_actor_writes'] = True
+        else:
+            cfg.pop('waiting_on_actor_writes', None)
+        atomic_private_write(marker, json.dumps(cfg))
     result = {'waiting_on_actor_writes': waiting_on_actor_writes(root), 'changed': True,
               'flip_at': entry['set_at'] if enabled else None, 'note': ACTOR_WRITE_OFF_NOTE}
     return result, warnings
@@ -4062,7 +4116,10 @@ def waiting_actor_writes_command(root, actor, action):
 
 #: Shown with every flip and status: the rollback limit, in one sentence.
 ACTOR_WRITE_OFF_NOTE = ('An older kit refuses a record that carries waiting_on_actor (unknown fields); keep this on '
-                        'only once the rollback target reads the field.')
+                        'only once the rollback target reads the field. After OFF, wait one minute before any rollback: '
+                        'an OFF acknowledgement is not yet a rollback boundary, because a writer that sampled the switch '
+                        'just before the flip can still publish the field; field-bearing records already written still '
+                        'need a rollback reader.')
 
 
 def bound_keys_only_audit(cfg):

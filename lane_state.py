@@ -313,14 +313,18 @@ def resolve_waiting_on_actor(payload, candidates):
 
 
 def actor_write_rule(flip_at, now):
-    """``'warn'`` or ``'refuse'`` for a record that names no single actor, with the switch on.
+    """``'silent'``, ``'warn'`` or ``'refuse'`` for a record that names no single actor, with the switch on.
 
-    The week runs from ``flip_at``, the switch's flip time from its audit record. An unreadable
-    flip time (``None``) never refuses: it warns (ruling Q5).
+    The week runs from ``flip_at``, the switch's flip time from its audit record. Before a known
+    flip nothing is said (ruling Q5, kittrial-5bb.663 r2 cx10). An unreadable flip time (``None``)
+    never refuses: it warns. The comparison is on the elapsed time, so a flip near the end of the
+    calendar does not overflow when a week is added to it.
     """
     if flip_at is None or now is None:
         return 'warn'
-    return 'refuse' if now >= flip_at + ACTOR_WEEK else 'warn'
+    if now < flip_at:
+        return 'silent'
+    return 'refuse' if now - flip_at >= ACTOR_WEEK else 'warn'
 
 
 def apply_waiting_on_actor(payload, candidates, *, enabled, flip_at=None, now=None):
@@ -339,8 +343,11 @@ def apply_waiting_on_actor(payload, candidates, *, enabled, flip_at=None, now=No
         return dict(payload, waiting_on_actor=actor), []
     if sentence is None:
         return payload, []
-    if actor_write_rule(flip_at, now) == 'refuse':
+    rule = actor_write_rule(flip_at, now)
+    if rule == 'refuse':
         raise ValueError(sentence)
+    if rule == 'silent':
+        return payload, []
     return payload, [sentence]
 
 
@@ -657,16 +664,26 @@ def body(payload, task, checkpoint, now=None):
     return PREFIX + canonical_bytes(record(payload, task, checkpoint, now=now)).decode()
 
 
-def ensure(run, comments, actor, task, payload, checkpoint, now=None, *, defer_writes=False):
+def caller_fields(record_):
+    """A lane-state record without ``waiting_on_actor``: the fields the caller authored (kittrial-5bb.663 r2 cx05)."""
+    return {key: value for key, value in record_.items() if key != 'waiting_on_actor'}
+
+
+def ensure(run, comments, actor, task, payload, checkpoint, now=None, *, defer_writes=False, resolve=None):
     """The lane-state record for this checkpoint, written now if it is not already there.
 
     A retry of a checkpoint request that was already recorded (``save_checkpoint``'s
     reconciled path) must not publish a second lane-state record, and a crash between the
-    two writes leaves none: this completes it. Exact identity is the writing actor, the
-    checkpoint it names and the same fields; a retry that would REVISE the state of an
-    already-published checkpoint is refused, because a record is written only with its own
-    checkpoint and names the newest checkpoint at that moment. ``now`` is the write-time
-    clock for ``not_before`` (kittrial-5bb.509); the writer supplies it.
+    two writes leaves none: this completes it. Identity is the writing actor, the checkpoint
+    it names and the fields the CALLER authored (``waiting_on_actor`` is the writer's and is
+    not compared): an exact retry returns the stored record whatever the current policy would
+    resolve to. A retry that would REVISE the caller's fields of an already-published
+    checkpoint is refused, because a record is written only with its own checkpoint and names
+    the newest checkpoint at that moment.
+
+    ``resolve`` is called only when a record must be written, and returns the payload with its
+    writer-derived field, so the resolution (and its refusal) happens only when it is needed and
+    before the write. ``now`` is the write-time clock for ``not_before`` (kittrial-5bb.509).
     """
     wanted = record(payload, task, checkpoint, now=now)
     for comment in comments or []:
@@ -675,11 +692,14 @@ def ensure(run, comments, actor, task, payload, checkpoint, now=None, *, defer_w
         existing = parse(comment.get('text'))
         if existing is None or existing.get('checkpoint') != checkpoint:
             continue
-        if existing == wanted:
+        if caller_fields(existing) == caller_fields(wanted):
             return {'comment_id': str(comment.get('id')), 'reconciled': True}
         raise ValueError('The checkpoint was already published with a different lane state; a lane-state '
                          'record is written only with its own checkpoint and is never revised on a retry. '
                          'Write the change with a NEW checkpoint instead')
+    if resolve is not None:
+        payload = resolve()
+        wanted = record(payload, task, checkpoint, now=now)
     check_defer_write(wanted, defer_writes)
     result = json.loads(run(['comments', 'add', task, body(payload, task, checkpoint), '--json']))
     return {'comment_id': str(result['id']), 'reconciled': False}

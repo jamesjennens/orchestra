@@ -99,7 +99,7 @@ The three `waiting-on-coordinator|review|user` states also require `waiting_on` 
 refused with a non-waiting state such as `working` or `idle`, or with `waiting-on-own-job`).
 A `waiting_on` of `coordinator` or `reviewer` is resolved to the one actor it names when exactly one applies, and the
 record then carries `waiting_on_actor` with that actor id (only while the installation's `waiting_on_actor_writes` is on).
-When no single actor applies, the write warns for a week and then is refused: write the actor id you wait on instead.
+When no single actor applies (zero, or two or more candidates), the write warns for a week and then is refused: write the actor id you wait on instead of the role word (the explicit-actor remedy).
 `waiting-on-own-job` is for waiting on your OWN job (a test run, a replay, a build): it
 requires `job` (one line, at most 120 characters), refuses `waiting_on`, allows `expect_by` and
 `not_before`, is not a question for the coordinator, and with no `expect_by` counts as overdue
