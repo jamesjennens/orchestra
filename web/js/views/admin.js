@@ -177,12 +177,12 @@ export async function users(ctx) {
               const previewRevision = policyRevision;
               const preview = await act(button, () => ctx.api.disableAccount(u.id, true)).catch(() => undefined);
               if (preview === undefined) return;
-              if (previewRevision !== policyRevision) { askDisableAgain(); return; }
               if (!preview || preview.preview !== true) {
                 disableStatus.textContent = 'The account disable preview response was not valid. The account has not been disabled.';
                 disableStatus.hidden = false;
                 return;
               }
+              if (previewRevision !== policyRevision) { askDisableAgain(); return; }
               disableStatus.hidden = true;
               const body = `They are signed out everywhere and their worker credentials stop working immediately. Their records and past work are kept. ${agentImpact(preview, true)}`;
               const confirmed = await confirmDialog({ title: `Disable ${u.display_name}?`, body, confirmLabel: 'Disable account', danger: true });
