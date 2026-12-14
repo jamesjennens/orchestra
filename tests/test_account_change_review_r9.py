@@ -114,13 +114,13 @@ class ClientRouteGuardR9Tests(unittest.TestCase):
             for helper in ('change_password', 'disable_account'):
                 for preview in (True, False):
                     with self.subTest(user_id=user_id, helper=helper, preview=preview), \
-                            mock.patch.object(client, '_connection') as connection:
+                            mock.patch.object(client, 'request') as request:
                         with self.assertRaisesRegex(ValueError, 'canonical'):
                             if helper == 'change_password':
                                 client.change_password(user_id, 'new-password', preview=preview)
                             else:
                                 client.disable_account(user_id, preview=preview)
-                        connection.assert_not_called()
+                        request.assert_not_called()
 
 
 class AccountChangeReviewR9NodeTests(unittest.TestCase):
