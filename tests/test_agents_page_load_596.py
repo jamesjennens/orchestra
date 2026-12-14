@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ KIT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(KIT), str(KIT / 'tests')]
 import http_auth  # noqa: E402
 import http_authority  # noqa: E402
+import http_service  # noqa: E402
 import test_http_review_fixes as fixes  # noqa: E402
 
 #: A separate interpreter that takes <state>.lock and holds it until its stdin closes.
@@ -144,6 +146,101 @@ class SaveSoonTests(fixes.Harness):
                    for event in on_disk[-2:]]
         self.assertEqual([('req-596-1', 'authorization', 'denied', 'unauthenticated'),
                           ('req-596-2', 'authorization', 'denied', 'unauthenticated')], reasons)
+
+
+
+class ProjectRouteCoverageTests(fixes.EndpointCase):
+    """kittrial-5bb.596 r3 F1: the project Agents route reads its one project once for every card.
+
+    Plan tests 1-3, with plan test 2 (originally a wall-clock bound) made a COUNT gate per condition C4.
+    Rows = 5,000 open unassigned tasks, agents = 40, as at the JJBP shape; the backend's work answer is
+    stubbed and counted so the route's own read counts, not CI timing, are the gate.
+    """
+    AGENTS = 40
+    ROWS = 5000
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.admin_token()
+        self.project = self.create_project(self.admin, 'Alpha')
+        for index in range(self.AGENTS):
+            made = self.request('POST', '/v1/agents',
+                                {'name': 'agent-%02d' % index, 'projects': [self.project],
+                                 'claim_limit': 50}, token=self.admin)
+            self.assertEqual(201, made.status, made.data)
+
+    def stubbed_work(self, rows=None, claimable=True):
+        rows = self.ROWS if rows is None else rows
+        real = self.backend._run
+        calls = Counter()
+
+        def run(action, project, reader, args, *rest, **kwargs):
+            if action != 'work':
+                return real(action, project, reader, args, *rest, **kwargs)
+            calls[project] += 1
+            items = [{'task': '%s-%05d' % (project, index), 'title': 'task %d' % index,
+                      'status': 'open', 'priority': 2, 'issue_type': 'task',
+                      'review_state': 'none', 'claimable': claimable, 'owner': None,
+                      'open_items': 0} for index in range(rows)]
+            return {'items': items, 'total': rows,
+                    'next_offset': 0 + rows if rows > 1000 else None}
+        return calls, patch.object(self.backend, '_run', side_effect=run)
+
+    def test_project_agents_one_read_and_one_claiming_read(self):
+        calls, work = self.stubbed_work()
+        actionable = []
+        real_actionable = http_service.ApiHandler._project_agent_has_actionable
+
+        def capture(handler, principal, project_id, item, **kwargs):
+            value = real_actionable(handler, principal, project_id, item, **kwargs)
+            actionable.append(value)
+            return value
+        with work, patch.object(self.backend, 'claiming_state',
+                                wraps=self.backend.claiming_state) as claiming, \
+                patch.object(http_service.ApiHandler, '_project_agent_has_actionable',
+                             autospec=True, side_effect=capture):
+            answer = self.request('GET', '/v1/projects/%s/agents' % self.project, token=self.admin)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual(self.AGENTS, answer.data['total'])
+        self.assertEqual({self.project: 1}, dict(calls))
+        self.assertLessEqual(claiming.call_count, 1, claiming.call_count)
+        self.assertEqual([True] * self.AGENTS, actionable)
+
+    def test_project_agents_authority_and_row_index_are_per_request(self):
+        # Plan test 2's gate, as counts per C4: the project read is authorized once and rechecked once,
+        # not once per agent; the route never falls back to the per-agent owned-row scan.
+        calls, work = self.stubbed_work()
+        owned = http_service.ApiHandler._agent_owned_rows
+        owned_calls = []
+
+        def count_owned(read, actor):
+            owned_calls.append(actor)
+            return owned(read, actor)
+        real_may_read = http_service.ApiHandler._agent_may_read
+        authority_calls = []
+
+        def count_may_read(handler, principal, project_id, moment=None):
+            authority_calls.append(project_id)
+            return real_may_read(handler, principal, project_id, moment=moment)
+        with work, \
+                patch.object(http_service.ApiHandler, '_agent_owned_rows', side_effect=count_owned), \
+                patch.object(http_service.ApiHandler, '_agent_may_read', autospec=True,
+                             side_effect=count_may_read):
+            answer = self.request('GET', '/v1/projects/%s/agents' % self.project, token=self.admin)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual(self.AGENTS, answer.data['total'])
+        self.assertLessEqual(len(authority_calls), 2, authority_calls)
+        self.assertEqual([], owned_calls)
+        self.assertEqual({self.project: 1}, dict(calls))
+
+    def test_project_agents_server_timing(self):
+        calls, work = self.stubbed_work(rows=10)
+        with work:
+            answer = self.request('GET', '/v1/projects/%s/agents' % self.project, token=self.admin)
+        self.assertEqual(200, answer.status, answer.data)
+        timing = answer.headers.get('server-timing') or ''
+        for phase in ('claiming;dur=', 'work;dur=', 'own;dur='):
+            self.assertIn(phase, timing, timing)
 
 
 if __name__ == '__main__':
