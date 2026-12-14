@@ -152,6 +152,36 @@ class SaveSoonTests(fixes.Harness):
         self.assertEqual([('req-596-1', 'authorization', 'denied', 'unauthenticated'),
                           ('req-596-2', 'authorization', 'denied', 'unauthenticated')], reasons)
 
+    def test_soon_wait_knob_sets_the_first_lock_wait(self):
+        # r4 S3(2): save_soon must keep reading Store.SOON_WAIT; a hard-coded wait=0.0 fails here.
+        child = hold_state_lock_in_child(self, str(self.store.path) + '.lock')
+        clock, waits, time_patch, lock_patch = self.fake_lock_waits()
+        with patch.object(self.store, 'SOON_WAIT', 0.25), time_patch, lock_patch:
+            result = self.store.save_soon('the audit entry of a refusal')
+        self.assertIs(False, result)
+        self.assertTrue(waits, 'save_soon never tried the state lock')
+        self.assertEqual(0.25, waits[0])
+        release_child_lock(self, child)
+
+    def test_stop_activity_flushes_an_unsaved_refusal_audit(self):
+        # r4 N1: a refusal audit left in memory by save_soon (the lock was held by another process)
+        # must reach disk in the bounded stop_activity flush, with no activity stamp pending.
+        before_disk = self.disk()['audit']
+        self.assertNotIn('req-596-stop', [event.get('request_id') for event in before_disk])
+        child = hold_state_lock_in_child(self, str(self.store.path) + '.lock')
+        self.service.audit('req-596-stop', None, 'authorization', 'denied', reason='unauthenticated')
+        saved = self.store.save_soon('the audit entry of a refusal')
+        self.assertIs(False, saved)
+        self.assertIsNotNone(self.store.unsaved_since)
+        self.assertEqual(before_disk, self.disk()['audit'])
+        release_child_lock(self, child)
+        self.service.stop_activity()
+        on_disk = self.disk()['audit']
+        found = [event for event in on_disk if event.get('request_id') == 'req-596-stop']
+        self.assertEqual(1, len(found), on_disk)
+        self.assertEqual(('authorization', 'denied', 'unauthenticated'),
+                         (found[0]['action'], found[0]['outcome'], found[0]['reason']))
+
 
 
 class ProjectRouteCoverageTests(fixes.EndpointCase):
@@ -246,6 +276,27 @@ class ProjectRouteCoverageTests(fixes.EndpointCase):
         timing = answer.headers.get('server-timing') or ''
         for phase in ('claiming;dur=', 'work;dur=', 'own;dur='):
             self.assertIn(phase, timing, timing)
+
+    def test_project_agents_demotion_during_read_is_403_without_server_timing(self):
+        # r4 S3(1): the project route's final check_authority(only_project) fires when the caller
+        # loses CAP_PROJECT_ADMIN during its one project read: 403 and no Server-Timing header.
+        admin_id = self.admin_user['id']
+        real_run = self.backend._run
+        demoted = []
+
+        def run(action, project, reader, args, *rest, **kwargs):
+            if action == 'work' and not demoted:
+                with self.service.store.lock:
+                    self.service.state['users'][admin_id]['superuser'] = False
+                    self.service.state['memberships'][self.project][admin_id] = 'contributor'
+                    self.service.store.save()
+                demoted.append(project)
+            return real_run(action, project, reader, args, *rest, **kwargs)
+        with patch.object(self.backend, '_run', side_effect=run):
+            answer = self.request('GET', '/v1/projects/%s/agents' % self.project, token=self.admin)
+        self.assertEqual([self.project], demoted)
+        self.assertEqual(403, answer.status, answer.data)
+        self.assertIsNone(answer.headers.get('server-timing'), answer.headers)
 
 
 @unittest.skipIf(realbd.BD is None or realbd.endpoint is None or not sys.platform.startswith('linux'),
