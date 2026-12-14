@@ -1645,10 +1645,13 @@ class InProcessBackend:
                 # wait this record continues, as the native writer and the board measure it.
                 history = [(item.get('actor'), item['lane_state'].get('state'), item.get('created_at'))
                            for item in checkpoints if isinstance(item.get('lane_state'), dict)]
-                lane_state.validate(declared, task['id'], now=moment,
-                                    began=lane_state.own_job_write_began(history, record['actor'], moment))
+                began = lane_state.own_job_write_began(history, record['actor'], moment)
+                lane_state.validate(declared, task['id'], now=moment, began=began)
                 lane_state.check_defer_write(declared, self.lane_state_defer_writes)
                 declared, actor_warnings = self._actor_lane(declared, task, project_id)
+                # kittrial-5bb.663 r3 F2: the RESOLVED record is validated whole, with the same clock and wait, before
+                # it is stored; the declared one was validated above, before the actor was added.
+                lane_state.validate(declared, task['id'], now=moment, began=began)
             except ValueError as error:
                 raise invalid(str(error)) from None
             if (isinstance(declared, dict) and 'not_before' in declared
