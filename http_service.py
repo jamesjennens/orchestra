@@ -13735,12 +13735,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         out.update(fields)
         return out
 
-    def _project_agent_has_actionable(self, principal, project_id, agent_item, *, moment=None):
+    def _project_agent_has_actionable(self, principal, project_id, agent_item, *, moment=None,
+                                      page_reads=None, credential_ids=None):
         """Whether ``agent_item`` has actionable work in ``project_id`` (M12, kittrial-5bb.637).
 
         Reuses :meth:`_agent_attention` scoped strictly to ``[project_id]`` so held tasks,
         reassignment notices, eligible named reviews, and available claimable work follow the
         exact same actionability rules as the owner view while staying within ``project_id``.
+        The project route passes its one shared project read and index (kittrial-5bb.596 r3 F1).
         """
         aid = agent_item.get('id') if isinstance(agent_item, dict) else None
         if not aid:
@@ -13751,7 +13753,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 scoped = dict(rec, projects=[project_id])
             else:
                 scoped = dict(agent_item, projects=[project_id])
-        att = self._agent_attention(principal, scoped, many=True, moment=moment)
+        att = self._agent_attention(principal, scoped, many=True, moment=moment,
+                                    page_reads=page_reads, credential_ids=credential_ids)
         return bool((att.get('counts') or {}).get('actionable'))
 
     def _attach_lanes_wake(self, rows, project_id):
@@ -15008,14 +15011,20 @@ class ApiHandler(BaseHTTPRequestHandler):
     # Set only while rendering a paged roster, including its review-queue reads.
     _page_worker_credential_ids = None
 
-    def _agent_page_project_reads(self, principal, agents, moment, refresh=None):
+    def _agent_page_project_reads(self, principal, agents, moment, refresh=None, *, capability=CAP_AGENTS,
+                                  project_id=None):
         """Read each page project once, then re-authorize the completed batch.
 
         ``refresh``, when given, is called under the same store lock right after the final authority check, and its
         answer is kept in ``self._agents_page_final``: everything permission-dependent the response shows (the cards,
         their owner-grantable lists, the total and the cursor) comes from it, not from before the reads (r7,
-        codexrev 6). The complete flag counts only the projects that survived that check."""
-        projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
+        codexrev 6). The complete flag counts only the projects that survived that check.
+        The project route (kittrial-5bb.596 r3 F1) passes its one ``project_id`` and its
+        ``CAP_PROJECT_ADMIN`` final check, and receives the same loaded page read."""
+        if project_id is not None:
+            projects = {project_id: None}
+        else:
+            projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
         was_superuser = principal.superuser
         # kittrial-5bb.592 r5: the caller's authorized projects are fixed BEFORE any read (PM b, V1); their queues come
         # from ONE read-only direct read where the backend has it, and a project it cannot vouch for takes the work
@@ -15063,7 +15072,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                                                    (getattr(self, '_request_reads', None) or {}).get(('queue', project_id)))
                 except Exception:               # noqa: BLE001 - the next read rebuilds again
                     pass
-            loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings}
+            loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings,
+                                  'index': self._agent_project_index(work, own)}
             # r7 (codexrev 2): a project whose queue read is partial (truncated at the bound), by either path, makes
             # the page not complete.
             queue = (getattr(self, '_request_reads', None) or {}).get(('queue', project_id))
@@ -15073,14 +15083,64 @@ class ApiHandler(BaseHTTPRequestHandler):
         # Native reads are finished before taking the authority lock. A lost
         # project contributes neither an attention result nor a timing sample.
         with self.service.store.lock:
-            self.service.check_authority(principal, None, CAP_AGENTS, moment=moment)
-            if was_superuser and not principal.superuser:
-                raise forbidden('Agent list authority changed')
+            if project_id is None:
+                self.service.check_authority(principal, None, capability, moment=moment)
+                if was_superuser and not principal.superuser:
+                    raise forbidden('Agent list authority changed')
+            else:
+                self.service.check_authority(principal, project_id, capability, moment=moment)
             final = {pid: read for pid, read in loaded.items()
                      if self._agent_may_read(principal, pid, moment=moment if read['work'] is not None else None)}
             self._agents_page_fallback = [pid for pid in (self._agents_page_fallback or []) if pid in final]
             self._agents_page_final = refresh() if refresh is not None else None
             return final
+
+    @staticmethod
+    def _attention_row_base(value):
+        """The first actor segment, the widest bucket a sub-label can belong to (for the per-request index)."""
+        if not isinstance(value, str) or not value:
+            return None
+        return value.rstrip('/').split('/', 1)[0]
+
+    @classmethod
+    def _agent_project_index(cls, work, own):
+        """Per-request lookup tables over one project's rows for agent attention (kittrial-5bb.596 r3 F1).
+
+        Built once per project and shared by every card on the request, so the claimable, reassignment,
+        named-review, review and own-task loops do not walk all T rows for each of N agents. Every lookup
+        keeps the row order of the project read; the per-decision predicates are unchanged."""
+        from review_workflow import author_key
+        rows = [task for task in ((work or {}).get('tasks') or []) if isinstance(task, dict)]
+        index = {'claimable': [row for row in rows if row.get('claimable') is True],
+                 'reassigned': {}, 'named': {}, 'own': {},
+                 'review': [row for row in rows if row.get('review_state') == 'awaiting-review'
+                            and row.get('status') != 'closed']}
+        for row in rows:
+            raw_notices = row.get('assignment_notices')
+            if isinstance(raw_notices, dict):
+                raw_notices = raw_notices.get('items')
+            seen = set()
+            for entry in raw_notices or ():
+                if not isinstance(entry, dict):
+                    continue
+                notice = entry.get('notice') if isinstance(entry.get('notice'), dict) else entry
+                base = cls._attention_row_base(notice.get('from'))
+                if base and base not in seen:
+                    seen.add(base)
+                    index['reassigned'].setdefault(base, []).append(row)
+            seen = set()
+            for request in cls._pending_review_requests_for_row(row):
+                key = author_key(request.get('reviewer'))
+                if isinstance(key, str) and key and key not in seen:
+                    seen.add(key)
+                    index['named'].setdefault(key, []).append(row)
+        for task in (own or {}).get('tasks') or ():
+            if not isinstance(task, dict):
+                continue
+            base = cls._attention_row_base(task.get('assignee'))
+            if base:
+                index['own'].setdefault(base, []).append(task)
+        return index
 
     def _agent_page_timing(self, count, page_reads):
         # kittrial-5bb.592 r5: the direct read IS the queue read for the projects it answered, so its time is counted
@@ -15531,10 +15591,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         pid = ctx.params['pid']
         raw_items = self.service.list_project_agents(ctx.principal, pid)
         moment = self.service._expiry_now()
-        items = [self._attach_project_agent_wake(
-                     item, has_actionable_work=self._project_agent_has_actionable(
-                         ctx.principal, pid, item, moment=moment), moment=moment)
-                 for item in raw_items]
+        # kittrial-5bb.596 r3 F1: one shared project read (direct when usable, work path once otherwise),
+        # one per-request row index for every card, and the same Server-Timing phases as /v1/agents.
+        page_reads = self._agent_page_project_reads(
+            ctx.principal, [{'projects': [pid]}], moment,
+            capability=CAP_PROJECT_ADMIN, project_id=pid)
+        items = []
+        for item in raw_items:
+            credential_ids = [c['id'] for c in item.get('credentials') or []
+                              if isinstance(c, dict) and isinstance(c.get('id'), str)]
+            items.append(self._attach_project_agent_wake(
+                item, has_actionable_work=self._project_agent_has_actionable(
+                    ctx.principal, pid, item, moment=moment, page_reads=page_reads,
+                    credential_ids=credential_ids), moment=moment))
+        self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
         return 200, {'project': pid, 'items': items, 'total': len(items),
                      'generated_at': now_iso(self.service._now())}
 
@@ -16207,6 +16277,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         claiming_modes = {}
         moment = self.service._expiry_now() if moment is None else moment
         for project_id in agent.get('projects') or []:
+            project_index = None
             if page_reads is None:
                 if not self._agent_may_read(principal, project_id, moment=moment):
                     continue
@@ -16217,6 +16288,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if project is None:
                     continue
                 claiming_mode = project['claiming']
+                project_index = project.get('index')
             claiming_modes[project_id] = claiming_mode
             # The guidance acknowledgement (kittrial-5bb.325) is this agent's own move in
             # every project it may read: one row per project whose current version this
@@ -16243,7 +16315,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             else:
                 read = project['work']
                 if read is not None:
-                    own = self._agent_owned_rows(project['own'], actor)
+                    if project_index is not None:
+                        base = self._attention_row_base(actor)
+                        own_snapshot = project['own']
+                        own = {'tasks': [task for task in project_index['own'].get(base, [])
+                                         if actor_holds(task.get('assignee'), actor)],
+                               'complete': own_snapshot.get('complete')}
+                    else:
+                        own = self._agent_owned_rows(project['own'], actor)
             if read is None:
                 # A failed, still-authorized read is unknown work.
                 counts['read_errors'] += 1
@@ -16384,19 +16463,30 @@ class ApiHandler(BaseHTTPRequestHandler):
                         5, 'review-state', project_id, task,
                         'Review state %s: %s.' % (review or 'unknown', action['text']),
                         who=action['who'], **details))
-            for task in read['tasks']:
-                # The one bounded interpretation (kittrial-5bb.6 deliverable b): a row the
-                # shared predicate calls claimable, not "any open unassigned task". Epics,
-                # decisions, gates, jobs, record anchors, delivered work and owned work are
-                # therefore never offered as claimable suggestions.
-                if task.get('claimable') is True:
-                    counts['claimable'] += 1
-                    if len(claimable_actions) < AGENT_CLAIMABLE_LIMIT:
+            if project_index is not None:
+                # The one bounded interpretation (kittrial-5bb.6 deliverable b): the index holds exactly
+                # the rows the shared predicate calls claimable. The count is the same for every agent
+                # on the page; only the bounded action list is built per card.
+                claimable_rows = project_index['claimable']
+                counts['claimable'] += len(claimable_rows)
+                room = AGENT_CLAIMABLE_LIMIT - len(claimable_actions)
+                if room > 0:
+                    for task in claimable_rows[:room]:
                         claimable_actions.append(self._agent_action(
                             4, 'claimable-task', project_id, task,
                             'Open, unclaimed work the agent may take.'))
+            else:
+                for task in read['tasks']:
+                    if task.get('claimable') is True:
+                        counts['claimable'] += 1
+                        if len(claimable_actions) < AGENT_CLAIMABLE_LIMIT:
+                            claimable_actions.append(self._agent_action(
+                                4, 'claimable-task', project_id, task,
+                                'Open, unclaimed work the agent may take.'))
             # kittrial-5bb.637: reassignment-away notices wake the worker immediately to stop.
-            for task in read['tasks']:
+            reassigned_rows = (project_index['reassigned'].get(self._attention_row_base(actor), [])
+                               if project_index is not None else read['tasks'])
+            for task in reassigned_rows:
                 reassigned = self._reassigned_away_notice(task, actor)
                 if reassigned is not None:
                     counts['reassigned_away'] += 1
@@ -16409,8 +16499,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                         reassigned_by=reassigned.get('assigned_by'),
                         reassigned_at=reassigned.get('at')))
             # Named review requests reach THIS agent regardless of effective_role ('worker' included).
+            if project_index is not None:
+                from review_workflow import author_key
+                actor_key = author_key(actor)
+                named_rows = project_index['named'].get(actor_key, []) if isinstance(actor_key, str) else []
+                review_rows = project_index['review']
+            else:
+                named_rows = review_rows = read['tasks']
             named_acts, named_ids = self._agent_named_review_actions(
-                principal, agent, project_id, read['tasks'], counts, moment=moment, credential_ids=credential_ids)
+                principal, agent, project_id, named_rows, counts, moment=moment, credential_ids=credential_ids)
             named_review_actions += named_acts
             # Review work for this agent, from the same snapshot (kittrial-5bb.115): one call.
             # When the agent is configured (or queried) as a worker, omit other people's
@@ -16418,7 +16515,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             # and explicitly named review requests (above).
             if effective_role != 'worker':
                 review_actions += self._agent_review_actions(
-                    principal, agent, project_id, read['tasks'], counts, moment=moment,
+                    principal, agent, project_id, review_rows, counts, moment=moment,
                     credential_ids=credential_ids, exclude_tasks=named_ids)
         # Counts cover the read pages; incomplete-source counts are lower bounds.
         # Only the collected suggestions are capped,
