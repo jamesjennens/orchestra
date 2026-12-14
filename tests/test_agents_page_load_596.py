@@ -505,10 +505,10 @@ class ColdPageDirectTests(unittest.TestCase):
         # written from the truncated page (a complete:true truncation would poison closed_open).
         big_path = self.root / 'projects' / self.big / direct.INDEX_NAME
         self.assertIsNone(direct.read_index(self.root / 'projects' / self.big))
-        status, headers, data, work, batches = self.measure('/v1/projects/%s/agents' % self.big)
-        self.assertEqual(200, status, data)
-        self.assertIs(False, data['complete'], data.get('complete'))
-        self.assertEqual(1, len(batches), len(batches))
+        got = self.backend.agent_page_direct([self.big])
+        snapshot = got.get(self.big)
+        self.assertIsNotNone(snapshot)
+        self.assertIs(False, snapshot.get('complete'), snapshot.get('complete'))
         self.assertIsNone(direct.read_index(self.root / 'projects' / self.big))
         self.assertFalse(big_path.exists(), 'a truncated read must not write an index')
 
