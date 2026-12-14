@@ -159,14 +159,20 @@ class DirectPins(attention.EndpointAttentionTests):
                 with patch.object(endpoint, 'execute', side_effect=over_rows):
                     direct_snapshot, _kept = self.backend._direct_snapshot(self.project, [])
                 # (a) the same light projection applied to the work-path rows equals the direct light snapshot,
-                # field by field (kittrial-5bb.596 r3 F2).
+                # field by field (kittrial-5bb.596 r3 F2); the snapshot-level facts must match in every subtest too
+                # (kittrial-5bb.596 r4 S2: the old oracle compared these and the truncation bug broke complete).
                 self.assertEqual([http_service.agent_page_light_item(item) for item in worked['items']],
                                  direct_snapshot['items'])
+                for field in ('complete', 'total', 'next_offset'):
+                    self.assertEqual(worked.get(field), direct_snapshot.get(field), (case, field))
         # (b) for every agent in the fixture, _agent_attention and the page item the route builds are the
-        # same from the direct light snapshot as from the work-path rows.
+        # same from the direct light snapshot as from the work-path rows. Build direct_light through the
+        # direct path over the exported rows, not by projecting worked_full (kittrial-5bb.596 r4 S2).
         worked_full = self.snapshot()
-        direct_light = dict(worked_full,
-                            items=[http_service.agent_page_light_item(item) for item in worked_full['items']])
+        deployment = Path(self.backend.root) / 'deployment.private.json'
+        if not deployment.exists():
+            deployment.write_text(json.dumps({'password': 'x'}), encoding='utf-8')
+        direct_light, _kept = self.backend._direct_snapshot(self.project, self.canonical_rows())
         with patch.object(self.backend, 'agent_page_direct', create=True, return_value={}):
             worked_page = self.page()
         with patch.object(self.backend, 'agent_page_direct', create=True,
