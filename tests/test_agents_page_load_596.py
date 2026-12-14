@@ -4,10 +4,13 @@ F3 (this section): save_soon is a try-lock. The state lock is held by ANOTHER PR
 through save_soon returns at once (a fake clock proves it used no wait), stays in memory, and both audits
 reach disk after the lock is released and the next ordinary save runs.
 """
+import http.client
 import json
 import os
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -15,9 +18,11 @@ from unittest.mock import patch
 
 KIT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(KIT), str(KIT / 'tests')]
+import agent_page_direct as direct  # noqa: E402
 import http_auth  # noqa: E402
 import http_authority  # noqa: E402
 import http_service  # noqa: E402
+import test_bd_label_aliases as realbd  # noqa: E402
 import test_http_review_fixes as fixes  # noqa: E402
 
 #: A separate interpreter that takes <state>.lock and holds it until its stdin closes.
@@ -241,6 +246,188 @@ class ProjectRouteCoverageTests(fixes.EndpointCase):
         timing = answer.headers.get('server-timing') or ''
         for phase in ('claiming;dur=', 'work;dur=', 'own;dur='):
             self.assertIn(phase, timing, timing)
+
+
+@unittest.skipIf(realbd.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
+class ColdPageDirectTests(unittest.TestCase):
+    """kittrial-5bb.596 r3 F2 on a real bd/dolt deployment: P=10 projects all absent-index and cold.
+
+    Plan tests 4-5 as COUNT gates per C4 (one direct batch, zero work processes, complete:true; no wall-clock
+    assertion), and the absent-vs-damaged index split the coordinator asked to pin. One project (pp) has more
+    than the page bound's 1,000 rows, so a full work projection (mutant M4) would leave complete:false.
+    """
+    PROJECTS = 10
+    BIG_ROWS = 1200
+    SMALL_ROWS = 20
+    AGENTS = 2
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = type('ColdFixture', (realbd.RealBdLabelAliasTests,), {})
+        cls.fixture.setUpClass()
+        cls.root = cls.fixture.root
+        cls.port = cls.fixture.port
+        cls._server = None
+        try:
+            cls.pids = ['pp'] + ['cold%02d' % i for i in range(1, cls.PROJECTS)]
+            for pid in cls.pids[1:]:
+                proj = cls.root / 'projects' / pid
+                proj.mkdir(parents=True)
+                init = [str(cls.root / 'bin' / 'bd'), 'init', '--server', '--external', '--server-host', '127.0.0.1',
+                        '--server-port', str(cls.port), '--server-user', 'root', '--prefix', pid,
+                        '--database', pid, '--skip-agents', '--skip-hooks', '--non-interactive']
+                done = subprocess.run(init, cwd=str(proj), env=realbd.admin.environment(cls.root),
+                                      capture_output=True, text=True, timeout=300)
+                if done.returncode:
+                    raise AssertionError('bd init %s failed: %s %s' % (pid, done.stdout[-300:], done.stderr[-300:]))
+            for pid in cls.pids:
+                proj = cls.root / 'projects' / pid
+                count = cls.BIG_ROWS if pid == 'pp' else cls.SMALL_ROWS
+                rows = ''.join(json.dumps({'title': 'task %d' % index, 'status': 'open', 'priority': 2,
+                                           'issue_type': 'task', 'assignee': None,
+                                           'created_at': '2026-11-01T00:00:00Z'}) + '\n'
+                               for index in range(count))
+                done = subprocess.run([str(cls.root / 'bin' / 'bd'), 'import', '-'], cwd=str(proj),
+                                      env=realbd.admin.environment(cls.root), input=rows,
+                                      capture_output=True, text=True, timeout=600)
+                if done.returncode:
+                    raise AssertionError('bd import %s failed: %s %s' % (pid, done.stdout[-300:], done.stderr[-300:]))
+            for pid in cls.pids:
+                sql = "USE `%s`; CALL DOLT_COMMIT('-Am', 'import');" % pid
+                done = subprocess.run([str(cls.root / 'bin' / 'dolt'), '--host', '127.0.0.1', '--port', str(cls.port),
+                                       '--no-tls', '--user', 'root', 'sql', '--result-format', 'json'],
+                                      input=sql, env=realbd.admin.environment(cls.root), cwd=str(cls.root),
+                                      capture_output=True, text=True, timeout=300)
+                if done.returncode:
+                    raise AssertionError('dolt commit %s failed: %s' % (pid, done.stderr[-300:]))
+            store = http_auth.Store(cls.root / 'state.json')
+            user = http_auth.Service.bootstrap_superuser(store, 'root-admin', 'root-admin-password')
+            cls.service = http_auth.Service(store)
+            with store.lock:
+                state = cls.service.state
+                for pid in cls.pids:
+                    state['projects'][pid] = {'id': pid, 'name': pid, 'created_by': user['id'],
+                                              'created_at': '2026-12-14T00:00:00Z', 'archived': False}
+                    state['memberships'][pid] = {user['id']: 'owner'}
+                store.save()
+            cls.backend = http_service.EndpointBackend(sys.executable, str(KIT / 'endpoint.py'), str(cls.root),
+                                                       service=cls.service)
+            cls.httpd = http_service.create_server(cls.service, cls.backend, host='127.0.0.1', port=0,
+                                                   trusted_proxies=(), max_body=http_service.MAX_BODY_BYTES)
+            cls.server_port = cls.httpd.server_address[1]
+            cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+            cls.thread.start()
+            cls._server = True
+            status, _headers, data = cls.request('POST', '/v1/sessions',
+                                                 {'username': 'root-admin', 'password': 'root-admin-password'})
+            if status != 201:
+                raise AssertionError('login failed: %s %s' % (status, data))
+            cls.token = data['session']['token']
+            for index in range(cls.AGENTS):
+                status, _headers, made = cls.request('POST', '/v1/agents',
+                                                     {'name': 'Cold%d' % index, 'working_directory': '/x',
+                                                      'projects': cls.pids, 'claim_limit': 50}, token=cls.token)
+                if status != 201:
+                    raise AssertionError('agent create failed: %s %s' % (status, made))
+        except BaseException:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, '_server', None):
+            cls.httpd.shutdown()
+            cls.httpd.server_close()
+            cls.thread.join(timeout=5)
+            cls._server = None
+        fixture = getattr(cls, 'fixture', None)
+        if fixture is not None:
+            realbd.stop_server_for(fixture)
+            realbd.remove_scratch(fixture._tmp)
+            cls.fixture = None
+
+    @classmethod
+    def request(cls, method, path, body=None, token=None, timeout=180):
+        client = http.client.HTTPConnection('127.0.0.1', cls.server_port, timeout=timeout)
+        headers = {'Content-Type': 'application/json'} if body is not None else {}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        try:
+            client.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+            response = client.getresponse()
+            raw = response.read()
+            return response.status, dict(response.getheaders()), json.loads(raw) if raw else None
+        finally:
+            client.close()
+
+    def setUp(self):
+        for pid in self.pids:
+            (self.root / 'projects' / pid / direct.INDEX_NAME).unlink(missing_ok=True)
+
+    def measure(self, path):
+        calls = []
+        batches = []
+        real_run = self.backend._run
+        real_batch = direct.run_batch
+
+        def run(action, project, actor, args, *rest, **kwargs):
+            calls.append((action, project))
+            return real_run(action, project, actor, args, *rest, **kwargs)
+
+        def batch(root, sql, timeout=direct.READ_TIMEOUT_SECONDS):
+            batches.append(sql)
+            return real_batch(root, sql, timeout=timeout)
+        with patch.object(self.backend, '_run', side_effect=run), \
+                patch.object(direct, 'run_batch', side_effect=batch):
+            status, headers, data = self.request('GET', path, token=self.token)
+        work = [call for call in calls if call[0] == 'work']
+        return status, headers, data, work, batches
+
+    def test_cold_page_one_direct_batch_for_p_projects(self):
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        self.assertEqual(200, status, data)
+        self.assertIs(True, data['complete'], data.get('complete'))
+        self.assertEqual(2, len(data['items']))
+        self.assertEqual([], work)
+        self.assertEqual(1, len(batches), len(batches))
+        for pid in self.pids:
+            self.assertIsNotNone(direct.read_index(self.root / 'projects' / pid), pid)
+        self.assertIn('work;dur=', headers.get('Server-Timing') or headers.get('server-timing') or '')
+
+    def test_warm_page_one_direct_batch_and_no_work(self):
+        self.measure('/v1/agents?limit=100')
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        self.assertEqual(200, status, data)
+        self.assertIs(True, data['complete'], data.get('complete'))
+        self.assertEqual([], work)
+        self.assertEqual(1, len(batches), len(batches))
+        for pid in self.pids:
+            self.assertIsNotNone(direct.read_index(self.root / 'projects' / pid), pid)
+
+    def test_absent_index_reads_direct_but_damaged_index_falls_back_visibly(self):
+        # Absent index on a clean project: direct read, one batch, no work (this is the cold state).
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        self.assertEqual(200, status, data)
+        self.assertIs(True, data['complete'], data.get('complete'))
+        self.assertEqual([], work)
+        self.assertEqual(1, len(batches))
+        # Delete one index -> absent again: still direct, complete true, no work.
+        victim = self.pids[-1]
+        victim_path = self.root / 'projects' / victim / direct.INDEX_NAME
+        victim_path.unlink()
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        self.assertEqual(200, status, data)
+        self.assertIs(True, data['complete'], data.get('complete'))
+        self.assertEqual([], work)
+        self.assertEqual(1, len(batches))
+        self.assertIsNotNone(direct.read_index(self.root / 'projects' / victim))
+        # A DAMAGED index is not absent: visible work-path fallback (complete false, work process), as .592.
+        victim_path.write_text('{damaged', encoding='utf-8')
+        status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
+        self.assertEqual(200, status, data)
+        self.assertIs(False, data['complete'], data.get('complete'))
+        self.assertTrue(work, work)
+        self.assertEqual(1, len(batches), len(batches))
 
 
 if __name__ == '__main__':
