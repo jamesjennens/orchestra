@@ -108,19 +108,33 @@ class ClientRouteGuardR9Tests(unittest.TestCase):
                         client.request('POST', path, {'preview': preview})
                     connection.assert_not_called()
 
-    def test_account_change_helpers_validate_the_id_before_quoting_or_sending(self):
+    def test_account_change_helpers_refuse_only_path_changing_ids_before_sending(self):
         client = http_client.Client('http://127.0.0.1:8080')
-        for user_id in ('usr%2F1', 'usr%2f1', 'x%2F..%2Fusr_123', 'bad id', '-bad', 'a' * 129):
+        hostile = ['usr/1', 'usr\\1', 'usr%2F1', 'usr%2f1', 'x%2F..%2Fusr_123', '.', '..']
+        hostile += ['usr' + chr(value) + '1' for value in (*range(32), *range(127, 160))]
+        for user_id in hostile:
             for helper in ('change_password', 'disable_account'):
-                for preview in (True, False):
-                    with self.subTest(user_id=user_id, helper=helper, preview=preview), \
+                for preview in (True, False, 1):
+                    error = TypeError if type(preview) is int else ValueError
+                    message = 'preview must be a boolean' if type(preview) is int else 'canonical'
+                    with self.subTest(user_id=repr(user_id), helper=helper, preview=preview), \
                             mock.patch.object(client, 'request') as request:
-                        with self.assertRaisesRegex(ValueError, 'canonical'):
+                        with self.assertRaisesRegex(error, message):
                             if helper == 'change_password':
                                 client.change_password(user_id, 'new-password', preview=preview)
                             else:
                                 client.disable_account(user_id, preview=preview)
                         request.assert_not_called()
+        for user_id in ('usr 1', 'bad id', '-bad', 'a' * 129):
+            for helper in ('change_password', 'disable_account'):
+                for preview in (True, False):
+                    with self.subTest(legacy_id=user_id, helper=helper, preview=preview), \
+                            mock.patch.object(client, 'request', return_value={}) as request:
+                        if helper == 'change_password':
+                            client.change_password(user_id, 'new-password', preview=preview)
+                        else:
+                            client.disable_account(user_id, preview=preview)
+                        request.assert_called_once()
 
 
 class AccountChangeReviewR9NodeTests(unittest.TestCase):
