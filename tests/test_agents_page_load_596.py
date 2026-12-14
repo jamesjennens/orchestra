@@ -394,6 +394,17 @@ class ColdPageDirectTests(unittest.TestCase):
             self.assertIsNotNone(direct.read_index(self.root / 'projects' / pid), pid)
         self.assertIn('work;dur=', headers.get('Server-Timing') or headers.get('server-timing') or '')
 
+    def test_project_route_cold_uses_one_direct_batch_and_no_work(self):
+        status, headers, data, work, batches = self.measure('/v1/projects/%s/agents' % self.pids[0])
+        self.assertEqual(200, status, data)
+        self.assertEqual(2, data['total'])
+        self.assertEqual([], work)
+        self.assertEqual(1, len(batches), len(batches))
+        self.assertIsNotNone(direct.read_index(self.root / 'projects' / self.pids[0]))
+        timing = headers.get('Server-Timing') or headers.get('server-timing') or ''
+        for phase in ('claiming;dur=', 'work;dur=', 'own;dur='):
+            self.assertIn(phase, timing, timing)
+
     def test_warm_page_one_direct_batch_and_no_work(self):
         self.measure('/v1/agents?limit=100')
         status, headers, data, work, batches = self.measure('/v1/agents?limit=100')
