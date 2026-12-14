@@ -322,7 +322,8 @@ class Client:
     def change_password(self, user_id, new_password, current_password=None, key=None, preview=False):
         if type(preview) is not bool:
             raise TypeError('preview must be a boolean')
-        if not isinstance(user_id, str) or not ACCOUNT_CHANGE_ID.fullmatch(user_id):
+        if not isinstance(user_id, str) or user_id in ('.', '..') \
+                or re.search(r'[/\\%\x00-\x1f\x7f-\x9f]', user_id):
             raise ValueError('account change request path must be canonical')
         body = {'new_password': new_password, 'current_password': current_password}
         if preview is True:
@@ -350,7 +351,8 @@ class Client:
     def disable_account(self, user_id, key=None, preview=False):
         if type(preview) is not bool:
             raise TypeError('preview must be a boolean')
-        if not isinstance(user_id, str) or not ACCOUNT_CHANGE_ID.fullmatch(user_id):
+        if not isinstance(user_id, str) or user_id in ('.', '..') \
+                or re.search(r'[/\\%\x00-\x1f\x7f-\x9f]', user_id):
             raise ValueError('account change request path must be canonical')
         path = '/v1/accounts/%s/disable' % quote(user_id, safe='')
         if preview is False:
