@@ -579,6 +579,22 @@ class R7RosterDegradedAuthorityTests(http_scores.BriefAndRosterScoresTests):
         self.assertEqual('budget_exceeded', res.data.get('scores_unavailable'))
         self.assertTrue(all(item.get('score_summary') is None for item in res.data.get('items', [])))
 
+    def test_t8_roster_read_failed_returns_403_when_access_lost(self):
+        # The failed-read outcome takes the same final authority check as the over-budget one: access lost
+        # during a FAILED scores_read (HttpError) answers 403, never a 200 `read_failed` roster.
+        from http_service import HttpError
+        self._mutate(lambda: self.service.state['memberships'][self.alpha].update({self.blair_id: 'coordinator'}))
+
+        def fail_and_revoke(*args, **kwargs):
+            with self.service.store.lock:
+                self.service.state['memberships'][self.alpha][self.blair_id] = 'contributor'
+            raise HttpError(503, 'uncertain', 'the canonical read failed during test')
+
+        with mock.patch.object(self.backend, 'scores_read', side_effect=fail_and_revoke):
+            res = self.request('GET', '/v1/projects/%s/assignment-roster?include_scores=true' % self.alpha,
+                               token=self.blair)
+        self.assertEqual(403, res.status, res.data)
+
 
 @http_scores.without_inherited_tests
 class R7BackendMutantPinsTests(http_scores.BriefAndRosterScoresTests):
@@ -700,6 +716,36 @@ class R7BackendMutantPinsTests(http_scores.BriefAndRosterScoresTests):
         authority = parsed.get('authority') or {}
         # The call site is the agent-grant one (not the agent-self fallback the previous test pins).
         self.assertEqual('agent-grant', authority.get('kind'), parsed)
+        expected = datetime.fromtimestamp(base_now + 0.5, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        self.assertEqual(expected, authority.get('time'))
+
+    def test_t7_role_void_evidence_uses_service_now_with_subsecond(self):
+        # Alex's session (role) voids the assessment of Blair's agent: the role call site too must take its
+        # evidence time from service._now() with sub-second precision, under the same patched clocks.
+        assess = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+            'schema_version': 1, 'operation': 'record-claim-check', 'operation_id': 'op-t7-assess',
+            'subject_actor': self.a_actor, 'subject_comment_id': self.c1, 'subject_role': 'builder',
+            'claims_held': 1, 'claims_refuted': 0,
+        }, token=self.b_secret, key='op-t7-assess')
+        self.assertEqual(201, assess.status, assess.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        assess_cid = [c['id'] for c in t1_row['comments'] if 'op-t7-assess' in c.get('text', '')][0]
+        base_now = int(self.service._now())
+        with mock.patch.object(self.service, '_now', return_value=base_now + 0.5), \
+                mock.patch.object(self.service, '_expiry_now', return_value=float(base_now + 120)):
+            void_res = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+                'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': 'op-t7-void',
+                'target_comment_id': assess_cid, 'reason': 'Void by the coordinator role session',
+            }, token=self.alex, key='op-t7-void')
+        self.assertEqual(201, void_res.status, void_res.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        void_c = [c for c in t1_row['comments'] if 'op-t7-void' in c.get('text', '')][0]
+        _kind, parsed = agent_scores._classify(void_c['text'])
+        authority = parsed.get('authority') or {}
+        # The call site is the role one (a person's session holding coordinate), not agent-grant or agent-self.
+        self.assertEqual('role', authority.get('kind'), parsed)
         expected = datetime.fromtimestamp(base_now + 0.5, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
         self.assertEqual(expected, authority.get('time'))
 

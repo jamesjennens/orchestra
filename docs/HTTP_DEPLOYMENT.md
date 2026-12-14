@@ -4558,9 +4558,10 @@ list) name its author; `reversed` then reads `true` and the assessment stands ag
 `scope: own` a caller's listing shows only the voids their own lanes made. Legacy evidence-free
 voids written before this model (Slice 2 / kittrial-5bb.669) continue to fold against live
 coordinator standing for backward compatibility. New voids carry write-time authority evidence when
-written with an agent credential (`agent-self` for the assessor's own void, `agent-grant` for a
-void by standing) or by coordinator role/grant standing; a person's own void, a worker
-credential's own void, and a host operator's void store no write-time evidence. Because void
+they are written with an agent credential (agent-grant when the agent holds a coordinator grant in
+the project, else agent-self for its own void), by coordinator role or grant standing, or by a
+host operator's standing (operator). A person's own void, a worker credential's own void and a
+host operator's own void store none. Because void
 authority evidence is self-certifying at read time, the reserved
 comment-prefix gate on raw comment writes is the trust boundary that prevents unverified
 callers from planting forged evidence.
