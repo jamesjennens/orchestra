@@ -250,14 +250,16 @@ class ProjectRouteCoverageTests(fixes.EndpointCase):
 
 @unittest.skipIf(realbd.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class ColdPageDirectTests(unittest.TestCase):
-    """kittrial-5bb.596 r3 F2 on a real bd/dolt deployment: P=10 projects all absent-index and cold.
+    """kittrial-5bb.596 r3 F2 / r4 M1 on a real bd/dolt deployment: P=10 projects all absent-index and cold.
 
     Plan tests 4-5 as COUNT gates per C4 (one direct batch, zero work processes, complete:true; no wall-clock
-    assertion), and the absent-vs-damaged index split the coordinator asked to pin. One project (pp) has more
-    than the page bound's 1,000 rows, so a full work projection (mutant M4) would leave complete:false.
+    assertion), and the absent-vs-damaged index split the coordinator asked to pin. One project (pp) sits AT the
+    page bound's 1,000 rows, so the cold page stays complete:true and builds its index; a separate over-bound
+    project (big, 1,200 rows) pins complete:false and no partial index (r4 M1).
     """
     PROJECTS = 10
-    BIG_ROWS = 1200
+    BIG_ROWS = 1000
+    OVER_BOUND_ROWS = 1200
     SMALL_ROWS = 20
     AGENTS = 2
 
@@ -270,7 +272,8 @@ class ColdPageDirectTests(unittest.TestCase):
         cls._server = None
         try:
             cls.pids = ['pp'] + ['cold%02d' % i for i in range(1, cls.PROJECTS)]
-            for pid in cls.pids[1:]:
+            cls.big = 'big'
+            for pid in cls.pids[1:] + [cls.big]:
                 proj = cls.root / 'projects' / pid
                 proj.mkdir(parents=True)
                 init = [str(cls.root / 'bin' / 'bd'), 'init', '--server', '--external', '--server-host', '127.0.0.1',
@@ -280,9 +283,14 @@ class ColdPageDirectTests(unittest.TestCase):
                                       capture_output=True, text=True, timeout=300)
                 if done.returncode:
                     raise AssertionError('bd init %s failed: %s %s' % (pid, done.stdout[-300:], done.stderr[-300:]))
-            for pid in cls.pids:
+            for pid in cls.pids + [cls.big]:
                 proj = cls.root / 'projects' / pid
-                count = cls.BIG_ROWS if pid == 'pp' else cls.SMALL_ROWS
+                if pid == 'pp':
+                    count = cls.BIG_ROWS
+                elif pid == cls.big:
+                    count = cls.OVER_BOUND_ROWS
+                else:
+                    count = cls.SMALL_ROWS
                 rows = ''.join(json.dumps({'title': 'task %d' % index, 'status': 'open', 'priority': 2,
                                            'issue_type': 'task', 'assignee': None,
                                            'created_at': '2026-11-01T00:00:00Z'}) + '\n'
@@ -292,7 +300,7 @@ class ColdPageDirectTests(unittest.TestCase):
                                       capture_output=True, text=True, timeout=600)
                 if done.returncode:
                     raise AssertionError('bd import %s failed: %s %s' % (pid, done.stdout[-300:], done.stderr[-300:]))
-            for pid in cls.pids:
+            for pid in cls.pids + [cls.big]:
                 sql = "USE `%s`; CALL DOLT_COMMIT('-Am', 'import');" % pid
                 done = subprocess.run([str(cls.root / 'bin' / 'dolt'), '--host', '127.0.0.1', '--port', str(cls.port),
                                        '--no-tls', '--user', 'root', 'sql', '--result-format', 'json'],
@@ -305,7 +313,7 @@ class ColdPageDirectTests(unittest.TestCase):
             cls.service = http_auth.Service(store)
             with store.lock:
                 state = cls.service.state
-                for pid in cls.pids:
+                for pid in cls.pids + [cls.big]:
                     state['projects'][pid] = {'id': pid, 'name': pid, 'created_by': user['id'],
                                               'created_at': '2026-12-14T00:00:00Z', 'archived': False}
                     state['memberships'][pid] = {user['id']: 'owner'}
@@ -361,7 +369,7 @@ class ColdPageDirectTests(unittest.TestCase):
             client.close()
 
     def setUp(self):
-        for pid in self.pids:
+        for pid in self.pids + [self.big]:
             (self.root / 'projects' / pid / direct.INDEX_NAME).unlink(missing_ok=True)
 
     def measure(self, path):
@@ -439,6 +447,18 @@ class ColdPageDirectTests(unittest.TestCase):
         self.assertIs(False, data['complete'], data.get('complete'))
         self.assertTrue(work, work)
         self.assertEqual(1, len(batches), len(batches))
+
+    def test_over_bound_reads_incompletely_and_writes_no_partial_index(self):
+        # r4 M1: a project past the page bound is read truthfully as incomplete and its index is NOT
+        # written from the truncated page (a complete:true truncation would poison closed_open).
+        big_path = self.root / 'projects' / self.big / direct.INDEX_NAME
+        self.assertIsNone(direct.read_index(self.root / 'projects' / self.big))
+        status, headers, data, work, batches = self.measure('/v1/projects/%s/agents' % self.big)
+        self.assertEqual(200, status, data)
+        self.assertIs(False, data['complete'], data.get('complete'))
+        self.assertEqual(1, len(batches), len(batches))
+        self.assertIsNone(direct.read_index(self.root / 'projects' / self.big))
+        self.assertFalse(big_path.exists(), 'a truncated read must not write an index')
 
 
 if __name__ == '__main__':
