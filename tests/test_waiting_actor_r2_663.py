@@ -27,7 +27,8 @@ from test_briefing import PROJECT, TASK, checkpoint, rows
 from test_lane_state import Writes
 from test_http_web import TeamHarness
 from test_review_workflow_additive import chain_row
-from test_endpoint_authority_block import EndpointHarness, OWNER, PROJECT as EP_PROJECT, TASK as EP_TASK, session_block
+from test_endpoint_authority_block import (EndpointHarness, OWNER, COORDINATOR, PROJECT as EP_PROJECT,
+                                           TASK as EP_TASK, session_block)
 
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
 DAY = timedelta(days=1)
@@ -83,6 +84,14 @@ def board_named(data, ops, authority_state, actor):
 
 def members(*uids):
     return dict(users={uid: {} for uid in uids}, memberships={PROJECT: {uid: 'coordinator' for uid in uids}})
+
+
+class FrozenClock(datetime):
+    """``datetime`` whose ``now()`` is NOW: the flip's local ``from datetime import datetime`` sees it."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return NOW if tz is None else NOW.astimezone(tz)
 
 
 class TempRoot(unittest.TestCase):
@@ -255,34 +264,36 @@ class ExactRetryTests(TempRoot):
     """cx05: an exact retry of a paired receipt returns the stored result, whatever the policy is now."""
 
     def first(self, ops, flip):
+        """The first write; its payload is kept, because an exact retry is the SAME request again."""
         config(self.root, ops, True, flip)
         data = rows()
         store = Writes(data)
-        native(self.root, data, checkpoint(data, lane_state=dict(ROLE)), store, now=NOW)
-        return data, store
+        payload = checkpoint(data, lane_state=dict(ROLE))
+        native(self.root, data, payload, store, now=NOW)
+        return data, store, payload
 
-    def assert_stored_retry(self, data, store, **kw):
+    def assert_stored_retry(self, data, store, payload, **kw):
         before = data[0]['comments'][-1]['text']
         count = len(store.calls)
-        answer = native(self.root, data, checkpoint(data, lane_state=dict(ROLE)), store, **kw)
+        answer = native(self.root, data, payload, store, **kw)
         self.assertTrue(answer.get('reconciled') or answer.get('lane_state', {}).get('reconciled'), answer)
         self.assertEqual(count, len(store.calls))
         self.assertEqual(before, data[0]['comments'][-1]['text'])
 
     def test_retry_after_the_operator_changes_returns_the_stored_result(self):
-        data, store = self.first(['ops'], NOW - DAY)
+        data, store, payload = self.first(['ops'], NOW - DAY)
         config(self.root, ['someone-else'], True, NOW - DAY)
-        self.assert_stored_retry(data, store, now=NOW)
+        self.assert_stored_retry(data, store, payload, now=NOW)
 
     def test_retry_after_the_switch_goes_off_returns_the_stored_result(self):
-        data, store = self.first(['ops'], NOW - DAY)
+        data, store, payload = self.first(['ops'], NOW - DAY)
         config(self.root, ['ops'], False)
-        self.assert_stored_retry(data, store, now=NOW)
+        self.assert_stored_retry(data, store, payload, now=NOW)
 
     def test_retry_after_the_week_with_no_candidate_returns_the_stored_result(self):
-        data, store = self.first([], NOW - DAY)
+        data, store, payload = self.first([], NOW - DAY)
         config(self.root, [], True, NOW - DAY - timedelta(days=7))
-        self.assert_stored_retry(data, store, now=NOW)
+        self.assert_stored_retry(data, store, payload, now=NOW)
 
 
 class AuditDamageTests(TempRoot):
@@ -318,7 +329,7 @@ class AuditDamageTests(TempRoot):
         self.damaged(dict(schema_version=1, entries=[on, off]))
         warnings = []
         self.assertIsNone(admin.waiting_on_actor_flip_at(self.root, warnings=warnings))
-        self.assertTrue(any('disagree' in w for w in warnings), warnings)
+        self.assertTrue(any('disagrees' in w for w in warnings), warnings)
 
     def test_a_damaged_audit_keeps_a_native_write_in_warn_mode(self):
         self.damaged(dict(schema_version=999, entries=[self.entry(NOW - timedelta(days=30))]), ops=())
@@ -445,14 +456,14 @@ class FlipRecoveryTests(TempRoot):
         self.assertLessEqual(lane_state.parse_moment(result['flip_at'], 'flip_at'), datetime.now(timezone.utc))
 
     def test_two_damaged_audits_in_one_second_are_both_kept(self):
+        # The clock is frozen for the flip, so both damaged copies carry the same UTC second.
         config(self.root, ['ops-1'], True, NOW - DAY)
-        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        stamp = NOW.strftime('%Y%m%dT%H%M%SZ')
         existing = self.root / ('%s.damaged-%s' % (admin.WAITING_ACTOR_AUDIT, stamp))
         existing.write_text('kept earlier', encoding='utf-8')
         (self.root / admin.WAITING_ACTOR_AUDIT).write_text('not json', encoding='utf-8')
-        admin.waiting_actor_writes_command(self.root, 'ops-1', 'off')
-        if datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') != stamp:
-            self.skipTest('the clock moved to the next second; the same-second collision could not be forced')
+        with mock.patch('datetime.datetime', FrozenClock):
+            admin.waiting_actor_writes_command(self.root, 'ops-1', 'off')
         self.assertEqual('kept earlier', existing.read_text(encoding='utf-8'))
         asides = [p.name for p in self.root.iterdir() if p.name.startswith(admin.WAITING_ACTOR_AUDIT + '.damaged-')]
         self.assertEqual(2, len(asides), asides)
@@ -499,7 +510,7 @@ class ValidationBeforeWriteTests(EndpointHarness):
 
     def test_endpoint_long_operator_leaves_no_half_checkpoint_and_no_unknown_operation(self):
         self.tracker.row.update(assignee=OWNER, comments=[], status='in_progress')
-        self.state['memberships'][EP_PROJECT] = {OWNER: 'owner'}
+        self.state['memberships'][EP_PROJECT] = {OWNER: 'contributor'}
         self.save()
         self.deployment(operators=['x' * 97], waiting_on_actor_writes=True)
         entry = dict(schema_version=1, waiting_on_actor_writes=True, set_by='ops-1', previous=False,
@@ -507,7 +518,7 @@ class ValidationBeforeWriteTests(EndpointHarness):
         (self.root / admin.WAITING_ACTOR_AUDIT).write_text(json.dumps(dict(schema_version=1, entries=[entry])),
                                                            encoding='utf-8')
         data = [self.tracker.row]
-        payload = checkpoint(rows(), lane_state=dict(ROLE, task=EP_TASK))
+        payload = checkpoint(rows(), lane_state=dict(ROLE, task=EP_TASK))  # the one candidate is the long operator
         current, _ = b.checkpoints(data[0])
         payload.update(task=EP_TASK, previous=str(current[1]['id']) if current else None,
                        activity_cursor=b.activity_cursor(b.snapshot(data, EP_PROJECT, EP_TASK)))
@@ -532,6 +543,67 @@ class ValidationBeforeWriteTests(EndpointHarness):
             with sqlite3.connect(str(journal)) as conn:
                 states = [row[0] for row in conn.execute('select state from operations')]
             self.assertNotIn('unknown', states)
+
+
+
+class EndpointCoordinatorSetTests(EndpointHarness):
+    """cx01 end to end through endpoint.execute: the endpoint gives the writer the membership the board reads."""
+
+    def checkpoint_as_owner(self, operators, members):
+        self.tracker.row.update(assignee=OWNER, comments=[], status='in_progress')
+        self.state['memberships'][EP_PROJECT] = members
+        self.save()
+        self.deployment(operators=operators, waiting_on_actor_writes=True)
+        entry = dict(schema_version=1, waiting_on_actor_writes=True, set_by='ops-1', previous=False,
+                     set_at=(NOW - DAY).isoformat())
+        (self.root / admin.WAITING_ACTOR_AUDIT).write_text(json.dumps(dict(schema_version=1, entries=[entry])),
+                                                           encoding='utf-8')
+        data = [self.tracker.row]
+        payload = checkpoint(rows(), lane_state=dict(ROLE, task=EP_TASK))
+        current, _ = b.checkpoints(data[0])
+        payload.update(task=EP_TASK, previous=str(current[1]['id']) if current else None,
+                       activity_cursor=b.activity_cursor(b.snapshot(data, EP_PROJECT, EP_TASK)))
+        backend = http_service.EndpointBackend.__new__(http_service.EndpointBackend)
+        action, _, args, attachments = backend._command('checkpoints.add', None, EP_PROJECT,
+                                                        dict(payload, task_id=EP_TASK))
+        request = dict(project=EP_PROJECT, actor=OWNER, action=action, args=args, attachments=attachments,
+                       operation_id='cp-cx01-%d' % len(members))
+        with mock.patch.object(b, 'utc_now', return_value=NOW):
+            return json.loads(self.web(request, session_block(OWNER, auth.CAP_CHECKPOINTS))['stdout'])
+
+    def test_operator_and_member_coordinator_name_nobody_through_endpoint(self):
+        answer = self.checkpoint_as_owner(['ops'], {OWNER: 'contributor', COORDINATOR: 'coordinator'})
+        self.assertNotIn('waiting_on_actor', lane_state.parse(self.tracker.row['comments'][-1]['text']))
+        self.assertTrue(any('write waiting_on as' in w for w in answer.get('warnings', [])), answer)
+
+    def test_member_coordinator_alone_is_named_through_endpoint(self):
+        self.checkpoint_as_owner([], {OWNER: 'contributor', COORDINATOR: 'coordinator'})
+        self.assertEqual(COORDINATOR, lane_state.parse(self.tracker.row['comments'][-1]['text'])['waiting_on_actor'])
+
+
+class NativeWithdrawnTests(TempRoot):
+    """cx11 on the native writer: a withdrawn invitation names nobody (the canonical projection clears it)."""
+
+    def test_native_withdrawn_invitation_names_nobody(self):
+        import review_workflow as rw
+        config(self.root, ['ops'], True, NOW - DAY)
+        data = [chain_row(TASK, 'invite-a', ACTOR, request=True)]
+        withdraw = dict(schema_version=1, operation='withdraw', operation_id='w-1', task=TASK, previous='2',
+                        contribution='1', reason='Re-scoped')
+        data[0]['comments'].append(dict(id='3', text=rw.PREFIX + json.dumps(withdraw), author=ACTOR,
+                                        created_at='2026-09-16T00:00:00Z'))
+        store = Writes(data)
+        native(self.root, data, checkpoint(data, lane_state=dict(REVIEW)), store, now=NOW)
+        self.assertNotIn('waiting_on_actor', last_lane(data))
+
+
+class OperationsGuideTests(unittest.TestCase):
+    """The rollback limit and the switch are written where the operator reads them (kittrial-5bb.663 r2 Q2)."""
+
+    def test_the_operations_guide_describes_the_switch_and_the_one_minute_wait(self):
+        guide = ' '.join((ROOT / 'docs' / 'OPERATIONS.md').read_text(encoding='utf-8').split())
+        self.assertIn('waiting_on_actor_writes', guide)
+        self.assertIn('After OFF, wait one minute before any rollback', guide)
 
 
 if __name__ == '__main__':
