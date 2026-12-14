@@ -3508,11 +3508,18 @@ class Service:
                 with self._accepted_lock:
                     accepted = bool(self._accepted_activity)
                 # kittrial-5bb.207 (v4 MUST-4 a): accepted wait observations count as work to finish too.
-                if (not self._pending_activity and not accepted) or time.monotonic() >= deadline:
+                # kittrial-5bb.596 r4 N1: an unsaved refusal audit (save_soon left it in memory) is work to finish too.
+                unsaved = self.store.unsaved_since is not None
+                if (not self._pending_activity and not accepted and not unsaved) or time.monotonic() >= deadline:
                     return
                 self.store.refresh_authority(reload=True, wait=max(0.0, deadline - time.monotonic()))
                 if time.monotonic() < deadline:
                     self._flush_activity(force=True, wait=max(0.0, deadline - time.monotonic()))
+                if self.store.unsaved_since is not None and time.monotonic() < deadline:
+                    try:
+                        self.store.save(wait=max(0.0, deadline - time.monotonic()))
+                    except TimeoutError:
+                        pass
             except HttpError:
                 pass
             finally:
