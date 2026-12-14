@@ -248,7 +248,8 @@ class ProjectRouteCoverageTests(fixes.EndpointCase):
             self.assertIn(phase, timing, timing)
 
 
-@unittest.skipIf(realbd.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
+@unittest.skipIf(realbd.BD is None or realbd.endpoint is None or not sys.platform.startswith('linux'),
+                 'requires a real bd binary and the POSIX endpoint on Linux')
 class ColdPageDirectTests(unittest.TestCase):
     """kittrial-5bb.596 r3 F2 / r4 M1 on a real bd/dolt deployment: P=10 projects all absent-index and cold.
 
