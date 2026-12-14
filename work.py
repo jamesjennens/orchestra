@@ -1079,10 +1079,11 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
     """The Agents page's light projection over rows the caller already holds (kittrial-5bb.596 r3 F2).
 
     The same review/claimability/checkpoint facts the full queue projects, but only the fields the
-    agents page's attention reads, and it stops once ``bound`` active rows are collected: a cold or
-    warm page does not build the whole ``work.queue`` item for every task. The full ``work`` read is
-    unchanged (it calls :func:`queue`). Order is the queue's own ``(whose_move, review state, task)``
-    order over the collected rows.
+    agents page's attention reads. Every active row is considered and sorted in the queue's own
+    ``(whose_move, review state, task)`` order, then only the displayed page builds the heavier
+    checkpoint fields; a page with rows past its bound reports the true ``total`` and ``next_offset``
+    so a truncated read is never reported complete and never writes a partial index (r4, M1). The
+    full ``work`` read is unchanged (it calls :func:`queue`).
     """
     a = args
     from lifecycle import events_by_dimension, integration_evidence
@@ -1100,7 +1101,6 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
     task_rows = {row['id']: row for row in rows if isinstance(row, dict) and row.get('id')}
     snap_index = snapshot_index(rows)
     page_size = WORK_WHOLE_MAX if a.whole else a.limit
-    bound = bound if bound is not None else page_size
     items = []
     checkpoint_states = {}
     attention_snapshots = {}
@@ -1124,8 +1124,6 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
                           'redelivered': False, 'open_review_items': [], 'open_review_items_total': 0,
                           'pending_review_requests': [], 'recommended_by': [], 'contribution_author': None,
                           'all_assignment_notices': [], 'assignment_notices': {}, 'whose_move': 'unknown'})
-            if bound is not None and len(items) >= bound:
-                break
             continue
         if row.get('issue_type') in ('event', 'gate') or is_merge_slot(row):
             continue
@@ -1241,20 +1239,19 @@ def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operat
             'whose_move': move,
         }
         items.append(item)
-        if len(items) >= bound:
-            break
-    for item in items:
+    priority = {'changes-requested': 0, 'error': 1, 'awaiting-review': 2, 'legacy-review-ready': 2,
+                'awaiting-integration': 3, 'held': 3}
+    items.sort(key=lambda r: (0 if r['whose_move'] == 'you' else 1, priority.get(r['review_state'], 4), r['task']))
+    page_items = items[a.offset:a.offset + page_size]
+    for item in page_items:
         task = item['task']
         row = task_rows.get(task, {})
         fields = checkpoint_queue_fields(rows, row, checkpoint_states.get(task), provenance_writes=provenance_writes,
                                          full=attention_snapshots.get(task), selection_cache=attention_selections,
                                          index=snap_index)
         item.update(fields)
-    priority = {'changes-requested': 0, 'error': 1, 'awaiting-review': 2, 'legacy-review-ready': 2,
-                'awaiting-integration': 3, 'held': 3}
-    items.sort(key=lambda r: (0 if r['whose_move'] == 'you' else 1, priority.get(r['review_state'], 4), r['task']))
-    page_items = items[a.offset:a.offset + page_size]
-    return {'owner': owner, 'total': len(page_items), 'items': page_items, 'next_offset': None,
+    return {'owner': owner, 'total': len(items), 'items': page_items,
+            'next_offset': a.offset + page_size if a.offset + page_size < len(items) else None,
             'coverage': 'Fresh current view; light agents-page projection (kittrial-5bb.596 r3 F2).'}
 
 def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes=None, journal=None,
