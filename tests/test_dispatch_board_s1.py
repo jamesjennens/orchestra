@@ -17442,5 +17442,764 @@ class AuthorityModelR12Tests(unittest.TestCase):
         self.assertLess(dt, 0.90, 'Opus N-3: Hold #1 authority lock wait must follow interface_lock.TIMEOUT (%.2fs)' % dt)
 
 
+class AuthorityModelR13Tests(unittest.TestCase):
+    """kittrial-5bb.687.1 S1 r13 fail-first pins for Opus r12 RC items:
+    - s1r12-m1-standing-first-all-discovery (M1, MUST): hold #1 & hold #2 discovery/drift faults + H10 + PM fallback
+    - s1r12-m2-exit1-pending-key (M2, MUST, Q-A(a)): measured bd 1.2.2 pre-write flag refusals clear pending key
+    - s1r12-s1-last-deps-pin (S1, SHOULD): real-bd parent-child FIRST of two --deps flags (kills M1m_last_deps_only)
+    - s1r12-s2-r1101-clear-rule-pin (S2, SHOULD): unrecognised exit 1 keeps pending key (kills R01m_clear_on_unknown_native_failure)
+    - s1r12-s3-program-ever-pin (S3, SHOULD): program_ever-only INDETERMINATE unresolved parent (kills R03m_no_program_ever_check)
+    - s1r12-s4-unfinished-project-pin (S4, SHOULD): unfinished project non-reader 404 (kills R04m_unfinished_not_checked)
+    - s1r12-n2-envelope-advice (N2, SHOULD): R11-02 envelope names new task ID & kept key without inner retry advice."""
+
+    setUp = AuthorityModelR9Tests.setUp
+    tearDown = AuthorityModelR9Tests.tearDown
+    _write_http_state = AuthorityModelR9Tests._write_http_state
+    _live_link_items = AuthorityModelR9Tests._live_link_items
+    _sample_local_lane = AuthorityModelR9Tests._sample_local_lane
+    _sample_shared_lane = AuthorityModelR9Tests._sample_shared_lane
+
+    def _r13_board_state(self):
+        auth = copy.deepcopy(self.auth_state)
+        auth['projects']['otherproj'] = {'id': 'otherproj', 'name': 'otherproj', 'created_at': '2026-12-01T00:00:00Z'}
+        auth['memberships']['otherproj'] = {'usr_oth0000000000001': 'owner'}
+        auth['users']['usr_oth0000000000001'] = {
+            'id': 'usr_oth0000000000001', 'username': 'oth', 'display_name': 'Oth',
+            'superuser': False, 'disabled': False,
+        }
+        auth['sessions']['sess_oth'] = {
+            'user_id': 'usr_oth0000000000001', 'revoked': False,
+            'absolute_expires': 4_000_000_000.0, 'idle_expires': 4_000_000_000.0,
+        }
+        auth['agents'] = {
+            'agent_00000000000000b1': {
+                'id': 'agent_00000000000000b1', 'name': 'k1', 'enabled': True,
+                'owner': 'usr_oth0000000000001', 'projects': ['otherproj'], 'scopes': ['read'],
+            },
+        }
+        auth['coordinator_grants'] = {
+            'otherproj': {
+                'agent_00000000000000b1': {
+                    'granted_by': 'usr_oth0000000000001', 'granted_at': '2026-12-01T00:00:00Z',
+                },
+            },
+        }
+        auth['credentials'] = {
+            'cred_k1': {
+                'id': 'cred_k1', 'user_id': 'usr_oth0000000000001',
+                'agent_id': 'agent_00000000000000b1', 'project_id': None,
+                'scopes': ['read'], 'revoked': False,
+                'issued_at': 1_700_000_000.0, 'expires_at': 4_000_000_000.0,
+            },
+        }
+        (self.projects / 'otherproj' / '.beads').mkdir(parents=True, exist_ok=True)
+        (self.projects / 'otherproj' / '.beads' / 'metadata.json').write_text(
+            '{"schema_version": 1}\n', encoding='utf-8'
+        )
+        return auth
+
+    def _r13_board_handler(self, state, links_map, native_fail=None, on_native_call=None):
+        import contextlib
+        import endpoint
+        import http_auth
+        import http_service
+        import io
+        import reference_records
+        st_path = self._write_http_state(state)
+        store = http_auth.Store(st_path)
+        svc = http_service.Service(store)
+        ep = http_service.EndpointBackend(
+            sys.executable, str(Path(endpoint.__file__).resolve()), str(self.root), service=svc,
+        )
+        native_fail = native_fail if native_fail is not None else {}
+
+        def _fake_native(argv, env=None, timeout=None):
+            pdir = Path(argv[argv.index('--directory') + 1]).name
+            if callable(on_native_call):
+                override = on_native_call(pdir, argv)
+                if override is not None:
+                    return override
+            mode = native_fail.get(pdir)
+            if mode == 'rc1':
+                return subprocess.CompletedProcess(argv, 1, '', 'Error: failed to open database: corrupt\n')
+            if mode == 'garbage':
+                return subprocess.CompletedProcess(argv, 0, '{"id": "x", unterminated\n', '')
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', ''
+            )
+
+        def _fake_links(rows, ops=None):
+            for r in (rows or ()):
+                rid = str(r.get('id', ''))
+                for pname, items in links_map.items():
+                    if rid.startswith(pname + '-'):
+                        return {'schema_version': 1, 'items': items}
+            return {'schema_version': 1, 'items': []}
+
+        def _main_endpoint(action, project_id, actor, args, *, authority=None, require_authority=False, extra=None,
+                           operation_id=None, route=None, timeout=None, **_kw):
+            req = {'project': project_id, 'actor': actor, 'action': action, 'args': list(args), 'attachments': {}}
+            if extra:
+                req.update({k: v for k, v in extra.items() if v is not None})
+            if authority:
+                req['authority'] = authority
+            argv = ['endpoint.py', '--root', str(self.root), '--authority-store', ep.authority_store,
+                    '--authority-lock', ep.authority_lock, '--service-namespace', ep.actor_namespace]
+            if require_authority:
+                argv.append('--require-authority')
+            out = io.StringIO()
+            with mock.patch.object(sys, 'argv', argv), \
+                 mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(req))), \
+                 contextlib.redirect_stdout(out), \
+                 mock.patch.object(endpoint.native, 'run', side_effect=_fake_native), \
+                 mock.patch.object(reference_records, 'links', side_effect=_fake_links):
+                endpoint.main()
+            return json.loads(out.getvalue().splitlines()[0])
+
+        ep._endpoint = _main_endpoint
+        h = object.__new__(http_service.ApiHandler)
+        h.service = svc
+        h.backend = ep
+        h.path = '/'
+        return svc, h, st_path
+
+    def _r13_call_board(self, h, pid, principal):
+        import http_service
+        h.path = '/v1/projects/%s/board' % pid
+        try:
+            st, body = h.project_board(mock.Mock(params={'pid': pid}, query={}, principal=principal))
+            return (st, 'ok', 'scope=%s' % body.get('scope'))
+        except http_service.HttpError as e:
+            return (e.status, e.code, e.message)
+        except Exception as e:
+            return (500, type(e).__name__, str(e)[:160])
+
+    # --- 1. s1r12-m1-standing-first-all-discovery (MUST) ---
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions / endpoint imports fcntl')
+    def test_r13_01_m1_standing_first_all_discovery_hostile(self):
+        """s1r12-m1-standing-first-all-discovery (MUST):
+        Every hold #1 and hold #2 discovery/drift fault (H01-H08, H10, hold #2 ref fault, hold #2 board fault)
+        answers the identical missing-project 404 to non-readers (oth session, k1 agent credential) AND to a
+        LIVE program PM whose standing depends on the failed link read, while reader control ac sees the fault."""
+        import dispatch_board
+        import endpoint
+        import http_service
+        import interface_lock
+        import threading
+
+        auth = self._r13_board_state()
+        oth = http_service.Principal(
+            'usr_oth0000000000001', 'Oth', False, 'session', 'usr_oth0000000000001', session_hash='sess_oth',
+        )
+        k1 = http_service.Principal(
+            'usr_oth0000000000001', 'k1', False, 'credential', 'agent_00000000000000b1',
+            credential_id='cred_k1', scopes=('read',), agent_id='agent_00000000000000b1',
+        )
+        ac = http_service.Principal(
+            'usr_b000000000000001', 'AC', False, 'session', 'usr_b000000000000001', session_hash='sess_ac_r9',
+        )
+        pm = http_service.Principal(
+            'usr_a000000000000001', 'PM', False, 'session', 'usr_a000000000000001', session_hash='sess_pm_r9',
+        )
+
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('kittrial',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        no_links = {'kittrial': [], 'program': []}
+        live = self._live_link_items('program', 'kittrial')
+
+        _, h0, _ = self._r13_board_handler(auth, no_links)
+        base = self._r13_call_board(h0, 'nosuchproj', oth)
+        self.assertEqual(base, (404, 'not_found', 'Project not found'))
+
+        # H01-H03: program_ever corrupt / symlink / wrong shape
+        pe = self.area_dir / dispatch_board.PROGRAM_EVER_FILE
+        dispatch_board.mark_program_ever(area_store, program='program', now='2026-12-09T10:05:00Z')
+        saved_pe = pe.read_bytes()
+        try:
+            for label, mutator in (
+                ('H01_program_ever_corrupt', lambda: pe.write_text('{not json', encoding='utf-8')),
+                ('H02_program_ever_symlink', lambda: (pe.unlink(), pe.symlink_to(self.tmp / 'elsewhere.json'))),
+                ('H03_program_ever_wrong_shape', lambda: (pe.unlink(), pe.write_text(json.dumps({'kind': 'x'}), encoding='utf-8'))),
+            ):
+                mutator()
+                for wname, princ in (('oth', oth), ('k1', k1)):
+                    self.assertEqual(self._r13_call_board(h0, 'kittrial', princ), base,
+                                     'R12-M1 %s/%s must get identical 404' % (label, wname))
+                ac_res = self._r13_call_board(h0, 'kittrial', ac)
+                self.assertEqual((ac_res[0], ac_res[1]), (409, 'corrupt_registry'),
+                                 'R12-M1 %s/ac reader control must still see 409 corrupt_registry: %r' % (label, ac_res))
+        finally:
+            if pe.is_symlink() or pe.exists():
+                pe.unlink()
+            pe.write_bytes(saved_pe)
+
+        # H04-H05: area ref read bd fails / garbage
+        for label, mode in (('H04_area_refs_bd_fails', 'rc1'), ('H05_area_refs_garbage', 'garbage')):
+            _, hf, _ = self._r13_board_handler(auth, no_links, native_fail={'kittrial': mode})
+            for wname, princ in (('oth', oth), ('k1', k1)):
+                self.assertEqual(self._r13_call_board(hf, 'kittrial', princ), base,
+                                 'R12-M1 %s/%s must get identical 404' % (label, wname))
+            ac_res = self._r13_call_board(hf, 'kittrial', ac)
+            self.assertEqual((ac_res[0], ac_res[1]), (503, 'link_unreadable'),
+                             'R12-M1 %s/ac must see 503 link_unreadable: %r' % (label, ac_res))
+
+        # H06: area refs name an invalid program
+        bad_links = self._live_link_items('Bad Name!', 'kittrial')
+        _, h6, _ = self._r13_board_handler(auth, {'kittrial': bad_links['kittrial'], 'program': []})
+        for wname, princ in (('oth', oth), ('k1', k1)):
+            self.assertEqual(self._r13_call_board(h6, 'kittrial', princ), base,
+                             'R12-M1 H06/%s must get identical 404' % wname)
+        ac_h6 = self._r13_call_board(h6, 'kittrial', ac)
+        self.assertEqual((ac_h6[0], ac_h6[1]), (409, 'non_live_link'),
+                         'R12-M1 H06/ac must see 409 non_live_link: %r' % (ac_h6,))
+
+        # H07: program ref read fails (LIVE link) -> oth, k1, AND pm (standing needs failed link read!) get 404; ac sees 503
+        _, h7, _ = self._r13_board_handler(auth, live, native_fail={'program': 'rc1'})
+        for wname, princ in (('oth', oth), ('k1', k1), ('pm', pm)):
+            self.assertEqual(self._r13_call_board(h7, 'kittrial', princ), base,
+                             'R12-M1 H07/%s must get identical 404 (PM without link read counts as no standing)' % wname)
+        ac_h7 = self._r13_call_board(h7, 'kittrial', ac)
+        self.assertEqual((ac_h7[0], ac_h7[1]), (503, 'link_unreadable'),
+                         'R12-M1 H07/ac must see 503 link_unreadable: %r' % (ac_h7,))
+
+        # H08: area project coordination lock held EX -> oth gets 404; ac sees fault (not 200 and not 404)
+        _, h8, _ = self._r13_board_handler(auth, no_links)
+        go, stop = threading.Event(), threading.Event()
+        def _holder():
+            with endpoint.held_coordination_lock(self.area_dir, shared=False):
+                go.set()
+                stop.wait(10)
+        th = threading.Thread(target=_holder, daemon=True)
+        th.start()
+        self.assertTrue(go.wait(5))
+        try:
+            with mock.patch.object(interface_lock, 'TIMEOUT', 0.25):
+                self.assertEqual(self._r13_call_board(h8, 'kittrial', oth), base,
+                                 'R12-M1 H08/oth must get identical 404 when area lock is busy')
+                ac_h8 = self._r13_call_board(h8, 'kittrial', ac)
+                self.assertNotIn(ac_h8[0], (200, 404),
+                                 'R12-M1 H08/ac reader control must still see lock busy fault: %r' % (ac_h8,))
+        finally:
+            stop.set()
+            th.join(5)
+
+        # H10: area dir mode 0600 (unsearchable -> PermissionError on metadata stat)
+        os.chmod(self.area_dir, 0o600)
+        try:
+            for wname, princ in (('oth', oth), ('k1', k1)):
+                self.assertEqual(self._r13_call_board(h0, 'kittrial', princ), base,
+                                 'R12-M1 H10/%s must get identical 404 on EACCES' % wname)
+            ac_h10 = self._r13_call_board(h0, 'kittrial', ac)
+            self.assertNotIn(ac_h10[0], (200, 404),
+                             'R12-M1 H10/ac reader control must still see EACCES fault: %r' % (ac_h10,))
+        finally:
+            os.chmod(self.area_dir, 0o755)
+
+        # Hold #2 reference read fault (endpoint.py:3140-3170):
+        # Hold #1 succeeds (pm has LIVE PM standing), then on hold #2 program export fails -> pm loses standing -> 404!
+        prog_calls = [0]
+        def _fail_second_prog(pdir, argv):
+            if pdir == 'program':
+                prog_calls[0] += 1
+                if prog_calls[0] >= 2:
+                    return subprocess.CompletedProcess(argv, 1, '', 'Error: hold2 program db corrupt\n')
+            return None
+        _, h_h2ref, _ = self._r13_board_handler(auth, live, on_native_call=_fail_second_prog)
+        self.assertEqual(self._r13_call_board(h_h2ref, 'kittrial', pm), base,
+                         'R12-M1 hold #2 program ref fault: PM whose standing depended on failed link read must get 404')
+        prog_calls[0] = 0
+        ac_h2ref = self._r13_call_board(h_h2ref, 'kittrial', ac)
+        self.assertEqual((ac_h2ref[0], ac_h2ref[1]), (503, 'link_unreadable'),
+                         'R12-M1 hold #2 program ref fault: ac reader control must see 503 link_unreadable: %r' % (ac_h2ref,))
+
+        # Hold #2 area ref fault with concurrent standing revocation (reader loses CAP_READ between hold #1 and hold #2)
+        rev_auth = copy.deepcopy(auth)
+        rev_auth['memberships']['kittrial']['usr_oth0000000000001'] = 'viewer'
+        area_calls = [0]
+        prog_calls_r = [0]
+        st_holder = [None]
+        def _fail_h2_area_and_revoke(pdir, argv):
+            if pdir == 'program':
+                prog_calls_r[0] += 1
+                if prog_calls_r[0] == 1:
+                    # Hold #1 already read http-state.json before program ref lookup; revoke oth before hold #2 reads it.
+                    revoked = copy.deepcopy(rev_auth)
+                    revoked['memberships']['kittrial'].pop('usr_oth0000000000001', None)
+                    self._write_http_state(revoked)
+            elif pdir == 'kittrial':
+                area_calls[0] += 1
+                if area_calls[0] >= 2:
+                    return subprocess.CompletedProcess(argv, 1, '', 'Error: hold2 area db corrupt\n')
+            return None
+        _, h_h2area, st_h2a = self._r13_board_handler(rev_auth, live, on_native_call=_fail_h2_area_and_revoke)
+        st_holder[0] = st_h2a
+        self.assertEqual(self._r13_call_board(h_h2area, 'kittrial', oth), base,
+                         'R12-M1 hold #2 area ref fault after standing loss must return identical 404')
+
+    # --- 2. s1r12-m1-standing-first-all-discovery real-stack confirmation (MUST) ---
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions / endpoint imports fcntl')
+    def test_r13_02_m1_standing_first_real_stack(self):
+        """s1r12-m1-standing-first-all-discovery (real stack: real endpoint.py subprocess + real bd 1.2.2):
+        Confirms corrupt program_ever (R2) and unopenable embeddeddolt mode 000 (R3) return identical 404
+        to oth and still disclose 409/503 to ac."""
+        bd_bin = os.environ.get('ORCHESTRA_BD_BIN') or shutil.which('bd')
+        if not bd_bin or not Path(bd_bin).is_file():
+            self.skipTest('real bd binary not available')
+        import dispatch_board
+        import endpoint
+        import http_auth
+        import http_service
+        import native
+
+        (self.root / 'bin').mkdir(parents=True, exist_ok=True)
+        bd_link = self.root / 'bin' / 'bd'
+        if bd_link.exists() or bd_link.is_symlink():
+            bd_link.unlink()
+        os.symlink(bd_bin, bd_link)
+        env = native.bd_env(dict(os.environ))
+        for pname in ('kittrial', 'program', 'otherproj'):
+            pdir = self.projects / pname
+            shutil.rmtree(pdir / '.beads', ignore_errors=True)
+            pdir.mkdir(parents=True, exist_ok=True)
+            subprocess.run([bd_bin, 'init', '--prefix', pname, '--quiet', '--non-interactive'],
+                           cwd=str(pdir), env=env, check=True, capture_output=True, text=True)
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('kittrial',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        auth = self._r13_board_state()
+        for pid in ('kittrial', 'program', 'otherproj', 'bigblue'):
+            if pid in auth['projects']:
+                auth['projects'][pid]['registered_by'] = 'usr_f000000000000001'
+        st_path = self._write_http_state(auth)
+        svc = http_service.Service(http_auth.Store(st_path))
+        ep = http_service.EndpointBackend(
+            sys.executable, str(Path(endpoint.__file__).resolve()), str(self.root), service=svc,
+        )
+        h = object.__new__(http_service.ApiHandler)
+        h.service, h.backend, h.path = svc, ep, '/'
+        oth = http_service.Principal(
+            'usr_oth0000000000001', 'Oth', False, 'session', 'usr_oth0000000000001', session_hash='sess_oth',
+        )
+        ac = http_service.Principal(
+            'usr_b000000000000001', 'AC', False, 'session', 'usr_b000000000000001', session_hash='sess_ac_r9',
+        )
+        base = self._r13_call_board(h, 'nosuchproj', oth)
+        self.assertEqual(base, (404, 'not_found', 'Project not found'))
+
+        # R2: corrupt program_ever
+        dispatch_board.mark_program_ever_history(self.area_dir, 'kittrial', program='program', now='2026-12-09T10:05:00Z')
+        pe = self.area_dir / dispatch_board.PROGRAM_EVER_FILE
+        good_pe = pe.read_bytes()
+        try:
+            pe.write_text('{not json', encoding='utf-8')
+            self.assertEqual(self._r13_call_board(h, 'kittrial', oth), base,
+                             'R12-M1 real-stack R2/oth must get identical 404')
+            ac_r2 = self._r13_call_board(h, 'kittrial', ac)
+            self.assertEqual((ac_r2[0], ac_r2[1]), (409, 'corrupt_registry'),
+                             'R12-M1 real-stack R2/ac must see 409 corrupt_registry: %r' % (ac_r2,))
+        finally:
+            pe.write_bytes(good_pe)
+
+        # R3: embeddeddolt unopenable (mode 000)
+        db_dir = self.area_dir / '.beads' / 'embeddeddolt'
+        if db_dir.exists():
+            os.chmod(db_dir, 0)
+            try:
+                self.assertEqual(self._r13_call_board(h, 'kittrial', oth), base,
+                                 'R12-M1 real-stack R3/oth must get identical 404')
+                ac_r3 = self._r13_call_board(h, 'kittrial', ac)
+                self.assertEqual((ac_r3[0], ac_r3[1]), (503, 'link_unreadable'),
+                                 'R12-M1 real-stack R3/ac must see 503 link_unreadable: %r' % (ac_r3,))
+            finally:
+                os.chmod(db_dir, 0o700)
+
+    # --- 3. s1r12-m2-exit1-pending-key (MUST, Q-A option (a)) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r13_03_m2_exit1_prewrite_refusals_real_bd(self):
+        """s1r12-m2-exit1-pending-key (MUST, Q-A option (a)):
+        Measured bd 1.2.2 pre-write flag/input refusals (--due garbage, --defer garbage, -e abc,
+        -e -5, --no-such-flag, -Z, --mol-type bogus, --wisp-type bogus, --metadata '{bad',
+        --event-category cat, conflicting titles, missing title) are recognised by bd_refusals
+        (rc 2), write nothing, clear the pending security latch key (host & P4, with & without
+        operation_id), and leave is_task_security(plain) False. Unrecognised / post-write errors
+        (dolt commit failed, waits-for-gate) are NOT matched by bd_refusals."""
+        import bd_refusals
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import native
+
+        # Negative controls: uncertain / post-write sentences MUST NOT match bd_refusals
+        for uncertain in (
+            'Error: dolt: commit failed\n',
+            'Error: failed to commit transaction\n',
+            "Error: invalid --waits-for-gate value 'bogus' (valid: all-children, any-children)\n",
+            'Error: database is locked\n',
+        ):
+            self.assertIsNone(bd_refusals.refusal(1, '', uncertain),
+                              'R12-M2 negative control must remain uncertain (None): %r' % uncertain)
+
+        bd_bin = os.environ.get('ORCHESTRA_BD_BIN') or shutil.which('bd')
+        if not bd_bin or not Path(bd_bin).is_file():
+            self.skipTest('real bd binary not available')
+
+        (self.root / 'bin').mkdir(parents=True, exist_ok=True)
+        bd_link = self.root / 'bin' / 'bd'
+        if bd_link.exists() or bd_link.is_symlink():
+            bd_link.unlink()
+        os.symlink(bd_bin, bd_link)
+        env = native.bd_env(dict(os.environ))
+        shutil.rmtree(self.area_dir / '.beads', ignore_errors=True)
+        subprocess.run([bd_bin, 'init', '--prefix', 'kit', '--quiet', '--non-interactive'],
+                       cwd=str(self.area_dir), env=env, check=True, capture_output=True, text=True)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('opusw', 'opusw-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        plain_res = endpoint.execute(self.root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'Plain baseline task', '--json'],
+        })
+        self.assertEqual(plain_res.get('returncode'), 0, plain_res)
+        plain_id = json.loads(plain_res['stdout'])['id']
+        before_export = subprocess.run([bd_bin, 'export'], cwd=str(self.area_dir), env=env,
+                                       check=True, capture_output=True, text=True).stdout
+
+        cases = (
+            ('due_typo_host_noop', ['create', 'Sec due', '-l', 'security', '--due', 'garbage', '--json'], None, 'host-op', None),
+            ('due_typo_host_opid', ['create', 'Sec due 2', '-l', 'security', '--due', 'garbage', '--json'], 'op-r13-due-2', 'host-op', None),
+            ('defer_typo', ['create', 'Sec defer', '-l', 'security', '--defer', 'garbage', '--json'], None, 'host-op', None),
+            ('estimate_abc_p4', ['create', 'Sec est', '-l', 'security', '-e', 'abc', '--json'], None, 'opusw-actor', frozenset({'kittrial'})),
+            ('estimate_neg', ['create', 'Sec est neg', '-l', 'security', '--estimate=-5', '--json'], None, 'host-op', None),
+            ('missing_arg', ['create', 'Sec miss', '-l', 'security', '--due'], None, 'host-op', None),
+            ('mol_type_bad', ['create', 'Sec mol', '-l', 'security', '--mol-type', 'bogus', '--json'], None, 'host-op', None),
+            ('wisp_type_bad', ['create', 'Sec wisp', '-l', 'security', '--wisp-type', 'bogus', '--json'], None, 'host-op', None),
+            ('event_cat_no_type', ['create', 'Sec ev', '-l', 'security', '--event-category', 'cat', '--json'], None, 'host-op', None),
+            ('title_conflict', ['create', 'A', '--title', 'B', '-l', 'security', '--json'], None, 'host-op', None),
+            ('no_title', ['create', '-l', 'security', '--json'], None, 'host-op', None),
+        )
+        # Also confirm direct bd_refusals recognition for endpoint-pre-guarded flags measured on real bd 1.2.2
+        self.assertEqual(
+            bd_refusals.refusal(1, '', 'Error: unknown flag: --no-such-flag\n'),
+            (bd_refusals.INVALID, 'unknown flag: --no-such-flag'),
+        )
+        self.assertEqual(
+            bd_refusals.refusal(1, '', "Error: unknown shorthand flag: 'Z' in -Z\n"),
+            (bd_refusals.INVALID, "unknown shorthand flag: 'Z' in -Z"),
+        )
+        self.assertEqual(
+            bd_refusals.refusal(1, '', 'Error: invalid JSON in --metadata: must be valid JSON\n'),
+            (bd_refusals.INVALID, 'invalid JSON in --metadata: must be valid JSON'),
+        )
+        for label, argv, op_id, actor, kp in cases:
+            req = {'project': 'kittrial', 'actor': actor, 'action': 'bd', 'args': argv}
+            if op_id:
+                req['operation_id'] = op_id
+            kw = {} if kp is None else {'key_projects': kp}
+            ans = endpoint.execute(self.root, req, **kw)
+            self.assertEqual(ans.get('returncode'), 2,
+                             'R12-M2 %s must map to proven refusal rc=2, got %r' % (label, ans))
+            self.assertEqual(ans.get('refused'), bd_refusals.INVALID,
+                             'R12-M2 %s must mark refused=invalid: %r' % (label, ans))
+            pending = (area_store.read_raw() or {}).get('pending_security_latches') or {}
+            self.assertEqual(pending, {},
+                             'R12-M2 %s must clear pending security latch key, left %r' % (label, pending))
+
+        after_export = subprocess.run([bd_bin, 'export'], cwd=str(self.area_dir), env=env,
+                                      check=True, capture_output=True, text=True).stdout
+        self.assertEqual(before_export, after_export, 'R12-M2 pre-write refusals must write zero issues')
+
+        ctx = endpoint._resolve_dispatch_context(
+            self.root, self.area_dir, 'kittrial', 'host-op',
+            project_path=lambda o: endpoint.project_dir(self.root, o),
+        )
+        self.assertFalse(
+            dispatch_pairing.is_task_security(task_id=plain_id, native_labels=[], decision=ctx['decision']),
+            'R12-M2 plain task must NOT turn security after refused security creates',
+        )
+
+    # --- 4. s1r12-s1-last-deps-pin (SHOULD, kills M1m_last_deps_only) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r13_04_s1_last_deps_only_real_bd(self):
+        """s1r12-s1-last-deps-pin (SHOULD):
+        Real-bd create with parent-child in the FIRST of two --deps flags
+        (`--deps parent-child:<SEC> --deps blocks:<NORM>`) MUST latch the child.
+        Kills Opus mutant M1m_last_deps_only by assertion FAIL."""
+        bd_bin = os.environ.get('ORCHESTRA_BD_BIN') or shutil.which('bd')
+        if not bd_bin or not Path(bd_bin).is_file():
+            self.skipTest('real bd binary not available')
+        import dispatch_board
+        import endpoint
+        import native
+
+        (self.root / 'bin').mkdir(parents=True, exist_ok=True)
+        bd_link = self.root / 'bin' / 'bd'
+        if bd_link.exists() or bd_link.is_symlink():
+            bd_link.unlink()
+        os.symlink(bd_bin, bd_link)
+        env = native.bd_env(dict(os.environ))
+        shutil.rmtree(self.area_dir / '.beads', ignore_errors=True)
+        subprocess.run([bd_bin, 'init', '--prefix', 'kit', '--quiet', '--non-interactive'],
+                       cwd=str(self.area_dir), env=env, check=True, capture_output=True, text=True)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        sec_res = endpoint.execute(self.root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'SecParent', '-l', 'security', '--json'],
+        })
+        self.assertEqual(sec_res.get('returncode'), 0, sec_res)
+        sec_id = json.loads(sec_res['stdout'])['id']
+        norm_res = endpoint.execute(self.root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'NormPeer', '--json'],
+        })
+        self.assertEqual(norm_res.get('returncode'), 0, norm_res)
+        norm_id = json.loads(norm_res['stdout'])['id']
+
+        child_res = endpoint.execute(self.root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'ChildFirstDeps', '--deps', 'parent-child:' + sec_id,
+                     '--deps', 'blocks:' + norm_id, '--json'],
+        })
+        self.assertEqual(child_res.get('returncode'), 0, child_res)
+        child_id = json.loads(child_res['stdout'])['id']
+        snap = area_store.read_raw() or {}
+        self.assertIn(child_id, snap.get('sticky_security') or {},
+                      'R12-S1 (M1m_last_deps_only): --deps parent-child:SEC FIRST of two --deps flags MUST latch child')
+
+    # --- 5. s1r12-s2-r1101-clear-rule-pin (SHOULD, kills R01m_clear_on_unknown_native_failure) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r13_05_s2_uncertain_exit1_keeps_pending_key(self):
+        """s1r12-s2-r1101-clear-rule-pin (SHOULD):
+        An unrecognised native exit 1 (e.g. 'Error: dolt: commit failed') after a possible write
+        MUST keep the pending security latch key (both with and without operation_id).
+        Kills Opus mutant R01m_clear_on_unknown_native_failure by assertion FAIL."""
+        import dispatch_board
+        import endpoint
+        import reference_records
+
+        self._write_http_state(self.auth_state)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        def _nat(argv, env=None, timeout=None):
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({'id': 'kittrial-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', ''
+            )
+
+        def _bd_fail_commit(argv, *a, **kw):
+            return subprocess.CompletedProcess(argv, 1, '', 'Error: dolt: commit failed\n')
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat), \
+             mock.patch.object(endpoint.subprocess, 'run', side_effect=_bd_fail_commit), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            res_op = endpoint.execute(self.root, {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'operation_id': 'op-r13-s2-uncertain',
+                'args': ['create', 'UncertainSec', '-l', 'security', '--json'],
+            })
+        self.assertEqual(res_op.get('returncode'), 1, res_op)
+        self.assertNotIn('refused', res_op)
+        pending_op = (area_store.read_raw() or {}).get('pending_security_latches') or {}
+        self.assertIn('create-op-op-r13-s2-uncertain', pending_op,
+                      'R12-S2 (R01m_clear_on_unknown_native_failure): unrecognised exit 1 MUST keep pending key')
+
+        with mock.patch.object(endpoint.native, 'run', side_effect=_nat), \
+             mock.patch.object(endpoint.subprocess, 'run', side_effect=_bd_fail_commit), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            res_noop = endpoint.execute(self.root, {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'args': ['create', 'UncertainSecNoOp', '-l', 'security', '--json'],
+            })
+        self.assertEqual(res_noop.get('returncode'), 1, res_noop)
+        pending_after = (area_store.read_raw() or {}).get('pending_security_latches') or {}
+        random_keys = [k for k in pending_after if k.startswith('create-') and not k.startswith('create-op-')]
+        self.assertTrue(random_keys,
+                        'R12-S2: unrecognised exit 1 without operation_id MUST also keep pending key')
+
+    # --- 6. s1r12-s3-program-ever-pin (SHOULD, kills R03m_no_program_ever_check) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r13_06_s3_program_ever_only_unresolved_parent(self):
+        """s1r12-s3-program-ever-pin (SHOULD):
+        INDETERMINATE area with program_ever marker and NO board anywhere (area_may_have_board False)
+        refuses a create with an unresolvable parent (both --parent and --deps parent-child:)
+        with 409 non_live_link and NEVER runs native bd create.
+        Kills Opus mutant R03m_no_program_ever_check by assertion FAIL."""
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import reference_records
+
+        self._write_http_state(self.auth_state)
+        dispatch_board.mark_program_ever_history(self.area_dir, 'kittrial', program='program', now='2026-12-09T10:05:00Z')
+        self.assertFalse(dispatch_board.area_may_have_board(self.root, self.area_dir, 'kittrial'))
+        self.assertTrue(bool(dispatch_board.read_program_ever_history(self.area_dir, 'kittrial')))
+
+        def _fake_nat(argv, env=None, timeout=None):
+            pdir = Path(argv[argv.index('--directory') + 1]).name
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', ''
+            )
+
+        bd_creates = []
+        def _fake_bd(argv, *a, **kw):
+            if 'create' in argv:
+                bd_creates.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({'id': 'kittrial-bad'}) + '\n', '')
+            return subprocess.CompletedProcess(argv, 0, '[]\n', '')
+
+        for label, argv in (
+            ('parent_flag', ['create', 'ChildPE1', '--no-inherit-labels', '--parent', 'abbrev-sec', '--json']),
+            ('deps_pc', ['create', 'ChildPE2', '--deps', 'parent-child:abbrev-sec', '--json']),
+        ):
+            with mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat), \
+                 mock.patch.object(endpoint.subprocess, 'run', side_effect=_fake_bd), \
+                 mock.patch.object(endpoint, '_native_labels', side_effect=ValueError('bd show failed')), \
+                 mock.patch.object(endpoint, '_guard_named_rows', return_value=[]), \
+                 mock.patch.object(endpoint, '_guard_record_anchor_status'), \
+                 mock.patch.object(endpoint, '_guard_record_anchor_title'), \
+                 mock.patch.object(endpoint, '_guard_attested_decision', return_value=None), \
+                 mock.patch.object(endpoint, '_resolved_bd_assignee', side_effect=lambda r, p, a, f: (f, None)), \
+                 mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+                with self.assertRaises(dispatch_pairing.PairingRefusal,
+                                       msg='R12-S3 (%s): program_ever-only INDETERMINATE must refuse unresolved parent' % label) as ctx:
+                    endpoint.execute(self.root, {'project': 'kittrial', 'actor': 'host-op', 'action': 'bd', 'args': argv})
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (409, 'non_live_link'))
+        self.assertEqual(bd_creates, [],
+                         'R12-S3 (R03m_no_program_ever_check): native bd create must NEVER run on program_ever-only INDETERMINATE')
+
+    # --- 7. s1r12-s4-unfinished-project-pin (SHOULD, kills R04m_unfinished_not_checked) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r13_07_s4_unfinished_project_non_reader_404(self):
+        """s1r12-s4-unfinished-project-pin (SHOULD):
+        When metadata is present but project_creation.unfinished reports an unfinished creation,
+        non-readers oth and k1 MUST get the identical missing-project 404, while ac gets 422.
+        Kills Opus mutant R04m_unfinished_not_checked by assertion FAIL."""
+        import http_service
+        import project_creation
+
+        auth = self._r13_board_state()
+        oth = http_service.Principal(
+            'usr_oth0000000000001', 'Oth', False, 'session', 'usr_oth0000000000001', session_hash='sess_oth',
+        )
+        k1 = http_service.Principal(
+            'usr_oth0000000000001', 'k1', False, 'credential', 'agent_00000000000000b1',
+            credential_id='cred_k1', scopes=('read',), agent_id='agent_00000000000000b1',
+        )
+        ac = http_service.Principal(
+            'usr_b000000000000001', 'AC', False, 'session', 'usr_b000000000000001', session_hash='sess_ac_r9',
+        )
+        _, h0, _ = self._r13_board_handler(auth, {'kittrial': [], 'program': []})
+        base = self._r13_call_board(h0, 'nosuchproj', oth)
+        self.assertEqual(base, (404, 'not_found', 'Project not found'))
+
+        orig_unf = project_creation.unfinished
+        sentence = (
+            'Project kittrial is a creation that has not finished (stopped). '
+            'It cannot be registered until an operator finishes it (admin.py finish-project kittrial).'
+        )
+        with mock.patch.object(project_creation, 'unfinished',
+                               side_effect=lambda r, n: sentence if n == 'kittrial' else orig_unf(r, n)):
+            for wname, princ in (('oth', oth), ('k1', k1)):
+                self.assertEqual(self._r13_call_board(h0, 'kittrial', princ), base,
+                                 'R12-S4 (R04m_unfinished_not_checked): unfinished project %s must get identical 404' % wname)
+            ac_res = self._r13_call_board(h0, 'kittrial', ac)
+            self.assertEqual(ac_res[0], 422,
+                             'R12-S4: reader control ac must see 422 for unfinished project: %r' % (ac_res,))
+
+    # --- 8. s1r12-n2-envelope-advice (SHOULD) ---
+    @unittest.skipIf(os.name == 'nt', 'POSIX flock threading test')
+    def test_r13_08_n2_envelope_names_id_and_key_without_inner_retry_advice(self):
+        """s1r12-n2-envelope-advice (SHOULD):
+        The R11-02 post-native Busy envelope names the created task ID AND the kept pending key,
+        advises reconciling canonical state, and does NOT embed the inner Busy advice
+        'retry the identical operation later' (both with and without operation_id)."""
+        import dispatch_board
+        import endpoint
+        import http_authority
+        import interface_lock
+        import reference_records
+        import threading
+
+        self._write_http_state(self.auth_state)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        def _nat(argv, env=None, timeout=None):
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({'id': 'kittrial-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', ''
+            )
+
+        orig_file_lock = http_authority.file_lock
+        def _short_file_lock(path, timeout=60.0, poll=0.02, shared=False):
+            return orig_file_lock(path, timeout=min(timeout, 0.35), poll=poll, shared=shared)
+
+        for label, op_id, tid in (
+            ('with_opid', 'op-r13-n2-1', 'kittrial-n2-op'),
+            ('without_opid_ssh', None, 'kittrial-n2-noop'),
+        ):
+            ready = threading.Event()
+            release = threading.Event()
+            th = [None]
+            def _holder():
+                with interface_lock.held(self.root, shared=False, timeout=3.0):
+                    ready.set()
+                    release.wait(timeout=2.0)
+            def _bd_sub(argv, *a, _tid=tid, **kw):
+                if 'create' in argv:
+                    th[0] = threading.Thread(target=_holder, daemon=True)
+                    th[0].start()
+                    ready.wait(timeout=2.0)
+                    return subprocess.CompletedProcess(
+                        argv, 0, json.dumps({'id': _tid, 'labels': ['security']}) + '\n', ''
+                    )
+                return subprocess.CompletedProcess(argv, 0, '[]\n', '')
+
+            req = {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'args': ['create', 'N2Task-' + label, '-l', 'security', '--json'],
+            }
+            if op_id:
+                req['operation_id'] = op_id
+            try:
+                with mock.patch.object(interface_lock, 'TIMEOUT', 0.25), \
+                     mock.patch.object(http_authority, 'file_lock', side_effect=_short_file_lock), \
+                     mock.patch.object(endpoint.native, 'run', side_effect=_nat), \
+                     mock.patch.object(endpoint.subprocess, 'run', side_effect=_bd_sub), \
+                     mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+                    res = endpoint.execute(self.root, req)
+            finally:
+                release.set()
+                if th[0] is not None:
+                    th[0].join(timeout=3.0)
+
+            self.assertEqual(res.get('returncode'), 124, 'R12-N2 (%s): %r' % (label, res))
+            stderr = res.get('stderr') or ''
+            self.assertIn(tid, res.get('stdout') or '', 'R12-N2 (%s): stdout must preserve created id' % label)
+            self.assertIn(tid, stderr, 'R12-N2 (%s): stderr must name created task ID %s: %r' % (label, tid, stderr))
+            pending = (area_store.read_raw() or {}).get('pending_security_latches') or {}
+            if op_id:
+                expected_key = 'create-op-' + op_id
+                self.assertIn(expected_key, pending)
+                self.assertIn(expected_key, stderr, 'R12-N2 (%s): stderr must name kept key: %r' % (label, stderr))
+            else:
+                rkeys = [k for k in pending if k.startswith('create-') and not k.startswith('create-op-')]
+                self.assertTrue(rkeys, 'R12-N2 (%s): random pending key must be kept' % label)
+                self.assertTrue(any(k in stderr for k in rkeys),
+                                'R12-N2 (%s): stderr must name kept random key %r: %r' % (label, rkeys, stderr))
+            self.assertIn('reconcile canonical state', stderr.lower(),
+                          'R12-N2 (%s): stderr must advise reconciling canonical state: %r' % (label, stderr))
+            self.assertNotIn('retry the identical operation later', stderr.lower(),
+                             'R12-N2 (%s): stderr must NOT embed inner Busy retry advice: %r' % (label, stderr))
+
+
 if __name__ == '__main__':
     unittest.main()
