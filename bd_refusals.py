@@ -43,6 +43,20 @@ SENTENCES = (
     (INVALID, re.compile(r'\bcannot be empty$')),
     (INVALID, re.compile(r'^invalid (?:priority|status) ')),
     (INVALID, re.compile(r'^title "[^\n]*" looks like a flag\b')),
+    # Pre-write CLI flag/argument refusals measured on bd 1.2.2 with zero tracker writes
+    # (kittrial-5bb.687.1 S1 r13 / R12-M2 Q-A(a)). Strictly anchored at start so post-write
+    # or database/commit errors never match; invalid --waits-for-gate (writes before failing)
+    # is deliberately excluded.
+    (INVALID, re.compile(r'^invalid --(?:due|defer) format "')),
+    (INVALID, re.compile(r'^invalid argument "[^\n]*" for "-[^\n"]*" flag: ')),
+    (INVALID, re.compile(r'^estimate must be a non-negative number of minutes$')),
+    (INVALID, re.compile(r'^unknown (?:shorthand )?flag: ')),
+    (INVALID, re.compile(r'^flag needs an argument: ')),
+    (INVALID, re.compile(r'^invalid (?:mol-type|wisp-type) "')),
+    (INVALID, re.compile(r'^invalid JSON in --metadata:')),
+    (INVALID, re.compile(r'^--event-category, --event-actor, --event-target, and --event-payload flags require --type=event$')),
+    (INVALID, re.compile(r'^cannot specify different titles as both positional argument and --title flag$')),
+    (INVALID, re.compile(r'^title required \(or use --file to create from markdown\)$')),
 )
 #: How much of bd's sentence is handed on. It can carry the caller's own text (a title).
 SHOWN = 240

@@ -2022,13 +2022,23 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
         ) from None
     web_ops = dispatch_authority.configured_web_operators(root, strict=False)
     area_store = dispatch_board.HostDispatchStore(path, name)
+    deferred_discovery_error = None
+    def _record_deferred(err):
+        nonlocal deferred_discovery_error
+        if deferred_discovery_error is None:
+            deferred_discovery_error = err
+
     try:
         has_area_board = area_store.exists()
     except OSError as err:
-        raise dispatch_pairing.PairingRefusal(
+        _eb_err = dispatch_pairing.PairingRefusal(
             'Pairing refused: dispatch board path for %s cannot be verified (%s)' % (name, err),
             status=503, code='corrupt_board',
-        ) from None
+        )
+        if not defer_board_errors:
+            raise _eb_err from None
+        _record_deferred(_eb_err)
+        has_area_board = True
 
     owned = None
     try:
@@ -2069,8 +2079,20 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
         row_d = rows_d[0] if isinstance(rows_d, list) and rows_d else (rows_d if isinstance(rows_d, dict) else None)
         return row_d, dpath
 
-    may_have_board = has_area_board or _area_may_have_board(root, path, name)
-    program_ever_hist = dispatch_board.read_program_ever_history(path, name)
+    try:
+        may_have_board = has_area_board or _area_may_have_board(root, path, name)
+    except OSError as err:
+        if not defer_board_errors:
+            raise
+        _record_deferred(err)
+        may_have_board = True
+    try:
+        program_ever_hist = dispatch_board.read_program_ever_history(path, name)
+    except (dispatch_pairing.PairingRefusal, OSError) as err:
+        if not defer_board_errors:
+            raise
+        _record_deferred(err)
+        program_ever_hist = True
 
     # A1 / D15 / D03 / B4 option (b): Canonical proven_unpaired holds iff NO board marker exists anywhere
     # under root/projects, NO program_ever history marker exists, and authority read is not required.
@@ -2135,6 +2157,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             'program_ref_count': 0,
             'program_ever': False,
             'corrupt_reason': None,
+            'deferred_discovery_error': None,
             'area_ref_items': [],
             'prog_refs_cache': {},
             'area_ref_version': None,
@@ -2153,8 +2176,17 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
         }
 
     # active_candidate (or require_authority_read): full reference read + authority state read under SH lock
-    area_ref_items = None
-    if (path / '.beads' / 'metadata.json').is_file():
+    area_ref_items = []
+    area_ref_failed = False
+    try:
+        _has_meta_rdc = (path / '.beads' / 'metadata.json').is_file()
+    except OSError as err:
+        if not defer_board_errors:
+            raise
+        _record_deferred(err)
+        _has_meta_rdc = False
+        area_ref_failed = True
+    if _has_meta_rdc:
         try:
             if area_lock_held:
                 area_rows = cached_export_rows(root, path, _run_proj(path), name)
@@ -2162,20 +2194,31 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
                 with _call_held_coordination_lock(path, shared=True, timeout=_rem_lock_timeout()):
                     area_rows = cached_export_rows(root, path, _run_proj(path), name)
             area_ref_items = reference_records.links(area_rows, ops).get('items') or []
-        except _iflock_rdc.Busy:
-            raise
+        except _iflock_rdc.Busy as err:
+            if not defer_board_errors:
+                raise
+            _record_deferred(err)
+            area_ref_failed = True
         except Exception as err:
-            raise dispatch_pairing.PairingRefusal(
+            _ref_err = dispatch_pairing.PairingRefusal(
                 'Pairing refused: area program link references for %s cannot be verified (%s); '
                 'repair reference state before proceeding.' % (name, err),
                 status=503, code='link_unreadable',
-            ) from None
-    else:
-        raise dispatch_pairing.PairingRefusal(
+            )
+            if not defer_board_errors:
+                raise _ref_err from None
+            _record_deferred(_ref_err)
+            area_ref_failed = True
+    elif not area_ref_failed:
+        _meta_ref_err = dispatch_pairing.PairingRefusal(
             'Pairing refused: area %s lacks readable beads metadata to verify link status.' % (name,),
             status=503, code='link_unreadable',
         )
-    area_ref_ver = _ref_items_version(area_ref_items)
+        if not defer_board_errors:
+            raise _meta_ref_err
+        _record_deferred(_meta_ref_err)
+        area_ref_failed = True
+    area_ref_ver = _ref_items_version(area_ref_items) if not area_ref_failed else None
 
     # B7 / Q7: Resolve store & lock via admin.resolve_http_state_path(root, strict=True) + AuthorityConfig.lock
     st = authority_state
@@ -2211,15 +2254,30 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
                     ) from None
 
     prog_refs_cache = {}
+    prog_ref_failed = False
     def _prog_ref_loader(prog_name):
+        nonlocal prog_ref_failed
         try:
             ppath = _proj_path(prog_name)
         except ValueError as err:
-            raise dispatch_pairing.PairingRefusal(
+            _inv_ref_err = dispatch_pairing.PairingRefusal(
                 'Pairing refused: invalid program reference %r in %s (%s)' % (prog_name, name, err),
                 status=409, code='non_live_link',
-            ) from None
-        if not (ppath / '.beads' / 'metadata.json').is_file():
+            )
+            if not defer_board_errors:
+                raise _inv_ref_err from None
+            _record_deferred(_inv_ref_err)
+            prog_ref_failed = True
+            return []
+        try:
+            _has_pmeta = (ppath / '.beads' / 'metadata.json').is_file()
+        except OSError as err:
+            if not defer_board_errors:
+                raise
+            _record_deferred(err)
+            prog_ref_failed = True
+            return []
+        if not _has_pmeta:
             prog_refs_cache[prog_name] = []
             return []
         try:
@@ -2228,43 +2286,84 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             pitems = reference_records.links(prows, ops).get('items') or []
             prog_refs_cache[prog_name] = pitems
             return pitems
-        except _iflock_rdc.Busy:
-            raise
+        except _iflock_rdc.Busy as err:
+            if not defer_board_errors:
+                raise
+            _record_deferred(err)
+            prog_ref_failed = True
+            return []
         except Exception as err:
-            raise dispatch_pairing.PairingRefusal(
+            _pref_err = dispatch_pairing.PairingRefusal(
                 'Pairing refused: program link references for %s cannot be verified (%s); '
                 'repair reference state before proceeding.' % (prog_name, err),
                 status=503, code='link_unreadable',
-            ) from None
+            )
+            if not defer_board_errors:
+                raise _pref_err from None
+            _record_deferred(_pref_err)
+            prog_ref_failed = True
+            return []
 
-    link_info = dispatch_board.resolve_program_link(
-        name, area_ref_items=area_ref_items, program_ref_loader=_prog_ref_loader, authority_state=st,
-    )
-    program_id = link_info.get('program')
-    link_state_val = link_info.get('link_state')
-    link_accepted_at = link_info.get('link_accepted_at')
-    program_ref_count = link_info.get('program_ref_count', 0)
-    program_ref_ver = _ref_items_version(prog_refs_cache.get(program_id)) if program_id else None
+    if area_ref_failed:
+        link_info = {'program': None, 'link_state': None, 'link_accepted_at': None, 'program_ref_count': 0}
+    else:
+        link_info = dispatch_board.resolve_program_link(
+            name, area_ref_items=area_ref_items, program_ref_loader=_prog_ref_loader, authority_state=st,
+        )
+    if prog_ref_failed and defer_board_errors:
+        # R12-M1: A LIVE program PM whose standing depends on a failed link read counts as without standing.
+        program_id = None
+        link_state_val = None
+        link_accepted_at = None
+        program_ref_count = 0
+        program_ref_ver = None
+    else:
+        program_id = link_info.get('program')
+        link_state_val = link_info.get('link_state')
+        link_accepted_at = link_info.get('link_accepted_at')
+        program_ref_count = link_info.get('program_ref_count', 0)
+        program_ref_ver = _ref_items_version(prog_refs_cache.get(program_id)) if program_id else None
     program_path = None
     program_store = None
     if program_id:
         try:
             cand = _proj_path(program_id)
         except ValueError as err:
-            raise dispatch_pairing.PairingRefusal(
+            _inv_lp_err = dispatch_pairing.PairingRefusal(
                 'Pairing refused: invalid linked program %r (%s)' % (program_id, err),
                 status=409, code='non_live_link',
-            ) from None
-        if (cand / '.beads' / 'metadata.json').is_file():
-            program_path = cand
-            program_store = dispatch_board.HostDispatchStore(program_path, program_id)
+            )
+            if not defer_board_errors:
+                raise _inv_lp_err from None
+            _record_deferred(_inv_lp_err)
+            cand = None
+            program_id = None
+            link_state_val = None
+        if cand is not None:
+            try:
+                if (cand / '.beads' / 'metadata.json').is_file():
+                    program_path = cand
+                    program_store = dispatch_board.HostDispatchStore(program_path, program_id)
+            except OSError as err:
+                if not defer_board_errors:
+                    raise
+                _record_deferred(err)
+                program_id = None
+                link_state_val = None
 
     area_board_error = None
-    if area_store.exists():
+    try:
+        _area_exists_rdc = area_store.exists()
+    except OSError as err:
+        if not defer_board_errors:
+            raise
+        _record_deferred(err)
+        _area_exists_rdc = False
+    if _area_exists_rdc:
         if defer_board_errors:
             try:
                 area_snap_ro = area_store.read_raw()
-            except dispatch_pairing.PairingRefusal as err:
+            except (dispatch_pairing.PairingRefusal, OSError) as err:
                 area_snap_ro = None
                 area_board_error = err
         else:
@@ -2296,7 +2395,8 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             except (ValueError, OSError):
                 unlink_prog_snap = None
 
-    if (not read_only and link_state_val == 'linked' and program_ref_count == 1 and prog_corrupt_reason is None
+    if (not read_only and not defer_board_errors and deferred_discovery_error is None
+            and link_state_val == 'linked' and program_ref_count == 1 and prog_corrupt_reason is None
             and (area_store.exists() or prog_snap_ro is not None)):
         need_unlink_retire = isinstance(area_snap_ro, dict) and isinstance(area_snap_ro.get('unlinked'), dict)
         need_prog_ever = (area_snap_ro is None) or (isinstance(area_snap_ro, dict) and area_snap_ro.get('program_ever') is not True)
@@ -2360,6 +2460,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
         'program_ref_count': program_ref_count,
         'program_ever': program_ever_hist,
         'corrupt_reason': prog_corrupt_reason,
+        'deferred_discovery_error': deferred_discovery_error,
         'area_board_error': area_board_error,
         'area_ref_items': area_ref_items,
         'prog_refs_cache': prog_refs_cache,
@@ -2460,11 +2561,17 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         and request['args'][:1] == ['board']
     )
     import project_creation
-    _missing_meta = not (path/'.beads/metadata.json').is_file()
-    _unfinished = None if _missing_meta else project_creation.unfinished(root,name)
-    if _missing_meta or _unfinished:
-        # R11-04 / G4: Establish current web read standing BEFORE disclosing project-specific
-        # missing-metadata/unfinished-project errors on GET /board (so non-readers get identical 404).
+    _meta_os_err = None
+    try:
+        _missing_meta = not (path/'.beads/metadata.json').is_file()
+        _unfinished = None if _missing_meta else project_creation.unfinished(root,name)
+    except OSError as _err:
+        _meta_os_err = _err
+        _missing_meta = False
+        _unfinished = None
+    if _meta_os_err is not None or _missing_meta or _unfinished:
+        # R11-04 / G4 / R12-M1: Establish current web read standing BEFORE disclosing project-specific
+        # missing-metadata, unfinished-project, or directory EACCES errors on GET /board (so non-readers get identical 404).
         if _is_web_work_board_early:
             import contextlib as _cl_early
             import dispatch_authority as _da_early
@@ -2507,6 +2614,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     _ha_early.decide(st_early, desc_early)
                 except _ha_early.AuthorityDenied as _den_early:
                     return {'returncode': 126, 'stdout': '', 'stderr': '%s\n' % _den_early.message, 'authority_status': _den_early.status}
+        if _meta_os_err is not None:
+            raise _meta_os_err
         if _missing_meta:
             raise ValueError('Unknown/uninitialized project')
         raise ValueError('Unknown/uninitialized project: '+_unfinished)
@@ -2977,7 +3086,13 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             import dispatch_board as _db_wb
             import dispatch_pairing as _dp_wb
             import interface_lock as _il_wb
-            pre_active_cand = bool(_area_may_have_board(root, path, name) or _db_wb.read_program_ever_history(path, name))
+            _defer_h1 = bool(is_work_board and authority_config is not None)
+            try:
+                pre_active_cand = bool(_area_may_have_board(root, path, name) or _db_wb.read_program_ever_history(path, name))
+            except (_dp_wb.PairingRefusal, OSError):
+                if not _defer_h1:
+                    raise
+                pre_active_cand = True
             uid_d, _ = (_verified_dispatch_web_uid(request, authority_config, name, capability=None)
                         if not is_work_board else (None, False))
             _if_pre_cm = _il_wb.held(root, shared=True) if pre_active_cand else _cl_wb.nullcontext()
@@ -2991,7 +3106,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     verify_project_capability=(not is_work_board),
                     requested_scope=(request.get('lanes_scope') if (is_work_board and isinstance(request, dict)) else None),
                     lock_timeout=(_il_wb.TIMEOUT if pre_active_cand else None),
-                    defer_board_errors=bool(is_work_board and authority_config is not None),
+                    defer_board_errors=_defer_h1,
                 )
             if is_work_board:
                 board_decision = dispatch_ctx['decision']
@@ -2999,9 +3114,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     princ_b = board_decision.principal
                     if princ_b is None or not princ_b.verified:
                         return {'returncode': 126, 'stdout': '', 'stderr': 'Authentication is no longer valid\n', 'authority_status': 401}
-                    # D15 / G4 (B3) / R11-04: Q1 web_operators, superusers, LIVE program PMs, and area coordinators have
+                    # D15 / G4 (B3) / R11-04 / R12-M1: Q1 web_operators, superusers, LIVE program PMs, and area coordinators have
                     # standing without ordinary area CAP_READ; everyone else MUST pass CAP_READ BEFORE
-                    # disclosing project-specific board errors or evaluate_board_activation (zero 409 existence oracle!).
+                    # disclosing ANY project-specific discovery, marker, lock, ref, or board error (zero existence oracle!).
                     if not (board_decision.is_operator or board_decision.is_pm or board_decision.is_area_coord):
                         import http_authority as _ha_b
                         auth_b = request.get('authority') if isinstance(request.get('authority'), dict) else None
@@ -3012,6 +3127,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                             _ha_b.decide(dispatch_ctx.get('authority_state'), desc_b)
                         except _ha_b.AuthorityDenied as _den_b:
                             return {'returncode': 126, 'stdout': '', 'stderr': '%s\n' % _den_b.message, 'authority_status': _den_b.status}
+                if dispatch_ctx.get('deferred_discovery_error') is not None:
+                    raise dispatch_ctx['deferred_discovery_error']
                 if dispatch_ctx.get('area_board_error') is not None:
                     raise dispatch_ctx['area_board_error']
                 _dp_wb.evaluate_board_activation(decision=board_decision, item_label=name)
@@ -3038,14 +3155,23 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             deferred_h2_err = None
             deferred_board_err_rl = None
             if not pre_active_cand:
-                if _area_may_have_board(root, path, name) or _db_rl.read_program_ever_history(path, name):
+                try:
+                    _h2_markers_now = bool(_area_may_have_board(root, path, name) or _db_rl.read_program_ever_history(path, name))
+                except (_dp_rl.PairingRefusal, OSError) as _h2_m_err:
+                    if not _defer_h2:
+                        raise
+                    if deferred_h2_err is None:
+                        deferred_h2_err = _h2_m_err
+                    _h2_markers_now = False
+                if _h2_markers_now:
                     _marker_err = _dp_rl.PairingRefusal(
                         'Dispatch board markers changed under lock for %s; retry the operation.' % name,
                         status=409, code='concurrent_state_change',
                     )
                     if not _defer_h2:
                         raise _marker_err
-                    deferred_h2_err = _marker_err
+                    if deferred_h2_err is None:
+                        deferred_h2_err = _marker_err
                 elif authority_config is None:
                     return None
             # Re-read fresh authority state (caller already holds authority lock EX or SH), boards, owners, operators.
@@ -3084,23 +3210,24 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             prog_snap_rl = None
             unlink_snap_rl = dispatch_ctx.get('unlink_program_board')
             if pre_active_cand:
-                if area_store_rl.exists():
-                    if _defer_h2:
-                        try:
+                if _defer_h2:
+                    try:
+                        if area_store_rl.exists():
                             area_snap_rl = area_store_rl.read_raw()
-                        except _dp_rl.PairingRefusal as err:
-                            deferred_board_err_rl = err
-                    else:
-                        area_snap_rl = area_store_rl.read_raw()
+                    except (_dp_rl.PairingRefusal, OSError) as err:
+                        deferred_board_err_rl = err
+                elif area_store_rl.exists():
+                    area_snap_rl = area_store_rl.read_raw()
                 p_store_rl = dispatch_ctx.get('program_store')
-                if p_store_rl is not None and p_store_rl.exists():
+                if p_store_rl is not None:
                     if _defer_h2:
                         try:
-                            prog_snap_rl = p_store_rl.read_raw()
-                        except _dp_rl.PairingRefusal as err:
+                            if p_store_rl.exists():
+                                prog_snap_rl = p_store_rl.read_raw()
+                        except (_dp_rl.PairingRefusal, OSError) as err:
                             if deferred_board_err_rl is None:
                                 deferred_board_err_rl = err
-                    else:
+                    elif p_store_rl.exists():
                         prog_snap_rl = p_store_rl.read_raw()
                 if prog_snap_rl is None and isinstance(area_snap_rl, dict):
                     unl_rl = area_snap_rl.get('unlinked')
@@ -3129,7 +3256,20 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             fresh_ref_cnt_rl = old_ev.program_ref_count
             area_ref_ver_rl = old_ev.area_ref_version
             prog_ref_ver_rl = old_ev.program_ref_version
-            if pre_active_cand and (path / '.beads' / 'metadata.json').is_file():
+            _has_meta_rl = False
+            if pre_active_cand:
+                try:
+                    _has_meta_rl = (path / '.beads' / 'metadata.json').is_file()
+                except OSError as err:
+                    if not _defer_h2:
+                        raise
+                    if deferred_h2_err is None:
+                        deferred_h2_err = err
+                    fresh_prog_id_rl = None
+                    fresh_link_state_rl = None
+                    fresh_link_acc_rl = None
+                    fresh_ref_cnt_rl = 0
+            if pre_active_cand and _has_meta_rl:
                 from read_cache import cached_export_rows as _rl_cached_export_rows
                 import reference_records as _rr_rl
                 def _run_proj_rl(proj_p):
@@ -3137,61 +3277,118 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         so_r, _ = native.split(native.run(native.argv(root, proj_p, actor, argv_r), environment(root)))
                         return so_r
                     return _rr_fn
+                _rl_ref_failed = False
+                area_refs_rl = []
                 try:
                     arows_rl = _rl_cached_export_rows(root, path, _run_proj_rl(path), name)
                     area_refs_rl = _rr_rl.links(arows_rl, ops_rl).get('items') or []
                 except Exception as err:
-                    raise _dp_rl.PairingRefusal(
+                    _h2_aref_err = _dp_rl.PairingRefusal(
                         'Area link references unreadable under lock for %s (%s).' % (name, err),
                         status=503, code='link_unreadable',
-                    ) from None
-                area_ref_ver_rl = _ref_items_version(area_refs_rl)
-                prog_refs_rl_cache = {}
-                def _prog_ref_loader_rl(pn):
-                    try:
-                        pp_rl = project_dir(root, pn)
-                    except ValueError as err:
-                        raise _dp_rl.PairingRefusal(
-                            'Invalid program reference %r under lock for %s (%s).' % (pn, name, err),
-                            status=409, code='non_live_link',
-                        ) from None
-                    if not (pp_rl / '.beads' / 'metadata.json').is_file():
-                        prog_refs_rl_cache[pn] = []
-                        return []
-                    try:
-                        prows_rl = _rl_cached_export_rows(root, pp_rl, _run_proj_rl(pp_rl), pn)
-                        pitems_rl = _rr_rl.links(prows_rl, ops_rl).get('items') or []
-                        prog_refs_rl_cache[pn] = pitems_rl
-                        return pitems_rl
-                    except Exception as err:
-                        raise _dp_rl.PairingRefusal(
-                            'Program link references unreadable under lock for %s (%s).' % (pn, err),
-                            status=503, code='link_unreadable',
-                        ) from None
-                link_rl = _db_rl.resolve_program_link(
-                    name,
-                    area_ref_items=area_refs_rl,
-                    program_ref_loader=_prog_ref_loader_rl,
-                    authority_state=st_rl,
-                )
-                fresh_prog_id_rl = link_rl.get('program')
-                fresh_link_state_rl = link_rl.get('link_state')
-                fresh_link_acc_rl = link_rl.get('link_accepted_at')
-                fresh_ref_cnt_rl = link_rl.get('program_ref_count')
-                prog_ref_ver_rl = (_ref_items_version(prog_refs_rl_cache.get(fresh_prog_id_rl))
-                                   if (fresh_prog_id_rl and fresh_prog_id_rl in prog_refs_rl_cache) else None)
-                if (area_ref_ver_rl != old_ev.area_ref_version
-                        or prog_ref_ver_rl != old_ev.program_ref_version
-                        or fresh_link_state_rl != old_ev.link_state
-                        or fresh_prog_id_rl != old_ev.linked_program
-                        or fresh_ref_cnt_rl != old_ev.program_ref_count):
-                    _drift_err = _dp_rl.PairingRefusal(
-                        'Dispatch link references changed between lock holds for %s; retry the operation.' % name,
-                        status=409, code='concurrent_state_change',
                     )
                     if not _defer_h2:
-                        raise _drift_err
-                    deferred_h2_err = _drift_err
+                        raise _h2_aref_err from None
+                    if deferred_h2_err is None:
+                        deferred_h2_err = _h2_aref_err
+                    _rl_ref_failed = True
+                    fresh_prog_id_rl = None
+                    fresh_link_state_rl = None
+                    fresh_link_acc_rl = None
+                    fresh_ref_cnt_rl = 0
+                    area_ref_ver_rl = None
+                    prog_ref_ver_rl = None
+                if not _rl_ref_failed:
+                    area_ref_ver_rl = _ref_items_version(area_refs_rl)
+                    prog_refs_rl_cache = {}
+                    _rl_prog_ref_failed = False
+                    def _prog_ref_loader_rl(pn):
+                        nonlocal _rl_prog_ref_failed, deferred_h2_err
+                        try:
+                            pp_rl = project_dir(root, pn)
+                        except ValueError as err:
+                            _h2_inv_err = _dp_rl.PairingRefusal(
+                                'Invalid program reference %r under lock for %s (%s).' % (pn, name, err),
+                                status=409, code='non_live_link',
+                            )
+                            if not _defer_h2:
+                                raise _h2_inv_err from None
+                            if deferred_h2_err is None:
+                                deferred_h2_err = _h2_inv_err
+                            _rl_prog_ref_failed = True
+                            return []
+                        try:
+                            _has_pm_rl = (pp_rl / '.beads' / 'metadata.json').is_file()
+                        except OSError as err:
+                            if not _defer_h2:
+                                raise
+                            if deferred_h2_err is None:
+                                deferred_h2_err = err
+                            _rl_prog_ref_failed = True
+                            return []
+                        if not _has_pm_rl:
+                            prog_refs_rl_cache[pn] = []
+                            return []
+                        try:
+                            prows_rl = _rl_cached_export_rows(root, pp_rl, _run_proj_rl(pp_rl), pn)
+                            pitems_rl = _rr_rl.links(prows_rl, ops_rl).get('items') or []
+                            prog_refs_rl_cache[pn] = pitems_rl
+                            return pitems_rl
+                        except Exception as err:
+                            _h2_pref_err = _dp_rl.PairingRefusal(
+                                'Program link references unreadable under lock for %s (%s).' % (pn, err),
+                                status=503, code='link_unreadable',
+                            )
+                            if not _defer_h2:
+                                raise _h2_pref_err from None
+                            if deferred_h2_err is None:
+                                deferred_h2_err = _h2_pref_err
+                            _rl_prog_ref_failed = True
+                            return []
+                    link_rl = _db_rl.resolve_program_link(
+                        name,
+                        area_ref_items=area_refs_rl,
+                        program_ref_loader=_prog_ref_loader_rl,
+                        authority_state=st_rl,
+                    )
+                    if _rl_prog_ref_failed and _defer_h2:
+                        # R12-M1: A LIVE program PM whose standing depended on failed Hold #2 link read counts as without standing.
+                        fresh_prog_id_rl = None
+                        fresh_link_state_rl = None
+                        fresh_link_acc_rl = None
+                        fresh_ref_cnt_rl = 0
+                        prog_ref_ver_rl = None
+                    else:
+                        fresh_prog_id_rl = link_rl.get('program')
+                        fresh_link_state_rl = link_rl.get('link_state')
+                        fresh_link_acc_rl = link_rl.get('link_accepted_at')
+                        fresh_ref_cnt_rl = link_rl.get('program_ref_count')
+                        prog_ref_ver_rl = (_ref_items_version(prog_refs_rl_cache.get(fresh_prog_id_rl))
+                                           if (fresh_prog_id_rl and fresh_prog_id_rl in prog_refs_rl_cache) else None)
+                        if (area_ref_ver_rl != old_ev.area_ref_version
+                                or prog_ref_ver_rl != old_ev.program_ref_version
+                                or fresh_link_state_rl != old_ev.link_state
+                                or fresh_prog_id_rl != old_ev.linked_program
+                                or fresh_ref_cnt_rl != old_ev.program_ref_count):
+                            _drift_err = _dp_rl.PairingRefusal(
+                                'Dispatch link references changed between lock holds for %s; retry the operation.' % name,
+                                status=409, code='concurrent_state_change',
+                            )
+                            if not _defer_h2:
+                                raise _drift_err
+                            if deferred_h2_err is None:
+                                deferred_h2_err = _drift_err
+            if pre_active_cand:
+                try:
+                    _pe_hist_rl = bool(_db_rl.read_program_ever_history(path, name) or old_ev.program_ever_history)
+                except (_dp_rl.PairingRefusal, OSError) as _pe_rl_err:
+                    if not _defer_h2:
+                        raise
+                    if deferred_h2_err is None:
+                        deferred_h2_err = _pe_rl_err
+                    _pe_hist_rl = True
+            else:
+                _pe_hist_rl = old_ev.program_ever_history
             ev_rl = _da_rl.LinkEvidence(
                 discovery=old_ev.discovery,
                 area_board=area_snap_rl,
@@ -3201,10 +3398,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 link_state=fresh_link_state_rl,
                 link_accepted_at=fresh_link_acc_rl,
                 program_ref_count=fresh_ref_cnt_rl,
-                program_ever_history=(
-                    (_db_rl.read_program_ever_history(path, name) or old_ev.program_ever_history)
-                    if pre_active_cand else old_ev.program_ever_history
-                ),
+                program_ever_history=_pe_hist_rl,
                 corrupt_reason=(
                     str(deferred_board_err_rl) if deferred_board_err_rl is not None else old_ev.corrupt_reason
                 ),
@@ -6228,9 +6422,17 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                             attachments=attachments,
                                         )
                 except Exception as err:
-                    # R11-02 / M-2: Every post-native fence fault (Busy, TimeoutError, discovery, latch)
-                    # after a committed native write maps to ONE committed rc 124 envelope keeping native stdout
-                    # and naming the kept pending key (never rc 2/503 'busy' or rc 75 'Nothing was done'!).
+                    # R11-02 / M-2 / R12-N2: Every post-native fence fault (Busy, TimeoutError, discovery, latch)
+                    # after a committed native write maps to ONE committed rc 124 envelope keeping native stdout,
+                    # explicitly naming the created task ID(s) and the kept pending key, and leaving out any inner
+                    # 'retry the identical operation later' advice (never rc 2/503 'busy' or rc 75 'Nothing was done'!).
+                    _pn_ids = dispatch_board._extract_task_ids_from_bd([], pn_native_stdout)
+                    _id_note = (' (created task %s)' % ', '.join(_pn_ids)) if _pn_ids else ''
+                    _err_detail = re.sub(
+                        r'(?:;\s*)?retry\s+the\s+(?:identical\s+)?operation(?:\s+later)?\.?',
+                        '', str(err), flags=re.IGNORECASE,
+                    ).strip().rstrip(';., ')
+                    _fault_tag = ('%s: %s' % (type(err).__name__, _err_detail)) if _err_detail else type(err).__name__
                     pk_note = (
                         ' Pending security latch %s was kept; reconcile canonical state before retrying.'
                         % pn_pending_key
@@ -6241,8 +6443,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         'returncode': 124,
                         'stdout': pn_native_stdout,
                         'stderr': (
-                            'Partial commit: native bd security write committed but post-native latch fence failed '
-                            '(%s: %s).%s\n' % (type(err).__name__, err, pk_note)
+                            'Partial commit: native bd security write committed%s but post-native latch fence failed '
+                            '(%s).%s\n' % (_id_note, _fault_tag, pk_note)
                         ),
                     }
             elif pn_pending_key is not None and pn_native_rc == 2 and pn_outer_rc == 2:
