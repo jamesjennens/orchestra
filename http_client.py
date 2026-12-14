@@ -229,6 +229,7 @@ class Client:
     def request(self, method, path, body=None, *, key=None, anonymous=False, headers=None):
         if path.startswith('//'):
             path = '/' + path.lstrip('/')
+        account_post = method == 'POST' and path.startswith('/v1/accounts/')
         parsed = urlsplit(path)
         canonical_path = unquote(parsed.path)
         segments = canonical_path.split('/')
@@ -240,6 +241,8 @@ class Client:
         if method == 'POST' and preview_path and isinstance(body, dict) and 'preview' in body \
                 and type(body['preview']) is not bool:
             raise TypeError('preview must be a boolean')
+        if account_post and (any(control in path for control in '\t\r\n') or '%' in parsed.path):
+            raise ValueError('account change request path must be canonical')
         if method == 'POST' and preview_path and (
                 '%' in parsed.path or parsed.path != canonical_path or (
                     len(segments) in (5, 6) and not ACCOUNT_CHANGE_ID.fullmatch(segments[3]))):
@@ -319,6 +322,8 @@ class Client:
     def change_password(self, user_id, new_password, current_password=None, key=None, preview=False):
         if type(preview) is not bool:
             raise TypeError('preview must be a boolean')
+        if not isinstance(user_id, str) or not ACCOUNT_CHANGE_ID.fullmatch(user_id):
+            raise ValueError('account change request path must be canonical')
         body = {'new_password': new_password, 'current_password': current_password}
         if preview is True:
             body['preview'] = True
@@ -345,6 +350,8 @@ class Client:
     def disable_account(self, user_id, key=None, preview=False):
         if type(preview) is not bool:
             raise TypeError('preview must be a boolean')
+        if not isinstance(user_id, str) or not ACCOUNT_CHANGE_ID.fullmatch(user_id):
+            raise ValueError('account change request path must be canonical')
         path = '/v1/accounts/%s/disable' % quote(user_id, safe='')
         if preview is False:
             return self.request('POST', path, key=key)

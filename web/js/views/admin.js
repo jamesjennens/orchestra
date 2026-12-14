@@ -110,10 +110,18 @@ export async function users(ctx) {
   let refreshPolicyPanel = () => {};
   const disableConfirmations = new Map();
   function publishPolicy(policy) {
+    const changed = !accountPolicy || Object.keys(policy).length !== Object.keys(accountPolicy).length
+      || Object.keys(policy).some((key) => !Object.is(policy[key], accountPolicy[key]));
     accountPolicy = policy;
-    policyRevision += 1;
-    disableConfirmations.clear();
+    if (changed) {
+      policyRevision += 1;
+      disableConfirmations.clear();
+    }
     refreshPolicyPanel();
+  }
+  function askDisableAgain() {
+    disableStatus.textContent = 'The account disable preview is out of date. The account has not been disabled. Choose Disable again.';
+    disableStatus.hidden = false;
   }
   async function readPolicy() {
     const reading = ++policyReadSequence;
@@ -168,7 +176,8 @@ export async function users(ctx) {
             if (!disableConfirmations.get(u.id)) {
               const previewRevision = policyRevision;
               const preview = await act(button, () => ctx.api.disableAccount(u.id, true)).catch(() => undefined);
-              if (preview === undefined || previewRevision !== policyRevision) return;
+              if (preview === undefined) return;
+              if (previewRevision !== policyRevision) { askDisableAgain(); return; }
               if (!preview || preview.preview !== true) {
                 disableStatus.textContent = 'The account disable preview response was not valid. The account has not been disabled.';
                 disableStatus.hidden = false;
@@ -177,7 +186,8 @@ export async function users(ctx) {
               disableStatus.hidden = true;
               const body = `They are signed out everywhere and their worker credentials stop working immediately. Their records and past work are kept. ${agentImpact(preview, true)}`;
               const confirmed = await confirmDialog({ title: `Disable ${u.display_name}?`, body, confirmLabel: 'Disable account', danger: true });
-              if (!confirmed || previewRevision !== policyRevision) return;
+              if (!confirmed) return;
+              if (previewRevision !== policyRevision) { askDisableAgain(); return; }
               disableConfirmations.set(u.id, true);
             }
             if (disableConfirmations.get(u.id)) {
