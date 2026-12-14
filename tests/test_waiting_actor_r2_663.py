@@ -28,7 +28,7 @@ from test_lane_state import Writes
 from test_http_web import TeamHarness
 from test_review_workflow_additive import chain_row
 from test_endpoint_authority_block import (EndpointHarness, OWNER, COORDINATOR, PROJECT as EP_PROJECT,
-                                           TASK as EP_TASK, session_block)
+                                           TASK as EP_TASK, session_block, POSIX)
 
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
 DAY = timedelta(days=1)
@@ -494,6 +494,7 @@ class HelpAndNoteTests(TempRoot):
         self.assertIn('one minute', status['note'])
 
 
+@POSIX
 class ValidationBeforeWriteTests(EndpointHarness):
     """cx02: a refusal after the first comment leaves half a checkpoint. Validate before the first write."""
 
@@ -546,6 +547,7 @@ class ValidationBeforeWriteTests(EndpointHarness):
 
 
 
+@POSIX
 class EndpointCoordinatorSetTests(EndpointHarness):
     """cx01 end to end through endpoint.execute: the endpoint gives the writer the membership the board reads."""
 

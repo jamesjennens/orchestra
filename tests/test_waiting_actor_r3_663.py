@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import admin
 import briefing as b
-import endpoint
 import http_authority as auth
 import http_service
 from test_briefing import checkpoint, rows
@@ -26,6 +25,13 @@ from test_endpoint_authority_block import (EndpointHarness, OWNER, COORDINATOR, 
 from test_http_web import TeamHarness
 from test_waiting_actor_r2_663 import config, native, last_lane, ROLE, REVIEW, NOW, DAY, ACTOR
 from test_lane_state import Writes
+
+try:
+    import endpoint
+except ImportError:                                   # fcntl: the endpoint is POSIX only
+    endpoint = None
+
+POSIX = unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 
 NONE = {'coordinator': [], 'reviewer': []}
 TASK_ROLE = dict(ROLE, task=EP_TASK)
@@ -53,6 +59,7 @@ class TempRoot(unittest.TestCase):
 # FAIL-FIRST for the reads, the no-lane write and the exact retry; PIN for the refusal of a new lane write.
 # ---------------------------------------------------------------------------------------------------------
 
+@POSIX
 class LazyMembershipTests(EndpointHarness):
     """F1 through endpoint.execute, with the switch ON and http-state.json unreadable."""
 
