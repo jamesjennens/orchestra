@@ -661,8 +661,9 @@ def execute_void(rows, task, actor, payload, run, coordinators=None, authority=N
     (:func:`void_authority`), exact and naming ``actor`` as its holder, and it is stored with the
     record so the fold never asks the live authority again; a void by standing that cannot name
     its standing is refused and nothing is written, an exact retry included. The assessor's own
-    void needs no standing evidence, but when ``authority`` is supplied with kind ``agent-self``
-    it is stored so compromise listing can surface the agent credential. An exact retry reconciles like :func:`execute_assessment`:
+    void needs no standing evidence, but when ``authority`` is supplied with kind ``agent-grant``
+    or ``agent-self`` it is stored so compromise listing can surface the agent credential. An
+    exact retry reconciles like :func:`execute_assessment`:
     the same operation id, the same actor and the same CALLER'S payload, the stored evidence
     aside, so a retry under a later clock reconciles to the first record.
     """

@@ -376,24 +376,20 @@ class OpusS2UnitPins(unittest.TestCase):
             proj = root / 'proj'
             proj.mkdir()
             rows = [assessed_row()]
-
-            def run(argv):
-                if argv == ['export', '--all']:
-                    return ''.join(json.dumps(r) + '\n' for r in rows)
-                return ''
-
             with mock.patch.object(read_cache, 'project_generation', return_value='g' * 32):
-                # Plant the warm cache fixture even on platforms where pinning is unsupported.
-                if read_cache.pin_cache_directory(root)[1] == 'unsupported':
-                    # On Windows / non-pinning platforms, verify unsupported returns None directly.
-                    with mock.patch.object(read_cache, 'pin_cache_directory', return_value=(None, 'unsupported')):
-                        self.assertIsNone(agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW))
-                else:
-                    agent_scores.cached_project_scores(root, proj, run, now=NOW, days=30)
-                    warm = agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW)
-                    self.assertIsNotNone(warm)
-                    with mock.patch.object(read_cache, 'pin_cache_directory', return_value=(None, 'unsupported')):
-                        self.assertIsNone(agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW))
+                # A VALID warm payload is planted by name on every platform: no pin probe, no descriptor
+                # held. Where the directory cannot be pinned the warm read must answer None; it must not
+                # fall back to reading the cache file by path.
+                result = agent_scores.compute_scores(rows, now=NOW, days=30)
+                payload = agent_scores._cache_bytes(result, 'g' * 32, 30)
+                cache_dir = proj / read_cache.CACHE_DIR
+                cache_dir.mkdir(mode=0o700)
+                (cache_dir / agent_scores.CACHE_FILE).write_bytes(payload)
+                if read_cache._dir_fds():
+                    # The planted payload is a real warm entry: where the directory can be pinned, it answers.
+                    self.assertIsNotNone(agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW))
+                with mock.patch.object(read_cache, 'pin_cache_directory', return_value=(None, 'unsupported')):
+                    self.assertIsNone(agent_scores.read_warm_project_scores(root, proj, days=30, now=NOW))
 
     def test_mf1_cli_scores_void_file_rejects_caller_sent_authority(self):
         rows = [assessed_row()]
@@ -670,6 +666,42 @@ class R7BackendMutantPinsTests(http_scores.BriefAndRosterScoresTests):
         ev_time = (parsed.get('authority') or {}).get('time')
         expected = datetime.fromtimestamp(base_now + 0.5, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
         self.assertEqual(expected, ev_time)
+
+    def test_n11_agent_grant_void_evidence_uses_service_now_with_subsecond(self):
+        # The same clock rule on the agent-grant call: the caller is an agent credential holding the
+        # coordinator grant, so this reaches the agent-grant branch of the in-process route (the test
+        # above ends in the agent-self fallback). The evidence time is service._now() with sub-second
+        # precision, neither _expiry_now() nor whole seconds.
+        self._mutate(lambda: self.service.state['memberships'][self.alpha].update({self.blair_id: 'coordinator'}))
+        grant = self.request('PUT', '/v1/projects/%s/agents/%s/coordinator' % (self.alpha, self.b_id),
+                             {}, token=self.alex)
+        self.assertEqual(200, grant.status, grant.data)
+        assess = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+            'schema_version': 1, 'operation': 'record-claim-check', 'operation_id': 'op-n11g-assess',
+            'subject_actor': self.a_actor, 'subject_comment_id': self.c1, 'subject_role': 'builder',
+            'claims_held': 1, 'claims_refuted': 0,
+        }, token=self.b_secret, key='op-n11g-assess')
+        self.assertEqual(201, assess.status, assess.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        assess_cid = [c['id'] for c in t1_row['comments'] if 'op-n11g-assess' in c.get('text', '')][0]
+        base_now = int(self.service._now())
+        with mock.patch.object(self.service, '_now', return_value=base_now + 0.5), \
+                mock.patch.object(self.service, '_expiry_now', return_value=float(base_now + 120)):
+            void_res = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, self.t1), {
+                'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': 'op-n11g-void',
+                'target_comment_id': assess_cid, 'reason': 'Subsecond clock check under the coordinator grant',
+            }, token=self.b_secret, key='op-n11g-void')
+        self.assertEqual(201, void_res.status, void_res.data)
+        rows = self.backend._score_rows(self.alpha)
+        t1_row = [r for r in rows if r['id'] == self.t1][0]
+        void_c = [c for c in t1_row['comments'] if 'op-n11g-void' in c.get('text', '')][0]
+        _kind, parsed = agent_scores._classify(void_c['text'])
+        authority = parsed.get('authority') or {}
+        # The call site is the agent-grant one (not the agent-self fallback the previous test pins).
+        self.assertEqual('agent-grant', authority.get('kind'), parsed)
+        expected = datetime.fromtimestamp(base_now + 0.5, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        self.assertEqual(expected, authority.get('time'))
 
     def test_n14_roster_passes_summary_index_not_none(self):
         real_compact = agent_scores.compact_lane_summary
