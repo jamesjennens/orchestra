@@ -613,6 +613,46 @@ def owed_by_move(named, actor):
     return bool(recipient) and same_activity_actor(recipient, actor)
 
 
+OWED_WAIT_PAGE_MAX = 3
+
+
+def owed_wait_pages(read_page, page=100, max_pages=OWED_WAIT_PAGE_MAX):
+    """kittrial-5bb.664 r4 (Codex R3-6): every page of both age groups of the ``waiting --on-me`` read.
+
+    ``waits.read`` lists unknown-start waits first (waits.py ``compute_waits`` order) and cuts each
+    age group at ``--limit``; one page can therefore hold a hundred undated waits ahead of one dated
+    16-day wait. Owed reads on with ``--offset`` / ``--stale-offset`` until both groups are exhausted
+    or ``max_pages`` pages were read, and returns ONE read-shaped dict whose uncovered pages still
+    show in ``next_offset`` / ``stale_next_offset`` / the counts, so ``merge_owed_project`` reports
+    the project as truncated honestly. ``read_page(args)`` runs one read and may raise.
+    """
+    merged = None
+    offset = 0
+    stale_offset = 0
+    for _ in range(max_pages):
+        args = ['--on-me', '--limit', str(page), '--offset', str(offset), '--stale-offset', str(stale_offset)]
+        read = read_page(args)
+        if not isinstance(read, dict):
+            return read
+        if merged is None:
+            # The counts (total, stale_count, aged_out_count) and the notes are whole-read values:
+            # the first page's are kept.
+            merged = dict(read, items=list(read.get('items') or []), stale=list(read.get('stale') or []))
+        else:
+            merged['items'].extend(read.get('items') or [])
+            merged['stale'].extend(read.get('stale') or [])
+        next_offset = read.get('next_offset')
+        stale_next = read.get('stale_next_offset')
+        if next_offset is None and stale_next is None:
+            merged['next_offset'] = None
+            merged['stale_next_offset'] = None
+            return merged
+        # An exhausted group is asked for a page past its end (empty), never the same page twice.
+        offset = next_offset if isinstance(next_offset, int) else (merged.get('total') or 0)
+        stale_offset = stale_next if isinstance(stale_next, int) else (merged.get('stale_count') or 0)
+    return merged
+
+
 def owed_lane_by_task(open_waits):
     """kittrial-5bb.664 r4 (Q1, owed-only): ``{task: lane actor}`` from the open lane-state waits.
 
@@ -640,6 +680,58 @@ def owed_lane_by_task(open_waits):
     return lanes
 
 
+def owed_shape_problems(wread, named):
+    """kittrial-5bb.664 r4 (Codex R3-1): every field the merge consumes, checked before it is consumed."""
+    problems = []
+
+    def integer_or_null(where, value):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            problems.append('%s must be an integer or null' % where)
+
+    def rows(where, value):
+        if not isinstance(value, list) or any(not isinstance(item, dict) or not item.get('task') for item in value):
+            problems.append('%s must be a list of records naming a task' % where)
+
+    if not isinstance(wread, dict):
+        return ['the waiting read must be an object']
+    rows('items', wread.get('items') or [])
+    rows('stale', wread.get('stale') or [])
+    for key in ('unreadable', 'unreadable_tasks'):
+        if not isinstance(wread.get(key) or [], list):
+            problems.append('%s must be a list' % key)
+    for key in ('total', 'stale_count', 'aged_out_count', 'next_offset', 'stale_next_offset'):
+        integer_or_null(key, wread.get(key))
+    if isinstance(wread, dict):
+        # The fields the merge emits verbatim are typed before they are consumed.
+        for where, record in ([(key, item) for key in ('items', 'stale') for item in (wread.get(key) or [])]):
+            if not isinstance(record, dict):
+                continue
+            for key in ('started_at', 'expect_by', 'waiting_on', 'waiting_on_actor', 'episode_id'):
+                value = record.get(key)
+                if value is not None and not isinstance(value, str):
+                    problems.append('%s record %r: %s must be a string or null' % (where, record.get('task'), key))
+            age = record.get('age_seconds')
+            if age is not None and (isinstance(age, bool) or not isinstance(age, int)):
+                problems.append('%s record %r: age_seconds must be an integer or null' % (where, record.get('task')))
+    if not isinstance(named, dict):
+        problems.append('the named read must be an object')
+    else:
+        rows('items', named.get('items') or [])
+        for item in named.get('items') or []:
+            for key in ('owed_by', 'waiting_on', 'source', 'since', 'due_at'):
+                value = item.get(key)
+                if value is not None and not isinstance(value, str):
+                    problems.append('named record %r: %s must be a string or null' % (item.get('task'), key))
+        for key in ('unreadable', 'unreadable_tasks'):
+            if not isinstance(named.get(key) or [], list):
+                problems.append('named %s must be a list' % key)
+        if not isinstance(named.get('named_due') or {}, dict):
+            problems.append('named_due must be an object')
+        if not isinstance(named.get('lane_by_task') or {}, dict):
+            problems.append('lane_by_task must be an object')
+    return problems
+
+
 def merge_owed_project(pid, now, wread, named, *, actor=None):
     """kittrial-5bb.664: merge one project's wait half and named-move half.
 
@@ -653,21 +745,27 @@ def merge_owed_project(pid, now, wread, named, *, actor=None):
     - Emits ``owed_by='waiting_on_actor'`` when the lane's ``waiting_on_actor`` names the caller (F8).
     - Collects both hard-unreadable tasks and scoped tolerant-recovery advisories as ``{task, reason}``
       (no titles or note text) so callers surface them in ``unavailable`` (F2).
+    - kittrial-5bb.664 r4 (R3-1): a malformed field in either half raises ValueError before anything
+      is consumed; the caller stages the project as a failure.
     - kittrial-5bb.664 r4 (Q1, owed-only): the task's lane actor (``named['lane_by_task']``) decides
       for every wait the ``--on-me`` read returned on that task.
     """
     from briefing import same_activity_actor
     from waits import _parse_moment
 
+    problems = owed_shape_problems(wread, named)
+    if problems:
+        raise ValueError('Malformed owed read: ' + '; '.join(problems[:5]))
+
     fresh_items = list(wread.get('items') or [])
     stale_items = list(wread.get('stale') or [])
     wait_items = fresh_items + stale_items
     truncated = (
-        int(wread.get('total') or 0) > len(fresh_items)
+        (wread.get('total') or 0) > len(fresh_items)
         or wread.get('next_offset') is not None
-        or int(wread.get('stale_count') or 0) > len(stale_items)
+        or (wread.get('stale_count') or 0) > len(stale_items)
         or wread.get('stale_next_offset') is not None
-        or int(wread.get('aged_out_count') or 0) > 0
+        or (wread.get('aged_out_count') or 0) > 0
     )
 
     named_due = dict(named.get('named_due') or {})
@@ -910,7 +1008,11 @@ def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_
          lanes_scope='all', project='', comment_authority=None, identity_names=None,
          provenance_writes=True, attention_service=False, now=None):
     """kittrial-5bb.664 (B) r2: endpoint ``owed`` read for one project (CLI ``client.py owed`` and
-    service-internal ``--named-only`` snapshot)."""
+    service-internal ``--named-only`` snapshot).
+
+    kittrial-5bb.664 r4 (Q11): owed honours a bare actor-id lane (Q1, through ``lane_by_task``) while
+    ``waiting --on-me`` does not; the lane actor alone is owed the task, since its earliest addressed wait.
+    """
     if help_requested(args):
         return help_payload('owed')
     parser = Parser(add_help=False)
@@ -931,13 +1033,19 @@ def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_
     if not 1 <= a.limit <= 100:
         raise ValueError('Invalid owed page: --limit must be 1..100')
     from waits import read as waits_read
-    wread = waits_read(rows, actor, registry, ['--on-me', '--limit', '100'], operators=operators,
-                       journal=journal, scope=lanes_scope, project=project,
-                       authority_state=authority_state, identity_names=identity_names, now=now)
+    wread = owed_wait_pages(lambda args: waits_read(
+        rows, actor, registry, args, operators=operators, journal=journal, scope=lanes_scope,
+        project=project, authority_state=authority_state, identity_names=identity_names, now=now))
     named = owed_snapshot_rows(rows, actor, project, now, operators=operators, owners=owners,
                                authority_state=authority_state, journal=journal,
                                comment_authority=comment_authority, provenance_writes=provenance_writes)
-    entries, project_unreadable, project_truncated = merge_owed_project(project, now, wread, named, actor=actor)
+    try:
+        entries, project_unreadable, project_truncated = merge_owed_project(project, now, wread, named, actor=actor)
+    except ValueError:
+        # kittrial-5bb.664 r4 (R3-1): a malformed read is named, not raised.
+        return {'actor': actor, 'items': [],
+                'unavailable': [{'project': project, 'reason': 'unexpected_shape'}],
+                'truncated': False, 'complete': False, 'next_cursor': None}
     entries.sort(key=owed_sort_key)
     unavailable = ([{'project': project, 'reason': 'unreadable_tasks', 'tasks': project_unreadable}]
                    if project_unreadable else [])
@@ -1088,6 +1196,14 @@ def help_payload(action='work'):
                'options': help_options(action),
                'exit_codes': {'0': 'result or help JSON on stdout',
                               '2': 'validation/transport error on stderr; stdout is not written'}}
+    if action == 'owed':
+        # kittrial-5bb.664 r4 (Q11): the two surfaces differ on purpose, so nobody reads it as a bug.
+        payload['notes'] = [
+            'A bare actor-id lane (a lane whose waiting_on names one actor) is honoured by owed and by '
+            'GET /v1/me/owed only: that actor alone is owed the task, since the earliest wait on it '
+            'addressed to them. waiting --on-me keeps the base addressee rule and lists every wait '
+            'addressed to the caller on that task. A waiting_on_actor field is honoured by both.',
+        ]
     if action == 'work':
         import lanes
         payload['limits'] = {

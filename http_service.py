@@ -3721,9 +3721,10 @@ class InProcessBackend:
     def _memory_wait_facts(self, project_id, rows):
         """Adapt in-process checkpoints and contribution reviews for waits.py (kittrial-5bb.664 F3).
 
-        Uses the exact same ``_attention_checkpoints`` and ``_memory_task_review`` adapters as
-        ``_task_move_facts``, so the wait half and the named half see identical checkpoint and
-        review facts for every task written through the HTTP writers.
+        Owed-only (kittrial-5bb.664 r4). ``waiting_read`` is the only caller, and only while
+        ``OWED_WAIT_FACTS`` is set (the owed route). It uses the enriched ``_owed_checkpoint_data`` and
+        ``_owed_task_review`` adapters that ``owed_snapshot`` also uses, so the wait half and the named
+        half see identical checkpoint and review facts for every task written through the HTTP writers.
         """
         adapted = []
         reviews_by_task = {}
@@ -3734,20 +3735,76 @@ class InProcessBackend:
             tid = str(row['id'])
             if saved_checkpoints.get(row['id']):
                 try:
-                    row, cp_data = self._attention_checkpoints(row)
+                    row, cp_data = self._owed_checkpoint_data(row, project_id)
                 except (ValueError, TypeError, KeyError):
                     cp_data = {'current': None, 'invalid': True, 'history': []}
                 checkpoints_by_task[tid] = cp_data
             if saved_contributions.get(row['id']):
-                review, _state, _active = self._memory_task_review(row)
+                review, _state, _active = self._owed_task_review(row)
                 reviews_by_task[tid] = review
             adapted.append(row)
         return adapted, reviews_by_task, checkpoints_by_task
 
+    def _owed_checkpoint_data(self, row, project_id):
+        """Owed-only (kittrial-5bb.664 r4, Codex R3-2): the stored checkpoint CHAIN as waits.py walks it.
+
+        ``_attention_checkpoints`` gives the deadline and wake reads one anchor and an empty history,
+        so the engine falls back to the newest anchor and a second waiting checkpoint restarts the
+        wait. Here every stored record of the task is one link, in chain order (``previous`` is
+        checked at write time, ``_checkpoint_add``), with the anchors and ``:lane`` comments as before.
+        The in-process brief has no activity cursor and the strict walk reads one from the newest
+        record (``briefing.checkpoint_snapshot``), so each link carries a minted cursor naming the
+        project; it selects nothing else.
+        """
+        from briefing import normalize_provenance, token
+        adapted, data = self._attention_checkpoints(row)
+        saved = self.state.get('checkpoints', {}).get(row['id']) or []
+        if not saved:
+            return adapted, data
+        cursor = token({'v': 1, 'kind': 'activity', 'project': str(project_id), 'task': str(row['id']),
+                        'sha256': '0' * 64})
+        history = [(record['id'], dict(record, activity_cursor=cursor)) for record in saved]
+        last = saved[-1]
+        anchor = {'id': last['id'], 'author': last['actor'], 'created_at': last['created_at'], 'text': ''}
+        return adapted, {'current': (history[-1][1], anchor), 'invalid': [], 'history': history,
+                         'provenance': {cid: normalize_provenance(payload) for cid, payload in history}}
+
+    def _owed_task_review(self, row):
+        """Owed-only (kittrial-5bb.664 r4, Codex R3-3): ``_memory_task_review`` plus ``last_response``.
+
+        The canonical review view (review_workflow.workflow, 'respond') records the holder's newest
+        respond record, and the delivery wait is anchored on the newest holder contribute/respond
+        (waits.py ``_holder_delivery_origin``). The in-process store keeps the respond records
+        (``self.state['contributions']``); this view names the newest one the same way.
+        """
+        review, state, active = self._memory_task_review(row)
+        records = self.state.get('contributions', {}).get(row['id'], [])
+        responses = [record for record in records if record.get('kind') == 'respond']
+        if responses:
+            newest = responses[-1]
+            review['last_response'] = {'comment_id': newest['id'], 'author': newest.get('actor'),
+                                       'timestamp': newest['created_at'],
+                                       'contribution': newest.get('contribution_id')}
+        return review, state, active
+
     def waiting_read(self, project_id, principal, args, actor, scope='own'):
-        """One page of open waits, silent lanes, or daily metrics from waits.py (kittrial-5bb.598 Slice 2)."""
+        """One page of open waits, silent lanes, or daily metrics from waits.py (kittrial-5bb.598 Slice 2).
+
+        kittrial-5bb.664 r4 (a): the body is 91cd9e0e's for every caller. Only the owed route, which
+        sets ``OWED_WAIT_FACTS`` around its own reads, is shown the store's checkpoints and reviews.
+        """
         from datetime import datetime, timezone
         import waits as waits_mod
+        if not OWED_WAIT_FACTS.get():
+            rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
+            now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+            snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
+            return waits_mod.read(
+                rows, actor, registry, list(args), now=now, operators=operators,
+                journal=pdir, scope=scope, project=project_id,
+                authority_state=self.service.state,
+                snoozes=snooze_status['entries'], snooze_status=snooze_status,
+            )
         with self.service.store.lock:
             rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
             rows, reviews_by_task, checkpoints_by_task = self._memory_wait_facts(project_id, rows)
@@ -3768,7 +3825,6 @@ class InProcessBackend:
         import waits as waits_mod
         with self.service.store.lock:
             rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
-            rows, reviews_by_task, checkpoints_by_task = self._memory_wait_facts(project_id, rows)
             now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
             snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
             snoozes = snooze_status['entries']
@@ -3776,7 +3832,6 @@ class InProcessBackend:
                 rows, now=now, project=project_id, registry=registry, operators=operators,
                 authority_state=self.service.state, journal=pdir,
                 snoozes=snoozes, snooze_status=snooze_status,
-                reviews_by_task=reviews_by_task, checkpoints_by_task=checkpoints_by_task,
             )
             target_task = body.get('task') if isinstance(body, dict) else None
             target_ep = body.get('episode_id') if isinstance(body, dict) else None
@@ -4286,8 +4341,12 @@ class InProcessBackend:
                                            **verdict_move_fields(approval))
         return review, state, active
 
-    def _task_move_facts(self, project_id, now, unreadable):
+    def _task_move_facts(self, project_id, now, unreadable, owed=False):
         """The per-task facts the deadline, wake and owed reads share (kittrial-5bb.664, Q12).
+
+        ``owed`` (kittrial-5bb.664 r4) reads the checkpoint chain and the review's ``last_response``
+        through the owed-only adapters, so the named half matches the wait half; the deadline and wake
+        reads keep ``_attention_checkpoints`` and ``_memory_task_review`` as before.
 
         Yields one dict per open task that could be read: ``row``, ``review``, ``role``, ``plan``, ``named``,
         ``waits``, ``episodes``, ``checkpoint_data``, ``authority`` and ``damaged``. A task whose waits cannot
@@ -4306,10 +4365,11 @@ class InProcessBackend:
         for row in self._project_rows(project_id):
             if row.get('status') == 'closed':
                 continue
-            review, state, active = self._memory_task_review(row)
+            review, state, active = self._owed_task_review(row) if owed else self._memory_task_review(row)
             role = next_actor(state, row.get('assignee'), False, pending_items=len(active))
             try:
-                row, checkpoint_data = self._attention_checkpoints(row)
+                row, checkpoint_data = (self._owed_checkpoint_data(row, project_id) if owed
+                                        else self._attention_checkpoints(row))
             except (ValueError, TypeError, KeyError):
                 checkpoint_data = {'current': None, 'invalid': True, 'history': []}
             # kittrial-5bb.644 r5: H2a's per-task recovery. A damaged task is read tolerantly, its waits
@@ -4348,7 +4408,7 @@ class InProcessBackend:
         unreadable_tasks = []
         with self.service.store.lock:
             is_coord = None
-            for facts in self._task_move_facts(project_id, now, unreadable):
+            for facts in self._task_move_facts(project_id, now, unreadable, owed=True):
                 row = facts['row']
                 review = facts['review']
                 named = facts['named']
@@ -4465,6 +4525,9 @@ import contextvars as _contextvars
 #: process-group helper so a timed-out read leaves no child behind. Per request (a context variable), never a
 #: backend-wide timeout another request would see.
 _NATIVE_READ_DEADLINE = _contextvars.ContextVar('native_read_deadline', default=None)
+# kittrial-5bb.664 r4 (a): context-scoped marker telling InProcessBackend.waiting_read that the call is the
+# owed route's own read, so only that read is shown the store's checkpoint and review facts.
+OWED_WAIT_FACTS = _contextvars.ContextVar('kittrial_owed_wait_facts', default=False)
 
 
 #: The review states in which a NAMED reviewer's move is the review (work.move_decision).
@@ -22432,9 +22495,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         half is ``waiting --on-me`` (the lane decides, Q1); the named half is every open task with no open
         wait whose named move names the caller. Session only. ``actor`` may name only the caller (Q6). Each
         project's authority is checked before its reads and again under the store lock after them (C3).
+        kittrial-5bb.664 r4 (Q11): a bare actor-id lane is honoured here (``lane_by_task``, Q1) and by
+        ``client.py owed``, not by ``waiting --on-me``; the lane actor alone is owed the task, since its
+        earliest addressed wait. The store's wait facts reach this route only (``OWED_WAIT_FACTS``).
         """
         from datetime import datetime, timezone
-        from work import merge_owed_project, owed_sort_key
+        from work import merge_owed_project, owed_sort_key, owed_wait_pages
         principal = ctx.principal
         if principal.via == 'credential':
             raise forbidden('Session authority required; an agent reads /v1/agents/me/next')
@@ -22465,17 +22531,26 @@ class ApiHandler(BaseHTTPRequestHandler):
             project_error = None
             try:
                 wait_scope, _basis, _role = self._lanes_scope(principal, pid)
-                wread = self.backend.waiting_read(pid, principal, ['--on-me', '--limit', str(MAX_PAGE)],
-                                                  actor, wait_scope)
+
+                def read_page(page_args):
+                    # kittrial-5bb.664 r4 (a): only this read is shown the store's checkpoint and review facts.
+                    marker = OWED_WAIT_FACTS.set(True)
+                    try:
+                        return self.backend.waiting_read(pid, principal, page_args, actor, wait_scope)
+                    finally:
+                        OWED_WAIT_FACTS.reset(marker)
+                wread = owed_wait_pages(read_page)
                 named = self.backend.owed_snapshot(pid, now, principal, actor)
             except HttpError as error:
                 project_error = error.code
             else:
-                if not isinstance(wread, dict) or not isinstance(named, dict):
-                    project_error = 'unexpected_shape'
-                else:
+                try:
                     entries, project_unreadable, project_truncated = merge_owed_project(
                         pid, now, wread, named, actor=actor)
+                except ValueError:
+                    # kittrial-5bb.664 r4 (R3-1): a malformed field is one project's failure, staged like
+                    # any other, so the caller's other projects are still answered.
+                    project_error = 'unexpected_shape'
             with self.service.store.lock:
                 if not self._agent_may_read(principal, pid):
                     continue
