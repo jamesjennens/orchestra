@@ -4230,71 +4230,115 @@ class InProcessBackend:
                 settle_review_invitations(invitations, kind, contribution, record.get('actor'))
         return list(invitations.values())
 
-    def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
+    def _task_move_facts(self, project_id, now, unreadable):
+        """The per-task facts the deadline, wake and owed reads share (kittrial-5bb.664, Q12).
+
+        Yields one dict per open task that could be read: ``row``, ``review``, ``role``, ``plan``, ``named``,
+        ``waits``, ``episodes``, ``checkpoint_data`` and ``authority``. A task whose waits cannot be read is
+        appended to ``unreadable`` and yields nothing. The caller holds ``self.service.store.lock``.
+        """
         from review_state import next_actor
         from review_workflow import verdict_move_fields
         from waits import _AuthorityResolver, _http_project_role_members, task_waits_recovering, unreadable_wait_reason
-        from work import coordinator_plan_wait, deadline_attention, deadline_order, named_move
+        from work import coordinator_plan_wait, named_move
+        authority = _AuthorityResolver(project_id, authority_state=self.service.state)
+        coord = _http_project_role_members(self.service.state, project_id, ('owner', 'coordinator'))
+        single = next(iter(coord)) if len(coord) == 1 else None
+
+        def coordinator_allowed(who):
+            return authority.matches(who, 'coordinator')
+
+        for row in self._project_rows(project_id):
+            if row.get('status') == 'closed':
+                continue
+            view = self._review_view(row)
+            state = view['state']
+            records = self.state.get('contributions', {}).get(row['id'], [])
+            by_id = {record['id']: record for record in records}
+            active = [by_id[request['request']] for request in view['requests']
+                      if request['status'] == 'open' and request.get('severity') != 'note']
+            contributions = [record for record in records if record['kind'] == 'contribution']
+            review = {'review_state': state, 'pending_requests': [
+                dict(request=record['id'], **verdict_move_fields(record)) for record in active
+            ]}
+            if contributions:
+                current = contributions[-1]
+                review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'])
+                if state not in ('approved', 'withdrawn', 'superseded'):
+                    review['pending_review_requests'] = self._attention_invitations(records, current['id'])
+            approved = [record for record in records if record['kind'] == 'approve']
+            if state == 'approved' and approved:
+                approval = approved[-1]
+                review['approval_move'] = dict(source=approval['id'], timestamp=approval['created_at'],
+                                               **verdict_move_fields(approval))
+            role = next_actor(state, row.get('assignee'), False, pending_items=len(active))
+            try:
+                row, checkpoint_data = self._attention_checkpoints(row)
+            except (ValueError, TypeError, KeyError):
+                checkpoint_data = {'current': None, 'invalid': True, 'history': []}
+            # kittrial-5bb.644 r5: H2a's per-task recovery. A damaged task is read tolerantly, its waits
+            # flagged 'waits-unreadable', and the other tasks of the project keep their deadlines and wakes.
+            # r6: if even the tolerant read raises, the task gets NO inferred move, wake or deadline; it is
+            # reported, and every snapshot below is incomplete, so no pending offer of it is withdrawn.
+            try:
+                waits, episodes, _damaged = task_waits_recovering(row, project_id, now, authority, review=review,
+                                                                  checkpoint_data=checkpoint_data)
+            except ValueError:
+                unreadable.append({'task': str(row['id']), 'reason': unreadable_wait_reason(row, str(row['id']))})
+                continue
+            plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
+            if plan is not None:
+                role = 'coordinator'
+            named = named_move(row, review, role, plan, single, coordinator_allowed)
+            yield dict(row=row, review=review, role=role, plan=plan, named=named, waits=waits,
+                       episodes=episodes, checkpoint_data=checkpoint_data, authority=authority)
+
+    def owed_snapshot(self, project_id, now, principal, actor):
+        """The named-move half of owed-to-me for one project (kittrial-5bb.664, plan r2 P1).
+
+        Every open task is read, not only the overdue ones. A task with an open wait is decided by its lane
+        state (the wait half, ``waiting --on-me``), so only a task with no open wait is owed by its named move
+        (Q1). Returns ``{'items', 'named_due', 'unreadable'}``; ``named_due`` maps each open task to its named
+        move's ``due_at``, for the earlier-of rule (Q4). The caller re-checks authority under the lock.
+        """
+        from work import owed_by_move, owed_stamp
+        items = []
+        named_due = {}
+        unreadable = []
+        with self.service.store.lock:
+            for facts in self._task_move_facts(project_id, now, unreadable):
+                row = facts['row']
+                review = facts['review']
+                named = facts['named']
+                named_due[str(row['id'])] = named.get('due_at')
+                if facts['waits'] or not owed_by_move(named, actor):
+                    continue
+                # Q3: the move's source timestamp: the approval's, else the current contribution's.
+                stamp = owed_stamp((review.get('approval_move') or {}).get('timestamp'),
+                                   (review.get('contribution') or {}).get('timestamp'))
+                items.append(dict(task=str(row['id']), owed_by='named_move', waiting_on=None,
+                                  source=named.get('move_source'), since=stamp, due_at=named.get('due_at')))
+        return {'items': items, 'named_due': named_due, 'unreadable': unreadable}
+
+    def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
+        from work import deadline_attention, deadline_order
         from wake_delivery import task_move
         with self.service.store.lock:
-            authority = _AuthorityResolver(project_id, authority_state=self.service.state)
-            coord = _http_project_role_members(self.service.state, project_id, ('owner', 'coordinator'))
-            single = next(iter(coord)) if len(coord) == 1 else None
-
-            def coordinator_allowed(who):
-                return authority.matches(who, 'coordinator')
-
             found = []
             candidates = []
             unreadable = []
-            for row in self._project_rows(project_id):
-                if row.get('status') == 'closed':
-                    continue
-                view = self._review_view(row)
-                state = view['state']
-                records = self.state.get('contributions', {}).get(row['id'], [])
-                by_id = {record['id']: record for record in records}
-                active = [by_id[request['request']] for request in view['requests']
-                          if request['status'] == 'open' and request.get('severity') != 'note']
-                contributions = [record for record in records if record['kind'] == 'contribution']
-                review = {'review_state': state, 'pending_requests': [
-                    dict(request=record['id'], **verdict_move_fields(record)) for record in active
-                ]}
-                if contributions:
-                    current = contributions[-1]
-                    review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'])
-                    if state not in ('approved', 'withdrawn', 'superseded'):
-                        review['pending_review_requests'] = self._attention_invitations(records, current['id'])
-                approved = [record for record in records if record['kind'] == 'approve']
-                if state == 'approved' and approved:
-                    approval = approved[-1]
-                    review['approval_move'] = dict(source=approval['id'], timestamp=approval['created_at'],
-                                                   **verdict_move_fields(approval))
-                role = next_actor(state, row.get('assignee'), False, pending_items=len(active))
-                try:
-                    row, checkpoint_data = self._attention_checkpoints(row)
-                except (ValueError, TypeError, KeyError):
-                    checkpoint_data = {'current': None, 'invalid': True, 'history': []}
-                # kittrial-5bb.644 r5: H2a's per-task recovery. A damaged task is read tolerantly, its waits
-                # flagged 'waits-unreadable', and the other tasks of the project keep their deadlines and wakes.
-                # r6: if even the tolerant read raises, the task gets NO inferred move, wake or deadline; it is
-                # reported, and every snapshot below is incomplete, so no pending offer of it is withdrawn.
-                try:
-                    waits, episodes, _damaged = task_waits_recovering(row, project_id, now, authority, review=review,
-                                                                      checkpoint_data=checkpoint_data)
-                except ValueError:
-                    unreadable.append({'task': str(row['id']), 'reason': unreadable_wait_reason(row, str(row['id']))})
-                    continue
-                plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
-                if plan is not None:
-                    role = 'coordinator'
-                named = named_move(row, review, role, plan, single, coordinator_allowed)
+            for facts in self._task_move_facts(project_id, now, unreadable):
+                row = facts['row']
+                review = facts['review']
+                role = facts['role']
+                named = facts['named']
                 if waking or include_wakes:
-                    move = task_move(project_id, row, role, named, review, plan, episodes)
+                    move = task_move(project_id, row, role, named, review, facts['plan'], facts['episodes'])
                     if move:
                         candidates.append(move)
                 if not waking:
-                    item = deadline_attention(row, review, role, named, waits, authority, now, checkpoint_data)
+                    item = deadline_attention(row, review, role, named, facts['waits'], facts['authority'], now,
+                                              facts['checkpoint_data'])
                     if item:
                         found.append(item)
             reported = {'unreadable_tasks': unreadable} if unreadable else {}
@@ -22310,6 +22354,74 @@ class ApiHandler(BaseHTTPRequestHandler):
     def owner_reply_seen(self, ctx):
         return 200, owner_todos.OwnerTodos(self.service).seen(
             ctx.principal, ctx.params['pid'], ctx.params['rid'], ctx.payload)
+
+    @route('GET', r'/v1/me/owed')
+    def me_owed(self, ctx):
+        """kittrial-5bb.664 (B): the tasks whose move points at the caller, oldest first.
+
+        Across the caller's readable projects (the same membership and bound as ``GET /v1/me/work``). The wait
+        half is ``waiting --on-me`` (the lane decides, Q1); the named half is every open task with no open
+        wait whose named move names the caller. Session only. ``actor`` may name only the caller (Q6). Each
+        project's authority is checked before its reads and again under the store lock after them (C3).
+        """
+        from datetime import datetime, timezone
+        from waits import _parse_moment
+        from work import owed_due, owed_sort_key
+        principal = ctx.principal
+        if principal.via == 'credential':
+            raise forbidden('Session authority required; an agent reads /v1/agents/me/next')
+        actor = principal.actor or principal.user_id
+        if set(ctx.query) - {'limit', 'cursor', 'actor'}:
+            raise invalid('owed takes limit, cursor, and actor (the caller only)')
+        if ctx.query.get('actor') not in (None, actor):
+            raise forbidden('owed lists only the caller; another actor has no owed list here')
+        limit, state = self._page(ctx, ctx.query)
+        if not hasattr(self.backend, 'owed_snapshot'):
+            raise not_found('Owed to me is unavailable on this backend')
+        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        projects = [p for p in self.service.list_projects(principal)
+                    if not p.get('archived') and principal.user_id in (p.get('members') or [])]
+        truncated = len(projects) > ME_WORK_MAX_PROJECTS
+        found = []
+        unavailable = []
+        for project in projects[:ME_WORK_MAX_PROJECTS]:
+            pid = project['id']
+            if not self._agent_may_read(principal, pid):
+                continue
+            try:
+                wait_scope, _basis, _role = self._lanes_scope(principal, pid)
+                wread = self.backend.waiting_read(pid, principal, ['--on-me', '--limit', str(MAX_PAGE)],
+                                                  actor, wait_scope)
+                named = self.backend.owed_snapshot(pid, now, principal, actor)
+            except HttpError as error:
+                unavailable.append({'project': pid, 'reason': error.code})
+                continue
+            if not isinstance(wread, dict) or not isinstance(named, dict):
+                unavailable.append({'project': pid, 'reason': 'unexpected_shape'})
+                continue
+            wait_items = wread.get('items') or []
+            if int(wread.get('total') or 0) > len(wait_items):
+                truncated = True
+            entries = []
+            for wait in wait_items:
+                due = owed_due(wait.get('expect_by'), (named.get('named_due') or {}).get(wait['task']))
+                entries.append(dict(project=pid, task=wait['task'], owed_by='wait', waiting_on=wait.get('waiting_on'),
+                                    source=wait.get('episode_id'), since=wait.get('started_at'),
+                                    age_seconds=wait.get('age_seconds'), due_at=due,
+                                    overdue=bool(wait.get('overdue'))))
+            for item in named.get('items') or []:
+                since = _parse_moment(item.get('since'))
+                due = _parse_moment(item.get('due_at'))
+                entries.append(dict(item, project=pid, owed_by='named_move',
+                                    age_seconds=(max(0, int((now - since).total_seconds())) if since else None),
+                                    overdue=bool(due and now >= due)))
+            with self.service.store.lock:
+                if not self._agent_may_read(principal, pid):
+                    continue
+                found.extend(entries)
+        found.sort(key=owed_sort_key)
+        return 200, self._paged(ctx, found, limit, state, actor=actor, unavailable=unavailable,
+                                truncated=truncated, complete=not truncated and not unavailable)
 
     @route('GET', r'/v1/me/work')
     def me_work(self, ctx):

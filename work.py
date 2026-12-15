@@ -582,6 +582,37 @@ def deadline_order(item):
     return stamp or datetime.max.replace(tzinfo=timezone.utc), item.get('project', ''), item.get('task') or item['note']
 
 
+def owed_sort_key(item):
+    """kittrial-5bb.664 (Q5): oldest first by the age stamp, then project and task; nulls last.
+
+    Not ``deadline_order``: that sorts by due date, which is not the age.
+    """
+    from waits import _parse_moment
+    stamp = _parse_moment(item.get('since'))
+    return (stamp is None, stamp or datetime.max.replace(tzinfo=timezone.utc),
+            item.get('project') or '', item.get('task') or '')
+
+
+def owed_stamp(*stamps):
+    """kittrial-5bb.664 (Q3): the first present timestamp of those given (the wait's start, then the move's)."""
+    return next((stamp for stamp in stamps if stamp), None)
+
+
+def owed_due(expect_by, due_at):
+    """kittrial-5bb.664 (Q4): the earlier of the wait's ``expect_by`` and the move's ``due_at``; None if neither."""
+    from waits import _parse_moment
+    known = [(_parse_moment(value), value) for value in (expect_by, due_at)
+             if value and _parse_moment(value) is not None]
+    return min(known)[1] if known else None
+
+
+def owed_by_move(named, actor):
+    """kittrial-5bb.664: the named move's recipient is ``actor`` (the comparison the waits reader already uses)."""
+    from briefing import same_activity_actor
+    recipient = named.get('next_actor_id')
+    return bool(recipient) and same_activity_actor(recipient, actor)
+
+
 def is_redelivery(contribution_id, open_requests):
     """Whether every open review item was filed on an earlier contribution.
 

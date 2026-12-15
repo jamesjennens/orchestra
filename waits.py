@@ -625,6 +625,9 @@ def _classify_checkpoint(payload, paired_ls):
                 'inferred': False,
                 'page_eligible': True,
                 'waiting_on': paired_ls.get('waiting_on'),
+                # kittrial-5bb.664 (Q11, C4): the lane-state payload's own actor, written only by the
+                # checkpoint writer while waiting_on_actor_writes is on (lane_state.py:273-284).
+                'waiting_on_actor': paired_ls.get('waiting_on_actor'),
                 'expect_by_raw': paired_ls.get('expect_by'),
                 'state': st,
             }
@@ -947,7 +950,7 @@ def _finalize_wait_record(ep, row, project, holder, lane_name, now, resolver,
     stage = ledger_rec.get('stage')
     if not stage:
         stage = 'overdue' if overdue else 'none'
-    return {
+    record = {
         'kind': 'wait',
         'episode_id': ep['episode_id'],
         'task': str(row['id']),
@@ -989,6 +992,12 @@ def _finalize_wait_record(ep, row, project, holder, lane_name, now, resolver,
         'snooze': None,
         'last_verdict_wake': None,
     }
+    # kittrial-5bb.664 (Q11): the key appears only when the lane carries the field, so the record (and the
+    # --on-me body) is unchanged while waiting_on_actor_writes is off.
+    lane_actor = ep.get('waiting_on_actor')
+    if isinstance(lane_actor, str) and lane_actor:
+        record['waiting_on_actor'] = lane_actor
+    return record
 
 
 def _integration_end(review, event_times):
@@ -1331,6 +1340,7 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                         'origin_hist_idx': hist_idx,
                         'origin_comment': ci_comment,
                         'waiting_on': info['waiting_on'],
+                        'waiting_on_actor': info.get('waiting_on_actor'),
                         'started_at': ci_time,
                         'effective_expect_by': eff_eb,
                         'target_switches': 0,
@@ -1350,6 +1360,9 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                         ep['target_switches'] += 1
                         if ep['target_switches'] >= 2:
                             ep['target_churn'] = True
+                    # kittrial-5bb.664: the field follows the latest lane state (Q1); only a lane-state
+                    # source carries one.
+                    ep['waiting_on_actor'] = info.get('waiting_on_actor') if info['source'] == 'lane-state-v1' else None
                     if info['source'] == 'lane-state-v1' and ep['inferred']:
                         ep['source'] = 'lane-state-v1'
                         ep['inferred'] = False
@@ -1416,6 +1429,7 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                     'latest_checkpoint': cid,
                     'origin_id': cid,
                     'waiting_on': ls_payload.get('waiting_on'),
+                    'waiting_on_actor': ls_payload.get('waiting_on_actor'),   # kittrial-5bb.664 (C4): fallback read
                     'started_at': ci_time,
                     'effective_expect_by': eff_eb,
                     'target_switches': 0,
@@ -2409,6 +2423,7 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
             or resolver.caller_owns_lane(actor, w['actor'])
             or (w['waiting_on'] in roles)
             or (w['waiting_on'] and same_activity_actor(w['waiting_on'], actor))
+            or (w.get('waiting_on_actor') and same_activity_actor(w['waiting_on_actor'], actor))
         ]
         silent_list = [
             s for s in silent_list
@@ -2423,12 +2438,15 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         # coordinator no longer sees reviewer- or user-addressed waits here; --role, --all,
         # --metrics and the lanes board keep the broad authority reading (resolver.matches).
         is_coord = resolver.matches(actor, 'coordinator')
+        # kittrial-5bb.664 (Q1, Q11): where the lane carries waiting_on_actor, the lane's own actor decides;
+        # otherwise the exact addressee test, as before.
         waits_list = [
             w for w in waits_list
-            if resolver.is_addressee(
-                actor, w['waiting_on'], holder=w['actor'], pending_reviewers=w.get('named_reviewers') or (),
-            )
-            or (w['waiting_on'] and same_activity_actor(w['waiting_on'], actor))
+            if (same_activity_actor(w.get('waiting_on_actor'), actor) if w.get('waiting_on_actor') else (
+                resolver.is_addressee(
+                    actor, w['waiting_on'], holder=w['actor'], pending_reviewers=w.get('named_reviewers') or (),
+                )
+                or (w['waiting_on'] and same_activity_actor(w['waiting_on'], actor))))
         ]
         silent_list = [
             s for s in silent_list

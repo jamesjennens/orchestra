@@ -1206,6 +1206,10 @@ def _build_parser():
                       help='the new limit: a whole number from 1 up to the current one')
     mine.add_argument('--idempotency-key',
                       help='reuse exactly this key and request after an uncertain result')
+    owed = sub.add_parser('owed', help='the tasks whose move points at you, oldest first (kittrial-5bb.664)')
+    owed.add_argument('--actor', help='you (the default); another actor is refused')
+    owed.add_argument('--limit', type=int, help='page size, 1 to 100')
+    owed.add_argument('--cursor', help='the next_cursor of the previous page')
     work_read = sub.add_parser('work', help='bounded task checkpoint/post summaries')
     work_read.add_argument('project')
     work_read.add_argument('operation', choices=('summary',))
@@ -1508,6 +1512,11 @@ def main(argv=None):
             return 0
         if args.command == 'ledger':
             print(json.dumps(client.ledger(args.project, args.task, args.target), indent=2))
+            return 0
+        if args.command == 'owed':
+            pairs = (('actor', args.actor), ('limit', args.limit), ('cursor', args.cursor))
+            query = urlencode([(key, value) for key, value in pairs if value is not None])
+            print(json.dumps(client.request('GET', '/v1/me/owed' + ('?' + query if query else '')), indent=2))
             return 0
         if args.command == 'owner-todo':
             op = args.operation
