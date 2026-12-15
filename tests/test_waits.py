@@ -844,7 +844,12 @@ class WaitRoleAndMetricTests(unittest.TestCase):
         self.assertIn('waiting', endpoint.READ_ONLY_ACTIONS)
 
     def test_work_execute_forwards_lanes_scope_validates_args_early(self):
-        """MUST-2 (M11) + NOTE 6: work.execute forwards lanes_scope and parses args pre-export."""
+        """MUST-2 (M11) + NOTE 6: work.execute forwards lanes_scope and parses args pre-export.
+
+        kittrial-5bb.644 r3: the two reads are clocked at BASE_NOW (``waiting_now``), the rows' own
+        clock, because the 14-day cut of the stale group reads the read's clock. Before, the test
+        depended on the wall-clock date: it went red on 2026-12-07 06:00Z, when its waits (6 hours
+        old at BASE_NOW) turned 14 days old by the wall clock. The empty stale group is pinned too."""
         t0 = BASE_NOW - timedelta(hours=6)
         r_wa = make_task('t-ex-wa', LANE_A, created_at=t0)
         add_checkpoint(r_wa, 'cp1', t0)
@@ -869,15 +874,47 @@ class WaitRoleAndMetricTests(unittest.TestCase):
                 mock_exp.assert_not_called()
 
                 res_own = work.execute(jdir, LANE_A, 'waiting', ['--all'], {}, lambda a: '',
-                                       operators=[COORD], lanes_scope='own')
+                                       operators=[COORD], lanes_scope='own', waiting_now=BASE_NOW)
                 self.assertEqual(res_own['scope'], 'own')
                 self.assertEqual([w['task'] for w in res_own['items']], ['t-ex-wa'])
                 self.assertEqual([s['task'] for s in res_own['silent']], ['t-ex-sa'])
+                self.assertEqual((res_own['stale'], res_own['stale_count']), ([], 0))
 
                 res_all = work.execute(jdir, COORD, 'waiting', ['--all'], {}, lambda a: '',
-                                       operators=[COORD], lanes_scope='all')
+                                       operators=[COORD], lanes_scope='all', waiting_now=BASE_NOW)
                 self.assertEqual({w['task'] for w in res_all['items']}, {'t-ex-wa', 't-ex-wb'})
                 self.assertEqual({s['task'] for s in res_all['silent']}, {'t-ex-sa', 't-ex-sb'})
+                self.assertEqual((res_all['stale'], res_all['stale_count']), ([], 0))
+
+    def test_work_execute_waiting_cut_reads_the_given_clock_not_the_wall_clock(self):
+        """kittrial-5bb.644 r3 (the 14-day clock bomb): ``waiting_now`` is the clock of the stale cut.
+
+        The rows are dated against BASE_NOW. A wait 13 days old there stays under ``items`` while
+        the wall clock, at any moment from BASE_NOW on, already calls it 14 days old or older; a
+        wait 15 days old there is stale whatever the wall clock says. The cut must read the given
+        clock, and ``computed_at`` names it."""
+        fresh = BASE_NOW - timedelta(days=13)
+        r_13 = make_task('t-cut-13d', LANE_A, created_at=fresh)
+        add_checkpoint(r_13, 'cp1', fresh)
+        add_lane_state(r_13, 'ls1', 'cp1', fresh, state='waiting-on-coordinator', waiting_on='coordinator')
+        old = BASE_NOW - timedelta(days=15)
+        r_15 = make_task('t-cut-15d', LANE_A, created_at=old)
+        add_checkpoint(r_15, 'cp1', old)
+        add_lane_state(r_15, 'ls1', 'cp1', old, state='waiting-on-coordinator', waiting_on='coordinator')
+        rows = [r_13, r_15]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jdir = Path(tmp) / 'projects' / PROJECT
+            jdir.mkdir(parents=True)
+            with mock.patch('read_cache.cached_export_rows', return_value=rows), \
+                 mock.patch('record_json.classify', side_effect=lambda rs, *a, **kw: rs), \
+                 mock.patch('lifecycle.host_snapshot', side_effect=lambda rs, *a, **kw: rs), \
+                 mock.patch('sessions.read_registry', return_value=default_reg()):
+                res = work.execute(jdir, COORD, 'waiting', ['--all'], {}, lambda a: '',
+                                   operators=[COORD], lanes_scope='all', waiting_now=BASE_NOW)
+        self.assertEqual([w['task'] for w in res['items']], ['t-cut-13d'])
+        self.assertEqual([w['task'] for w in res['stale']], ['t-cut-15d'])
+        self.assertEqual((res['total'], res['stale_count'], res['computed_at']), (1, 1, iso(BASE_NOW)))
 
     def test_lanes_board_agrees_with_waits_on_clamped_and_unextended_expect_by_and_clears_verdict(self):
         """SHOULD-2 (P3, P3b) + M16: lanes.read shares effective expect_by, overdue, and verdict clearing."""
@@ -1002,7 +1039,17 @@ class WaitRoleAndMetricTests(unittest.TestCase):
 
 
 class WaitsUnreadable613Tests(unittest.TestCase):
-    """kittrial-5bb.613: unreadable tasks in compute_waits / waits.read / --metrics."""
+    """kittrial-5bb.613: damaged tasks in compute_waits / waits.read / --metrics, reconciled to
+    kittrial-5bb.644 H2a (D2).
+
+    A row whose history does not parse STRICTLY is no longer dropped: it is recomputed tolerantly
+    and listed - its silent lane or its wait record flagged 'waits-unreadable' with the sanitized
+    reason the lanes board shows (Condition 4 parity) - and the read reports it under
+    ``unreadable_tasks`` [{task, lane, actor, reason}] and ``unreadable_tasks_count``, under the
+    scoping rules the dropped-row entry had. Nothing is dropped in this module (``unreadable``
+    stays []): every shape here is readable tolerantly; the dropped-row entry itself stays only
+    for a row whose tolerant walk raises too (test_waiting_lane_questions pins that path).
+    ``task_wait_summary`` keeps raising, so the lanes board keeps flagging the row."""
 
     def _healthy_waiting_task(self, task_id='t-ok', holder=LANE_A):
         t0 = BASE_NOW - timedelta(hours=6)
@@ -1019,15 +1066,34 @@ class WaitsUnreadable613Tests(unittest.TestCase):
         row['comments'].append(bad_comment)
         return row
 
+    def _check_reason(self, reason, expected_reason, forbidden):
+        self.assertTrue(reason.isprintable(), reason)
+        self.assertNotIn('\n', reason)
+        self.assertLessEqual(len(reason), 240)
+        if expected_reason is not None:
+            self.assertEqual(reason, expected_reason)
+        else:
+            self.assertTrue(reason.startswith('t-4c comment x?yyy'), reason)
+        if forbidden is not None:
+            self.assertNotIn(forbidden, reason)
+
+    def _check_advisory(self, res, task_id, lane, holder, reason, note=None):
+        """The read-level advisory: nothing dropped, one ``unreadable_tasks`` entry for the row."""
+        self.assertEqual((res['unreadable'], res['unreadable_count']), ([], 0), note)
+        self.assertEqual(res['unreadable_tasks'],
+                         [{'task': task_id, 'lane': lane, 'actor': holder, 'reason': reason}], note)
+        self.assertEqual(res['unreadable_tasks_count'], 1, note)
+
     def test_neon_4a_4c_4d_and_missing_id_through_on_me_all_and_metrics(self):
         healthy = self._healthy_waiting_task('t-ok', LANE_A)
         base_all = waits.read([healthy], COORD, default_reg(), ['--all'], now=BASE_NOW, operators=[COORD], project=PROJECT)
         base_on_me = waits.read([healthy], COORD, default_reg(), ['--on-me'], now=BASE_NOW, operators=[COORD], project=PROJECT)
         base_metrics = waits.read([healthy], COORD, default_reg(), ['--metrics', '--days=7'], now=BASE_NOW, operators=[COORD], project=PROJECT)
-        self.assertEqual(base_all['unreadable'], [])
-        self.assertEqual(base_all['unreadable_count'], 0)
-        self.assertEqual(base_metrics['unreadable'], [])
-        self.assertEqual(base_metrics['unreadable_count'], 0)
+        for baseline in (base_all, base_on_me, base_metrics):
+            self.assertEqual(baseline['unreadable'], [])
+            self.assertEqual(baseline['unreadable_count'], 0)
+            self.assertEqual(baseline['unreadable_tasks'], [])
+            self.assertEqual(baseline['unreadable_tasks_count'], 0)
 
         cases = [
             (
@@ -1079,13 +1145,20 @@ class WaitsUnreadable613Tests(unittest.TestCase):
                 corrupt = self._corrupt_task(tid, LANE_B, bad_comment)
                 rows = [healthy, corrupt]
 
-                # compute_waits keeps unreadable outside waits, silent, by_task, episodes.
+                # compute_waits lists the row - here as its flagged silent lane, since it declares
+                # no wait - invents no open wait for it, and reports it under unreadable_tasks.
                 comp = waits.compute_waits(rows, now=BASE_NOW, project=PROJECT, registry=default_reg(), operators=[COORD])
                 self.assertNotIn(tid, comp['by_task'])
                 self.assertNotIn(tid, [w['task'] for w in comp['waits']])
-                self.assertNotIn(tid, [s['task'] for s in comp['silent']])
                 self.assertNotIn(tid, [e['task'] for e in comp['episodes']])
-                self.assertEqual([u['task'] for u in comp['unreadable']], [tid])
+                self.assertEqual(comp['unreadable'], [])
+                self.assertEqual([(u['task'], u['lane'], u['actor']) for u in comp['unreadable_tasks']],
+                                 [(tid, 'lane-b', LANE_B)])
+                self.assertEqual(set(comp['unreadable_tasks'][0]), {'task', 'lane', 'actor', 'reason'})
+                reason = comp['unreadable_tasks'][0]['reason']
+                self._check_reason(reason, expected_reason, forbidden)
+                self.assertEqual([(s['task'], s['warnings'], s['waits_unreadable_reason']) for s in comp['silent']],
+                                 [(tid, ['waits-unreadable'], reason)])
 
                 # task_wait_summary still raises ValueError so lanes.held_task keeps catching it.
                 with self.assertRaises(ValueError):
@@ -1097,23 +1170,10 @@ class WaitsUnreadable613Tests(unittest.TestCase):
                     ('--metrics', ['--metrics', '--days=7'], base_metrics),
                 ]:
                     res = waits.read(rows, COORD, default_reg(), args, now=BASE_NOW, operators=[COORD], project=PROJECT)
-                    self.assertEqual(res['unreadable_count'], 1, (label, mode))
-                    self.assertEqual(len(res['unreadable']), 1, (label, mode))
-                    entry = res['unreadable'][0]
-                    self.assertEqual(entry['task'], tid)
-                    self.assertEqual(entry['actor'], LANE_B)
-                    self.assertEqual(entry['flags'], ['waits-unreadable'])
-                    reason = entry['waits_unreadable_reason']
-                    self.assertTrue(reason.isprintable(), reason)
-                    self.assertNotIn('\n', reason)
-                    self.assertLessEqual(len(reason), 240)
-                    if expected_reason is not None:
-                        self.assertEqual(reason, expected_reason)
-                    else:
-                        self.assertTrue(reason.startswith('t-4c comment x?yyy'), reason)
-                    if forbidden is not None:
-                        self.assertNotIn(forbidden, reason)
-                    # Healthy task output is 100% unchanged outside unreadable/unreadable_count.
+                    self._check_advisory(res, tid, 'lane-b', LANE_B, reason, (label, mode))
+                    self._check_reason(res['unreadable_tasks'][0]['reason'], expected_reason, forbidden)
+                    # Healthy task output is 100% unchanged; the damaged row adds only its own
+                    # flagged silent lane to the list views.
                     if mode == '--metrics':
                         self.assertEqual(res['by_target'], baseline['by_target'])
                         self.assertEqual(res['by_actor'], baseline['by_actor'])
@@ -1121,8 +1181,9 @@ class WaitsUnreadable613Tests(unittest.TestCase):
                         self.assertEqual(res['items'], baseline['items'])
                         self.assertEqual(res['total'], baseline['total'])
                         self.assertEqual(res['overdue_count'], baseline['overdue_count'])
-                        self.assertEqual(res['silent'], baseline['silent'])
-                        self.assertEqual(res['silent_count'], baseline['silent_count'])
+                        self.assertEqual(baseline['silent'], [])
+                        self.assertEqual([(s['task'], s['warnings'], s['waits_unreadable_reason']) for s in res['silent']],
+                                         [(tid, ['waits-unreadable'], reason)], (label, mode))
 
     def test_unreadable_scoping_own_on_me_all_metrics_and_roles(self):
         bad_a = self._corrupt_task('t-bad-a', LANE_A, {'id': 'ca', 'author': OTHER, 'text': 'x', 'created_at': 'bad'})
@@ -1130,6 +1191,16 @@ class WaitsUnreadable613Tests(unittest.TestCase):
         bad_closed = self._corrupt_task('t-bad-closed', LANE_A, {'id': 'cc', 'author': OTHER, 'text': 'x', 'created_at': 'bad'})
         bad_closed['status'] = 'closed'
         rows = [bad_a, bad_b, bad_closed]
+        reasons = {row['id']: f"{row['id']} comment {row['comments'][-1]['id']}: created_at is not ISO-8601"
+                   for row in (bad_a, bad_b, bad_closed)}
+
+        def advisory(res, expected):
+            """Nothing dropped; ``unreadable_tasks`` holds exactly ``expected`` [(task, lane, actor)]."""
+            self.assertEqual((res['unreadable'], res['unreadable_count']), ([], 0))
+            self.assertEqual([(u['task'], u['lane'], u['actor']) for u in res['unreadable_tasks']], expected)
+            self.assertEqual(res['unreadable_tasks_count'], len(expected))
+            for u in res['unreadable_tasks']:
+                self.assertEqual(u['reason'], reasons[u['task']])
 
         reg = default_reg()
         reg['owners'][OTHER] = 'person:owner-a'
@@ -1141,47 +1212,52 @@ class WaitsUnreadable613Tests(unittest.TestCase):
                 json.dumps({'lane_owners': {reg['owners'][LANE_A]: 'person:owner-a'}}), encoding='utf-8'
             )
 
-            # scope='own': sees only own unreadable tasks on both waiting --all and --metrics.
+            # scope='own': sees only own unreadable tasks on both waiting --all and --metrics
+            # (the closed row reaches --metrics only, which walks closed tasks).
             own_all = waits.read(rows, LANE_A, reg, ['--all'], now=BASE_NOW,
                                  operators=[COORD], journal=jdir, scope='own', project=PROJECT)
-            self.assertEqual([u['task'] for u in own_all['unreadable']], ['t-bad-a'])
-            self.assertEqual(own_all['unreadable_count'], 1)
+            advisory(own_all, [('t-bad-a', 'lane-a', LANE_A)])
+            self.assertEqual([s['task'] for s in own_all['silent']], ['t-bad-a'])
 
             own_metrics = waits.read(rows, LANE_A, reg, ['--metrics', '--days=7'], now=BASE_NOW,
                                      operators=[COORD], journal=jdir, scope='own', project=PROJECT)
-            self.assertEqual([u['task'] for u in own_metrics['unreadable']], ['t-bad-a', 't-bad-closed'])
-            self.assertEqual(own_metrics['unreadable_count'], 2)
+            advisory(own_metrics, [('t-bad-a', 'lane-a', LANE_A), ('t-bad-closed', 'lane-a', LANE_A)])
 
             # --on-me: coordinator sees all; lane owner sees owned lane; holder sees own; outsider sees [].
+            # The flagged silent lanes follow the same rule.
             coord_on_me = waits.read(rows, COORD, reg, ['--on-me'], now=BASE_NOW,
                                      operators=[COORD], journal=jdir, project=PROJECT)
-            self.assertEqual([u['task'] for u in coord_on_me['unreadable']], ['t-bad-a', 't-bad-b'])
+            advisory(coord_on_me, [('t-bad-a', 'lane-a', LANE_A), ('t-bad-b', 'lane-b', LANE_B)])
 
             owner_on_me = waits.read(rows, OTHER, reg, ['--on-me'], now=BASE_NOW,
                                      operators=[COORD], journal=jdir, project=PROJECT)
-            self.assertEqual([u['task'] for u in owner_on_me['unreadable']], ['t-bad-a'])
+            advisory(owner_on_me, [('t-bad-a', 'lane-a', LANE_A)])
 
             holder_on_me = waits.read(rows, LANE_B, reg, ['--on-me'], now=BASE_NOW,
                                       operators=[COORD], journal=jdir, project=PROJECT)
-            self.assertEqual([u['task'] for u in holder_on_me['unreadable']], ['t-bad-b'])
+            advisory(holder_on_me, [('t-bad-b', 'lane-b', LANE_B)])
 
             outsider_on_me = waits.read(rows, REVIEWER, reg, ['--on-me'], now=BASE_NOW,
                                         operators=[COORD], journal=jdir, project=PROJECT)
-            self.assertEqual(outsider_on_me['unreadable'], [])
-            self.assertEqual(outsider_on_me['unreadable_count'], 0)
+            advisory(outsider_on_me, [])
+            for res, expected in ((coord_on_me, ['t-bad-a', 't-bad-b']), (owner_on_me, ['t-bad-a']),
+                                  (holder_on_me, []), (outsider_on_me, [])):
+                self.assertEqual([(s['task'], s['warnings']) for s in res['silent']],
+                                 [(task, ['waits-unreadable']) for task in expected])
 
             # --role coordinator shows them; other roles return [].
             role_coord = waits.read(rows, COORD, reg, ['--role', 'coordinator'], now=BASE_NOW,
                                     operators=[COORD], journal=jdir, project=PROJECT)
-            self.assertEqual([u['task'] for u in role_coord['unreadable']], ['t-bad-a', 't-bad-b'])
+            advisory(role_coord, [('t-bad-a', 'lane-a', LANE_A), ('t-bad-b', 'lane-b', LANE_B)])
             for other_role in ('reviewer', 'user', REVIEWER):
                 res = waits.read(rows, COORD, reg, ['--role', other_role], now=BASE_NOW,
                                  operators=[COORD], journal=jdir, project=PROJECT)
-                self.assertEqual(res['unreadable'], [], other_role)
-                self.assertEqual(res['unreadable_count'], 0, other_role)
+                advisory(res, [])
 
     def test_parity_between_lanes_board_and_waiting_list(self):
-        """Condition 4: identical 'waits-unreadable' flag and reason on lanes.read and waits.read."""
+        """Condition 4: identical 'waits-unreadable' flag and reason on lanes.read and waits.read.
+        The board keeps the row on its declared state, flagged; the waiting list lists the row's
+        silent lane flagged with the same reason and reports it under unreadable_tasks."""
         for label, tid, bad_comment in [
             ('bad-timestamp', 't-par-ts', {'id': 'c-par', 'author': OTHER, 'text': 'x', 'created_at': 'bogus-ts'}),
             ('missing-id', 't-par-noid', {'author': OTHER, 'text': 'x', 'created_at': iso(BASE_NOW - timedelta(hours=1))}),
@@ -1191,40 +1267,54 @@ class WaitsUnreadable613Tests(unittest.TestCase):
                 board = lanes.read([corrupt], COORD, default_reg(), [], now=BASE_NOW, operators=[COORD], project=PROJECT)
                 held = [h for item in board['items'] for h in item['held'] if h['task'] == tid]
                 self.assertEqual(len(held), 1)
-                waiting_res = waits.read([corrupt], COORD, default_reg(), ['--all'], now=BASE_NOW,
-                                         operators=[COORD], project=PROJECT)
-                self.assertEqual(waiting_res['unreadable_count'], 1)
-                u = waiting_res['unreadable'][0]
                 self.assertIn('waits-unreadable', held[0]['flags'])
-                self.assertEqual(u['flags'], ['waits-unreadable'])
-                self.assertEqual(u['waits_unreadable_reason'], held[0]['waits_unreadable_reason'])
+                reason = held[0]['waits_unreadable_reason']
+                for args in (['--all'], ['--on-me']):
+                    waiting_res = waits.read([corrupt], COORD, default_reg(), args, now=BASE_NOW,
+                                             operators=[COORD], project=PROJECT)
+                    self._check_advisory(waiting_res, tid, 'lane-a', LANE_A, reason, args)
+                    self.assertEqual([(w['task'], w['warnings'], w['waits_unreadable_reason'])
+                                      for group in ('items', 'stale', 'silent') for w in waiting_res[group]],
+                                     [(tid, ['waits-unreadable'], reason)], args)
 
     def test_plan_shapes_4a_4c_4d_and_board_parity(self):
-        """kittrial-5bb.613 r2 (Opus SHOULD 1): pin the exact plan shapes 4A, 4C, and 4D
-        from 01a21101 §4 beside healthy siblings, with 4A (with holder checkpoint chain),
-        4C, and 4D all failing on main 4e3e4c79 and matching lanes.read on r2."""
+        """kittrial-5bb.613 r2 (Opus SHOULD 1) shapes, reconciled to kittrial-5bb.644: plan 4A, 4C
+        and 4D beside a healthy sibling, matching lanes.read on the flag and the reason.
+
+        4A with no checkpoint chain never builds the strict snapshot, so it is not flagged at all
+        and reads as a normal delivery-awaiting-review wait. Under kittrial-5bb.644 F2 that
+        reviewer-addressed wait reaches an operator-coordinator through ``--all``, ``--role
+        reviewer`` or the holder's own view, no longer through ``--on-me``. 4C and 4D (a damaged
+        checkpoint stamp on a waiting-on-coordinator row) keep their declared wait: listed in the
+        ``stale`` group with an unparseable start, flagged, and counted nowhere as dropped."""
         reg = default_reg()
         healthy = self._healthy_waiting_task('t-healthy-plan', LANE_A)
 
-        # Plan 4A (delivery without checkpoint chain): contribution + malformed plain comment
-        # does not call checkpoint_snapshot, so reads as normal delivery-awaiting-review wait.
+        t4a_plain = make_task('t-plan-4a-nocp', LANE_B)
+        add_contribution(t4a_plain, 'c-4a-nc-contrib', BASE_NOW - timedelta(hours=3), author=LANE_B)
+        t4a_plain['comments'].append(make_comment('c-4a-nc-bad', 'malformed plain note', OTHER, '2026-13-45'))
         with self.subTest(case='plan-4a-delivery-no-checkpoint'):
-            t4a_plain = make_task('t-plan-4a-nocp', LANE_B)
-            add_contribution(t4a_plain, 'c-4a-nc-contrib', BASE_NOW - timedelta(hours=3), author=LANE_B)
-            t4a_plain['comments'].append(make_comment('c-4a-nc-bad', 'malformed plain note', OTHER, '2026-13-45'))
             for mode in (['--all'], ['--on-me'], ['--metrics', '--days=7']):
                 res = waits.read([healthy, t4a_plain], COORD, reg, mode, now=BASE_NOW, operators=[COORD], project=PROJECT)
-                self.assertEqual(res['unreadable'], [], mode)
-                self.assertEqual(res['unreadable_count'], 0, mode)
-                if '--metrics' not in mode:
-                    by_task = {item['task']: item for item in res['items']}
-                    self.assertIn('t-healthy-plan', by_task)
-                    self.assertIn('t-plan-4a-nocp', by_task)
-                    self.assertEqual(by_task['t-plan-4a-nocp']['source'], 'delivery-awaiting-review')
+                self.assertEqual((res['unreadable'], res['unreadable_count']), ([], 0), mode)
+                self.assertEqual((res['unreadable_tasks'], res['unreadable_tasks_count']), ([], 0), mode)
+            for args, expected in ((['--all'], ['t-healthy-plan', 't-plan-4a-nocp']),
+                                   (['--on-me'], ['t-healthy-plan']),
+                                   (['--role', 'reviewer'], ['t-plan-4a-nocp'])):
+                res = waits.read([healthy, t4a_plain], COORD, reg, args, now=BASE_NOW, operators=[COORD], project=PROJECT)
+                self.assertEqual(sorted(item['task'] for item in res['items']), expected, args)
+                delivery = [item for item in res['items'] if item['task'] == 't-plan-4a-nocp']
+                self.assertEqual([item['source'] for item in delivery],
+                                 ['delivery-awaiting-review'] if delivery else [], args)
+            own = waits.read([t4a_plain], LANE_B, reg, ['--json'], now=BASE_NOW, operators=[COORD],
+                             project=PROJECT, scope='own')
+            self.assertEqual([item['source'] for item in own['items']], ['delivery-awaiting-review'])
 
         # Plan 4A (delivery with holder checkpoint chain + malformed plain comment),
         # Plan 4C (waiting-on-coordinator + overdue expect_by + naive checkpoint created_at),
         # Plan 4D (waiting-on-coordinator + overdue expect_by + garbage checkpoint created_at).
+        # ``where`` names the group the flagged record is listed in per view (None: the view does
+        # not list the reviewer-addressed wait for an operator, F2).
         overdue_by = iso(BASE_NOW - timedelta(hours=1))
         t4a_cp = make_task('t-plan-4a', LANE_B)
         add_contribution(t4a_cp, 'c-4a-contrib', BASE_NOW - timedelta(hours=3), author=LANE_B)
@@ -1243,10 +1333,13 @@ class WaitsUnreadable613Tests(unittest.TestCase):
         add_lane_state(t4d, 'ls-4d', 'cp-4d', BASE_NOW - timedelta(hours=2), author=LANE_B,
                        state='waiting-on-coordinator', waiting_on='coordinator', expect_by=overdue_by)
 
-        for label, bad, bad_cid, bad_ts in [
-            ('plan-4a-delivery-with-checkpoint', t4a_cp, 'c-4a-bad', '2026-13-45'),
-            ('plan-4c-naive-checkpoint', t4c, 'cp-4c', '2026-11-21T10:00:00'),
-            ('plan-4d-garbage-checkpoint', t4d, 'cp-4d', 'yesterday'),
+        for label, bad, bad_cid, bad_ts, where in [
+            ('plan-4a-delivery-with-checkpoint', t4a_cp, 'c-4a-bad', '2026-13-45',
+             {'--all': 'items', '--on-me': None}),
+            ('plan-4c-naive-checkpoint', t4c, 'cp-4c', '2026-11-21T10:00:00',
+             {'--all': 'stale', '--on-me': 'stale'}),
+            ('plan-4d-garbage-checkpoint', t4d, 'cp-4d', 'yesterday',
+             {'--all': 'stale', '--on-me': 'stale'}),
         ]:
             with self.subTest(case=label):
                 tid = bad['id']
@@ -1254,18 +1347,25 @@ class WaitsUnreadable613Tests(unittest.TestCase):
                 held = [h for item in board['items'] for h in item['held'] if h['task'] == tid]
                 self.assertEqual(len(held), 1)
                 expected_reason = f'{tid} comment {bad_cid}: created_at is not ISO-8601'
+                self.assertIn('waits-unreadable', held[0]['flags'])
                 self.assertEqual(held[0]['waits_unreadable_reason'], expected_reason)
                 for mode in (['--all'], ['--on-me'], ['--metrics', '--days=7']):
                     res = waits.read([healthy, bad], COORD, reg, mode, now=BASE_NOW, operators=[COORD], project=PROJECT)
-                    self.assertEqual(res['unreadable_count'], 1, mode)
-                    u = res['unreadable'][0]
-                    self.assertEqual(set(u.keys()), {'task', 'title', 'status', 'lane', 'actor', 'flags', 'waits_unreadable_reason'})
-                    self.assertEqual(u['task'], tid)
-                    self.assertEqual(u['flags'], ['waits-unreadable'])
-                    self.assertEqual(u['waits_unreadable_reason'], expected_reason)
-                    self.assertNotIn(bad_ts, u['waits_unreadable_reason'])
-                    if '--metrics' not in mode:
-                        self.assertEqual([item['task'] for item in res['items']], ['t-healthy-plan'])
+                    self._check_advisory(res, tid, 'lane-b', LANE_B, expected_reason, (label, mode))
+                    self.assertNotIn(bad_ts, res['unreadable_tasks'][0]['reason'])
+                    if '--metrics' in mode:
+                        continue
+                    group = where[mode[0]]
+                    self.assertEqual([item['task'] for item in res['items']],
+                                     ['t-healthy-plan'] + ([tid] if group == 'items' else []), mode)
+                    flagged = [(w['task'], w['warnings'], w['waits_unreadable_reason'])
+                               for g in ('items', 'stale', 'silent') for w in res[g] if w['task'] == tid]
+                    self.assertEqual(flagged, [] if group is None else [(tid, ['waits-unreadable'], expected_reason)], mode)
+                    if group == 'stale':
+                        # The declared wait keeps its place with an unparseable start: fail-visible.
+                        self.assertEqual([(w['task'], w['started_at'], w['timestamp_unparseable']) for w in res['stale']],
+                                         [(tid, None, True)], mode)
+                        self.assertEqual((res['stale_count'], res['stale_next_offset']), (1, None), mode)
 
 
 if __name__ == '__main__':

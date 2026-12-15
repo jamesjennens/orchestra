@@ -322,6 +322,85 @@ class OwnerFacts:
             caller = HostCaller('host:' + principal)
             return self._read(caller, caller.user_id, project, filters, None, lambda pid: pid == project)
 
+    def _project_lookup_items(self, rows, link_reader, *, max_bytes, deadline, clock, issues):
+        items = []
+        size = 0
+        for row in rows:
+            if deadline is not None and clock() >= deadline:
+                issues.add('owner-time-limit')
+                break
+            item = self.dto(row, link_reader)
+            if max_bytes is not None:
+                item_size = len(json.dumps(item, ensure_ascii=False).encode('utf-8')) + 2
+                if size + item_size > max_bytes:
+                    issues.add('owner-byte-limit')
+                    break
+                size += item_size
+            items.append(item)
+        return items
+
+    def lookup_read(self, principal, project, *, id_filter=None, subject_id=None, history=False,
+                    stated_after=None, stated_before=None, max_rows=ledger.MAX_LOOKUP_ROWS,
+                    max_bytes=ledger.MAX_LOOKUP_BYTES, max_seconds=ledger.MAX_LOOKUP_SECONDS,
+                    monotonic=None):
+        """Verified bounded Phase A lookup reader: one local SQLite transaction, live coordination auth, redacted links."""
+        import time as _time
+        clock = _time.monotonic if monotonic is None else monotonic
+        deadline = None if max_seconds is None else clock() + float(max_seconds)
+        with self.store.lock:
+            moment = self.service._expiry_now()
+            self.member(principal, project, CAP_COORDINATE, moment=moment)
+            link_reader = self.link_reader(principal, moment)
+            with ledger.transaction(self.store) as db:
+                version = ledger.generation(db, 'public')
+                rem = None if deadline is None else max(0.0, deadline - clock())
+                rows, raw_issues = ledger.lookup_rows(
+                    db, id_filter=id_filter, subject_id=subject_id, history=history,
+                    stated_after=stated_after, stated_before=stated_before,
+                    max_rows=max_rows, max_bytes=max_bytes, max_seconds=rem, monotonic=clock)
+            issues = set(raw_issues)
+            items = self._project_lookup_items(rows, link_reader, max_bytes=max_bytes,
+                                               deadline=deadline, clock=clock, issues=issues)
+            self.member(principal, project, CAP_COORDINATE)
+            ordered_issues = sorted(issues)
+            return {
+                'schema': SCHEMA,
+                'status': 'partial' if ordered_issues else 'complete',
+                'issues': ordered_issues,
+                'generation': 'public:%d' % version,
+                'items': items,
+            }
+
+    def host_lookup_read(self, project, principal, *, id_filter=None, subject_id=None, history=False,
+                         stated_after=None, stated_before=None, max_rows=ledger.MAX_LOOKUP_ROWS,
+                         max_bytes=ledger.MAX_LOOKUP_BYTES, max_seconds=ledger.MAX_LOOKUP_SECONDS,
+                         monotonic=None):
+        """Verified bounded Phase A host-adapter lookup reader; links stay within the enrolled project."""
+        import time as _time
+        clock = _time.monotonic if monotonic is None else monotonic
+        deadline = None if max_seconds is None else clock() + float(max_seconds)
+        with self.store.lock:
+            if not self.active(project):
+                raise not_found()
+            with ledger.transaction(self.store) as db:
+                version = ledger.generation(db, 'public')
+                rem = None if deadline is None else max(0.0, deadline - clock())
+                rows, raw_issues = ledger.lookup_rows(
+                    db, id_filter=id_filter, subject_id=subject_id, history=history,
+                    stated_after=stated_after, stated_before=stated_before,
+                    max_rows=max_rows, max_bytes=max_bytes, max_seconds=rem, monotonic=clock)
+            issues = set(raw_issues)
+            items = self._project_lookup_items(rows, lambda pid: pid == project, max_bytes=max_bytes,
+                                               deadline=deadline, clock=clock, issues=issues)
+            ordered_issues = sorted(issues)
+            return {
+                'schema': SCHEMA,
+                'status': 'partial' if ordered_issues else 'complete',
+                'issues': ordered_issues,
+                'generation': 'public:%d' % version,
+                'items': items,
+            }
+
     def _read(self, principal, actor, project, filters, projects, link_reader):
         from http_service import make_cursor, read_cursor
 

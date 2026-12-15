@@ -158,6 +158,7 @@ const LANE_FLAGS = [
   ['expect_by_passed', 'Expect-by passed'],
   ['your_move_idle', "Holder's move idle"],
   ['holder_retired', 'Holder retired'],
+  ['agent_not_awake', 'Agent not awake'],
 ];
 
 // Lane nudge slice 3 (kittrial-5bb.513; docs/design/LANE_NUDGE_DESIGN.md sec. 1.4, 5, 6):
@@ -1105,6 +1106,12 @@ export function autoNudgePanel(ctx, project) {
   return host;
 }
 
+// One-route rule (a) (kittrial-5bb.522 slice 4): every place that adds a person to a project or sets their
+// role calls this one helper -> PUT /v1/projects/{pid}/members/{uid} (ctx.api.setMember).
+export function setProjectMember(ctx, pid, uid, role) {
+  return ctx.api.setMember(pid, uid, role);
+}
+
 // The members panel (moved unchanged from Members & settings to People, kittrial-5bb.522 slice 2).
 // `coordination` is the Who-coordinates panel on the same page, read again after a role change.
 // `head` is People's page header (kittrial-5bb.525 slice b, on .522's People page): the members read sets its
@@ -1130,7 +1137,7 @@ function membersPanel(ctx, project, coordination, head) {
           const select = h('select', { 'aria-label': 'Role for ' + m.display_name, disabled: !owner || project.archived },
             ROLE_NAMES.map(([r, label]) => h('option', { value: r, selected: r === m.role }, label)));
           select.addEventListener('change', async () => {
-            try { await act(select, () => ctx.api.setMember(pid, m.user_id, select.value), { success: `${m.display_name} is now ${select.value}` }); }
+            try { await act(select, () => setProjectMember(ctx, pid, m.user_id, select.value), { success: `${m.display_name} is now ${select.value}` }); }
             catch { select.value = m.role; }
             drawMembers(); coordination.draw();
           });
@@ -1165,7 +1172,7 @@ function membersPanel(ctx, project, coordination, head) {
         return setFieldError(form, 'm-username', error.status === 404 ? 'No active account has that username.' : describe(error));
       }
       setFieldError(form, 'm-username', '');
-      try { await act(form.querySelector('button[type=submit]'), () => ctx.api.setMember(pid, account.id, v['m-role']), { success: `${account.display_name} added as ${v['m-role']}` }); } catch { return; }
+      try { await act(form.querySelector('button[type=submit]'), () => setProjectMember(ctx, pid, account.id, v['m-role']), { success: `${account.display_name} added as ${v['m-role']}` }); } catch { return; }
       drawMembers(); coordination.draw();
     });
     return form;

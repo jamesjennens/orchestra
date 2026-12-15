@@ -11,10 +11,12 @@ import * as admin from './views/admin.js';
 import * as reqs from './views/requirements.js';
 import * as records from './views/records.js';
 import * as agents from './views/agents.js';
+import * as peopleView from './views/people.js';
 import * as setup from './views/setup.js';
 import * as handover from './views/handover.js';
 import * as notes from './views/notes.js';
 import * as ownerFacts from './views/owner_facts.js';
+import * as ownerTodos from './views/owner_todos.js';
 import * as program from './views/program.js';
 import * as how from './views/how.js';
 import * as rooms from './views/rooms.js';
@@ -22,12 +24,14 @@ import * as releases from './views/releases.js';
 import * as designs from './views/designs.js';
 import * as trace from './views/trace.js';
 import * as invites from './views/invites.js';
+import { guestPage, isGuestRoute } from './views/interview-guest.js';
+import * as interviews from './views/interviews.js';
 import * as standards from './views/standards.js';
 import * as waitingView from './views/waiting.js';
 
 // Route name -> view. Patterns live in routes.js (shared ID pattern, testable).
 const VIEWS = {
-  home: work.home, welcome: work.welcome, projects: work.directory, agents: agents.list, agentSetup: agents.setupWizardPage,
+  home: work.home, welcome: work.welcome, projects: work.directory, peopleTab: peopleView.list, agents: agents.list, agentSetup: agents.setupWizardPage,
   project: project.overview, reviews: project.reviews, standards: standards.page, releases: releases.page, feedback: project.feedback, people: project.people, projectAgents: project.projectAgents, settings: project.settings, setup: setup.page, handover: handover.page, notes: notes.page, program: program.page, how: how.page,
   newTask: task.create, task: task.detail,
   lanes: project.lanesPage,
@@ -36,7 +40,8 @@ const VIEWS = {
   records: records.page, referenceRecord: records.referencePage, capabilityRecord: records.capabilityPage,
   designPage: designs.page, tracePage: trace.page,
   rooms: rooms.list, room: rooms.detail,
-  ownerFacts: ownerFacts.page, projectOwnerFacts: ownerFacts.page,
+  interviews: interviews.list, interview: interviews.detail,
+  ownerFacts: ownerFacts.page, projectOwnerFacts: ownerFacts.page, ownerTodos: ownerTodos.page,
   users: admin.users, account: admin.account,
 };
 
@@ -51,6 +56,17 @@ function whoBox(me) {
 
 export async function start(root, options = {}) {
   const transport = options.transport || fetchTransport;
+  const initialRoute = (typeof location !== 'undefined' && location.hash || '').slice(1);
+  if (isGuestRoute(initialRoute)) {
+    // The guest's first request goes straight to their interview and does not resolve member cookies.
+    window.addEventListener('hashchange', () => {
+      const route = location.hash.slice(1);
+      if (isGuestRoute(route)) return guestPage(root, route, transport);
+      location.reload();
+    });
+    await guestPage(root, initialRoute, transport);
+    return;
+  }
   const api = createApi(transport);
   // Direct owner requirements are served by slice A. Other record pages remain
   // prototype-only until their own backend routes are released.
@@ -77,7 +93,7 @@ export async function start(root, options = {}) {
   try {
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState !== 'visible' || upgradeBanner) return;
+        if (document.visibilityState !== 'visible' || upgradeBanner || isGuestRoute(currentRoute())) return;
         const now = Date.now();
         if (now - lastHealth < HEALTH_EVERY_MS) return;
         lastHealth = now;
@@ -111,6 +127,17 @@ export async function start(root, options = {}) {
   // is no longer current, or while another page's navigation is pending, writes nothing, so a late timer of a
   // page already left (the search box's 250 ms) never puts its filters on the next page.
   ctx.currentView = () => token;
+  const leaveCallbacks = new Set();
+  function leaveView() {
+    for (const fn of [...leaveCallbacks]) {
+      leaveCallbacks.delete(fn);
+      try { fn(); } catch { /* view cleanup never blocks navigation */ }
+    }
+  }
+  ctx.onLeave = (fn) => {
+    leaveCallbacks.add(fn);
+    return () => leaveCallbacks.delete(fn);
+  };
   ctx.isInvitePage = () => typeof rendered === 'string' && rendered.startsWith(INVITE_PREFIX);
   ctx.setQuery = (params, view) => {
     if (view !== token || !rendered) return;
@@ -151,6 +178,7 @@ export async function start(root, options = {}) {
     forgetProject(storage, ctx.me && ctx.me.id);
     if (ctx.me) pendingUser = ctx.me.id;   // a second click finds nobody signed in and must not clear it
     token += 1;
+    leaveView();
     ctx.me = null; ctx.projects = [];
     // The next person to sign in on this browser starts at home, not on this person's last page.
     memoryRoute = '/';
@@ -163,6 +191,7 @@ export async function start(root, options = {}) {
     forgetProject(storage, ctx.me && ctx.me.id);
     if (ctx.me) pendingUser = ctx.me.id;
     token += 1;
+    leaveView();
     ctx.me = null;
     showLogin('Your session has ended. Sign in again to continue.');
   };
@@ -171,6 +200,7 @@ export async function start(root, options = {}) {
 
   function showLogin(message) {
     token += 1;
+    leaveView();
     agents.closeSetupWizard();
     // Nothing is rendered from the route now, so opening any route (an invite link included) renders again.
     rendered = null;
@@ -183,6 +213,7 @@ export async function start(root, options = {}) {
     const route = currentRoute();
     if (!route.startsWith(INVITE_PREFIX)) return false;
     token += 1;
+    leaveView();
     agents.closeSetupWizard();
     rendered = route;
     place(invites.invitePage(ctx, route.slice(INVITE_PREFIX.length)));
@@ -201,6 +232,7 @@ export async function start(root, options = {}) {
       ['owner', 'coordinator'].includes(proj.role) && ['ownerfacts', 'Owner facts'],
       ctx.features.records && ['decisions', 'Decisions'],
       ['rooms', 'Rooms'],
+      ['interviews', 'Interviews'],
       ['lanes', 'Lanes'],
       ['waiting', 'Waiting'],
       // kittrial-5bb.453: only on a project with an accepted program.area side (the server's cached flag).
@@ -259,6 +291,7 @@ export async function start(root, options = {}) {
         h('a', { class: 'brand', href: ctx.href('/') }, brandMark(), h('span', null, 'Orchestra')),
         h('div', { class: 'rail-section' },
           link('/', 'My work'),
+          link('/people', 'People'),
           link('/agents', 'Agents'),
           link('/projects', 'All projects')),
         h('div', { class: 'rail-section' },
@@ -283,11 +316,18 @@ export async function start(root, options = {}) {
   }
 
   async function render() {
+    const route = currentRoute();
+    if (isGuestRoute(route)) {
+      token += 1;
+      agents.closeSetupWizard();
+      rendered = null;
+      return guestPage(root, route, transport);
+    }
     if (showInvite()) return;
     if (!ctx.me) return showLogin();
-    const route = currentRoute();
     rendered = route;
     const mine = ++token;
+    leaveView();
     agents.closeSetupWizard();
     const main = buildShell(route);
     place(...(ctx.options.banner ? [ctx.options.banner(ctx), shell] : [shell]));

@@ -406,6 +406,52 @@ def apply(payload, actor, run, project, *, eligible, operators=None, at, refuse_
     return dict(result, notice=notice, comment_id=str(comment['id']))
 
 
+def _comment_author_holds(comment, actor):
+    if not actor or not isinstance(comment, dict):
+        return False
+    from claim_limit import actor_holds
+    author = comment.get('author')
+    return isinstance(author, str) and bool(author) and actor_holds(author, actor)
+
+
+def notice_acknowledged(issue, notice_entry, actor):
+    """Return True if ``actor`` has a durable comment strictly after ``notice_entry`` in ``issue['comments']``."""
+    if not actor or not isinstance(issue, dict):
+        return False
+    comments = issue.get('comments') or []
+    if not isinstance(comments, list) or not comments:
+        return False
+    notice = notice_entry.get('notice') if isinstance(notice_entry, dict) and isinstance(notice_entry.get('notice'), dict) else notice_entry
+    if not isinstance(notice, dict):
+        return False
+    cid = str(notice_entry.get('comment_id') or '') if isinstance(notice_entry, dict) else ''
+    at = str(notice.get('at') or '')
+    op_id = notice.get('operation_id')
+    project = notice.get('project')
+    task_id = notice.get('task') or issue.get('id')
+    # Locate the notice comment in ordered durable history.
+    notice_idx = None
+    for idx, comment in enumerate(comments):
+        if not isinstance(comment, dict):
+            continue
+        if cid and str(comment.get('id') or '') == cid:
+            notice_idx = idx
+            break
+        if project and task_id:
+            parsed = parse_comment(comment, project=project, task=task_id)
+            if parsed is not None and (op_id and parsed.get('operation_id') == op_id or (not op_id and parsed.get('at') == at)):
+                notice_idx = idx
+                break
+    if notice_idx is not None:
+        return any(_comment_author_holds(c, actor) for c in comments[notice_idx + 1:])
+    if at:
+        return any(
+            _comment_author_holds(c, actor) and str(c.get('created_at') or '') >= at
+            for c in comments
+        )
+    return False
+
+
 def notices(issue, project, actor, limit=5):
     """Bounded durable notices for this holder, newest native comment first.
 
@@ -419,11 +465,16 @@ def notices(issue, project, actor, limit=5):
     # newest connected chain in the native row; rollback-written off-chain notices
     # cannot invent a current assignment or a displacement for another holder.
     expected = issue.get('assignee') or None
-    for comment in reversed(issue.get('comments') or []):
+    comments = list(issue.get('comments') or [])
+    for idx in range(len(comments) - 1, -1, -1):
+        comment = comments[idx]
         notice=parse_comment(comment,project=project,task=issue.get('id'))
         if notice is None or notice['to'] != expected:continue
         expected = notice['from']
         message=holder_message(notice,actor) if actor else None
         if message or actor is None:
-            found.append(dict(comment_id=str(comment.get('id')),task=issue['id'],message=message,notice=notice))
+            prev_holder = notice.get('from')
+            acked = bool(prev_holder and any(_comment_author_holds(c, prev_holder) for c in comments[idx + 1:]))
+            found.append(dict(comment_id=str(comment.get('id')),task=issue['id'],message=message,
+                              notice=notice,acked_by_from=acked))
     return {'items':found[:limit], 'total':len(found), 'omitted':max(0,len(found)-limit)}

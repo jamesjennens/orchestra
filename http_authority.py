@@ -329,6 +329,12 @@ CAP_PROPOSALS = 'proposals.write'
 #: coordinator and owner roles hold it; it is deliberately NOT in SCOPE_CAPABILITIES, so
 #: no agent credential can hold it: agents cannot post in this slice.
 CAP_ROOMS_POST = 'rooms.post'
+#: Make and re-issue interview links (kittrial-5bb.672, interview links slice 1). A project's
+#: coordinators and owners hold it; it is deliberately NOT in SCOPE_CAPABILITIES and NOT in
+#: GRANT_CAPABILITIES, so no agent credential ever holds it, whatever grant it carries: an
+#: interview link is a way into a project for a person outside it, and only a person's session
+#: makes one.
+CAP_INTERVIEWS_INVITE = 'interviews.invite'
 #: Propose or revise reference and capability records (.201 slice 5, kittrial-5bb.213).
 #: Contributors, coordinators and owners hold it, and the `tasks` credential scope grants it.
 CAP_RECORDS = 'records'
@@ -367,6 +373,14 @@ NUDGES_SCOPE = 'nudges'
 #: observations only, never combined with other scopes, and receives no baseline read or grant.
 CAP_STANDARDS_VERIFY = 'standards.verify'
 VERIFY_SCOPE = 'verify'
+#: Fenced scopes (kittrial-5bb.607): a credential that carries one is kept where an older kit's credential
+#: lookup cannot find it (``fenced_credentials`` in the state file), so on an older kit it answers 401 and reads
+#: nothing. It is an agent credential's alone, never combined with another scope, and holds no baseline read and
+#: no grant: only its own scope's capabilities, and only on the fenced routes (``http_service.FENCED_ROUTES``).
+#: ``rooms`` grants only ``rooms.post`` (VERIFIED condition 4); rooms slice 3 adds its capabilities to the same
+#: frozenset, and its review checks that none of them reads tasks, boards or comments.
+ROOMS_SCOPE = 'rooms'
+FENCED_SCOPES = frozenset({ROOMS_SCOPE})
 
 ROLES = ('viewer', 'contributor', 'coordinator', 'owner')
 RANK = {'viewer': 0, 'contributor': 1, 'coordinator': 2, 'owner': 3}
@@ -387,6 +401,8 @@ SCOPE_CAPABILITIES = {
     # Dedicated project standards verifier authority (kittrial-5bb.570). Alone on a project
     # credential, never combined, never on an agent, and never grants baseline read.
     VERIFY_SCOPE: frozenset({CAP_STANDARDS_VERIFY}),
+    # kittrial-5bb.607: fenced; see FENCED_SCOPES.
+    ROOMS_SCOPE: frozenset({CAP_ROOMS_POST}),
 }
 CREDENTIAL_SCOPES = tuple(sorted(SCOPE_CAPABILITIES))
 
@@ -397,11 +413,11 @@ ROLE_CAPABILITIES = {
     # Between contributor and owner: approves and coordinates; does not administer the
     # project (members, worker credentials, archive and the audit stay the owner's).
     'coordinator': frozenset({CAP_READ, CAP_TASKS, CAP_RECORDS, CAP_CHECKPOINTS, CAP_REVIEWS,
-                              CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_APPROVE,
-                              CAP_COORDINATE}),
+                              CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_INTERVIEWS_INVITE,
+                              CAP_APPROVE, CAP_COORDINATE}),
     'owner': frozenset({CAP_READ, CAP_TASKS, CAP_RECORDS, CAP_CHECKPOINTS, CAP_REVIEWS,
-                        CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_APPROVE,
-                        CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_RELEASE}),
+                        CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_INTERVIEWS_INVITE,
+                        CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_RELEASE}),
 }
 #: What the coordinator grant adds to an agent's credential in the project of the grant.
 GRANT_CAPABILITIES = frozenset({CAP_APPROVE, CAP_COORDINATE, CAP_RECORDS})
@@ -411,7 +427,7 @@ GRANT_CAPABILITIES = frozenset({CAP_APPROVE, CAP_COORDINATE, CAP_RECORDS})
 RELEASE_GRANT_CAPABILITIES = frozenset({CAP_RELEASE})
 CREDENTIAL_FORBIDDEN_CAPABILITIES = frozenset({CAP_APPROVE, CAP_PROJECT_ADMIN,
                                                CAP_PROJECT_CREATE, CAP_ACCOUNTS_ADMIN,
-                                               CAP_AGENTS, CAP_RELEASE})
+                                               CAP_AGENTS, CAP_RELEASE, CAP_INTERVIEWS_INVITE})
 ALL_CAPABILITIES = frozenset(ROLE_CAPABILITIES['owner'] | {CAP_PROJECT_CREATE,
                                                            CAP_ACCOUNTS_ADMIN,
                                                            CAP_AGENTS})
@@ -667,6 +683,37 @@ def agent_credential_expired(credential, now, raw_now, *, legacy_ttl=CREDENTIAL_
             not _finite_clock(legacy_ttl) or raw_now - issued >= legacy_ttl)
 
 
+def credential_live(credential, now, raw_now=None, *, credential_ttl=CREDENTIAL_TTL_SECONDS):
+    """Whether ``credential`` still works as the HTTP service judges it (kittrial-5bb.637 r15).
+
+    ``now`` is the monotone decision clock (``_expiry_now``); ``raw_now`` is the raw host
+    clock (``_raw_now``). Mirrors :meth:`http_auth.AuthService._credential_live` and
+    :func:`agent_grant_effective`: revoked, suspended (kittrial-5bb.607), past the 366-day
+    read cap, unreadable/non-finite clocks or deadlines, past stored ``expires_at`` on the
+    monotone clock, past ``agent_raw_expires_at`` on the raw clock, or past legacy
+    ``issued_raw + credential_ttl`` on the raw clock all fail closed (``False``).
+    """
+    if not isinstance(credential, dict) or credential.get('revoked') or credential.get('suspended') or not _finite_clock(now):
+        return False
+    if credential_age_expired(credential, now):
+        return False
+    if credential.get('agent_id') and 'agent_raw_expires_at' in credential:
+        expires = credential.get('expires_at')
+        raw_expires = credential['agent_raw_expires_at']
+        if not _finite_clock(expires) or not _finite_clock(raw_expires) or not _finite_clock(raw_now):
+            return False
+        return float(now) < float(expires) and float(raw_now) < float(raw_expires)
+    if not _finite_clock(credential.get('expires_at')) or credential_stored_expired(credential, now):
+        return False
+    issued_raw = credential.get('issued_raw')
+    if issued_raw is not None:
+        if not _finite_clock(issued_raw) or not _finite_clock(raw_now) or not _finite_clock(credential_ttl):
+            return False
+        if float(raw_now) - float(issued_raw) >= float(credential_ttl):
+            return False
+    return True
+
+
 def agent_grant_effective(state, agent_id, project_id, now, raw_now=None, *, credential_ids=None,
                           legacy_ttl=CREDENTIAL_TTL_SECONDS):
     """Whether a live credential of the agent may approve in the project at ``now``: it holds the
@@ -900,6 +947,18 @@ def credential_capabilities(state, credential, issuer, project_id, *, now=None, 
         if role in ('coordinator', 'owner'):
             return frozenset({CAP_STANDARDS_VERIFY})
         return frozenset()
+    fenced = FENCED_SCOPES.intersection(credential.get('scopes') or [])
+    if fenced:
+        # kittrial-5bb.607: a fenced credential holds its own scope's capabilities and nothing else: no baseline
+        # read and no coordinator or release grant, whatever else a damaged record lists beside it. The issuer's
+        # role still bounds it, as for any credential.
+        own = frozenset().union(*(SCOPE_CAPABILITIES[scope] for scope in fenced)) - CREDENTIAL_FORBIDDEN_CAPABILITIES
+        if issuer.get('superuser'):
+            return own
+        role = state.get('memberships', {}).get(project_id, {}).get(issuer['id'])
+        if role is None:
+            raise deny(403, 'forbidden', 'The credential issuer is no longer a member of this project')
+        return frozenset(cap for cap in own if cap in ROLE_CAPABILITIES.get(role, frozenset()))
     caps = {CAP_READ}
     for scope in credential.get('scopes') or []:
         caps |= SCOPE_CAPABILITIES.get(scope, frozenset())
@@ -949,6 +1008,27 @@ def coordinator_grant_capabilities(state, credential, project_id, held):
     if grant is None or not grant_issuer_holds(state, project_id, grant):
         return frozenset()
     return frozenset(cap for cap in GRANT_CAPABILITIES if cap in held)
+
+
+def coordinator_grant_holders(state, project_id, now, raw_now=None):
+    """The agents whose coordinator grant in ``project_id`` is in effect at ``now``.
+
+    Who holds a grant is read from the project's record (``coordinator_grants[project][agent]``)
+    and each one is judged by :func:`agent_grant_effective` on the caller's clocks: enabled and
+    in the project, its account a coordinator or an owner, a live credential, the issuer still
+    entitled. The scores fold uses this set to decide whose void of an assessment stands
+    (kittrial-5bb.650.4 Slice 1 r5, review item 1), in the web service and again at the endpoint,
+    so a revoked grant, a lowered account or a lapsed credential ends the standing at the next
+    read, as a person's membership does. Anything unreadable is no grant.
+    """
+    grants = state.get('coordinator_grants') if isinstance(state, dict) else None
+    grants = grants.get(project_id) if isinstance(grants, dict) else None
+    holders = set()
+    for agent_id in (grants if isinstance(grants, dict) else {}):
+        if isinstance(agent_id, str) and agent_id and \
+                agent_grant_effective(state, agent_id, project_id, now, raw_now):
+            holders.add(agent_id)
+    return holders
 
 
 def account_in_project(state, user_id, project_id):
@@ -1006,6 +1086,70 @@ def still_coordinates(state, requested_by, project_id):
         return False
     grant = coordinator_grant(state, project_id, agent['id']) if agent.get('id') else None
     return grant is not None and grant_issuer_holds(state, project_id, grant) and CAP_COORDINATE in held
+
+
+def coordinate_holder(state, request, project):
+    """The actor the LIVE caller of a score-assessment void may stand as, or ``None``
+    (kittrial-5bb.650.4 Slice 1 r5 review, item 1).
+
+    ``request`` is the request the web service sent the endpoint, carrying its ``authority``
+    descriptor, and ``project`` the project the write is for. The caller must hold ``coordinate``
+    there NOW, as :func:`decide` judges it on the descriptor's own clock: the session of an
+    owner, a coordinator or a superuser, or an agent credential whose coordinator grant is in
+    effect. What is answered is the account of the session or the agent of the credential
+    (:func:`descriptor_principal_actor`), never the actor the request names: a worker
+    credential of a person's never coordinates and is refused here, whatever name it sends.
+    A request without a descriptor for this project (the host route) has no holder; the host's
+    operators are the host's. Anything unreadable is no holder. A descriptor vouches for its
+    writer only where the endpoint was launched with the authority store, so the endpoint asks
+    this on the web route alone: on the host route a request's block is the caller's own writing
+    (Opus's r6 review, r8).
+    """
+    descriptor = request.get('authority') if isinstance(request, dict) else None
+    if not isinstance(descriptor, dict) or request.get('project') != project \
+            or descriptor.get('project') != project:
+        return None
+    try:
+        decide(state, dict(descriptor, capability=CAP_COORDINATE))
+    except AuthorityDenied:
+        return None
+    return descriptor_principal_actor(state, descriptor)
+
+
+def descriptor_principal_actor(state, descriptor):
+    """The account of a session descriptor, the agent of an agent credential's, else ``None``.
+
+    A worker credential of a person's is nobody's agent and gets nothing here: the standing to
+    void is never the account's for a name the account's worker credential sends (Slice 1 r5
+    review, item 1). The account is read from the descriptor, as :func:`decide` reads the role
+    and ``http_actor_denial`` reads the name the actor may carry.
+    """
+    if not isinstance(descriptor, dict):
+        return None
+    if descriptor.get('via') == 'session':
+        user = descriptor.get('user_id')
+        return user if isinstance(user, str) and user else None
+    credential = None
+    if isinstance(state, dict) and descriptor.get('credential_id'):
+        credential = (state.get('credentials') or {}).get(descriptor.get('credential_id'))
+    agent = credential.get('agent_id') if isinstance(credential, dict) else None
+    return agent if isinstance(agent, str) and agent else None
+
+
+def descriptor_clock(descriptor):
+    """``(now, raw_now)``: the clocks a descriptor carries, each a finite number or ``None``.
+
+    The service stamps its monotone expiry clock on every descriptor it sends and its raw host
+    clock on some. A fold at the endpoint judges a grant and a credential on the clock the
+    descriptor carries, as the service that sent it judges them (Slice 1 r5 review, item 2); a
+    value that is not a finite number is no clock.
+    """
+    if not isinstance(descriptor, dict):
+        return None, None
+
+    def finite(value):
+        return value if _finite_clock(value) else None
+    return finite(descriptor.get('now')), finite(descriptor.get('raw_now'))
 
 
 def release_grant(state, project_id, agent_id):
@@ -1246,6 +1390,9 @@ def decide(state, request, *, now=None, allow_self_user=None, credential_ttl=CRE
         # from issuance ON READ (item 4): a hand-edited store of years is not honoured.
         if credential.get('revoked'):
             raise deny(401, 'unauthenticated', CREDENTIAL_REVOKED_MESSAGE)
+        if credential.get('suspended'):
+            # kittrial-5bb.607 condition 2: a fenced credential suspended after another kit wrote the state.
+            raise deny(401, 'unauthenticated', CREDENTIAL_SUSPENDED_MESSAGE)
         agent_id = credential.get('agent_id')
         raw_now = None
         if agent_id:
@@ -1281,6 +1428,9 @@ def decide(state, request, *, now=None, allow_self_user=None, credential_ttl=CRE
             if not credential.get('agent_id'):
                 raise deny(403, 'forbidden',
                            'An agent credential is required to change its own claim limit')
+            if FENCED_SCOPES.intersection(credential.get('scopes') or []):
+                # kittrial-5bb.607: a fenced credential holds nothing but its scope, not even its own record.
+                raise deny(403, 'forbidden', 'Credential scope does not permit this operation')
             agent = state.get('agents', {}).get(credential.get('agent_id'))
             if not isinstance(agent, dict) or not agent.get('enabled'):
                 raise deny(401, 'unauthenticated', 'Agent is disabled')
@@ -1429,23 +1579,198 @@ def file_lock(path, timeout=60.0, poll=0.02, shared=False):
         handle.close()
 
 
-def read_state(path):
-    """Read the durable authority/state document, or raise :class:`AuthorityDenied`."""
+# ------------------------------------------------------- fenced credentials and the writer record
+#: kittrial-5bb.607 r2. Beside the state file while it holds fenced credentials: what this kit last wrote, as the
+#: file's bytes AND its identity on disk. Every kit writer replaces the state file atomically, so even an older
+#: kit's restore of byte-equal content gives a new inode and mtime, which an older kit cannot reproduce. A loaded
+#: file is trusted only when one entry matches its sha256, device, size, mtime and inode (st_ino 0, which some
+#: filesystems report, compares sha256, device, size and mtime only). Unkeyed: it stops an unaware older kit, not a
+#: person who can already write the state file.
+WRITER_SUFFIX = '.writer.json'
+WRITER_SCHEMA = 2
+WRITER_KIT = 'kittrial-5bb.607'
+WRITER_MAX_ENTRIES = 2
+WRITER_RECORD_LIMIT = 4096
+_WRITER_ENTRY_KEYS = frozenset({'sha256', 'dev', 'ino', 'mtime_ns', 'size'})
+_SHA256_HEX = re.compile(r'[0-9a-f]{64}')
+CREDENTIAL_SUSPENDED_MESSAGE = (
+    'This credential is suspended: the web service state was written or restored by another kit since it was '
+    'issued. An operator confirms or revokes it with admin.py fenced-credentials.')
+SUSPEND_REASON = 'written or restored by another kit'
+
+
+def is_fenced(credential):
+    """Whether a credential record carries a fenced scope (kittrial-5bb.607)."""
+    return isinstance(credential, dict) and bool(FENCED_SCOPES.intersection(credential.get('scopes') or []))
+
+
+def writer_entry(raw, info):
+    """The writer-record entry for file bytes ``raw`` whose ``os.stat``/``os.fstat`` result is ``info``."""
+    return {'sha256': hashlib.sha256(raw).hexdigest(), 'dev': int(info.st_dev), 'ino': int(info.st_ino),
+            'mtime_ns': int(info.st_mtime_ns), 'size': int(info.st_size)}
+
+
+def _writer_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def parse_writer_record(text):
+    """The entries of a writer record, or None for anything but exactly the schema-2 shape (None suspends)."""
     try:
-        from admin import read_regular_text
-        text = read_regular_text(Path(os.path.realpath(str(path))))
+        record = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(record, dict) or set(record) != {'schema_version', 'kit', 'entries'} or \
+            record['schema_version'] != WRITER_SCHEMA or isinstance(record['schema_version'], bool) or \
+            not isinstance(record['kit'], str):
+        return None
+    entries = record['entries']
+    if not isinstance(entries, list) or not 1 <= len(entries) <= WRITER_MAX_ENTRIES:
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != _WRITER_ENTRY_KEYS or \
+                not isinstance(entry['sha256'], str) or not _SHA256_HEX.fullmatch(entry['sha256']) or \
+                not all(_writer_int(entry[key]) for key in ('dev', 'ino', 'mtime_ns', 'size')):
+            return None
+    return entries
+
+
+def read_writer_record(path):
+    """The entries of the writer record beside ``path``, or None when there is none or it is not exactly valid."""
+    try:
+        from regular_file import read_regular_text as read
+        text = read(Path(str(path) + WRITER_SUFFIX), limit=WRITER_RECORD_LIMIT)
+    except (OSError, ValueError):
+        return None
+    return parse_writer_record(text)
+
+
+def writer_entries_match(entry, recorded):
+    """Whether a loaded file's entry is the recorded one: bytes and identity, never the bytes alone."""
+    if entry is None or recorded is None:
+        return False
+    if any(entry[key] != recorded[key] for key in ('sha256', 'dev', 'mtime_ns', 'size')):
+        return False
+    # Some filesystems report st_ino 0 for every file; there the identity is device, size and mtime. That accepts a
+    # copy that preserves the mtime on a filesystem whose mtime is coarse (docs/OPERATIONS.md, "Fenced credentials").
+    return entry['ino'] == recorded['ino'] or (entry['ino'] == 0 and recorded['ino'] == 0)
+
+
+def writer_trusted_entry(path, entry):
+    """The record's entry that ``entry`` matches, or None (no record, a damaged one, or no match)."""
+    for recorded in read_writer_record(path) or ():
+        if writer_entries_match(entry, recorded):
+            return recorded
+    return None
+
+
+def merge_fenced(data):
+    """Move a state document's fenced collections into its credentials, in place. Returns their ids.
+
+    Refuses (ValueError, never TypeError) anything but a map of id to record and a map of token to id whose
+    every token targets a record on its own side, and an id or token on both sides.
+    """
+    credentials, tokens_ordinary = data.get('credentials'), data.get('credential_tokens')
+    if not isinstance(credentials, dict) or not isinstance(tokens_ordinary, dict):
+        raise ValueError('Unsupported or corrupt service store schema: the credentials are damaged')
+    fenced = data.pop('fenced_credentials', None)
+    tokens = data.pop('fenced_credential_tokens', None)
+    fenced = {} if fenced is None else fenced
+    tokens = {} if tokens is None else tokens
+    damaged = ValueError('Unsupported or corrupt service store schema: the fenced credentials are damaged')
+    if not isinstance(fenced, dict) or not isinstance(tokens, dict):
+        raise damaged
+    for key, record in fenced.items():
+        if not isinstance(key, str) or not isinstance(record, dict):
+            raise damaged
+    for digest, key in tokens.items():
+        if not isinstance(digest, str) or not isinstance(key, str) or key not in fenced:
+            raise damaged
+    if set(fenced) & set(credentials) or set(tokens) & set(tokens_ordinary):
+        raise ValueError('A credential is recorded both fenced and unfenced in the service store; nothing was loaded')
+    for digest, key in tokens_ordinary.items():
+        if isinstance(key, str) and key in fenced:
+            raise ValueError('An ordinary credential token names a fenced credential in the service store; '
+                             'nothing was loaded')
+    credentials.update(fenced)
+    tokens_ordinary.update(tokens)
+    return set(fenced)
+
+
+def mark_suspended(credentials, ids, at):
+    """Suspend each named fenced credential that is not revoked, in memory. Returns the ids it suspended."""
+    marked = []
+    for key in sorted(ids):
+        record = credentials.get(key)
+        if isinstance(record, dict) and not record.get('revoked') and not record.get('suspended'):
+            record['suspended'] = {'at': at, 'reason': SUSPEND_REASON}
+            marked.append(key)
+    return marked
+
+
+def load_state_document(path, at=None):
+    """Read the state file read-only, the one way every reader of the authority does (kittrial-5bb.607 r2, item 7).
+
+    Returns ``(state, info)``. ``state`` holds one set of credentials (the fenced partition merged in); when the
+    file holds fenced credentials and the writer record does not name its bytes and identity, each live one is
+    marked suspended IN MEMORY (``at`` is the time written into the mark). Nothing is written: the service's
+    Store saves a suspension; an endpoint or an admin read only refuses. ``info`` has ``entry`` (the file's
+    writer entry), ``trusted`` (the matched recorded entry or None), ``fenced`` (ids) and ``suspended`` (ids).
+    Raises OSError when the file cannot be read and ValueError when it is not a state document.
+    """
+    from regular_file import read_regular_text as read
+    seen = []
+    raw = read(Path(os.path.realpath(str(path))), raw=True, validate=seen.append)
+    if not seen or len(raw) != seen[0].st_size:
+        raise ValueError('The service state changed while reading')
+    return parse_state_document(path, raw, seen[0], at=at)
+
+
+class StateUnsupported(ValueError):
+    """The state file is JSON but not this kit's state document (another schema, or not an object)."""
+
+
+def parse_state_document(path, raw, info, at=None):
+    """:func:`load_state_document` for bytes already read through a descriptor whose fstat is ``info``."""
+    state = json.loads(raw.decode('utf-8'))
+    if not isinstance(state, dict) or state.get('schema_version') != SCHEMA_VERSION:
+        raise StateUnsupported('Unsupported or corrupt service store schema')
+    state.setdefault('credentials', {})
+    state.setdefault('credential_tokens', {})
+    fenced = merge_fenced(state)
+    entry = writer_entry(raw, info)
+    trusted = writer_trusted_entry(path, entry)
+    suspended = []
+    if fenced and trusted is None:
+        stamp = at if at is not None else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        suspended = mark_suspended(state['credentials'], fenced, stamp)
+    return state, {'entry': entry, 'trusted': trusted, 'fenced': fenced, 'suspended': suspended}
+
+
+def read_state(path):
+    """Read the durable authority/state document, or raise :class:`AuthorityDenied`.
+
+    Through :func:`load_state_document` (kittrial-5bb.607 r2, item 7): the same credentials the service sees, the
+    fenced partition merged in, and a file another kit wrote leaves its fenced credentials suspended (refused).
+    """
+    from regular_file import read_regular_text as read
+    seen = []
+    try:
+        raw = read(Path(os.path.realpath(str(path))), raw=True, validate=seen.append)
     except OSError:
         raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
-    except ValueError as error:
-        if isinstance(error, UnicodeError):
-            raise
+    except ValueError:
+        raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
+    if not seen or len(raw) != seen[0].st_size:
         raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
     try:
-        state = json.loads(text)
-    except ValueError:
-        raise deny(401, 'unauthenticated', 'Service authority state is unreadable')
-    if not isinstance(state, dict) or state.get('schema_version') != SCHEMA_VERSION:
+        state, _info = parse_state_document(path, raw, seen[0])
+    except UnicodeError:
+        raise                                   # as before (kittrial-5bb.426): not a denial
+    except StateUnsupported:
         raise deny(401, 'unauthenticated', 'Service authority state is unsupported')
+    except (ValueError, RecursionError):
+        raise deny(401, 'unauthenticated', 'Service authority state is unreadable')
     return state
 
 
@@ -2823,14 +3148,27 @@ def http_shaped_names(names):
     return [name for name in names or [] if isinstance(name, str) and http_actor_id(name) is not None]
 
 
+class AnyOf(frozenset):
+    """One of the named capabilities: what the table holds for an operation the web service may
+    send under any one of them (a score write goes under whichever of its three standings the
+    caller holds, kittrial-5bb.650.4 Slice 1 r5). Unlike a tuple, which names capabilities ALL
+    required (kittrial-5bb.378). Read as the set of alternatives."""
+
+    def __str__(self):
+        return 'any of ' + ', '.join(sorted(self))
+
+    __repr__ = __str__
+
+
 def required_capabilities(capability):
     """The capabilities a binding names, ALL of which must hold, or an empty tuple.
 
     Most actions need one capability and the table holds its string. A route that needs
     two at once - a release deploy needs ``coordinate`` plus the release authority
     (kittrial-5bb.378 review s1, design section 4) - names a tuple in the table, and every
-    one of them is re-checked here. A malformed value is no capability, never a partial
-    pass: the check fails closed.
+    one of them is re-checked here. An :class:`AnyOf` comes back as the set of its
+    alternatives (one of which must hold; :func:`verified_web_authority` reads it so). A
+    malformed value is no capability, never a partial pass: the check fails closed.
     """
     if isinstance(capability, str):
         return (capability,)
@@ -2844,18 +3182,20 @@ def required_capabilities(capability):
 def verified_web_authority(request, authority_config, capability, project):
     """Whether the configured service grants every named capability in this exact project.
 
-    ``capability`` is one capability, or a tuple of them all required (see
-    :func:`required_capabilities`). A descriptor is never authority by itself. Mutations
-    call this inside the guarded effect, under the live authority lock; a PURE read - one
-    with no descriptor, no operation identity and no identity check - no longer takes that
-    lock, because it never reads the authority store (kittrial-5bb.281). Any request
-    that validates authority, reserves an operation identity or runs an identity
-    check still holds it. This helper does not infer a capability from an actor name
-    or an SSH payload.
+    ``capability`` is one capability, a tuple of them all required, or an :class:`AnyOf` of
+    alternatives (see :func:`required_capabilities`). A descriptor is never authority by
+    itself. Mutations call this inside the guarded effect, under the live authority lock; a
+    PURE read - one with no descriptor, no operation identity and no identity check - no
+    longer takes that lock, because it never reads the authority store (kittrial-5bb.281).
+    Any request that validates authority, reserves an operation identity or runs an identity
+    check still holds it. This helper does not infer a capability from an actor name or an
+    SSH payload.
 
     The descriptor names the one capability the route requested (for a release deploy,
     the release authority); every additional capability is decided from the SAME live
-    principal, so a release-granted agent without coordination is refused here too.
+    principal, so a release-granted agent without coordination is refused here too. For
+    alternatives, the descriptor names the one the route asked for, and that one alone is
+    decided.
     """
     needed = required_capabilities(capability)
     descriptor = request.get('authority')
@@ -2866,6 +3206,9 @@ def verified_web_authority(request, authority_config, capability, project):
         return False
     descriptor = {k: v for k, v in descriptor.items() if k not in ('store', 'lock')}
     state = read_state(authority_config.store)
+    if isinstance(capability, AnyOf):
+        decide(state, descriptor)
+        return True
     for name in needed:
         decide(state, dict(descriptor, capability=name))
     return True
@@ -3025,6 +3368,13 @@ def descriptor_actor_denial(request, authority_config, reserved):
 #: (``project_creation.SERVICE_ACTIONS``).
 BLOCK_CAPABILITIES = {
     'work': {'lanes': CAP_READ, 'summary': CAP_READ},
+    # Agent scores (kittrial-5bb.650.4 Slice 1): a read of the project's rows under the read
+    # descriptor. The two write forms (``scores assess|void TASK``) go under whichever of its
+    # three standings the route finds the caller to hold (``_project_score_write_capability``),
+    # so the table names them as alternatives: with the read alone here (r1-r4) the endpoint
+    # refused every score write the service sent.
+    'scores': {'assess': AnyOf((CAP_REVIEWS, CAP_COORDINATE, CAP_APPROVE)),
+               'void': AnyOf((CAP_REVIEWS, CAP_COORDINATE, CAP_APPROVE)), None: CAP_READ},
     # The HTTP coordinator read uses exactly this canonical wait form. Other
     # wait forms have no web authority entry and cannot inherit its wider view.
     'wait': {'--coordinator': CAP_COORDINATE},
@@ -3078,6 +3428,7 @@ BLOCK_CAPABILITIES = {
     # An author's attestation of a decision's exact text (kittrial-5bb.454 r2): a read for any member; the write's
     # capability only opens the route, and the action checks the author's own standing in the project under the lock.
     'decision-attest': {'read': CAP_READ, 'attest': CAP_TASKS},
+    'lookup-sources': CAP_READ,
     'review': {'approve': CAP_APPROVE,     # reviews.add, operation approve
                None: CAP_REVIEWS},         # reviews.add, every other operation
     'proposal': {'submit': CAP_PROPOSALS, 'revise': CAP_PROPOSALS,     # proposals.submit
@@ -3106,8 +3457,8 @@ BLOCK_CAPABILITIES = {
 def required_capability(request):
     """The capability (or all capabilities) the action of ``request`` needs, or None.
 
-    A tuple return means every named capability is required; see
-    :func:`required_capabilities`. None means "not in the table": an action the table
+    A tuple return means every named capability is required and an :class:`AnyOf` one of
+    them; see :func:`required_capabilities`. None means "not in the table": an action the table
     does not know, a read, or a request so malformed that the action's own validation
     refuses it before it writes. The review record is found and parsed exactly as
     ``work.execute`` does it, so the operation judged here is the operation carried out.
@@ -3137,7 +3488,8 @@ def required_capability(request):
             return None
         return needed.get(args[0])
     elif action != 'review':
-        return needed.get(args[0])
+        # Every other operation of the action, where the table holds one for it (``None``).
+        return needed.get(args[0], needed.get(None))
     else:
         args = [token for token in args if token != '--json']
         attachments = request.get('attachments', {})
@@ -3197,8 +3549,10 @@ def block_mismatch_denial(request, authority_config):
         return _envelope(126, stderr='The web authority table names no usable capability for this action or '
                                      'operation; nothing was changed\n', authority_status=403)
     if authority.get('capability') not in wanted:
+        # Alternatives are named as alternatives; a tuple (all required) is joined as before.
+        named = str(needed) if isinstance(needed, AnyOf) else ' + '.join(wanted)
         return _envelope(126, stderr='The live-authority descriptor does not name the capability this request needs '
-                                     '(%s); nothing was changed\n' % ' + '.join(wanted), authority_status=403)
+                                     '(%s); nothing was changed\n' % named, authority_status=403)
     return None
 
 

@@ -25,13 +25,19 @@ OWN = 'Run it with Python 3.10 or newer.'
 ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpreter of 3.10 or newer on the server',
           'client.py': 'Run the client with Python 3.10 or newer',
           'admin.py': SERVER, 'office_service.py': SERVER, 'http_service.py': SERVER, 'tools/office_verify.py': SERVER,
+          'interview_links.py': OWN, 'interview_store.py': OWN,
           'capabilities.py': OWN, 'http_client.py': OWN, 'lifecycle.py': OWN, 'coordination.py': OWN,
+          'lookup_metrics.py': OWN,
           'requirement_records.py': OWN, 'setup_assistant.py': OWN, 'worker.py': OWN, 'worker_gate.py': OWN,
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,
           'tools/http_security_probe.py': OWN, 'tools/strict_canonical_endpoint.py': OWN,
           'tools/demonstrate_review_targeting.py': OWN, 'tools/read_timing.py': OWN,
-          'tools/authority_audit_check.py': OWN, 'tools/wake_carrier.py': OWN}
+          'tools/fenced_rollback_rehearsal.py': OWN,
+          'tools/authority_audit_check.py': OWN, 'tools/clock_shift_run.py': OWN,
+          'tools/wake_carrier.py': OWN, 'tools/stack_trial.py': OWN}
 ENTRY_POINTS = tuple(ADVICE)
+#: These libraries carry and exercise the same check without defining a command-line interface.
+GUARDED_MODULES = ('interview_links.py', 'interview_store.py')
 #: Programs with a ``__main__`` block and NO check, and why. The first two run under the host's
 #: Python 3.6 on purpose. The others were started with ``--help`` under a real Python 3.6.8
 #: (almalinux 8 platform-python, 2026-10-08) and ended without an error; that is all that is
@@ -44,7 +50,9 @@ STARTED_UNDER_3_6 = ('activity.py', 'bootstrap.py', 'export_requirements.py', 'p
 #: proposal_records.py, waiting.py) — a library can be copied beside a program — so only the ``__main__`` block is required.
 MODULES = ('actor_names.py',
            'agent_page_direct.py',  # kittrial-5bb.592 r5: library-only (no __main__ block); imported by http_service
-           'agent_prompts.py', 'artifacts.py', 'assignee_names.py', 'bd_refusals.py', 'briefing.py',
+           'agent_prompts.py',
+           'agent_scores.py',  # kittrial-5bb.650.4 slice 1: library-only (no __main__ block); imported by work/http_service/endpoint
+           'artifacts.py', 'assignee_names.py', 'bd_refusals.py', 'briefing.py',
            'claiming.py',  # kittrial-5bb.352: library-only (no __main__ block); imported by work/waiting/endpoint/http_service
            'claim_limit.py', 'context_find.py',
            'capability_misses.py', 'capability_records.py', 'capability_verification.py', 'credential_store.py',
@@ -61,9 +69,12 @@ MODULES = ('actor_names.py',
            'tools/interfaces_manifest.py',  # kittrial-5bb.618 slice 1: library-only; imported by tools/office_release.py
            'tools/interfaces_build.py',  # kittrial-5bb.618 slice 2: library-only; imported by office_release's build()
            'invites.py',  # kittrial-5bb.578: library-only; imported by http_service
+           'lookup.py', 'lookup_sources.py',
+           'external_lanes.py',  # kittrial-5bb.668: library-only; imported by review_workflow, work and admin
+           'jjbp_interface_drafts.py',  # library-only staging configuration and provenance
            'keyed_entries.py', 'keyed_records.py', 'lane_state.py', 'lanes.py', 'lifecycle_audit.py', 'nudges.py', 'lifecycle_voids.py', 'native.py', 'nudge_messages.py',
            'office_dolt.py',  # kittrial-5bb.520: library-only (no __main__ block); imported by office_service and admin
-           'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py',
+           'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py', 'owner_todos.py',
            'program_links.py',  # kittrial-5bb.446: library-only (no __main__ block); imported by reference_records and http_service
            'decision_attest.py',  # kittrial-5bb.454 r2: library-only
            'program_decisions.py',  # kittrial-5bb.454: library-only (no __main__ block); imported by program_view's callers and trace_read
@@ -79,6 +90,7 @@ MODULES = ('actor_names.py',
            'server_address.py',  # kittrial-5bb.360: library-only; imported by office_service, http_auth, http_service
            'wake_log.py',  # kittrial-5bb.397: library-only (no __main__ block); imported by work, lanes and http_service
            'wake_delivery.py',
+           'wake_status.py',  # kittrial-5bb.637: library-only (no __main__ block); imported by http_service
            'sessions.py', 'task_assignment.py', 'version.py', 'waiting.py',
            'wait_snooze.py',
            'waits.py',  # kittrial-5bb.598 Slice 1: library-only (no __main__ block); imported by lanes/work
@@ -127,7 +139,9 @@ class TooOldTests(unittest.TestCase):
                 with self.subTest(program=name, version=version):
                     done = started(name, version, '--help')
                     self.assertNotIn('needs Python 3.10 or newer', done.stderr + done.stdout)
-                    if name == 'client.py' or (version == '0.0.0' and sys.platform != 'win32'):
+                    if name in GUARDED_MODULES:
+                        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '', ''))
+                    elif name == 'client.py' or (version == '0.0.0' and sys.platform != 'win32'):
                         # The others import fcntl, which Windows has not: there they end in that
                         # ImportError, as they did before, and not in the sentence.
                         self.assertEqual(done.returncode, 0, done.stderr)
@@ -379,8 +393,8 @@ class SourceTests(unittest.TestCase):
         for name in RUN_UNDER_3_6 + STARTED_UNDER_3_6:
             self.assertNotIn('needs Python 3.10 or newer', (ROOT/name).read_text(encoding='utf-8'), name)
         # A library module grows a __main__ block only if someone starts running it as a program;
-        # that file then needs the check (kittrial-5bb.222, review item the-listing-test-lost-a-guarantee).
-        for name in MODULES:
+        # that file then needs the check and the supported-interpreter CLI test.
+        for name in MODULES + GUARDED_MODULES:
             with self.subTest(module=name):
                 self.assertFalse(any(isinstance(node, ast.If) and '__main__' in ast.unparse(node.test)
                                      and '__name__' in ast.unparse(node.test)

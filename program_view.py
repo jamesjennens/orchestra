@@ -326,6 +326,8 @@ def interfaces_section(views, usage, complete, flags, offset):
                      'consumers': sorted(({'area': u['project'], 'minimum': u['minimum']}
                                           for u in found if u.get('role') == 'consumes'),
                                          key=lambda u: (u['area'], u['minimum']))})
+        if view.get('proposal_origin') is not None:
+            rows[-1]['proposal_origin'] = view['proposal_origin']
     page = rows[offset:offset + ROWS_MAX]
     following = offset + ROWS_MAX
     return {'state': 'ok', 'items': page, 'total': len(rows), 'next_offset': following if following < len(rows) else None,

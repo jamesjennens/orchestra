@@ -55,13 +55,16 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     if (buildListener) { try { buildListener(value, knownBuild); } catch { /* the page's banner is not the API's concern */ } }
   }
 
-  async function call(method, path, { body, params, key } = {}) {
+  async function call(method, path, { body, params, key, signal } = {}) {
     const headers = { Accept: 'application/json' };
     const mutating = method !== 'GET';
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (mutating && csrf) headers['X-CSRF-Token'] = csrf;
     if (mutating && key) headers['Idempotency-Key'] = key;
-    const response = await transport(method, path + query(params), headers, body === undefined ? undefined : JSON.stringify(body));
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const response = signal
+      ? await transport(method, path + query(params), headers, payload, signal)
+      : await transport(method, path + query(params), headers, payload);
     if (response) noteBuild(response.build);
     if (response.status === 204) return null;
     const data = response.data;
@@ -506,6 +509,11 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     project: (pid) => call('GET', `/v1/projects/${pid}`),
     ownerFacts: (pid, params) => call('GET', pid
       ? `/v1/projects/${encodeURIComponent(pid)}/owner-facts` : '/v1/me/owner', { params }),
+    ownerTodos: (params) => call('GET', '/v1/me/owner/todos', { params }),
+    changeOwnerTodo: (pid, id, action, body) => mutate('POST',
+      `/v1/projects/${encodeURIComponent(pid)}/owner-todos/${encodeURIComponent(id)}/${action}`, body),
+    seeOwnerReply: (pid, id) => mutate('POST',
+      `/v1/projects/${encodeURIComponent(pid)}/owner-replies/${encodeURIComponent(id)}/seen`, {}),
     lifecycle: readLifecycle,
     // The read-only merge check (kittrial-5bb.374). No key and no write.
     integrationCheck: (pid, tid, target) => call('GET',
@@ -574,7 +582,7 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     // Superuser only: the records this server will not serve, to confirm or archive.
     unconfirmedProjects: () => call('GET', '/v1/projects/unconfirmed'),
     confirmProject: (pid) => mutate('POST', `/v1/projects/${pid}/confirm`, {}),
-    members: (pid) => call('GET', `/v1/projects/${pid}/members`, { params: { limit: 100 } }),
+    members: (pid, options) => call('GET', `/v1/projects/${pid}/members`, options && options.signal ? { params: { limit: 100 }, signal: options.signal } : { params: { limit: 100 } }),
     setMember: (pid, uid, role) => mutate('PUT', `/v1/projects/${pid}/members/${uid}`, { role }),
     // The agents that work in a project, as its owner sees them, and the coordinator grant (kittrial-5bb.209).
     projectAgents: (pid) => call('GET', `/v1/projects/${pid}/agents`),
@@ -668,6 +676,11 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     archiveRoom: (pid, rid, reason) => mutate('POST', `/v1/projects/${encodeURIComponent(pid)}/rooms/${encodeURIComponent(rid)}/archive`, reason ? { reason } : {}),
     moderateRoomMessage: (pid, rid, sequence, reason) => mutate('POST', `/v1/projects/${encodeURIComponent(pid)}/rooms/${encodeURIComponent(rid)}/messages/${sequence}/moderate`, { reason }),
     exportRoom: (pid, rid, format) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/rooms/${encodeURIComponent(rid)}/export`, { params: { format } }),
+    interviews: (pid) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/interviews`),
+    interview: (pid, iid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/interviews/${encodeURIComponent(iid)}`, { params }),
+    createInterview: (pid, body) => mutate('POST', `/v1/projects/${encodeURIComponent(pid)}/interviews`, body),
+    interviewAction: (pid, iid, action, body) => mutate('POST',
+      `/v1/projects/${encodeURIComponent(pid)}/interviews/${encodeURIComponent(iid)}/${action}`, body),
     requirements: (pid) => call('GET', `/v1/projects/${pid}/requirements`),
     requirement: (pid, rid) => call('GET', `/v1/projects/${pid}/requirements/${rid}`),
     brd: (pid) => call('GET', `/v1/projects/${pid}/brd`),
@@ -738,16 +751,29 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
 }
 
 // Real transport: same-origin fetch; cookies are sent automatically and never read.
-export async function fetchTransport(method, path, headers, body) {
+export async function fetchTransport(method, path, headers, body, signal) {
   let response;
   try {
-    response = await fetch(path, { method, headers, body, credentials: 'same-origin', cache: 'no-store' });
+    const init = { method, headers, body, credentials: 'same-origin', cache: 'no-store' };
+    if (signal) init.signal = signal;
+    response = await fetch(path, init);
   } catch (error) {
+    if (error && error.name === 'AbortError') {
+      return { status: 0, data: { error: { code: 'timeout', message: 'The request timed out.' } } };
+    }
     // Network failure: the write may or may not have happened.
     return { status: 0, data: { error: { code: 'network', message: 'The server could not be reached. Your change may not have been saved; retry to check.' } } };
   }
   let data = null;
-  const text = await response.text();
+  let text = '';
+  try {
+    text = await response.text();
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      return { status: 0, data: { error: { code: 'timeout', message: 'The request timed out.' } } };
+    }
+    return { status: 0, data: { error: { code: 'network', message: 'The server could not be reached. Your change may not have been saved; retry to check.' } } };
+  }
   if (text) { try { data = JSON.parse(text); } catch { data = null; } }
   let build = null;
   try { build = response.headers.get('X-Orchestra-Build'); } catch { build = null; }

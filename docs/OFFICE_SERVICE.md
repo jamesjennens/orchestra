@@ -938,6 +938,9 @@ The same private office JSON accepts the browser session's two limits, and
 | --- | --- | --- | --- |
 | `session_idle_minutes` | `--session-idle-minutes` | whole minutes, 5 to 1440 (5 minutes to 24 hours) | 30 |
 | `session_absolute_hours` | `--session-absolute-hours` | whole hours, 1 to 168 (1 hour to 7 days) | 12 |
+| `public_origin` | `--public-origin` | HTTPS origin `https://host[:port]` (required before interview links can bind) | unset |
+| `interview_session_idle_minutes` | `--interview-session-idle-minutes` | whole minutes, 60 to 4320 (1 to 72 hours) | 1440 |
+| `interview_session_absolute_hours` | `--interview-session-absolute-hours` | whole hours, 24 to 336 (1 to 14 days; `>=` idle) | 168 |
 
 Omission of both keeps 30 minutes and 12 hours, exactly as before the setting existed. The
 absolute limit must not be shorter than the idle window, including when only one key is

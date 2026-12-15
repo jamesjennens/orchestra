@@ -10,6 +10,7 @@ import { historyPanel } from '../agentHistory.js';
 import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection } from '../agentsBulk.js';
 
 export const ATTENTION = {
+  'not-awake': ['Not awake', 'crit'],
   feedback: ['Has feedback to act on', 'warn'],
   // kittrial-5bb.237 (G2): the server distinguishes a FAILED work read (`error`)
   // from an INCOMPLETE one (`unknown`); neither is idle, so an agent whose work
@@ -24,7 +25,7 @@ export const ATTENTION = {
 
 // The server reports attention as { state, summary, counts }; the prototype's mock
 // uses a flat word. One card shape serves both.
-const SERVER_ATTENTION = { 'changes-requested': 'feedback', error: 'error', unknown: 'unknown', 'not-computed': 'unknown', blocked: 'blocked', 'waiting-review': 'waiting', 'waiting-integration': 'waiting', working: 'working', idle: 'idle' };
+const SERVER_ATTENTION = { 'not-awake': 'not-awake', 'changes-requested': 'feedback', error: 'error', unknown: 'unknown', 'not-computed': 'unknown', blocked: 'blocked', 'waiting-review': 'waiting', 'waiting-integration': 'waiting', working: 'working', idle: 'idle' };
 export function attentionOf(agent) {
   if (typeof agent.attention === 'string') return agent.attention;
   return SERVER_ATTENTION[agent.attention && agent.attention.state] || 'idle';
@@ -243,8 +244,10 @@ export const SCOPES = [['read', 'Read (every agent can read)'], ['tasks', 'Claim
 const scopeNames = (scopes) => (Array.isArray(scopes) && scopes.length ? scopes.join(', ') : 'nothing beyond reading');
 const sameScopes = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((s) => b.includes(s));
 const credentialsOf = (raw) => (Array.isArray(raw.credentials) ? raw.credentials.filter((c) => c && typeof c === 'object') : []);
-// An older service sends no `working`: then a credential that is not revoked counts.
-const works = (c) => (c.working === undefined ? !c.revoked : Boolean(c.working));
+// An older service sends no `working`: then a credential that is not revoked counts. A suspended one
+// (kittrial-5bb.607 r2) never works until an operator confirms it.
+const works = (c) => (c.suspended ? false : c.working === undefined ? !c.revoked : Boolean(c.working));
+const suspendedHeld = (c) => Boolean(c.suspended) && !c.revoked;
 // The working credentials that allow something else than the agent's scopes. With scopes unknown: every
 // working credential when they do not all allow the same.
 export function otherCredentials(raw) {
@@ -355,6 +358,11 @@ export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
       h('div', null, h('h3', null, agent.display_name), h('div', { class: 'small muted' }, agent.tool || 'Agent', agent.last_seen_at ? [' · last active ', time(agent.last_seen_at)] : ' · not connected yet'),
         h('div', { class: 'small muted', 'data-agent-owner': ownerId(raw) || '', 'data-agent-id': raw.id || agent.id || '' }, ownerLine(raw))),
       attentionChip(agent.attention)),
+    raw && raw.wake && raw.wake.wake_state === 'not-awake'
+      ? h('div', { class: 'banner crit', role: 'status' },
+          'Not awake: ', raw.wake.wake_reason || 'unknown',
+          raw.wake.not_awake_since ? [' (since ', time(raw.wake.not_awake_since), ')'] : '')
+      : null,
     next,
     rest.length ? h('ul', { class: 'agent-items' }, rest.map((i) => h('li', null,
       h('a', { href: ctx.href(`/p/${i.project_id}/t/${i.task_id}`) }, i.title), h('span', { class: 'small muted' }, ' — ', i.text)))) :
@@ -1142,14 +1150,15 @@ export async function list(ctx) {
     const details = h('details', { class: 'deliver', 'data-panel': 'agent-scopes', open: !known || other.length || credentialsOf(agent).filter(works).length > 1 ? true : null });
     const rows = credentialsOf(agent).slice().reverse().map((c) => {
       const working = works(c);
-      const row = h('li', { class: 'copy-row', 'data-credential': c.id, 'data-working': String(working), 'data-differs': String(other.includes(c)) },
+      const row = h('li', { class: 'copy-row', 'data-credential': c.id, 'data-working': String(working), 'data-differs': String(other.includes(c)),
+        'data-suspended': suspendedHeld(c) ? 'true' : null },
         h('span', null, c.label || c.id, ' ', h('span', { class: 'small muted' }, 'issued ', time(c.created_at), ' · allows ', scopeNames(c.scopes))),
         working ? (other.includes(c) ? h('span', { class: 'chip warn' }, known ? 'Allows something else' : 'Differs') : h('span', { class: 'chip ok' }, 'Works')) :
-          h('span', { class: 'chip plain' }, c.revoked ? 'Revoked' : 'Expired'));
+          h('span', { class: 'chip ' + (suspendedHeld(c) ? 'warn' : 'plain') }, c.revoked ? 'Revoked' : suspendedHeld(c) ? 'Suspended: an operator confirms it' : 'Expired'));
       row.append(expiryLine(c));
       if (working && agent.enabled !== false) row.append(extensionButton(
         agent, c, () => ctx.api.extendAgentCredential(agent.id, c.id), load));
-      if (working && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
+      if ((working || suspendedHeld(c)) && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
         if (!(await confirmDialog({ title: 'Revoke this credential?', body: 'Anything still using its secret stops working immediately.', confirmLabel: 'Revoke', danger: true }))) return;
         try { await act(event.currentTarget, () => ctx.api.revokeAgentCredential(agent.id, c.id), { success: 'Credential revoked' }); } catch { return; }
         load();

@@ -355,6 +355,25 @@ def _wire(project,actor,args,action,path,document=None):
         # Find accepts literal arguments only. Unsupported file flags must reach
         # its closed parser without opening a local file in this standalone client.
         converted, attachments = list(args), {}
+    elif action == 'lookup':
+        # Transport --stdin locally as a bounded attachment so query text never enters argv.
+        stdin_text = None
+        cleaned = []
+        for token in args:
+            if token == '--stdin':
+                if stdin_text is not None:
+                    raise ValueError('Specify --stdin at most once')
+                raw_in = sys.stdin.read(65537)
+                if len(raw_in.encode('utf-8')) > 65536:
+                    raise ValueError('Lookup query exceeds 64 KiB')
+                stdin_text = raw_in
+            else:
+                cleaned.append(token)
+        converted, attachments = _attachments(cleaned)
+        if stdin_text is not None:
+            key = str(len(attachments))
+            attachments[key] = {'flag': '--file', 'text': stdin_text}
+            converted.extend(['--file', '@attachment:' + key])
     else:
         converted,attachments = _attachments(args)
     if document is not None:
@@ -548,8 +567,8 @@ class _InlineWait:
                           'guidance_version', 'wait_newer_activity_marker')
     COORDINATOR_TRIGGERS = ('awaiting-review', 'awaiting-integration',
                             'checkpoint-to-coordinator', 'lane-quiet', 'empty-wake', 'needs-investigation',
-                            'timer-due')
-    OPTIONAL_TRIGGERS = ('empty-wake', 'needs-investigation', 'timer-due')
+                            'timer-due', 'agent-not-awake')
+    OPTIONAL_TRIGGERS = ('empty-wake', 'needs-investigation', 'timer-due', 'agent-not-awake')
     #: kittrial-5bb.509: a pending not_before caps the sleep at the time remaining plus
     #: TIMER_WAKE_EPSILON, so the wait re-reads at the due instant; a re-poll while the
     #: reader's clock has not caught up runs no faster than TIMER_REPOLL_SECONDS.
@@ -1033,6 +1052,19 @@ class _InlineWait:
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
     @staticmethod
+    def _not_awake_row(lane):
+        return {'lane': _InlineWait._scalar(lane.get('lane')), 'actor': _InlineWait._scalar(lane.get('actor')),
+                'reason': _InlineWait._scalar(lane.get('wake_reason')),
+                'since': _InlineWait._scalar(lane.get('not_awake_since'))}
+
+    @staticmethod
+    def _not_awake_fingerprinted(row):
+        out = {name: row.get(name) for name in ('lane', 'actor', 'reason')}
+        if 'project' in row:
+            out['project'] = row.get('project')
+        return out
+
+    @staticmethod
     def _fault_fingerprinted(row):
         return {name: row.get(name) for name in ('lane', 'actor', 'task', 'raised_on', 'record', 'since')}
 
@@ -1077,12 +1109,15 @@ class _InlineWait:
             count = lane.get('empty_wakes_24h')
             if isinstance(count, int) and count >= _InlineWait.EMPTY_WAKE_TRIGGER:
                 triggers['empty-wake'].append(_InlineWait._empty_wake_row(lane))
+            if lane.get('agent_not_awake') is True:
+                triggers['agent-not-awake'].append(_InlineWait._not_awake_row(lane))
         grouped = {name: _InlineWait._sorted_rows(rows) for name, rows in triggers.items()}
         flat = [dict(row, trigger=name) for name in _InlineWait.COORDINATOR_TRIGGERS
                 for row in grouped[name]]
         fingerprinted = {name: _InlineWait._sorted_rows(
             [_InlineWait._fault_fingerprinted(row) if name == 'needs-investigation'
-             else _InlineWait._fingerprinted(row) for row in rows])
+             else (_InlineWait._not_awake_fingerprinted(row) if name == 'agent-not-awake'
+                   else _InlineWait._fingerprinted(row)) for row in rows])
             for name, rows in triggers.items() if rows or name not in _InlineWait.OPTIONAL_TRIGGERS}
         return {'schema': _InlineWait.WAIT_SCHEMA, 'form': 'coordinator', 'triggers': grouped,
                 'items': flat, 'fingerprint': _InlineWait.digest(fingerprinted)}
@@ -1876,6 +1911,9 @@ CONTRIBUTOR_COMMANDS = (
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
      'bounded, permission-first topic search in this project'),
+    ('scores ...', 'per-lane and per-model agent scores, or record/void a claim check (--days, --lane, --model, --limit, --offset, --json)'),
+    ('lookup [--file FILE | --stdin | --q TEXT | --id ID] [--kind KIND] [--limit N] [--cursor TOKEN] [--json]',
+     'search project decisions, requirements and available owner facts before asking a person'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -1934,7 +1972,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'wait','waiting','find','scores','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 
@@ -1985,7 +2023,8 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
                  '--recent', '--last', '--kind', '--role', '--silent-hours', '--silent-limit', '--silent-offset', '--days',
-                 '--until', '--reason', '--episode', '--request-id'}
+                 '--stale-offset', '--max-age',
+                 '--until', '--reason', '--episode', '--request-id', '--lane', '--model'}
 
 
 def help_requested(args):
@@ -2014,7 +2053,8 @@ _COMMAND_HELP_USAGE = {
                   'checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | '
                   'checkpoint TASK --directions [--offset N] [--limit N]',
     'docs': 'docs [NAME] [--json] | docs --status [--json]',
-    'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+    'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--stale-offset N] [--max-age N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+    'scores': 'scores [--days N|all] [--lane ACTOR] [--model MODEL] [--limit N] [--offset N] [--json] | scores assess TASK --file payload.json | scores void TASK --file payload.json',
     'standards': 'standards show [--version N] [--effective] [--json] | standards history [--json] | '
                  'standards lint [--json] | standards draft-propose --file FILE [--reason TEXT] [--json] | '
                  'standards draft-list [--status pending|accepted|rejected] [--json] | '
@@ -2324,6 +2364,13 @@ def main():
     # refusal is what this replaces. No command at all answers the same way.
     if not args or args[:1]==['help']:
         print(contributor_help_text())
+        return 0
+    if args[:2] == ['coordinator', 'owner-todos'] and help_requested(args[2:]):
+        sys.stdout.write('usage: coordinator owner-todos add|inbox|seen|wait [options]\n'
+                         'add: --file LOCAL-JSON --request-id ID\n'
+                         'seen: name one or-ID\n'
+                         'wait: --since FINGERPRINT --timeout 0..50\n'
+                         'Requires a confined project key with owner-todos enrollment.\n')
         return 0
     if args[:2]==['coordinator','owner-facts'] and help_requested(args[2:]):
         sys.stdout.write('usage: coordinator owner-facts list [--subject-id ID] [--status current|history]\n'

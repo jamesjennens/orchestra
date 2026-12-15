@@ -47,8 +47,10 @@ It holds no lock, transaction or backend connection between passes, so writers a
 waiting. Each pass judges the credential and the grant afresh: a revoked credential or a lost
 grant ends the wait with that refusal and nothing further is read. A client that hangs up ends
 the loop at once (the socket is watched while it sleeps). At most 20 waits are held per service
-and one per credential; beyond either the route answers at once with today's read and
-`wait: {blocked: false, reason: busy}`, and the caller waits itself and calls again. Each held
+and one per credential, shared with the worker hold below; beyond either the route answers at
+once, after checking the caller's authority afresh, with status 200, a `Retry-After: 5` header and
+`wait: {blocked: false, reason: busy}`. That reply carries no task or comment data and echoes the
+caller's `since` as its fingerprint (kittrial-5bb.207, D3). The caller waits itself and calls again. Each held
 wait occupies one of the service's 200 connection slots and one request thread, so 20 waiters
 leave 180 slots for everything else.
 
@@ -81,6 +83,93 @@ To read a pointed-at comment use
 `/history` is oldest first, a long comment is several entries and a page holds at most 75
 entries, so reading only its first page misses new comments on a busy task.
 
+### Worker hold (kittrial-5bb.207)
+
+The worker form, `GET /v1/agents/me/wait`, can hold too. Send `timeout=SECONDS` (whole seconds, 0..25) and
+`since=FINGERPRINT` from an earlier answer. The request is then held until the caller's own move changes,
+and answered with `changed: true` at the first pass that sees it. At the bound it answers
+`changed: false` with the caller's fingerprint.
+
+When it does not hold:
+- With no `timeout`, with `timeout=0`, or without a usable `since`, the answer is exactly today's: it
+  never sleeps and the body is unchanged. An unusable `since` is still ignored, as before.
+- A malformed `timeout` (not whole seconds, above 25, with a leading zero, or given twice) is a 400.
+- An agent with no eligible project (no readable, unarchived project) gets the same ordinary empty answer at
+  once: no hold, no wait place. A hold whose last eligible project goes answers that way at its next pass.
+
+A held answer carries `wait`: `blocked`, `timed_out`, `seconds`, `deadline_kind: "soft"`,
+`scan_floor_seconds` and `read_budget_seconds`.
+
+Timing:
+- The deadline is SOFT. A pass that has begun finishes, so a reply can come after the timeout;
+  `wait.seconds` says how long it really held.
+- Passes START at least 5 seconds apart, or four times the cost of the slowest pass when that is longer,
+  counted from the previous pass's start. When the deadline leaves no room for another pass, the hold
+  answers without one. With the 5 second floor a hold of 5 seconds or less makes one pass. The clock is
+  read again after each sleep and after each renewed authority decision; either can end the hold
+  without another pass.
+- Each pass has a 30 second read budget, checked before every read, before each project's empty-wake log
+  lookup, immediately before its write (after the rows it writes are prepared), and again before the pass
+  is accepted. A canonical (endpoint) read started inside it is given only the time that is left, and its
+  process group is stopped when that runs out. A read inside the service process is not interrupted, so a
+  pass can overrun its budget by that one read.
+- These end the hold with `503 unavailable` and `Retry-After: 5`, carrying no task data and never an
+  "unchanged" answer: a pass past its budget, a read that could not finish, a failed or unreadable
+  guidance read, an owner-filtered read (below) that was itself cut short, and a project read past the
+  bounded snapshot that the owner-filtered read cannot settle. In a project where the agent holds the
+  coordinator grant, an incomplete snapshot is never settled: a plan answer it owes on a task it does not
+  hold is not in the owner-filtered read. Elsewhere an incomplete snapshot answers only an established
+  change, judged with notes and owner replies included; a row the snapshot shows the agent holding that
+  the owner-filtered read leaves out is a disagreement the two reads cannot settle, also a 503. Read
+  `/v1/agents/me/next`, or poll without `timeout`, instead.
+- A reply rebuilt at the final check (below) reads inside a wait place again, and all its rebuilds share
+  ONE further 30 second read budget. The reads of a reply are therefore bounded by the timeout plus two
+  read budgets (25 + 30 + 30 seconds), plus the one read in the service process that each budget can
+  overrun.
+- That bound does NOT cover the service's own authority decisions: the final check's decision, and each
+  renewed one, take local time (the state lock, the credential and membership checks) outside every read
+  budget, and nothing bounds it. A busy or slow service can answer later than 85 seconds.
+- Give the client's own transport timeout a margin over the read bound. 90 seconds is guidance, enough
+  when the canonical endpoint serves the reads and the authority decisions are quick; it is not a
+  guarantee. A client that times out simply retries; the wait is a read and nothing is lost.
+
+Coverage:
+- The hold wakes a NAMED reviewer (a review requested of this agent on a task someone else holds), and an
+  own move past the bounded snapshot. Both come from one owner-filtered `work --owner` read per project,
+  made only when the snapshot leaves one of them open: an incomplete snapshot, or a delivery awaiting
+  review that someone else holds. A plain poll without `timeout` is unchanged and makes no such read.
+- If the caller's authority changes but stays valid before the reply leaves, a held answer is rebuilt as
+  one pass of the same hold, inside a wait place (a busy one is the hold's ordinary 503) and with its
+  coverage rules, so an incomplete rebuilt read is a 503 too. That includes the ordinary empty answer of a hold that had no eligible project:
+  if the new authority has one, the reply is one held pass with a `wait` block. A refusal, a busy answer or a malformed request is not rebuilt: it keeps its
+  status and `Retry-After`.
+
+Authority:
+- Each pass decides the caller's authority afresh, in one read-only phase. A revoked credential, or a
+  disabled agent or user, ends the hold with the ordinary refusal and no task data. A membership or
+  archive change narrows the projects read at the next pass.
+- Before the reply leaves it is checked once more, as on every wait.
+- Owner replies are answered only for the projects whose notes the wait reads: those that phase decided
+  the caller coordinates (the coordinate right and its own owner or coordinator role), the first 50
+  sorted. That is the set the last check compares, so a role lost before the reply leaves rebuilds it
+  without that project's replies. Replies of a project past the 50 stay readable at `/v1/me/notes`; the
+  wait does not carry them, as it does not carry that project's notes. The set bounds the reply read
+  itself, before its 50-reply limit, so newer replies elsewhere never push an in-scope one out; with no
+  such project the wait reads no replies.
+
+Capacity:
+- Admission is taken after the entry authority check and before any project is read. It is shared with
+  the coordinator hold: one held wait per credential, and at most 20 per service (or half the
+  connection limit, if that is smaller), with half the per-address limit per client address.
+- A hold beyond those limits is `503 busy` with `Retry-After: 5` and no task data. A poll without
+  `timeout` is never refused for capacity.
+- Nothing is held while the hold sleeps (no lock, transaction, backend connection or lease) except its
+  admission slot and its connection. The slot is released on every exit: an answer, a refusal, a hang-up,
+  or an error.
+
+This is a read. It does not log the agent in, acknowledge work or claim anything. The use it records is
+the same deferred use stamp every wait records.
+
 ### Nudging a stalled lane (kittrial-5bb.413, .415, .513)
 
 When an interactive lane stops at its prompt outside `wait`, a project coordinator (`coordinate` in that
@@ -97,6 +186,64 @@ scope `nudges` only) polls `GET /v1/me/nudges`, sends heartbeats to `POST /v1/me
 `POST /v1/me/nudges/ID/claim` and reports the closed outcome once with `POST /v1/me/nudges/ID/outcome`. See
 [docs/design/LANE_NUDGE_DESIGN.md](design/LANE_NUDGE_DESIGN.md), [docs/LANE_BOARD_DESIGN.md](LANE_BOARD_DESIGN.md)
 section 12, [docs/NUDGE_CARRIER.md](NUDGE_CARRIER.md) and [tools/nudge/README.md](../tools/nudge/README.md).
+
+## Fenced credentials (kittrial-5bb.607)
+
+An older kit gives every credential but the nudge carrier's the baseline read, and grants nothing and
+refuses nothing for a scope it does not know (`credential_capabilities`, `http_authority.py:837-855` at
+`b1f2356c`). A credential made for a narrow purpose would therefore read every project of its agent after
+a rollback. So a credential whose scope is **fenced** is kept where an older kit cannot find it.
+
+- **The fenced scopes:** `rooms`, which grants `rooms.post` only (`http_authority.FENCED_SCOPES`). Rooms
+  slice 3 adds its own capabilities to the same scope, and its review checks that none of them reads tasks,
+  boards or comments. kittrial-5bb.591's interviewer credential is meant to join the set.
+- **On disk:** in `fenced_credentials` and `fenced_credential_tokens`, never in `credentials` /
+  `credential_tokens`. The schema version does not change. An older kit loads the file, keeps the two keys
+  as they are, and its one credential lookup finds nothing, so every request with a fenced token is
+  **401 "Authentication required"** there and reads nothing. In memory this kit merges the two sets, so
+  the agent pages, revocation, renewal, expiry and the audit treat a fenced credential like any other.
+- **The rules:**
+  - a fenced scope is **never combined** with another (`422`);
+  - it belongs to an **agent credential only**; a project worker credential is refused it (`422`);
+  - it holds **no baseline read and no grant**: only its scope's capabilities, bounded by the issuer's role;
+  - the dispatcher refuses it on **every route but `FENCED_ROUTES`** (the two room post routes), before the
+    route runs, so a route added later is closed to it by default;
+  - revocation, expiry, a disabled agent and the issuer's membership are checked live, as for any
+    credential.
+- **After another kit wrote the state.** While the state holds fenced credentials, this kit keeps a record
+  beside the file, `<state>.writer.json` (mode 0600, schema 2). It names what this kit last wrote, as the file's
+  sha256 AND its identity on disk: device, inode, size and mtime (`os.fstat` of the open file, as a load checks
+  it). Before each replace it names the file it trusted and the new one; after the replace, the new one
+  alone. A state file it does not name was written or restored by another kit: every kit writer replaces the
+  file, so even an older kit's restore of byte-equal content has a new inode and mtime. This kit then
+  **suspends every fenced credential** and saves that at once, with one `credential.suspend` audit event: each
+  answers `401` "This credential is suspended …" until an operator, with the service stopped, runs
+  `admin.py fenced-credentials confirm` (they work again) or `admin.py fenced-credentials revoke`. A suspended
+  credential stays on the agent's page as **Suspended**, is not extended (`409`) and is never pruned until then.
+  The same happens when the record is missing, damaged or of r1's schema 1. That is the fail-closed side: every
+  roll-forward after a rollback needs this one decision.
+- **What the record cannot tell, and what it fails closed on:**
+  - It is not keyed: it stops an unaware older kit, not a person who can already write the state file.
+  - `mv` of the state file and its record within one filesystem keeps the identity, so a moved office is
+    trusted (the bytes and the file are this kit's).
+  - Every hand copy makes a new file, so it suspends: `install -m 0600 <RESTORED_STATE> …/http-state.json`
+    (the hand restore in section 8, "Backup, restore and rollback"), and `cp -a` / `rsync -a` of the office or its
+    backups to a new disk (docs/OPERATIONS.md, "Copy a completed, quiescent backup pair off-machine"), even
+    though those keep the mtime. Confirm or revoke after each.
+  - Where the filesystem reports inode 0 for every file, the identity is device, size and mtime. There a copy
+    that keeps the mtime onto the same device is trusted when the mtime is coarse enough to match.
+- **Restores:** `restore-new --restore-http-state --credentials revoke` revokes fenced credentials too, and
+  refuses, before anything is written, a fenced partition the load would refuse (not a map of id to record; an
+  id or a token on both sides; a token that names no record on its side) and one that breaks its rules (a
+  fenced scope among the ordinary credentials, an ordinary one among the fenced, a fenced credential of no
+  agent). This kit's own restore writes the record for the file it restores, so it is not taken for another
+  kit's, and `--credentials keep` counts the fenced credentials on their own line.
+- **Rehearsal:** `tools/fenced_rollback_rehearsal.py --scratch /ABSOLUTE/NEW_EMPTY_FOLDER` issues a rooms-only
+  credential, has the older kit (b1f2356c by default) answer 401 for it and write the state, and shows the
+  suspension and the confirmation. Both kits run from `git archive` copies under the scratch folder (this one
+  from `HEAD`), each step as `python -I -B` with its secrets in a 0600 job file it deletes, on 127.0.0.1 only.
+  It refuses a relative or symlinked folder, one inside the checkout or not empty, and an `--older` that is
+  not a full commit id.
 
 ## Guidance and onboarding disclosure
 
@@ -2147,7 +2294,75 @@ previous page did not return, at any page size).
   `recent=N`, or the oldest for `limit=N`) and never skips ahead. The cursor stores a
   compact binding digest and packs the canonical history token without repeating route
   identifiers, staying well under the 512-character `MAX_CURSOR` limit even for the
-  longest valid project and task IDs (kittrial-5bb.368).
+  longest valid project and task IDs (kittrial-5bb.368). History cursors (`next_cursor`)
+  are **opaque** tokens whose encoding may change between releases and that are
+  invalidated by visibility rule-generation changes: an older cursor receives HTTP 409
+  (`History snapshot unavailable/expired; restart history without a cursor`) and the
+  caller must restart the read without a cursor.
+- **Newest first with `limit` (`order=oldest|newest`, kittrial-5bb.529):** `order=newest&limit=N`
+  (or `order=oldest&limit=N`) selects direction while keeping `limit` (1..100). `order` accepts
+  only `oldest` or `newest` (no `asc`/`desc` aliases) and cannot be combined with `recent`.
+  For comments-only newest-first reads (there is no `GET /comments` route), use
+  `GET /v1/projects/{id}/tasks/{task}/history?kind=comment&order=newest&limit=N`.
+- **Inclusive lower time bound (`since=`, kittrial-5bb.529):** `since=<ISO-8601 timestamp with offset>`
+  (such as `2026-02-01T10:00:00Z` or `2026-02-01T12:00:00+02:00`) filters entries inclusively before
+  `total` and page selection, reusing the canonical timezone normalization and tie-break.
+- **Whole unfragmented entries (`whole=true`, kittrial-5bb.529):** returns whole logical entries
+  (no chunks; `continued: false`) bounded at `MAX_ATTACHMENT_BYTES` (64 KiB UTF-8) per entry and
+  1 MiB of encoded JSON per page, with a continuation cursor at the next whole entry or HTTP 413
+  (`payload_too_large`, including a skip `next_cursor` in `error.detail` when later entries exist)
+  for an over-limit legacy entry. Each whole item carries canonical `body`, `body_bytes` (UTF-8 byte
+  length), `body_total_chars`, and lowercase `body_sha256` over the exact returned UTF-8 bytes.
+  `text` is carried alongside `body` as a compatibility alias on `whole=true` `/history` items and
+  on `/history/entry`, and is removed no earlier than 0.2.0.
+  Default `/history` responses remain byte-identical in items, totals, `activity_cursor`,
+  and checkpoint fields (only the opaque `next_cursor` value in a paginated default
+  response may change between releases or across rule-generation changes); `/brief`,
+  `/wait`, `GET /tasks/{id}`, and `POST /comments` payloads remain unchanged.
+- **Fetch one entry by id (`GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID`,
+  kittrial-5bb.529):** returns one whole entry using the exact `entry_id` exposed by `/history`,
+  sharing `/history`'s authorization gate (`CAP_READ`), record-anchor refusal, reserved-comment
+  exclusion, and canonical snapshot (404 when absent or hidden, 413 if over `MAX_ATTACHMENT_BYTES`).
+  Note: `/wait` activity markers (`wait_newer_activity_marker`, `newer_activity_marker`) are opaque
+  change-detection tokens, **not** history entry IDs (their prefixes are not guaranteed to match
+  `/history` IDs after an in-process event trim); always pass an `entry_id` from `/history` to
+  `/history/entry`.
+- **In-memory backend (`--backend inprocess`) default vs opt-in differences:** default `/history`
+  (without `order`, `since`, or `whole`) keeps the released raw-event shape (`detail`, `action`,
+  `time`, no `entry_id`, `next_cursor: null` with `truncated: true` past page 1). Opt-in reads
+  (`order=`, `since=`, or `whole=`, including explicit `whole=false`) apply logical visibility,
+  normalize order/filtering and support signed snapshot-bound `next_cursor` pagination;
+  `whole=true` and `/history/entry` return canonicalized entries with `entry_id`, `body`, `text`,
+  `body_bytes`, and `body_sha256`.
+- **Entry IDs on opt-in reads and `/history/entry` (kittrial-5bb.529 r7):**
+  - On the **in-memory backend (`--backend inprocess`)**, every `entry_id` an opt-in `/history`
+    read emits names exactly one entry of the task and never changes owner across a 5000-event trim
+    or store reload. Every stored explicit `event['entry_id']` is emitted as
+    `<prefix>~sha:<sha256 of the exact raw ID>~e<seq>` (where `<seq>` is the event's persisted global
+    sequence number `events_trimmed + idx0`); derived `<task>-c<cid>` and `<task>-e<seq>` IDs stay
+    verbatim when non-empty, strip-stable, `<= 512` chars, NUL-free, `~sha:`-free, and valid UTF-8,
+    and otherwise take `<prefix>~sha:<sha256>`. Comment events that carry no text are paired with
+    their comments in the order both were written **before any trim**, so a comment does not leave an
+    opt-in read because another comment shares its second; only the event of a reserved comment is
+    left out.
+  - On the **canonical backend**, default `/history`, `/brief`, and `/wait` keep N3 short-ID
+    compatibility (bounding only comment IDs longer than 512 characters), while opt-in reads using
+    `order=`, `since=`, or `whole=true` and `/history/entry` normalize every entry ID into the
+    disjoint `<prefix>~sha:<sha256>` range when padded, holding NUL, holding `~sha:`, holding a lone
+    surrogate (short or overlong), or longer than 512 characters. Known limit (follow-up): explicit
+    `whole=false` alone (with no `order` or `since`) stays on the default endpoint path so no new
+    protocol flag is added; its listed canonical IDs keep the N3 default spelling and `/history/entry`
+    fails closed (`404`/`400`) on odd spellings rather than returning a different entry.
+  - On **both backends**, `/history/entry` matches `entry_id` without stripping whitespace (blank or
+    NUL input answers `400`; a trailing-space spelling such as `<task>-c7 ` answers `404`, never
+    comment `7`). Pass an `entry_id` to `/history/entry` exactly as `/history` listed it.
+- **Old-server detection (kittrial-5bb.529):** unknown query keys on `/history` remain ignored for
+  compatibility with released clients. When any new selector (`order`, `since`, or `whole`) is
+  passed, a supporting server includes `history_capabilities: ["order", "since", "whole", "entry"]`
+  plus echoed mode fields (`order`, `since`/`since_inclusive`, `whole`) in the JSON response;
+  `http_client.Client.history` refuses an unconfirmed 200 from an older server. Against an older
+  canonical endpoint that does not recognize the new history flags, the HTTP service answers 501
+  (`not_implemented`).
 - **Every answer** says `order` (`oldest-first` or `newest-first`; `null` for the
   `latest_checkpoint=true` read, which has no entries) and `truncated`.
   `truncated` is true, with one sentence in `truncated_note`, when entries exist that the
@@ -3521,6 +3736,10 @@ sudo systemctl start orchestra-http
 curl -fsS http://127.0.0.1:8443/healthz          # {"service":"orchestra-office","version":"...","build_id":"...","status":"ok"}
 ```
 
+A state put back this way is a new file, so when it holds fenced credentials (kittrial-5bb.607) the service
+suspends them at its next start: with the service stopped again, run `admin.py fenced-credentials confirm`
+or `revoke` (section "Fenced credentials" above).
+
 `restore-new` validates the operation-store snapshot first (read-only open,
 `PRAGMA quick_check`, the `operations` and `meta` tables) and refuses a corrupt
 snapshot before it creates the destination project, runs the Dolt restore or writes
@@ -3946,13 +4165,17 @@ line separately and unconfined.
   under a `<agent>/<label>` sub-label resolve to the owning `<agent>` record and count
   together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. For a
   claim or self-assignment of a task already assigned to the agent or its sub-label,
-  the stored assignment establishes that the request adds no held task. The gate
-  passes without reading the held set, and the tracker still decides whether the
-  operation is valid. For a new claim, a failed held read refuses it. If any
-  project's held read reports an incomplete result, one unknown row is added to
-  the active and total counts. Delivered work (awaiting review or beyond) stays
-  outside the count. A person's own session actor is exempt from the limit.
-  The per-agent gate applies only to HTTP claims and agent self-assignments. Host
+  a fresh read under the per-agent lock establishes the current assignment. The
+  lock also covers the holder's own release, owner claim releases
+  (`POST /v1/agents/{id}/release-claims`), and assignment writes for the expected
+  losing holder (including when a coordinator self-assigns a task held by another
+  agent). The limit check passes without reading the held set
+  for an already-held task, and the tracker still decides whether the operation
+  is valid. For a new claim, a failed held read refuses it.
+  If any project's held read reports an incomplete result, one unknown row is
+  added to the active and total counts. Delivered work (awaiting review or beyond)
+  stays outside the count. A person's own session actor is exempt from the limit.
+  The limit check applies only to HTTP claims and agent self-assignments. Host
   and principal-bound SSH starts use the native bd update
   ([`bd_dispatch`](../endpoint.py#L3707-L3708)).
   The SSH wrapper prepares the endpoint launch with project and principal bindings
@@ -3965,29 +4188,31 @@ line separately and unconfined.
   without bound by writing blocker checkpoints on its own claims. A held task the agent
   releases (`POST /v1/projects/{id}/tasks/{task}/release`, kittrial-5bb.301, including a
   claim held under one of its `<agent>/<label>` sub-labels) stops counting at once, which
-  is the other half of the refusal's "Deliver or release one". A PERSON assigning a
-  task to an agent at its limit is still allowed
-  (`POST /v1/projects/{id}/tasks/{task}/assign`): that is the owner's explicit choice,
-  not the agent taking work. An AGENT assigning a task to itself (or to one of its
-  `<agent>/<label>` sub-labels) through that same route is a claim and takes the limit
-  and hard cap, because that IS the agent taking work.
+  is the other half of the refusal's "Deliver or release one". When an authorized
+  person or coordinator agent assigns work to another agent
+  (`POST /v1/projects/{id}/tasks/{task}/assign`), the receiving agent's claim limit
+  and hard cap do not apply. Both limits apply when an agent uses that route to
+  assign a task to its own actor or `<agent>/<label>` sub-label.
   `GET /v1/agents/me/next` reports the limit, `hard_cap`, how many it holds (`held` and
   `blocked`), how many are left (`available`, bounded by both `claim_limit` and the
   `claim_limit + 3` hard cap) and `raise_by` (who may raise it: the owner's account or a
-  superuser on the My agents page), from the same one counted-held rule the gate applies,
-  so the answer cannot disagree with the claim route. `GET /v1/agents/me` is a polled
+  superuser on the My agents page). It uses the same rules for counting known held
+  rows. The view reports zero available when the read is incomplete. The claim
+  calculation above can still allow a new claim on a returned partial snapshot.
+  `GET /v1/agents/me` is a polled
   whoami and stays cheap (kittrial-5bb.303): it answers from the agent record only
   (identity, `claim_limit`, `raise_by`, the calling credential's expiry) and makes no work
   read, so `held`, `blocked` and `available` are read from `/v1/agents/me/next`; each
-  agent record carries the limit. The
-  held set is read from the same bounded `work`
-  snapshot attention already reads, across every project the agent is granted, and it
-  fails closed: a held
-  set that cannot be read refuses the claim rather than reading as "no limit". A
+  agent record carries the limit. The held set comes from the same bounded
+  `work` snapshot attention reads across every project granted to the agent. A
   per-agent lock (`Service.claim_gate(agent_id)`, keyed by the agent id) spans the
-  held-set read and the claim write so concurrent claims by the same agent serialize
-  while claims by different agents do not wait for each other; one service process is the
-  supported setup. This is
+  current target read, held-set read and write for claims and agent self-assignments.
+  The same lock covers the holder read and write for self-release, each task release
+  write in `POST /v1/agents/{id}/release-claims`, and assignment writes for the
+  expected losing holder (when a coordinator self-assigns a task held by another
+  agent, both locks are acquired in sorted normalized key order). Operations for
+  unrelated agents can proceed independently.
+  The supported setup is one service process. This is
   the service's own gate, so it covers the web page, the client and any other client of
   the route; a `bd update --claim` run by hand on the host, outside this service, is not
   gated by it.
@@ -4438,6 +4663,9 @@ takes the two settings `office_service.py` forwards as those flags:
 | --- | --- | --- | --- | --- |
 | idle window | `--session-idle-minutes MINUTES` | `"session_idle_minutes": N` | 5 to 1440 whole minutes (5 minutes to 24 hours) | 30 |
 | absolute limit | `--session-absolute-hours HOURS` | `"session_absolute_hours": N` | 1 to 168 whole hours (1 hour to 7 days) | 12 |
+| interview public origin | `--public-origin ORIGIN` | `"public_origin": "https://host[:port]"` | HTTPS origin only, no path/query/fragment (required with HTTPS before interview links can bind) | unset |
+| interview guest idle window | `--interview-session-idle-minutes MINUTES` | `"interview_session_idle_minutes": N` | 60 to 4320 whole minutes (1 to 72 hours) | 1440 |
+| interview guest absolute limit | `--interview-session-absolute-hours HOURS` | `"interview_session_absolute_hours": N` | 24 to 336 whole hours (1 to 14 days; `>=` idle) | 168 |
 
 The absolute limit must not be shorter than the idle window. A value outside its bounds, a
 value that is not a whole number, and an absolute limit shorter than the idle window are
@@ -5509,6 +5737,12 @@ record body's revision/hash/F3 conventions. See CLI_CONTRACT's **Program interfa
 register** for the closed fields, lifecycle distinction and pinned `iface:` syntax.
 The defining area's coordinator proposes with program proposal standing; the
 program coordinator accepts, with an interfaces-scoped owner delegation for agents.
+For the [JJBP staging draft route](OPERATIONS.md#jjbp-staging-interface-drafts),
+GET detail adds a verified `proposal_origin` for the reviewed draft. The PM
+uses the same pinned accept request. Acceptance of a draft from this route
+requires the staging route to be enabled, completed host-private provenance,
+and an independent accepting party even when the installation's general
+independence rule is off. Draft detail remains readable when staging is off.
 No link adds membership or read permission. A complete readable, consumer-free view
 is required to accept a state-only retirement; no override is implemented. Schemas
 are pointers/digests, never automatically fetched, and compatibility reads unverified.

@@ -6,8 +6,9 @@ Unproved contexts stay compatibility-unverified. Reads never fetch schemas or UR
 import contextvars
 import json
 import re
+import stat
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -37,10 +38,15 @@ MAX_INTERFACES = 32
 PAGE_MAX = 50
 AREA_MAX = 50
 _CONTEXT = contextvars.ContextVar('interface_context', default=None)
+_RECONCILE_EXCLUDED_IDS = contextvars.ContextVar('interface_reconcile_excluded_ids', default=None)
 
 
 class Refusal(ValueError):
     status = 409
+
+
+class DraftRefusal(Refusal):
+    status = 403
 
 
 @contextmanager
@@ -270,6 +276,45 @@ def acceptance_rules(record, acceptance, run):
     ctx.accept(record)
 
 
+def _receipt_metadata(prior):
+    extra = {}
+    if isinstance(prior, dict):
+        for key in ('staging_provenance_verified', 'staging_accept_route', 'staging_escape_audit',
+                    'staging_audit_repaired_by', 'staging_audit_excluded_comment_ids'):
+            if key in prior:
+                extra[key] = prior[key]
+        if ('staging_audit_repaired_by' not in extra
+                and isinstance(prior.get('staging_escape_audit'), dict)
+                and isinstance(prior.get('reconciliation'), dict)):
+            rec_actor = prior['reconciliation'].get('actor')
+            if isinstance(rec_actor, str) and rec_actor:
+                extra['staging_audit_repaired_by'] = rec_actor
+    ctx = _CONTEXT.get()
+    if ctx is not None:
+        if ctx.staging_provenance_verified:
+            extra['staging_provenance_verified'] = True
+        if ctx.staging_accept_route is not None and 'staging_accept_route' not in extra:
+            extra['staging_accept_route'] = ctx.staging_accept_route
+        if ctx.staging_escape_audit is not None and 'staging_escape_audit' not in extra:
+            extra['staging_escape_audit'] = dict(ctx.staging_escape_audit)
+    return extra
+
+
+def _reconcile_metadata(prior):
+    if not isinstance(prior, dict):
+        return {}
+    extra = {key: prior[key] for key in ('staging_escape_audit', 'staging_provenance_verified',
+                                         'staging_accept_route', 'staging_audit_repaired_by',
+                                         'staging_audit_excluded_comment_ids')
+             if key in prior}
+    excluded = _RECONCILE_EXCLUDED_IDS.get()
+    if excluded is not None and isinstance(prior.get('staging_escape_audit'), dict):
+        prior_excluded = _excluded_audit_comment_ids(prior)
+        prior_raw = prior['staging_audit_excluded_comment_ids'] if prior_excluded is not None else ()
+        extra['staging_audit_excluded_comment_ids'] = list(dict.fromkeys([*prior_raw, *excluded]))
+    return extra
+
+
 KIND = keyed_entries.AnchoredKind(
     noun='interface', title='Interface', command='interface', type_label='interface',
     state_labels={'draft': 'interface:draft', 'accepted': 'interface:accepted'},
@@ -282,7 +327,10 @@ KIND = keyed_entries.AnchoredKind(
     parse_entry=parse_entry, validate_entry=validate_entry, entry_record=entry_record,
     validate_content=validate_content, content_fields=REVISION_FIELDS,
     write_time_rules=write_time_rules, pre_write=pre_write, acceptance_rules=acceptance_rules,
-    extra_records={'interface-verification':interface_verification.read_record})
+    extra_records={'interface-verification':interface_verification.read_record},
+    receipt_metadata=_receipt_metadata)
+KIND.spec.pending_acceptance = True
+KIND.spec.reconcile_metadata = _reconcile_metadata
 
 
 def catalog(rows, operators=None):
@@ -318,15 +366,21 @@ def view(entry, entries=(), verification=None, operators=None):
                 compatibility=evidence['state'], compatibility_evidence=evidence, trust='data', **extra)
 
 
-def get(rows, key, operators=None, verification=None):
+def get(rows, key, operators=None, verification=None, origin=None):
     entries,_=catalog(rows,operators)
-    return view(KIND.find_entry(rows, key, operators or ()),entries,verification,operators=operators)
+    answer = view(KIND.find_entry(rows, key, operators or ()), entries, verification, operators=operators)
+    if origin is not None:
+        row = next((row for row in rows if row.get('id') == answer.get('native_id')), None)
+        source = origin(row, answer)
+        if source is not None:
+            answer['proposal_origin'] = source
+    return answer
 
 
-def read(args, run, operators=None, verification=None):
+def read(args, run, operators=None, verification=None, origin=None):
     rest = [v for v in args if v != '--json']
     if rest[:1] == ['get'] and len(rest) == 2:
-        return get(KIND.read_rows(run), valid_key(rest[1]), operators, verification)
+        return get(KIND.read_rows(run), valid_key(rest[1]), operators, verification, origin)
     if not rest or rest[0] != 'list':
         raise ValueError('interface get KEY | list [--offset N --limit N] | propose|revise --file FILE')
     opts = {'offset': 0, 'limit': 20}
@@ -410,6 +464,13 @@ class ProgramContext:
         self.cache = {}
         self._anchor_indexes = {}
         self._row_indexes = {}
+        self.web_draft_lineage = None
+        self.web_draft_proof = None
+        self.host_escape_hatch = None
+        self.escape_reason = None
+        self.staging_provenance_verified = False
+        self.staging_accept_route = None
+        self.staging_escape_audit = None
 
     def rows(self, project):
         if self.may_read is not None and not self.may_read(project):return None
@@ -706,21 +767,76 @@ class ProgramContext:
             row = next(r for r in self.own() if r.get('id') == selected['native_id'])
             row = KIND.live_row(row, self.operators)[0]
             existing = KIND.existing_revisions(row)
+            self.staging_provenance_verified = False
+            self.staging_accept_route = None
+            self.staging_escape_audit = None
             target_rev = revision or record['revision']
+            draft_target = (target_rev - 1
+                            if record.get('acceptance_state') == 'accepted' and target_rev > 1
+                            else target_rev)
+            if self.web_draft_lineage is not None:
+                lineage = self.web_draft_lineage(row, existing)
+                if lineage is False:
+                    raise Refusal('Verified JJBP staging provenance and current staging authority are required to accept this draft')
+                if lineage is True:
+                    self.staging_provenance_verified = True
+                    self.staging_accept_route = 'web'
             rev_authors = KIND.revision_authors_on(row)
             accepted_before = [rev for rev, rec in existing.items()
-                               if rec.get('acceptance_state') in ('accepted', 'superseded') and rev < target_rev]
+                               if rec.get('acceptance_state') in ('accepted', 'superseded') and rev < draft_target]
             floor = max(accepted_before) if accepted_before else 0
             attributed = []
             for rev, rec in sorted(existing.items()):
-                if floor < rev <= target_rev and rec.get('acceptance_state') == 'draft' and 'attribution' in rec:
+                if floor < rev <= draft_target and rec.get('acceptance_state') == 'draft' and 'attribution' in rec:
                     named_actor, named_area = parse_attribution(rec['attribution'], rec['owner_project'])
                     if rev_authors.get(rev) != named_actor or named_area != record['owner_project']:
                         raise Refusal('Stored draft attribution does not match its native author and defining area')
                     attributed.append(named_actor)
-            authors = KIND.draft_authors_for(row, target_rev, existing)
-            if not authors or any(not self.proposer_holds(a, record['owner_project']) for a in authors):
+            cycle_staging = None
+            if self.host_escape_hatch is not None and _eligible_host_operator(self.host_operator, self.operators):
+                # r6-3: inspect bound revisions in (floor, draft_target] BEFORE proposer_holds so
+                # self-acceptance is blocked and every bound-cycle operator accept is audited.
+                cycle_staging = self.host_escape_hatch(row, existing, draft_target, self.host_operator)
+            authors = KIND.draft_authors_for(row, draft_target, existing)
+            def holds(author):
+                result = self.web_draft_proof(row, existing, author) if self.web_draft_proof is not None else None
+                if result is False:
+                    raise Refusal('Verified JJBP staging provenance and current staging authority are required to accept this draft')
+                if result is not None:
+                    if result is True:
+                        self.staging_provenance_verified = True
+                        self.staging_accept_route = 'web'
+                    return result
+                if self.proposer_holds(author, record['owner_project']):
+                    return True
+                if cycle_staging is not None and cycle_staging['hatch_eligible_target']:
+                    authored = [rev for rev in sorted(existing)
+                                if floor < rev <= draft_target
+                                and (existing.get(rev) or {}).get('acceptance_state') == 'draft'
+                                and rev_authors.get(rev) == author]
+                    bound_for_author = set(cycle_staging['bound_by_author'].get(author) or ())
+                    if authored and all(rev in bound_for_author for rev in authored):
+                        return True
+                return False
+            if not authors or not all(holds(author) for author in authors):
                 raise Refusal('The stored draft proposer no longer coordinates its defining area')
+            if cycle_staging is not None:
+                self.staging_accept_route = 'operator'
+                if cycle_staging['verified']:
+                    self.staging_provenance_verified = True
+                reason = self.escape_reason or 'operator escape-hatch acceptance of bound JJBP staging draft'
+                self.staging_escape_audit = {
+                    'operator': self.host_operator,
+                    'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                    'program': self.project,
+                    'key': record['key'],
+                    'target': row['id'],
+                    'target_revision': draft_target,
+                    'revision': draft_target + 1,
+                    'bound_revisions': list(cycle_staging['bound_revisions']),
+                    'reason': reason,
+                    'verified_staging_provenance': bool(cycle_staging['verified']),
+                }
             if any(not _eligible_host_operator(named_actor, self.operators) for named_actor in attributed):
                 raise Refusal('Stored draft attribution requires an eligible configured host operator')
 
@@ -849,10 +965,12 @@ def flags(record, usage, complete, compatibility='compatibility-unverified'):
     return result
 
 
-def apply_native(payload, actor, run, project, operator=False, operators=None, web_coordinator=False, party_check=None, web_service=False):
+def apply_native(payload, actor, run, project, operator=False, operators=None, web_coordinator=False,
+                 party_check=None, web_service=False, draft_hooks=None):
     # The route supplies context; the core owns all revision/evidence/CAS/replay writes.
     return KIND.apply_native(payload, actor, run, project, operator=operator, operators=operators,
-                             web_coordinator=web_coordinator, party_check=party_check, web_service=web_service)
+                             web_coordinator=web_coordinator, party_check=party_check, web_service=web_service,
+                             draft_hooks=draft_hooks)
 
 
 def validate_transition(plan):
@@ -954,10 +1072,174 @@ def resume_transition(path,plan,run,operators):
 _core_apply=apply_native
 
 
-def apply_native(payload,actor,run,project,operator=False,operators=None,web_coordinator=False,party_check=None,web_service=False):
+def _escape_hatch_audit_note(audit):
+    if (not isinstance(audit, dict)
+            or not isinstance(audit.get('operator'), str) or not audit['operator']
+            or type(audit.get('revision')) is not int
+            or not isinstance(audit.get('target'), str) or not audit['target']
+            or not isinstance(audit.get('key'), str) or not audit['key']
+            or type(audit.get('target_revision')) is not int
+            or not isinstance(audit.get('bound_revisions'), list)
+            or any(type(r) is not int for r in audit['bound_revisions'])
+            or not isinstance(audit.get('reason'), str)):
+        raise ValueError('Malformed staging escape-hatch audit record')
+    return ('JJBP staging escape-hatch acceptance by %s: revision %d (target %s %s rev %d, bound %s): %s'
+            % (audit['operator'], audit['revision'], audit['target'], audit['key'],
+               audit['target_revision'], ','.join(str(r) for r in audit['bound_revisions']),
+               audit['reason']))
+
+
+def _comment_id(comment):
+    cid = comment.get('id')
+    if isinstance(cid, bool) or not isinstance(cid, (str, int)):
+        return None
+    text = str(cid)
+    return text if text else None
+
+
+def _matching_audit_comment_ids(row, note, exclude_author=None):
+    ids = []
+    for c in row.get('comments', []):
+        if not isinstance(c, dict) or c.get('text') != note:
+            continue
+        if exclude_author is not None and c.get('author') == exclude_author:
+            continue
+        cid = _comment_id(c)
+        if cid is not None:
+            ids.append(cid)
+    return ids
+
+
+def _excluded_audit_comment_ids(receipt):
+    if not isinstance(receipt, dict):
+        return None
+    raw = receipt.get('staging_audit_excluded_comment_ids')
+    if not isinstance(raw, list) or any(not isinstance(item, str) or not item for item in raw):
+        return None
+    return frozenset(raw)
+
+
+def _has_escape_hatch_audit_comment(row, note, allowed_authors, excluded_ids=None):
+    for c in row.get('comments', []):
+        if not isinstance(c, dict) or c.get('text') != note or c.get('author') not in allowed_authors:
+            continue
+        if excluded_ids is not None:
+            cid = _comment_id(c)
+            if cid is None or cid in excluded_ids:
+                continue
+        return True
+    return False
+
+
+def _recorded_repair_authors(receipt):
+    authors = []
+    if isinstance(receipt, dict):
+        repaired_by = receipt.get('staging_audit_repaired_by')
+        if isinstance(repaired_by, str) and repaired_by:
+            authors.append(repaired_by)
+        reconciliation = receipt.get('reconciliation')
+        if isinstance(reconciliation, dict):
+            rec_actor = reconciliation.get('actor')
+            if isinstance(rec_actor, str) and rec_actor:
+                authors.append(rec_actor)
+    return tuple(authors)
+
+
+def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None, author=None, extra_authors=(),
+                                       excluded_ids=None):
+    note = _escape_hatch_audit_note(audit)
+    allowed = {audit['operator']}
+    if author is not None:
+        allowed.add(author)
+    allowed.update(a for a in extra_authors if isinstance(a, str) and a)
+    current = row if row is not None else KIND.shown(run, [issue_id])[0]
+    if not _has_escape_hatch_audit_comment(current, note, allowed, excluded_ids=excluded_ids):
+        # Residual (R11-N2, PM ruling option b): if the CLI dies while this `bd comments add`
+        # child is in flight, the CLI locks release before the child settles and a successor
+        # can write a second audit note. The worst outcome is a duplicate note from an
+        # authorised operator, with no authority gain (P2 follow-up: native idempotency key).
+        run(['comments', 'add', issue_id, note, '--json'])
+    return note
+
+
+def _is_regular_dir(path):
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _confirm_accept_revision_landed(row, receipt, operation_id, operators=None):
+    if (not isinstance(receipt, dict) or receipt.get('operation') != 'accept'
+            or not isinstance(receipt.get('staging_escape_audit'), dict)
+            or type(receipt.get('revision')) is not int):
+        return
+    rev_num = receipt['revision']
+    live = KIND.live_row(row, operators or ())[0]
+    landed = KIND.existing_revisions(live).get(rev_num)
+    expected_sha = (receipt.get('acceptance') or {}).get('record_sha256')
+    if (landed is None or landed.get('acceptance_state') != 'accepted'
+            or (expected_sha is not None and landed.get('sha256') != expected_sha)):
+        raise Refusal(
+            'Cannot complete accept operation %s: accepted revision %d has not landed on %s; '
+            're-run the original interface-apply request with the same operation_id to finish it.'
+            % (operation_id, rev_num, row.get('id'))
+        )
+
+
+def apply_native(payload,actor,run,project,operator=False,operators=None,web_coordinator=False,
+                 party_check=None,web_service=False,draft_hooks=None):
+    prior_repair_authors=()
+    prior_staging_audit=None
+    prior_excluded_ids=None
+    if isinstance(payload,dict) and payload.get('operation')=='accept' and isinstance(payload.get('operation_id'),str):
+        op_id=payload['operation_id']
+        try:
+            core.identifier(op_id)
+        except ValueError:
+            op_id=None
+        if op_id is not None:
+            journal=Path(project)/KIND.spec.journal
+            if _is_regular_dir(journal):
+                receipt_file=core.receipt_path(journal,content_hash({'operation_id':op_id}),KIND.noun)
+                try:
+                    receipt_file.lstat()
+                except FileNotFoundError:
+                    has_receipt=False
+                else:
+                    has_receipt=True
+                if has_receipt:
+                    prior_doc=core.read_host_json(receipt_file)
+                    if (isinstance(prior_doc,dict)
+                            and prior_doc.get('status') not in core.RECONCILE_RELEASABLE
+                            and 'staging_escape_audit' in prior_doc):
+                        stored=prior_doc.get('staging_escape_audit')
+                        try:
+                            _escape_hatch_audit_note(stored)
+                        except (KeyError,TypeError,ValueError):
+                            raise Refusal('The stored staging audit on this receipt is malformed; '
+                                          'repair it before retrying') from None
+                        prior_repair_authors=_recorded_repair_authors(prior_doc)
+                        prior_excluded_ids=_excluded_audit_comment_ids(prior_doc)
+                        prior_staging_audit=dict(stored)
     result=_core_apply(payload,actor,run,project,operator=operator,operators=operators,
-                       web_coordinator=web_coordinator,party_check=party_check,web_service=web_service)
+                       web_coordinator=web_coordinator,party_check=party_check,web_service=web_service,
+                       draft_hooks=draft_hooks)
     row=KIND.shown(run,[result['native_id']])[0]
+    ctx=_CONTEXT.get()
+    if ctx is not None and ctx.staging_escape_audit is not None and payload['operation']=='accept':
+        audit=prior_staging_audit if prior_staging_audit is not None else ctx.staging_escape_audit
+        if prior_repair_authors and prior_excluded_ids is None:
+            apply_excluded=frozenset(_matching_audit_comment_ids(row,_escape_hatch_audit_note(audit)))
+            apply_extra_authors=()
+        else:
+            apply_excluded=prior_excluded_ids
+            apply_extra_authors=prior_repair_authors
+        _ensure_escape_hatch_audit_comment(
+            run,result['native_id'],audit,row=row,extra_authors=apply_extra_authors,
+            excluded_ids=apply_excluded,
+        )
+        result['escape_hatch_audit']=dict(audit)
     record=KIND.existing_revisions(KIND.live_row(row,operators or ())[0]).get(result['revision'])
     if record is not None:
         result.update(sha256=record['sha256'],lifecycle=record['state'] if record['acceptance_state']=='accepted' else 'draft',
@@ -1048,7 +1330,131 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
         result={'operation_id':operation_id,'status':'complete','id':receipt['id'],
                 'reconciled':False,'transition_complete':plan['status']=='complete'}
     else:
-        result=KIND.reconcile(project,operation_id,actor,reason,disposition,run,issue_id=issue_id,operators=operators)
+        core.identifier(operation_id)
+        core.identifier(actor)
+        if disposition not in ('failed','released','complete'):
+            raise ValueError('Disposition must be failed, released or complete')
+        if not isinstance(reason,str) or not reason.strip():
+            raise ValueError('A reconciliation reason is required')
+        if disposition=='complete' and not issue_id:
+            raise ValueError('A complete disposition requires an explicit --issue-id naming the native record to confirm')
+        if issue_id is not None and disposition!='complete':
+            raise ValueError('An issue ID applies only to a complete disposition')
+        if issue_id is not None and (not isinstance(issue_id,str) or not issue_id.strip()):
+            raise ValueError('Invalid issue ID')
+        receipt_file=core.receipt_path(core.journal_dir(project,KIND.spec.journal),
+            content_hash({'operation_id':operation_id}),KIND.noun)
+        if not receipt_file.exists():
+            raise ValueError('No %s operation receipt exists for that operation ID' % KIND.noun)
+        prior_doc=core.read_host_json(receipt_file)
+        if not isinstance(prior_doc,dict) or not isinstance(prior_doc.get('status'),str):
+            raise ValueError('Malformed %s receipt; inspect before reconciling' % KIND.noun)
+        if disposition=='complete' and 'staging_escape_audit' in prior_doc:
+            try:
+                _escape_hatch_audit_note(prior_doc.get('staging_escape_audit'))
+            except (KeyError,TypeError,ValueError):
+                raise Refusal('The stored staging audit on this receipt is malformed; '
+                              'repair it before reconciling') from None
+        # r8-n2 / r9-n2 / r10-n2b (AUTHORITY-670 v2.1 §3, Q3 Option A): after a kill between the
+        # 'complete' receipt (from apply OR from core.reconcile) and the native audit comment,
+        # record staging_audit_repaired_by on the receipt BEFORE appending the single note under
+        # the repairing actor so any later recovery recognises it and writes nothing.
+        handled_complete_audit=False
+        if (disposition=='complete'
+                and prior_doc.get('status')=='complete'
+                and isinstance(prior_doc.get('staging_escape_audit'),dict)
+                and isinstance(prior_doc['staging_escape_audit'].get('operator'),str)
+                and issue_id is not None and prior_doc.get('id')==issue_id):
+            rows=KIND.shown(run,[issue_id])
+            row=rows[0] if len(rows)==1 else None
+            if row is None:
+                raise ValueError('Could not confirm native record %s; refusing to complete an unconfirmed receipt'
+                                 % issue_id)
+            KIND.confirm_anchor(row,operators)
+            _confirm_accept_revision_landed(row,prior_doc,operation_id,operators)
+            staging_audit=prior_doc['staging_escape_audit']
+            note=_escape_hatch_audit_note(staging_audit)
+            recorded_authors=_recorded_repair_authors(prior_doc)
+            allowed_recorded={staging_audit['operator'],*recorded_authors}
+            has_repaired_by=isinstance(prior_doc.get('staging_audit_repaired_by'),str) and bool(prior_doc['staging_audit_repaired_by'])
+            excluded_ids=_excluded_audit_comment_ids(prior_doc)
+            if recorded_authors and excluded_ids is None:
+                # Old-shape takeover or core-reconcile receipt without excluded comment IDs:
+                # fail closed so no comment predating the receipt is certified; dispatch a fresh note.
+                has_recorded=False
+            else:
+                has_recorded=_has_escape_hatch_audit_comment(
+                    row,note,allowed_recorded,excluded_ids=excluded_ids,
+                )
+            if has_recorded:
+                if not prior_doc.get('reconciliation') or has_repaired_by:
+                    handled_complete_audit=True
+                    result={'operation_id':operation_id,'status':'complete','reconciled':False,
+                            'already':True,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
+                    if prior_doc.get('reconciliation'):
+                        result['reconciliation']=prior_doc['reconciliation']
+            elif not recorded_authors and _has_escape_hatch_audit_comment(row,note,{actor}):
+                # Legacy/pre-r11 recovery (r11-n1: applies ONLY when no repairer is recorded):
+                # actor's note landed before staging_audit_repaired_by
+                # was persisted; persist the repair author without duplicating the note.
+                updated=dict(prior_doc,staging_audit_repaired_by=actor,
+                             staging_audit_excluded_comment_ids=_matching_audit_comment_ids(row,note,exclude_author=actor))
+                atomic(receipt_file,updated)
+                handled_complete_audit=True
+                result={'operation_id':operation_id,'status':'complete','reconciled':False,
+                        'already':True,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
+                if prior_doc.get('reconciliation'):
+                    result['reconciliation']=prior_doc['reconciliation']
+            else:
+                current_matching=_matching_audit_comment_ids(row,note)
+                if prior_doc.get('staging_audit_repaired_by')!=actor or excluded_ids is None:
+                    prior_raw=prior_doc['staging_audit_excluded_comment_ids'] if excluded_ids is not None else ()
+                    merged_excluded=list(dict.fromkeys([*prior_raw,*current_matching]))
+                    updated=dict(prior_doc,staging_audit_repaired_by=actor,
+                                 staging_audit_excluded_comment_ids=merged_excluded)
+                    atomic(receipt_file,updated)
+                    active_excluded=frozenset(merged_excluded)
+                else:
+                    active_excluded=excluded_ids
+                # Option A (r11-n1 / r12-cbb-n1): never certify an unrecorded or pre-handoff
+                # comment as actor's own; pass author=None and active_excluded so only a
+                # non-excluded note by a recorded author can suppress dispatch.
+                _ensure_escape_hatch_audit_comment(
+                    run,issue_id,staging_audit,row=row,author=None,
+                    extra_authors=recorded_authors,excluded_ids=active_excluded,
+                )
+                handled_complete_audit=True
+                result={'operation_id':operation_id,'status':'complete','reconciled':True,
+                        'already':False,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
+                if prior_doc.get('reconciliation'):
+                    result['reconciliation']=prior_doc['reconciliation']
+        if not handled_complete_audit:
+            def _confirm_interface(row):
+                KIND.confirm_anchor(row,operators)
+                _confirm_accept_revision_landed(row,prior_doc,operation_id,operators)
+                if disposition=='complete' and isinstance(prior_doc.get('staging_escape_audit'),dict):
+                    note=_escape_hatch_audit_note(prior_doc['staging_escape_audit'])
+                    _RECONCILE_EXCLUDED_IDS.set(_matching_audit_comment_ids(row,note))
+            token=_RECONCILE_EXCLUDED_IDS.set(None)
+            try:
+                result=core.reconcile(project,operation_id,actor,reason,disposition,run,KIND.spec,
+                                      issue_id=issue_id,confirm=_confirm_interface)
+            finally:
+                _RECONCILE_EXCLUDED_IDS.reset(token)
+            if disposition=='complete' and result.get('status')=='complete':
+                # r6-4 / r8-s1: carry staging_escape_audit through reconcile and ensure its
+                # operator-authored native audit comment is written idempotently on the confirmed anchor.
+                if receipt_file.exists():
+                    rec_doc=core.read_host_json(receipt_file)
+                    staging_audit=rec_doc.get('staging_escape_audit')
+                    target_id=result.get('id') or issue_id
+                    if isinstance(staging_audit,dict) and target_id:
+                        _ensure_escape_hatch_audit_comment(
+                            run,target_id,staging_audit,author=actor,
+                            extra_authors=_recorded_repair_authors(rec_doc),
+                            excluded_ids=_excluded_audit_comment_ids(rec_doc),
+                        )
+                        result['escape_hatch_audit']=dict(staging_audit)
     if plan is not None and plan['status']!='complete':
         require_breaking_writes(plan['record'])
         old=KIND.parse_acceptance(plan['evidence'])

@@ -430,9 +430,11 @@ class BlockingWaitTests(grants.Grants):
         competitor_sleeps = []
         real_sleep = http_service.ApiHandler._sleep_unless_gone
 
-        def observe_take(key, total_cap, key_cap):
-            admitted = take(key, total_cap, key_cap)
-            if admitted and key == self.agent_id and not holder_admitted.is_set():
+        def observe_take(key, total_cap, key_cap, *args, **kwargs):
+            # kittrial-5bb.207 (D3): the slot key is the credential, and admission also
+            # counts the source address; the holder is the only caller before this is set.
+            admitted = take(key, total_cap, key_cap, *args, **kwargs)
+            if admitted and not holder_admitted.is_set():
                 # The slot is counted and its lock released. Keep the first
                 # holder in admission until both real competitors have answered.
                 holder_admitted.set()

@@ -53,10 +53,10 @@ def now():
     return time.strftime(STAMP, time.gmtime())
 
 
-def read_host_json(path):
+def read_host_json(path, *, limit=None):
     from admin import read_regular_text
     try:
-        text = read_regular_text(path)
+        text = read_regular_text(path) if limit is None else read_regular_text(path, limit=limit)
     except OSError as exc:
         raise ValidationError('cannot read %s: %s' % (path, exc.strerror or exc)) from None
     except UnicodeDecodeError:
@@ -111,6 +111,13 @@ class RecordSpec:
         self.check_accept_request = values.pop('check_accept_request', lambda *args: None)
         # AnchoredKind also needs the replay identity in its accept/retire policy.
         self.check_revision_reconciled = values.pop('check_revision_reconciled', False)
+        # Optional spec hook: write bound `acceptance` into the pending receipt before
+        # native writes (off by default so requirements and other specs keep byte-exact
+        # pending receipts and before_evidence decision binding).
+        self.pending_acceptance = bool(values.pop('pending_acceptance', False))
+        # Optional spec hook: extra receipt fields carried from pending to complete
+        # during operator reconcile (none by default).
+        self.reconcile_metadata = values.pop('reconcile_metadata', lambda prior: {})
         missing = [name for name in self.VALUES + self.HOOKS if name not in values]
         extra = sorted(set(values) - set(self.VALUES + self.HOOKS))
         if missing or extra:
@@ -472,7 +479,8 @@ def current_key_preflight(payload, run, spec, task=None, operator=False):
 
 # -- the single write entry point ------------------------------------------------------------
 
-def apply_native(payload, actor, run, project, spec, operator=False, operators=None, web_coordinator=False):
+def apply_native(payload, actor, run, project, spec, operator=False, operators=None, web_coordinator=False,
+                 draft_hooks=None):
     """Caller holds the canonical project lock; run(argv) invokes pinned bd.
 
     `operator=True` is the owner/operator route; only it may accept a record (or
@@ -609,9 +617,15 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
     if prior is None or prior.get('status') != 'complete' or created:
         # A pending receipt is written only immediately before a real native write,
         # so every refusal above reserves nothing.
-        atomic(receipt, {'sha256': digest, 'status': 'pending', 'actor': actor, 'id': task,
-                         'created': created, 'operation': payload['operation'], 'revision': revision,
-                         **spec.receipt_metadata(spec.read_receipt(receipt) if created else prior)})
+        pending_doc = {'sha256': digest, 'status': 'pending', 'actor': actor, 'id': task,
+                       'created': created, 'operation': payload['operation'], 'revision': revision,
+                       **spec.receipt_metadata(spec.read_receipt(receipt) if created else prior)}
+        if bound is not None and getattr(spec, 'pending_acceptance', False):
+            pending_doc['acceptance'] = bound
+        atomic(receipt, pending_doc)
+    if draft_hooks is not None:
+        begin_draft, complete_draft = draft_hooks
+        draft_binding = begin_draft(row, record, actor, revision in existing)
     # A crash between creating an anchor and its first record leaves an ordinary
     # row; the same operation's retry reaches this point and finishes it.
     spec.prepare_row(run, row)
@@ -636,6 +650,11 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
             raise uncertain(str(refusal), 'revision comment', spec) from None
         comment_id = _comment_id(raw)
     spec.apply_labels(run, task, row.get('labels') or [], payload, record)
+    if draft_hooks is not None:
+        confirmed = find(spec.read_created(run, task, payload), task)
+        if confirmed is None:
+            raise uncertain('Draft comment is not readable.', 'draft provenance', spec)
+        complete_draft(draft_binding, confirmed, record)
     complete = {'sha256': digest, 'status': 'complete', 'actor': actor, 'id': task,
                 'operation': payload['operation'], 'revision': revision}
     if bound is not None:
@@ -738,6 +757,12 @@ def reconcile(project, operation_id, actor, reason, disposition, run, spec, issu
         for name in ('operation', 'revision', 'created', 'acceptance'):
             if name in prior:
                 updated[name] = prior[name]
+        reconcile_metadata = getattr(spec, 'reconcile_metadata', None)
+        if reconcile_metadata is not None:
+            extra = reconcile_metadata(prior)
+            if isinstance(extra, dict):
+                for name, value in extra.items():
+                    updated.setdefault(name, value)
         atomic(receipt, updated)
         return {'operation_id': operation_id, 'status': 'complete', 'reconciled': True, 'id': issue_id,
                 'issue': audit['issue'], 'reconciliation': audit}

@@ -253,13 +253,15 @@ export async function users(ctx) {
   filter.addEventListener('input', draw);
   load();
 
-  const form = h('form', { class: 'form', novalidate: true },
+  const legacyAccounts = typeof ctx.href !== 'function';
+  const peopleHref = legacyAccounts ? '#/people' : ctx.href('/people');
+  const form = legacyAccounts ? h('form', { class: 'form', novalidate: true },
     h('div', { class: 'form-row' },
       field({ id: 'u-username', label: 'Username', hint: 'Lowercase letters, digits, dot, dash or underscore.', required: true }),
       field({ id: 'u-name', label: 'Display name', hint: 'How colleagues will see them.' })),
     h('p', { class: 'small muted' }, 'New accounts have no password. After creating one, issue a reset code so they can set their own.'),
-    h('div', null, h('button', { type: 'submit', class: 'primary' }, 'Create account')));
-  form.addEventListener('submit', async (event) => {
+    h('div', null, h('button', { type: 'submit', class: 'primary' }, 'Create account'))) : null;
+  if (form) form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const v = formValues(form);
     const username = v['u-username'].trim().toLowerCase();
@@ -275,11 +277,11 @@ export async function users(ctx) {
   const policyPanel = agentCredentialPolicyPanel(ctx, readPolicy, savePolicy);
   refreshPolicyPanel = () => policyPanel.refresh(accountPolicy);
   return h('div', { class: 'stack' },
-    pageHead({ title: 'People & access', lede: 'Create accounts, reset passwords and disable access. Project membership is managed in each project’s settings.' }),
+    pageHead({ title: 'People & access', lede: ['Reset passwords, disable access and manage account grants. Create new accounts on ', h('a', { href: peopleHref }, 'People'), '; project membership is managed in each project’s People section.'] }),
     h('div', { class: 'toolbar' }, filter),
     disableStatus,
     host,
-    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'New account')), h('div', { class: 'panel-body' }, form)),
+    ...(form ? [h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'New account')), h('div', { class: 'panel-body' }, form))] : []),
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants),
     policyPanel.node);
 }

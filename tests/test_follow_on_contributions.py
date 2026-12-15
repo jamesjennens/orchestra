@@ -96,7 +96,7 @@ class FollowOnChainTests(unittest.TestCase):
         # The native comment author is the acting actor, as a real endpoint records
         # attribution; the follow-on gate reads that author, not the actor label.
         self.actor = actor
-        return w.execute(self.rows, 'task-1', actor, p, self.run_native)
+        return w.execute(self.rows, 'task-1', actor, p, self.run_native, ci_gate={'mode': 'off'})
 
     def record_lifecycle(self, source_commit, integration_commit, scope_op='scope-1', integrated=True,
                          actor='worker', value='passed'):
@@ -785,7 +785,7 @@ class IntegrationRevertTests(FollowOnChainTests):
     def send(self, p, actor='worker'):
         self.actor = actor
         return w.execute(self.rows, 'task-1', actor, p, self.run_native,
-                         operators=[OPERATOR], journal=self.journal)
+                         operators=[OPERATOR], journal=self.journal, ci_gate={'mode': 'off'})
 
     def shared(self):
         from review_state import project as reviewed, scopes_for
@@ -1411,7 +1411,7 @@ class LaterBaseTests(FollowOnChainTests):
     def send(self, p, actor='worker'):
         # The installation lists one operator; an integration recorded under that name counts.
         self.actor = actor
-        return w.execute(self.rows, 'task-1', actor, p, self.run_native, operators=[OPERATOR])
+        return w.execute(self.rows, 'task-1', actor, p, self.run_native, operators=[OPERATOR], ci_gate={'mode': 'off'})
 
     def integrate(self, task, source_commit, integration_commit, at, value='passed', actor=OPERATOR):
         """Record a scope and an ``integrated`` fact on ``task``, the events created at ``at``."""

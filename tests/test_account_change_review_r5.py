@@ -46,6 +46,44 @@ class AccountChangeReviewR5Tests(AgentHarness):
         self.assertEqual(200, answer.status, answer.data)
         self.assertIs(answer.data['policy']['revoke_agent_credentials_on_account_change'], revoke)
 
+    def test_merge_637_revocation_end_records_and_home_keep(self):
+        original_end = '2026-01-02T03:04:05Z'
+        for keep_agent, already_revoked in ((False, False), (True, False), (False, True)):
+            with self.subTest(keep_agent=keep_agent, already_revoked=already_revoked):
+                self.home_policy(revoke=not keep_agent)
+                name = 'merge-637-%s-%s' % (int(keep_agent), int(already_revoked))
+                user_id, token, _ = self.make_user(name)
+                plain_id = 'credential_plain_' + name
+                self.service.state['credentials'][plain_id] = {
+                    'id': plain_id, 'user_id': user_id, 'revoked': False,
+                }
+                agent_id, agent_credential_id = self.make_agent(token, 'Merge 637')
+                if already_revoked:
+                    agent_credential = self.service.state['credentials'][agent_credential_id]
+                    agent_credential['revoked'] = True
+                    agent_credential['revoked_at'] = original_end
+                    self.service.state['agents'][agent_id]['last_credential_ended_at'] = original_end
+                self.store.save()
+
+                answer = self.request('POST', '/v1/accounts/%s/disable' % user_id, {}, token=self.admin)
+                self.assertEqual(200, answer.status, answer.data)
+                plain = self.service.state['credentials'][plain_id]
+                agent_credential = self.service.state['credentials'][agent_credential_id]
+                agent = self.service.state['agents'][agent_id]
+                self.assertTrue(plain['revoked'])
+                self.assertIsInstance(plain.get('revoked_at'), str)
+                if keep_agent:
+                    self.assertFalse(agent_credential['revoked'])
+                    self.assertNotIn('revoked_at', agent_credential)
+                    self.assertNotIn('last_credential_ended_at', agent)
+                elif already_revoked:
+                    self.assertEqual(original_end, agent_credential['revoked_at'])
+                    self.assertEqual(original_end, agent['last_credential_ended_at'])
+                else:
+                    self.assertTrue(agent_credential['revoked'])
+                    self.assertIsInstance(agent_credential.get('revoked_at'), str)
+                    self.assertEqual(agent_credential['revoked_at'], agent['last_credential_ended_at'])
+
     def test_cr02_distinct_previews_do_not_mutate_and_final_routes_still_work(self):
         user_id, token, password = self.make_user('preview-r5')
         reset = self.request('POST', '/v1/accounts/%s/reset' % user_id, {}, token=self.admin)

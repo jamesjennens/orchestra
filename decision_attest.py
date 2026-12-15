@@ -366,7 +366,12 @@ def standing(row, project, state, operators, journal, *, web_authority_unknown=F
     """How a row counts now: ``{'state', 'role', 'author', 'id', 'owner_level', 'reason'}``. ``state`` is 'counts', or what
     it reads as; ``id`` is what an adoption pins: the sha256 of the first record of the newest run over this text;
     ``owner_level`` is what its comments ask of anyone changing it, however it reads now."""
-    records, unhonoured, newer = reading(row, project, journal)
+    return _standing(row, project, state, operators, reading(row, project, journal),
+                     web_authority_unknown=web_authority_unknown)
+
+
+def _standing(row, project, state, operators, evidence, *, web_authority_unknown=False):
+    records, unhonoured, newer = evidence
     level = unhonoured or needs_owner(records)
 
     def reads(name):

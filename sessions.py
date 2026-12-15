@@ -76,6 +76,28 @@ def owners(path):
     return dict(owner_map(read_registry(path)))
 
 
+def read_existing_registry(path):
+    """The project's session registry, validated; raises ``ValueError`` if absent, unreadable or malformed."""
+    from pathlib import Path
+    from keyed_records import read_host_json
+    file = Path(path) / '.sessions.json'
+    if file.is_symlink():
+        raise ValueError('Session registry paths must not be symlinks')
+    if not file.exists():
+        raise ValueError('The session registry is missing; nothing was changed')
+    try:
+        data = read_host_json(file)
+    except (OSError, ValueError):
+        raise ValueError('The session registry cannot be read: it is damaged, unreadable or not JSON; '
+                         'nothing was changed') from None
+    return validate(data)
+
+
+def require_owners(path):
+    """The project's actor -> principal map from an existing, valid session registry."""
+    return dict(owner_map(read_existing_registry(path)))
+
+
 def validate(data):
     if not isinstance(data,dict) or not {'schema_version','records'}.issubset(data) or set(data)-{'schema_version','records','resumes','runs','owners'} or type(data['schema_version']) is not int or data['schema_version']!=1 or not isinstance(data['records'],dict):
         raise ValueError('Invalid session registry')

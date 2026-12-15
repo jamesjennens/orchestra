@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules
+from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules,ci_gate_config as configured_ci_gate
 import bd_refusals
 import native
 import raw_lifecycle
@@ -45,7 +45,7 @@ from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd
                                is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
                                reserved_label_in_args, refuse_http_actor, status_change_targets, title_change_targets,
                                unresolved_bd_flags)
-from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write
+from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_holder, descriptor_clock
 
 #: One warning per line on stderr (kittrial-5bb.197 review request 01a12894, item 6):
 #: the configuration warnings and the native warnings are collected in one list, and
@@ -93,7 +93,13 @@ def comment_contact_authority(root, path, operators, authority_config=None, stat
         if 'state' not in cached:
             try:
                 from http_authority import read_state, AuthorityDenied
-                store = authority_config.store if authority_config is not None else root / 'http-state.json'
+                if authority_config is not None:
+                    store = authority_config.store
+                else:
+                    from admin import resolve_http_state_path
+                    store, _ = resolve_http_state_path(root)
+                    if store is None:
+                        store = root / 'http-state.json'
                 cached['state'] = read_state(store)
             except (ValueError, OSError, AuthorityDenied):
                 cached['state'] = None
@@ -1048,7 +1054,7 @@ def _resolved_bd_assignee(root,path,authority_config,args):
 #: may name it.
 SERVICE_ONLY_ACTIONS=('create-project','project-creations','creation-standing','web-merge-slot','web-lifecycle','web-release','web-guidance',
                       'web-standards','assignee-followon','host-coordination','host-projects','assignment-roster','task-assign','task-release',
-                      'task-file','room-decision','delegation','decision-attest','web-switches','wait-snooze')
+                      'task-file','room-decision','delegation','decision-attest','lookup-sources','web-switches','wait-snooze')
 
 def key_project_refusal(request,key_projects):
     """Refuse, for a key bound to projects, a request that is not for one of them.
@@ -1067,6 +1073,41 @@ def key_project_refusal(request,key_projects):
     project=request.get('project') if isinstance(request,dict) else None
     if not isinstance(project,str) or project not in key_projects:
         raise ValueError('Unknown/uninitialized project')
+
+def scores_own_actors(request, path, actor, authority_config, key_principal, lanes_owners):
+    """The lane identities a scores read under scope ``own`` folds besides ``actor``, or ``None``.
+
+    Request data never widens the fold (kittrial-5bb.650.4 Slice 1 review, item 1). On the
+    bound-key route the set is derived HERE from the project's session registry: every actor
+    bound to the key's principal, plus the actor itself (should the registry not read as an
+    actor -> principal map, the actor alone; a registry damaged outright refuses the key
+    earlier, in :func:`key_principal_refusal`). That derivation comes first and does not
+    depend on the request carrying an own list at all: the ordinary client sends none (Slice
+    1 r2 review, item 1), and the read folds the whole principal either way. On the web route
+    the service sends the set it computed (the caller's registered agents); it is taken only
+    under a live ``read`` descriptor for this exact project, and without one the caller's own
+    lane alone is folded.
+    """
+    if key_principal is not None:
+        try:
+            registry = lanes_owners() if callable(lanes_owners) else dict(lanes_owners or {})
+        except Exception:
+            registry = {}
+        mine = {name for name, principal in registry.items()
+                if isinstance(name, str) and name and principal == key_principal}
+        mine.add(actor)
+        return sorted(mine)
+    listed = request.get('own_actors') if isinstance(request, dict) else None
+    if not isinstance(listed, list):
+        return None
+    if authority_config is None:
+        return None
+    try:
+        verified = verified_web_authority(request, authority_config, CAP_READ, path.name)
+    except Exception:
+        verified = False
+    return [x for x in listed if isinstance(x, str)] if verified else None
+
 
 def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
     """Verify SSH waiting-snooze authority and return ``(verified_actor, verified_principal)``.
@@ -1341,6 +1382,10 @@ READ_ONLY_ACTIONS={
     # kittrial-5bb.598 Slice 1/2: waiting reads take SHARED lock; waiting snooze takes EXCLUSIVE lock.
     'waiting':lambda args,operation:not (isinstance(args,list) and bool(args) and args[0]=='snooze'),
     'find':_read_only_always,
+    # kittrial-5bb.650.4 Slice 1: agent scores read takes SHARED lock; assess/void writes take EXCLUSIVE lock.
+    'scores':lambda args,operation:not args or args[0] not in ('assess','void'),
+    'lookup':_read_only_always,
+    'lookup-sources':_read_only_always,
     'bd':lambda args,operation:not is_mutating_invocation(args),
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
@@ -1457,7 +1502,7 @@ def trace_answer(root,path,name,args,actor,authority_config=None,key_projects=No
                              journal_of=journal_of)
     return result,''.join(run_warnings)
 
-def interface_section(name,operators,readable,state,read_rows_of,rows,offset):
+def interface_section(name,operators,readable,state,read_rows_of,rows,offset,origin=None):
     """The program view's interfaces section (kittrial-5bb.467): the register entries of ``interface list`` and the
     usage the ProgramContext reads, where ``readable`` (None: any project, an operator's unbound key) is the only gate
     on an area, checked before it is read. An area outside it reads None, so the coverage is incomplete and the flags
@@ -1471,6 +1516,12 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset):
         memberships=held.get('memberships'),users=held.get('users'),may_read=allowed)
     entries,incomplete=interface_records.catalog(rows,operators)
     views=[interface_records.view(entry,entries,operators=operators) for entry in entries]
+    if origin is not None:
+        by_id = {row.get('id'): row for row in rows}
+        for view in views:
+            source = origin(by_id.get(view.get('native_id')), view)
+            if source is not None:
+                view['proposal_origin'] = source
     usage,coverage=context.usage()
     complete=bool(coverage['complete']) and not incomplete and all(
         entry['state'] not in ('malformed','unsupported','conflicted') for entry in entries)
@@ -1588,7 +1639,8 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         if other in read_rows:return read_rows[other]
         loaded=read_area(other)
         return None if loaded is None else loaded[1]
-    interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'])
+    interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'],
+                                 _interface_origin(root,path,name,operators))
     import program_decisions
     states={area:('in' if area in on_page and (facts is None or area in facts) else 'not-checked')
             for area,side in sides.items() if side=='in'}
@@ -1774,23 +1826,164 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
         return {'returncode': 0, 'stdout': output, 'stderr': warning_text(warnings)}
 
 
-def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,rows=None,authority_state=None):
+def _interface_origin(root, path, project, operators):
+    from jjbp_interface_drafts import current_setting, origin_for_view
+
+    options = current_setting(root)
+    if options is None or options['program'] != project:
+        return None
+    return lambda row, answer: origin_for_view(path, options, row, answer, operators)
+
+
+def _write_jjbp_interface(root, path, request, args, run, warnings, wrapper, project,
+                          actor, key_projects, key_principal, project_path):
+    import interface_lock
+    import interface_records
+    import jjbp_interface_drafts as staging
+    from admin import resolve_http_state_path
+    from http_authority import AuthorityDenied, file_lock, read_state
+
+    denial = {'returncode': 2, 'stdout': '', 'records_status': 403,
+              'stderr': 'Interface writes need authenticated web authority or the operator interface-apply command.\n'}
+
+    def refused(error):
+        return {'returncode': 2, 'stdout': '', 'records_status': error.status, 'stderr': str(error) + '\n'}
+
+    payload = interface_records.KIND.write_payload(args, request.get('attachments', {}),
+                                                   commands=('propose', 'revise'))
+    if args[0] == 'propose' and payload.get('owner_project') != staging.AREA:
+        return refused(interface_records.DraftRefusal('JJBP staging may write only owner_project jjbp'))
+    interface_records.KIND.validate_payload(payload)
+    if payload['state'] != 'accepted' or payload['compatibility']['change'] != 'initial':
+        return refused(interface_records.DraftRefusal('JJBP staging writes only initial interface drafts'))
+    runner = NativeRunner(run, project=path)
+
+    with interface_lock.held(root):
+        options = staging.admitted(root, path, wrapper, project, actor, key_principal, key_projects)
+        if options is None:
+            return denial
+        operators = configured_operators(root)
+        try:
+            store, _ = resolve_http_state_path(root, strict=True)
+            state = read_state(store) if store is not None else {}
+        except (AuthorityDenied, OSError, ValueError, RecursionError):
+            return denial
+
+        def allowed(other):
+            return other in (project, staging.AREA)
+
+        def read_project(other):
+            if not allowed(other):
+                return None
+            other_path = project_path(other)
+            if not (other_path / '.beads/metadata.json').is_file():
+                return None
+            with held_coordination_lock(other_path, shared=True):
+                if store is not None:
+                    with file_lock(str(store) + '.lock', shared=True):
+                        context.set_authority(read_state(store))
+                        return export(other_path)
+                return export(other_path)
+
+        def export(other_path):
+            stdout, notes = native.split(native.run(native.argv(root, other_path, actor, ['export', '--all']),
+                                                     environment(root)))
+            if notes:
+                warnings.append(notes)
+            return [record_json.loads_row(line) for line in stdout.splitlines() if line.strip()]
+
+        context = interface_records.ProgramContext(project, read_project, operators=operators,
+            authority_state=state, memberships=state.get('memberships'), users=state.get('users'),
+            may_propose=lambda other: other == staging.AREA, may_read=allowed)
+        try:
+            context.prepare(payload)
+        except interface_records.Refusal as error:
+            return refused(error)
+        except AuthorityDenied:
+            return denial
+
+        def effect():
+            try:
+                staging.check_lineage(context, path, options, payload, actor)
+                with interface_records.context(context):
+                    result = interface_records.apply_native(payload, actor, runner, path, operators=operators,
+                        draft_hooks=staging.writer(path, options, payload['operation_id']))
+            except interface_records.Refusal as error:
+                return refused(error)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n',
+                    'stderr': ''.join(warnings)}
+
+        with held_coordination_lock(path):
+            if staging.admitted(root, path, wrapper, project, actor, key_principal, key_projects) != options:
+                return denial
+            with file_lock(str(store) + '.lock', shared=True) if store is not None else contextlib.nullcontext():
+                try:
+                    context.set_authority(read_state(store) if store is not None else {})
+                except AuthorityDenied:
+                    return denial
+                # The writer's own operation receipt is reconciled only after these live
+                # checks. An outer replay cannot return before the staging draft check.
+                uncached = dict(request, operation_id=None)
+                return guarded_write(root, uncached, journal_path(path), effect, runner=runner)
+
+
+def execute_jjbp_staging(root, request, *, wrapper, key_projects, key_principal):
+    """The installed staging wrapper passes its own path and forced-command bindings."""
+    return execute(root, request, key_projects=key_projects, key_principal=key_principal,
+                   _jjbp_wrapper=wrapper)
+
+
+def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
+            rows=None,authority_state=None,*,_jjbp_wrapper=None):
     key_project_refusal(request,key_projects)
     # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
     # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
     # kittrial-5bb.454 (the trust boundary): an HTTP-shaped actor, or a look-alike, is refused on every action of a
     # host route before any action is answered, so no native row a host route writes carries one.
     refuse_http_actor(request.get('actor') if isinstance(request,dict) else None,authority_config is not None)
+    if _jjbp_wrapper is not None:
+        # A supplied adapter path cannot make the canonical endpoint the staging process.
+        from jjbp_interface_drafts import running_program_file
+        try:
+            matches = Path(_jjbp_wrapper).resolve(strict=True) == running_program_file()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            return {'returncode': 2, 'stdout': '', 'records_status': 403,
+                    'stderr': 'JJBP staging requires the running staging wrapper.\n'}
     import interface_lock
     try:
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
-                        rows=rows,authority_state=authority_state)
+                        rows=rows,authority_state=authority_state,jjbp_wrapper=_jjbp_wrapper)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
+def _briefing_membership(root,authority_config=None):
+    """The membership snapshot the checkpoint writer's coordinator set reads (kittrial-5bb.663 r2 cx01).
+
+    The lane board reads the same authority document, so both name the same coordinator. It is read only
+    while the waiting_on_actor switch is ON: with the switch off nothing is resolved and nothing can refuse.
+    No authority document is None (a host with no web service: operators only, as the board counts it).
+    An unreadable one refuses the write, because a coordinator set read from a damaged document could name
+    the wrong person.
+    """
+    from admin import waiting_on_actor_writes
+    if not waiting_on_actor_writes(root):
+        return None
+    store=authority_config.store if authority_config is not None else root/'http-state.json'
+    if not os.path.lexists(str(store)):
+        return None
+    try:
+        import http_authority
+        state=http_authority.read_state(store)
+    except Exception as error:      # noqa: BLE001 - any failure to read is a refusal here, never a guess
+        raise ValueError('the authority document could not be read, so the coordinator set for '
+                         'waiting_on_actor cannot be checked (%s)'%type(error).__name__) from None
+    return state if isinstance(state,dict) else None
+
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-             rows=None,authority_state=None):
+             rows=None,authority_state=None,jjbp_wrapper=None):
     # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
     if rows is not None and not (isinstance(request,dict) and request.get('action')=='work'):
         raise ValueError('Rows are given only to the work read')
@@ -1824,6 +2017,23 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         except host_notes.Refusal as error:
             return {'returncode':2,'stdout':'','stderr':str(error)+'\n','host_notes_status':error.status}
     if (request.get('action') == 'coordinator' and isinstance(request.get('args'), list)
+            and request['args'][:1] == ['owner-todos']):
+        import host_notes
+        try:
+            if authority_config is not None or key_principal is None or key_projects is None:
+                raise host_notes.Refusal(403, host_notes.FORBIDDEN)
+            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'}:
+                raise host_notes.Refusal(422, 'Host owner to-do identity comes from the confined launcher')
+            scope = host_notes.OWNER_TODOS_SCOPE
+            forwarded = dict(project=request.get('project'), actor=request.get('actor'), principal=key_principal,
+                             projects=sorted(key_projects), scope=scope,
+                             payload=host_notes.parse_owner_todo(request['args'][1:], request.get('attachments', {})))
+            host_notes.authorize(root, forwarded, scope=scope)
+            result = host_notes.call(root, forwarded)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
+        except host_notes.Refusal as error:
+            return {'returncode': 2, 'stdout': '', 'stderr': str(error) + '\n', 'owner_todos_status': error.status}
+    if (request.get('action') == 'coordinator' and isinstance(request.get('args'), list)
             and request['args'][:1] == ['owner-facts']):
         import host_notes
         from owner_facts import HOST_UNAVAILABLE, parse_host_read
@@ -1844,7 +2054,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # Host notes repeat registry ownership at the private service before any read/effect.
     # Slot requests bind the block before project, tracker, or authority reads.
     # The shared table is the sole endpoint action/operation capability mapping.
-    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest','wait-snooze'):
+    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest','lookup-sources','wait-snooze'):
         denied=block_mismatch_denial(request,authority_config)
         if denied is not None:return denied
     # Two actions exist only for the web service and name no existing project
@@ -1886,6 +2096,26 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # project, and the capability it names is the one this action needs. Before any action.
     denied=block_mismatch_denial(request,authority_config)
     if denied is not None:return denied
+    if request.get('action') == 'lookup':
+        import host_notes
+        import lookup as lookup_mod
+        try:
+            if authority_config is not None or key_principal is None or key_projects is None:
+                raise host_notes.Refusal(403, host_notes.LOOKUP_FORBIDDEN)
+            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'}:
+                raise host_notes.Refusal(422, 'Host lookup identity comes from the confined launcher')
+            args = request.get('args', [])
+            if not isinstance(args, list):
+                raise host_notes.Refusal(422, 'Invalid host lookup arguments')
+            payload = lookup_mod.parse_host_args(args, request.get('attachments', {}))
+            forwarded = dict(project=name, actor=actor, principal=key_principal,
+                             projects=sorted(key_projects), scope=host_notes.LOOKUP_SCOPE, payload=payload)
+            host_notes.authorize(root, forwarded, scope=host_notes.LOOKUP_SCOPE)
+            result = host_notes.call(root, forwarded)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
+        except host_notes.Refusal as error:
+            message = host_notes.LOOKUP_FORBIDDEN if error.status == 403 else str(error)
+            return {'returncode': 2, 'stdout': '', 'stderr': message + '\n', 'lookup_status': error.status}
     if request.get('action')=='session':
         from sessions import execute as session_execute
         args=request.get('args',[])
@@ -1920,7 +2150,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if authority_config is not None:
             raise ValueError('HTTP find is not implemented; use the host or confined contributor read')
         return find_read(root, path, name, request, key_projects, key_principal)
-    if action in ('handoff','review','work','wait','waiting') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
+    if action in ('handoff','review','work','wait','waiting','scores') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
@@ -1940,6 +2170,46 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # failing every work/review action (kittrial-5bb.110 item 2).
         switch_warnings=[]
         review_writes=configured_review_writes(root,warnings=switch_warnings)
+        # kittrial-5bb.668: carried contributions (external file-route builder lanes), OFF by default.
+        from admin import external_builder_contributions
+        external_builder=external_builder_contributions(root,warnings=switch_warnings)
+        def known_names():
+            # kittrial-5bb.668 (C3), r2 (Neon 2): EVERY account's id, user name and display name and EVERY agent's id and
+            # name, enabled or not and member or not, as the web route reads them; read only when a carried
+            # contribution asks. An authority document that is there (even as a dangling link) but cannot be read
+            # refuses: it fails closed. None at all is a host with no web service: no accounts or agents to be.
+            # r2 (combined RC, cli-known-actors d): the store the deployment names, as _assignment_rosters resolves it
+            # (admin.resolve_http_state_path, strict). Nothing resolved and nothing at the default path is a host
+            # with no web service; anything AT the default path that did not resolve (a dangling link, a directory)
+            # fails closed, and so does a named store that is missing.
+            if authority_config is not None:
+                store=authority_config.store
+            else:
+                from admin import resolve_http_state_path
+                store,_=resolve_http_state_path(root,strict=True)
+                if store is None:
+                    if os.path.lexists(str(root/'http-state.json')):
+                        raise ValueError('the authority document at the default path could not be read')
+                    return set()
+            if not os.path.lexists(str(store)):
+                raise ValueError('the authority document %s is not there'%Path(store).name)
+            try:
+                import http_authority
+                state=http_authority.read_state(store)
+            except Exception as error:      # noqa: BLE001 - any failure to read is a refusal, never a pass
+                raise ValueError('the authority document could not be read (%s)'%type(error).__name__) from None
+            if not isinstance(state,dict):
+                raise ValueError('the authority document could not be read')
+            users=state.get('users') or {}
+            agents=state.get('agents') or {}
+            names=set(users)|set(agents)
+            for user in users.values():
+                if isinstance(user,dict):
+                    names|={user.get('username'),user.get('display_name')}
+            for agent in agents.values():
+                if isinstance(agent,dict):
+                    names|={agent.get('name')}
+            return {name for name in names if isinstance(name,str) and name}
         # kittrial-5bb.284: the direction readers must not report an outstanding direction
         # that no reader could ever disposition. The installation switch is read here, once,
         # exactly as review_workflow_writes is.
@@ -1955,7 +2225,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         registry_rule='coordinator_writes' if rules['coordinator_writes'] else 'independent_approval'
         if rules['coordinator_writes'] or rules['independent_approval']:
             owners=owner_loader(path,registry_rule)
-        elif action=='review':
+        elif action in ('review','scores'):
             # The party rule of attest/hold/release-hold is not switchable
             # (kittrial-5bb.10 review item 2): a review action always carries the lazy
             # map, and a damaged registry is reported by the write ("parties could not
@@ -2004,25 +2274,72 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name))
         def work_effect():
             read_context = {}
-            if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
-                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
-                                                                              state=authority_state)
+            if action in ('work', 'wait', 'waiting', 'scores') and args[:1] != ['summary']:
+                if action != 'scores':
+                    read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
+                                                                                  state=authority_state)
                 store = authority_config.store if authority_config is not None else (root / 'http-state.json')
                 try:
                     import http_authority
                     # kittrial-5bb.592: a document the caller already parsed (the direct read's) is the read's state
                     # and is not read again; every other read takes the current state from the store.
-                    read_context['authority_state'] = authority_state if authority_state is not None else http_authority.read_state(store)
+                    st_loaded = authority_state if authority_state is not None else http_authority.read_state(store)
+                    read_context['authority_state'] = st_loaded
+                    if action == 'scores' and isinstance(st_loaded, dict):
+                        raw_nudges = (st_loaded.get('nudges') or {}).get(name) if isinstance(st_loaded.get('nudges'), dict) else None
+                        if isinstance(raw_nudges, list):
+                            read_context['nudges'] = [
+                                {'actor': n.get('lane') or n.get('actor'), 'reason': n.get('reason'),
+                                 'created_at': n.get('created_at'), 'project_id': n.get('project_id', name),
+                                 'id': n.get('id')}
+                                for n in raw_nudges if isinstance(n, dict)
+                            ]
                 except (OSError, ValueError, http_authority.AuthorityDenied):
                     read_context['authority_state'] = None
+                if action == 'wait' and '--coordinator' in args:
+                    read_context['wake_status_root'] = Path(store).parent
+                    if (authority_config is not None and isinstance(request, dict)
+                            and isinstance(request.get('wake_context'), dict)):
+                        read_context['wake_context'] = request['wake_context']
                 read_context['attention_service'] = authority_config is not None and (
                     require_authority or (action == 'work' and '--wake-candidates' in args))
                 if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
                     from lane_state import due_moment
                     read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')
+                if action == 'scores':
+                    # The own set is decided here (never taken from request data as sent), and the
+                    # roll-up's two transport parameters travel as fields: ``full`` (a whole
+                    # report the caller merges before paging) and ``budget_seconds`` (what is
+                    # left of the caller's work budget for this project's fold).
+                    read_context['own_actors'] = scores_own_actors(request, path, actor, authority_config,
+                                                                   key_principal, lanes_owners)
+                    if isinstance(request, dict):
+                        read_context['full'] = request.get('full') is True
+                        budget = request.get('budget_seconds')
+                        read_context['budget_seconds'] = (float(budget) if isinstance(budget, (int, float))
+                                                           and not isinstance(budget, bool) else None)
+                    # A void by a caller who is not the assessor stands on the LIVE caller (Slice
+                    # 1 r5 review, item 1): decided HERE on the state read above, from the
+                    # descriptor the service sent, as the account of its session or the agent of
+                    # its credential, never from the actor the request names; and the fold judges
+                    # grants on the clock that descriptor carries (item 2), as the service does.
+                    # The descriptor is the service's own only where this endpoint was launched
+                    # with the authority store (``authority_config``: a command-line flag no
+                    # request can set). On the host route the block is the caller's own writing,
+                    # checked by nobody, and is ignored as the kit ignores it elsewhere there
+                    # (Opus's r6 review, r8): it names no holder and carries no clock; the host's
+                    # operators are the host's and the fold runs on the host clock.
+                    trusted = authority_config is not None
+                    read_context['coordinate_holder'] = (
+                        coordinate_holder(read_context['authority_state'], request, name)
+                        if trusted and isinstance(read_context.get('authority_state'), dict)
+                        and isinstance(request, dict) else None)
+                    read_context['authority_clock'] = (
+                        descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
+                        if trusted else (None, None))
             if action == 'review':
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
-            if action=='review' and authority_config is not None:
+            if action in ('review','scores') and authority_config is not None:
                 try:
                     import http_authority
                     import review_standards
@@ -2030,6 +2347,20 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     _,active_person,same_party_pair=review_standards._build_state_person_helpers(st,name)
                     auth_desc=request.get('authority') if isinstance(request.get('authority'),dict) else {}
                     uid=auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'),str) else None
+                    cred_id=auth_desc.get('credential_id') if isinstance(auth_desc.get('credential_id'),str) else None
+                    cred_rec=(st.get('credentials') or {}).get(cred_id) if cred_id and isinstance(st,dict) else None
+                    agent_id=cred_rec.get('agent_id') if isinstance(cred_rec,dict) and isinstance(cred_rec.get('agent_id'),str) else None
+                    is_agent_cred=auth_desc.get('via')=='credential' and bool(agent_id)
+                    score_names=[n for n in (actor,uid) if isinstance(n,str) and n]
+                    def _score_same_party(cand):
+                        if not (same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))):
+                            return False
+                        if is_agent_cred and isinstance(st,dict):
+                            decision=http_authority.by_agent_approval(
+                                st,name,agent_id,cand,None,time.time(),names=score_names)
+                            if decision.allowed:
+                                return False
+                        return True
                     read_context['standards_context']={
                         'actor_user_id':uid,
                         'actor_owner_person':uid,
@@ -2037,15 +2368,19 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         'active_person_checker':active_person,
                         'same_party_pair':same_party_pair,
                         'same_party_with_actor':lambda cand:(same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))),
+                        'score_same_party_with_actor':_score_same_party,
                     }
                 except Exception:
                     pass
             if git_obs is not None:
                 read_context['git_observation']=git_obs
+            ci_gate=configured_ci_gate(path) if action=='review' else None
             result=work_execute(path,actor,action,args,request.get('attachments',{}),runner,
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
                                 review_writes=review_writes,
+                                external_builder=external_builder,
+                                known_names=known_names,
                                 provenance_writes=provenance_writes,
                                 independent_approval=rules['independent_approval'],
                                 coordinator_writes=rules['coordinator_writes'],
@@ -2053,6 +2388,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name),
                                 lanes_scope=lanes_scope,
                                 identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
+                                ci_gate=ci_gate,
                                 # Only the direct read passes rows: every other read's call is as it was.
                                 **({'rows':rows} if rows is not None else {}),
                                 **read_context)
@@ -2574,6 +2910,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             return stdout
         writing=args[:1] and args[0] in ('propose','revise','accept','web-verify','report','web-verify-check','report-check')
         if writing and not by_service:
+            if (jjbp_wrapper is not None and authority_config is None and not require_authority
+                    and args[0] in ('propose', 'revise')):
+                from jjbp_interface_drafts import admitted
+                options = admitted(root, path, jjbp_wrapper, name, actor, key_principal, key_projects)
+                if options is not None:
+                    return _write_jjbp_interface(root, path, request, args, run, run_warnings,
+                                                 jjbp_wrapper, name, actor, key_projects, key_principal,
+                                                 lambda other: project_dir(root, other))
             return {'returncode':2,'stdout':'','stderr':'Interface writes need authenticated web authority or the operator interface-apply command.\n','records_status':403}
         def ctx_for(writing):
             from http_authority import read_state,decide,CAP_READ,CAP_COORDINATE
@@ -2620,8 +2964,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             context=ctx_for(False)
             configuration=deployment_document(root/'deployment.private.json') if (root/'deployment.private.json').is_file() else {}
             listed=configured_verifiers(root)
-            result=interface_records.read(args,run,configured_operators(root),verification=lambda entry:
-                context.compatibility(entry,verifiers=listed,config=configuration,journal=path))
+            operators=configured_operators(root)
+            origin=_interface_origin(root,path,name,operators) if args[:1]==['get'] else None
+            result=interface_records.read(args,run,operators,verification=lambda entry:
+                context.compatibility(entry,verifiers=listed,config=configuration,journal=path),origin=origin)
             usage,coverage=context.usage()
             result['program_coverage']=coverage
             for item in result.get('items', [result] if 'record' in result else []):
@@ -2707,6 +3053,16 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         import interface_lock
         with interface_lock.held(root):
             context=ctx_for(True)
+            if coordinator:
+                from jjbp_interface_drafts import web_draft_author, web_draft_lineage
+                context.web_draft_lineage = lambda row, revisions: web_draft_lineage(
+                    root, path, context.operators, context.authority_state, payload,
+                    actor, user_id, row, revisions,
+                )
+                context.web_draft_proof = lambda row, revisions, author: web_draft_author(
+                    root, path, context.operators, context.authority_state, payload,
+                    actor, user_id, row, revisions, author,
+                )
             try:context.prepare(payload)
             except interface_records.Refusal as error:
                 return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':error.status}
@@ -3102,7 +3458,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              identity_names=assignee_display_names(root,path,authority_config),
                                                              git_observation=brief_git_obs,
                                                              standards_same_party_pair=std_pair,
-                                                             standards_active_person=std_active),'stderr':''.join(run_warnings)}
+                                                             standards_active_person=std_active,
+                                                             # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
+                                                             authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),briefing_effect,
                                authority_config=authority_config,
@@ -3627,6 +3985,32 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                      runner=runner,identity_check=delegation_authority)
             except delegations.DelegationRefusal as error:
                 return refused(error)
+    if action=='lookup-sources':
+        import lookup_sources
+        from http_authority import AuthorityDenied, CAP_READ, read_state
+        args=request.get('args',[])
+        def _require_read_authority():
+            try:
+                if not verified_web_authority(request,authority_config,CAP_READ,name):
+                    return {'returncode':2,'stdout':'','stderr':'Verified read authority required in this project\n','lookup_status':403}
+            except AuthorityDenied as error:
+                return {'returncode':2,'stdout':'','stderr':str(error)+'\n','lookup_status':error.status}
+            return None
+        denied=_require_read_authority()
+        if denied is not None:
+            return denied
+        if not isinstance(args,list) or not args or any(k not in lookup_sources.KINDS for k in args) or len(set(args))!=len(args):
+            return {'returncode':2,'stdout':'','stderr':'Select the decision or requirement lookup sources\n','lookup_status':422}
+        def bounded_run(argv,max_bytes,timeout):
+            return native.run_bounded(native.argv(root,path,actor,argv),environment(root),max_bytes,timeout=timeout)
+        # Export and receipt scan run outside the project coordination lock; re-check live authority post-read.
+        answer=lookup_sources.read(path,name,run=bounded_run,
+                                   state=read_state(authority_config.store),
+                                   operators=configured_operators(root),kinds=tuple(args))
+        denied=_require_read_authority()
+        if denied is not None:
+            return denied
+        return {'returncode':0,'stdout':json.dumps(answer,ensure_ascii=False)+'\n','stderr':''}
     if action=='decision-attest':
         # An author's attestation of a decision row's exact text (kittrial-5bb.454 r2). `read` is for any member; `attest`
         # only for the author's own web session or agent, its standing checked in the library call under the lock.
@@ -4217,6 +4601,9 @@ CONTRIBUTOR_COMMANDS = (
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
      'bounded, permission-first topic search in this project'),
+    ('scores ...', 'per-lane and per-model agent scores, or record/void a claim check (--days, --lane, --model, --limit, --offset, --json)'),
+    ('lookup [--file FILE | --stdin | --q TEXT | --id ID] [--kind KIND] [--limit N] [--cursor TOKEN] [--json]',
+     'search project decisions, requirements and available owner facts before asking a person'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -4275,7 +4662,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'wait','waiting','find','scores','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 
@@ -4532,6 +4919,19 @@ def framed_files(root,path,actor,header,frame):
     except task_files.Refusal as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','task_file_status':error.status}
 
+class _DuplicateEnvelopeKey(ValueError):
+    """Duplicate JSON key in an endpoint stdin envelope or framed header (kittrial-5bb.680 r3, r8)."""
+
+
+def _unique_envelope_object(pairs):
+    out={}
+    for key,value in pairs:
+        if key in out:
+            raise _DuplicateEnvelopeKey('duplicate JSON field in request envelope: %r'%key)
+        out[key]=value
+    return out
+
+
 def read_request(fd):
     """``(request, frame, refusal)``: the request on ``fd``, read as the old reader did unless it is a framed header.
 
@@ -4555,7 +4955,9 @@ def read_request(fd):
         if FRAME_SNIFF.match(head):return None,None,task_files.Refusal(413,'payload_too_large','The request header is over its %s limit; nothing was read or stored.'%task_files.size_text(task_files.HEADER_LIMIT))
     else:
         try:
-            header=record_json.loads(line.decode('utf-8'))
+            header=record_json.loads(line.decode('utf-8'),object_pairs_hook=_unique_envelope_object)
+        except _DuplicateEnvelopeKey as dup:
+            raise ValueError(str(dup)) from None
         except (ValueError,UnicodeDecodeError):
             header=None
         if isinstance(header,dict) and header.get('action') in task_files.FRAMED_ACTIONS:
@@ -4568,7 +4970,10 @@ def read_request(fd):
             text+=decoder.decode(b'',True);break
         text+=decoder.decode(chunk)
     if len(text)>2_000_000:raise ValueError('Request exceeds 2 MB')
-    return record_json.loads(text),None,None
+    try:
+        return record_json.loads(text,object_pairs_hook=_unique_envelope_object),None,None
+    except _DuplicateEnvelopeKey as dup:
+        raise ValueError(str(dup)) from None
 
 def main():
     # Keep stdin/stdout/stderr UTF-8 regardless of host locale or Windows legacy codepage:
@@ -4625,7 +5030,10 @@ def main():
         if descriptor is None:
             text=sys.stdin.read(2_000_001)
             if len(text)>2_000_000:raise ValueError('Request exceeds 2 MB')
-            request,frame,refusal=record_json.loads(text),None,None
+            try:
+                request,frame,refusal=record_json.loads(text,object_pairs_hook=_unique_envelope_object),None,None
+            except _DuplicateEnvelopeKey as dup:
+                raise ValueError(str(dup)) from None
         else:
             request,frame,refusal=read_request(descriptor)
         if refusal is not None:
@@ -4649,7 +5057,10 @@ def main():
         import raw_lifecycle
         if isinstance(e,raw_lifecycle.Refusal):
             answer['stderr']=f'ValueError: {e}\n'
-        from review_workflow import CoordinatorRuleRefusal, SameCommitChangesRequested
+        from review_workflow import CiGateRefusal, CoordinatorRuleRefusal, SameCommitChangesRequested
+        if isinstance(e,CiGateRefusal):
+            answer['stderr']=f'ValueError: {e}\n'
+            answer['refused']='ci-gate'
         if isinstance(e,CoordinatorRuleRefusal):
             # Preserve the host's ValueError sentence while identifying a kit rule
             # refusal explicitly. HTTP never decides this from words in stderr.

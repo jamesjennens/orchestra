@@ -1,4 +1,5 @@
 """Review/contribution transport and bounded current work queues."""
+import external_lanes
 import argparse
 import json
 from datetime import datetime, timezone
@@ -221,7 +222,8 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
                  '--recent', '--last', '--kind', '--role', '--silent-hours', '--silent-limit', '--silent-offset', '--days',
-                 '--until', '--reason', '--episode', '--request-id'}
+                 '--stale-offset', '--max-age',
+                 '--until', '--reason', '--episode', '--request-id', '--lane', '--model'}
 
 #: At most this many request ids are named per work item (a review record holds at most 20 items).
 PENDING_REQUEST_IDS_MAX = 20
@@ -425,6 +427,16 @@ def review_move(state, task, owned, named_reviewer=False, pending_items=0, redel
                                   assignee=assignee, open_items=open_items, respond_route=respond_route,
                                   open_items_total=open_items_total)
     return move, text
+
+
+def project_coordinators(authority, authority_state, project):
+    """The project's coordinators as the lane board counts them (kittrial-5bb.663 A, factored from queue).
+
+    The operators plus the project's ``coordinator`` and ``owner`` members. The board and the
+    lane-state writer (``waiting_on_actor``) both call this, so they name the same coordinator.
+    """
+    from waits import _http_project_role_members
+    return set(authority.operators) | _http_project_role_members(authority_state, project, ('coordinator', 'owner'))
 
 
 def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
@@ -697,7 +709,8 @@ def help_payload(action='work'):
                    '[--since-checkpoint | --since-my-checkpoint] [--kind comment|event] [--cursor TOKEN] '
                    '[--body-budget BYTES]',
         'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | checkpoint TASK --directions [--offset N] [--limit N]',
-        'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+        'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--stale-offset N] [--max-age N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+        'scores': 'scores [--days N|all] [--lane ACTOR] [--model MODEL] [--limit N] [--offset N] [--json] | scores assess TASK --file payload.json | scores void TASK --file payload.json',
     }
     payload = {'schema_version': 1, 'contract': CONTRACT_VERSION, 'command': action,
                'usage': usage.get(action, action),
@@ -977,7 +990,7 @@ def help_options(action):
         ]
     if action == 'waiting':
         return [
-            {'flag': '--on-me', 'description': 'show waits addressed to your actor or any live role you hold (plus silent lanes if you coordinate or own them)'},
+            {'flag': '--on-me', 'description': 'show the waits addressed to you exactly (your actor, a reviewer name on a pending request, or a live role you hold) (plus silent lanes if you coordinate or own them); --role or --all for the broader authority view'},
             {'flag': '--all', 'description': 'show all open waits and silent lanes in scope (oldest first)'},
             {'flag': '--role ROLE', 'description': 'filter waits by waited-on role or actor id'},
             {'flag': '--silent-hours N', 'description': 'silent-lane inactivity threshold in hours 1..168 (default 4)'},
@@ -987,7 +1000,20 @@ def help_options(action):
             {'flag': '--offset N', 'description': 'waits page offset >= 0 (default 0)'},
             {'flag': '--silent-limit N', 'description': 'silent lanes per page 1..200 (defaults to --limit)'},
             {'flag': '--silent-offset N', 'description': 'silent lanes page offset >= 0 (default 0)'},
+            {'flag': '--stale-offset N', 'description': 'stale waits page offset >= 0 (default 0): a wait older than 14 days, or without a readable start, is listed under stale, oldest first, not in items'},
+            {'flag': '--max-age N', 'description': 'list only waits at most N hours old (1..8760); older waits are dropped and counted in aged_out_count. Default: the waiting_max_age_hours config value, else no bound'},
             {'flag': '--request-id ID', 'description': 'idempotency key for waiting snooze retries (requires a principal-bound SSH key)'},
+            *common,
+        ]
+    if action == 'scores':
+        return [
+            {'flag': '--days N|all', 'description': 'window in days 1..365 or all (default 30)'},
+            {'flag': '--lane ACTOR', 'description': 'filter scores to one lane actor'},
+            {'flag': '--model MODEL', 'description': 'filter scores to one model or model family'},
+            {'flag': '--limit N', 'description': 'rows per page 1..100 (default 50)'},
+            {'flag': '--offset N', 'description': 'page offset >= 0 (default 0)'},
+            {'flag': 'assess TASK --file payload.json', 'description': 'record an independent claim check (Kind: score-assessment-v1); no office codes, client data, credentials or personal matters in any record'},
+            {'flag': 'void TASK --file payload.json', 'description': 'append a void record for an assessment (Kind: score-assessment-void-v1)'},
             *common,
         ]
     return common
@@ -1156,16 +1182,18 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     checkpoint_states={}
     attention_snapshots={}
     attention_selections={}
-    from waits import _AuthorityResolver, _http_project_role_members, _task_episodes_and_waits, load_frozen_ledger
+    from waits import (_AuthorityResolver, _http_project_role_members, _task_episodes_and_waits, load_frozen_ledger,
+                       project_event_times, project_terminal_statuses)
     project = project_id or (journal.name if journal is not None else '')
     authority = _AuthorityResolver(project, operators, owners, authority_state)
-    coordinators = set(authority.operators) | _http_project_role_members(
-        authority_state, project, ('coordinator', 'owner'),
-    )
+    coordinators = project_coordinators(authority, authority_state, project)
     coordinator = next(iter(coordinators)) if len(coordinators) == 1 else None
     coordinator_allowed = comment_authority or (lambda who: authority.matches(who, 'coordinator'))
     now = now if now is not None else datetime.now(timezone.utc)
     wait_ledger = None
+    # kittrial-5bb.644 r5: the waiting read's G1 terminal statuses and G2 event times, on this path too.
+    wait_terminal_statuses = project_terminal_statuses(journal)
+    wait_event_times = None
     deadlines = []
     candidates = []
     wake_complete = True
@@ -1446,10 +1474,13 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                 (state == 'none' and checkpoint_data and checkpoint_data.get('history'))):
             if wait_ledger is None:
                 wait_ledger = load_frozen_ledger(journal)
+            if wait_event_times is None:
+                wait_event_times = project_event_times(rows)
             try:
                 open_waits, episodes = _task_episodes_and_waits(
                     row, project, now, authority, review=review, ledger=wait_ledger,
                     checkpoint_data=checkpoint_data, snapshot=full,
+                    terminal_statuses=wait_terminal_statuses, event_times=wait_event_times,
                 )
             except (ValueError, TypeError, KeyError):
                 wait_read = False
@@ -1561,6 +1592,19 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                       # requests, and whether this row is in their queue because they
                       # were NAMED rather than because they own the task.
                       'review_request':review_request,'review_requests':review_requests,
+                      # Additive (kittrial-5bb.637): bounded full list of open pending review
+                      # requests on this task (unfiltered by caller, omitted when empty to preserve
+                      # backward-compatible v1 item shape) and connected assignment notices so HTTP
+                      # /v1/agents/me/next & /wait can route named review requests to workers, scope
+                      # reviewer queues (.606), and wake reassigned workers to stop.
+                      **({'pending_review_requests':[{'request':r.get('request'),'reviewer':r.get('reviewer'),
+                                                      'contribution':r.get('contribution'),'summary':r.get('summary'),
+                                                      'author':r.get('author'),'timestamp':r.get('timestamp')}
+                                                     for r in (review.get('pending_review_requests') or [])[:20]]}
+                         if (review.get('pending_review_requests') or []) else {}),
+                      **({'all_assignment_notices':all_notices['items']}
+                         if (all_notices := (assignment_notices(row,journal.name,None,limit=5)
+                                             if journal is not None else {'items':[]}))['items'] else {}),
                       # Additive (kittrial-5bb.115): a reviewer recommends approving the current
                       # contribution and nobody has decided yet; and who recommends it.
                       'recommended':bool(review.get('recommended')),
@@ -1725,11 +1769,213 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
-def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
+def _scores_coordinators(operators, authority_state, project_name, authority_clock=None):
+    """Whose void of any assessment the fold honours in ``project_name`` (kittrial-5bb.650.4).
+
+    The host's operators; the project's owners and coordinators by role and its superusers, each
+    an account that still coordinates there (``http_authority.still_coordinates``: a disabled
+    one has no standing, Slice 1 r5 review, item 2); and the agents whose coordinator grant is
+    in effect. The grant and the credential behind it are judged on the clock the request's
+    descriptor carries (``authority_clock``, the service's ``(now, raw_now)``: the fold answers
+    as the service that sent the request judges, not on a clock of the endpoint's own), the
+    host clock alone where the request carries none, as the endpoint's own ``decide`` does.
+    The actor a request names is never in this set for being named: who may WRITE a void by
+    another party's standing is the live caller alone (``execute``, below).
+    """
+    import time
+    from http_authority import coordinator_grant_holders, still_coordinates
+    coords = {name for name in (operators or ()) if isinstance(name, str) and name}
+    if isinstance(authority_state, dict):
+        memberships = (authority_state.get('memberships') or {}).get(project_name) or {}
+        if isinstance(memberships, dict):
+            for uid, role in memberships.items():
+                if role in ('owner', 'coordinator') and isinstance(uid, str) \
+                        and still_coordinates(authority_state, {'user_id': uid}, project_name):
+                    coords.add(uid)
+        users = authority_state.get('users') or {}
+        if isinstance(users, dict):
+            for uid, user in users.items():
+                if isinstance(user, dict) and user.get('superuser') and isinstance(uid, str) \
+                        and still_coordinates(authority_state, {'user_id': uid}, project_name):
+                    coords.add(uid)
+        # The grant lives with the project (``coordinator_grants``) and is judged live, as the
+        # service judges it (Slice 1 r5, review item 1): a revoked grant, a lowered account or a
+        # lapsed credential ends the standing at the next read, as a membership does.
+        now, raw_now = authority_clock if authority_clock is not None else (None, None)
+        now = time.time() if now is None else now
+        coords |= coordinator_grant_holders(authority_state, project_name, now,
+                                            raw_now if raw_now is not None else time.time())
+    return coords
+
+
+def lazy_owners(owners):
+    """``owners`` as a zero-argument reader that calls a callable once, on first use and not before.
+
+    A score's same-party check needs the project's actor -> principal map; a write that carries no
+    score must not read the session registry at all (kittrial-5bb.650.4 r9, review item 1). With
+    ``coordinator_writes`` or ``independent_approval`` on and a damaged registry, an eager read
+    refused every review write, where main refuses only the writes whose own rule needs the map:
+    a listed operator's approval is written without a registry read.
+    """
+    cache=[]
+    def read():
+        if not cache:
+            cache.append(owners() if callable(owners) else (owners or {}))
+        return cache[0]
+    return read
+
+
+def pin_tool_model(payload,std_extracted):
+    """(tool, model) of a contribution's standards pin. kittrial-5bb.668: a carried contribution's model is the builder
+    lane's LISTED model family, labelled as listed, never the carrier's declaration (C4)."""
+    carried=payload.get('carried_for')
+    if isinstance(carried,dict) and isinstance(carried.get('model_family'),str):
+        return 'listed for lane %s'%carried['lane'],carried['model_family']
+    return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
+
+
+def _wake_agent_id(actor, agents):
+    """Resolve an agent ID from a lane actor or credential sub-label ('<agent_id>/<label>').
+
+    Reuses the namespace-head rule of ``claim_limit.actor_holds`` and ``lanes.holder_retired``.
+    """
+    if not isinstance(actor, str) or not actor:
+        return None
+    head = actor.split('/', 1)[0]
+    if not actor_holds(actor, head):
+        return None
+    return head if isinstance(agents.get(head), dict) else None
+
+
+def _wake_row_project_eligible(row, rec, authority_state, project_id, http_authority):
+    """Whether a held lane row is currently eligible in ``project_id`` for wake enrichment (R20-02).
+
+    Uses ``lanes.py``'s ``holder_retired`` signal plus current project grant / owner membership;
+    a disabled agent that is STILL granted in ``project_id`` keeps ``agent-disabled`` reporting.
+    """
+    if project_id:
+        if project_id not in (rec.get('projects') or ()):
+            return False
+        if not http_authority.account_in_project(authority_state, rec.get('owner'), project_id):
+            return False
+    retired = bool(row.get('holder_retired') or 'holder_retired' in (row.get('flag_tasks') or {}))
+    if retired and (not project_id or rec.get('enabled', False)):
+        return False
+    return True
+
+
+def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_root, wake_context=None, project_id=None):
+    """Fold NOT AWAKE held-task web agents into ``lanes_payload`` inside the ONE canonical wait read (kittrial-5bb.637 r14/r15)."""
+    if not isinstance(lanes_payload, dict) or not isinstance(authority_state, dict) or wake_status_root is None:
+        return lanes_payload
+    items = lanes_payload.get('items') or []
+    agents = authority_state.get('agents') or {}
+    if not items or not isinstance(agents, dict):
+        return lanes_payload
+    held_web = [row.get('actor') for row in items
+                if isinstance(row, dict) and row.get('held')
+                and _wake_agent_id(row.get('actor'), agents) is not None]
+    if not held_web:
+        return lanes_payload
+    import math
+    import time
+    import http_authority
+    import wake_status
+    store = wake_status.WakeStatusStore(wake_status_root)
+    ctx = wake_context if isinstance(wake_context, dict) else {}
+    has_service_writes = isinstance(wake_context, dict) and isinstance(wake_context.get('last_write_at'), dict)
+    wall_now = time.time()
+    expiry_now = ctx.get('now') if http_authority._finite_clock(ctx.get('now')) else wall_now
+    raw_now = ctx.get('raw_now') if http_authority._finite_clock(ctx.get('raw_now')) else wall_now
+    credential_ttl = (ctx.get('credential_ttl')
+                      if http_authority._finite_clock(ctx.get('credential_ttl')) else (30 * 86400))
+    raw_writes = ctx.get('last_write_at') if has_service_writes else {}
+    writes = {k: v for k, v in raw_writes.items() if isinstance(k, str) and isinstance(v, str)}
+    raw_seen = ctx.get('last_seen_at') if isinstance(ctx.get('last_seen_at'), dict) else {}
+    seen_map = {k: v for k, v in raw_seen.items() if isinstance(k, str) and isinstance(v, str)}
+    creds_all = (authority_state.get('credentials') or {}).values() if isinstance(authority_state.get('credentials'), dict) else ()
+    changed = False
+    enriched = []
+    for row in items:
+        if not isinstance(row, dict) or not row.get('held'):
+            enriched.append(row)
+            continue
+        actor = row.get('actor')
+        aid = _wake_agent_id(actor, agents)
+        rec = agents.get(aid) if aid is not None else None
+        if not isinstance(rec, dict) or not _wake_row_project_eligible(row, rec, authority_state, project_id, http_authority):
+            enriched.append(row)
+            continue
+        sidecar = store.read(aid)
+        if not isinstance(sidecar, dict) or sidecar.get('client_kind') != 'vscode-bridge':
+            enriched.append(row)
+            continue
+        creds = []
+        for raw in creds_all:
+            if not isinstance(raw, dict) or raw.get('agent_id') != rec.get('id'):
+                continue
+            expires = raw.get('expires_at')
+            cap = http_authority.credential_expiry_cap(raw)
+            eff_exp = expires
+            if cap is not None and type(expires) is not bool and isinstance(expires, (int, float)) and math.isfinite(expires):
+                eff_exp = min(float(expires), cap)
+            working = http_authority.credential_live(
+                raw, expiry_now, raw_now, credential_ttl=credential_ttl,
+            )
+            c_item = {'id': raw.get('id'), 'working': working, 'revoked': bool(raw.get('revoked')), 'expires_at': eff_exp}
+            if raw.get('revoked_at') is not None:
+                c_item['revoked_at'] = raw.get('revoked_at')
+            creds.append(c_item)
+        persisted_seen = rec.get('last_seen_at')
+        observed_seen = seen_map.get(aid)
+        effective_seen = persisted_seen
+        if observed_seen is not None:
+            obs_dt = wake_status._parse_iso(observed_seen)
+            per_dt = wake_status._parse_iso(persisted_seen)
+            if obs_dt is not None and (per_dt is None or obs_dt >= per_dt):
+                effective_seen = observed_seen
+        snap = {
+            'id': rec['id'],
+            'enabled': bool(rec.get('enabled')),
+            'disabled_at': rec.get('disabled_at'),
+            'last_credential_ended_at': rec.get('last_credential_ended_at'),
+            'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+            'last_seen_at': effective_seen,
+            'credentials': creds,
+        }
+        # Rule 6 (server-detected copilot-no-response) depends on the HTTP service's in-memory
+        # last_write_at map; without wake_context (CLI wait), skip rule 6 while keeping rules 1-5
+        # (disabled, key deadlines, explicit Bridge reasons, watch-off, auto-wake-disabled, heartbeat).
+        # Designed residual (kittrial-5bb.637 Opus r16 N-1): because standalone CLI wait cannot see
+        # the service's in-memory writes, a genuinely silent agent after a wake is detected by the
+        # HTTP coordinator wait (with wake_context), not by standalone CLI wait.
+        has_act = has_service_writes and any(
+            isinstance(e, dict) and e.get('whose_move') in ('holder', 'you') for e in (row.get('held') or [])
+        )
+        ev = wake_status.evaluate(
+            snap, sidecar, now=raw_now, has_actionable_work=has_act,
+            last_write_at=writes.get(aid),
+        )
+        if ev.get('wake_state') == 'not-awake':
+            updated = dict(row)
+            updated['agent_not_awake'] = True
+            updated['wake_reason'] = ev.get('wake_reason')
+            updated['not_awake_since'] = ev.get('not_awake_since')
+            enriched.append(updated)
+            changed = True
+        else:
+            enriched.append(row)
+    return dict(lanes_payload, items=enriched) if changed else lanes_payload
+
+
+def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
-            attention_now=None):
+            own_actors=None,nudges=None,
+            full=False,budget_seconds=None,coordinate_holder=None,authority_clock=None,
+            attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None,
+            wake_status_root=None,wake_context=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1741,7 +1987,18 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     ``lanes_scope`` is the route's lanes isolation (kittrial-5bb.263): ``'all'`` on the
     host route and the bound-key coordinator route, ``'own'`` for a bound key whose actor
     is not a configured operator, so a lane sees only its own board row. It defaults to
-    ``'all'``, so every existing caller is unchanged."""
+    ``'all'``, so every existing caller is unchanged.
+
+    ``coordinate_holder`` (kittrial-5bb.650.4 Slice 1 r5 review, item 1) is the actor the LIVE
+    caller of a score-assessment void may stand as, decided by the endpoint from the request's
+    descriptor (``http_authority.coordinate_holder``), and ``authority_clock`` the clocks that
+    descriptor carries, ``(now, raw_now)``, for the fold's judgement of grants.
+
+    ``waiting_now`` (kittrial-5bb.644 r3) is the clock of the ``waiting`` read when the
+    caller has one: the 14-day cut that moves a wait to the stale group reads it, so a
+    test that dates its rows against a fixed clock gives that clock here instead of
+    depending on the wall-clock date. ``None`` (every server and CLI caller) reads the
+    wall clock."""
     # Help is recognised anywhere as a standalone token and never touches the
     # native export, the coordination lock or an attachment.
     if help_requested(args):
@@ -1749,6 +2006,37 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if action in ('review','handoff'):
         # Structured output is already JSON; accept the flag consistently with brief/show/work.
         args=[token for token in args if token!='--json']
+    scores_sub=None
+    if action=='scores':
+        if args[:1] in (['assess'],['void']):
+            scores_sub=args[0]
+            args=[token for token in args[1:] if token!='--json']
+        else:
+            import agent_scores
+            parsed=agent_scores.parse_read_args(args)
+            from read_cache import cached_export_rows
+            from reserved_comments import RECORD_ANCHOR_LABELS
+            from lifecycle import host_snapshot
+            def _load_score_rows():
+                raw=cached_export_rows(path.parent.parent, path, run)
+                classified=record_json.classify(raw,run,sorted(RECORD_ANCHOR_LABELS)+['gt:slot'],['event','gate'])
+                return host_snapshot(classified, run=run, project=path)
+            coordinators=_scores_coordinators(operators,authority_state,path.name,
+                                              authority_clock=authority_clock)
+            try:
+                report=agent_scores.cached_project_scores(
+                    path.parent.parent, path, run, days=parsed['days'], scope=lanes_scope,
+                    actor=actor, own_actors=own_actors, authority_state=authority_state,
+                    nudges=nudges, coordinators=coordinators, rows_loader=_load_score_rows,
+                    budget_seconds=budget_seconds)
+            except agent_scores.ScoresBudgetExceeded:
+                # The caller's work budget ran out before every task was folded: the project was
+                # NOT read within it, and the answer says so instead of a report that is short.
+                return {'budget_exceeded':True,'project':path.name,'budget_seconds':budget_seconds}
+            # ``full`` (the cross-project roll-up): the whole report, which the caller merges
+            # before paging; otherwise one page of this project's report.
+            return agent_scores.filter_scores(report, lane=parsed['lane'], model=parsed['model'],
+                                              limit=parsed['limit'], offset=parsed['offset'],full=full)
     if action in ('work','wait','waiting'):
         summary_ids = None
         if action == 'work' and args[:1] == ['summary']:
@@ -1780,7 +2068,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             from sessions import read_registry
             return waits_read(rows,actor,read_registry(path),args,operators=operators,
                               journal=path,scope=lanes_scope,project=path.name,
-                              authority_state=authority_state,identity_names=identity_names)
+                              authority_state=authority_state,identity_names=identity_names,
+                              now=waiting_now)
         if action=='wait':
             # The blocking wait's ONE read per poll (kittrial-5bb.285). The export is already
             # in hand: the worker form needs no further read, and the coordinator form's lane
@@ -1798,6 +2087,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                          operators=operators,journal=path,scope=lanes_scope,comment_authority=comment_authority,
                                          project=path.name,authority_state=authority_state,
                                          comment_caller=comment_caller)
+                lanes_payload=_enrich_coordinator_lanes_wake(lanes_payload,authority_state,wake_status_root,wake_context=wake_context,project_id=path.name)
                 queue_payload=queue(rows,actor,['--limit',str(WORK_LIMIT_MAX)],path/'.handoff-requests',
                                     operators=operators,journal=path,reference_attention=False,
                                     verifiers=verifiers,independent_approval=independent_approval,
@@ -1868,7 +2158,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if len(args)!=2 or not args[1].startswith('@attachment:'):raise ValueError('A JSON file attachment is required')
     item=attachments.get(args[1].partition(':')[2],{})
     if not isinstance(item,dict) or item.get('flag') not in ('--file','-f') or not isinstance(item.get('text'),str):raise ValueError('Invalid attachment')
-    payload=record_json.loads(item['text'])
+    from export_requirements import _unique
+    payload=record_json.loads(item['text'],object_pairs_hook=_unique)
     if not isinstance(payload,dict) or payload.get('task')!=task:raise ValueError('Payload task mismatch')
     if action=='handoff':
         from handoff import execute as handoff
@@ -1879,30 +2170,125 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             from handoff import disposition as handoff_disposition
             return handoff_disposition(path,actor,payload,run)
         return handoff(path,actor,payload,run)
+    if action=='scores':
+        import agent_scores
+        from lifecycle import read_event_rows, host_snapshot
+        rows=host_snapshot(read_event_rows(run), run=run, project=path)
+        if scores_sub=='assess':
+            score_owners=lazy_owners(owners)
+            std_ctx=standards_context or {}
+            extra_same_party=std_ctx.get('score_same_party_with_actor') or std_ctx.get('same_party_with_actor')
+            from review_workflow import same_party as _rw_same_party
+            def _independent_pair(left, right):
+                if _rw_same_party(left, right, score_owners()):
+                    return False
+                if callable(extra_same_party) and extra_same_party(right):
+                    return False
+                return True
+            # The registry is read by _independent_pair when the same-party check runs, and not
+            # before: execute_assessment never reads ``owners`` when ``independent_check`` is
+            # given, and its earlier refusals (a malformed payload, the assessor scoring their own
+            # work) need none (kittrial-5bb.650.4 r10, review item assess-still-eager).
+            return agent_scores.execute_assessment(
+                rows, task, actor, payload, run, independent_check=_independent_pair, owners=None)
+        # A void by a caller who is not the assessor is written only when the LIVE caller holds
+        # ``coordinate`` (Slice 1 r5 review, item 1): the host's operators, and the actor the
+        # endpoint decided the request's descriptor may stand as (``coordinate_holder``: the
+        # account of a session, the agent of a granted agent's credential). Nobody else's
+        # standing is lent to the write, and the actor the request names is credited for
+        # nothing: an owner's worker credential, whose actor reads as the owner's, voids by
+        # nobody's standing. What the fold honours is decided per record at read.
+        write_set={name for name in (operators or ()) if isinstance(name,str) and name}
+        if coordinate_holder:
+            write_set.add(coordinate_holder)
+        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=write_set)
     from lifecycle import read_event_rows
     rows=read_event_rows(run)
     from lifecycle import host_snapshot
     rows=host_snapshot(rows, run=run, project=path)
+    import agent_scores
     import review_standards
-    cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload)
+    payload_no_score,_=agent_scores.strip_score_fields(payload)
+    cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload_no_score)
+    # kittrial-5bb.680 (G2): missing/None ci_gate fails closed on approve; never means 'off'.
+    if cleaned_payload.get('operation')=='approve' and ci_gate is None:
+        raise ValueError('approve refused: project CI gate configuration was not supplied; a missing gate fails closed')
     std_store=review_standards.HostStandardsStore(path,path.name,shared_loader=review_standards.host_shared_loader_for(path))
     reg_status,_,_=std_store.inspect_register_raw()
+    op=cleaned_payload.get('operation')
+    matches=[row for row in rows if row.get('id')==task and row.get('issue_type')!='event']
+    issue_row=matches[0] if len(matches)==1 else None
+    # The owners are read when a score's same-party check first needs them, not here (lazy_owners).
+    score_owners=lazy_owners(owners)
+    std_ctx=standards_context or {}
+    extra_score_same_party=std_ctx.get('score_same_party_with_actor') or std_ctx.get('same_party_with_actor')
+    from review_workflow import same_party as _rw_same_party_score
+    def _score_independent(left, right):
+        if _rw_same_party_score(left, right, score_owners()):
+            return False
+        if callable(extra_score_same_party) and extra_score_same_party(right):
+            return False
+        return True
+    has_piggyback=(any(k in payload and payload[k] is not None for k in agent_scores.SCORE_TOP_FIELDS)
+                   or (isinstance(payload.get('items'), list)
+                       and any(isinstance(i, dict) and i.get(agent_scores.CLAIM_TAG) not in (None, False)
+                               for i in payload['items'])))
+    piggyback_assess=None
+    if has_piggyback:
+        if op not in ('request-changes', 'approve', 'recommend'):
+            raise ValueError('Score assessment fields are only supported on request-changes, approve, and recommend')
+        cid=cleaned_payload.get('contribution')
+        subject_author=None
+        if issue_row is not None and isinstance(cid, str):
+            for comment in issue_row.get('comments') or ():
+                if isinstance(comment, dict) and str(comment.get('id'))==cid:
+                    subject_author=str(comment.get('author') or '')
+                    break
+        if subject_author:
+            piggyback_assess=agent_scores.piggyback_assessment_payload(
+                payload, task, cid, subject_author, cleaned_payload.get('operation_id'),
+                assessor_model=std_extracted.get('declared_model'))
+            if piggyback_assess is not None and not _score_independent(actor, subject_author):
+                raise ValueError('Score assessment refused: %s and %s are the same party; nothing was written.'
+                                 % (actor, subject_author))
+    if reg_status=='none' and std_extracted.get('declared_model') is not None and op in agent_scores.REVIEW_OPERATIONS:
+        agent_scores.review_model_payload(
+            task, 'pending-comment', op, std_extracted['declared_model'],
+            cleaned_payload.get('operation_id') or 'pending-op',
+            declared_tool=std_extracted.get('declared_tool'))
+    def _emit_score_siblings(res):
+        if not isinstance(res, dict):
+            return res
+        if (reg_status=='none' and std_extracted.get('declared_model') is not None
+                and op in agent_scores.REVIEW_OPERATIONS and res.get('comment_id')):
+            rm_payload=agent_scores.review_model_payload(
+                task, str(res['comment_id']), op, std_extracted['declared_model'],
+                cleaned_payload.get('operation_id'),
+                declared_tool=std_extracted.get('declared_tool'))
+            res['review_model']=agent_scores.execute_review_model(rows, task, actor, rm_payload, run)
+        if piggyback_assess is not None:
+            res['score_assessment']=agent_scores.execute_assessment(
+                rows, task, actor, piggyback_assess, run,
+                independent_check=_score_independent, owners=score_owners())
+        return res
     if reg_status=='none':
         if cleaned_payload.get('operation')=='recommend':
             # A reviewer's recommendation (kittrial-5bb.115) is a record beside the review
             # chain: it has its own writer and never passes through the chain's.
             from review_recommendations import execute as recommend
-            return recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path)
+            return _emit_score_siblings(recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path))
         from review_workflow import execute as review
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         if cleaned_payload.get('operation')=='request-changes':
             # Retry repairs a label update interrupted after the durable review comment.
             run(['update',task,'--remove-label','review-ready','--json'])
-        return result
+        return _emit_score_siblings(result)
 
     if reg_status=='active':
         std_store.reconcile_or_clean_staged(rows)
@@ -1974,7 +2360,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             if chk_st=='ok' and isinstance(chk_bundle,dict) and chk_bundle.get('status')=='staged':
                 committed_rec=dict(chk_bundle,status='committed',recommendation_id=rec_res['comment_id'])
                 std_store.commit_recommendation(cleaned_payload['operation_id'],rec_res['comment_id'],committed_rec)
-        return rec_res
+        return _emit_score_siblings(rec_res)
 
     if op=='contribute':
         if reg_status=='active':
@@ -1982,15 +2368,20 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 std_extracted.get('declared_tool'),std_extracted.get('declared_model'))
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         if reg_status=='active' and result.get('comment_id'):
+            stamped=dict(cleaned_payload)
+            if isinstance(cleaned_payload.get('carried_for'),dict):
+                stamped['carried_for']=external_lanes.lookup(external_lanes.load(path),cleaned_payload['carried_for']['lane'])
+            tool,model=pin_tool_model(stamped,std_extracted)
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
-                declared_tool=std_extracted.get('declared_tool'),
-                declared_model=std_extracted.get('declared_model'))
-        return result
+                declared_tool=tool,declared_model=model)
+        return _emit_score_siblings(result)
 
     if op=='request-changes':
         if issue_row is not None and reg_status=='active':
@@ -2036,11 +2427,13 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                             git_timed_out=git_timed_out and not git_tree_avail)
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         run(['update',task,'--remove-label','review-ready','--json'])
-        return result
+        return _emit_score_siblings(result)
 
     if op=='approve' and issue_row is not None:
         rstate=rw_project(issue_row,operators,path)
@@ -2097,9 +2490,11 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         try:
             result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                           review_writes=review_writes, independent_approval=independent_approval,
+                          external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                          known_names=known_names,
                           coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                           verifiers=verifiers, identity_names=identity_names,
-                          move_coordinator=comment_authority)
+                          move_coordinator=comment_authority, ci_gate=ci_gate)
         except BaseException:
             if staged_signoff is not None:
                 review_standards._safe_unlink(
@@ -2126,14 +2521,16 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                     existing_so=dict(existing_so,status='committed',approval_comment_id=result.get('comment_id'))
                     std_store.commit_signoff(cid_done,op_id,existing_so)
                 result['sign_off']=existing_so
-        return result
+        return _emit_score_siblings(result)
 
     result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                   review_writes=review_writes, independent_approval=independent_approval,
+                  external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                  known_names=known_names,
                   coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                   verifiers=verifiers, identity_names=identity_names,
-                  move_coordinator=comment_authority)
+                  move_coordinator=comment_authority, ci_gate=ci_gate)
     if op=='request-changes':
         # Retry repairs a label update interrupted after the durable review comment.
         run(['update',task,'--remove-label','review-ready','--json'])
-    return result
+    return _emit_score_siblings(result)

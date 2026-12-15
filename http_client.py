@@ -101,7 +101,10 @@ def _lifecycle_body_file(path):
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError('Lifecycle request file exceeds 1 MiB')
-    text = raw.decode('utf-8-sig')
+    return _lifecycle_body_text(raw.decode('utf-8-sig'))
+
+
+def _lifecycle_body_text(text):
     depth = 0
     quoted = escaped = False
     for char in text:
@@ -672,7 +675,9 @@ class Client:
                    supersedes=None, follows=None, contribution=None, items=None, resolutions=None,
                    reason=None, reviewer=None, request=None, item=None, disposition=None,
                    verdict=None, method=None, sha256=None, bytes_=None, hold=None,
-                   checks=None, adopt_recommendation=None, declared_tool=None, declared_model=None):
+                   checks=None, adopt_recommendation=None, declared_tool=None, declared_model=None,
+                   claims_held=None, claims_refuted=None, refuted_items=None,
+                   subject_model=None, assessor_model=None):
         """Record one contribution/review operation.
 
         The canonical backend forwards exactly the fields the operation needs, so the
@@ -706,7 +711,10 @@ class Client:
                 'disposition': disposition, 'verdict': verdict, 'method': method,
                 'sha256': sha256, 'bytes': bytes_, 'hold': hold,
                 'checks': checks, 'adopt_recommendation': adopt_recommendation,
-                'declared_tool': declared_tool, 'declared_model': declared_model}
+                'declared_tool': declared_tool, 'declared_model': declared_model,
+                'claims_held': claims_held, 'claims_refuted': claims_refuted,
+                'refuted_items': refuted_items, 'subject_model': subject_model,
+                'assessor_model': assessor_model}
         kept_nullable = {'operation_id'}
         if operation != 'recommend':
             kept_nullable.add('previous')
@@ -719,18 +727,57 @@ class Client:
                             % (quote(project, safe=''), quote(task, safe='')), body, key=key)
 
     def recommend(self, project, task, contribution, commit, verdict, summary, items=None, key=None,
-                  *, checks=None, declared_tool=None, declared_model=None):
+                  *, checks=None, declared_tool=None, declared_model=None,
+                  claims_held=None, claims_refuted=None, refuted_items=None,
+                  subject_model=None, assessor_model=None):
         """Record a recommendation beside the review chain, with no previous record."""
         extra = {}
-        if checks is not None:
-            extra['checks'] = checks
-        if declared_tool is not None:
-            extra['declared_tool'] = declared_tool
-        if declared_model is not None:
-            extra['declared_model'] = declared_model
+        for name, val in (('checks', checks), ('declared_tool', declared_tool),
+                          ('declared_model', declared_model), ('claims_held', claims_held),
+                          ('claims_refuted', claims_refuted), ('refuted_items', refuted_items),
+                          ('subject_model', subject_model), ('assessor_model', assessor_model)):
+            if val is not None:
+                extra[name] = val
         return self.add_review(project, task, 'recommend', contribution=contribution,
                                commit=commit, verdict=verdict, summary=summary, items=items,
                                key=key, **extra)
+
+    def scores(self, project=None, *, days=None, lane=None, model=None, limit=None, offset=None):
+        """Read per-project (``project`` set) or cross-project (``project is None``) agent scores."""
+        params = {}
+        if days is not None:
+            params['days'] = str(days)
+        if lane is not None:
+            params['lane'] = lane
+        if model is not None:
+            params['model'] = model
+        if limit is not None:
+            params['limit'] = str(limit)
+        if offset is not None:
+            params['offset'] = str(offset)
+        qs = ('?' + urlencode(params)) if params else ''
+        if project is None:
+            return self.request('GET', '/v1/scores%s' % qs)
+        return self.request('GET', '/v1/projects/%s/scores%s' % (quote(project, safe=''), qs))
+
+    def agent_scores(self, agent_id, *, days=None, model=None, limit=None, offset=None):
+        """Read per-agent scores across the agent's projects readable by the caller."""
+        params = {}
+        if days is not None:
+            params['days'] = str(days)
+        if model is not None:
+            params['model'] = model
+        if limit is not None:
+            params['limit'] = str(limit)
+        if offset is not None:
+            params['offset'] = str(offset)
+        qs = ('?' + urlencode(params)) if params else ''
+        return self.request('GET', '/v1/agents/%s/scores%s' % (quote(agent_id, safe=''), qs))
+
+    def add_score_assessment(self, project, task, body, key=None):
+        """Record or void an independent claim check on ``task``."""
+        return self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments'
+                            % (quote(project, safe=''), quote(task, safe='')), body, key=key)
 
     def delivery(self, project, task, *, contribution=None):
         qs = ('?' + urlencode({'contribution': contribution})) if contribution is not None else ''
@@ -859,10 +906,84 @@ class Client:
         query = urlencode({key: value for key, value in filters.items() if value is not None})
         return self.request('GET', path + ('?' + query if query else ''))
 
-    def history(self, project, task, limit=None, cursor=None):
-        return self.request('GET', '/v1/projects/%s/tasks/%s/history%s'
-                            % (quote(project, safe=''), quote(task, safe=''),
-                               _query(limit, cursor)))
+    def history(self, project, task, limit=None, cursor=None, *, order=None, since=None,
+                whole=None, recent=None, kind=None, since_checkpoint=False,
+                since_my_checkpoint=False, latest_checkpoint=False):
+        params = {}
+        if limit is not None:
+            params['limit'] = limit
+        if cursor:
+            params['cursor'] = cursor
+        if recent is not None:
+            params['recent'] = recent
+        if order is not None:
+            params['order'] = order
+        if since is not None:
+            params['since'] = since
+        if whole is not None:
+            params['whole'] = 'true' if whole else 'false'
+        if kind is not None:
+            params['kind'] = kind
+        if since_checkpoint:
+            params['since_checkpoint'] = 'true'
+        if since_my_checkpoint:
+            params['since_my_checkpoint'] = 'true'
+        if latest_checkpoint:
+            params['latest_checkpoint'] = 'true'
+        qs = ('?' + urlencode(params)) if params else ''
+        data = self.request('GET', '/v1/projects/%s/tasks/%s/history%s'
+                            % (quote(project, safe=''), quote(task, safe=''), qs))
+        # kittrial-5bb.529 condition 4: older released servers ignore unknown query keys and
+        # return 200 with the old behaviour. Refuse an unconfirmed 200 when any new mode is requested.
+        requested = []
+        if order is not None:
+            requested.append('order')
+        if since is not None:
+            requested.append('since')
+        if whole is not None:
+            requested.append('whole')
+        if requested:
+            caps = data.get('history_capabilities') if isinstance(data, dict) else None
+            supported = isinstance(caps, list) and all(mode in caps for mode in requested)
+            if supported and order is not None:
+                expected_order = 'newest-first' if order == 'newest' else 'oldest-first'
+                supported = data.get('order') == expected_order
+            if supported and since is not None:
+                echoed = data.get('since')
+                if not isinstance(echoed, str) or data.get('since_inclusive') is not True:
+                    supported = False
+                else:
+                    from datetime import datetime, timezone
+                    def _parse_utc(value):
+                        text = value.strip()
+                        if text.endswith(('Z', 'z')):
+                            text = text[:-1] + '+00:00'
+                        dt = datetime.fromisoformat(text)
+                        if dt.tzinfo is None or dt.utcoffset() is None:
+                            raise ValueError('naive timestamp')
+                        return dt.astimezone(timezone.utc)
+                    try:
+                        supported = _parse_utc(echoed) == _parse_utc(since)
+                    except (ValueError, OverflowError):
+                        supported = False
+            if supported and whole is not None:
+                supported = data.get('whole') is bool(whole)
+            if not supported:
+                raise HttpApiError(
+                    501, 'unsupported_server',
+                    'Server does not support history mode(s) %s (answered 200 without capability '
+                    'confirmation); upgrade the HTTP service' % ', '.join(requested),
+                )
+        return data
+
+    def history_entry(self, project, task, entry_id):
+        """Fetch one logical history entry by exact ``entry_id`` from ``/history`` (kittrial-5bb.529).
+
+        Pass an ``entry_id`` returned by :meth:`history` (not a ``/wait`` activity marker).
+        """
+        qs = '?' + urlencode({'entry_id': entry_id})
+        return self.request('GET', '/v1/projects/%s/tasks/%s/history/entry%s'
+                            % (quote(project, safe=''), quote(task, safe=''), qs))
 
     def add_feedback(self, project, text, source_task=None, evidence=None, actor=None, key=None):
         return self.request('POST', '/v1/projects/%s/feedback' % quote(project, safe=''),
@@ -1191,6 +1312,16 @@ def _build_parser():
                             help='read only the step ledger: the writes still owed, in order')
     ledger.add_argument('project');ledger.add_argument('task')
     ledger.add_argument('--target', help='target branch to compare with the held merge slot')
+    todo = sub.add_parser('owner-todo', help='manage private owner to-dos and addressed replies')
+    todo.add_argument('operation', choices=('list', 'get', 'add', 'answer', 'close', 'cancel',
+                                            'reopen', 'promote', 'reassign', 'inbox', 'seen'))
+    todo.add_argument('--project')
+    todo.add_argument('--id')
+    todo.add_argument('--status', choices=('open', 'archive'))
+    todo.add_argument('--limit', type=int)
+    todo.add_argument('--cursor')
+    todo.add_argument('--file', help='JSON request body for writes')
+    todo.add_argument('--idempotency-key', help='reuse exactly this key after an uncertain result')
     facts = sub.add_parser('owner-facts', help='read, capture or publish owner statements')
     facts.add_argument('operation', choices=('list', 'mine', 'get', 'record', 'safety-review', 'publish',
                                              'supersede', 'withdraw', 'import', 'provision'))
@@ -1204,6 +1335,22 @@ def _build_parser():
     facts.add_argument('--cursor')
     facts.add_argument('--file', help='JSON request body, including the manifest for import')
     facts.add_argument('--idempotency-key')
+    lkp = sub.add_parser('lookup', help='search project decisions, requirements and available owner facts')
+    lkp.add_argument('project')
+    lkp.add_argument('--file', help='UTF-8 JSON lookup query file (keeps query text out of argv)')
+    lkp.add_argument('--stdin', action='store_true', help='read JSON lookup query body from stdin')
+    lkp.add_argument('--q', help='search text (1..160 Unicode characters, up to 8 terms)')
+    lkp.add_argument('--id', dest='record_id', help='explicit record ID or key')
+    lkp.add_argument('--kind', action='append', choices=('decision', 'requirement', 'owner-statement'), dest='kinds')
+    lkp.add_argument('--subject-id', help='filter owner statements by stable owner subject ID')
+    lkp.add_argument('--status', action='append', help='filter by status (repeatable)')
+    lkp.add_argument('--stated-after', help='lower ISO date or UTC timestamp bound')
+    lkp.add_argument('--stated-before', help='upper ISO date or UTC timestamp bound')
+    lkp.add_argument('--history', action='store_true', help='include historical/withdrawn tombstones where supported')
+    lkp.add_argument('--limit', type=int)
+    lkp.add_argument('--cursor')
+    lkp.add_argument('--credential',
+                     help='use this worker/agent credential for the call; pass it as --credential=VALUE')
     ref = sub.add_parser('ref', help='read or mutate project reference records')
     ref.add_argument('project')
     ref.add_argument('operation', choices=('list', 'find', 'get', 'propose', 'revise', 'accept', 'retire'))
@@ -1274,6 +1421,23 @@ def _build_parser():
     std.add_argument('--idempotency-key', help='reuse exactly this key and body after an uncertain result')
     std.add_argument('--credential',
                      help='use this worker/verifier credential for the call; pass it as --credential=VALUE')
+    sc = sub.add_parser('scores', help='read per-lane and per-model agent scores')
+    sc.add_argument('--project', help='project id (omit for cross-project scores)')
+    sc.add_argument('--agent', help='agent id (for /v1/agents/{aid}/scores)')
+    sc.add_argument('--days', help='window in days 1..365 or all (default 30)')
+    sc.add_argument('--lane', help='filter to one lane actor')
+    sc.add_argument('--model', help='filter to one model or model family')
+    sc.add_argument('--limit', type=int)
+    sc.add_argument('--offset', type=int)
+    sc.add_argument('--json', action='store_true', help='print JSON output (always JSON)')
+    sc.add_argument('--credential', help='use this worker/agent credential for the call')
+    sca = sub.add_parser('score-assess',
+                         help='record or void an independent claim check; no office codes, client data, credentials or personal matters')
+    sca.add_argument('project')
+    sca.add_argument('task')
+    sca.add_argument('--file', required=True, help='UTF-8 JSON score-assessment-v1 or score-assessment-void-v1 body')
+    sca.add_argument('--idempotency-key', help='reuse exactly this key and body after an uncertain result')
+    sca.add_argument('--credential', help='use this worker/agent credential for the call')
     call = sub.add_parser('call', help='issue one raw JSON request')
     call.add_argument('method')
     call.add_argument('path')
@@ -1336,6 +1500,20 @@ def main(argv=None):
             print(json.dumps(client.set_my_claim_limit(args.claim_limit,
                                                        key=args.idempotency_key), indent=2))
             return 0
+        if args.command == 'scores':
+            if args.agent:
+                result = client.agent_scores(args.agent, days=args.days, model=args.model,
+                                             limit=args.limit, offset=args.offset)
+            else:
+                result = client.scores(args.project, days=args.days, lane=args.lane,
+                                       model=args.model, limit=args.limit, offset=args.offset)
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == 'score-assess':
+            body = _lifecycle_body_file(args.file)
+            result = client.add_score_assessment(args.project, args.task, body, key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
+            return 0
         if args.command == 'assignment-roster':
             print(json.dumps(client.assignment_roster(args.project,args.limit,args.cursor),indent=2))
             return 0
@@ -1382,6 +1560,33 @@ def main(argv=None):
         if args.command == 'ledger':
             print(json.dumps(client.ledger(args.project, args.task, args.target), indent=2))
             return 0
+        if args.command == 'owner-todo':
+            op = args.operation
+            if op not in ('list', 'inbox') and not args.project:
+                parser.error('owner-todo %s requires --project' % op)
+            project = '/v1/projects/' + quote(args.project or '', safe='')
+            base = project + '/owner-todos' if args.project else '/v1/me/owner/todos'
+            if op == 'inbox':
+                result = client.request('GET', '/v1/me/notes')
+            elif op == 'list':
+                query = urlencode({k: v for k, v in vars(args).items()
+                                   if k in ('status', 'limit', 'cursor') and v is not None})
+                result = client.request('GET', base + ('?' + query if query else ''))
+            else:
+                if op != 'add' and not args.id:
+                    parser.error('owner-todo %s requires --id' % op)
+                item = quote(args.id or '', safe='')
+                if op == 'get':
+                    result = client.request('GET', base + '/' + item)
+                elif op == 'seen':
+                    result = client.request('POST', project + '/owner-replies/' + item + '/seen', {})
+                else:
+                    if not args.file or not args.idempotency_key:
+                        parser.error('owner-todo %s requires --file and --idempotency-key' % op)
+                    path = base if op == 'add' else '%s/%s/%s' % (base, item, op)
+                    result = client.request('POST', path, _lifecycle_body_file(args.file), key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
+            return 0
         if args.command == 'owner-facts':
             op = args.operation
             if op not in ('mine', 'provision') and not args.project:
@@ -1410,6 +1615,44 @@ def main(argv=None):
                         if not args.idempotency_key and not (op == 'import' and body.get('dry_run') is True):
                             parser.error('owner-facts %s requires --idempotency-key' % op)
                         result = client.request('POST', base, body, key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == 'lookup':
+            if args.file and args.stdin:
+                parser.error('lookup takes at most one of --file or --stdin')
+            if args.file:
+                body = _lifecycle_body_file(args.file)
+            elif args.stdin:
+                raw_in = sys.stdin.read(65537)
+                if len(raw_in.encode('utf-8')) > 65536:
+                    parser.error('lookup stdin body exceeds 64 KiB')
+                try:
+                    body = _lifecycle_body_text(raw_in)
+                except ValueError as exc:
+                    parser.error(str(exc))
+            else:
+                body = {}
+                if args.q is not None:
+                    body['q'] = args.q
+                if args.record_id is not None:
+                    body['id'] = args.record_id
+                if args.kinds:
+                    body['kinds'] = args.kinds
+                if args.subject_id is not None:
+                    body['subject_id'] = args.subject_id
+                if args.status:
+                    body['status'] = args.status
+                if args.stated_after is not None:
+                    body['stated_after'] = args.stated_after
+                if args.stated_before is not None:
+                    body['stated_before'] = args.stated_before
+                if args.history:
+                    body['history'] = True
+                if args.limit is not None:
+                    body['limit'] = args.limit
+                if args.cursor is not None:
+                    body['cursor'] = args.cursor
+            result = client.request('POST', '/v1/projects/%s/lookup' % quote(args.project, safe=''), body)
             print(json.dumps(result, indent=2))
             return 0
         if args.command == 'ref':
