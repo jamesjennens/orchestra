@@ -3538,6 +3538,16 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 _dp_rl.evaluate_board_activation(decision=fresh_decision, item_label=name)
                 board_scope_rl = fresh_decision.require_board_read_scope()
                 dispatch_ctx['board_scope'] = board_scope_rl
+                # R13-N1 / R5 / C3: For authorized web board GETs (_defer_h2) on a freshly verified LIVE link,
+                # schedule C3 unlink retirement / program_ever backfill right after project(SH) releases (while
+                # interface_lock(SH) stays held). Non-readers never reach here (H11).
+                if (_defer_h2 and fresh_link_state_rl == 'linked' and fresh_ref_cnt_rl == 1
+                        and ev_rl.corrupt_reason is None
+                        and (area_store_rl.exists() or prog_snap_rl is not None)):
+                    _need_retire_rl = isinstance(area_snap_rl, dict) and isinstance(area_snap_rl.get('unlinked'), dict)
+                    _need_pe_rl = (area_snap_rl is None) or (isinstance(area_snap_rl, dict) and area_snap_rl.get('program_ever') is not True)
+                    if _need_retire_rl or _need_pe_rl:
+                        dispatch_ctx['_pending_live_link_markers'] = (_need_retire_rl, _need_pe_rl, fresh_prog_id_rl)
             return None
 
         def work_effect(reconcile_only=False):
@@ -3703,14 +3713,16 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             return None
 
         with _cl_wl.ExitStack() as _wl_stack:
+            _proj_stack = _cl_wl.ExitStack()
             try:
                 _wl_stack.enter_context(_outer_if_wl)
                 # F11: Bound project-lock wait under interface_lock(SH) to TIMEOUT (503 Busy) instead of unbounded block!
-                _wl_stack.enter_context(
+                _proj_stack.enter_context(
                     _call_held_coordination_lock(path, shared=coordination_lock_shared(request, action, args),
                                                  timeout=(_il_wl.TIMEOUT if _use_outer_if_wl else None))
                 )
             except (_il_wl.Busy, OSError):
+                _proj_stack.close()
                 if not (is_work_board and authority_config is not None):
                     raise
                 _denied_lk = _check_work_board_standing_on_h2_lock_fault()
@@ -3718,15 +3730,44 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     return _denied_lk
                 raise
             if is_work_board:
-                return work_effect()
-            # C03: Restrict reconcile_unknown callback strictly to contribute review writes!
-            _reconcile_cb = ((lambda _entry: work_effect(reconcile_only=True)) if _is_review_contribute else None)
-            return guarded_write(root,request,journal_path(path),work_effect,
-                               authority_config=authority_config,
-                               require_authority=require_authority,
-                               require_authority_lock=bool(authority_config is not None and is_review_write),
-                               reconcile_unknown=_reconcile_cb,
-                               runner=runner)
+                with _proj_stack:
+                    _wb_res = work_effect()
+                _mk_pending = dispatch_ctx.pop('_pending_live_link_markers', None) if isinstance(dispatch_ctx, dict) else None
+                if _mk_pending and isinstance(_wb_res, dict) and _wb_res.get('returncode') == 0:
+                    _need_retire_mk, _need_pe_mk, _mk_prog_id = _mk_pending
+                    with _call_held_coordination_lock(path, shared=False, timeout=(_il_wl.TIMEOUT if _use_outer_if_wl else None)):
+                        if _need_retire_mk:
+                            _retired_now = _db_wb.retire_unlink_if_linked(
+                                dispatch_ctx['area_store'],
+                                link_state='linked',
+                                linked_program=_mk_prog_id,
+                            )
+                            if _retired_now and isinstance(_wb_res.get('stdout'), str):
+                                try:
+                                    _wb_body = json.loads(_wb_res['stdout'])
+                                    if isinstance(_wb_body, dict) and _wb_body.get('unlinked') is not None:
+                                        _wb_body['unlinked'] = None
+                                        _wb_res = dict(
+                                            _wb_res,
+                                            stdout=json.dumps(_wb_body, ensure_ascii=False, indent=None if rows is not None else 2) + '\n',
+                                        )
+                                except ValueError:
+                                    pass
+                        elif _need_pe_mk:
+                            _db_wb.mark_program_ever(
+                                dispatch_ctx['area_store'],
+                                program=_mk_prog_id,
+                            )
+                return _wb_res
+            with _proj_stack:
+                # C03: Restrict reconcile_unknown callback strictly to contribute review writes!
+                _reconcile_cb = ((lambda _entry: work_effect(reconcile_only=True)) if _is_review_contribute else None)
+                return guarded_write(root,request,journal_path(path),work_effect,
+                                   authority_config=authority_config,
+                                   require_authority=require_authority,
+                                   require_authority_lock=bool(authority_config is not None and is_review_write),
+                                   reconcile_unknown=_reconcile_cb,
+                                   runner=runner)
     if action=='requirements':
         from requirement_http import read as read_requirements
         run_warnings=[]
@@ -6605,8 +6646,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         'returncode': 124,
                         'stdout': pn_native_stdout,
                         'stderr': (
-                            'Partial commit: native bd security write committed%s but post-native latch fence failed '
-                            '(%s).%s\n' % (_id_note, _fault_tag, pk_note)
+                            'Partial commit: native bd security write committed but post-native latch fence failed '
+                            '(%s)%s.%s\n' % (_fault_tag, _id_note, pk_note)
                         ),
                     }
             elif (pn_pending_key is not None and pn_native_rc == 2 and pn_outer_rc == 2
