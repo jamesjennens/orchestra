@@ -4340,9 +4340,10 @@ class InProcessBackend:
         under the lock.
         """
         from briefing import same_activity_actor
-        from work import owed_by_move, owed_stamp
+        from work import owed_by_move, owed_lane_by_task, owed_stamp
         items = []
         named_due = {}
+        lane_by_task = {}
         unreadable = []
         unreadable_tasks = []
         with self.service.store.lock:
@@ -4356,6 +4357,7 @@ class InProcessBackend:
                     is_coord = authority.matches(actor, 'coordinator')
                 tid = str(row['id'])
                 named_due[tid] = named.get('due_at')
+                lane_by_task.update(owed_lane_by_task(facts['waits']))
                 move_owed = owed_by_move(named, actor)
                 damaged = facts.get('damaged')
                 if damaged:
@@ -4372,7 +4374,7 @@ class InProcessBackend:
                 items.append(dict(task=tid, owed_by='named_move', waiting_on=None,
                                   source=named.get('move_source'), since=stamp, due_at=named.get('due_at')))
         return {'items': items, 'named_due': named_due, 'unreadable': unreadable,
-                'unreadable_tasks': unreadable_tasks}
+                'unreadable_tasks': unreadable_tasks, 'lane_by_task': lane_by_task}
 
     def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
         from work import deadline_attention, deadline_order

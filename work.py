@@ -613,6 +613,33 @@ def owed_by_move(named, actor):
     return bool(recipient) and same_activity_actor(recipient, actor)
 
 
+def owed_lane_by_task(open_waits):
+    """kittrial-5bb.664 r4 (Q1, owed-only): ``{task: lane actor}`` from the open lane-state waits.
+
+    The newest open ``lane-state-v1`` wait of a task names the actor its holder waits on: the lane's
+    ``waiting_on_actor`` when it carries one, else its ``waiting_on`` when that is an actor id rather
+    than a role word. A role-word lane, or no lane-state wait, names nobody and gets no entry.
+    """
+    from lane_state import ROLES
+    newest = {}
+    for wait in open_waits:
+        if not isinstance(wait, dict) or wait.get('source') != 'lane-state-v1' or not wait.get('task'):
+            continue
+        tid = str(wait['task'])
+        key = (str(wait.get('started_at') or ''), str(wait.get('episode_id') or ''))
+        if tid not in newest or key > newest[tid][0]:
+            newest[tid] = (key, wait)
+    lanes = {}
+    for tid, (_key, wait) in newest.items():
+        named = wait.get('waiting_on_actor')
+        if not (isinstance(named, str) and named):
+            target = wait.get('waiting_on')
+            named = target if isinstance(target, str) and target and target not in ROLES else None
+        if named:
+            lanes[tid] = named
+    return lanes
+
+
 def merge_owed_project(pid, now, wread, named, *, actor=None):
     """kittrial-5bb.664: merge one project's wait half and named-move half.
 
@@ -626,6 +653,8 @@ def merge_owed_project(pid, now, wread, named, *, actor=None):
     - Emits ``owed_by='waiting_on_actor'`` when the lane's ``waiting_on_actor`` names the caller (F8).
     - Collects both hard-unreadable tasks and scoped tolerant-recovery advisories as ``{task, reason}``
       (no titles or note text) so callers surface them in ``unavailable`` (F2).
+    - kittrial-5bb.664 r4 (Q1, owed-only): the task's lane actor (``named['lane_by_task']``) decides
+      for every wait the ``--on-me`` read returned on that task.
     """
     from briefing import same_activity_actor
     from waits import _parse_moment
@@ -642,6 +671,7 @@ def merge_owed_project(pid, now, wread, named, *, actor=None):
     )
 
     named_due = dict(named.get('named_due') or {})
+    lane_by_task = dict(named.get('lane_by_task') or {}) if actor is not None else {}
     named_items = list(named.get('items') or [])
     for item in named_items:
         if isinstance(item, dict) and item.get('task') and item.get('due_at'):
@@ -675,6 +705,11 @@ def merge_owed_project(pid, now, wread, named, *, actor=None):
     seen_tasks = set()
     for tid, group in waits_by_task.items():
         seen_tasks.add(tid)
+        lane_actor = lane_by_task.get(tid)
+        if isinstance(lane_actor, str) and lane_actor and not same_activity_actor(lane_actor, actor):
+            # Q1 (owed-only): the lane names someone else, so nothing on this task is owed to the
+            # caller, whichever wait the addressee test admitted. Its named row is dropped with it.
+            continue
         has_actor_wait = any(_wait_owed_by(w) == 'waiting_on_actor' for w in group)
         applicable = [w for w in group if _wait_owed_by(w) == 'waiting_on_actor'] if has_actor_wait else group
         applicable.sort(key=_wait_rank)
@@ -799,6 +834,7 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
     revert_map, revert_problems = reverts_by_task(rows, operators, journal)
     items = []
     named_due = {}
+    lane_by_task = {}
     unreadable = []
     unreadable_tasks = []
     for row in rows:
@@ -846,6 +882,7 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
             role = 'coordinator'
         named = named_move(row, review, role, plan, single, coordinator_allowed)
         named_due[tid] = named.get('due_at')
+        lane_by_task.update(owed_lane_by_task(open_waits))
         move_owed = owed_by_move(named, actor)
         if damaged:
             holder = row.get('assignee')
@@ -866,7 +903,7 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
         items.append(dict(task=tid, owed_by='named_move', waiting_on=None,
                           source=named.get('move_source'), since=stamp, due_at=named.get('due_at')))
     return {'items': items, 'named_due': named_due, 'unreadable': unreadable,
-            'unreadable_tasks': unreadable_tasks}
+            'unreadable_tasks': unreadable_tasks, 'lane_by_task': lane_by_task}
 
 
 def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_state=None, journal=None,

@@ -2423,20 +2423,15 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         'no_wait': list(computed.get('no_wait') or []),
     }
     from briefing import same_activity_actor
-    from lane_state import ROLES
 
-    # kittrial-5bb.664 (Q1, Q11, F4): capture each task's explicit lane actor from ALL open waits
-    # before scope='own' or --on-me drops any episode, so Q1 governs competing episodes on that task.
+    # kittrial-5bb.664 (Q1, Q11, F4): each task's explicit lane actor, from the waiting_on_actor FIELD of
+    # any open wait, captured before scope='own' or --on-me drops an episode. r4 (MUST-1): only the field;
+    # a bare actor-id waiting_on is the ordinary switch-independent shape and keeps the base addressee test.
     task_lane_actor = {}
     for w in computed['waits']:
         la = w.get('waiting_on_actor')
         if isinstance(la, str) and la:
-            task_lane_actor[w['task']] = (la, True)
-        elif (w.get('source') == 'lane-state-v1'
-              and isinstance(w.get('waiting_on'), str) and w['waiting_on']
-              and w['waiting_on'] not in ROLES
-              and w['task'] not in task_lane_actor):
-            task_lane_actor[w['task']] = (w['waiting_on'], False)
+            task_lane_actor[w['task']] = la
 
     roles = resolver.caller_roles(actor) if scope == 'own' else frozenset()
 
@@ -2465,19 +2460,15 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         # coordinator no longer sees reviewer- or user-addressed waits here; --role, --all,
         # --metrics and the lanes board keep the broad authority reading (resolver.matches).
         is_coord = resolver.matches(actor, 'coordinator')
-        # kittrial-5bb.664 (Q1, Q11, F4): where the task's current lane explicitly names an actor
-        # (waiting_on_actor on a role-word wait, or an explicit actor-id waiting_on on a lane-state-v1
-        # wait), that lane actor decides across all competing episodes of the task; otherwise the exact
-        # addressee test runs as before.
+        # kittrial-5bb.664 (Q1, Q11, F4): where a wait carries the waiting_on_actor field, that lane
+        # actor decides across all competing episodes of the task; otherwise the exact addressee test
+        # runs as before (so with the switch off this filter is the base one, byte for byte).
         def _on_me_match(w):
             lane_rule = task_lane_actor.get(w['task'])
             if lane_rule is not None:
-                lane_actor, from_field = lane_rule
-                if not same_activity_actor(lane_actor, actor):
+                if not same_activity_actor(lane_rule, actor):
                     return False
-                if from_field:
-                    return bool(w.get('waiting_on_actor'))
-                return w.get('source') == 'lane-state-v1' and same_activity_actor(w.get('waiting_on'), lane_actor)
+                return bool(w.get('waiting_on_actor'))
             return (
                 resolver.is_addressee(
                     actor, w['waiting_on'], holder=w['actor'], pending_reviewers=w.get('named_reviewers') or (),
