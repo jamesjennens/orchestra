@@ -18939,5 +18939,380 @@ class AuthorityModelR14Tests(unittest.TestCase):
         self.assertEqual(b1, base, 'GLM-N6 B1 (demoted PM) MUST get identical 404: %r' % (b1,))
 
 
+class AuthorityModelR14Amend1Tests(unittest.TestCase):
+    """kittrial-5bb.687.1 S1 r14 Amendment 1 (Opus r13 review, AMEND-k687s1r14-1.md):
+    - R13-S1 (MUST): partial-commit rc 124 stderr keeps 'committed but' contiguous so HTTP answers
+      'Canonical command was committed; reload to see its result'.
+    - R13-S2 (SHOULD, required): real-bd 1.2.2 security create WITHOUT --json (with and without op_id)
+      latches the created task, resolves the pending key, and preserves plain user stdout.
+    - R13-N1 (required): reader GET /board durably retires stale C3 unlink and backfills program_ever
+      after standing check; non-reader GET writes nothing.
+    - R13-N2 (required): mid-sentence anchor negative controls for all 10 new bd_refusals rows through
+      endpoint.execute (kills M2x_unanchor_pflag and M2x_unanchor_all_new).
+    - R13-S4 (pin): real-bd wrapper that commits a security create then exits 2 (Go panic) keeps
+      the pending security latch key (probe_exit2_after_write.py shape)."""
+
+    setUp = AuthorityModelR9Tests.setUp
+    tearDown = AuthorityModelR9Tests.tearDown
+    _write_http_state = AuthorityModelR9Tests._write_http_state
+    _live_link_items = AuthorityModelR9Tests._live_link_items
+    _sample_local_lane = AuthorityModelR9Tests._sample_local_lane
+    _sample_shared_lane = AuthorityModelR9Tests._sample_shared_lane
+    _r13_board_state = AuthorityModelR13Tests._r13_board_state
+    _r13_board_handler = AuthorityModelR13Tests._r13_board_handler
+    _r13_call_board = AuthorityModelR13Tests._r13_call_board
+    _r14_pm_cred_state = AuthorityModelR14Tests._r14_pm_cred_state
+    _r14_principals = AuthorityModelR14Tests._r14_principals
+
+    # --- 1. R13-S1 (MUST): HTTP "Canonical command was committed; reload to see its result" ---
+    @unittest.skipIf(os.name == 'nt', 'POSIX flock threading test')
+    def test_r14a_01_r13_s1_http_committed_sentence_on_postnative_busy(self):
+        """R13-S1 (MUST):
+        A JSON security create hitting a post-native Busy fault MUST keep 'committed but' contiguous
+        in endpoint stderr so http_service.EndpointBackend._checked maps it to HTTP 503 uncertain
+        'Canonical command was committed; reload to see its result' (with and without operation_id)."""
+        import dispatch_board
+        import endpoint
+        import http_authority
+        import http_service
+        import interface_lock
+        import reference_records
+        import threading
+
+        self._write_http_state(self.auth_state)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        def _nat(argv, env=None, timeout=None):
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({'id': 'kittrial-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', ''
+            )
+
+        orig_file_lock = http_authority.file_lock
+        def _short_file_lock(path, timeout=60.0, poll=0.02, shared=False):
+            return orig_file_lock(path, timeout=min(timeout, 0.35), poll=poll, shared=shared)
+
+        for label, op_id, tid in (
+            ('json_with_opid', 'op-r14a-s1-1', 'kittrial-s1a'),
+            ('json_without_opid', None, 'kittrial-s1b'),
+        ):
+            ready = threading.Event()
+            release = threading.Event()
+            th = [None]
+
+            def _holder():
+                with interface_lock.held(self.root, shared=False, timeout=3.0):
+                    ready.set()
+                    release.wait(timeout=2.0)
+
+            def _bd_sub(argv, *a, _tid=tid, **kw):
+                if 'create' in argv:
+                    th[0] = threading.Thread(target=_holder, daemon=True)
+                    th[0].start()
+                    ready.wait(timeout=2.0)
+                    return subprocess.CompletedProcess(
+                        argv, 0, json.dumps({'id': _tid, 'labels': ['security']}) + '\n', ''
+                    )
+                return subprocess.CompletedProcess(argv, 0, '[]\n', '')
+
+            req = {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'args': ['create', 'S1Task-' + label, '-l', 'security', '--json'],
+            }
+            if op_id:
+                req['operation_id'] = op_id
+            try:
+                with mock.patch.object(interface_lock, 'TIMEOUT', 0.25), \
+                     mock.patch.object(http_authority, 'file_lock', side_effect=_short_file_lock), \
+                     mock.patch.object(endpoint.native, 'run', side_effect=_nat), \
+                     mock.patch.object(endpoint.subprocess, 'run', side_effect=_bd_sub), \
+                     mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+                    res = endpoint.execute(self.root, req)
+            finally:
+                release.set()
+                if th[0] is not None:
+                    th[0].join(timeout=3.0)
+
+            self.assertEqual(res.get('returncode'), 124, res)
+            stderr = res.get('stderr') or ''
+            self.assertIn('committed but', stderr,
+                          'R13-S1 (%s): stderr must keep "committed but" contiguous: %r' % (label, stderr))
+            self.assertIn(tid, stderr, 'R13-S1 (%s): stderr must still name task ID %s: %r' % (label, tid, stderr))
+            with self.assertRaises(http_service.HttpError) as hctx:
+                http_service.EndpointBackend._checked(res, 'bd')
+            self.assertEqual(
+                (hctx.exception.status, hctx.exception.code, hctx.exception.message),
+                (503, 'uncertain', 'Canonical command was committed; reload to see its result'),
+                'R13-S1 (%s): HTTP must report committed sentence, got %r' % (label, hctx.exception),
+            )
+
+    # --- 2. R13-S2 (SHOULD, required): real-bd security create WITHOUT --json ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r14a_02_r13_s2_nojson_create_real_bd(self):
+        """R13-S2 (SHOULD, required, probe_nojson_create_realbd.py shape):
+        Real-bd 1.2.2 security create WITHOUT --json (both with and without operation_id)
+        preserves plain bd stdout (does not inject --json), extracts the ID from 'Created issue: <id>',
+        latches it in sticky_security, and resolves the pending security latch key."""
+        bd_bin = os.environ.get('ORCHESTRA_BD_BIN') or shutil.which('bd')
+        if not bd_bin or not Path(bd_bin).is_file():
+            self.skipTest('real bd binary not available')
+        import dispatch_board
+        import endpoint
+        import http_service
+        import interface_lock
+        import native
+        import re as _re_s2
+
+        (self.root / 'bin').mkdir(parents=True, exist_ok=True)
+        bd_link = self.root / 'bin' / 'bd'
+        if bd_link.exists() or bd_link.is_symlink():
+            bd_link.unlink()
+        os.symlink(bd_bin, bd_link)
+        env = native.bd_env(dict(os.environ))
+        shutil.rmtree(self.area_dir / '.beads', ignore_errors=True)
+        subprocess.run([bd_bin, 'init', '--prefix', 'kit', '--quiet', '--non-interactive'],
+                       cwd=str(self.area_dir), env=env, check=True, capture_output=True, text=True)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('opusw', 'opusw-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        for label, op_id in (('N1_nojson_noop', None), ('N2_nojson_opid', 'op-r14a-nojson-1')):
+            req = {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'args': ['create', 'Sec ' + label, '-l', 'security'],
+            }
+            if op_id:
+                req['operation_id'] = op_id
+            ans = endpoint.execute(self.root, req)
+            self.assertEqual(ans.get('returncode'), 0, 'R13-S2 %s failed: %r' % (label, ans))
+            out = ans.get('stdout') or ''
+            self.assertNotIn('{', out[:5], 'R13-S2 %s must NOT inject --json into user stdout: %r' % (label, out))
+            m = _re_s2.search(r'Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)', out)
+            self.assertIsNotNone(m, 'R13-S2 %s expected plain Created issue line: %r' % (label, out))
+            tid = m.group(1)
+            snap = area_store.read_raw() or {}
+            self.assertEqual(snap.get('pending_security_latches') or {}, {},
+                             'R13-S2 %s must resolve pending key: %r' % (label, snap.get('pending_security_latches')))
+            self.assertIn(tid, snap.get('sticky_security') or {},
+                          'R13-S2 %s must latch %s in sticky_security: %r' % (label, tid, snap.get('sticky_security')))
+
+        # Forced post-native Busy fault without --json: rc 124 names ID + 'committed but' -> HTTP committed sentence
+        real_held = interface_lock.held
+        calls = {'n': 0}
+        def _flaky_held(root_, shared=True, *a, **k):
+            calls['n'] += 1
+            if calls['n'] >= 3:
+                raise interface_lock.Busy('Interface mutations are busy; retry the identical operation later.')
+            return real_held(root_, shared, *a, **k)
+
+        with mock.patch.object(interface_lock, 'held', side_effect=_flaky_held):
+            f_ans = endpoint.execute(self.root, {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'operation_id': 'op-r14a-nojson-fault',
+                'args': ['create', 'Sec nojson fault', '-l', 'security'],
+            })
+        self.assertEqual(f_ans.get('returncode'), 124, f_ans)
+        fm = _re_s2.search(r'Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)', f_ans.get('stdout') or '')
+        self.assertIsNotNone(fm)
+        f_tid = fm.group(1)
+        self.assertIn(f_tid, f_ans.get('stderr') or '')
+        self.assertIn('committed but', f_ans.get('stderr') or '')
+        self.assertIn('create-op-op-r14a-nojson-fault', f_ans.get('stderr') or '')
+        with self.assertRaises(http_service.HttpError) as fh:
+            http_service.EndpointBackend._checked(f_ans, 'bd')
+        self.assertEqual(fh.exception.message, 'Canonical command was committed; reload to see its result')
+
+    # --- 3. R13-N1 (required): reader GET retires stale C3 unlink & backfills program_ever; non-reader writes nothing ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r14a_03_r13_n1_reader_get_retires_unlink_nonreader_writes_nothing(self):
+        """R13-N1 (required, probe_r13_c3_get.py shape):
+        On a live re-linked area with a stale dispatch-unlink-v1:
+        - non-reader GET /board (oth, k1) gets identical 404 and writes NOTHING;
+        - reader GET /board (ac) gets 200 and durably retires the unlink (retired_unlinks=1, program_ever=True);
+        - after link loss, ac gets 409 non_live_link and pm gets 404 with retired_unlinks preserved."""
+        import dispatch_board
+
+        auth = self._r14_pm_cred_state()
+        oth, k1, ac, pm, _cred_pm = self._r14_principals()
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('kittrial',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        snap = dispatch_board.empty_board('kittrial')
+        snap['unlinked'] = {
+            'schema_version': 1, 'kind': 'dispatch-unlink-v1', 'project': 'kittrial',
+            'program': 'program', 'decision_ref': 'decision:kittrial/dec-old@' + '1' * 64,
+            'program_revision_at_unlink': 1, 'reason': 'prior unlink',
+            'unlinked_by': 'usr_b000000000000001', 'unlinked_at': '2026-12-09T11:00:00Z',
+        }
+        area_store.write_snapshot_and_journal(snap, snap['unlinked'])
+        pe = self.area_dir / dispatch_board.PROGRAM_EVER_FILE
+        if pe.exists():
+            pe.unlink()
+
+        live = self._live_link_items('program', 'kittrial', accepted_at='2026-12-09T12:00:00Z')
+        _, hl, _ = self._r13_board_handler(auth, live)
+        base = self._r13_call_board(hl, 'nosuchproj', oth)
+        self.assertEqual(base, (404, 'not_found', 'Project not found'))
+
+        # Non-reader GET MUST write nothing (H11 preserved)
+        for wname, princ in (('oth', oth), ('k1', k1)):
+            self.assertEqual(self._r13_call_board(hl, 'kittrial', princ), base,
+                             'R13-N1 non-reader %s must get identical 404' % wname)
+        s_after_nonreader = area_store.read_raw() or {}
+        self.assertTrue(bool(s_after_nonreader.get('unlinked')),
+                        'R13-N1 non-reader GET must NOT retire stale unlink')
+        self.assertEqual(len(s_after_nonreader.get('retired_unlinks') or []), 0)
+        self.assertFalse(bool(s_after_nonreader.get('program_ever')))
+        self.assertFalse(pe.exists(), 'R13-N1 non-reader GET must NOT create program_ever marker')
+
+        # Reader GET (ac) MUST retire the stale unlink and set program_ever=True
+        ac_res = self._r13_call_board(hl, 'kittrial', ac)
+        self.assertEqual(ac_res, (200, 'ok', 'scope=all'), 'R13-N1 reader ac GET failed: %r' % (ac_res,))
+        s_after_reader = area_store.read_raw() or {}
+        self.assertFalse(bool(s_after_reader.get('unlinked')),
+                         'R13-N1 reader GET MUST retire stale dispatch-unlink-v1: %r' % (s_after_reader.get('unlinked'),))
+        self.assertEqual(len(s_after_reader.get('retired_unlinks') or []), 1,
+                         'R13-N1 reader GET MUST record 1 retired_unlinks entry')
+        self.assertTrue(s_after_reader.get('program_ever') is True,
+                        'R13-N1 reader GET MUST set program_ever=True')
+
+        # Link lost after retirement: ac gets 409 non_live_link, pm gets 404
+        _, hn, _ = self._r13_board_handler(auth, {'kittrial': [], 'program': []})
+        ac_lost = self._r13_call_board(hn, 'kittrial', ac)
+        self.assertEqual((ac_lost[0], ac_lost[1]), (409, 'non_live_link'), ac_lost)
+        self.assertEqual(self._r13_call_board(hn, 'kittrial', pm), base)
+
+        # Also verify program_ever backfill (no unlink) on a fresh area board
+        shutil.rmtree(self.area_dir / '.dispatch-board', ignore_errors=True)
+        for fp in (self.area_dir / '.dispatch-board.json', pe):
+            if fp.exists() or fp.is_symlink():
+                fp.unlink()
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        self.assertEqual(self._r13_call_board(hl, 'kittrial', oth), base)
+        self.assertFalse(bool((area_store.read_raw() or {}).get('program_ever')))
+        self.assertEqual(self._r13_call_board(hl, 'kittrial', pm), (200, 'ok', 'scope=all'))
+        self.assertTrue((area_store.read_raw() or {}).get('program_ever') is True,
+                        'R13-N1 reader pm GET MUST backfill program_ever=True')
+
+    # --- 4. R13-N2 (required): mid-sentence anchor negative controls for all 10 new bd_refusals rows ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r14a_04_r13_n2_anchor_negative_controls_all_ten_rows(self):
+        """R13-N2 (required):
+        For each of the 10 new bd_refusals.SENTENCES rows (bd_refusals.py:50-59), an exit-1 output
+        whose single Error line embeds that phrase mid-sentence (or with a trailing suffix on
+        $-anchored rows) MUST NOT be classified as a refusal and MUST keep the pending security latch key
+        through endpoint.execute (kills M2x_unanchor_pflag and M2x_unanchor_all_new)."""
+        import bd_refusals
+        import dispatch_board
+        import endpoint
+        import reference_records
+
+        self._write_http_state(self.auth_state)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        def _nat(argv, env=None, timeout=None):
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({'id': 'kittrial-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', ''
+            )
+
+        controls = (
+            ('due_mid', 'Error: failed to commit: invalid --due format "garbage"\n'),
+            ('pflag_mid', 'Error: failed to commit: invalid argument "abc" for "-e, --estimate" flag: bad syntax\n'),
+            ('est_neg_mid', 'Error: failed to commit: estimate must be a non-negative number of minutes\n'),
+            ('est_neg_suffix', 'Error: estimate must be a non-negative number of minutes; wrote row\n'),
+            ('unk_flag_mid', 'Error: failed to commit: unknown flag: --no-such-flag\n'),
+            ('flag_arg_mid', 'Error: failed to commit: flag needs an argument: --due\n'),
+            ('mol_type_mid', 'Error: failed to commit: invalid mol-type "bogus"\n'),
+            ('meta_json_mid', 'Error: failed to commit: invalid JSON in --metadata: must be valid JSON\n'),
+            ('event_cat_mid', 'Error: failed to commit: --event-category, --event-actor, --event-target, and --event-payload flags require --type=event\n'),
+            ('diff_titles_mid', 'Error: failed to commit: cannot specify different titles as both positional argument and --title flag\n'),
+            ('title_req_mid', 'Error: failed to commit: title required (or use --file to create from markdown)\n'),
+        )
+        for label, stderr in controls:
+            self.assertIsNone(bd_refusals.refusal(1, '', stderr),
+                              'R13-N2 %s: mid-sentence phrase must return None from bd_refusals' % label)
+            op_id = 'op-r14a-n2-' + label
+            def _bd_mid(argv, *a, _err=stderr, **kw):
+                return subprocess.CompletedProcess(argv, 1, '', _err)
+            with mock.patch.object(endpoint.native, 'run', side_effect=_nat), \
+                 mock.patch.object(endpoint.subprocess, 'run', side_effect=_bd_mid), \
+                 mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+                res = endpoint.execute(self.root, {
+                    'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                    'operation_id': op_id,
+                    'args': ['create', 'AnchorTest-' + label, '-l', 'security', '--json'],
+                })
+            self.assertEqual(res.get('returncode'), 1, 'R13-N2 %s must stay rc=1 (uncertain): %r' % (label, res))
+            self.assertNotIn('refused', res, 'R13-N2 %s must NOT mark refused: %r' % (label, res))
+            pending = (area_store.read_raw() or {}).get('pending_security_latches') or {}
+            self.assertIn('create-op-' + op_id, pending,
+                          'R13-N2 %s must KEEP pending security latch key' % label)
+
+    # --- 5. R13-S4 (pin): real bd commits then exits 2 (Go panic) -> keeps pending key ---
+    @unittest.skipIf(os.name == 'nt', 'POSIX shell wrapper / endpoint imports fcntl')
+    def test_r14a_05_r13_s4_real_bd_write_then_exit2_keeps_pending_key(self):
+        """R13-S4 (probe_exit2_after_write.py shape):
+        A real-bd wrapper that commits a security create and then exits 2 with a Go panic
+        MUST keep the pending security latch key (both with and without operation_id)."""
+        bd_bin = os.environ.get('ORCHESTRA_BD_BIN') or shutil.which('bd')
+        if not bd_bin or not Path(bd_bin).is_file():
+            self.skipTest('real bd binary not available')
+        import dispatch_board
+        import endpoint
+        import native
+
+        (self.root / 'bin').mkdir(parents=True, exist_ok=True)
+        wrapper = self.root / 'bin' / 'bd'
+        if wrapper.exists() or wrapper.is_symlink():
+            wrapper.unlink()
+        wrapper.write_text(
+            '#!/bin/sh\n'
+            'out=$("%s" "$@"); rc=$?\n'
+            'case " $* " in *" create "*) if [ $rc -eq 0 ]; then\n'
+            '  echo "panic: runtime error: invalid memory address or nil pointer dereference" >&2\n'
+            '  exit 2; fi;; esac\n'
+            'printf "%%s\\n" "$out"; exit $rc\n' % bd_bin,
+            encoding='utf-8',
+        )
+        wrapper.chmod(0o755)
+        env = native.bd_env(dict(os.environ))
+        shutil.rmtree(self.area_dir / '.beads', ignore_errors=True)
+        subprocess.run([bd_bin, 'init', '--prefix', 'kit', '--quiet', '--non-interactive'],
+                       cwd=str(self.area_dir), env=env, check=True, capture_output=True, text=True)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('opusw', 'opusw-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        for label, op_id in (('noop', None), ('with_opid', 'op-r14a-exit2-write')):
+            req = {
+                'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                'args': ['create', 'SecPanic-' + label, '-l', 'security', '--json'],
+            }
+            if op_id:
+                req['operation_id'] = op_id
+            ans = endpoint.execute(self.root, req)
+            self.assertEqual(ans.get('returncode'), 2, 'R13-S4 %s: %r' % (label, ans))
+            self.assertIsNone(ans.get('refused'), 'R13-S4 %s raw exit 2 must not carry refused: %r' % (label, ans))
+            pending = (area_store.read_raw() or {}).get('pending_security_latches') or {}
+            if op_id:
+                self.assertIn('create-op-' + op_id, pending,
+                              'R13-S4 %s must keep pending key after commit+exit2' % label)
+            else:
+                rkeys = [k for k in pending if k.startswith('create-') and not k.startswith('create-op-')]
+                self.assertTrue(rkeys, 'R13-S4 %s must keep random pending key after commit+exit2' % label)
+
+        # Confirm both tasks were actually committed in bd with security label
+        listed = json.loads(subprocess.run([bd_bin, 'list', '--json', '--all'], cwd=str(self.area_dir),
+                                           env=env, check=True, capture_output=True, text=True).stdout)
+        titles = {r.get('title') for r in listed if isinstance(r, dict)}
+        self.assertIn('SecPanic-noop', titles)
+        self.assertIn('SecPanic-with_opid', titles)
+
+
 if __name__ == '__main__':
     unittest.main()

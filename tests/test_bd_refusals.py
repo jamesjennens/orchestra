@@ -74,6 +74,28 @@ BD_SAID = (
     ('update, a title of 600 characters', ['update', 'TASK', '--title', 'x' * 600, '--json'], 1, '',
      "%s' is too large for column 'title'\n" % ('x' * 600), None),
     ('update, nothing', ['update', 'TASK', '--json'], 0, 'No updates specified\n', '', None),
+    # R12-M2 / R13-N2: pre-write CLI flag/argument refusals measured on bd 1.2.2 (zero writes).
+    ('create, bad due format', ['create', 'p', '--due', 'garbage', '--json'], 1, '',
+     'Error: invalid --due format "garbage". Examples: +6h, tomorrow, next monday, 2025-01-15\n', INVALID),
+    ('create, bad estimate flag argument', ['create', 'p', '-e', 'abc', '--json'], 1, '',
+     'Error: invalid argument "abc" for "-e, --estimate" flag: strconv.ParseInt: parsing "abc": invalid syntax\n', INVALID),
+    ('create, negative estimate', ['create', 'p', '-e', '-5', '--json'], 1, '',
+     'Error: estimate must be a non-negative number of minutes\n', INVALID),
+    ('create, unknown flag', ['create', 'p', '--no-such-flag', '--json'], 1, '',
+     'Error: unknown flag: --no-such-flag\n', INVALID),
+    ('create, flag needs an argument', ['create', 'p', '--due'], 1, '',
+     'Error: flag needs an argument: --due\n', INVALID),
+    ('create, bad mol-type', ['create', 'p', '--mol-type', 'bogus', '--json'], 1, '',
+     'Error: invalid mol-type "bogus" (must be swarm, patrol, or work)\n', INVALID),
+    ('create, bad metadata JSON', ['create', 'p', '--metadata', '{bad json', '--json'], 1, '',
+     'Error: invalid JSON in --metadata: must be valid JSON\n', INVALID),
+    ('create, event flag without event type', ['create', 'p', '--event-category', 'cat', '--json'], 1, '',
+     'Error: --event-category, --event-actor, --event-target, and --event-payload flags require --type=event\n', INVALID),
+    ('create, conflicting titles', ['create', 'A', '--title', 'B', '--json'], 1, '',
+     'Error: cannot specify different titles as both positional argument and --title flag\n'
+     '  Positional: "A"\n  --title:    "B"\n', INVALID),
+    ('create, missing title', ['create', '--json'], 1, '',
+     'Error: title required (or use --file to create from markdown)\n', INVALID),
 )
 
 
@@ -161,6 +183,27 @@ class RecogniserTests(unittest.TestCase):
         answer = bd_refusals.envelope(INVALID, 'title cannot be empty')
         self.assertEqual(answer, {'returncode': 2, 'stdout': '', 'stderr': 'ValueError: bd refused: title cannot be empty\n',
                                   'refused': INVALID})
+
+    def test_r13_new_rows_are_anchored_at_start_of_sentence(self):
+        """R13-N2: Each of the 10 new pre-write CLI rows must NOT match when embedded mid-sentence
+        (kills M2x_unanchor_pflag and M2x_unanchor_all_new)."""
+        mid_sentence_controls = (
+            'Error: failed to commit: invalid --due format "garbage"\n',
+            'Error: failed to commit: invalid argument "abc" for "-e, --estimate" flag: bad syntax\n',
+            'Error: failed to commit: estimate must be a non-negative number of minutes\n',
+            'Error: estimate must be a non-negative number of minutes; wrote row\n',
+            'Error: failed to commit: unknown flag: --no-such-flag\n',
+            'Error: failed to commit: flag needs an argument: --due\n',
+            'Error: failed to commit: invalid mol-type "bogus"\n',
+            'Error: failed to commit: invalid JSON in --metadata: bad\n',
+            'Error: failed to commit: --event-category, --event-actor, --event-target, and --event-payload flags require --type=event\n',
+            'Error: failed to commit: cannot specify different titles as both positional argument and --title flag\n',
+            'Error: failed to commit: title required (or use --file to create from markdown)\n',
+        )
+        for stderr in mid_sentence_controls:
+            with self.subTest(stderr=stderr.strip()):
+                self.assertIsNone(bd_refusals.refusal(1, '', stderr),
+                                  'R13-N2 mid-sentence phrase must NOT be classified as a refusal: %r' % stderr)
 
 
 def without_inherited_tests(cls):
