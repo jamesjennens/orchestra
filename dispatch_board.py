@@ -2352,6 +2352,20 @@ def record_contribute_attribution(
     return rec
 
 
+def _argv_is_create_silent(argv):
+    """R14-S2: True when a `bd create` argv enables `--silent` under pflag bool rules
+    (`--silent` or `--silent=<pflag true literal>`, before `--`, last flag wins)."""
+    if not argv or argv[0] != 'create':
+        return False
+    import reserved_comments
+    flags, _operands, _unknown = reserved_comments._bd_scan(list(argv), 'create')
+    silent = False
+    for name, value in flags:
+        if name == '--silent':
+            silent = (reserved_comments._parse_go_bool(value) is True)
+    return silent
+
+
 def _extract_task_ids_from_bd(argv, stdout_text):
     ids = []
     if isinstance(stdout_text, str) and stdout_text.strip()[:1] in ('{', '['):
@@ -2365,17 +2379,22 @@ def _extract_task_ids_from_bd(argv, stdout_text):
                         ids.append(row['id'])
         except ValueError:
             pass
-    if not ids and isinstance(stdout_text, str) and stdout_text.strip():
-        # C13-N2: Extract task IDs from bd 1.2.2 plain create output (e.g. "✓ Created issue: kit-rq1 — Title")
-        # as well as --silent single-line output when argv indicates create --silent.
+    if not ids and isinstance(stdout_text, str) and stdout_text.strip() and (not argv or argv[0] == 'create'):
+        # C13-N2 / R14-S1 / R14-S2: Extract task ID from bd 1.2.2 plain create output ONLY when
+        # exactly one line matches 'Created issue:' (never on update output, and fail closed when
+        # multiple lines match such as a forged line embedded in a title), or from single-line
+        # --silent output when argv enables --silent under pflag bool spellings before '--'.
         ansi_re = re.compile(r'\x1b\[[0-9;]*m')
         created_re = re.compile(r'^(?:✓\s+)?Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s|$)')
         clean_lines = [ansi_re.sub('', ln).strip() for ln in stdout_text.splitlines()]
+        created_matches = []
         for ln in clean_lines:
             m = created_re.match(ln)
-            if m and '-' in m.group(1):
-                ids.append(m.group(1))
-        if not ids and argv and argv[0] == 'create' and '--silent' in argv:
+            if m:
+                created_matches.append(m.group(1))
+        if len(created_matches) == 1 and '-' in created_matches[0]:
+            ids.append(created_matches[0])
+        elif not created_matches and _argv_is_create_silent(argv):
             non_empty = [ln for ln in clean_lines if ln]
             if len(non_empty) == 1 and re.match(r'^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9][A-Za-z0-9._-]*$', non_empty[0]):
                 ids.append(non_empty[0])

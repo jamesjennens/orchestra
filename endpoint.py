@@ -3550,7 +3550,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         dispatch_ctx['_pending_live_link_markers'] = (_need_retire_rl, _need_pe_rl, fresh_prog_id_rl)
             return None
 
-        def work_effect(reconcile_only=False):
+        def work_effect(reconcile_only=False, return_raw=False):
             import contextlib as _cl_we
             import http_authority as _ha_we
             with _cl_we.ExitStack() as _we_stack:
@@ -3637,6 +3637,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 # of kittrial-5bb.97). One that was already recorded (`reconciled`) wrote nothing.
                 if action=='handoff' and len(args)==2 and isinstance(result,dict) and result.get('reconciled') is False:runner.wrote=True
                 # The direct read's caller parses the answer at once: compact (the C encoder), not indented (0.3 s a page).
+                if return_raw:
+                    return {'returncode': 0, 'result': result, 'stderr': warning_text(run_warnings)}
                 return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False,indent=None if rows is not None else 2)+'\n',
                         'stderr':warning_text(run_warnings)}
         import contextlib as _cl_wl
@@ -3731,7 +3733,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 raise
             if is_work_board:
                 with _proj_stack:
-                    _wb_res = work_effect()
+                    _wb_res = work_effect(return_raw=True)
                 _mk_pending = dispatch_ctx.pop('_pending_live_link_markers', None) if isinstance(dispatch_ctx, dict) else None
                 if _mk_pending and isinstance(_wb_res, dict) and _wb_res.get('returncode') == 0:
                     _need_retire_mk, _need_pe_mk, _mk_prog_id = _mk_pending
@@ -3742,22 +3744,19 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 link_state='linked',
                                 linked_program=_mk_prog_id,
                             )
-                            if _retired_now and isinstance(_wb_res.get('stdout'), str):
-                                try:
-                                    _wb_body = json.loads(_wb_res['stdout'])
-                                    if isinstance(_wb_body, dict) and _wb_body.get('unlinked') is not None:
-                                        _wb_body['unlinked'] = None
-                                        _wb_res = dict(
-                                            _wb_res,
-                                            stdout=json.dumps(_wb_body, ensure_ascii=False, indent=None if rows is not None else 2) + '\n',
-                                        )
-                                except ValueError:
-                                    pass
+                            if _retired_now and isinstance(_wb_res.get('result'), dict) and _wb_res['result'].get('unlinked') is not None:
+                                _wb_res = dict(_wb_res, result=dict(_wb_res['result'], unlinked=None))
                         elif _need_pe_mk:
                             _db_wb.mark_program_ever(
                                 dispatch_ctx['area_store'],
                                 program=_mk_prog_id,
                             )
+                if isinstance(_wb_res, dict) and 'result' in _wb_res:
+                    return {
+                        'returncode': _wb_res['returncode'],
+                        'stdout': json.dumps(_wb_res['result'], ensure_ascii=False, indent=None if rows is not None else 2) + '\n',
+                        'stderr': _wb_res['stderr'],
+                    }
                 return _wb_res
             with _proj_stack:
                 # C03: Restrict reconcile_unknown callback strictly to contribute review writes!
@@ -6595,7 +6594,18 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 if pn_should_latch:
                                     eff_pn_act = pn_act if _is_sec_active(pn_act) else {'active': True}
                                     if pn_checked and pn_checked[0] == 'update':
-                                        out_tids = dispatch_board._extract_task_ids_from_bd([], res_p3.get('stdout') or '')
+                                        # R14-S1(b): Never run plain 'Created issue' matching on update output.
+                                        # Reconcile canonical update targets from resolved_tids plus any extra
+                                        # canonical IDs returned in JSON stdout (L5).
+                                        out_tids = list(dict.fromkeys(
+                                            t for t in (resolved_tids or ()) if isinstance(t, str) and t.strip()
+                                        ))
+                                        stdout_tids = dispatch_board._extract_task_ids_from_bd(['update'], res_p3.get('stdout') or '')
+                                        for _st in stdout_tids:
+                                            if _st not in out_tids:
+                                                out_tids.append(_st)
+                                        if not out_tids:
+                                            out_tids = dispatch_board._extract_task_ids_from_bd(pn_checked, res_p3.get('stdout') or '')
                                         missing_tids = [t for t in out_tids if t not in pn_pre_latched]
                                         if missing_tids:
                                             try:
