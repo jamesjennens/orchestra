@@ -157,7 +157,7 @@ class OwedHttp(TeamHarness):
         lane = self.wait('coordinator', waiting_on_actor=self.ids['olive'])
         self.assertEqual(self.ids['olive'], lane.get('waiting_on_actor'))
         listed = self.rows_for(self.owed(self.olive))
-        self.assertEqual(['wait'], [row['owed_by'] for row in listed])
+        self.assertEqual(['waiting_on_actor'], [row['owed_by'] for row in listed])
         self.assertEqual([], self.rows_for(self.owed(self.carl)))   # Q1: the lane names olive, not carl
 
     def test_T1b_wait_on_an_actor_id_is_owed_to_that_actor(self):
