@@ -19314,5 +19314,596 @@ class AuthorityModelR14Amend1Tests(unittest.TestCase):
         self.assertIn('SecPanic-with_opid', titles)
 
 
+class AuthorityModelR15Tests(unittest.TestCase):
+    """kittrial-5bb.687.1 S1 r15 (rc-687s1r14.json):
+    - R14-M1 (MUST): no bare json.loads in endpoint.py:3747 (pinned by test_record_json;
+      returned board body still clears 'unlinked' on first GET retirement via Opus Option 1).
+    - R14-S1 (SHOULD, required): plain 'Created issue' parse accepts ONLY when exactly one
+      line matches (otherwise rc 124, key kept, 'see native stdout'); never runs on update
+      output. Pins I1, I5 and J1-J4 on real bd.
+    - R14-S2 (SHOULD, required): spelling-aware --silent / --silent=<pflag true> before '--'.
+      Pins E1-E5 on real bd plus '--' / '--silent=false' negative controls.
+    - R14-S3 (SHOULD, required, tests only): pins killing Opus's three surviving mutants:
+      O_M1b_web_read_only (review write + host work board read),
+      O_M1a_h2_iflock_outside_gate (Hold #2 interface lock Busy & PermissionError on revoke),
+      O_N1_marker_write_shared (GET-time marker write project EX lock mode)."""
+
+    setUp = AuthorityModelR9Tests.setUp
+    tearDown = AuthorityModelR9Tests.tearDown
+    _write_http_state = AuthorityModelR9Tests._write_http_state
+    _live_link_items = AuthorityModelR9Tests._live_link_items
+    _sample_local_lane = AuthorityModelR9Tests._sample_local_lane
+    _sample_shared_lane = AuthorityModelR9Tests._sample_shared_lane
+    _r13_board_state = AuthorityModelR13Tests._r13_board_state
+    _r13_board_handler = AuthorityModelR13Tests._r13_board_handler
+    _r13_call_board = AuthorityModelR13Tests._r13_call_board
+    _r14_pm_cred_state = AuthorityModelR14Tests._r14_pm_cred_state
+    _r14_principals = AuthorityModelR14Tests._r14_principals
+
+    def _r15_init_real_bd(self):
+        bd_bin = os.environ.get('ORCHESTRA_BD_BIN') or shutil.which('bd')
+        if not bd_bin or not Path(bd_bin).is_file():
+            self.skipTest('real bd binary not available')
+        import dispatch_board
+        import native
+
+        (self.root / 'bin').mkdir(parents=True, exist_ok=True)
+        bd_link = self.root / 'bin' / 'bd'
+        if bd_link.exists() or bd_link.is_symlink():
+            bd_link.unlink()
+        os.symlink(bd_bin, bd_link)
+        env = native.bd_env(dict(os.environ))
+        shutil.rmtree(self.area_dir / '.beads', ignore_errors=True)
+        subprocess.run([bd_bin, 'init', '--prefix', 'kit', '--quiet', '--non-interactive'],
+                       cwd=str(self.area_dir), env=env, check=True, capture_output=True, text=True)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(
+            area_store, self._sample_local_lane('opusw', 'opusw-actor', vendor='anthropic'),
+            caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z',
+        )
+        return bd_bin, env, area_store
+
+    # --- 1. s1r14-s1-forged-created-lines (SHOULD, required) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r15_01_s1_forged_created_lines_real_bd(self):
+        """s1r14-s1-forged-created-lines (required, probe_r14_title_inject_realbd.py &
+        probe_r14_title_inject2_realbd.py shapes on real bd 1.2.2):
+        - I1 (host & P4 create with '\\n✓ Created issue: <victim>'): rc 124, pending key kept,
+          'see native stdout' in stderr, victim NOT latched (labels stay []).
+        - I5 (P4 create with '\\n✓ Created issue: kit-ghost1'): rc 124, pending key kept,
+          'kit-ghost1' NOT latched.
+        - J1 (P4 update own task with forged Created issue line in --title, no --json):
+          rc 0, EXACTLY own_id latched, victim NOT latched (labels stay []).
+        - J2-J4 (P4 create with NEL, CR, U+2028 before forged Created issue line):
+          rc 124, pending key kept, 'see native stdout' in stderr, victim NOT latched.
+        - Positive control: clean single-line plain create latches ONLY the created id."""
+        import dispatch_board
+        import endpoint
+        import re as _re_r15
+
+        bd_bin, env, area_store = self._r15_init_real_bd()
+        check = '\u2713'
+        p4_kp = frozenset({'kittrial'})
+
+        def _exec(argv, op_id=None, actor='host-op', kp=None):
+            req = {'project': 'kittrial', 'actor': actor, 'action': 'bd', 'args': argv}
+            if op_id:
+                req['operation_id'] = op_id
+            kw = {} if kp is None else {'key_projects': kp}
+            return endpoint.execute(self.root, req, **kw)
+
+        def _snap_keys():
+            s = area_store.read_raw() or {}
+            return (
+                set((s.get('pending_security_latches') or {}).keys()),
+                set((s.get('sticky_security') or {}).keys()),
+            )
+
+        def _mk_task(title, actor='host-op', kp=None):
+            a = _exec(['create', title, '--json'], None, actor, kp)
+            self.assertEqual(a.get('returncode'), 0, a)
+            return json.loads(a['stdout'])['id']
+
+        def _task_labels(tid):
+            o = subprocess.run([bd_bin, 'show', tid, '--json'], cwd=str(self.area_dir),
+                               env=env, check=True, capture_output=True, text=True)
+            row = json.loads(o.stdout)
+            row = row[0] if isinstance(row, list) else row
+            return sorted(row.get('labels') or [])
+
+        # I1-I4: create with '\n✓ Created issue: <victim>' (host & P4, with & without op_id)
+        for label, actor, kp, op_id in (
+            ('I1_host', 'host-op', None, None),
+            ('I2_host_opid', 'host-op', None, 'op-r15-inj-2'),
+            ('I3_p4', 'opusw-actor', p4_kp, None),
+            ('I4_p4_opid', 'opusw-actor', p4_kp, 'op-r15-inj-4'),
+        ):
+            victim = _mk_task('Victim for ' + label)
+            p_before, s_before = _snap_keys()
+            title = 'Inj %s\n%s Created issue: %s' % (label, check, victim)
+            ans = _exec(['create', title, '-l', 'security'], op_id, actor, kp)
+            p_after, s_after = _snap_keys()
+            new_pending = p_after - p_before
+            new_sticky = s_after - s_before
+            self.assertEqual(ans.get('returncode'), 124,
+                             'R14-S1 %s: forged Created issue line must answer rc 124 (unparsed), got %r' % (label, ans))
+            self.assertIn('see native stdout', (ans.get('stderr') or '').lower(),
+                          'R14-S1 %s: unparsed stderr must direct to native stdout: %r' % (label, ans.get('stderr')))
+            self.assertNotIn(victim, ans.get('stderr') or '',
+                             'R14-S1 %s: forged victim id must NOT be named in stderr: %r' % (label, ans.get('stderr')))
+            self.assertTrue(new_pending, 'R14-S1 %s: pending key must be kept fail-closed' % label)
+            self.assertEqual(new_sticky, set(),
+                             'R14-S1 %s: forged create must latch NO ids (victim %s leaked in %r)' % (label, victim, new_sticky))
+            self.assertNotIn(victim, s_after)
+            self.assertEqual(_task_labels(victim), [])
+
+        # I5: forged non-existent ghost id
+        p_before, s_before = _snap_keys()
+        ans_i5 = _exec(
+            ['create', 'Inj ghost\n%s Created issue: kit-ghost1' % check, '-l', 'security'],
+            None, 'opusw-actor', p4_kp,
+        )
+        p_after, s_after = _snap_keys()
+        self.assertEqual(ans_i5.get('returncode'), 124, 'R14-S1 I5: %r' % (ans_i5,))
+        self.assertIn('see native stdout', (ans_i5.get('stderr') or '').lower())
+        self.assertNotIn('kit-ghost1', ans_i5.get('stderr') or '')
+        self.assertTrue(p_after - p_before, 'R14-S1 I5: pending key must be kept')
+        self.assertEqual(s_after - s_before, set(),
+                         'R14-S1 I5: ghost id kit-ghost1 must NOT be latched: %r' % (s_after - s_before,))
+        self.assertNotIn('kit-ghost1', s_after)
+
+        # J1: P4 security UPDATE of own task with forged 'Created issue: <victim>' in --title (no --json)
+        own_id = _mk_task('Own task J1', actor='opusw-actor', kp=p4_kp)
+        victim_j1 = _mk_task('Victim for J1')
+        p_before, s_before = _snap_keys()
+        ans_j1 = _exec(
+            ['update', own_id, '--title', 'J1 own\n%s Created issue: %s' % (check, victim_j1), '--add-label', 'security'],
+            None, 'opusw-actor', p4_kp,
+        )
+        p_after, s_after = _snap_keys()
+        self.assertEqual(ans_j1.get('returncode'), 0, 'R14-S1 J1 update failed: %r' % (ans_j1,))
+        self.assertEqual(s_after - s_before, {own_id},
+                         'R14-S1 J1: ONLY updated own task %s may be latched, got %r (victim=%s)'
+                         % (own_id, s_after - s_before, victim_j1))
+        self.assertNotIn(victim_j1, s_after, 'R14-S1 J1: victim must NOT be latched on update')
+        self.assertEqual(_task_labels(victim_j1), [])
+        self.assertEqual(p_after - p_before, set())
+        # Direct extractor check: 'Created issue' match must never run on update output
+        self.assertEqual(
+            dispatch_board._extract_task_ids_from_bd(
+                ['update', own_id, '--title', 'J1 own\n%s Created issue: %s' % (check, victim_j1), '--add-label', 'security'],
+                '%s Updated issue: %s — J1 own\n%s Created issue: %s\n' % (check, own_id, check, victim_j1),
+            ),
+            [own_id],
+        )
+
+        # J2-J4: NEL (U+0085), CR (\r), and U+2028 separators before forged Created issue line
+        for label, sep in (('J2_p4_nel', '\x85'), ('J3_p4_cr', '\r'), ('J4_p4_u2028', '\u2028')):
+            victim_j = _mk_task('Victim for ' + label)
+            p_before, s_before = _snap_keys()
+            ans_j = _exec(
+                ['create', 'Inj %s%s%s Created issue: %s' % (label, sep, check, victim_j), '-l', 'security'],
+                None, 'opusw-actor', p4_kp,
+            )
+            p_after, s_after = _snap_keys()
+            self.assertEqual(ans_j.get('returncode'), 124,
+                             'R14-S1 %s: forged line via %r must answer rc 124, got %r' % (label, sep, ans_j))
+            self.assertIn('see native stdout', (ans_j.get('stderr') or '').lower())
+            self.assertNotIn(victim_j, ans_j.get('stderr') or '')
+            self.assertTrue(p_after - p_before, 'R14-S1 %s: pending key must be kept' % label)
+            self.assertEqual(s_after - s_before, set(),
+                             'R14-S1 %s: victim %s must NOT be latched: %r' % (label, victim_j, s_after - s_before))
+            self.assertNotIn(victim_j, s_after)
+            self.assertEqual(_task_labels(victim_j), [])
+
+        # Positive control: clean single-line plain create latches ONLY the created task and clears its key
+        p_before, s_before = _snap_keys()
+        ans_ok = _exec(['create', 'Clean plain task R15', '-l', 'security'], 'op-r15-clean', 'opusw-actor', p4_kp)
+        p_after, s_after = _snap_keys()
+        self.assertEqual(ans_ok.get('returncode'), 0, 'R14-S1 positive control failed: %r' % (ans_ok,))
+        m_ok = _re_r15.search(r'Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)', ans_ok.get('stdout') or '')
+        self.assertIsNotNone(m_ok, ans_ok)
+        self.assertEqual(s_after - s_before, {m_ok.group(1)})
+        self.assertEqual(p_after - p_before, set())
+
+    # --- 2. s1r14-s2-silent-spellings (SHOULD, required) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r15_02_s2_silent_spellings_real_bd(self):
+        """s1r14-s2-silent-spellings (required, probe_r14_silent_eq_realbd.py shape on real bd 1.2.2):
+        Recognise '--silent' and '--silent=<pflag true value>' before '--':
+        - E1 (--silent=true), E2 (--silent=1), E3 (--silent=true + op_id), E5 (--silent),
+          plus --silent=TRUE and --silent=t: rc 0, exact ID latched, no pending key left.
+        - E4 (--silent=false): rc 0, plain parse latches exact ID, no pending key left.
+        - Negative controls: '--silent' after '--' and '--silent=false' do NOT activate
+          the single-line silent parser."""
+        import dispatch_board
+        import endpoint
+        import re as _re_r15s
+
+        _bd_bin, _env, area_store = self._r15_init_real_bd()
+
+        def _snap():
+            s = area_store.read_raw() or {}
+            return (
+                dict(s.get('pending_security_latches') or {}),
+                set((s.get('sticky_security') or {}).keys()),
+            )
+
+        cases = (
+            ('E1_silent_eq_true', ['create', 'Sil E1', '-l', 'security', '--silent=true'], None, True),
+            ('E2_silent_eq_1', ['create', 'Sil E2', '-l', 'security', '--silent=1'], None, True),
+            ('E3_silent_eq_true_op', ['create', 'Sil E3', '-l', 'security', '--silent=true'], 'op-r15-sil-3', True),
+            ('E4_silent_eq_false', ['create', 'Sil E4', '-l', 'security', '--silent=false'], None, False),
+            ('E5_silent_bare', ['create', 'Sil E5', '-l', 'security', '--silent'], None, True),
+            ('E6_silent_eq_TRUE', ['create', 'Sil E6', '-l', 'security', '--silent=TRUE'], None, True),
+            ('E7_silent_eq_t', ['create', 'Sil E7', '-l', 'security', '--silent=t'], None, True),
+        )
+        for label, argv, op_id, expect_silent in cases:
+            _p_before, s_before = _snap()
+            req = {'project': 'kittrial', 'actor': 'host-op', 'action': 'bd', 'args': argv}
+            if op_id:
+                req['operation_id'] = op_id
+            ans = endpoint.execute(self.root, req)
+            p_after, s_after = _snap()
+            self.assertEqual(ans.get('returncode'), 0,
+                             'R14-S2 %s must succeed and latch without pending key, got %r' % (label, ans))
+            self.assertEqual(p_after, {},
+                             'R14-S2 %s must leave NO pending security latch key: %r' % (label, p_after))
+            out = (ans.get('stdout') or '').strip()
+            if expect_silent:
+                self.assertEqual(len(out.splitlines()), 1, 'R14-S2 %s expected single-line ID stdout: %r' % (label, out))
+                tid = out
+            else:
+                m = _re_r15s.search(r'Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)', out)
+                self.assertIsNotNone(m, 'R14-S2 %s expected plain Created issue output: %r' % (label, out))
+                tid = m.group(1)
+            self.assertEqual(s_after - s_before, {tid},
+                             'R14-S2 %s must latch exact task %s, got %r' % (label, tid, s_after - s_before))
+
+        # Value '--silent' passed to --description is NOT a --silent flag (plain output on real bd)
+        _p_before, s_before = _snap()
+        ans_dd = endpoint.execute(self.root, {
+            'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+            'args': ['create', 'Sil desc control', '-l', 'security', '--description', '--silent'],
+        })
+        p_after, s_after = _snap()
+        self.assertEqual(ans_dd.get('returncode'), 0, 'R14-S2 --description --silent control failed: %r' % (ans_dd,))
+        self.assertEqual(p_after, {})
+        m_dd = _re_r15s.search(r'Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)', ans_dd.get('stdout') or '')
+        self.assertIsNotNone(m_dd, 'R14-S2 --description --silent must produce plain output: %r' % (ans_dd.get('stdout'),))
+        self.assertEqual(s_after - s_before, {m_dd.group(1)})
+        # Direct spelling-boundary controls on extractor
+        self.assertEqual(
+            dispatch_board._extract_task_ids_from_bd(['create', '-l', 'security', '--', '--silent'], 'kit-pos1\n'),
+            [],
+            'R14-S2: --silent after "--" must NOT trigger silent-mode ID extraction',
+        )
+        self.assertEqual(
+            dispatch_board._extract_task_ids_from_bd(['create', 'T', '-l', 'security', '--description', '--silent'], 'kit-desc1\n'),
+            [],
+            'R14-S2: --silent as value of --description must NOT trigger silent-mode ID extraction',
+        )
+        self.assertEqual(
+            dispatch_board._extract_task_ids_from_bd(['create', '-l', 'security', '--silent=false'], 'kit-f1\n'),
+            [],
+            'R14-S2: --silent=false must NOT trigger silent-mode ID extraction',
+        )
+        self.assertEqual(
+            dispatch_board._extract_task_ids_from_bd(['create', '-l', 'security', '--silent', '--silent=false'], 'kit-ov1\n'),
+            [],
+            'R14-S2: trailing --silent=false overrides earlier --silent',
+        )
+
+    # --- 3. s1r14-s3 (1): O_M1b_web_read_only pin (review write + host work board read) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r15_03_s3_m1b_nondeferring_review_write_and_host_read(self):
+        """s1r14-s3 (1) (probe_r14_m1b_review_write.py & probe_r14_m1b_host.py shapes):
+        On non-deferring Hold #2 paths (canonical review write and host 'work board' read),
+        if area .beads/metadata.json vanishes between Hold #1 and Hold #2 on an ACTIVE board
+        with a LIVE link, endpoint.execute MUST refuse with 503 link_unreadable and write
+        NOTHING (kills Opus mutant O_M1b_web_read_only)."""
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import reference_records
+
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor', vendor='google'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('opusw', 'opusw-actor', vendor='anthropic'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:01Z')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', vendor='openai', areas=('kittrial',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:02Z')
+        live = self._live_link_items('program', 'kittrial')
+        self._write_http_state(self._r14_pm_cred_state())
+
+        def _links(rows, ops=None):
+            for r in (rows or ()):
+                rid = str(r.get('id', ''))
+                if rid.startswith('program-'):
+                    return {'schema_version': 1, 'items': list(live['program'])}
+                if rid.startswith('kittrial-'):
+                    return {'schema_version': 1, 'items': list(live['kittrial'])}
+            return {'schema_version': 1, 'items': []}
+
+        real_cl = endpoint._call_held_coordination_lock
+        meta = self.area_dir / '.beads' / 'metadata.json'
+        saved_meta = meta.read_bytes()
+
+        # (a) Canonical review write (contribute by local lane actor opusw-actor)
+        def _run_review(vanish, task, comments):
+            meta.write_bytes(saved_meta)
+            t_row = _make_fake_bd_rows(task, assignee='opusw-actor')[0]
+
+            def _native(argv, env=None, timeout=None):
+                pdir = argv[argv.index('--directory') + 1].rstrip('/').rsplit('/', 1)[-1]
+                if 'comments' in argv and 'add' in argv:
+                    cid = 'cmt_%s_%d' % (task.replace('-', '_'), len(comments) + 1)
+                    c_obj = {'id': cid, 'author': argv[argv.index('--actor') + 1], 'text': argv[-2],
+                             'created_at': '2026-12-09T11:00:00Z'}
+                    comments.append(c_obj)
+                    t_row['comments'].append(c_obj)
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({'id': cid}) + '\n', '')
+                if 'show' in argv or pdir == 'kittrial':
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(t_row) + '\n', '')
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', ''
+                )
+
+            n = {'c': 0}
+
+            def _wrap_cl(*a, **kw):
+                if sys._getframe(1).f_code.co_name == '_execute':
+                    n['c'] += 1
+                    if vanish and n['c'] == 1 and meta.exists():
+                        meta.unlink()
+                return real_cl(*a, **kw)
+
+            op = 'op-' + task
+            req = {
+                'project': 'kittrial', 'actor': 'opusw-actor', 'action': 'review', 'operation_id': op,
+                'args': [task, '@attachment:0'],
+                'attachments': {'0': {'flag': '--file', 'text': json.dumps(_contribute_payload(task, op, SHA1))}},
+            }
+            try:
+                with mock.patch.object(endpoint, '_call_held_coordination_lock', _wrap_cl), \
+                     mock.patch.object(endpoint.native, 'run', side_effect=_native), \
+                     mock.patch.object(reference_records, 'links', side_effect=_links):
+                    return endpoint.execute(self.root, req), n['c']
+            finally:
+                meta.write_bytes(saved_meta)
+
+        ctrl_comments = []
+        ctrl_res, ctrl_calls = _run_review(False, 'kittrial-m1bwc', ctrl_comments)
+        self.assertEqual(ctrl_res.get('returncode'), 0, 'M1b review control failed: %r' % (ctrl_res,))
+        self.assertEqual(len(ctrl_comments), 1)
+        self.assertGreaterEqual(ctrl_calls, 1)
+
+        vanish_comments = []
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as rctx:
+            _run_review(True, 'kittrial-m1bwv', vanish_comments)
+        self.assertEqual(rctx.exception.status, 503)
+        self.assertEqual(rctx.exception.code, 'link_unreadable')
+        self.assertIn('lacks readable beads metadata under lock', str(rctx.exception))
+        self.assertEqual(vanish_comments, [], 'M1b review write with vanished metadata MUST write nothing')
+
+        # (b) Host 'work board' read (authority_config=None, non-deferring Hold #2 path)
+        def _run_host_board(vanish):
+            meta.write_bytes(saved_meta)
+            n = {'c': 0}
+
+            def _native(argv, env=None, timeout=None):
+                pdir = Path(argv[argv.index('--directory') + 1]).name
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({'id': pdir + '-m', 'title': 'm', 'status': 'open', 'labels': []}) + '\n', ''
+                )
+
+            def _wrap_cl(*a, **kw):
+                if sys._getframe(1).f_code.co_name == '_execute':
+                    n['c'] += 1
+                    if vanish and n['c'] == 1 and meta.exists():
+                        meta.unlink()
+                return real_cl(*a, **kw)
+
+            try:
+                with mock.patch.object(endpoint, '_call_held_coordination_lock', _wrap_cl), \
+                     mock.patch.object(endpoint.native, 'run', side_effect=_native), \
+                     mock.patch.object(reference_records, 'links', side_effect=_links):
+                    return endpoint.execute(
+                        self.root, {'project': 'kittrial', 'actor': 'host-op', 'action': 'work', 'args': ['board']}
+                    ), n['c']
+            finally:
+                meta.write_bytes(saved_meta)
+
+        hctrl, hcalls = _run_host_board(False)
+        self.assertEqual(hctrl.get('returncode'), 0, hctrl)
+        hctrl_lanes = {l['lane_id'] for l in json.loads(hctrl['stdout']).get('lanes') or ()}
+        self.assertIn('codexrev', hctrl_lanes, 'M1b host read control must merge LIVE program lane')
+        self.assertGreaterEqual(hcalls, 1)
+
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as hctx:
+            _run_host_board(True)
+        self.assertEqual(hctx.exception.status, 503)
+        self.assertEqual(hctx.exception.code, 'link_unreadable')
+        self.assertIn('lacks readable beads metadata under lock', str(hctx.exception))
+
+    # --- 4. s1r14-s3 (2): O_M1a_h2_iflock_outside_gate pin ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r15_04_s3_m1a_h2_iflock_revoke(self):
+        """s1r14-s3 (2) (probe_r14_iflock_revoke.py shape):
+        When the Hold #2 INTERFACE lock (SH) raises Busy or PermissionError on enter:
+        - a caller (oth) revoked between Hold #1 and Hold #2 gets the identical missing-project
+          404 baseline (not 422);
+        - a caller with standing (kept viewer oth, reader ac) gets 422.
+        Kills Opus mutant O_M1a_h2_iflock_outside_gate."""
+        import contextlib
+        import dispatch_board
+        import interface_lock
+
+        auth = self._r14_pm_cred_state()
+        oth, _k1, ac, _pm, _cred_pm = self._r14_principals()
+        live = self._live_link_items('program', 'kittrial')
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('kittrial',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+
+        _, h0, _ = self._r13_board_handler(auth, live)
+        base = self._r13_call_board(h0, 'nosuchproj', oth)
+        self.assertEqual(base, (404, 'not_found', 'Project not found'))
+
+        viewer = copy.deepcopy(auth)
+        viewer['memberships']['kittrial']['usr_oth0000000000001'] = 'viewer'
+        real_held = interface_lock.held
+
+        def _run_iflock(principal, state, fault_factory, revoke):
+            _, h, _st = self._r13_board_handler(state, live)
+            hits = {'c': 0, 'entered': 0}
+
+            def _held(*a, **kw):
+                if sys._getframe(1).f_code.co_name == '_execute':
+                    hits['c'] += 1
+                    if hits['c'] == 2:
+                        @contextlib.contextmanager
+                        def _faulting():
+                            hits['entered'] += 1
+                            if revoke:
+                                revoked = copy.deepcopy(state)
+                                revoked['memberships']['kittrial'].pop('usr_oth0000000000001', None)
+                                self._write_http_state(revoked)
+                            raise fault_factory()
+                            yield
+                        return _faulting()
+                return real_held(*a, **kw)
+
+            with mock.patch.object(interface_lock, 'held', _held):
+                res = self._r13_call_board(h, 'kittrial', principal)
+            self.assertEqual(hits['entered'], 1, 'Hold #2 interface_lock.held hook must have fired once')
+            return res
+
+        busy = lambda: interface_lock.Busy('Interface mutations are busy')
+        eacces = lambda: PermissionError(13, 'Permission denied', '.interface.lock')
+
+        # Revoked non-reader gets identical 404 baseline on both Busy and PermissionError
+        self.assertEqual(
+            _run_iflock(oth, viewer, busy, True), base,
+            'R14-S3 O_M1a_h2_iflock: revoked oth on Hold #2 interface_lock Busy MUST get identical 404',
+        )
+        self.assertEqual(
+            _run_iflock(oth, viewer, eacces, True), base,
+            'R14-S3 O_M1a_h2_iflock: revoked oth on Hold #2 interface_lock PermissionError MUST get identical 404',
+        )
+        # Readers keeping standing get 422
+        self.assertEqual(_run_iflock(oth, viewer, busy, False)[0], 422)
+        self.assertEqual(_run_iflock(ac, auth, busy, False)[0], 422)
+        self.assertEqual(_run_iflock(ac, auth, eacces, False)[0], 422)
+
+    # --- 5. s1r14-s3 (3): O_N1_marker_write_shared pin (project EX lock mode) ---
+    @unittest.skipIf(os.name == 'nt', 'POSIX flock / endpoint imports fcntl')
+    def test_r15_05_s3_n1_marker_write_takes_project_ex(self):
+        """s1r14-s3 (3) (probe_r14_n1_lockmode.py shape + shared-arg spy):
+        The R13-N1 GET-time marker write MUST acquire the project coordination lock
+        exclusively (shared=False), NOT shared:
+        - Uncontended reader GET retires the stale unlink, clears 'unlinked' in the
+          returned JSON body (R14-M1 Option 1), and passes shared=False on the marker write.
+        - While another open file description holds .coordination.lock LOCK_SH, the
+          reader GET MUST be refused (422) and write NOTHING (kills O_N1_marker_write_shared)."""
+        import dispatch_board
+        import endpoint
+        import fcntl
+        import http_service
+        import interface_lock
+
+        auth = self._r14_pm_cred_state()
+        rd = http_service.Principal(
+            'usr_e000000000000001', 'opusw', False, 'session', 'usr_e000000000000001', session_hash='sess_opus_r9',
+        )
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(area_store, self._sample_local_lane('agyneon', 'agyneon-actor'),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        dispatch_board.lane_set(prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('kittrial',)),
+                                caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z')
+        live = self._live_link_items('program', 'kittrial')
+        _, hl, _ = self._r13_board_handler(auth, live)
+
+        def _plant_unlink():
+            snap = area_store.read_raw()
+            snap['unlinked'] = {
+                'schema_version': 1, 'kind': 'dispatch-unlink-v1', 'project': 'kittrial',
+                'program': 'program', 'decision_ref': 'decision:kittrial/dec-old@' + '1' * 64,
+                'program_revision_at_unlink': 1, 'reason': 'prior unlink',
+                'unlinked_by': 'usr_b000000000000001', 'unlinked_at': '2026-12-09T11:00:00Z',
+            }
+            snap['revision'] += 1
+            area_store.write_snapshot_and_journal(snap, snap['unlinked'])
+
+        def _marks():
+            s = area_store.read_raw() or {}
+            return {
+                'unlinked': bool(s.get('unlinked')),
+                'retired': len(s.get('retired_unlinks') or ()),
+                'program_ever': s.get('program_ever'),
+                'rev': s.get('revision'),
+            }
+
+        bk = self.tmp / 'area_board_backup_r15_n1l'
+        shutil.copytree(self.area_dir / '.dispatch-board', bk / 'j')
+        shutil.copy2(self.area_dir / '.dispatch-board.json', bk / 'b.json')
+
+        def _restore_area():
+            shutil.rmtree(self.area_dir / '.dispatch-board', ignore_errors=True)
+            shutil.copytree(bk / 'j', self.area_dir / '.dispatch-board')
+            shutil.copy2(bk / 'b.json', self.area_dir / '.dispatch-board.json')
+
+        # (a) Uncontended control with spy on shared flag + returned JSON body check
+        _restore_area()
+        _plant_unlink()
+        seen_shared = []
+        real_cl = endpoint._call_held_coordination_lock
+
+        def _spy_cl(p, shared=False, timeout=None):
+            if sys._getframe(1).f_code.co_name == '_execute':
+                seen_shared.append(bool(shared))
+            return real_cl(p, shared=shared, timeout=timeout)
+
+        hl.path = '/v1/projects/kittrial/board'
+        with mock.patch.object(endpoint, '_call_held_coordination_lock', _spy_cl):
+            st_ok, body_ok = hl.project_board(mock.Mock(params={'pid': 'kittrial'}, query={}, principal=rd))
+        self.assertEqual(st_ok, 200)
+        self.assertIsNone(body_ok.get('unlinked'),
+                          'R14-M1/R13-N1: returned board answer must clear retired unlinked field')
+        self.assertEqual(seen_shared, [True, False],
+                         'R14-S3 O_N1: _execute must take project(SH) for read then project(EX, shared=False) for marker write, got %r'
+                         % (seen_shared,))
+        after_ctrl = _marks()
+        self.assertFalse(after_ctrl['unlinked'])
+        self.assertEqual(after_ctrl['retired'], 1)
+        self.assertTrue(after_ctrl['program_ever'] is True)
+
+        # (b) Real flock contention: another open file description holds .coordination.lock LOCK_SH
+        _restore_area()
+        _plant_unlink()
+        before_contended = _marks()
+        fh = (self.area_dir / '.coordination.lock').open('a')
+        try:
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with mock.patch.object(interface_lock, 'TIMEOUT', 0.25):
+                res_sh = self._r13_call_board(hl, 'kittrial', rd)
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            fh.close()
+        after_contended = _marks()
+        self.assertEqual(res_sh[0], 422,
+                         'R14-S3 O_N1: marker write under project(EX) MUST be refused (422) while another reader holds LOCK_SH, got %r'
+                         % (res_sh,))
+        self.assertEqual(after_contended, before_contended,
+                         'R14-S3 O_N1: refused marker write must leave board unchanged (%r vs %r)'
+                         % (after_contended, before_contended))
+
+
 if __name__ == '__main__':
     unittest.main()
