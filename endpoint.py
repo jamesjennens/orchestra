@@ -1959,6 +1959,29 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
+def _briefing_membership(root,authority_config=None):
+    """The membership snapshot the checkpoint writer's coordinator set reads (kittrial-5bb.663 r2 cx01).
+
+    The lane board reads the same authority document, so both name the same coordinator. It is read only
+    while the waiting_on_actor switch is ON: with the switch off nothing is resolved and nothing can refuse.
+    No authority document is None (a host with no web service: operators only, as the board counts it).
+    An unreadable one refuses the write, because a coordinator set read from a damaged document could name
+    the wrong person.
+    """
+    from admin import waiting_on_actor_writes
+    if not waiting_on_actor_writes(root):
+        return None
+    store=authority_config.store if authority_config is not None else root/'http-state.json'
+    if not os.path.lexists(str(store)):
+        return None
+    try:
+        import http_authority
+        state=http_authority.read_state(store)
+    except Exception as error:      # noqa: BLE001 - any failure to read is a refusal here, never a guess
+        raise ValueError('the authority document could not be read, so the coordinator set for '
+                         'waiting_on_actor cannot be checked (%s)'%type(error).__name__) from None
+    return state if isinstance(state,dict) else None
+
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
              rows=None,authority_state=None,jjbp_wrapper=None):
     # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
@@ -3435,7 +3458,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              identity_names=assignee_display_names(root,path,authority_config),
                                                              git_observation=brief_git_obs,
                                                              standards_same_party_pair=std_pair,
-                                                             standards_active_person=std_active),'stderr':''.join(run_warnings)}
+                                                             standards_active_person=std_active,
+                                                             # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
+                                                             authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),briefing_effect,
                                authority_config=authority_config,

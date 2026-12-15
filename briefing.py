@@ -2261,7 +2261,34 @@ def utc_now():
     from datetime import datetime as _dt, timezone as _tz
     return _dt.now(_tz.utc)
 
-def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=None,*,defer_writes=False):
+def _actor_lane(lane,actor_writes,issue,when):
+    """kittrial-5bb.663 (A): the lane record with ``waiting_on_actor`` where it resolves, and its warnings.
+
+    ``actor_writes`` carries the switch (``enabled``), its flip time from the audit record, the
+    project's coordinators (``work.project_coordinators``) and the operators. The invited reviewers
+    are read from the task's review chain. With the switch off nothing is read and nothing added.
+    """
+    from lane_state import apply_waiting_on_actor
+    enabled=bool(actor_writes.get('enabled'))
+    reviewers=[]
+    if enabled:
+        from review_workflow import project as review_project
+        try:
+            view=review_project(issue,operators=actor_writes.get('operators'))
+            reviewers=[str(item['reviewer']) for item in view.get('pending_review_requests') or []
+                       if isinstance(item,dict) and item.get('reviewer')]
+        except ValueError:
+            reviewers=[]
+    coordinators=actor_writes.get('coordinators')
+    if callable(coordinators):
+        # kittrial-5bb.663 r3 F1: the coordinator set is read here, only for a record that is to be written.
+        coordinators=coordinators()
+    candidates={'coordinator':list(coordinators or []),'reviewer':reviewers}
+    applied,warnings=apply_waiting_on_actor(lane,candidates,enabled=enabled,flip_at=actor_writes.get('flip_at'),now=when)
+    # The audit's own diagnostic (a damaged or disagreeing flip record) reaches the writer (cx08).
+    return applied,list(actor_writes.get('flip_warnings') or [])+warnings
+
+def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=None,*,defer_writes=False,actor_writes=None):
     # The declared wait state travels BESIDE the checkpoint in the same payload file
     # (kittrial-5bb.263; docs/LANE_BOARD_DESIGN.md section 1). `lane_state` is popped out
     # here, before the checkpoint is validated, so the checkpoint object keeps its closed
@@ -2271,6 +2298,10 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
     lane=None
     if isinstance(p,dict) and 'lane_state' in p:
         p=dict(p);lane=p.pop('lane_state')
+    # waiting_on_actor belongs to the writer alone, whatever the switch says (kittrial-5bb.663 r2 cx03):
+    # an omitted actor_writes context is the switch OFF, and a caller's field is refused in every case.
+    if isinstance(lane,dict) and 'waiting_on_actor' in lane:
+        raise ValueError('waiting_on_actor is written by the checkpoint writer; omit it from the request')
     issue=task_row(rows,task)
     problems=checkpoint_problems(p,task)
     if lane is not None:
@@ -2300,6 +2331,26 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
             if not provenance_writes and any(k in p for k in ('incorporated_digests','provenance','directions')):
                 problems.append(PROVENANCE_OFF)
         raise ValueError(problems_message(problems))
+    # kittrial-5bb.663 (A): the role word resolves to its one actor, with the switch on. It is resolved only
+    # when a lane record is to be WRITTEN (kittrial-5bb.663 r2 cx05: an exact retry returns the stored record
+    # whatever the policy would say now), and the resolved record is validated whole before the first comment
+    # is written (cx02), so a refusal leaves no half checkpoint.
+    actor_warnings=[]
+    raw_lane=lane
+    resolved={}
+    def resolve_lane():
+        if raw_lane is None or actor_writes is None:
+            return raw_lane
+        if 'lane' not in resolved:
+            from lane_state import problems as _lane_problems
+            found,warns=_actor_lane(raw_lane,actor_writes,issue,moment_now if moment_now is not None else utc_now())
+            found_problems=_lane_problems(found,task,now=moment_now,began=began)
+            if found_problems:
+                raise ValueError('The lane state cannot be stored, so nothing was written: '+'; '.join(found_problems)
+                                 +'. Write waiting_on as the actor id you are waiting on, or change the one candidate.')
+            resolved['lane']=found
+            actor_warnings.extend(warns)
+        return resolved['lane']
     from coordination import is_merge_slot,merge_slot_sentence
     if is_merge_slot(issue):raise ValueError(merge_slot_sentence(task)+'; it takes no checkpoint')
     if 'carried' in p or 'direction_owner' in p:raise ValueError(SERVER_DERIVED)
@@ -2329,10 +2380,12 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
             if lane is not None:
                 # A retry that reconciles the checkpoint must still end with the record
                 # present: a crash between the two writes is completed here, and a second
-                # identical write publishes nothing.
+                # identical write publishes nothing. The stored record is the answer when it
+                # exists; the policy is resolved only when it must be written.
                 from lane_state import ensure as ensure_lane_state
                 answer['lane_state']=ensure_lane_state(run,issue.get('comments'),actor,task,lane,str(c['id']),
-                                                       now=moment_now,defer_writes=defer_writes)
+                                                       now=moment_now,defer_writes=defer_writes,resolve=resolve_lane)
+            if actor_warnings:answer['warnings']=actor_warnings
             return answer
     if lane is not None:
         from lane_state import check_defer_write
@@ -2409,6 +2462,9 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
     if p['previous']!=previous:raise ValueError('Stale previous checkpoint; read brief again')
     if p['activity_cursor']!=activity_cursor(snap):raise ValueError('Activity changed; read/reconcile history and obtain a fresh activity cursor')
     transition(current[0] if current else None,payload,'request')
+    if lane is not None:
+        # The writer's one resolution, and its validation, happen before the first comment (cx02).
+        resolve_lane()
     result=json.loads(run(['comments','add',task,PREFIX+canonical_bytes(payload).decode(),'--json']))
     answer={'comment_id':str(result['id']),'reconciled':False,'covered':payload.get('provenance',{}).get('covered',0),'bytes':size}
     if lane is not None:
@@ -2416,7 +2472,8 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
         # same act, through the same internal run path.
         from lane_state import ensure as ensure_lane_state
         answer['lane_state']=ensure_lane_state(run,issue.get('comments'),actor,task,lane,answer['comment_id'],
-                                               now=moment_now,defer_writes=defer_writes)
+                                               now=moment_now,defer_writes=defer_writes,resolve=resolve_lane)
+    if actor_warnings:answer['warnings']=actor_warnings
     return answer
 
 def verify_checkpoint(rows,project,task):
@@ -3404,7 +3461,8 @@ def help_notes(action):
             'this checkpoint in the same act. Its fields are schema_version (1), task, state (one of working, '
             'waiting-on-coordinator, waiting-on-review, waiting-on-user, waiting-on-own-job, idle, needs-investigation), '
             'waiting_on (a role coordinator/reviewer/user or an actor id; required with waiting-on-coordinator, '
-            'waiting-on-review and waiting-on-user and refused with every other state) and expect_by '
+            'waiting-on-review and waiting-on-user and refused with every other state; when a role word cannot '
+            'resolve to exactly one actor, write the actor id you wait on instead, the explicit-actor remedy) and expect_by '
             '(optional ISO-8601 with an offset; a past value is accepted). State waiting-on-own-job '
             '(kittrial-5bb.588) is for waiting on YOUR OWN job (a test run, a replay, a build): it requires job '
             '(one line, <= 120 characters, shown escaped), refuses waiting_on, allows expect_by (at most 24 hours after the wait began: a repost does not restart '
@@ -3519,7 +3577,7 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
 
 def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
-            standards_same_party_pair=None,standards_active_person=None):
+            standards_same_party_pair=None,standards_active_person=None,authority_state=None):
     """Endpoint holds project coordination lock. History caches are disposable."""
     from work import help_payload,help_requested
     if help_requested(args):
@@ -3562,9 +3620,31 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         payload = record_json.loads(item['text'])
         lane = payload.get('lane_state') if isinstance(payload, dict) else None
         defer_writes = isinstance(lane, dict) and 'defer_reason' in lane and defer_writes_enabled(root)
+        # kittrial-5bb.663 (A): the switch is read from the installation here, as defer_writes is.
+        actor_writes = None
+        if isinstance(lane, dict):
+            from admin import waiting_on_actor_writes, waiting_on_actor_flip_at, operators as configured_operators
+            from waits import _AuthorityResolver
+            from work import project_coordinators
+            # The same coordinator set the lane board uses (kittrial-5bb.663 r2 cx01): the installation
+            # operators AND the project's membership snapshot, which the endpoint passes in as the board does.
+            ops = configured_operators(root)
+            switch_on = waiting_on_actor_writes(root)
+            flip_warnings = []
+
+            def coordinators():
+                # kittrial-5bb.663 r3 F1: the snapshot is read only when a lane record is to be WRITTEN (see
+                # _actor_lane). A read, a checkpoint without lane_state and an exact retry never reach it.
+                state = authority_state() if callable(authority_state) else authority_state
+                return sorted(project_coordinators(_AuthorityResolver(project, operators=ops, authority_state=state),
+                                                   state, project))
+            actor_writes = dict(enabled=switch_on, operators=ops,
+                                flip_at=waiting_on_actor_flip_at(root, warnings=flip_warnings) if switch_on else None,
+                                flip_warnings=flip_warnings,
+                                coordinators=coordinators)
         return json.dumps(save_checkpoint(rows,project,args[0],payload,actor,run,
                                           provenance_writes=checkpoint_writes_enabled(root),
-                                          defer_writes=defer_writes))+'\n'
+                                          defer_writes=defer_writes, actor_writes=actor_writes))+'\n'
     a=parse_args(action,args)
     cache=path/'.history-snapshots'
     if cache.is_symlink():raise ValueError('History cache must not be a symlink')
