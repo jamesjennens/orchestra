@@ -2365,6 +2365,20 @@ def _extract_task_ids_from_bd(argv, stdout_text):
                         ids.append(row['id'])
         except ValueError:
             pass
+    if not ids and isinstance(stdout_text, str) and stdout_text.strip():
+        # C13-N2: Extract task IDs from bd 1.2.2 plain create output (e.g. "✓ Created issue: kit-rq1 — Title")
+        # as well as --silent single-line output when argv indicates create --silent.
+        ansi_re = re.compile(r'\x1b\[[0-9;]*m')
+        created_re = re.compile(r'^(?:✓\s+)?Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s|$)')
+        clean_lines = [ansi_re.sub('', ln).strip() for ln in stdout_text.splitlines()]
+        for ln in clean_lines:
+            m = created_re.match(ln)
+            if m and '-' in m.group(1):
+                ids.append(m.group(1))
+        if not ids and argv and argv[0] == 'create' and '--silent' in argv:
+            non_empty = [ln for ln in clean_lines if ln]
+            if len(non_empty) == 1 and re.match(r'^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9][A-Za-z0-9._-]*$', non_empty[0]):
+                ids.append(non_empty[0])
     if not ids and argv and argv[0] == 'update':
         try:
             import reserved_comments

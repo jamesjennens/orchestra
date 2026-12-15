@@ -2081,7 +2081,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
 
     try:
         may_have_board = has_area_board or _area_may_have_board(root, path, name)
-    except OSError as err:
+    except (dispatch_pairing.PairingRefusal, OSError) as err:
         if not defer_board_errors:
             raise
         _record_deferred(err)
@@ -2339,6 +2339,9 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             cand = None
             program_id = None
             link_state_val = None
+            link_accepted_at = None
+            program_ref_count = 0
+            program_ref_ver = None
         if cand is not None:
             try:
                 if (cand / '.beads' / 'metadata.json').is_file():
@@ -2350,6 +2353,9 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
                 _record_deferred(err)
                 program_id = None
                 link_state_val = None
+                link_accepted_at = None
+                program_ref_count = 0
+                program_ref_ver = None
 
     area_board_error = None
     try:
@@ -2373,12 +2379,29 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
     prog_snap_ro = None
     unlink_prog_snap = None
     prog_corrupt_reason = str(area_board_error) if area_board_error is not None else None
-    if program_store is not None and program_store.exists():
+    if program_store is not None:
         try:
-            prog_snap_ro = program_store.read_raw()
-        except dispatch_pairing.PairingRefusal as err:
-            prog_snap_ro = None
-            prog_corrupt_reason = str(err)
+            _prog_exists_rdc = program_store.exists()
+        except OSError as err:
+            if not defer_board_errors:
+                raise
+            _record_deferred(err)
+            _prog_exists_rdc = False
+        if _prog_exists_rdc:
+            try:
+                prog_snap_ro = program_store.read_raw()
+            except dispatch_pairing.PairingRefusal as err:
+                prog_snap_ro = None
+                prog_corrupt_reason = str(err)
+                if defer_board_errors and area_board_error is None:
+                    area_board_error = err
+            except OSError as err:
+                if not defer_board_errors:
+                    raise
+                prog_snap_ro = None
+                prog_corrupt_reason = str(err)
+                if area_board_error is None:
+                    area_board_error = err
     elif program_id is None and isinstance(area_snap_ro, dict) and isinstance(area_snap_ro.get('unlinked'), dict):
         # D07 / C3: Consult ACTUAL program snapshot only (NEVER fabricate synthetic rev-0!)
         u_rec = area_snap_ro['unlinked']
@@ -3114,10 +3137,34 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     princ_b = board_decision.principal
                     if princ_b is None or not princ_b.verified:
                         return {'returncode': 126, 'stdout': '', 'stderr': 'Authentication is no longer valid\n', 'authority_status': 401}
-                    # D15 / G4 (B3) / R11-04 / R12-M1: Q1 web_operators, superusers, LIVE program PMs, and area coordinators have
+                    # D15 / G4 (B3) / R11-04 / R12-M1 / GLM-N6: Q1 web_operators, superusers, LIVE program PMs, and area coordinators have
                     # standing without ordinary area CAP_READ; everyone else MUST pass CAP_READ BEFORE
                     # disclosing ANY project-specific discovery, marker, lock, ref, or board error (zero existence oracle!).
-                    if not (board_decision.is_operator or board_decision.is_pm or board_decision.is_area_coord):
+                    _has_standing_h1 = bool(board_decision.is_operator or board_decision.is_pm or board_decision.is_area_coord)
+                    if (not _has_standing_h1
+                            and dispatch_ctx.get('area_board_error') is not None
+                            and board_decision.evidence.corrupt_reason is not None
+                            and board_decision.evidence.link_state == 'linked'
+                            and board_decision.evidence.program_ref_count == 1
+                            and board_decision.evidence.linked_program):
+                        import dataclasses as _dc_h1
+                        _dec_h1_st = _da_wb.decide_authority(
+                            backend='canonical',
+                            principal_evidence={
+                                'actor': actor, 'authority_config': authority_config, 'request': request,
+                                'via_ssh': None, 'key_projects': key_projects, 'key_principal': key_principal,
+                                'fallback_uid': uid_d, 'verify_project_capability': False,
+                            },
+                            area_project=name, target_project=name, target_scope='area',
+                            evidence=_dc_h1.replace(board_decision.evidence, corrupt_reason=None),
+                            authority_state=dispatch_ctx.get('authority_state'),
+                            operators=configured_operators(root),
+                            web_operators=dispatch_ctx.get('web_operators'),
+                            owners=dispatch_ctx.get('owners'),
+                            requested_scope=(request.get('lanes_scope') if isinstance(request, dict) else None),
+                        )
+                        _has_standing_h1 = bool(_dec_h1_st.is_operator or _dec_h1_st.is_pm or _dec_h1_st.is_area_coord)
+                    if not _has_standing_h1:
                         import http_authority as _ha_b
                         auth_b = request.get('authority') if isinstance(request.get('authority'), dict) else None
                         if auth_b is None:
@@ -3257,6 +3304,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             area_ref_ver_rl = old_ev.area_ref_version
             prog_ref_ver_rl = old_ev.program_ref_version
             _has_meta_rl = False
+            _meta_failed_rl = False
             if pre_active_cand:
                 try:
                     _has_meta_rl = (path / '.beads' / 'metadata.json').is_file()
@@ -3265,10 +3313,24 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         raise
                     if deferred_h2_err is None:
                         deferred_h2_err = err
+                    _meta_failed_rl = True
+                if not _has_meta_rl and not _meta_failed_rl:
+                    _h2_meta_err = _dp_rl.PairingRefusal(
+                        'Pairing refused: area %s lacks readable beads metadata under lock to verify link status.' % (name,),
+                        status=503, code='link_unreadable',
+                    )
+                    if not _defer_h2:
+                        raise _h2_meta_err
+                    if deferred_h2_err is None:
+                        deferred_h2_err = _h2_meta_err
+                    _meta_failed_rl = True
+                if _meta_failed_rl:
                     fresh_prog_id_rl = None
                     fresh_link_state_rl = None
                     fresh_link_acc_rl = None
                     fresh_ref_cnt_rl = 0
+                    area_ref_ver_rl = None
+                    prog_ref_ver_rl = None
             if pre_active_cand and _has_meta_rl:
                 from read_cache import cached_export_rows as _rl_cached_export_rows
                 import reference_records as _rr_rl
@@ -3438,7 +3500,29 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     princ_rl = fresh_decision.principal
                     if princ_rl is None or not princ_rl.verified:
                         return {'returncode': 126, 'stdout': '', 'stderr': 'Authentication is no longer valid\n', 'authority_status': 401}
-                    if not (fresh_decision.is_operator or fresh_decision.is_pm or fresh_decision.is_area_coord):
+                    _has_standing_rl = bool(fresh_decision.is_operator or fresh_decision.is_pm or fresh_decision.is_area_coord)
+                    if (not _has_standing_rl
+                            and deferred_board_err_rl is not None
+                            and ev_rl.corrupt_reason is not None
+                            and ev_rl.link_state == 'linked'
+                            and ev_rl.program_ref_count == 1
+                            and ev_rl.linked_program):
+                        import dataclasses as _dc_rl
+                        _dec_rl_st = _da_rl.decide_authority(
+                            backend='canonical',
+                            principal_evidence={
+                                'actor': actor, 'authority_config': authority_config, 'request': request,
+                                'via_ssh': None, 'key_projects': key_projects, 'key_principal': key_principal,
+                                'fallback_uid': uid_rl, 'verify_project_capability': False,
+                            },
+                            area_project=name, target_project=name, target_scope='area',
+                            evidence=_dc_rl.replace(ev_rl, corrupt_reason=None),
+                            authority_state=st_rl,
+                            operators=ops_rl, web_operators=web_ops_rl, owners=owned_rl,
+                            requested_scope=(request.get('lanes_scope') if isinstance(request, dict) else None),
+                        )
+                        _has_standing_rl = bool(_dec_rl_st.is_operator or _dec_rl_st.is_pm or _dec_rl_st.is_area_coord)
+                    if not _has_standing_rl:
                         auth_rl = request.get('authority') if isinstance(request.get('authority'), dict) else None
                         if auth_rl is None:
                             return {'returncode': 126, 'stdout': '', 'stderr': 'Live authority descriptor required\n', 'authority_status': 401}
@@ -3559,20 +3643,90 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     _is_review_contribute = isinstance(_att_obj, dict) and _att_obj.get('operation') == 'contribute'
                 except Exception:
                     _is_review_contribute = False
-        with _outer_if_wl:
-            # F11: Bound project-lock wait under interface_lock(SH) to TIMEOUT (503 Busy) instead of unbounded block!
-            with _call_held_coordination_lock(path, shared=coordination_lock_shared(request, action, args),
-                                              timeout=(_il_wl.TIMEOUT if _use_outer_if_wl else None)):
-                if is_work_board:
-                    return work_effect()
-                # C03: Restrict reconcile_unknown callback strictly to contribute review writes!
-                _reconcile_cb = ((lambda _entry: work_effect(reconcile_only=True)) if _is_review_contribute else None)
-                return guarded_write(root,request,journal_path(path),work_effect,
-                                   authority_config=authority_config,
-                                   require_authority=require_authority,
-                                   require_authority_lock=bool(authority_config is not None and is_review_write),
-                                   reconcile_unknown=_reconcile_cb,
-                                   runner=runner)
+        def _check_work_board_standing_on_h2_lock_fault():
+            """C13-M1a(3): When Hold #2 cannot open or acquire the project lock on web GET /board,
+            re-verify fresh standing under authority SH lock BEFORE disclosing Busy or an OS lock fault."""
+            import dispatch_authority as _da_lf
+            import dispatch_pairing as _dp_lf
+            import http_authority as _ha_lf
+            store_lf, lock_lf = _resolve_ssh_authority_lock_and_store(root, authority_config)
+            st_lf = dispatch_ctx.get('authority_state') if isinstance(dispatch_ctx, dict) else None
+            if store_lf is not None:
+                _lf_kw = {'shared': True}
+                if _use_outer_if_wl:
+                    _lf_kw['timeout'] = _il_wl.TIMEOUT
+                _lf_cm = _ha_lf.file_lock(lock_lf, **_lf_kw) if lock_lf is not None else _cl_wl.nullcontext()
+                try:
+                    with _lf_cm:
+                        st_lf = _ha_lf.read_state(store_lf)
+                except TimeoutError:
+                    raise _il_wl.Busy('Authority state lock is busy; retry the identical operation later.') from None
+                except Exception as err:
+                    raise _dp_lf.PairingRefusal(
+                        'Pairing refused: authority state for %s cannot be verified (%s)' % (name, err),
+                        status=503, code='authority_unreadable',
+                    ) from None
+            ev_lf = _da_lf.LinkEvidence(
+                discovery='active_candidate' if pre_active_cand else 'proven_unpaired',
+                area_board=None, program_board=None, unlink_program_board=None,
+                linked_program=None, link_state=None, link_accepted_at=None,
+                program_ref_count=0, program_ever_history=False,
+            )
+            uid_lf = (dispatch_ctx['principal'].user_id
+                      if (isinstance(dispatch_ctx, dict) and dispatch_ctx.get('principal') is not None
+                          and dispatch_ctx['principal'].verified) else None)
+            dec_lf = _da_lf.decide_authority(
+                backend='canonical',
+                principal_evidence={
+                    'actor': actor, 'authority_config': authority_config, 'request': request,
+                    'via_ssh': None, 'key_projects': key_projects, 'key_principal': key_principal,
+                    'fallback_uid': uid_lf, 'verify_project_capability': False,
+                },
+                area_project=name, target_project=name, target_scope='area',
+                evidence=ev_lf, authority_state=st_lf,
+                operators=configured_operators(root),
+                web_operators=_da_lf.configured_web_operators(root, strict=False),
+                owners=None,
+                requested_scope=(request.get('lanes_scope') if isinstance(request, dict) else None),
+            )
+            if dec_lf.principal is None or not dec_lf.principal.verified:
+                return {'returncode': 126, 'stdout': '', 'stderr': 'Authentication is no longer valid\n', 'authority_status': 401}
+            if not (dec_lf.is_operator or dec_lf.is_pm or dec_lf.is_area_coord):
+                auth_lf = request.get('authority') if isinstance(request.get('authority'), dict) else None
+                if auth_lf is None:
+                    return {'returncode': 126, 'stdout': '', 'stderr': 'Live authority descriptor required\n', 'authority_status': 401}
+                desc_lf = {k: v for k, v in auth_lf.items() if k not in ('store', 'lock')}
+                try:
+                    _ha_lf.decide(st_lf, desc_lf)
+                except _ha_lf.AuthorityDenied as _den_lf:
+                    return {'returncode': 126, 'stdout': '', 'stderr': '%s\n' % _den_lf.message, 'authority_status': _den_lf.status}
+            return None
+
+        with _cl_wl.ExitStack() as _wl_stack:
+            try:
+                _wl_stack.enter_context(_outer_if_wl)
+                # F11: Bound project-lock wait under interface_lock(SH) to TIMEOUT (503 Busy) instead of unbounded block!
+                _wl_stack.enter_context(
+                    _call_held_coordination_lock(path, shared=coordination_lock_shared(request, action, args),
+                                                 timeout=(_il_wl.TIMEOUT if _use_outer_if_wl else None))
+                )
+            except (_il_wl.Busy, OSError):
+                if not (is_work_board and authority_config is not None):
+                    raise
+                _denied_lk = _check_work_board_standing_on_h2_lock_fault()
+                if _denied_lk is not None:
+                    return _denied_lk
+                raise
+            if is_work_board:
+                return work_effect()
+            # C03: Restrict reconcile_unknown callback strictly to contribute review writes!
+            _reconcile_cb = ((lambda _entry: work_effect(reconcile_only=True)) if _is_review_contribute else None)
+            return guarded_write(root,request,journal_path(path),work_effect,
+                               authority_config=authority_config,
+                               require_authority=require_authority,
+                               require_authority_lock=bool(authority_config is not None and is_review_write),
+                               reconcile_unknown=_reconcile_cb,
+                               runner=runner)
     if action=='requirements':
         from requirement_http import read as read_requirements
         run_warnings=[]
@@ -5929,6 +6083,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 if isinstance(post_state, dict):
                     post_state['ran_native'] = True
                     post_state['native_returncode'] = (answer.get('returncode') if isinstance(answer, dict) else None)
+                    post_state['native_refused'] = (answer.get('refused') if isinstance(answer, dict) else None)
                     post_state['native_stdout'] = (answer.get('stdout') if isinstance(answer, dict) else '')
                     post_state['need_latch_now'] = need_latch_now
                     post_state['pre_sec_active'] = sec_active
@@ -6259,8 +6414,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             pn_pre_latched = p3_post_state.get('pre_latched_ids') or set()
             pn_inh = bool(p3_post_state.get('eff_inherited'))
             pn_native_rc = p3_post_state.get('native_returncode')
+            pn_native_refused = p3_post_state.get('native_refused')
             pn_native_stdout = p3_post_state.get('native_stdout') or ''
             pn_outer_rc = res_p3.get('returncode')
+            pn_outer_refused = res_p3.get('refused')
 
             if pn_native_rc == 0:
                 if pn_outer_rc != 0:
@@ -6426,8 +6583,13 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     # after a committed native write maps to ONE committed rc 124 envelope keeping native stdout,
                     # explicitly naming the created task ID(s) and the kept pending key, and leaving out any inner
                     # 'retry the identical operation later' advice (never rc 2/503 'busy' or rc 75 'Nothing was done'!).
-                    _pn_ids = dispatch_board._extract_task_ids_from_bd([], pn_native_stdout)
-                    _id_note = (' (created task %s)' % ', '.join(_pn_ids)) if _pn_ids else ''
+                    _pn_ids = dispatch_board._extract_task_ids_from_bd(pn_checked, pn_native_stdout)
+                    if _pn_ids:
+                        _id_note = ' (created task %s)' % ', '.join(_pn_ids)
+                    elif pn_native_stdout.strip():
+                        _id_note = ' (see native stdout for created task ID)'
+                    else:
+                        _id_note = ''
                     _err_detail = re.sub(
                         r'(?:;\s*)?retry\s+the\s+(?:identical\s+)?operation(?:\s+later)?\.?',
                         '', str(err), flags=re.IGNORECASE,
@@ -6447,8 +6609,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                             '(%s).%s\n' % (_id_note, _fault_tag, pk_note)
                         ),
                     }
-            elif pn_pending_key is not None and pn_native_rc == 2 and pn_outer_rc == 2:
-                # R11-01: Clear the pending key ONLY after a proven pre-commit refusal (rc == 2)!
+            elif (pn_pending_key is not None and pn_native_rc == 2 and pn_outer_rc == 2
+                    and bool(pn_native_refused) and bool(pn_outer_refused)):
+                # R11-01 / C13-M2b: Clear the pending key ONLY after an explicitly classified pre-commit refusal!
                 with _il_bd.held(root, shared=True):
                     with _call_held_coordination_lock(path, shared=False, timeout=_il_bd.TIMEOUT):
                         _pn_auth_cm = (
