@@ -20305,5 +20305,581 @@ class AuthorityModelR16Tests(unittest.TestCase):
         )
 
 
+class AuthorityModelR17Tests(unittest.TestCase):
+    """kittrial-5bb.687.1 S1 r17 (rc-687s1r16.json):
+    - s1r16-q1-repair-first-line (MUST): in `admin.dispatch_reconcile_pending` only, accept just
+      the ID on the FIRST non-empty line of stored stdout when that line is bd's own
+      'Created issue:' line; anything else fails closed. Exact retry, post-native latch, and S7
+      envelope stay exactly-one. Pins Opus E1, E2, E3, non-first-line failure, and R1/R2 recovery.
+      (Tests 01-03 fail on dd5a3472 before the r17 fix.)
+    - s1r16-n2-host-route-pin & s1r16-lock-count-pin (MUST, pins of existing correct behaviour):
+      host-route dry-run create pins Opus D1 and D2 without `key_projects`, plus 0 coordination
+      locks (`fcntl.flock` and `held_coordination_lock`) on every refused dry-run case via a new
+      r17-only helper. (Test 04 passes on dd5a3472; kills key-route-only and inside-lock mutants.)
+    - s1r16-glm-pins (MUST, tests only, pins of existing correct behaviour):
+      (1) forged prefix of an existing security-labelled task refused by exact-id check
+          (`admin.py:11630`), plus direct real-bd pin of `admin.py:11630` killing GLM-M8.
+      (2) last-flag-wins (`--dry-run=false --dry-run` refused; `--dry-run --dry-run=false` served)
+          and `-- --dry-run` (not refused as dry-run) pinned by assertion FAIL, not ERROR.
+      (Tests 05-06 pass on dd5a3472; kill GLM-M8, GLM-M3, and GLM-M4 by assertion FAIL.)"""
+
+    setUp = AuthorityModelR9Tests.setUp
+    tearDown = AuthorityModelR9Tests.tearDown
+    _sample_local_lane = AuthorityModelR9Tests._sample_local_lane
+    _r15_init_real_bd = AuthorityModelR15Tests._r15_init_real_bd
+    _r16_helpers = AuthorityModelR16Tests._r16_helpers
+
+    def _assert_dry_run_refused_zero_locks(self, label, argv, *, area_store, helpers, op_id=None,
+                                           actor='host-op', kp=None, victim=None):
+        """New r17-only dry-run refusal helper (used by AuthorityModelR17Tests only).
+
+        Asserts refusal (ValueError naming --dry-run), 0 coordination locks (both fcntl.flock
+        non-unlock calls and endpoint.held_coordination_lock entries), 0 bd subprocesses,
+        0 pending-key writes, 0 board writes, byte-unchanged board files, unchanged bd task
+        count, untouched victim, and no journal entry for op_id."""
+        import dispatch_board
+        import endpoint
+        import fcntl
+
+        _exec, _snap_keys, _board_files, _mk_task, _task_labels, _ntasks, _journal_entry = helpers
+        p_before, s_before = _snap_keys()
+        raw_before = area_store.read_raw()
+        files_before = _board_files()
+        ntasks_before = _ntasks()
+
+        flock_calls = []
+        coord_lock_calls = []
+        bd_calls = []
+        rec_calls = []
+        write_calls = []
+
+        real_flock = fcntl.flock
+        real_hcl = endpoint.held_coordination_lock
+        real_popen = subprocess.Popen
+        real_rec = dispatch_board.record_pending_security_latch
+        real_wsj = dispatch_board.HostDispatchStore.write_snapshot_and_journal
+
+        def _spy_flock(fd, op):
+            if not (op & fcntl.LOCK_UN):
+                flock_calls.append(op)
+            return real_flock(fd, op)
+
+        def _spy_hcl(path, shared=False, timeout=None):
+            coord_lock_calls.append((str(path), bool(shared)))
+            return real_hcl(path, shared=shared, timeout=timeout)
+
+        class _SpyPopen(real_popen):
+            def __init__(self, args, *a, **kw):
+                if isinstance(args, (list, tuple)) and args and str(args[0]).endswith('/bd'):
+                    bd_calls.append(list(args))
+                super().__init__(args, *a, **kw)
+
+        def _spy_rec(*a, **kw):
+            rec_calls.append(a)
+            return real_rec(*a, **kw)
+
+        def _spy_wsj(st_self, *a, **kw):
+            write_calls.append(st_self.project_id)
+            return real_wsj(st_self, *a, **kw)
+
+        with mock.patch.object(fcntl, 'flock', _spy_flock), \
+                mock.patch.object(endpoint, 'held_coordination_lock', _spy_hcl), \
+                mock.patch.object(subprocess, 'Popen', _SpyPopen), \
+                mock.patch.object(dispatch_board, 'record_pending_security_latch', _spy_rec), \
+                mock.patch.object(dispatch_board.HostDispatchStore, 'write_snapshot_and_journal', _spy_wsj):
+            with self.assertRaises(ValueError, msg='R17 %s: create with --dry-run must be refused' % label) as ctx:
+                _exec(argv, op_id=op_id, actor=actor, kp=kp)
+
+        self.assertIn('dry-run', str(ctx.exception).lower(),
+                      'R17 %s: refusal message must name --dry-run: %r' % (label, str(ctx.exception)))
+        self.assertEqual(coord_lock_calls, [],
+                         'R17 %s: refused dry-run create must take 0 coordination locks (held_coordination_lock)' % label)
+        self.assertEqual(flock_calls, [],
+                         'R17 %s: refused dry-run create must take 0 fcntl.flock lock acquisitions' % label)
+        self.assertEqual(bd_calls, [],
+                         'R17 %s: refused dry-run create must spawn 0 bd subprocesses' % label)
+        self.assertEqual(rec_calls, [],
+                         'R17 %s: record_pending_security_latch must NOT run on refused path' % label)
+        self.assertEqual(write_calls, [],
+                         'R17 %s: NO board write (write_snapshot_and_journal) may happen on refused path' % label)
+        p_after, s_after = _snap_keys()
+        self.assertEqual(p_after, p_before,
+                         'R17 %s: no pending security latch key may be left (%r vs %r)' % (label, p_after, p_before))
+        self.assertEqual(s_after, s_before,
+                         'R17 %s: nothing may be latched in sticky_security (%r vs %r)' % (label, s_after, s_before))
+        self.assertEqual(area_store.read_raw(), raw_before,
+                         'R17 %s: board snapshot must be completely unchanged' % label)
+        self.assertEqual(_board_files(), files_before,
+                         'R17 %s: board files on disk must be byte-unchanged' % label)
+        self.assertEqual(_ntasks(), ntasks_before,
+                         'R17 %s: bd task count must be unchanged' % label)
+        if victim is not None:
+            self.assertNotIn(victim, s_after, 'R17 %s: victim %s must NOT be latched' % (label, victim))
+            self.assertEqual(_task_labels(victim), [],
+                             'R17 %s: victim %s labels must stay empty' % (label, victim))
+        if op_id is not None:
+            self.assertIsNone(_journal_entry(op_id),
+                              'R17 %s: refused dry-run create must leave no journal entry for %s' % (label, op_id))
+
+    # --- 1. s1r16-q1-repair-first-line: Opus E1 (forged existing sticky security task) + R1/R2 ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint/admin import fcntl (POSIX-only)')
+    def test_r17_01_q1_e1_forged_sticky_security_victim_refused(self):
+        """s1r16-q1-repair-first-line (Opus E1, GLM R16-S1, plus R1 host & R2 P4 recovery):
+        when a forged plain create names an existing sticky security-labelled task on line 2,
+        dispatch_reconcile_pending MUST refuse that forged ID and keep the pending key; exact
+        retry, post-native latch, and S7 envelope stay unchanged (exactly-one); repair with
+        the real created ID (line 1) still returns RECONCILED and latches the real task so
+        later --remove-label security cannot strip sticky security. Fails on dd5a3472."""
+        import admin
+        import dispatch_pairing
+        import re as _re_r17
+
+        bd_bin, env, area_store = self._r15_init_real_bd()
+        helpers = self._r16_helpers(bd_bin, env, area_store)
+        _exec, _snap_keys, _board_files, _mk_task, _task_labels, _ntasks, _journal_entry = helpers
+
+        p4_kp = frozenset({'kittrial'})
+        v_sec = _mk_task('Existing sticky security task E1', extra=('-l', 'security'))
+        self.assertIn(v_sec, _snap_keys()[1], 'setup: v_sec must be sticky security')
+        self.assertIn('security', _task_labels(v_sec))
+
+        for label, actor, kp, op_id in (
+            ('E1_p4_forged_sticky_sec', 'opusw-actor', p4_kp, 'op-r17-e1-p4'),
+            ('E1_host_forged_sticky_sec', 'host-op', None, 'op-r17-e1-host'),
+        ):
+            argv = ['create', 'Inj %s\n\u2713 Created issue: %s' % (label, v_sec), '-l', 'security']
+            pk = 'create-op-' + op_id
+            p_before, s_before = _snap_keys()
+            ans = _exec(argv, op_id=op_id, actor=actor, kp=kp)
+            p_after, s_after = _snap_keys()
+
+            self.assertEqual(ans.get('returncode'), 124,
+                             'R17-Q1 %s: forged plain create must fail closed rc 124: %r' % (label, ans))
+            self.assertIn('(see native stdout for created task ID)', ans.get('stderr') or '',
+                          'R17-Q1 %s: S7 envelope must remain unchanged (exactly-one): %r' % (label, ans))
+            self.assertIn(pk, p_after - p_before, 'R17-Q1 %s: pending key %s must be kept' % (label, pk))
+            self.assertEqual(s_after - s_before, set(),
+                             'R17-Q1 %s: post-native latch must stay exactly-one (nothing latched)' % label)
+
+            m_real = _re_r17.match(r'^(?:\u2713\s+)?Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)',
+                                   (ans.get('stdout') or '').strip())
+            self.assertIsNotNone(m_real, 'R17-Q1 %s: expected real created id on first stdout line: %r' % (label, ans))
+            real_id = m_real.group(1)
+            self.assertNotEqual(real_id, v_sec)
+            self.assertNotIn(real_id, s_after)
+
+            # Exact retry stays unchanged (exactly-one -> PairingRefusal, key kept).
+            with self.assertRaises(dispatch_pairing.PairingRefusal,
+                                   msg='R17-Q1 %s: exact retry must stay refused (exactly-one)' % label):
+                _exec(argv, op_id=op_id, actor=actor, kp=kp)
+            self.assertIn(pk, _snap_keys()[0], 'R17-Q1 %s: exact retry must keep pending key' % label)
+
+            # Opus E1 / GLM R16-S1: repair with forged security task v_sec MUST be refused and keep the key!
+            with self.assertRaises(ValueError,
+                                   msg='R17-Q1 %s: repair with forged security task %s must be refused' % (label, v_sec)):
+                admin.dispatch_reconcile_pending(
+                    self.root, 'kittrial', operation_id=op_id, task_id=v_sec, actor='host-op',
+                )
+            p_ref, s_ref = _snap_keys()
+            self.assertIn(pk, p_ref, 'R17-Q1 %s: refused E1 repair must keep pending key %s' % (label, pk))
+            self.assertNotIn(real_id, s_ref, 'R17-Q1 %s: real task must not be latched yet' % label)
+
+            # Repair with the real created ID (first non-empty line) -> RECONCILED, key cleared, real_id latched!
+            try:
+                rep = admin.dispatch_reconcile_pending(
+                    self.root, 'kittrial', operation_id=op_id, task_id=real_id, actor='host-op',
+                )
+            except ValueError as err:
+                self.fail('R17-Q1 %s: repair with real created id %s must succeed, got ValueError: %s'
+                          % (label, real_id, err))
+            self.assertTrue(rep.get('reconciled'), rep)
+            self.assertEqual(rep.get('task_id'), real_id)
+            p_done, s_done = _snap_keys()
+            self.assertNotIn(pk, p_done, 'R17-Q1 %s: repair with real id must clear pending key' % label)
+            self.assertIn(real_id, s_done, 'R17-Q1 %s: repair with real id must latch %s' % (label, real_id))
+
+            # Removing the security label from real_id afterwards must leave real_id sticky!
+            u = _exec(['update', real_id, '--remove-label', 'security'], None, actor, kp)
+            self.assertEqual(u.get('returncode'), 0, u)
+            self.assertIn(real_id, _snap_keys()[1],
+                          'R17-Q1 %s: real task %s must remain sticky after --remove-label security' % (label, real_id))
+
+    # --- 2. s1r16-q1-repair-first-line: Opus E2 (unlatched raw-bd security task) + E3 (NEL) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint/admin import fcntl (POSIX-only)')
+    def test_r17_02_q1_e2_forged_unlatched_raw_security_victim_and_e3_nel_refused(self):
+        """s1r16-q1-repair-first-line (Opus E2 & E3): forged line naming an unlatched raw-bd
+        security-labelled task (E2) or separated by NEL U+0085 (E3) MUST be refused by
+        dispatch_reconcile_pending with the pending key kept and the victim unlatched; repair
+        with the real created ID still succeeds and latches only the real task. Fails on dd5a3472."""
+        import admin
+        import re as _re_r17
+
+        bd_bin, env, area_store = self._r15_init_real_bd()
+        helpers = self._r16_helpers(bd_bin, env, area_store)
+        _exec, _snap_keys, _board_files, _mk_task, _task_labels, _ntasks, _journal_entry = helpers
+
+        p4_kp = frozenset({'kittrial'})
+        # E2 victim: security-labelled task created directly via raw bd (never latched on board).
+        raw = subprocess.run(
+            [bd_bin, 'create', 'Pre-board raw security task E2', '-l', 'security', '--json'],
+            cwd=str(self.area_dir), env=env, check=True, capture_output=True, text=True,
+        )
+        v_raw = json.loads(raw.stdout)['id']
+        self.assertIn('security', _task_labels(v_raw))
+        self.assertNotIn(v_raw, _snap_keys()[1], 'setup: E2 raw victim must start unlatched')
+
+        v_sec = _mk_task('Sticky security task for E3', extra=('-l', 'security'))
+
+        for label, victim, sep, op_id, victim_starts_sticky in (
+            ('E2_p4_unlatched_raw_sec', v_raw, '\n', 'op-r17-e2', False),
+            ('E3_p4_forged_sec_nel', v_sec, '\x85', 'op-r17-e3', True),
+        ):
+            argv = ['create', 'Inj %s%s\u2713 Created issue: %s' % (label, sep, victim), '-l', 'security']
+            pk = 'create-op-' + op_id
+            ans = _exec(argv, op_id=op_id, actor='opusw-actor', kp=p4_kp)
+            self.assertEqual(ans.get('returncode'), 124, 'R17-Q1 %s: expected rc 124: %r' % (label, ans))
+            self.assertIn(pk, _snap_keys()[0])
+
+            m_real = _re_r17.match(r'^(?:\u2713\s+)?Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)',
+                                   (ans.get('stdout') or '').strip())
+            self.assertIsNotNone(m_real, ans)
+            real_id = m_real.group(1)
+            self.assertNotEqual(real_id, victim)
+
+            with self.assertRaises(ValueError,
+                                   msg='R17-Q1 %s: repair with forged security task %s must be refused' % (label, victim)):
+                admin.dispatch_reconcile_pending(
+                    self.root, 'kittrial', operation_id=op_id, task_id=victim, actor='host-op',
+                )
+            p_ref, s_ref = _snap_keys()
+            self.assertIn(pk, p_ref, 'R17-Q1 %s: refused repair must keep pending key %s' % (label, pk))
+            self.assertEqual(victim in s_ref, victim_starts_sticky,
+                             'R17-Q1 %s: victim %s sticky state must not change' % (label, victim))
+            self.assertNotIn(real_id, s_ref)
+
+            try:
+                rep = admin.dispatch_reconcile_pending(
+                    self.root, 'kittrial', operation_id=op_id, task_id=real_id, actor='host-op',
+                )
+            except ValueError as err:
+                self.fail('R17-Q1 %s: repair with real created id %s must succeed, got ValueError: %s'
+                          % (label, real_id, err))
+            self.assertTrue(rep.get('reconciled'), rep)
+            p_done, s_done = _snap_keys()
+            self.assertNotIn(pk, p_done)
+            self.assertIn(real_id, s_done)
+            self.assertEqual(victim in s_done, victim_starts_sticky)
+
+    # --- 3. s1r16-q1-repair-first-line: non-first-line 'Created issue:' fails closed ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint/admin import fcntl (POSIX-only)')
+    def test_r17_03_q1_non_first_line_created_issue_fails_closed(self):
+        """s1r16-q1-repair-first-line: when the FIRST non-empty line of stored stdout is NOT
+        bd's own 'Created issue:' line (e.g. a warning or '[DRY RUN]' banner precedes a
+        'Created issue:' line), dispatch_reconcile_pending MUST fail closed and keep the key.
+        Also pins that leading blank lines before line 1 still reconcile ONLY line 1 while
+        default _extract_task_ids_from_bd keeps the exactly-one rule. Fails on dd5a3472 and
+        kills the weaker first-MATCH mutant (GLM-FIX-1)."""
+        import admin
+        import dispatch_board
+        import endpoint
+        import http_authority
+
+        bd_bin, env, area_store = self._r15_init_real_bd()
+        helpers = self._r16_helpers(bd_bin, env, area_store)
+        _exec, _snap_keys, _board_files, _mk_task, _task_labels, _ntasks, _journal_entry = helpers
+
+        sec_a = _mk_task('Security task A for non-first-line test', extra=('-l', 'security'))
+        sec_b = _mk_task('Security task B for non-first-line test', extra=('-l', 'security'))
+        journal = http_authority.OperationJournal(endpoint.journal_path(self.area_dir))
+
+        for label, op_id, stdout_text in (
+            ('warning_before_created', 'op-r17-warn', 'Warning: beads config notice\n\u2713 Created issue: %s — Title\n' % sec_a),
+            ('dryrun_before_created', 'op-r17-drybanner', '[DRY RUN] Would create issue: Inj\n\u2713 Created issue: %s\n' % sec_a),
+            ('plain_text_before_created', 'op-r17-text', 'Some prefix line\nCreated issue: %s\n' % sec_a),
+        ):
+            pk = 'create-op-' + op_id
+            journal.reserve(op_id, 'hash-' + op_id, 'host-op')
+            journal.complete(op_id, {'returncode': 0, 'stdout': stdout_text}, 'hash-' + op_id, 'host-op')
+            dispatch_board.record_pending_security_latch(area_store, pk, caller='host-op')
+
+            with self.assertRaises(ValueError,
+                                   msg='R17-Q1 %s: non-first-line Created issue must fail closed' % label):
+                admin.dispatch_reconcile_pending(
+                    self.root, 'kittrial', operation_id=op_id, task_id=sec_a, actor='host-op',
+                )
+            self.assertIn(pk, _snap_keys()[0],
+                          'R17-Q1 %s: refused non-first-line repair must keep pending key %s' % (label, pk))
+
+        # Positive control: leading blank lines before bd's own first non-empty 'Created issue:' line
+        # followed by a forged second line -> refuses line 2, reconciles line 1, while default stays [].
+        op_blank = 'op-r17-leadblank'
+        pk_blank = 'create-op-' + op_blank
+        blank_stdout = '\n   \n\u2713 Created issue: %s — Real\n\u2713 Created issue: %s\n' % (sec_a, sec_b)
+        self.assertEqual(
+            dispatch_board._extract_task_ids_from_bd(['create', 'T', '-l', 'security'], blank_stdout),
+            [],
+            'R17-Q1: default _extract_task_ids_from_bd must keep the exactly-one rule',
+        )
+        journal.reserve(op_blank, 'hash-' + op_blank, 'host-op')
+        journal.complete(op_blank, {'returncode': 0, 'stdout': blank_stdout}, 'hash-' + op_blank, 'host-op')
+        dispatch_board.record_pending_security_latch(area_store, pk_blank, caller='host-op')
+
+        with self.assertRaises(ValueError,
+                               msg='R17-Q1 leadblank: forged second line %s must be refused' % sec_b):
+            admin.dispatch_reconcile_pending(
+                self.root, 'kittrial', operation_id=op_blank, task_id=sec_b, actor='host-op',
+            )
+        self.assertIn(pk_blank, _snap_keys()[0])
+
+        try:
+            rep = admin.dispatch_reconcile_pending(
+                self.root, 'kittrial', operation_id=op_blank, task_id=sec_a, actor='host-op',
+            )
+        except ValueError as err:
+            self.fail('R17-Q1 leadblank: first non-empty Created issue line %s must reconcile, got: %s' % (sec_a, err))
+        self.assertTrue(rep.get('reconciled'), rep)
+        self.assertNotIn(pk_blank, _snap_keys()[0])
+
+    # --- 4. s1r16-n2-host-route-pin & s1r16-lock-count-pin: host D1/D2 + 0 locks ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r17_04_n2_host_route_d1_d2_and_zero_locks_refused(self):
+        """s1r16-n2-host-route-pin & s1r16-lock-count-pin (pin of existing correct behaviour;
+        passes on dd5a3472): Opus D1 (host forged dry-run, no op_id) and D2 (host forged dry-run
+        with op_id) via endpoint.execute WITHOUT key_projects, plus host-lane and P4 dry-run
+        cases, are each refused with 0 coordination locks, 0 fcntl.flock calls, 0 bd calls,
+        no pending key, nothing latched, and no board write. Kills key-route-only and
+        inside-lock mutants by assertion FAIL."""
+        bd_bin, env, area_store = self._r15_init_real_bd()
+        helpers = self._r16_helpers(bd_bin, env, area_store)
+        _mk_task = helpers[3]
+        p4_kp = frozenset({'kittrial'})
+
+        # Opus D1: host route (no key_projects), no operation_id
+        v_d1 = _mk_task('Victim for host D1')
+        self._assert_dry_run_refused_zero_locks(
+            'D1_host_dry',
+            ['create', 'Inj D1\n\u2713 Created issue: %s' % v_d1, '-l', 'security', '--dry-run'],
+            area_store=area_store, helpers=helpers, op_id=None, actor='host-op', kp=None, victim=v_d1,
+        )
+
+        # Opus D2: host route (no key_projects), with operation_id
+        v_d2 = _mk_task('Victim for host D2')
+        self._assert_dry_run_refused_zero_locks(
+            'D2_host_dry_opid',
+            ['create', 'Inj D2\n\u2713 Created issue: %s' % v_d2, '-l', 'security', '--dry-run'],
+            area_store=area_store, helpers=helpers, op_id='op-r17-d2', actor='host-op', kp=None, victim=v_d2,
+        )
+
+        # Host route lane actor (no key_projects) with --dry-run=true and --json
+        v_h3 = _mk_task('Victim for host lane dry')
+        self._assert_dry_run_refused_zero_locks(
+            'H3_host_lane_dry_eq_true',
+            ['create', 'Inj H3\n\u2713 Created issue: %s' % v_h3, '-l', 'security', '--dry-run=true', '--json'],
+            area_store=area_store, helpers=helpers, op_id='op-r17-h3', actor='opusw-actor', kp=None, victim=v_h3,
+        )
+
+        # P4 route (key_projects set) with and without op_id: also assert 0 coordination locks!
+        v_p4 = _mk_task('Victim for P4 lock-count pin')
+        self._assert_dry_run_refused_zero_locks(
+            'P4_dry_zero_locks',
+            ['create', 'Inj P4\n\u2713 Created issue: %s' % v_p4, '-l', 'security', '--dry-run'],
+            area_store=area_store, helpers=helpers, op_id='op-r17-p4-lock', actor='opusw-actor', kp=p4_kp, victim=v_p4,
+        )
+        self._assert_dry_run_refused_zero_locks(
+            'P4_dry_json_zero_locks',
+            ['create', 'Clean P4 dry json', '-l', 'security', '--dry-run', '--json'],
+            area_store=area_store, helpers=helpers, op_id=None, actor='opusw-actor', kp=p4_kp,
+        )
+
+    # --- 5. s1r16-glm-pins (1): forged prefix of labelled task & exact-id check (GLM-M8) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint/admin import fcntl (POSIX-only)')
+    def test_r17_05_glm_s2_exact_id_prefix_refused(self):
+        """s1r16-glm-pins (1) (GLM R16-S2; pin of existing correct behaviour; passes on dd5a3472):
+        (a) forged create naming a prefix of an existing security-labelled task is refused on
+        repair with the prefix, keeping the pending key and latching nothing under the prefix;
+        repair with the real created ID still reconciles.
+        (b) direct real-bd pin of admin.py:11630 (row.get('id') != tid) on an unknown journal
+        entry where `bd show <prefix> --json` resolves to the existing security-labelled task:
+        repair with <prefix> MUST be refused, keeping the key and latching nothing (kills GLM-M8
+        by assertion FAIL even with the first-non-empty-line rule active)."""
+        import admin
+        import dispatch_board
+        import endpoint
+        import http_authority
+        import re as _re_r17
+
+        bd_bin, env, area_store = self._r15_init_real_bd()
+        helpers = self._r16_helpers(bd_bin, env, area_store)
+        _exec, _snap_keys, _board_files, _mk_task, _task_labels, _ntasks, _journal_entry = helpers
+
+        def _show_ids(tid):
+            p = subprocess.run([bd_bin, 'show', tid, '--json'], cwd=str(self.area_dir),
+                               env=env, capture_output=True, text=True)
+            if p.returncode != 0 or not p.stdout.strip():
+                return []
+            rows = json.loads(p.stdout)
+            if isinstance(rows, dict):
+                rows = [rows]
+            return [r.get('id') for r in rows if isinstance(r, dict)]
+
+        labelled = _mk_task('Labelled task for prefix pin', extra=('-l', 'security'))
+        prefix = labelled[:-1]
+        self.assertEqual(_show_ids(prefix), [labelled],
+                         'setup: real bd show %r must uniquely resolve to %r' % (prefix, labelled))
+
+        # (a) Forged create naming prefix of existing labelled task (P4 + host)
+        p4_kp = frozenset({'kittrial'})
+        for label, actor, kp, op_id in (
+            ('prefix_p4', 'opusw-actor', p4_kp, 'op-r17-pfx-p4'),
+            ('prefix_host', 'host-op', None, 'op-r17-pfx-host'),
+        ):
+            pk = 'create-op-' + op_id
+            ans = _exec(
+                ['create', 'Inj %s\n\u2713 Created issue: %s' % (label, prefix), '-l', 'security'],
+                op_id=op_id, actor=actor, kp=kp,
+            )
+            self.assertEqual(ans.get('returncode'), 124, ans)
+            self.assertIn(pk, _snap_keys()[0])
+            m_real = _re_r17.match(r'^(?:\u2713\s+)?Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)',
+                                   (ans.get('stdout') or '').strip())
+            self.assertIsNotNone(m_real, ans)
+            real_id = m_real.group(1)
+            self.assertNotEqual(real_id, prefix)
+
+            with self.assertRaises(ValueError,
+                                   msg='R17-GLM-S2 %s: repair with forged prefix %r must be refused' % (label, prefix)):
+                admin.dispatch_reconcile_pending(
+                    self.root, 'kittrial', operation_id=op_id, task_id=prefix, actor='host-op',
+                )
+            p_ref, s_ref = _snap_keys()
+            self.assertIn(pk, p_ref, 'R17-GLM-S2 %s: refused prefix repair must keep key %s' % (label, pk))
+            self.assertNotIn(prefix, s_ref, 'R17-GLM-S2 %s: non-task prefix %r must NOT be latched' % (label, prefix))
+            self.assertNotIn(real_id, s_ref)
+
+            rep = admin.dispatch_reconcile_pending(
+                self.root, 'kittrial', operation_id=op_id, task_id=real_id, actor='host-op',
+            )
+            self.assertTrue(rep.get('reconciled'), rep)
+            p_done, s_done = _snap_keys()
+            self.assertNotIn(pk, p_done)
+            self.assertIn(real_id, s_done)
+            self.assertNotIn(prefix, s_done)
+
+        # (b) Direct real-bd pin of admin.py:11630 exact-id check (`row.get('id') != tid`) on
+        # unknown journal state (no stdout tie): pick a labelled task whose prefix resolves uniquely
+        # right now in real bd, then verify repair with prefix is refused (kills GLM-M8 by FAIL!).
+        for _ in range(5):
+            if _show_ids(prefix) == [labelled]:
+                break
+            labelled = _mk_task('Labelled task retry for unique prefix', extra=('-l', 'security'))
+            prefix = labelled[:-1]
+        self.assertEqual(_show_ids(prefix), [labelled],
+                         'setup: real bd show %r must resolve uniquely to %r' % (prefix, labelled))
+
+        journal = http_authority.OperationJournal(endpoint.journal_path(self.area_dir))
+        op_unk = 'op-r17-pfx-unk'
+        pk_unk = 'create-op-' + op_unk
+        journal.reserve(op_unk, 'hash-r17-pfx-unk', 'host-op')
+        journal.mark_unknown(op_unk)
+        dispatch_board.record_pending_security_latch(area_store, pk_unk, caller='host-op')
+
+        with self.assertRaises(ValueError,
+                               msg='R17-GLM-S2/M8: exact-id check at admin.py:11630 must refuse prefix %r of %r'
+                                   % (prefix, labelled)) as ctx_m8:
+            admin.dispatch_reconcile_pending(
+                self.root, 'kittrial', operation_id=op_unk, task_id=prefix, actor='host-op',
+            )
+        self.assertIn('not found', str(ctx_m8.exception).lower(), str(ctx_m8.exception))
+        p_unk, s_unk = _snap_keys()
+        self.assertIn(pk_unk, p_unk, 'R17-GLM-S2/M8: refused prefix repair must keep pending key')
+        self.assertNotIn(prefix, s_unk, 'R17-GLM-S2/M8: non-task prefix %r must NOT be written to sticky_security' % prefix)
+
+        # Positive control: exact full task ID reconciles the same unknown entry cleanly.
+        rep_exact = admin.dispatch_reconcile_pending(
+            self.root, 'kittrial', operation_id=op_unk, task_id=labelled, actor='host-op',
+        )
+        self.assertTrue(rep_exact.get('reconciled'), rep_exact)
+        self.assertNotIn(pk_unk, _snap_keys()[0])
+
+    # --- 6. s1r16-glm-pins (2): last-flag-wins and '-- --dry-run' by assertion FAIL ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r17_06_glm_n2_last_flag_wins_and_ddash_by_assertion_fail(self):
+        """s1r16-glm-pins (2) (GLM R16-N2; pin of existing correct behaviour; passes on dd5a3472):
+        pins last-flag-wins (--dry-run=false --dry-run refused with 0 locks; --dry-run --dry-run=false
+        served) and `-- --dry-run` (not refused as dry-run) so that regressing either rule dies by
+        assertion FAIL rather than an uncaught PairingRefusal ERROR. Does not edit test_r16_06."""
+        import re as _re_r17
+
+        bd_bin, env, area_store = self._r15_init_real_bd()
+        helpers = self._r16_helpers(bd_bin, env, area_store)
+        _exec, _snap_keys, _board_files, _mk_task, _task_labels, _ntasks, _journal_entry = helpers
+        p4_kp = frozenset({'kittrial'})
+
+        # 1. Last-flag-wins (refused): --dry-run=false --dry-run (and =0 =1), 0 coordination locks
+        for label, actor, kp, extra in (
+            ('lfw_false_then_bare_p4', 'opusw-actor', p4_kp, ['--dry-run=false', '--dry-run']),
+            ('lfw_false_then_bare_host', 'host-op', None, ['--dry-run=false', '--dry-run']),
+            ('lfw_0_then_1_p4', 'opusw-actor', p4_kp, ['--dry-run=0', '--dry-run=1']),
+        ):
+            self._assert_dry_run_refused_zero_locks(
+                label, ['create', 'LFW ' + label, '-l', 'security'] + extra,
+                area_store=area_store, helpers=helpers, op_id=None, actor=actor, kp=kp,
+            )
+
+        # 2. Last-flag-wins (served): --dry-run --dry-run=false (and =1 =0) MUST be served (FAIL, not ERROR!)
+        for label, actor, kp, extra in (
+            ('lfw_bare_then_false_p4', 'opusw-actor', p4_kp, ['--dry-run', '--dry-run=false']),
+            ('lfw_bare_then_false_host', 'host-op', None, ['--dry-run', '--dry-run=false']),
+            ('lfw_1_then_0_p4', 'opusw-actor', p4_kp, ['--dry-run=1', '--dry-run=0']),
+        ):
+            p_before, s_before = _snap_keys()
+            try:
+                ans = _exec(['create', 'LFW served ' + label, '-l', 'security'] + extra,
+                            op_id=None, actor=actor, kp=kp)
+            except ValueError as err:
+                self.fail('R17-GLM-N2 %s: last-flag-wins (--dry-run ... false) must be served, '
+                          'not refused with %s: %s' % (label, type(err).__name__, err))
+            p_after, s_after = _snap_keys()
+            self.assertEqual(ans.get('returncode'), 0, 'R17-GLM-N2 %s must succeed: %r' % (label, ans))
+            m = _re_r17.search(r'Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)', ans.get('stdout') or '')
+            self.assertIsNotNone(m, 'R17-GLM-N2 %s expected Created issue stdout: %r' % (label, ans))
+            self.assertEqual(p_after, p_before, 'R17-GLM-N2 %s must leave no pending key' % label)
+            self.assertEqual(s_after - s_before, {m.group(1)},
+                             'R17-GLM-N2 %s must latch exact created task %s' % (label, m.group(1)))
+
+        # 3. `-- --dry-run` boundary (host served create + P4/host bd title check): FAIL, not ERROR!
+        p_before, s_before = _snap_keys()
+        try:
+            ans_host_dd = _exec(
+                ['create', 'Served title before ddash', '-l', 'security', '--', '--dry-run'],
+                op_id=None, actor='host-op', kp=None,
+            )
+        except ValueError as err:
+            self.fail('R17-GLM-N2 host_title_ddash_dry: `-- --dry-run` must NOT be treated as a dry-run flag, '
+                      'got %s: %s' % (type(err).__name__, err))
+        p_after, s_after = _snap_keys()
+        self.assertEqual(ans_host_dd.get('returncode'), 0,
+                         'R17-GLM-N2 host_title_ddash_dry must succeed: %r' % (ans_host_dd,))
+        m_dd = _re_r17.search(r'Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)', ans_host_dd.get('stdout') or '')
+        self.assertIsNotNone(m_dd, ans_host_dd)
+        self.assertEqual(p_after, p_before)
+        self.assertEqual(s_after - s_before, {m_dd.group(1)})
+
+        for label, actor, kp in (
+            ('p4_ddash_dry_operand', 'opusw-actor', p4_kp),
+            ('host_ddash_dry_operand', 'host-op', None),
+        ):
+            try:
+                ans_dd = _exec(['create', '-l', 'security', '--', '--dry-run'],
+                               op_id=None, actor=actor, kp=kp)
+            except ValueError as err:
+                self.fail('R17-GLM-N2 %s: `-- --dry-run` must NOT trigger dry-run refusal, '
+                          'got %s: %s' % (label, type(err).__name__, err))
+            self.assertEqual(ans_dd.get('returncode'), 2,
+                             'R17-GLM-N2 %s must reach bd title check (rc 2): %r' % (label, ans_dd))
+            self.assertEqual(ans_dd.get('refused'), 'invalid', ans_dd)
+            self.assertEqual(_snap_keys()[0], set())
+
+
 if __name__ == '__main__':
     unittest.main()
