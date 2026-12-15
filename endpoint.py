@@ -1375,6 +1375,7 @@ READ_ONLY_ACTIONS={
     'program':_read_only_always,
     'web-switches':_read_only_always,
     'work':_read_only_always,
+    'owed':_read_only_always,
     'review':_review_rounds_read_only,
     # kittrial-5bb.285: the blocking wait's per-poll read. It is one work read (one export)
     # and nothing is written, so it takes the project lock SHARED like the work read itself.
@@ -2150,7 +2151,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if authority_config is not None:
             raise ValueError('HTTP find is not implemented; use the host or confined contributor read')
         return find_read(root, path, name, request, key_projects, key_principal)
-    if action in ('handoff','review','work','wait','waiting','scores') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
+    if action in ('handoff','review','work','owed','wait','waiting','scores') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
@@ -2274,7 +2275,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name))
         def work_effect():
             read_context = {}
-            if action in ('work', 'wait', 'waiting', 'scores') and args[:1] != ['summary']:
+            if action in ('work', 'owed', 'wait', 'waiting', 'scores') and args[:1] != ['summary']:
                 if action != 'scores':
                     read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
                                                                                   state=authority_state)
@@ -2303,7 +2304,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         read_context['wake_context'] = request['wake_context']
                 read_context['attention_service'] = authority_config is not None and (
                     require_authority or (action == 'work' and '--wake-candidates' in args))
-                if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
+                if action in ('work', 'owed') and read_context['attention_service'] and 'attention_now' in request:
                     from lane_state import due_moment
                     read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')
                 if action == 'scores':
@@ -4597,6 +4598,7 @@ CONTRIBUTOR_COMMANDS = (
     ('history TASK', "the task's comments and review records, newest first"),
     ('checkpoint TASK --file FILE', 'record where you are on a task, for the next run'),
     ('work', 'the tasks whose move is yours, and the ones you may claim'),
+    ('owed [--actor ME]', 'the tasks whose move points at you, oldest first'),
     ('wait', 'block until something is your move, then print it and its fingerprint'),
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
@@ -4662,7 +4664,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','scores','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'owed','wait','waiting','find','scores','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 

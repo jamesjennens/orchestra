@@ -8007,6 +8007,19 @@ class EndpointBackend:
             return dict(block, wake_candidates=result.get('wake_candidates'))
         return block
 
+    def owed_snapshot(self, project_id, now, principal, actor):
+        """The named-move half of owed-to-me for one project through the endpoint's ``owed`` action (kittrial-5bb.664 r2)."""
+        authority = (authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now())
+                     if principal is not None else None)
+        reply = self._endpoint('owed', project_id, actor, ['--named-only', '--json'],
+                               authority=authority,
+                               require_authority=principal is not None,
+                               extra={'attention_now': now.isoformat()})
+        payload = self._checked(reply, reading=True)
+        if not isinstance(payload, dict) or not isinstance(payload.get('items'), list):
+            raise uncertain('The canonical owed read returned an unexpected shape')
+        return payload
+
     def wake_snapshot(self, project_id, now):
         result = self._run('work', project_id, self.actor_namespace + '/read',
                            ['--wake-candidates', '--limit', '1', '--json'],
@@ -22365,8 +22378,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         project's authority is checked before its reads and again under the store lock after them (C3).
         """
         from datetime import datetime, timezone
-        from waits import _parse_moment
-        from work import owed_due, owed_sort_key
+        from work import merge_owed_project, owed_sort_key
         principal = ctx.principal
         if principal.via == 'credential':
             raise forbidden('Session authority required; an agent reads /v1/agents/me/next')
@@ -22394,30 +22406,24 @@ class ApiHandler(BaseHTTPRequestHandler):
                                                   actor, wait_scope)
                 named = self.backend.owed_snapshot(pid, now, principal, actor)
             except HttpError as error:
+                if error.status == 403:
+                    with self.service.store.lock:
+                        if not self._agent_may_read(principal, pid):
+                            continue
                 unavailable.append({'project': pid, 'reason': error.code})
                 continue
             if not isinstance(wread, dict) or not isinstance(named, dict):
                 unavailable.append({'project': pid, 'reason': 'unexpected_shape'})
                 continue
-            wait_items = wread.get('items') or []
-            if int(wread.get('total') or 0) > len(wait_items):
-                truncated = True
-            entries = []
-            for wait in wait_items:
-                due = owed_due(wait.get('expect_by'), (named.get('named_due') or {}).get(wait['task']))
-                entries.append(dict(project=pid, task=wait['task'], owed_by='wait', waiting_on=wait.get('waiting_on'),
-                                    source=wait.get('episode_id'), since=wait.get('started_at'),
-                                    age_seconds=wait.get('age_seconds'), due_at=due,
-                                    overdue=bool(wait.get('overdue'))))
-            for item in named.get('items') or []:
-                since = _parse_moment(item.get('since'))
-                due = _parse_moment(item.get('due_at'))
-                entries.append(dict(item, project=pid, owed_by='named_move',
-                                    age_seconds=(max(0, int((now - since).total_seconds())) if since else None),
-                                    overdue=bool(due and now >= due)))
+            entries, project_unreadable, project_truncated = merge_owed_project(pid, now, wread, named)
             with self.service.store.lock:
                 if not self._agent_may_read(principal, pid):
                     continue
+                if project_truncated:
+                    truncated = True
+                if project_unreadable:
+                    unavailable.append({'project': pid, 'reason': 'unreadable_tasks',
+                                        'tasks': project_unreadable})
                 found.extend(entries)
         found.sort(key=owed_sort_key)
         return 200, self._paged(ctx, found, limit, state, actor=actor, unavailable=unavailable,

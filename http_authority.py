@@ -3368,6 +3368,8 @@ def descriptor_actor_denial(request, authority_config, reserved):
 #: (``project_creation.SERVICE_ACTIONS``).
 BLOCK_CAPABILITIES = {
     'work': {'lanes': CAP_READ, 'summary': CAP_READ},
+    # kittrial-5bb.664 (B) r2: owed-to-me read under the live read descriptor.
+    'owed': CAP_READ,
     # Agent scores (kittrial-5bb.650.4 Slice 1): a read of the project's rows under the read
     # descriptor. The two write forms (``scores assess|void TASK``) go under whichever of its
     # three standings the route finds the caller to hold (``_project_score_write_capability``),
