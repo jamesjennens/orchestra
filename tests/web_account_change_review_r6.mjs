@@ -80,6 +80,7 @@ function policyContext(read) {
     calls,
     home,
     me: { id: 'usr_root', username: 'root', superuser: true },
+    href: (p) => '#' + p,
     api: {
       accounts: async () => ({ items: [{
         id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,

@@ -32,6 +32,7 @@ if (selected('fallback')) {
   const calls = [];
   const ctx = {
     me: { id: 'usr_root', username: 'root', superuser: true },
+    href: (p) => '#' + p,
     api: {
       accounts: async () => ({ items: [{
         id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,
@@ -100,12 +101,13 @@ if (selected('policy-refresh')) {
   const office = makePolicy('office', true);
   const home = makePolicy('home', false);
   const issued = [];
-  const created = [];
+  const granted = [];
   let reads = 0;
   let failReads = false;
   let failSave = false;
   const context = {
     me: { id: 'usr_root', username: 'root', superuser: true },
+    href: (p) => '#' + p,
     api: {
       accounts: async () => ({ items: [{
         id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,
@@ -120,7 +122,7 @@ if (selected('policy-refresh')) {
         if (failSave) throw new Error('synthetic later save failure');
         return { policy: home };
       },
-      createAccount: async (...args) => { created.push(args); return { id: 'usr_new' }; },
+      setProjectGrant: async (...args) => { granted.push(args); return { limit: args[1] }; },
       issueReset: async (...args) => {
         issued.push(args);
         return { reset_value: 'synthetic-reset-secret', revoke_agent_credentials_on_account_change: args[1] };
@@ -137,13 +139,12 @@ if (selected('policy-refresh')) {
   panel.querySelector('#agent-policy-reason').value = 'Fail a later save';
   await panel.querySelector('form').dispatch('submit');
   failReads = true;
-  const createForm = users.querySelector('#u-username').parentNode.parentNode.parentNode;
-  fill(createForm, { 'u-username': 'new-user', 'u-name': 'New User' });
+  await waitFor(() => grantForm(users), 'Expected project grant form');
   const beforeRefresh = reads;
-  await createForm.dispatch('submit');
-  await waitFor(() => reads > beforeRefresh, 'Expected the post-create policy refresh');
+  await grantForm(users).dispatch('submit');
+  await waitFor(() => reads > beforeRefresh, 'Expected the post-grant policy refresh');
   await pause();
-  assert.equal(created.length, 1);
+  assert.deepEqual(granted, [['usr_alex', 5]]);
   const pending = await dialogFor(button(users, 'Reset password').dispatch('click'));
   assert(pending.dialog.textContent.includes('Home policy permits keeping'));
   const toggle = dispositionControls(pending.dialog)[0];
@@ -160,6 +161,7 @@ if (selected('policy-late')) {
   let reads = 0;
   const context = {
     me: { id: 'usr_root', username: 'root', superuser: true },
+    href: (p) => '#' + p,
     api: {
       accounts: async () => ({ items: [{
         id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,
@@ -208,6 +210,7 @@ if (selected('policy-initial-order')) for (const scenario of [
   let reads = 0;
   const context = {
     me: { id: 'usr_root', username: 'root', superuser: true },
+    href: (p) => '#' + p,
     api: {
       accounts: async () => ({ items: [{
         id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,
@@ -239,6 +242,7 @@ if (selected('policy-initial-order')) for (const scenario of [
 function policyPage(api) {
   return {
     me: { id: 'usr_root', username: 'root', superuser: true },
+    href: (p) => '#' + p,
     api: {
       accounts: async () => ({ items: [{
         id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,
@@ -256,8 +260,8 @@ function assertPolicyEditor(page, profile) {
   assert.equal(panel.querySelector('#agent-policy-profile').value, profile);
   assert.equal(panel.querySelector('input[name=agent_credential_days]').value, profile === 'home' ? '365' : '30');
 }
-function newAccountForm(page) {
-  return page.querySelector('#u-username').parentNode.parentNode.parentNode;
+function grantForm(page) {
+  return page.querySelector('#grant-add');
 }
 
 if (selected('policy-save-read')) {
@@ -273,13 +277,13 @@ if (selected('policy-save-read')) {
       return reads <= 2 ? { policy: office } : rowRead.promise;
     },
     updateAgentCredentialPolicy: async () => { updates += 1; return save.promise; },
-    createAccount: async () => ({ id: 'usr_new' }),
+    setProjectGrant: async () => ({ limit: 5 }),
     issueReset: async () => ({ reset_value: 'unused' }),
   });
   const users = await admin.users(context);
   await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
-  fill(newAccountForm(users), { 'u-username': 'new-user', 'u-name': 'New User' });
-  await newAccountForm(users).dispatch('submit');
+  await waitFor(() => grantForm(users), 'Expected project grant form');
+  await grantForm(users).dispatch('submit');
   await waitFor(() => reads === 3, 'Expected row refresh read');
   policyPanel(users).querySelector('#agent-policy-profile').value = 'home';
   policyPanel(users).querySelector('#agent-policy-reason').value = 'Save Home across a row read';
@@ -307,13 +311,13 @@ if (selected('policy-row-refresh')) {
       reads += 1;
       return { policy: reads <= 2 ? office : home };
     },
-    createAccount: async () => ({ id: 'usr_new' }),
+    setProjectGrant: async () => ({ limit: 5 }),
     issueReset: async () => ({ reset_value: 'unused' }),
   });
   const users = await admin.users(context);
   await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
-  fill(newAccountForm(users), { 'u-username': 'new-user', 'u-name': 'New User' });
-  await newAccountForm(users).dispatch('submit');
+  await waitFor(() => grantForm(users), 'Expected project grant form');
+  await grantForm(users).dispatch('submit');
   await waitFor(() => reads === 3, 'Expected row refresh read');
   await pause();
   assertPolicyEditor(users, 'home');
@@ -703,6 +707,7 @@ if (selected('empty-disable')) for (const empty of [null, {}]) {
   const calls = [];
   const context = {
     me: { id: 'usr_root', username: 'root', superuser: true },
+    href: (p) => '#' + p,
     api: {
       accounts: async () => ({ items: [{
         id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,

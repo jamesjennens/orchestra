@@ -47,6 +47,7 @@ function makePolicy(profile, revoke) {
 function policyPage(api) {
   return {
     me: { id: 'usr_root', username: 'root', superuser: true },
+    href: (p) => '#' + p,
     api: {
       accounts: async () => ({ items: [{
         id: 'usr_alex', username: 'alex', display_name: 'Alex', disabled: false, superuser: false,
@@ -67,8 +68,8 @@ function assertPolicyEditor(page, profile) {
   assert.equal(selector.value, profile);
   assert.equal(panel.querySelector('input[name=agent_credential_days]').value, profile === 'home' ? '365' : '30');
 }
-function newAccountForm(page) {
-  return page.querySelector('#u-username').parentNode.parentNode.parentNode;
+function grantForm(page) {
+  return page.querySelector('#grant-add');
 }
 const impact = {
   id: 'usr_alex', preview: true, revoke_agent_credentials_on_account_change: true,
@@ -221,14 +222,14 @@ if (selected('policy-save-epoch')) {
       return reads <= 2 ? { policy: office } : rowRead.promise;
     },
     updateAgentCredentialPolicy: async () => { updates += 1; return save.promise; },
-    createAccount: async () => ({ id: 'usr_new' }),
+    setProjectGrant: async () => ({ limit: 5 }),
   });
   const users = await admin.users(context);
   await waitFor(() => policyPanel(users).querySelector('form'), 'Expected initial policy editor');
   policyPanel(users).querySelector('#agent-policy-profile').value = 'home';
   policyPanel(users).querySelector('#agent-policy-reason').value = 'Pending save';
-  fill(newAccountForm(users), { 'u-username': 'new-user', 'u-name': 'New User' });
-  const refreshing = newAccountForm(users).dispatch('submit');
+  await waitFor(() => grantForm(users), 'Expected project grant form');
+  const refreshing = grantForm(users).dispatch('submit');
   await waitFor(() => reads === 3, 'Expected row read before save completion');
   const submitting = policyPanel(users).querySelector('form').dispatch('submit');
   await waitFor(() => updates === 1, 'Expected the policy save to start');
@@ -318,8 +319,8 @@ function assertDisableRetry(page) {
   assert.equal(status.textContent, disableRetryMessage);
 }
 async function refreshThroughRow(page) {
-  fill(newAccountForm(page), { 'u-username': 'new-user', 'u-name': 'New User' });
-  await newAccountForm(page).dispatch('submit');
+  await waitFor(() => grantForm(page), 'Expected project grant form');
+  await grantForm(page).dispatch('submit');
 }
 
 if (selected('disable-preview-row-policy-change')) {
@@ -333,7 +334,7 @@ if (selected('disable-preview-row-policy-change')) {
       reads += 1;
       return { policy: reads <= 2 ? home : office };
     },
-    createAccount: async () => ({ id: 'usr_new' }),
+    setProjectGrant: async () => ({ limit: 5 }),
     disableAccount: async (...args) => {
       calls.push(args);
       return args[1] === true ? preview.promise : { id: 'usr_alex', disabled: true };
@@ -363,7 +364,7 @@ if (selected('disable-confirm-row-policy-change')) {
       reads += 1;
       return { policy: reads <= 2 ? home : office };
     },
-    createAccount: async () => ({ id: 'usr_new' }),
+    setProjectGrant: async () => ({ limit: 5 }),
     disableAccount: async (...args) => {
       calls.push(args);
       return args[1] === true ? impact : { id: 'usr_alex', disabled: true };
@@ -389,7 +390,7 @@ if (selected('disable-preview-same-policy-row-read')) {
   let reads = 0;
   const context = policyPage({
     agentCredentialPolicy: async () => { reads += 1; return { policy: home }; },
-    createAccount: async () => ({ id: 'usr_new' }),
+    setProjectGrant: async () => ({ limit: 5 }),
     disableAccount: async (...args) => {
       calls.push(args);
       return args[1] === true ? preview.promise : { id: 'usr_alex', disabled: true };
@@ -417,7 +418,7 @@ if (selected('disable-confirm-same-policy-row-read')) {
   let reads = 0;
   const context = policyPage({
     agentCredentialPolicy: async () => { reads += 1; return { policy: home }; },
-    createAccount: async () => ({ id: 'usr_new' }),
+    setProjectGrant: async () => ({ limit: 5 }),
     disableAccount: async (...args) => {
       calls.push(args);
       return args[1] === true ? impact : { id: 'usr_alex', disabled: true };
