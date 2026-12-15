@@ -11610,13 +11610,14 @@ def dispatch_reconcile_pending(root,project,*,operation_id,task_id,actor,operato
         entry=journal.lookup(op_id)
         if not isinstance(entry,dict) or entry.get('state') not in ('unknown','committed'):
             raise ValueError('dispatch-reconcile-pending refused: operation_id %r is not in unknown or committed journal state'%(op_id,))
-        # F9 / G08 / R15-S2 (PM ruling (i)): when journal entry is 'committed', tie --task-id to
-        # envelope stdout created IDs (accepting any 'Created issue:' line when multiple appear;
-        # task-exists and security-label checks below still reject victims and ghosts).
+        # F9 / G08 / R15-S2 / R16-Q1 / R16-S1 (PM ruling 12-15): when journal entry is 'committed',
+        # tie --task-id to envelope stdout's created ID — accepting only JSON stdout or the ID on
+        # the FIRST non-empty line when that line is bd's own 'Created issue:' line (anything else
+        # fails closed; task-exists, exact-id, and security-label checks below still apply).
         if entry.get('state')=='committed':
             env_obj=entry.get('envelope') if isinstance(entry.get('envelope'),dict) else {}
             env_ids=dispatch_board._extract_task_ids_from_bd(
-                [],env_obj.get('stdout') or '',allow_multiple_created=True,
+                [],env_obj.get('stdout') or '',first_created_line_only=True,
             )
             if tid not in env_ids:
                 raise ValueError(

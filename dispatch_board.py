@@ -2380,7 +2380,7 @@ def _argv_is_create_dry_run(argv):
     return dry_run
 
 
-def _extract_task_ids_from_bd(argv, stdout_text, *, allow_multiple_created=False):
+def _extract_task_ids_from_bd(argv, stdout_text, *, first_created_line_only=False):
     ids = []
     if isinstance(stdout_text, str) and stdout_text.strip()[:1] in ('{', '['):
         try:
@@ -2398,25 +2398,32 @@ def _extract_task_ids_from_bd(argv, stdout_text, *, allow_multiple_created=False
         # exactly one line matches 'Created issue:' (never on update output, and fail closed when
         # multiple lines match such as a forged line embedded in a title), or from single-line
         # --silent output when argv enables --silent under pflag bool spellings before '--'.
-        # R15-S2 (PM ruling (i)): operator repair (`dispatch_reconcile_pending`) passes
-        # `allow_multiple_created=True` so any matching 'Created issue:' line is accepted for
-        # committed-entry ID tying (still gated by task-exists + security-label checks).
+        # R16-Q1 / R16-S1 (PM ruling 12-15): operator repair (`dispatch_reconcile_pending`) passes
+        # `first_created_line_only=True` so ONLY the ID on the FIRST non-empty line is accepted,
+        # and only when that line is bd's own 'Created issue:' line (a title cannot precede it;
+        # anything else fails closed). Exact retry, post-native latch, and S7 envelope keep default
+        # `first_created_line_only=False` (exactly-one rule).
         ansi_re = re.compile(r'\x1b\[[0-9;]*m')
         created_re = re.compile(r'^(?:✓\s+)?Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s|$)')
         clean_lines = [ansi_re.sub('', ln).strip() for ln in stdout_text.splitlines()]
-        created_matches = []
-        for ln in clean_lines:
-            m = created_re.match(ln)
-            if m:
-                created_matches.append(m.group(1))
-        if allow_multiple_created and created_matches:
-            ids.extend(cid for cid in created_matches if '-' in cid)
-        elif len(created_matches) == 1 and '-' in created_matches[0]:
-            ids.append(created_matches[0])
-        elif not created_matches and _argv_is_create_silent(argv):
+        if first_created_line_only:
             non_empty = [ln for ln in clean_lines if ln]
-            if len(non_empty) == 1 and re.match(r'^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9][A-Za-z0-9._-]*$', non_empty[0]):
-                ids.append(non_empty[0])
+            if non_empty:
+                m = created_re.match(non_empty[0])
+                if m and '-' in m.group(1):
+                    ids.append(m.group(1))
+        else:
+            created_matches = []
+            for ln in clean_lines:
+                m = created_re.match(ln)
+                if m:
+                    created_matches.append(m.group(1))
+            if len(created_matches) == 1 and '-' in created_matches[0]:
+                ids.append(created_matches[0])
+            elif not created_matches and _argv_is_create_silent(argv):
+                non_empty = [ln for ln in clean_lines if ln]
+                if len(non_empty) == 1 and re.match(r'^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9][A-Za-z0-9._-]*$', non_empty[0]):
+                    ids.append(non_empty[0])
     if not ids and argv and argv[0] == 'update':
         try:
             import reserved_comments
