@@ -43,6 +43,46 @@ class NativeLifetimeTests(held.RealStackTests):
         response = self.request('GET', '/v1/projects/pp/tasks/' + task, token=credential['secret'])
         self.assertEqual(200, response.status, response.data)
 
+    def test_home_reset_choice_survives_native_stack_and_state_reload(self):
+        admin = self.admin_token()
+        policy = self.request('PATCH', '/v1/admin/agent-credential-policy',
+                              {'profile': 'home', 'reason': 'Synthetic native reset choice'}, token=admin)
+        self.assertEqual(200, policy.status, policy.data)
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'Native Home reset credential', 'projects': ['pp'], 'scopes': ['read']},
+                            token=self.tokens['casey'])
+        self.assertEqual(201, made.status, made.data)
+        agent_id = made.data['agent']['id']
+        credential = made.data['credential']
+        task = self.new('Synthetic Home reset native read')
+        path = '/v1/projects/pp/tasks/' + task
+        self.assertEqual(200, self.request('GET', path, token=credential['secret']).status)
+        issued = self.request('POST', '/v1/accounts/%s/reset' % self.ids['casey'],
+                              {'revoke_agent_credentials_on_account_change': False}, token=admin)
+        self.assertEqual(201, issued.status, issued.data)
+        digest = http_auth.token_hash(issued.data['reset_value'])
+        self.assertIs(False, self.service.state['reset_tokens'][digest][
+            'revoke_agent_credentials_on_account_change'])
+        redeemed = self.request('POST', '/v1/accounts/%s/reset/redeem' % self.ids['casey'],
+                                {'reset_value': issued.data['reset_value'],
+                                 'new_password': 'casey-password-2'})
+        self.assertEqual(200, redeemed.status, redeemed.data)
+        self.assertIs(False, self.service.state['credentials'][credential['id']]['revoked'])
+        self.assertTrue(self.service.state['reset_tokens'][digest]['used'])
+        response = self.request('GET', path, token=credential['secret'])
+        self.assertEqual(200, response.status, response.data)
+
+        disk = json.loads(self.store.path.read_text(encoding='utf-8'))
+        self.assertIs(False, disk['credentials'][credential['id']]['revoked'])
+        self.assertIs(False, disk['reset_tokens'][digest]['revoke_agent_credentials_on_account_change'])
+        reloaded = http_auth.Service(http_auth.Store(self.store.path), agent_credential_days=1)
+        self.assertEqual('home', reloaded.agent_credential_policy()['profile'])
+        self.assertIs(False, reloaded.state['reset_tokens'][digest][
+            'revoke_agent_credentials_on_account_change'])
+        principal = reloaded.authenticate(credential['secret'])
+        self.assertEqual(agent_id, principal.agent_id)
+        self.assertEqual(credential['id'], principal.credential_id)
+
     def test_extension_real_project_read_replay_restore_and_actual_released_http_reader(self):
         previous=os.environ.get('ORCHESTRA_CREDENTIAL_PREVIOUS_KIT')
         if not previous:self.skipTest('No explicit actual released kit; native old-reader proof not run')

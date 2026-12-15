@@ -39,14 +39,16 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import ssl
 import sys
 import tempfile
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 
 DESIGN_DOCUMENT_MAX_BYTES = 1024 * 1024
+ACCOUNT_CHANGE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z')
 
 
 def _document_from_git(entry, repo):
@@ -228,6 +230,31 @@ class Client:
 
     # -- wire ------------------------------------------------------------------
     def request(self, method, path, body=None, *, key=None, anonymous=False, headers=None):
+        if path.startswith('//'):
+            path = '/' + path.lstrip('/')
+        account_post = method == 'POST' and path.startswith('/v1/accounts/')
+        parsed = urlsplit(path)
+        canonical_path = unquote(parsed.path)
+        segments = canonical_path.split('/')
+        preview_path = canonical_path == '/v1/accounts/reset/redeem' or (
+            len(segments) == 5 and segments[:3] == ['', 'v1', 'accounts'] and segments[3]
+            and segments[4] in ('password', 'disable')) or (
+            len(segments) == 6 and segments[:3] == ['', 'v1', 'accounts'] and segments[3]
+            and segments[4:] == ['reset', 'redeem'])
+        if method == 'POST' and preview_path and isinstance(body, dict) and 'preview' in body \
+                and type(body['preview']) is not bool:
+            raise TypeError('preview must be a boolean')
+        if account_post and (any(control in path for control in '\t\r\n') or '%' in parsed.path):
+            raise ValueError('account change request path must be canonical')
+        if method == 'POST' and preview_path and (
+                '%' in parsed.path or parsed.path != canonical_path or (
+                    len(segments) in (5, 6) and not ACCOUNT_CHANGE_ID.fullmatch(segments[3]))):
+            raise ValueError('account change request path must be canonical')
+        if method == 'POST' and preview_path and isinstance(body, dict) and body.get('preview') is True:
+            # Legacy preview calls must never reach a released server's mutation route.
+            path = parsed._replace(path=parsed.path + '/preview').geturl()
+            body = dict(body)
+            body.pop('preview')
         headers = dict(headers or {})
         payload = None
         if body is not None:
@@ -295,21 +322,45 @@ class Client:
     def list_accounts(self):
         return self.request('GET', '/v1/accounts')['items']
 
-    def change_password(self, user_id, new_password, current_password=None, key=None):
+    def change_password(self, user_id, new_password, current_password=None, key=None, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
+        if not isinstance(user_id, str) or user_id in ('.', '..') \
+                or re.search(r'[/\\%\x00-\x1f\x7f-\x9f]', user_id):
+            raise ValueError('account change request path must be canonical')
+        body = {'new_password': new_password, 'current_password': current_password}
+        if preview is True:
+            body['preview'] = True
         return self.request('POST', '/v1/accounts/%s/password' % quote(user_id, safe=''),
-                            {'new_password': new_password,
-                             'current_password': current_password}, key=key)
+                            body, key=key)
 
-    def issue_reset(self, user_id, key=None):
-        return self.request('POST', '/v1/accounts/%s/reset' % quote(user_id, safe=''), key=key)
+    def issue_reset(self, user_id, key=None, revoke_agent_credentials_on_account_change=None):
+        path = '/v1/accounts/%s/reset' % quote(user_id, safe='')
+        if revoke_agent_credentials_on_account_change is None:
+            return self.request('POST', path, key=key)
+        return self.request('POST', path,
+                            {'revoke_agent_credentials_on_account_change':
+                             revoke_agent_credentials_on_account_change}, key=key)
 
-    def redeem_reset(self, identifier, reset_value, new_password):
-        return self.request('POST', '/v1/accounts/reset/redeem',
-                            {'identifier': identifier, 'reset_value': reset_value,
-                             'new_password': new_password}, anonymous=True)
+    def redeem_reset(self, identifier, reset_value, new_password, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
+        body = {'identifier': identifier, 'reset_value': reset_value,
+                'new_password': new_password}
+        if preview is True:
+            body['preview'] = True
+        return self.request('POST', '/v1/accounts/reset/redeem', body, anonymous=True)
 
-    def disable_account(self, user_id, key=None):
-        return self.request('POST', '/v1/accounts/%s/disable' % quote(user_id, safe=''), key=key)
+    def disable_account(self, user_id, key=None, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
+        if not isinstance(user_id, str) or user_id in ('.', '..') \
+                or re.search(r'[/\\%\x00-\x1f\x7f-\x9f]', user_id):
+            raise ValueError('account change request path must be canonical')
+        path = '/v1/accounts/%s/disable' % quote(user_id, safe='')
+        if preview is False:
+            return self.request('POST', path, key=key)
+        return self.request('POST', path, {'preview': True}, key=key)
 
     # -- projects and membership ----------------------------------------------
     def create_project(self, name, project_id=None, key=None):
