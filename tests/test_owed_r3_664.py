@@ -310,13 +310,13 @@ class F3RealHttpWritersParityTests(unittest.TestCase):
         # Run scenario on InProcessBackend
         inproc = TeamHarness('runTest')
         inproc.setUp()
-        self.addCleanup(inproc.tearDown)
+        self.addCleanup(inproc.doCleanups)
         inproc.backend.review_workflow_writes = True
 
         # Run same scenario on EndpointBackend
         ep = _EndpointWriteHarness('runTest')
         ep.setUp()
-        self.addCleanup(ep.tearDown)
+        self.addCleanup(ep.doCleanups)
 
         base_dt = datetime.now(timezone.utc).replace(microsecond=0)
         return scenario(inproc, ep, base_dt)
