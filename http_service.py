@@ -3718,19 +3718,48 @@ class InProcessBackend:
     def _memory_snoozes(self, project_id, pdir=None):
         return self._memory_snooze_status(project_id, pdir=pdir)['entries']
 
+    def _memory_wait_facts(self, project_id, rows):
+        """Adapt in-process checkpoints and contribution reviews for waits.py (kittrial-5bb.664 F3).
+
+        Uses the exact same ``_attention_checkpoints`` and ``_memory_task_review`` adapters as
+        ``_task_move_facts``, so the wait half and the named half see identical checkpoint and
+        review facts for every task written through the HTTP writers.
+        """
+        adapted = []
+        reviews_by_task = {}
+        checkpoints_by_task = {}
+        saved_checkpoints = self.state.get('checkpoints') or {}
+        saved_contributions = self.state.get('contributions') or {}
+        for row in rows:
+            tid = str(row['id'])
+            if saved_checkpoints.get(row['id']):
+                try:
+                    row, cp_data = self._attention_checkpoints(row)
+                except (ValueError, TypeError, KeyError):
+                    cp_data = {'current': None, 'invalid': True, 'history': []}
+                checkpoints_by_task[tid] = cp_data
+            if saved_contributions.get(row['id']):
+                review, _state, _active = self._memory_task_review(row)
+                reviews_by_task[tid] = review
+            adapted.append(row)
+        return adapted, reviews_by_task, checkpoints_by_task
+
     def waiting_read(self, project_id, principal, args, actor, scope='own'):
         """One page of open waits, silent lanes, or daily metrics from waits.py (kittrial-5bb.598 Slice 2)."""
         from datetime import datetime, timezone
         import waits as waits_mod
-        rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
-        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
-        snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
-        return waits_mod.read(
-            rows, actor, registry, list(args), now=now, operators=operators,
-            journal=pdir, scope=scope, project=project_id,
-            authority_state=self.service.state,
-            snoozes=snooze_status['entries'], snooze_status=snooze_status,
-        )
+        with self.service.store.lock:
+            rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
+            rows, reviews_by_task, checkpoints_by_task = self._memory_wait_facts(project_id, rows)
+            now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+            snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
+            return waits_mod.read(
+                rows, actor, registry, list(args), now=now, operators=operators,
+                journal=pdir, scope=scope, project=project_id,
+                authority_state=self.service.state,
+                snoozes=snooze_status['entries'], snooze_status=snooze_status,
+                reviews_by_task=reviews_by_task, checkpoints_by_task=checkpoints_by_task,
+            )
 
     def waiting_snooze(self, project_id, principal, body, actor, actor_display=None):
         """Record one transparent, episode-keyed wait snooze in MemoryBackend (kittrial-5bb.598 Slice 2)."""
@@ -3739,6 +3768,7 @@ class InProcessBackend:
         import waits as waits_mod
         with self.service.store.lock:
             rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
+            rows, reviews_by_task, checkpoints_by_task = self._memory_wait_facts(project_id, rows)
             now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
             snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
             snoozes = snooze_status['entries']
@@ -3746,6 +3776,7 @@ class InProcessBackend:
                 rows, now=now, project=project_id, registry=registry, operators=operators,
                 authority_state=self.service.state, journal=pdir,
                 snoozes=snoozes, snooze_status=snooze_status,
+                reviews_by_task=reviews_by_task, checkpoints_by_task=checkpoints_by_task,
             )
             target_task = body.get('task') if isinstance(body, dict) else None
             target_ep = body.get('episode_id') if isinstance(body, dict) else None
@@ -4230,15 +4261,39 @@ class InProcessBackend:
                 settle_review_invitations(invitations, kind, contribution, record.get('actor'))
         return list(invitations.values())
 
+    def _memory_task_review(self, row):
+        """Adapt in-process contribution/review records to the canonical review view shape."""
+        from review_workflow import verdict_move_fields
+        view = self._review_view(row)
+        state = view['state']
+        records = self.state.get('contributions', {}).get(row['id'], [])
+        by_id = {record['id']: record for record in records}
+        active = [by_id[request['request']] for request in view['requests']
+                  if request['status'] == 'open' and request.get('severity') != 'note']
+        contributions = [record for record in records if record['kind'] == 'contribution']
+        review = {'review_state': state, 'pending_requests': [
+            dict(request=record['id'], **verdict_move_fields(record)) for record in active
+        ]}
+        if contributions:
+            current = contributions[-1]
+            review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'])
+            if state not in ('approved', 'withdrawn', 'superseded'):
+                review['pending_review_requests'] = self._attention_invitations(records, current['id'])
+        approved = [record for record in records if record['kind'] == 'approve']
+        if state == 'approved' and approved:
+            approval = approved[-1]
+            review['approval_move'] = dict(source=approval['id'], timestamp=approval['created_at'],
+                                           **verdict_move_fields(approval))
+        return review, state, active
+
     def _task_move_facts(self, project_id, now, unreadable):
         """The per-task facts the deadline, wake and owed reads share (kittrial-5bb.664, Q12).
 
         Yields one dict per open task that could be read: ``row``, ``review``, ``role``, ``plan``, ``named``,
-        ``waits``, ``episodes``, ``checkpoint_data`` and ``authority``. A task whose waits cannot be read is
-        appended to ``unreadable`` and yields nothing. The caller holds ``self.service.store.lock``.
+        ``waits``, ``episodes``, ``checkpoint_data``, ``authority`` and ``damaged``. A task whose waits cannot
+        be read is appended to ``unreadable`` and yields nothing. The caller holds ``self.service.store.lock``.
         """
         from review_state import next_actor
-        from review_workflow import verdict_move_fields
         from waits import _AuthorityResolver, _http_project_role_members, task_waits_recovering, unreadable_wait_reason
         from work import coordinator_plan_wait, named_move
         authority = _AuthorityResolver(project_id, authority_state=self.service.state)
@@ -4251,26 +4306,7 @@ class InProcessBackend:
         for row in self._project_rows(project_id):
             if row.get('status') == 'closed':
                 continue
-            view = self._review_view(row)
-            state = view['state']
-            records = self.state.get('contributions', {}).get(row['id'], [])
-            by_id = {record['id']: record for record in records}
-            active = [by_id[request['request']] for request in view['requests']
-                      if request['status'] == 'open' and request.get('severity') != 'note']
-            contributions = [record for record in records if record['kind'] == 'contribution']
-            review = {'review_state': state, 'pending_requests': [
-                dict(request=record['id'], **verdict_move_fields(record)) for record in active
-            ]}
-            if contributions:
-                current = contributions[-1]
-                review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'])
-                if state not in ('approved', 'withdrawn', 'superseded'):
-                    review['pending_review_requests'] = self._attention_invitations(records, current['id'])
-            approved = [record for record in records if record['kind'] == 'approve']
-            if state == 'approved' and approved:
-                approval = approved[-1]
-                review['approval_move'] = dict(source=approval['id'], timestamp=approval['created_at'],
-                                               **verdict_move_fields(approval))
+            review, state, active = self._memory_task_review(row)
             role = next_actor(state, row.get('assignee'), False, pending_items=len(active))
             try:
                 row, checkpoint_data = self._attention_checkpoints(row)
@@ -4281,8 +4317,8 @@ class InProcessBackend:
             # r6: if even the tolerant read raises, the task gets NO inferred move, wake or deadline; it is
             # reported, and every snapshot below is incomplete, so no pending offer of it is withdrawn.
             try:
-                waits, episodes, _damaged = task_waits_recovering(row, project_id, now, authority, review=review,
-                                                                  checkpoint_data=checkpoint_data)
+                waits, episodes, damaged = task_waits_recovering(row, project_id, now, authority, review=review,
+                                                                 checkpoint_data=checkpoint_data)
             except ValueError:
                 unreadable.append({'task': str(row['id']), 'reason': unreadable_wait_reason(row, str(row['id']))})
                 continue
@@ -4291,34 +4327,52 @@ class InProcessBackend:
                 role = 'coordinator'
             named = named_move(row, review, role, plan, single, coordinator_allowed)
             yield dict(row=row, review=review, role=role, plan=plan, named=named, waits=waits,
-                       episodes=episodes, checkpoint_data=checkpoint_data, authority=authority)
+                       episodes=episodes, checkpoint_data=checkpoint_data, authority=authority,
+                       damaged=damaged)
 
     def owed_snapshot(self, project_id, now, principal, actor):
         """The named-move half of owed-to-me for one project (kittrial-5bb.664, plan r2 P1).
 
         Every open task is read, not only the overdue ones. A task with an open wait is decided by its lane
         state (the wait half, ``waiting --on-me``), so only a task with no open wait is owed by its named move
-        (Q1). Returns ``{'items', 'named_due', 'unreadable'}``; ``named_due`` maps each open task to its named
-        move's ``due_at``, for the earlier-of rule (Q4). The caller re-checks authority under the lock.
+        (Q1). Returns ``{'items', 'named_due', 'unreadable', 'unreadable_tasks'}``; ``named_due`` maps each
+        open task to its named move's ``due_at``, for the earlier-of rule (Q4). The caller re-checks authority
+        under the lock.
         """
+        from briefing import same_activity_actor
         from work import owed_by_move, owed_stamp
         items = []
         named_due = {}
         unreadable = []
+        unreadable_tasks = []
         with self.service.store.lock:
+            is_coord = None
             for facts in self._task_move_facts(project_id, now, unreadable):
                 row = facts['row']
                 review = facts['review']
                 named = facts['named']
-                named_due[str(row['id'])] = named.get('due_at')
-                if facts['waits'] or not owed_by_move(named, actor):
+                authority = facts['authority']
+                if is_coord is None:
+                    is_coord = authority.matches(actor, 'coordinator')
+                tid = str(row['id'])
+                named_due[tid] = named.get('due_at')
+                move_owed = owed_by_move(named, actor)
+                damaged = facts.get('damaged')
+                if damaged:
+                    holder = row.get('assignee')
+                    if (is_coord or move_owed or (holder and (
+                            same_activity_actor(holder, actor)
+                            or authority.caller_owns_lane(actor, holder)))):
+                        unreadable_tasks.append({'task': tid, 'reason': damaged})
+                if facts['waits'] or not move_owed:
                     continue
                 # Q3: the move's source timestamp: the approval's, else the current contribution's.
                 stamp = owed_stamp((review.get('approval_move') or {}).get('timestamp'),
                                    (review.get('contribution') or {}).get('timestamp'))
-                items.append(dict(task=str(row['id']), owed_by='named_move', waiting_on=None,
+                items.append(dict(task=tid, owed_by='named_move', waiting_on=None,
                                   source=named.get('move_source'), since=stamp, due_at=named.get('due_at')))
-        return {'items': items, 'named_due': named_due, 'unreadable': unreadable}
+        return {'items': items, 'named_due': named_due, 'unreadable': unreadable,
+                'unreadable_tasks': unreadable_tasks}
 
     def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
         from work import deadline_attention, deadline_order
@@ -22400,24 +22454,31 @@ class ApiHandler(BaseHTTPRequestHandler):
             pid = project['id']
             if not self._agent_may_read(principal, pid):
                 continue
+            # kittrial-5bb.664 (C3, F1): stage EVERY per-project outcome (rows, unreadable tasks,
+            # errors, shape failures, truncation) and publish any of them only after one
+            # _agent_may_read re-check under self.service.store.lock.
+            entries = []
+            project_unreadable = []
+            project_truncated = False
+            project_error = None
             try:
                 wait_scope, _basis, _role = self._lanes_scope(principal, pid)
                 wread = self.backend.waiting_read(pid, principal, ['--on-me', '--limit', str(MAX_PAGE)],
                                                   actor, wait_scope)
                 named = self.backend.owed_snapshot(pid, now, principal, actor)
             except HttpError as error:
-                if error.status == 403:
-                    with self.service.store.lock:
-                        if not self._agent_may_read(principal, pid):
-                            continue
-                unavailable.append({'project': pid, 'reason': error.code})
-                continue
-            if not isinstance(wread, dict) or not isinstance(named, dict):
-                unavailable.append({'project': pid, 'reason': 'unexpected_shape'})
-                continue
-            entries, project_unreadable, project_truncated = merge_owed_project(pid, now, wread, named)
+                project_error = error.code
+            else:
+                if not isinstance(wread, dict) or not isinstance(named, dict):
+                    project_error = 'unexpected_shape'
+                else:
+                    entries, project_unreadable, project_truncated = merge_owed_project(
+                        pid, now, wread, named, actor=actor)
             with self.service.store.lock:
                 if not self._agent_may_read(principal, pid):
+                    continue
+                if project_error is not None:
+                    unavailable.append({'project': pid, 'reason': project_error})
                     continue
                 if project_truncated:
                     truncated = True

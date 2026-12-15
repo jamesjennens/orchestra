@@ -613,33 +613,152 @@ def owed_by_move(named, actor):
     return bool(recipient) and same_activity_actor(recipient, actor)
 
 
-def merge_owed_project(pid, now, wread, named):
+def merge_owed_project(pid, now, wread, named, *, actor=None):
     """kittrial-5bb.664: merge one project's wait half and named-move half.
 
-    Returns ``(entries, unreadable, truncated)``. ``unreadable`` lists every task dropped by either half
-    (id and reason only, no titles or note text) so callers surface it in ``unavailable`` instead of
-    silently dropping it.
+    Returns ``(entries, unreadable, truncated)``:
+    - Consolidates by ``(project, task)`` before sorting and paging (F5): lane precedence (Q1:
+      ``waiting_on_actor`` > ``wait`` > ``named_move``), oldest applicable start, earliest parseable
+      due (Q4), covering multiple wait episodes and overlap between separate HTTP reads.
+    - Includes stale waits (> ``STALE_DAYS``) and sets ``truncated`` honestly whenever fresh pages,
+      stale pages, or ``aged_out_count`` are uncovered (F6).
+    - Computes ``overdue`` from the effective ``due_at``, keeping unknown-start handling (F7).
+    - Emits ``owed_by='waiting_on_actor'`` when the lane's ``waiting_on_actor`` names the caller (F8).
+    - Collects both hard-unreadable tasks and scoped tolerant-recovery advisories as ``{task, reason}``
+      (no titles or note text) so callers surface them in ``unavailable`` (F2).
     """
+    from briefing import same_activity_actor
     from waits import _parse_moment
-    wait_items = wread.get('items') or []
-    truncated = int(wread.get('total') or 0) > len(wait_items)
-    named_due = named.get('named_due') or {}
-    entries = []
+
+    fresh_items = list(wread.get('items') or [])
+    stale_items = list(wread.get('stale') or [])
+    wait_items = fresh_items + stale_items
+    truncated = (
+        int(wread.get('total') or 0) > len(fresh_items)
+        or wread.get('next_offset') is not None
+        or int(wread.get('stale_count') or 0) > len(stale_items)
+        or wread.get('stale_next_offset') is not None
+        or int(wread.get('aged_out_count') or 0) > 0
+    )
+
+    named_due = dict(named.get('named_due') or {})
+    named_items = list(named.get('items') or [])
+    for item in named_items:
+        if isinstance(item, dict) and item.get('task') and item.get('due_at'):
+            tid = str(item['task'])
+            named_due[tid] = owed_due(named_due.get(tid), item.get('due_at'))
+
+    waits_by_task = {}
     for wait in wait_items:
-        due = owed_due(wait.get('expect_by'), named_due.get(wait['task']))
-        entries.append(dict(project=pid, task=wait['task'], owed_by='wait', waiting_on=wait.get('waiting_on'),
-                            source=wait.get('episode_id'), since=wait.get('started_at'),
-                            age_seconds=wait.get('age_seconds'), due_at=due,
-                            overdue=bool(wait.get('overdue'))))
-    for item in named.get('items') or []:
-        since = _parse_moment(item.get('since'))
-        due = _parse_moment(item.get('due_at'))
-        entries.append(dict(item, project=pid, owed_by='named_move',
-                            age_seconds=(max(0, int((now - since).total_seconds())) if since else None),
-                            overdue=bool(due and now >= due)))
+        if not isinstance(wait, dict) or not wait.get('task'):
+            continue
+        waits_by_task.setdefault(str(wait['task']), []).append(wait)
+
+    def _wait_owed_by(w):
+        la = w.get('waiting_on_actor')
+        if isinstance(la, str) and la and (actor is None or same_activity_actor(la, actor)):
+            return 'waiting_on_actor'
+        return 'wait'
+
+    def _wait_rank(w):
+        tier = 0 if _wait_owed_by(w) == 'waiting_on_actor' else 1
+        stamp = _parse_moment(w.get('started_at'))
+        return (
+            tier,
+            stamp is None,
+            stamp or datetime.max.replace(tzinfo=timezone.utc),
+            str(w.get('episode_id') or ''),
+            str(w.get('waiting_on') or ''),
+        )
+
+    entries = []
+    seen_tasks = set()
+    for tid, group in waits_by_task.items():
+        seen_tasks.add(tid)
+        has_actor_wait = any(_wait_owed_by(w) == 'waiting_on_actor' for w in group)
+        applicable = [w for w in group if _wait_owed_by(w) == 'waiting_on_actor'] if has_actor_wait else group
+        applicable.sort(key=_wait_rank)
+        winner = applicable[0]
+        owed_by = _wait_owed_by(winner)
+        since_str = winner.get('started_at')
+        since_dt = _parse_moment(since_str)
+        eff_due = named_due.get(tid)
+        for w in applicable:
+            eff_due = owed_due(eff_due, w.get('expect_by'))
+        due_dt = _parse_moment(eff_due)
+        unknown_start = (since_dt is None) or bool(winner.get('timestamp_unparseable'))
+        if unknown_start:
+            overdue = True
+            age_seconds = None
+        else:
+            overdue = bool(due_dt is not None and now >= due_dt)
+            age_seconds = (
+                winner.get('age_seconds')
+                if winner.get('age_seconds') is not None
+                else max(0, int((now - since_dt).total_seconds()))
+            )
+        entries.append(dict(
+            project=pid,
+            task=tid,
+            owed_by=owed_by,
+            waiting_on=winner.get('waiting_on'),
+            source=winner.get('episode_id'),
+            since=since_str,
+            age_seconds=age_seconds,
+            due_at=eff_due,
+            overdue=overdue,
+        ))
+
+    named_by_task = {}
+    for item in named_items:
+        if not isinstance(item, dict) or not item.get('task'):
+            continue
+        tid = str(item['task'])
+        if tid in seen_tasks:
+            continue
+        named_by_task.setdefault(tid, []).append(item)
+
+    def _named_rank(item):
+        stamp = _parse_moment(item.get('since'))
+        return (
+            stamp is None,
+            stamp or datetime.max.replace(tzinfo=timezone.utc),
+            str(item.get('source') or ''),
+        )
+
+    for tid, group in named_by_task.items():
+        group.sort(key=_named_rank)
+        winner = group[0]
+        since_dt = _parse_moment(winner.get('since'))
+        eff_due = named_due.get(tid)
+        for item in group:
+            eff_due = owed_due(eff_due, item.get('due_at'))
+        due_dt = _parse_moment(eff_due)
+        entries.append(dict(
+            winner,
+            project=pid,
+            task=tid,
+            owed_by='named_move',
+            due_at=eff_due,
+            age_seconds=(max(0, int((now - since_dt).total_seconds())) if since_dt else None),
+            overdue=bool(due_dt is not None and now >= due_dt),
+        ))
+
     seen = set()
     unreadable = []
-    for entry in list(named.get('unreadable') or []) + list(wread.get('unreadable') or []):
+    advisory_sources = (
+        list(named.get('unreadable') or [])
+        + list(named.get('unreadable_tasks') or [])
+        + list(wread.get('unreadable') or [])
+        + list(wread.get('unreadable_tasks') or [])
+    )
+    for wait in wait_items:
+        if isinstance(wait, dict) and wait.get('waits_unreadable_reason'):
+            advisory_sources.append({
+                'task': wait.get('task') or '',
+                'reason': wait.get('waits_unreadable_reason'),
+            })
+    for entry in advisory_sources:
         if not isinstance(entry, dict):
             continue
         tid = str(entry.get('task') or '')
@@ -660,13 +779,14 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
     tasks with an open wait (Q1: lane decides), records ``named_due`` for every readable open task (Q4),
     and returns ``{'items', 'named_due', 'unreadable'}``.
     """
-    from briefing import checkpoint_state
+    from briefing import checkpoint_state, same_activity_actor
     from coordination import is_merge_slot
     from reserved_comments import is_record_anchor
     from review_state import next_actor, reverts_by_task
     from waits import (_AuthorityResolver, load_frozen_ledger, project_event_times,
                        project_terminal_statuses, task_waits_recovering, unreadable_wait_reason)
     authority = _AuthorityResolver(project, operators, owners, authority_state)
+    is_coord = authority.matches(actor, 'coordinator')
     coordinators = project_coordinators(authority, authority_state, project)
     single = next(iter(coordinators)) if len(coordinators) == 1 else None
     coordinator_allowed = comment_authority or (lambda who: authority.matches(who, 'coordinator'))
@@ -680,6 +800,7 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
     items = []
     named_due = {}
     unreadable = []
+    unreadable_tasks = []
     for row in rows:
         if not isinstance(row, dict):
             unreadable.append({'task': '', 'reason': 'unparseable_issue_row'})
@@ -713,7 +834,7 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
         except (ValueError, TypeError, KeyError, StopIteration):
             checkpoint_data = {'current': None, 'invalid': True, 'history': []}
         try:
-            open_waits, _episodes, _damaged = task_waits_recovering(
+            open_waits, _episodes, damaged = task_waits_recovering(
                 row, project, now, authority, review=review, ledger=wait_ledger,
                 checkpoint_data=checkpoint_data, terminal_statuses=wait_terminal_statuses,
                 event_times=wait_event_times)
@@ -725,7 +846,13 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
             role = 'coordinator'
         named = named_move(row, review, role, plan, single, coordinator_allowed)
         named_due[tid] = named.get('due_at')
-        if open_waits or not owed_by_move(named, actor):
+        move_owed = owed_by_move(named, actor)
+        if damaged:
+            holder = row.get('assignee')
+            if (is_coord or move_owed or (holder and (
+                    same_activity_actor(holder, actor) or authority.caller_owns_lane(actor, holder)))):
+                unreadable_tasks.append({'task': tid, 'reason': damaged})
+        if open_waits or not move_owed:
             continue
         # Q3: move's source timestamp: approval comment's created_at, else current contribution's timestamp.
         approval = review.get('approval_move') or {}
@@ -738,7 +865,8 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
         stamp = owed_stamp(approval_ts, (review.get('contribution') or {}).get('timestamp'))
         items.append(dict(task=tid, owed_by='named_move', waiting_on=None,
                           source=named.get('move_source'), since=stamp, due_at=named.get('due_at')))
-    return {'items': items, 'named_due': named_due, 'unreadable': unreadable}
+    return {'items': items, 'named_due': named_due, 'unreadable': unreadable,
+            'unreadable_tasks': unreadable_tasks}
 
 
 def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_state=None, journal=None,
@@ -772,7 +900,7 @@ def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_
     named = owed_snapshot_rows(rows, actor, project, now, operators=operators, owners=owners,
                                authority_state=authority_state, journal=journal,
                                comment_authority=comment_authority, provenance_writes=provenance_writes)
-    entries, project_unreadable, project_truncated = merge_owed_project(project, now, wread, named)
+    entries, project_unreadable, project_truncated = merge_owed_project(project, now, wread, named, actor=actor)
     entries.sort(key=owed_sort_key)
     unavailable = ([{'project': project, 'reason': 'unreadable_tasks', 'tasks': project_unreadable}]
                    if project_unreadable else [])

@@ -1534,6 +1534,8 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                     deliv_ep['started_at'] = cp_start
                     deliv_ep['origin_checkpoint'] = open_checkpoint_ep['origin_checkpoint']
                 deliv_ep['latest_checkpoint'] = open_checkpoint_ep['latest_checkpoint']
+                if open_checkpoint_ep.get('waiting_on_actor'):
+                    deliv_ep['waiting_on_actor'] = open_checkpoint_ep['waiting_on_actor']
                 if open_checkpoint_ep['effective_expect_by'] is not None:
                     cp_eb = open_checkpoint_ep['effective_expect_by']
                     if deliv_ep['effective_expect_by'] is None or cp_eb < deliv_ep['effective_expect_by']:
@@ -1579,6 +1581,8 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                     deliv_ep['started_at'] = cp_start
                     deliv_ep['origin_checkpoint'] = open_checkpoint_ep['origin_checkpoint']
                 deliv_ep['latest_checkpoint'] = open_checkpoint_ep['latest_checkpoint']
+                if open_checkpoint_ep.get('waiting_on_actor'):
+                    deliv_ep['waiting_on_actor'] = open_checkpoint_ep['waiting_on_actor']
                 if open_checkpoint_ep['effective_expect_by'] is not None:
                     cp_eb = open_checkpoint_ep['effective_expect_by']
                     if deliv_ep['effective_expect_by'] is None or cp_eb < deliv_ep['effective_expect_by']:
@@ -1792,7 +1796,8 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
                   authority_state=None, journal=None, silent_hours=DEFAULT_SILENT_HOURS,
                   lane_owners=None, ledger=None, snoozes=None, snooze_status=None,
                   evidence=None, revert_map=None,
-                  revert_problems=None, identity_names=None, include_closed_episodes=False):
+                  revert_problems=None, identity_names=None, include_closed_episodes=False,
+                  reviews_by_task=None, checkpoints_by_task=None):
     """Pure wait + silent-lane computation over one cached export.
 
     Returns ``{'waits': [...], 'silent': [...], 'episodes': [...], 'by_task': {task: [...]}}`` plus
@@ -1873,15 +1878,21 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
         terminal = row.get('status') in terminal_statuses
         if terminal and not include_closed_episodes:
             continue
-        review = {} if terminal else _review_for_row(
-            row, task, evidence, revert_map, revert_problems, operators, journal
-        )
+        if terminal:
+            review = {}
+        elif isinstance(reviews_by_task, dict) and task in reviews_by_task:
+            review = reviews_by_task[task]
+        else:
+            review = _review_for_row(
+                row, task, evidence, revert_map, revert_problems, operators, journal
+            )
+        cp_data = checkpoints_by_task.get(task) if isinstance(checkpoints_by_task, dict) else None
         lane_name = names.get(holder, holder)
         damaged_reason = None
         try:
             open_waits, task_eps = _task_episodes_and_waits(
                 row, project_id, now, resolver, review=review, ledger=ledger,
-                lane_name=lane_name, name_map=names,
+                lane_name=lane_name, name_map=names, checkpoint_data=cp_data,
                 terminal_statuses=terminal_statuses, event_times=event_times,
             )
         except ValueError:
@@ -1894,7 +1905,8 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
             try:
                 open_waits, task_eps = _task_episodes_and_waits(
                     row, project_id, now, resolver, review=review, ledger=ledger,
-                    lane_name=lane_name, name_map=names, tolerate_history_errors=True,
+                    lane_name=lane_name, name_map=names, checkpoint_data=cp_data,
+                    tolerate_history_errors=True,
                     terminal_statuses=terminal_statuses, event_times=event_times,
                 )
             except ValueError:
@@ -2381,7 +2393,7 @@ def parse_args(args):
 
 def read(rows, actor, registry, args, now=None, operators=None, journal=None,
          scope='all', project=None, authority_state=None, identity_names=None,
-         snoozes=None, snooze_status=None):
+         snoozes=None, snooze_status=None, reviews_by_task=None, checkpoints_by_task=None):
     """Bounded ``waiting`` read view (CLI + HTTP reuse). Plain reads never write."""
     parsed = parse_args(args)
     if now is None:
@@ -2397,6 +2409,7 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         rows, now=now, project=project, registry=registry, operators=operators,
         authority_state=authority_state, journal=journal, silent_hours=parsed.silent_hours,
         identity_names=identity_names, snoozes=snoozes, snooze_status=snooze_status,
+        reviews_by_task=reviews_by_task, checkpoints_by_task=checkpoints_by_task,
     )
     resolver = computed['resolver']
     waits_list = computed['waits']
@@ -2410,6 +2423,20 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         'no_wait': list(computed.get('no_wait') or []),
     }
     from briefing import same_activity_actor
+    from lane_state import ROLES
+
+    # kittrial-5bb.664 (Q1, Q11, F4): capture each task's explicit lane actor from ALL open waits
+    # before scope='own' or --on-me drops any episode, so Q1 governs competing episodes on that task.
+    task_lane_actor = {}
+    for w in computed['waits']:
+        la = w.get('waiting_on_actor')
+        if isinstance(la, str) and la:
+            task_lane_actor[w['task']] = (la, True)
+        elif (w.get('source') == 'lane-state-v1'
+              and isinstance(w.get('waiting_on'), str) and w['waiting_on']
+              and w['waiting_on'] not in ROLES
+              and w['task'] not in task_lane_actor):
+            task_lane_actor[w['task']] = (w['waiting_on'], False)
 
     roles = resolver.caller_roles(actor) if scope == 'own' else frozenset()
 
@@ -2438,16 +2465,27 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         # coordinator no longer sees reviewer- or user-addressed waits here; --role, --all,
         # --metrics and the lanes board keep the broad authority reading (resolver.matches).
         is_coord = resolver.matches(actor, 'coordinator')
-        # kittrial-5bb.664 (Q1, Q11): where the lane carries waiting_on_actor, the lane's own actor decides;
-        # otherwise the exact addressee test, as before.
-        waits_list = [
-            w for w in waits_list
-            if (same_activity_actor(w.get('waiting_on_actor'), actor) if w.get('waiting_on_actor') else (
+        # kittrial-5bb.664 (Q1, Q11, F4): where the task's current lane explicitly names an actor
+        # (waiting_on_actor on a role-word wait, or an explicit actor-id waiting_on on a lane-state-v1
+        # wait), that lane actor decides across all competing episodes of the task; otherwise the exact
+        # addressee test runs as before.
+        def _on_me_match(w):
+            lane_rule = task_lane_actor.get(w['task'])
+            if lane_rule is not None:
+                lane_actor, from_field = lane_rule
+                if not same_activity_actor(lane_actor, actor):
+                    return False
+                if from_field:
+                    return bool(w.get('waiting_on_actor'))
+                return w.get('source') == 'lane-state-v1' and same_activity_actor(w.get('waiting_on'), lane_actor)
+            return (
                 resolver.is_addressee(
                     actor, w['waiting_on'], holder=w['actor'], pending_reviewers=w.get('named_reviewers') or (),
                 )
-                or (w['waiting_on'] and same_activity_actor(w['waiting_on'], actor))))
-        ]
+                or (w['waiting_on'] and same_activity_actor(w['waiting_on'], actor))
+            )
+
+        waits_list = [w for w in waits_list if _on_me_match(w)]
         silent_list = [
             s for s in silent_list
             if is_coord or resolver.caller_owns_lane(actor, s['actor'])
