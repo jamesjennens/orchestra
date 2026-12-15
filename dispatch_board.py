@@ -2366,7 +2366,21 @@ def _argv_is_create_silent(argv):
     return silent
 
 
-def _extract_task_ids_from_bd(argv, stdout_text):
+def _argv_is_create_dry_run(argv):
+    """R15-S1: True when a `bd create` argv enables `--dry-run` under pflag bool rules
+    (`--dry-run` or `--dry-run=<pflag true literal>`, before `--`, last flag wins)."""
+    if not argv or argv[0] != 'create':
+        return False
+    import reserved_comments
+    flags, _operands, _unknown = reserved_comments._bd_scan(list(argv), 'create')
+    dry_run = False
+    for name, value in flags:
+        if name == '--dry-run':
+            dry_run = (reserved_comments._parse_go_bool(value) is True)
+    return dry_run
+
+
+def _extract_task_ids_from_bd(argv, stdout_text, *, allow_multiple_created=False):
     ids = []
     if isinstance(stdout_text, str) and stdout_text.strip()[:1] in ('{', '['):
         try:
@@ -2384,6 +2398,9 @@ def _extract_task_ids_from_bd(argv, stdout_text):
         # exactly one line matches 'Created issue:' (never on update output, and fail closed when
         # multiple lines match such as a forged line embedded in a title), or from single-line
         # --silent output when argv enables --silent under pflag bool spellings before '--'.
+        # R15-S2 (PM ruling (i)): operator repair (`dispatch_reconcile_pending`) passes
+        # `allow_multiple_created=True` so any matching 'Created issue:' line is accepted for
+        # committed-entry ID tying (still gated by task-exists + security-label checks).
         ansi_re = re.compile(r'\x1b\[[0-9;]*m')
         created_re = re.compile(r'^(?:✓\s+)?Created issue:\s+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s|$)')
         clean_lines = [ansi_re.sub('', ln).strip() for ln in stdout_text.splitlines()]
@@ -2392,7 +2409,9 @@ def _extract_task_ids_from_bd(argv, stdout_text):
             m = created_re.match(ln)
             if m:
                 created_matches.append(m.group(1))
-        if len(created_matches) == 1 and '-' in created_matches[0]:
+        if allow_multiple_created and created_matches:
+            ids.extend(cid for cid in created_matches if '-' in cid)
+        elif len(created_matches) == 1 and '-' in created_matches[0]:
             ids.append(created_matches[0])
         elif not created_matches and _argv_is_create_silent(argv):
             non_empty = [ln for ln in clean_lines if ln]

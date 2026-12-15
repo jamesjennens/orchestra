@@ -6144,6 +6144,13 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         canon_parent_p1 = None
         parent_unresolved_p1 = False
         if final and final[0] == 'create':
+            # R15-S1: Refuse any contributor `create` whose `--dry-run` reads true (pflag bool rules)
+            # fail-closed BEFORE any lock, journal reservation, pending key write, or native bd call.
+            if dispatch_board._argv_is_create_dry_run(final):
+                raise dispatch_pairing.PairingRefusal(
+                    'Refusing bd create with --dry-run: --dry-run create is not supported on the contributor interface. Nothing was written.',
+                    status=422, code='invalid_field',
+                )
             # M-1: Fail closed (422) on ambiguous parents or unresolvable --deps before guards/bd show.
             _bd_parent_id(final)
         with held_coordination_lock(path,shared=bd_lock_shared):
