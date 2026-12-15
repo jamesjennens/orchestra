@@ -497,11 +497,26 @@ The web service's `GET /v1/projects/{id}/tasks/{task}/history` gives the same re
 - its `since_my_checkpoint=true` is this `--since-my-checkpoint` (the caller's own newest
   checkpoint as the baseline, under the same `CAP_READ` gate and cursor binding); and
 - `latest_checkpoint=true` answers the newest checkpoint's keys with no entries and takes
-  no other selector.
+  no other selector;
+- `order=oldest|newest` selects direction with `limit` (no `asc`/`desc` aliases; comments-only
+  newest-first reads use `/history?kind=comment&order=newest`);
+- `since=<ISO-8601 with offset>` filters inclusively before `total` and page selection;
+- `whole=true` delivers whole unfragmented entries capped at `MAX_ATTACHMENT_BYTES` (64 KiB UTF-8)
+  per entry and 1 MiB encoded JSON per page, with canonical `body`, `body_bytes`, `body_sha256`,
+  and a compatibility `text` alias removed no earlier than 0.2.0 (opt-in responses echo
+  `history_capabilities` so clients can detect older servers that ignore unknown query keys); and
+- `GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID` fetches one whole entry under
+  the same `CAP_READ`, record-anchor, and reserved-comment gate (pass an `entry_id` from `/history`;
+  `/wait` activity markers are not history entry IDs).
 
 The route assembles each page from canonical pages of at most 20, so its page size may be
 larger than the canonical `--recent` range. Its answer carries `order` and the checkpoint
 keys above; see docs/HTTP_DEPLOYMENT.md ("Reading a task's history, newest first").
+History cursors (`next_cursor`) are **opaque** tokens whose encoding may change between
+releases and that are invalidated by visibility rule-generation changes (an older cursor
+receives `History snapshot unavailable/expired; restart history without a cursor` / HTTP 409,
+and callers must restart without a cursor); default response items, totals, `activity_cursor`,
+and checkpoint fields remain unchanged.
 
 `brief` and each `work` item also carry three additive lifecycle delivery fields
 (kittrial-5bb.107 item 7, rev2 item 6.1). `deployed_delivery` is the delivery a passed
