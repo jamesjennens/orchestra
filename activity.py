@@ -37,6 +37,76 @@ COMMENT_KIND='comment'
 EVENT_KIND='event'
 COVERAGE_SOURCES=['comments','native-state-events']
 IDENTITY_FIELDS=('entry_id','kind','issue_id','timestamp','author','body','event_title')
+HISTORY_ENTRY_ID_MAX=512
+
+def _lone_surrogate(text):
+    """True when ``text`` holds a lone surrogate (U+D800..U+DFFF): valid in stored JSON text, not valid Unicode."""
+    return any('\ud800'<=ch<='\udfff' for ch in text)
+
+def _hashed_history_entry_id(raw,max_len,note=''):
+    """``<prefix>~sha:<sha256 of the exact raw ID><note>``, never longer than ``max_len``."""
+    try:
+        digest=hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    except UnicodeEncodeError:
+        # A lone surrogate is the one text UTF-8 refuses (kittrial-5bb.529 r6, N6): hash its
+        # surrogatepass bytes, which keeps distinct raw values on distinct digests.
+        digest=hashlib.sha256(raw.encode('utf-8','surrogatepass')).hexdigest()
+    sep='~sha:'
+    max_prefix=max(0,max_len-len(sep)-len(digest)-len(note))
+    clean=raw.replace('\x00','').strip()
+    while sep in clean:
+        clean=clean.replace(sep,'~').strip()
+    prefix=clean[:max_prefix].strip()
+    if _lone_surrogate(prefix):
+        # An emitted ID is written in a UTF-8 JSON answer, so it cannot carry one (r6, N6).
+        prefix=''.join(ch for ch in prefix if not '\ud800'<=ch<='\udfff').strip()
+        while sep in prefix:
+            prefix=prefix.replace(sep,'~').strip()
+    return f'{prefix}{sep}{digest}{note}'
+
+def normalize_history_entry_id(raw_value,max_len=HISTORY_ENTRY_ID_MAX):
+    """Map a history entry ID to a bounded, disjoint, immediately addressable ID (kittrial-5bb.529 r5).
+
+    Values pass through verbatim only when non-empty, unchanged by ``.strip()``,
+    ``<= max_len``, NUL-free, free of ``~sha:`` and free of lone surrogates (r6, N6).
+    Every other value hashes the exact raw value into the disjoint
+    ``<prefix>~sha:<sha256>`` range with NULs removed before whitespace stripping
+    so distinct raw IDs never collide and emitted IDs never carry surrounding
+    whitespace. A lone surrogate is hashed over its surrogatepass bytes and is
+    dropped from the prefix, so the result is always encodable as UTF-8.
+    """
+    raw=str(raw_value)
+    if _lone_surrogate(raw):
+        return _hashed_history_entry_id(raw,max_len)
+    if raw and raw==raw.strip() and len(raw)<=max_len and '\x00' not in raw and '~sha:' not in raw:
+        return raw
+    return _hashed_history_entry_id(raw,max_len)
+
+def history_entry_id_variant(raw_value,seq,max_len=HISTORY_ENTRY_ID_MAX):
+    """The seq-bound hashed ID of a stored explicit entry ID (kittrial-5bb.529 r7, c1).
+
+    Every stored explicit ``event['entry_id']`` on the in-process backend is emitted as
+    ``<prefix>~sha:<sha256 of the exact raw ID>~e<seq>``, where ``seq`` is the event's
+    persisted global sequence number (``events_trimmed + idx0``). Placing ``~e<seq>``
+    after the 64-hex digest keeps Form X disjoint from both verbatim IDs (Form V, no
+    ``~sha:``) and plain hashed IDs (Form H, ``<prefix>~sha:<64 hex>``), avoids ``#``
+    in URLs, and guarantees an emitted ID never changes owner across trims or reloads.
+    """
+    return _hashed_history_entry_id(str(raw_value),max_len,'~e%d'%seq)
+
+def history_comment_entry_id(issue_id,comment_id,max_len=HISTORY_ENTRY_ID_MAX):
+    """The ``<issue>-c<comment id>`` entry ID of one comment on default reads, bounded (kittrial-5bb.529 r6, N3).
+
+    Only an ID longer than ``max_len`` moves into the disjoint ``~sha:`` range
+    (:func:`normalize_history_entry_id`). Every shorter ID is returned exactly as
+    spelled, whitespace, NUL and ``~sha:`` included, so default reads keep their
+    released bytes. :func:`build_entries` uses this on default reads (``normalize_ids=False``)
+    and uses :func:`normalize_history_entry_id` on opt-in canonical history reads
+    (``normalize_ids=True``, r7 c2/c3); ``followon.py`` and ``waits.py`` share this
+    function for default-read comment lookups.
+    """
+    raw=f'{issue_id}-c{comment_id}'
+    return normalize_history_entry_id(raw,max_len) if len(raw)>max_len else raw
 
 def parse_moment(value,label='timestamp'):
     """Timezone-aware ISO-8601 text -> aware UTC datetime; naive or malformed text fails clearly."""
@@ -97,11 +167,14 @@ def content_hash(entry):
     payload=json.dumps(entry_identity(entry),ensure_ascii=False,sort_keys=True)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
-def build_entries(rows,since=None,seen=None):
+def build_entries(rows,since=None,seen=None,normalize_ids=False):
     """Entries at or after `since` (inclusive), ordered by entry time, issue ID then entry ID.
 
     Comments and native state events are ordered together. With `seen` (stable entry identity ->
     content hash) unchanged identities are suppressed and changed content is returned as a revision.
+    When `normalize_ids` is True (opt-in canonical history reads and `/history/entry`,
+    kittrial-5bb.529 r7 c2/c3), every entry ID is normalized through
+    :func:`normalize_history_entry_id`; otherwise default N3 rules apply.
     """
     titles={}
     for row in rows:
@@ -111,12 +184,15 @@ def build_entries(rows,since=None,seen=None):
         issue_id=str(row.get('id'))
         if is_event(row):
             entry=event_entry(row,issue_id,titles)
+            if normalize_ids:
+                entry['entry_id']=normalize_history_entry_id(entry['entry_id'],HISTORY_ENTRY_ID_MAX)
             found.append((parse_moment(entry['timestamp'],f'{issue_id} created_at'),entry['issue_id'],comment_order(issue_id),entry))
             # Events can themselves receive later corrections or annotations.
             # Keep those comments under their actual event issue identity.
         for comment in row.get('comments') or []:
             if not isinstance(comment,dict) or comment.get('id') is None:raise ValueError(f'{issue_id}: comment entry without an id')
-            comment_id=str(comment['id']);label=f'{issue_id}-c{comment_id}'
+            comment_id=str(comment['id'])
+            label=normalize_history_entry_id(f'{issue_id}-c{comment_id}',HISTORY_ENTRY_ID_MAX) if normalize_ids else history_comment_entry_id(issue_id,comment_id)
             moment=parse_moment(comment.get('created_at'),f'{label} created_at')
             found.append((moment,issue_id,comment_order(comment_id),{'entry_id':label,'kind':COMMENT_KIND,'issue_id':issue_id,'issue_title':row.get('title') or '','author':comment.get('author') or 'unknown','timestamp':utc_text(moment),'body':comment.get('text') or ''}))
     found.sort(key=lambda item:item[:3])

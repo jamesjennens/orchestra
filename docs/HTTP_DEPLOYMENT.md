@@ -2294,7 +2294,75 @@ previous page did not return, at any page size).
   `recent=N`, or the oldest for `limit=N`) and never skips ahead. The cursor stores a
   compact binding digest and packs the canonical history token without repeating route
   identifiers, staying well under the 512-character `MAX_CURSOR` limit even for the
-  longest valid project and task IDs (kittrial-5bb.368).
+  longest valid project and task IDs (kittrial-5bb.368). History cursors (`next_cursor`)
+  are **opaque** tokens whose encoding may change between releases and that are
+  invalidated by visibility rule-generation changes: an older cursor receives HTTP 409
+  (`History snapshot unavailable/expired; restart history without a cursor`) and the
+  caller must restart the read without a cursor.
+- **Newest first with `limit` (`order=oldest|newest`, kittrial-5bb.529):** `order=newest&limit=N`
+  (or `order=oldest&limit=N`) selects direction while keeping `limit` (1..100). `order` accepts
+  only `oldest` or `newest` (no `asc`/`desc` aliases) and cannot be combined with `recent`.
+  For comments-only newest-first reads (there is no `GET /comments` route), use
+  `GET /v1/projects/{id}/tasks/{task}/history?kind=comment&order=newest&limit=N`.
+- **Inclusive lower time bound (`since=`, kittrial-5bb.529):** `since=<ISO-8601 timestamp with offset>`
+  (such as `2026-02-01T10:00:00Z` or `2026-02-01T12:00:00+02:00`) filters entries inclusively before
+  `total` and page selection, reusing the canonical timezone normalization and tie-break.
+- **Whole unfragmented entries (`whole=true`, kittrial-5bb.529):** returns whole logical entries
+  (no chunks; `continued: false`) bounded at `MAX_ATTACHMENT_BYTES` (64 KiB UTF-8) per entry and
+  1 MiB of encoded JSON per page, with a continuation cursor at the next whole entry or HTTP 413
+  (`payload_too_large`, including a skip `next_cursor` in `error.detail` when later entries exist)
+  for an over-limit legacy entry. Each whole item carries canonical `body`, `body_bytes` (UTF-8 byte
+  length), `body_total_chars`, and lowercase `body_sha256` over the exact returned UTF-8 bytes.
+  `text` is carried alongside `body` as a compatibility alias on `whole=true` `/history` items and
+  on `/history/entry`, and is removed no earlier than 0.2.0.
+  Default `/history` responses remain byte-identical in items, totals, `activity_cursor`,
+  and checkpoint fields (only the opaque `next_cursor` value in a paginated default
+  response may change between releases or across rule-generation changes); `/brief`,
+  `/wait`, `GET /tasks/{id}`, and `POST /comments` payloads remain unchanged.
+- **Fetch one entry by id (`GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID`,
+  kittrial-5bb.529):** returns one whole entry using the exact `entry_id` exposed by `/history`,
+  sharing `/history`'s authorization gate (`CAP_READ`), record-anchor refusal, reserved-comment
+  exclusion, and canonical snapshot (404 when absent or hidden, 413 if over `MAX_ATTACHMENT_BYTES`).
+  Note: `/wait` activity markers (`wait_newer_activity_marker`, `newer_activity_marker`) are opaque
+  change-detection tokens, **not** history entry IDs (their prefixes are not guaranteed to match
+  `/history` IDs after an in-process event trim); always pass an `entry_id` from `/history` to
+  `/history/entry`.
+- **In-memory backend (`--backend inprocess`) default vs opt-in differences:** default `/history`
+  (without `order`, `since`, or `whole`) keeps the released raw-event shape (`detail`, `action`,
+  `time`, no `entry_id`, `next_cursor: null` with `truncated: true` past page 1). Opt-in reads
+  (`order=`, `since=`, or `whole=`, including explicit `whole=false`) apply logical visibility,
+  normalize order/filtering and support signed snapshot-bound `next_cursor` pagination;
+  `whole=true` and `/history/entry` return canonicalized entries with `entry_id`, `body`, `text`,
+  `body_bytes`, and `body_sha256`.
+- **Entry IDs on opt-in reads and `/history/entry` (kittrial-5bb.529 r7):**
+  - On the **in-memory backend (`--backend inprocess`)**, every `entry_id` an opt-in `/history`
+    read emits names exactly one entry of the task and never changes owner across a 5000-event trim
+    or store reload. Every stored explicit `event['entry_id']` is emitted as
+    `<prefix>~sha:<sha256 of the exact raw ID>~e<seq>` (where `<seq>` is the event's persisted global
+    sequence number `events_trimmed + idx0`); derived `<task>-c<cid>` and `<task>-e<seq>` IDs stay
+    verbatim when non-empty, strip-stable, `<= 512` chars, NUL-free, `~sha:`-free, and valid UTF-8,
+    and otherwise take `<prefix>~sha:<sha256>`. Comment events that carry no text are paired with
+    their comments in the order both were written **before any trim**, so a comment does not leave an
+    opt-in read because another comment shares its second; only the event of a reserved comment is
+    left out.
+  - On the **canonical backend**, default `/history`, `/brief`, and `/wait` keep N3 short-ID
+    compatibility (bounding only comment IDs longer than 512 characters), while opt-in reads using
+    `order=`, `since=`, or `whole=true` and `/history/entry` normalize every entry ID into the
+    disjoint `<prefix>~sha:<sha256>` range when padded, holding NUL, holding `~sha:`, holding a lone
+    surrogate (short or overlong), or longer than 512 characters. Known limit (follow-up): explicit
+    `whole=false` alone (with no `order` or `since`) stays on the default endpoint path so no new
+    protocol flag is added; its listed canonical IDs keep the N3 default spelling and `/history/entry`
+    fails closed (`404`/`400`) on odd spellings rather than returning a different entry.
+  - On **both backends**, `/history/entry` matches `entry_id` without stripping whitespace (blank or
+    NUL input answers `400`; a trailing-space spelling such as `<task>-c7 ` answers `404`, never
+    comment `7`). Pass an `entry_id` to `/history/entry` exactly as `/history` listed it.
+- **Old-server detection (kittrial-5bb.529):** unknown query keys on `/history` remain ignored for
+  compatibility with released clients. When any new selector (`order`, `since`, or `whole`) is
+  passed, a supporting server includes `history_capabilities: ["order", "since", "whole", "entry"]`
+  plus echoed mode fields (`order`, `since`/`since_inclusive`, `whole`) in the JSON response;
+  `http_client.Client.history` refuses an unconfirmed 200 from an older server. Against an older
+  canonical endpoint that does not recognize the new history flags, the HTTP service answers 501
+  (`not_implemented`).
 - **Every answer** says `order` (`oldest-first` or `newest-first`; `null` for the
   `latest_checkpoint=true` read, which has no entries) and `truncated`.
   `truncated` is true, with one sentence in `truncated_note`, when entries exist that the
