@@ -330,6 +330,43 @@ class SourceLineTests(unittest.TestCase):
                 rooms.guest_interview_source_line(bad)
 
 
+class EndpointShapeTests(unittest.TestCase):
+    """S2's pointer and older-kit validator tests, on the seams."""
+
+    def test_requirement_http_checked_body_accepts_the_interview_pointer(self):
+        import requirement_http
+        body = {'expected_revision': 1, 'expected_sha256': 'a' * 64,
+                'pointer': 'orchestra:interview/iv-0123456789ab#7'}
+        self.assertEqual(body['pointer'], requirement_http.checked_body(body, 'accept')['pointer'])
+        self.assertEqual('orchestra:room/r-0123456789ab#7', requirement_http.checked_body(
+            dict(body, pointer='orchestra:room/r-0123456789ab#7'), 'accept')['pointer'])
+        for bad in ('orchestra:interview/bad#7', 'orchestra:interview/iv-0123456789ab#0'):
+            with self.assertRaises(ValueError):
+                requirement_http.checked_body(dict(body, pointer=bad), 'accept')
+
+    def test_the_room_pointer_check_is_unchanged(self):
+        self.assertEqual('orchestra:room/r-0123456789ab#12', rooms.check_evidence('orchestra:room/r-0123456789ab#12'))
+        with self.assertRaises(Refusal):
+            rooms.check_evidence('orchestra:interview/iv-0123456789ab#4')
+        self.assertEqual('orchestra:interview/iv-0123456789ab#4',
+                         rooms.check_evidence('orchestra:interview/iv-0123456789ab#4', rooms.INTERVIEW_EVIDENCE))
+
+    def test_older_kit_validators_take_the_requirement_and_proposal_shapes(self):
+        import proposal_records
+        import requirement_records
+        evidence = rooms.interview_evidence('iv-0123456789ab', 4)
+        source = rooms.guest_interview_source_line(evidence)
+        requirement_records.validate_payload({
+            'schema_version': 1, 'operation_id': 'op-iv-compat-1', 'operation': 'draft', 'kind': 'requirement',
+            'key': 'REQ-IV1', 'title': DRAFTS[0]['title'],
+            'description': source + '\n\n' + DRAFTS[0]['text'] + '\n\n' + evidence,
+            'acceptance_state': 'draft', 'parent': 'epic-1'})
+        proposal_records.validate_payload({
+            'schema_version': 1, 'operation': 'submit', 'submitter': 'account:usr_00000000000000c0',
+            'target': {'kind': 'requirement-new'}, 'text': source + '\n\n' + DRAFTS[0]['text'],
+            'rationale': DRAFTS[0]['title'], 'evidence': [evidence], 'operation_id': 'op-prop-1'})
+
+
 class InterviewItemsBackend(ItemsBackend):
     """The rooms test's canonical-record stub, keeping the interview harness's folder and switch."""
 
@@ -514,6 +551,17 @@ class DecisionRouteTests(ItemsHttp, GuestCase):
         self.assertEqual(before, self.lines(made))
         status, answer = self.decide(made, self.req, 'reject', {'reason': 'No.'}, key='service-reject-x')
         self.assertEqual(422, status, answer)
+
+    def test_a_demoted_inviter_still_reads_but_decides_nothing(self):
+        made = self.finished()
+        self.demote('cora')
+        self.assertEqual(200, self.call('GET', self.path(made, '/items'), token=self.cora)[0])
+        before = self.lines(made)
+        for sequence, event, body in ((self.req, 'reject', {'reason': 'No.'}), (self.que, 'answer', {'text': 'Me.'}),
+                                      (self.req, 'amend', {'title': 'T', 'text': 'Text.'})):
+            status, answer = self.decide(made, sequence, event, body)
+            self.assertEqual(403, status, (event, answer))
+        self.assertEqual(before, self.lines(made))
 
     def test_a_cancelled_intent_and_a_fresh_acceptance(self):
         made = self.finished()
