@@ -12134,12 +12134,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                                          ctx.params['ivid'], since, limit,
                                          enabled=self._interview_links_enabled())
 
-    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
-    def interviews_post(self, ctx):
-        """A member asks the interview's next question using the member's own authority."""
-        self._interviews_key(ctx)
+    #: The fields each kind of member post takes (kittrial-5bb.673 step 3a): a question and an ack are a
+    #: text; a note maps the brief's points; a summary is a text with its draft items.
+    INTERVIEW_POST_FIELDS = {'question': {'kind', 'text'}, 'ack': {'kind', 'text'},
+                             'note': {'kind', 'points'}, 'summary': {'kind', 'text', 'drafts'}}
+
+    def _interview_writer(self, ctx, kind):
+        """The authority of every member write to an interview's folder (a post, the brief): a person,
+        the switch, ``interviews.invite`` in an open project, a reader of the interview, and no finished
+        link. An interviewer post (any kind but S1's question) also re-checks, in the same
+        ``store.lock`` section as its append, that the interview is open and has a live link (C3).
+        Returns ``authorize(folder)``, called with ``store.lock`` held; it answers the caller's role."""
         pid, iid = ctx.params['pid'], ctx.params['ivid']
-        payload = ctx.payload or {}
 
         def authorize(folder):
             interview_links._person(self.service, ctx.principal)
@@ -12152,14 +12158,27 @@ class ApiHandler(BaseHTTPRequestHandler):
             if any(interview_links.status(self.service, rec) == 'finished'
                    for rec in interview_links._of_interview(interview_links.links(self.service), pid, iid)):
                 raise conflict(interview_links.FINISHED_LINK)
+            if kind not in ('question', 'brief'):
+                interview_links.check_post_target(self.service, pid, interview)
             return role
+        return authorize
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
+    def interviews_post(self, ctx):
+        """A member posts the interview's next line by hand, under the member's own authority: a
+        question, or the interviewer's ack, note or summary (design 2.2-2.5; Q2 of kittrial-5bb.673)."""
+        self._interviews_key(ctx)
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+        payload = ctx.payload or {}
 
         def post():
             interview_links._person(self.service, ctx.principal)
             interview_links.require_enabled(self._interview_links_enabled())
-            refuse_unknown_fields(payload, {'kind', 'text'}, 'An interview question')
-            if payload.get('kind') != 'question':
-                raise invalid('A hand-run interview post must be a question.')
+            kind = payload.get('kind')
+            if kind not in self.INTERVIEW_POST_FIELDS:
+                raise invalid('A hand-run interview post is a question, an ack, a note or a summary.')
+            refuse_unknown_fields(payload, self.INTERVIEW_POST_FIELDS[kind], 'An interview %s' % kind)
+            authorize = self._interview_writer(ctx, kind)
             folder = self._interviews_project(ctx)
             with self.service.store.lock:
                 authorize(folder)
@@ -12167,9 +12186,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                 with self.service.store.lock:
                     role = authorize(folder)
                     actor = self._rooms_actor(ctx, role)
+                    key = ctx.idempotency_key
                     try:
-                        line = interview_store.post_question(folder, iid, payload.get('text'),
-                                                             ctx.idempotency_key, actor)
+                        if kind == 'question':
+                            line = interview_store.post_question(folder, iid, payload.get('text'), key, actor)
+                        elif kind == 'ack':
+                            line = interview_store.post_ack(folder, iid, payload.get('text'), key, actor)
+                        elif kind == 'note':
+                            line = interview_store.post_note(folder, iid, payload.get('points'), key, actor)
+                        else:
+                            line = interview_store.post_summary(folder, iid, payload.get('text'),
+                                                                payload.get('drafts', []), key, actor)
                     except interview_store.Refusal as error:
                         raise interview_links._refused(error) from None
             result = {'line': line}
@@ -12184,6 +12211,46 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'interviews.post', pid, post, capability=CAP_INTERVIEWS_INVITE,
                             serialize=False, status=201, replay_status=200, replay_check=replay,
                             reason='interview=' + iid[:40])
+
+    #: Shown beside the brief editor (design 2.2).
+    BRIEF_EDITOR_WARNING = ('The person you invite may see this. The assistant uses it to ask questions '
+                            'and can be asked about it.')
+
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/brief')
+    def interviews_brief(self, ctx):
+        """Set the interview's brief and its checklist of points (design 2.2), as a post is made:
+        ``interviews.invite``, a reader, an open interview with no finished link."""
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+        payload = ctx.payload or {}
+
+        def write():
+            interview_links._person(self.service, ctx.principal)
+            interview_links.require_enabled(self._interview_links_enabled())
+            refuse_unknown_fields(payload, {'brief', 'points'}, 'An interview brief')
+            if 'brief' not in payload or 'points' not in payload:
+                raise invalid('Send the brief and its points.')
+            authorize = self._interview_writer(ctx, 'brief')
+            folder = self._interviews_project(ctx)
+            with self.service.store.lock:
+                authorize(folder)
+            with interview_links.interview_lock(folder, iid):
+                with self.service.store.lock:
+                    authorize(folder)
+                    try:
+                        record = interview_store.set_brief(folder, iid, payload['brief'], payload['points'])
+                    except interview_store.Refusal as error:
+                        raise interview_links._refused(error) from None
+            result = {'brief': record['brief'], 'points': record['points'], 'warning': self.BRIEF_EDITOR_WARNING}
+            return result, result
+
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
+
+        return self._mutate(ctx, 'interviews.brief', pid, write, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, replay_check=replay, reason='interview=' + iid[:40])
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/revoke')
     def interviews_revoke(self, ctx):

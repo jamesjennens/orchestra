@@ -364,6 +364,8 @@ CLOSED = ('This interview is closed for good: its link was used by someone else.
 ENDED = 'This link is %s already; there is nothing to do.'
 NOT_BOUND = 'This link has not been used yet: there is nobody to confirm.'
 FINISHED_LINK = 'A finished interview takes no new link. Start a new interview instead.'
+NO_LIVE_LINK = ('This interview has no live link: its link was revoked, or expired before it was used. '
+                'Re-issue the link to go on.')
 HAS_A_LINK = 'This interview has a live link already: name it in link_id to re-issue it, or revoke it first.'
 NOT_CLOSED = 'Only an interview that was closed for good is started again; this one is %s.'
 TOO_MANY_PENDING = ('Too many pending interview links: at most %d for one person and %d in all; '
@@ -518,6 +520,19 @@ def _check_open_project(project):
     """(Lock held.) No link is made in an archived project; reading and revoking stay open."""
     if project.get('archived'):
         raise conflict(ARCHIVED)
+
+
+def check_post_target(service, project_id, interview):
+    """(``store.lock`` held.) The re-check of an interviewer post (ack, note, summary) in the same
+    critical section as its line append (kittrial-5bb.673 C3): the interview is open and one of its
+    links is live (pending or bound). A revoke, a "Not them" or an expiry that lands after a route's
+    first check is seen here, and nothing is appended. A finished link is refused before this
+    (``FINISHED_LINK``) by the route's own check."""
+    if interview['state'] != 'open':
+        raise conflict(CLOSED % interview['label'])
+    if not any(status(service, record) in ('pending', 'bound')
+               for record in _of_interview(links(service), project_id, interview['id'])):
+        raise conflict(NO_LIVE_LINK)
 
 
 def can_read_interview(service, principal, project_id, interview, links_of_it=()):
@@ -2021,13 +2036,25 @@ def session_lines(lines, link_id):
     return lines[start:]
 
 
+#: What of an interviewer line the guest sees: a note never (design 2.3), and a summary as its
+#: text only, never its draft items (I4).
+GUEST_HIDDEN_KINDS = ('note',)
+GUEST_HIDDEN_FIELDS = ('drafts', 'drafts_digest')
+
+
+def guest_messages(lines, link_id):
+    """``session_lines`` as the guest may see them: no note, and no summary's draft items."""
+    return [{field: value for field, value in line.items() if field not in GUEST_HIDDEN_FIELDS}
+            for line in session_lines(lines, link_id) if line['kind'] not in GUEST_HIDDEN_KINDS]
+
+
 def _me(record, interview, lines):
     """``GET me``'s answer (1.5): the intro, the label, whether the interview is paused, the open
-    question, this session's lines and the session's CSRF value. The progress line and the summary
-    to confirm come with the brief (slice 2): None until then."""
+    question, this session's lines (``guest_messages``) and the session's CSRF value. The progress
+    line and the summary to confirm come with the guest's confirm (step 3c): None until then."""
     return {'link': record['id'], 'state': 'bound', 'csrf': record['bound_csrf'], 'label': record['label'],
             'intro': interview['intro'], 'paused': _paused(lines), 'progress': None,
-            'open_question': interview_store.open_question(lines), 'messages': session_lines(lines, record['id']),
+            'open_question': interview_store.open_question(lines), 'messages': guest_messages(lines, record['id']),
             'summary': None}
 
 

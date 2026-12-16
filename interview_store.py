@@ -32,8 +32,8 @@ from pathlib import Path
 import record_json
 from admin import read_regular_text
 from http_auth import now_iso as epoch_iso
-from rooms import (OPERATION_ID, Refusal, _atomic_json, _atomic_write, _parse_lines, _plain_text,
-                   _quarantine, _refuse_symlink, _timestamp, now_iso)
+from rooms import (ITEM_KINDS, OPERATION_ID, Refusal, _atomic_json, _atomic_write, _parse_lines, _plain_text,
+                   _quarantine, _refuse_symlink, _timestamp, check_item_kind, check_title, now_iso)
 
 FOLDER = '.interviews'
 INDEX = 'index.json'
@@ -62,13 +62,34 @@ TEMP_NAME = re.compile(r'.+\.tmp\Z')
 MEMBER_ROLES = ('viewer', 'contributor', 'coordinator', 'owner', 'superuser')
 ROLES = MEMBER_ROLES + ('guest', 'service')
 AUTHOR_FIELDS = {'id', 'name', 'role'}
-#: The line kinds of slice 1. Slice 2 adds the interviewer's ack, note and summary.
+#: The line kinds. Slice 1: the member's question and the guest's answer, skip and pause. Slice 2
+#: (kittrial-5bb.673 step 3a) adds the interviewer's ack, note and summary, posted by a member by
+#: hand as the question is (design 2.2-2.5).
+MEMBER_KINDS = ('question', 'ack', 'note', 'summary')
 GUEST_KINDS = ('answer', 'skip', 'pause')
-LINE_KINDS = ('question',) + GUEST_KINDS
+LINE_KINDS = MEMBER_KINDS + GUEST_KINDS
 LINE_FIELDS = {'schema_version', 'sequence', 'operation_id', 'kind', 'author', 'created_at', 'text'}
 #: A guest's line names the link it came in by.
 GUEST_LINE_FIELDS = LINE_FIELDS | {'link_id'}
+#: A note maps brief points to ``{status, note}`` and has no text (design 2.3).
+NOTE_LINE_FIELDS = (LINE_FIELDS - {'text'}) | {'points'}
+#: A summary carries its revision number, its draft items and their digest (design 2.5).
+SUMMARY_LINE_FIELDS = LINE_FIELDS | {'revision', 'drafts', 'drafts_digest'}
+DRAFT_FIELDS = {'kind', 'title', 'text', 'point'}
+NOTE_STATUSES = ('open', 'covered', 'not applicable')
+SHA256_HEX = re.compile(r'[0-9a-f]{64}\Z')
+#: A stored line's own shape bound: today's settings are not a stored line's bounds (see
+#: ``_validate_line``); the writers below hold the design's limits.
+STORED_TEXT_MAX = 100000
 QUESTION_MAX = 600
+#: The interviewer's posts (design table "The interviewer's posts", [should (6)]).
+ACK_MAX = 200
+NOTE_LINE_MAX = 300
+SUMMARY_MAX = 4000
+SUMMARIES_MAX = 4
+DRAFTS_MAX = 20
+DRAFT_TEXT_MAX = 600
+POINT_MAX = 200
 ANSWER_MAX = 4000
 INTRO_MAX = 600
 BRIEF_MAX = 4000
@@ -261,7 +282,7 @@ def _validate_author(value, kind, link_id=None):
         if not isinstance(value[field], str) or not value[field].strip() or len(value[field]) > 200:
             raise ValueError('Invalid interview line author')
     role = value['role']
-    if kind == 'question':
+    if kind in MEMBER_KINDS:
         if role not in MEMBER_ROLES:
             raise ValueError('Invalid interview line author role')
     elif kind in GUEST_KINDS:
@@ -276,8 +297,12 @@ def _validate_line(line, expected=None):
     if not isinstance(line, dict):
         raise ValueError('Invalid interview line')
     kind = line.get('kind')
-    if kind == 'question':
+    if kind in ('question', 'ack'):
         required = LINE_FIELDS
+    elif kind == 'note':
+        required = NOTE_LINE_FIELDS
+    elif kind == 'summary':
+        required = SUMMARY_LINE_FIELDS
     elif kind in GUEST_KINDS:
         required = GUEST_LINE_FIELDS
     else:
@@ -299,16 +324,58 @@ def _validate_line(line, expected=None):
         if not isinstance(link_id, str) or not LINK_ID.fullmatch(link_id):
             raise ValueError('Invalid interview line link id')
     _validate_author(line['author'], kind, link_id)
+    if kind == 'note':
+        _validate_note_points(line['points'])
+        return line
     text = line['text']
     # Today's settings are not a stored line's bounds: only its shape is checked here.
-    if not isinstance(text, str) or len(text) > 100000:
+    if not isinstance(text, str) or len(text) > STORED_TEXT_MAX:
         raise ValueError('Invalid interview line text')
+    if kind == 'summary':
+        _validate_summary(line)
     if kind in ('skip', 'pause'):
         if text != '':
             raise ValueError('Invalid interview line text')
     elif not text.strip():
         raise ValueError('Invalid interview line text')
     return line
+
+
+def _stored_string(value, *, empty=False):
+    return isinstance(value, str) and len(value) <= STORED_TEXT_MAX and (empty or bool(value.strip()))
+
+
+def _validate_note_points(points):
+    if not isinstance(points, dict) or not points or len(points) > POINTS_MAX:
+        raise ValueError('Invalid interview note points')
+    for point, entry in points.items():
+        if not _stored_string(point) or len(point) > BRIEF_MAX:
+            raise ValueError('Invalid interview note point')
+        if (not isinstance(entry, dict) or set(entry) != {'status', 'note'}
+                or entry['status'] not in NOTE_STATUSES or not _stored_string(entry['note'], empty=True)):
+            raise ValueError('Invalid interview note entry')
+
+
+def _validate_summary(line):
+    if type(line['revision']) is not int or line['revision'] < 1:
+        raise ValueError('Invalid interview summary revision')
+    drafts = line['drafts']
+    if not isinstance(drafts, list) or len(drafts) > DRAFTS_MAX:
+        raise ValueError('Invalid interview summary drafts')
+    for draft in drafts:
+        if (not isinstance(draft, dict) or set(draft) != DRAFT_FIELDS or draft['kind'] not in ITEM_KINDS
+                or not all(_stored_string(draft[field]) for field in ('title', 'text', 'point'))):
+            raise ValueError('Invalid interview summary draft')
+    # The digest names the draft set a guest confirms (design 2.5 step 4): a stored summary whose
+    # digest is not that of its own drafts is damaged, not a different confirmation.
+    if not isinstance(line['drafts_digest'], str) or line['drafts_digest'] != drafts_digest(drafts):
+        raise ValueError('Invalid interview summary digest')
+
+
+def drafts_digest(drafts):
+    """The SHA-256 of a summary's draft list in its canonical JSON form (design 1.2, 2.5)."""
+    canonical = json.dumps(drafts, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
 # -- paths ----------------------------------------------------------------------------------------
@@ -745,7 +812,11 @@ def _limits(values):
 
 
 def _append(project, interview_id, line, limits_values):
-    """Append one line: to a segment, then to the two caches (the index and the record)."""
+    """Append one line: to a segment, then to the two caches (the index and the record).
+
+    The line passes the same check a stored line passes on read (``_validate_line``) before any
+    byte is written, so no writer can store a line that its own reader would refuse."""
+    _validate_line(line)
     index = read_index(project)
     entry = _index_entry(index, interview_id)
     encoded = json.dumps(line, ensure_ascii=False, sort_keys=True,
@@ -774,12 +845,13 @@ def _append(project, interview_id, line, limits_values):
     write_interview(project, record)
 
 
-def _replay_or_lines(project, interview_id, operation_id, kind, text, author):
-    """The lines to append to, or the stored line when the key is a retry.
+def _replay_or_lines(project, interview_id, operation_id, kind, content, author):
+    """``(record, lines, None)`` to append to, or ``(record, None, stored)`` when the key is a retry.
 
     The key space is the interview's: a key is one line whoever sent it, so a retry of the same
-    line answers with the stored one (``(None, stored)``) and any other use of the key is
-    refused, as a room's post does. ``(lines, None)`` means: append.
+    line answers with the stored one and any other use of the key is refused, as a room's post
+    does. ``content`` is every field the sender chose (a question's ``text``; a note's ``points``;
+    a summary's ``text`` and ``drafts``), and a retry must match all of them.
     """
     record = read_interview(project, interview_id)
     if record['state'] != 'open':
@@ -787,11 +859,166 @@ def _replay_or_lines(project, interview_id, operation_id, kind, text, author):
     lines = load_lines(project, interview_id)
     existing = _find_operation(lines, operation_id)
     if existing is not None:
-        if existing['kind'] == kind and existing['text'] == text and existing['author']['id'] == author['id']:
-            return None, dict(existing, replayed=True)
+        if (existing['kind'] == kind and existing['author']['id'] == author['id']
+                and all(field in existing and existing[field] == value for field, value in content.items())):
+            return record, None, dict(existing, replayed=True)
         raise Refusal(409, 'operation_reused',
                       'That operation id already wrote a different interview line.')
-    return lines, None
+    return record, lines, None
+
+
+def _next_line(lines, operation_id, kind, author, **fields):
+    line = {'schema_version': SCHEMA_VERSION, 'sequence': (lines[-1]['sequence'] + 1) if lines else 1,
+            'operation_id': operation_id, 'kind': kind, 'author': author, 'created_at': now_iso()}
+    line.update(fields)
+    return line
+
+
+def _check_line_text(value, limit, what, *, empty=False):
+    """A one-line text of a note or a point: at most ``limit`` characters, no line break, and the
+    plain-text and reserved-prefix rules when it is not empty."""
+    if not isinstance(value, str):
+        raise Refusal(422, 'invalid', '%s must be text' % what)
+    if '\n' in value or '\r' in value:
+        raise Refusal(422, 'invalid', '%s must be one line' % what)
+    if empty and not value.strip():
+        if value:
+            raise Refusal(422, 'invalid', '%s must be empty or say something' % what)
+        return value
+    return check_text(value, limit, what)
+
+
+def check_points(points):
+    """The brief's checklist: at most ``POINTS_MAX`` distinct one-line points (design 2.3)."""
+    if not isinstance(points, list):
+        raise Refusal(422, 'invalid', 'The brief points must be a list')
+    if len(points) > POINTS_MAX:
+        raise Refusal(422, 'too_many', 'A brief has at most %d points; this one has %d.' % (POINTS_MAX, len(points)))
+    cleaned = []
+    for point in points:
+        point = _check_line_text(point, POINT_MAX, 'A brief point')
+        if point in cleaned:
+            raise Refusal(422, 'invalid', 'A brief point is listed twice.')
+        cleaned.append(point)
+    return cleaned
+
+
+def set_brief(project, interview_id, brief, points):
+    """The interviewer's brief and its checklist (design 2.2). An open interview only."""
+    if not isinstance(brief, str):
+        raise Refusal(422, 'invalid', 'A brief must be text')
+    if brief:
+        brief = check_text(brief, BRIEF_MAX, 'A brief')
+    points = check_points(points)
+    record = read_interview(project, interview_id)
+    if record['state'] != 'open':
+        raise Refusal(409, 'closed', 'This interview is closed; its brief can be read, not changed.')
+    record['brief'] = brief
+    record['points'] = points
+    _check_record(record, interview_id)
+    write_interview(project, record)
+    return record
+
+
+def _last_answer(lines):
+    """The sequence of the newest guest answer, 0 when there is none."""
+    return next((line['sequence'] for line in reversed(lines) if line['kind'] == 'answer'), 0)
+
+
+def _since(lines, kind, sequence):
+    return any(line['kind'] == kind and line['sequence'] > sequence for line in lines)
+
+
+def post_ack(project, interview_id, text, operation_id, author, limits_values=None):
+    """A short line with no question after a guest's answer: at most one per answer, never after a
+    newer question (design 2.2)."""
+    operation_id = check_client_operation_id(operation_id)
+    text = check_text(text, ACK_MAX, 'An acknowledgement')
+    author = _check_member_author(author)
+    _record, lines, replayed = _replay_or_lines(project, interview_id, operation_id, 'ack', {'text': text}, author)
+    if replayed is not None:
+        return replayed
+    answered = _last_answer(lines)
+    if not answered:
+        raise Refusal(409, 'no_answer', 'An acknowledgement follows a guest answer; there is none yet.')
+    if _since(lines, 'question', answered):
+        raise Refusal(409, 'after_question', 'A question was asked since the last answer: nothing to acknowledge.')
+    if _since(lines, 'ack', answered):
+        raise Refusal(409, 'ack_limit', 'The last answer is acknowledged already: one acknowledgement per answer.')
+    line = _next_line(lines, operation_id, 'ack', author, text=text)
+    _append(project, interview_id, line, _limits(limits_values))
+    return dict(line, replayed=False)
+
+
+def post_note(project, interview_id, points, operation_id, author, limits_values=None):
+    """The interview notes (design 2.3): for points of the brief, ``open``, ``covered`` or ``not
+    applicable`` and a one-line note. At most one after each guest answer; never shown to the guest."""
+    operation_id = check_client_operation_id(operation_id)
+    author = _check_member_author(author)
+    if not isinstance(points, dict) or not points:
+        raise Refusal(422, 'invalid', 'A note maps points of the brief to a status and a note.')
+    record = read_interview(project, interview_id)
+    cleaned = {}
+    for point, entry in points.items():
+        if point not in record['points']:
+            raise Refusal(422, 'invalid', 'A note names a point that is not in the brief.')
+        if not isinstance(entry, dict) or set(entry) != {'status', 'note'}:
+            raise Refusal(422, 'invalid', 'Each point of a note takes exactly a status and a note.')
+        if entry['status'] not in NOTE_STATUSES:
+            raise Refusal(422, 'invalid', 'A point is open, covered or not applicable.')
+        cleaned[point] = {'status': entry['status'],
+                          'note': _check_line_text(entry['note'], NOTE_LINE_MAX, 'A note', empty=True)}
+    _record, lines, replayed = _replay_or_lines(project, interview_id, operation_id, 'note',
+                                                {'points': cleaned}, author)
+    if replayed is not None:
+        return replayed
+    answered = _last_answer(lines)
+    if not answered or _since(lines, 'note', answered):
+        raise Refusal(409, 'note_limit', 'A note follows a guest answer: at most one after each answer.')
+    line = _next_line(lines, operation_id, 'note', author, points=cleaned)
+    _append(project, interview_id, line, _limits(limits_values))
+    return dict(line, replayed=False)
+
+
+def check_drafts(drafts, points):
+    """A summary's draft items, refused whole when one fails (design 2.5 step 5, [should-2 (4)])."""
+    if not isinstance(drafts, list):
+        raise Refusal(422, 'invalid', 'The draft items must be a list')
+    if len(drafts) > DRAFTS_MAX:
+        raise Refusal(422, 'too_many', 'A summary carries at most %d draft items; this one has %d.'
+                      % (DRAFTS_MAX, len(drafts)))
+    cleaned = []
+    for draft in drafts:
+        if not isinstance(draft, dict) or set(draft) != DRAFT_FIELDS:
+            raise Refusal(422, 'invalid', 'A draft item takes exactly a kind, a title, a text and a point.')
+        point = _check_line_text(draft['point'], POINT_MAX, 'A draft item point')
+        if points and point not in points:
+            raise Refusal(422, 'invalid', 'A draft item names a point that is not in the brief.')
+        cleaned.append({'kind': check_item_kind(draft['kind']), 'title': check_title(draft['title']),
+                        'text': check_text(draft['text'], DRAFT_TEXT_MAX, 'A draft item text'), 'point': point})
+    return cleaned
+
+
+def post_summary(project, interview_id, text, drafts, operation_id, author, limits_values=None):
+    """The end summary with its draft items (design 2.5): at most ``SUMMARIES_MAX`` (the first and
+    three revisions). A summary that fails any check is refused whole."""
+    operation_id = check_client_operation_id(operation_id)
+    text = check_text(text, SUMMARY_MAX, 'A summary')
+    author = _check_member_author(author)
+    record = read_interview(project, interview_id)
+    drafts = check_drafts(drafts, record['points'])
+    _record, lines, replayed = _replay_or_lines(project, interview_id, operation_id, 'summary',
+                                                {'text': text, 'drafts': drafts}, author)
+    if replayed is not None:
+        return replayed
+    made = sum(1 for line in lines if line['kind'] == 'summary')
+    if made >= SUMMARIES_MAX:
+        raise Refusal(409, 'summary_limit', 'An interview has at most %d summaries: the first and %d revisions.'
+                      % (SUMMARIES_MAX, SUMMARIES_MAX - 1))
+    line = _next_line(lines, operation_id, 'summary', author, text=text, revision=made + 1, drafts=drafts,
+                      drafts_digest=drafts_digest(drafts))
+    _append(project, interview_id, line, _limits(limits_values))
+    return dict(line, replayed=False)
 
 
 def post_question(project, interview_id, text, operation_id, author, limits_values=None):
@@ -799,7 +1026,7 @@ def post_question(project, interview_id, text, operation_id, author, limits_valu
     operation_id = check_client_operation_id(operation_id)
     text = check_text(text, QUESTION_MAX, 'A question')
     author = _check_member_author(author)
-    lines, replayed = _replay_or_lines(project, interview_id, operation_id, 'question', text, author)
+    _record, lines, replayed = _replay_or_lines(project, interview_id, operation_id, 'question', {'text': text}, author)
     if replayed is not None:
         return replayed
     if open_question(lines) is not None:
@@ -823,7 +1050,7 @@ def guest_post(project, interview_id, kind, text, operation_id, link_id, name, l
         text = check_text(text, ANSWER_MAX, 'An answer')
     elif not isinstance(text, str) or text != '':
         raise Refusal(422, 'invalid', 'A %s carries no text; send an empty text.' % kind)
-    lines, replayed = _replay_or_lines(project, interview_id, operation_id, kind, text, author)
+    _record, lines, replayed = _replay_or_lines(project, interview_id, operation_id, kind, {'text': text}, author)
     if replayed is not None:
         return replayed
     if kind in ('answer', 'skip') and open_question(lines) is None:
