@@ -1121,10 +1121,46 @@ def notices_for(service, principal, folder_of, *, enabled, limit):
         return result[:limit]
 
 
-def read(service, principal, project_id, folder, interview_id, since, limit, *, enabled=True):
-    """One interview: its record, the lines from ``since`` on (at most ``limit``), the open question and
-    the last sequence. Only a reader (:func:`can_read_interview`); anyone else who may read the
-    project gets 403 ``NOT_A_READER``."""
+#: Shown beside the brief editor and with every read of an interview (design 2.2).
+BRIEF_EDITOR_WARNING = ('The person you invite may see this. The assistant uses it to ask questions '
+                        'and can be asked about it.')
+#: What a member reads of a guest's words or of the assistant's drafts is marked as not reviewed
+#: (design 2.5, I4): it is evidence, not a decision. (``correction`` joins it in step 3c.)
+UNREVIEWED_KINDS = ('answer', 'note', 'summary')
+
+
+def member_line(line):
+    """One stored line as a member reads it: an accept intent's nonce never leaves the file (as a
+    room's does not, rooms round 6), and a guest's words and the drafts are marked unreviewed."""
+    view = {field: value for field, value in line.items() if field != 'nonce'}
+    if line['kind'] in UNREVIEWED_KINDS:
+        view['trust'] = 'unreviewed'
+    return view
+
+
+def items_view(interview, lines, matching=()):
+    """The items part of a member's read (design 2.5 step 6): ``items`` is None until the completion
+    marker, ``preparing`` says a guest has confirmed and the items are not all written yet, and
+    ``confirmed_summary`` is the summary the items came from."""
+    marker = interview_store.completion_marker(lines)
+    summary = None
+    if marker is not None:
+        summary = next((line for line in lines if line['kind'] == 'summary'
+                        and line['sequence'] == marker['summary_sequence']), None)
+    finished = any(record['state'] == 'finished' for record in matching)
+    return {'preparing': marker is None and finished,
+            'preparing_message': interview_store.PREPARING_MESSAGE if marker is None and finished else None,
+            'confirmed_summary': None if summary is None else {
+                'sequence': summary['sequence'], 'revision': summary['revision'], 'text': summary['text'],
+                'created_at': summary['created_at'], 'trust': 'unreviewed'},
+            'notice': interview_store.ACCEPT_NOTICE if marker is not None else None,
+            'items': interview_store.items_from_lines(lines)}
+
+
+def reader_lines(service, principal, project_id, folder, interview_id):
+    """The one reader gate of an interview's member reads (the read, its items and its export):
+    ``(records, matching, interview, lines)`` under ``store.lock``. Only a reader
+    (:func:`can_read_interview`); anyone else who may read the project gets 403 ``NOT_A_READER``."""
     _person(service, principal)
     _check_interview(interview_id)
     with service.store.lock:
@@ -1147,19 +1183,33 @@ def read(service, principal, project_id, folder, interview_id, since, limit, *, 
             lines = interview_store.load_lines(folder, interview_id)
         except interview_store.Refusal as error:
             raise _refused(error) from None
+        return records, matching, interview, lines
+
+
+def read(service, principal, project_id, folder, interview_id, since, limit, *, enabled=True):
+    """One interview: its record, the lines from ``since`` on (at most ``limit``, as ``member_line``),
+    the open question and the last sequence; the progress line, the brief warning and the items part
+    (``items_view``). Only a reader (``reader_lines``)."""
+    with service.store.lock:      # one section, as before: ``store.lock`` is reentrant
+        records, matching, interview, lines = reader_lines(service, principal, project_id, folder, interview_id)
         moment = service._expiry_now()
         restarted = (interview['state'] == 'closed'
                      and interview_id in _restarted_interviews(folder))
-        return {
+        answer = {
             'interview': interview_view(service, interview, records, moment),
-            'lines': lines[since:since + limit],
+            'lines': [member_line(line) for line in lines[since:since + limit]],
             'open_question': interview_store.open_question(lines),
             'last_sequence': interview['last_sequence'],
             'enabled': enabled is True,
             'may_invite': _holds_invite(service, principal, project_id),
             'notices': _notices(service, matching[0], enabled, interview, lines, restarted=restarted)
             if matching and matching[0]['inviter'] == principal.user_id else [],
+            'progress': interview_store.progress(interview, lines),
+            'brief_warning': BRIEF_EDITOR_WARNING,
         }
+        answer.update(items_view(interview, lines, [dict(rec, state=status(service, rec, moment))
+                                                    for rec in matching]))
+        return answer
 
 
 def revoke(service, principal, project_id, interview_id, link_id):
@@ -2038,7 +2088,7 @@ def session_lines(lines, link_id):
 
 #: What of an interviewer line the guest sees: a note never (design 2.3), and a summary as its
 #: text only, never its draft items (I4).
-GUEST_HIDDEN_KINDS = ('note',)
+GUEST_HIDDEN_KINDS = ('note',) + interview_store.ITEM_LINE_KINDS
 GUEST_HIDDEN_FIELDS = ('drafts', 'drafts_digest')
 
 

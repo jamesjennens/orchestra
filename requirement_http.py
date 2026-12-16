@@ -383,7 +383,8 @@ def checked_body(body, action):
     if 'pointer' in body:
         pointer = body['pointer']
         if (not isinstance(pointer, str)
-                or not re.fullmatch(r'orchestra:room/r-[0-9a-f]{12}#[0-9]{1,12}\Z', pointer)):
+                or not (re.fullmatch(r'orchestra:room/r-[0-9a-f]{12}#[0-9]{1,12}\Z', pointer)
+                        or re.fullmatch(r'orchestra:interview/iv-[0-9a-f]{12}#[1-9][0-9]{0,11}\Z', pointer))):
             raise ValueError('Invalid room evidence pointer')
     for field, limit in (('title', 200), ('description', DESCRIPTION_MAX)):
         if field in body and (not isinstance(body[field], str) or not body[field].strip()
@@ -813,14 +814,23 @@ def room_decision(root, project_path, project, request, authority_config, runner
         body = record_json.loads(args[0])
     except ValueError:
         raise ValueError('The room decision payload is not valid JSON; nothing was written.') from None
-    allowed = {'schema_version', 'operation', 'room', 'sequence', 'title', 'text',
-               'evidence', 'operation_id'}
+    # kittrial-5bb.673 step 3b: a decision item of a guest interview names its interview, not a room,
+    # and its pointer is the confirmed summary's; it is read from the interview's folder.
+    interview = isinstance(body, dict) and body.get('source') == 'interview'
+    allowed = ({'schema_version', 'operation', 'source', 'interview_id', 'sequence', 'title', 'text',
+                'evidence', 'operation_id'} if interview else
+               {'schema_version', 'operation', 'room', 'sequence', 'title', 'text', 'evidence', 'operation_id'})
     if (not isinstance(body, dict) or set(body) != allowed or body.get('schema_version') != 1
             or body.get('operation') != 'issue'):
         raise ValueError('Unsupported room decision fields; nothing was written.')
     try:
-        rooms.check_room_id(body['room'])
-        rooms.check_evidence(body['evidence'])
+        if interview:
+            import interview_store
+            interview_store.check_interview_id(body['interview_id'])
+            rooms.check_evidence(body['evidence'], rooms.INTERVIEW_EVIDENCE)
+        else:
+            rooms.check_room_id(body['room'])
+            rooms.check_evidence(body['evidence'])
         rooms.check_title(body['title'])
         rooms.check_item_text(body['text'], rooms.limits(root)['max_message_chars'])
     except rooms.Refusal as error:
@@ -843,6 +853,18 @@ def room_decision(root, project_path, project, request, authority_config, runner
         editor = requirement_editor(state, project, descriptor)
         if editor.get('role') not in ('owner', 'coordinator'):
             raise ValueError('Only the project owner or a coordinator can decide a room decision item')
+        if interview:
+            # The interview's item, read as the route reads it: a closed interview with its completion
+            # marker and a confirmed binding (G12), the item undecided and unchanged.
+            try:
+                item = interview_store.read_item_for_decision(project_path, body['interview_id'], body['sequence'])
+            except rooms.Refusal as error:
+                raise ValueError(str(error)) from None
+            if (item['item_kind'] != 'decision' or item['state'] not in ('proposed', 'amended')
+                    or item['title'] != body['title'] or item['text'] != body['text']
+                    or item['evidence'] != body['evidence']):
+                raise ValueError('The interview decision item changed; reload the interview and try again')
+            return editor
         # Review b1 of kittrial-5bb.388: the archived-room refusal is enforced here as well
         # as in the HTTP route, so no caller of this service-only action can create a
         # decision from an item in a room that is already archived.
@@ -865,10 +887,16 @@ def room_decision(root, project_path, project, request, authority_config, runner
 
     def effect():
         authority()
-        description = ('## Decision\n' + body['text'] + '\n\n## Rationale\n'
-                       'Accepted from a project room by the project owner or a coordinator.\n\n'
-                       '## Alternatives Considered\nLeave it as an open item.\n\n'
-                       + body['evidence'] + '\n')
+        if interview:
+            description = (rooms.guest_interview_source_line(body['evidence']) + '\n\n## Decision\n'
+                           + body['text'] + '\n\n## Rationale\n'
+                           'Accepted from a guest interview by the project owner or a coordinator.\n\n'
+                           '## Alternatives Considered\nLeave it as an open item.\n\n' + body['evidence'] + '\n')
+        else:
+            description = ('## Decision\n' + body['text'] + '\n\n## Rationale\n'
+                           'Accepted from a project room by the project owner or a coordinator.\n\n'
+                           '## Alternatives Considered\nLeave it as an open item.\n\n'
+                           + body['evidence'] + '\n')
         identity = content_hash({'room_decision': operation_id})
         decision_id = create_decision(runner, body['title'], description, identity)
         return {'returncode': 0,

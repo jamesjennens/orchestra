@@ -32,6 +32,7 @@ from pathlib import Path
 import record_json
 from admin import read_regular_text
 from http_auth import now_iso as epoch_iso
+import rooms
 from rooms import (ITEM_KINDS, OPERATION_ID, Refusal, _atomic_json, _atomic_write, _parse_lines, _plain_text,
                    _quarantine, _refuse_symlink, _timestamp, check_item_kind, check_title, now_iso)
 
@@ -67,7 +68,13 @@ AUTHOR_FIELDS = {'id', 'name', 'role'}
 #: hand as the question is (design 2.2-2.5).
 MEMBER_KINDS = ('question', 'ack', 'note', 'summary')
 GUEST_KINDS = ('answer', 'skip', 'pause')
-LINE_KINDS = MEMBER_KINDS + GUEST_KINDS
+#: Step 3b: the items a confirmed summary becomes and their completion marker, both the service's
+#: (design 2.5 step 6), and a member's decisions on them, which are a room item's lines (rooms.py)
+#: with an interview's evidence pointer.
+SERVICE_KINDS = ('item', 'items-complete')
+DECISION_KINDS = ('item-event',) + rooms.INTENT_KINDS
+ITEM_LINE_KINDS = SERVICE_KINDS + DECISION_KINDS
+LINE_KINDS = MEMBER_KINDS + GUEST_KINDS + ITEM_LINE_KINDS
 LINE_FIELDS = {'schema_version', 'sequence', 'operation_id', 'kind', 'author', 'created_at', 'text'}
 #: A guest's line names the link it came in by.
 GUEST_LINE_FIELDS = LINE_FIELDS | {'link_id'}
@@ -76,6 +83,19 @@ NOTE_LINE_FIELDS = (LINE_FIELDS - {'text'}) | {'points'}
 #: A summary carries its revision number, its draft items and their digest (design 2.5).
 SUMMARY_LINE_FIELDS = LINE_FIELDS | {'revision', 'drafts', 'drafts_digest'}
 DRAFT_FIELDS = {'kind', 'title', 'text', 'point'}
+#: An item names its interview, the summary it came from and its place among the drafts.
+ITEM_LINE_FIELDS = {'schema_version', 'sequence', 'operation_id', 'kind', 'stable_id', 'item_kind',
+                    'title', 'text', 'point', 'source_summary_sequence', 'evidence', 'provenance',
+                    'author', 'created_at'}
+#: The marker has no author: it is the service's statement that every item of the confirmed
+#: summary is in the file, and items are served only once it is.
+ITEMS_COMPLETE_FIELDS = {'schema_version', 'sequence', 'operation_id', 'kind', 'summary_sequence',
+                         'drafts_digest', 'created_at'}
+#: An accept intent always names what it becomes, its content and its nonce (rooms round 5 and 6).
+ITEM_INTENT_FIELDS = rooms.ITEM_INTENT_FIELDS_RECORD | {'nonce'}
+STABLE_ID = re.compile(r'(iv-[0-9a-f]{12})#([1-9][0-9]{0,11}):([0-9]{1,2})\Z')
+SERVICE_AUTHOR = {'id': 'service', 'name': 'Orchestra service', 'role': 'service'}
+PROVENANCE_MAX = 400
 NOTE_STATUSES = ('open', 'covered', 'not applicable')
 SHA256_HEX = re.compile(r'[0-9a-f]{64}\Z')
 #: A stored line's own shape bound: today's settings are not a stored line's bounds (see
@@ -282,7 +302,7 @@ def _validate_author(value, kind, link_id=None):
         if not isinstance(value[field], str) or not value[field].strip() or len(value[field]) > 200:
             raise ValueError('Invalid interview line author')
     role = value['role']
-    if kind in MEMBER_KINDS:
+    if kind in MEMBER_KINDS or kind in DECISION_KINDS:
         if role not in MEMBER_ROLES:
             raise ValueError('Invalid interview line author role')
     elif kind in GUEST_KINDS:
@@ -305,6 +325,20 @@ def _validate_line(line, expected=None):
         required = SUMMARY_LINE_FIELDS
     elif kind in GUEST_KINDS:
         required = GUEST_LINE_FIELDS
+    elif kind == 'item':
+        required = ITEM_LINE_FIELDS
+    elif kind == 'items-complete':
+        required = ITEMS_COMPLETE_FIELDS
+    elif kind == 'item-event':
+        required = rooms.ITEM_EVENT_FIELDS
+        if line.get('event') == 'amend':
+            required = rooms.ITEM_EVENT_FIELDS_AMEND_PARENT if 'parent' in line else rooms.ITEM_EVENT_FIELDS_AMEND
+    elif kind == 'item-intent':
+        required = ITEM_INTENT_FIELDS | ({'parent'} if 'parent' in line else set())
+    elif kind == 'item-intent-attempt':
+        required = rooms.ITEM_INTENT_ATTEMPT_FIELDS
+    elif kind == 'item-intent-cancel':
+        required = rooms.ITEM_INTENT_CANCEL_FIELDS
     else:
         raise ValueError('Invalid interview line kind')
     if set(line) != required:
@@ -318,6 +352,12 @@ def _validate_line(line, expected=None):
     if not isinstance(line['operation_id'], str) or not OPERATION_ID.fullmatch(line['operation_id']):
         raise ValueError('Invalid interview line operation id')
     _timestamp(line['created_at'], 'interview line time')
+    if kind == 'items-complete':
+        if type(line['summary_sequence']) is not int or line['summary_sequence'] < 1:
+            raise ValueError('Invalid interview completion marker')
+        if not isinstance(line['drafts_digest'], str) or not SHA256_HEX.fullmatch(line['drafts_digest']):
+            raise ValueError('Invalid interview completion marker')
+        return line
     link_id = None
     if kind in GUEST_KINDS:
         link_id = line['link_id']
@@ -326,6 +366,9 @@ def _validate_line(line, expected=None):
     _validate_author(line['author'], kind, link_id)
     if kind == 'note':
         _validate_note_points(line['points'])
+        return line
+    if kind in ITEM_LINE_KINDS:
+        _validate_item_line(line)
         return line
     text = line['text']
     # Today's settings are not a stored line's bounds: only its shape is checked here.
@@ -370,6 +413,60 @@ def _validate_summary(line):
     # digest is not that of its own drafts is damaged, not a different confirmation.
     if not isinstance(line['drafts_digest'], str) or line['drafts_digest'] != drafts_digest(drafts):
         raise ValueError('Invalid interview summary digest')
+
+
+def _validate_item_line(line):
+    """The kind's own fields of an item line or a decision line (step 3b): a room item's rules with
+    an interview's evidence pointer, and the room's intent and cancel bounds."""
+    kind = line['kind']
+    if kind == 'item':
+        stable = STABLE_ID.fullmatch(line['stable_id']) if isinstance(line['stable_id'], str) else None
+        evidence = (rooms.INTERVIEW_EVIDENCE.fullmatch(line['evidence'])
+                    if isinstance(line['evidence'], str) else None)
+        if (stable is None or evidence is None or line['item_kind'] not in ITEM_KINDS
+                or type(line['source_summary_sequence']) is not int
+                or str(line['source_summary_sequence']) != stable.group(2)
+                or (evidence.group(1), evidence.group(2)) != (stable.group(1), stable.group(2))):
+            raise ValueError('Invalid interview item')
+        if not all(_stored_string(line[field]) for field in ('title', 'text', 'point', 'provenance')):
+            raise ValueError('Invalid interview item')
+        return
+    if type(line['target_sequence']) is not int or line['target_sequence'] < 1:
+        raise ValueError('Invalid interview %s target' % kind)
+    if kind == 'item-event':
+        if line['event'] not in rooms.ITEM_EVENTS or line['state'] != rooms.ITEM_EVENTS[line['event']]:
+            raise ValueError('Invalid interview item event')
+        if not _stored_string(line['text'], empty=True):
+            raise ValueError('Invalid interview item event text')
+        if line['record'] is not None:
+            if line['event'] != 'accept':
+                raise ValueError('Invalid interview item event record')
+            try:
+                rooms.check_record(line['record'], rooms.INTERVIEW_EVIDENCE)
+            except Refusal:
+                raise ValueError('Invalid interview item event record') from None
+        if line['event'] == 'amend' and not _stored_string(line['title']):
+            raise ValueError('Invalid interview item event title')
+        if 'parent' in line and (not isinstance(line['parent'], str) or not OPERATION_ID.fullmatch(line['parent'])):
+            raise ValueError('Invalid interview item event parent')
+        return
+    if not isinstance(line['identity'], str) or not OPERATION_ID.fullmatch(line['identity']):
+        raise ValueError('Invalid interview %s identity' % kind)
+    if kind == 'item-intent':
+        if (line['action'] != 'accept' or line['record_kind'] not in rooms.RECORD_KINDS
+                or not isinstance(line['content'], str) or not rooms.CONTENT_DIGEST.fullmatch(line['content'])
+                or not isinstance(line['nonce'], str) or not rooms.NONCE.fullmatch(line['nonce'])):
+            raise ValueError('Invalid interview item intent')
+        if 'parent' in line and (not isinstance(line['parent'], str) or not OPERATION_ID.fullmatch(line['parent'])):
+            raise ValueError('Invalid interview item intent parent')
+    elif kind == 'item-intent-cancel':
+        if not isinstance(line['reason'], str) or not line['reason'].strip() or len(line['reason']) > 500:
+            raise ValueError('Invalid interview item intent cancel')
+        if (not isinstance(line['records'], list) or len(line['records']) > rooms.MAX_ATTEMPT_AUTHORS * 2
+                or any(not isinstance(value, str) or not value.strip() or len(value) > 200
+                       for value in line['records'])
+                or type(line['record_may_exist']) is not bool):
+            raise ValueError('Invalid interview item intent cancel')
 
 
 def drafts_digest(drafts):
@@ -1060,6 +1157,385 @@ def guest_post(project, interview_id, kind, text, operation_id, link_id, name, l
             'created_at': now_iso() if now is None else epoch_iso(now), 'text': text}
     _append(project, interview_id, line, _limits(limits_values))
     return dict(line, replayed=False)
+
+
+# -- items and decisions (step 3b; design 2.5 step 6, plan section 7) ------------------------------
+#: Design 2.5 and the interview page (verbatim).
+ACCEPT_NOTICE = ("Drafted by an automated assistant from a guest's answers. Read the whole text "
+                 'before accepting: it becomes a project record that agents act on.')
+PREPARING_MESSAGE = 'The confirmed items are being prepared'
+SUMMARY_CHANGED_MESSAGE = 'The summary changed: read it again'
+
+
+def completion_marker(lines):
+    """The ``items-complete`` marker, or None: items are served and decided only once it is there."""
+    return next((line for line in reversed(lines) if line['kind'] == 'items-complete'), None)
+
+
+def latest_summary(lines):
+    return next((line for line in reversed(lines) if line['kind'] == 'summary'), None)
+
+
+def progress(record, lines):
+    """The progress line (design 2.3): "N of M covered", from the newest note; '' with no brief points."""
+    points = record['points']
+    if not points:
+        return ''
+    note = next((line for line in reversed(lines) if line['kind'] == 'note'), None)
+    entries = note['points'] if note else {}
+    covered = sum(1 for point in points
+                  if point in entries and entries[point]['status'] in ('covered', 'not applicable'))
+    return '%d of %d covered' % (covered, len(points))
+
+
+def item_decision_operation(interview_id, sequence, action, content=None):
+    """The deterministic id of one item decision, in the interview's own ``service-`` namespace, so
+    no client key can occupy it (``check_client_operation_id``). As ``rooms.item_decision_operation``."""
+    if content is None:
+        return 'service-item-%s-%d-%s' % (interview_id, sequence, action)
+    return 'service-item-%s-%d-%s-%s' % (interview_id, sequence, content, action)
+
+
+def accept_identity(lines, interview_id, item):
+    """The identity an acceptance of ``item`` uses now: its content and how many intents on it were
+    cancelled, so a cancelled identity is never used again (``rooms.accept_identity``)."""
+    cancelled = sum(1 for line in lines if line['kind'] == 'item-intent-cancel'
+                    and line['target_sequence'] == item['sequence'])
+    content = rooms.item_content_digest(item['title'], item['text'])
+    if cancelled:
+        content = '%s-c%d' % (content, cancelled)
+    return item_decision_operation(interview_id, item['sequence'], 'accept', content=content)
+
+
+def _item_view(line):
+    view = {'sequence': line['sequence'], 'kind': 'item', 'stable_id': line['stable_id'],
+            'item_kind': line['item_kind'], 'title': line['title'], 'text': line['text'],
+            'point': line['point'], 'source_summary_sequence': line['source_summary_sequence'],
+            'evidence': line['evidence'], 'provenance': line['provenance'], 'author': dict(line['author']),
+            'created_at': line['created_at'], 'state': 'proposed', 'parent': None, 'record': None,
+            'history': []}
+    for name in ('accepted', 'rejected', 'amended', 'answered'):
+        view[name + '_by'] = None
+        view[name + '_at'] = None
+    return view
+
+
+def items_from_lines(lines):
+    """The current item views, or None before the completion marker (design 2.5 step 6, I5). An
+    item's decisions follow a room item's rules (``rooms.items_from_lines``), without moderation."""
+    if completion_marker(lines) is None:
+        return None
+    items = {}
+    for line in lines:
+        if line['kind'] == 'item':
+            items[line['sequence']] = _item_view(line)
+        elif line['kind'] == 'item-event':
+            target = items.get(line['target_sequence'])
+            if target is None or target['state'] not in ('proposed', 'amended'):
+                continue
+            event = line['event']
+            target['history'].append(rooms._item_event_view(line))
+            target['state'] = line['state']
+            stamp = {'accept': 'accepted', 'reject': 'rejected', 'amend': 'amended', 'answer': 'answered'}[event]
+            target[stamp + '_by'] = dict(line['author'])
+            target[stamp + '_at'] = line['created_at']
+            if event == 'accept':
+                target['record'] = dict(line['record'])
+            elif event == 'amend':
+                target['title'] = line['title']
+                target['text'] = line['text']
+                if 'parent' in line:
+                    target['parent'] = line['parent']
+            elif event == 'answer':
+                target['text'] = line['text']
+    return [items[key] for key in sorted(items)]
+
+
+def _decisions_open(project, interview_id):
+    """``(record, lines)`` of an interview whose items may be decided: closed by its confirm, with
+    the completion marker written (C4). "Not them" closes an interview with no marker, so nothing
+    in it is ever an item; an interview still open, or one whose items are still being written, is
+    refused ``preparing``."""
+    record = read_interview(project, interview_id)
+    lines = load_lines(project, interview_id)
+    if record['state'] != 'closed' or completion_marker(lines) is None:
+        raise Refusal(409, 'preparing', PREPARING_MESSAGE)
+    return record, lines
+
+
+def _current_item(lines, sequence):
+    if type(sequence) is not int or sequence < 1:
+        raise Refusal(422, 'invalid', 'The item number must be a positive whole number')
+    current = next((item for item in items_from_lines(lines) if item['sequence'] == sequence), None)
+    if current is None:
+        raise Refusal(404, 'not_found', 'No such item in this interview.')
+    return current
+
+
+def read_item(project, interview_id, sequence):
+    """One current item view; 409 ``preparing`` before the marker, 404 for no such item."""
+    lines = load_lines(project, interview_id)
+    if completion_marker(lines) is None:
+        raise Refusal(409, 'preparing', PREPARING_MESSAGE)
+    return _current_item(lines, sequence)
+
+
+def decidable_item(project, interview_id, sequence, event):
+    """The item a decision may act on, read under the caller's locks before any record is written
+    (``rooms.decidable_item``)."""
+    if event not in rooms.ITEM_EVENTS:
+        raise Refusal(422, 'invalid', 'Unknown item decision')
+    _record, lines = _decisions_open(project, interview_id)
+    current = _current_item(lines, sequence)
+    if current['state'] not in ('proposed', 'amended'):
+        raise Refusal(409, 'final', 'That item is already decided.')
+    if event == 'accept' and current['item_kind'] == 'question':
+        raise Refusal(400, 'invalid', 'A question is answered, not accepted.')
+    if event == 'answer' and current['item_kind'] != 'question':
+        raise Refusal(400, 'invalid', 'Only a question is answered.')
+    return current
+
+
+def read_item_for_decision(project, interview_id, sequence):
+    """The item the endpoint's ``room-decision`` action decides (design 1.8 [S8]): a decision item of
+    an interview whose binding a member confirmed (G12), still undecided."""
+    record, lines = _decisions_open(project, interview_id)
+    if not record['binding_confirmed_at']:
+        raise Refusal(409, 'binding_unconfirmed', BINDING_UNCONFIRMED)
+    return _current_item(lines, sequence)
+
+
+BINDING_UNCONFIRMED = ('Confirm that the right person used this interview link before accepting or '
+                       'answering items.')
+
+
+def add_items(project, interview_id, summary_sequence, provenance, limits_values=None):
+    """Write the items of a confirmed summary, then the completion marker (design 2.5 step 6).
+
+    Idempotent by stable id (``<interview>#<summary>:<index>``): a retry after a crash writes only
+    the items that are missing, then the marker, and a call after the marker answers it. The summary
+    must be the newest one (409 ``summary_changed``); a marker for another summary is 409 ``final``.
+    The caller (the guest's confirm, or the next member read, step 3c) holds interview_lock and then
+    store.lock and has checked the link."""
+    limits = _limits(limits_values)
+    provenance = _check_line_text(provenance, PROVENANCE_MAX, 'A provenance line')
+    read_interview(project, interview_id)
+    lines = load_lines(project, interview_id)
+    summary = latest_summary(lines)
+    if summary is None or summary['sequence'] != summary_sequence:
+        raise Refusal(409, 'summary_changed', SUMMARY_CHANGED_MESSAGE)
+    marker = completion_marker(lines)
+    if marker is not None:
+        if marker['summary_sequence'] != summary_sequence:
+            raise Refusal(409, 'final', 'The items of another summary are written already.')
+        return {'items': items_from_lines(lines), 'marker': marker, 'replayed': True}
+    evidence = rooms.interview_evidence(interview_id, summary_sequence)
+    written = {line['stable_id'] for line in lines if line['kind'] == 'item'}
+    for index, draft in enumerate(summary['drafts']):
+        stable_id = '%s#%d:%d' % (interview_id, summary_sequence, index)
+        if stable_id in written:
+            continue
+        line = _next_line(lines, 'service-interview-item-%s-%d-%d' % (interview_id, summary_sequence, index),
+                          'item', dict(SERVICE_AUTHOR), stable_id=stable_id, item_kind=draft['kind'],
+                          title=draft['title'], text=draft['text'], point=draft['point'],
+                          source_summary_sequence=summary_sequence, evidence=evidence, provenance=provenance)
+        _append(project, interview_id, line, limits)
+        lines.append(line)
+    marker = {'schema_version': SCHEMA_VERSION, 'sequence': lines[-1]['sequence'] + 1,
+              'operation_id': 'service-interview-complete-%s-%d' % (interview_id, summary_sequence),
+              'kind': 'items-complete', 'summary_sequence': summary_sequence,
+              'drafts_digest': summary['drafts_digest'], 'created_at': now_iso()}
+    _append(project, interview_id, marker, limits)
+    lines.append(marker)
+    return {'items': items_from_lines(lines), 'marker': marker, 'replayed': False}
+
+
+def intend_accept(project, interview_id, sequence, identity, author, record_kind, content, parent=None,
+                  limits_values=None):
+    """Write the accept intent before the tracker record (``rooms.intend_accept``, rounds 5-6): the
+    identity, what it becomes, its content digest, the parent job and a nonce no read serves."""
+    identity = check_operation_id(identity)
+    author = _check_member_author(author)
+    if record_kind not in rooms.RECORD_KINDS:
+        raise Refusal(422, 'invalid', 'Unknown record kind')
+    if not isinstance(content, str) or not rooms.CONTENT_DIGEST.fullmatch(content):
+        raise Refusal(422, 'invalid', 'The intent needs the content digest it binds')
+    if parent is not None and (not isinstance(parent, str) or not OPERATION_ID.fullmatch(parent)):
+        raise Refusal(422, 'invalid', 'Invalid parent job id')
+    _record, lines = _decisions_open(project, interview_id)
+    if identity in rooms._cancelled_identities(lines):
+        raise Refusal(409, 'cancelled', 'That acceptance was cancelled; reload the item and decide it afresh.')
+    pending = rooms.pending_accept_intent(lines, sequence)
+    if pending is not None:
+        if pending['identity'] == identity:
+            return dict(pending, replayed=True)
+        raise Refusal(409, 'accepting', 'That item is being accepted; retry that acceptance.')
+    current = _current_item(lines, sequence)
+    if current['state'] not in ('proposed', 'amended'):
+        raise Refusal(409, 'final', 'That item is already decided.')
+    fields = {'target_sequence': sequence, 'action': 'accept', 'identity': identity,
+              'record_kind': record_kind, 'content': content, 'nonce': secrets.token_hex(8)}
+    if parent is not None:
+        fields['parent'] = parent
+    line = _next_line(lines, 'service-intent-' + identity, 'item-intent', author, **fields)
+    _append(project, interview_id, line, _limits(limits_values))
+    return dict(line, replayed=False)
+
+
+def record_attempt(project, interview_id, sequence, identity, author, limits_values=None):
+    """Log one further person's attempt on a pending intent before their tracker write; answers
+    everyone who tried before them (``rooms.record_attempt``)."""
+    author = _check_member_author(author)
+    _record, lines = _decisions_open(project, interview_id)
+    pending = rooms.pending_accept_intent(lines, sequence)
+    if pending is None or pending['identity'] != identity:
+        raise Refusal(409, 'accepting', 'That acceptance is no longer pending; reload the item.')
+    authors = rooms.intent_authors(lines, identity)
+    earlier = [dict(entry) for entry in authors if entry['id'] != author['id']]
+    if any(entry['id'] == author['id'] for entry in authors):
+        return earlier
+    if len(authors) >= rooms.MAX_ATTEMPT_AUTHORS:
+        raise Refusal(409, 'accepting', 'Too many people have tried to accept this item; a project owner '
+                      'or coordinator cancels the acceptance first.')
+    digest = hashlib.sha256(('%s\x1f%s' % (identity, author['id'])).encode('utf-8')).hexdigest()[:24]
+    line = _next_line(lines, 'service-intent-attempt-' + digest, 'item-intent-attempt', author,
+                      target_sequence=sequence, identity=identity)
+    _append(project, interview_id, line, _limits(limits_values))
+    return earlier
+
+
+def cancel_intent(project, interview_id, sequence, reason, author, records=(), record_may_exist=True,
+                  limits_values=None):
+    """Cancel the pending accept intent of one item, naming the records its attempts are known to
+    have written and whether one may exist (``rooms.cancel_intent``)."""
+    reason = rooms.check_reason(reason)
+    author = _check_member_author(author)
+    records = sorted(set(records or ()))
+    _record, lines = _decisions_open(project, interview_id)
+    pending = rooms.pending_accept_intent(lines, sequence)
+    if pending is None:
+        raise Refusal(409, 'not_accepting', 'That item has no acceptance in progress.')
+    line = _next_line(lines, 'service-intent-cancel-' + pending['identity'], 'item-intent-cancel', author,
+                      target_sequence=sequence, identity=pending['identity'], reason=reason,
+                      records=records, record_may_exist=bool(record_may_exist))
+    _append(project, interview_id, line, _limits(limits_values))
+    return dict(line, replayed=False)
+
+
+def _decide_item(project, interview_id, sequence, event, operation_id, author, limits_values=None, text='',
+                 title=None, record=None, parent=None):
+    """Append one item-event after checking the item's current state (``rooms._decide_item``)."""
+    operation_id = check_operation_id(operation_id)
+    author = _check_member_author(author)
+    if event not in rooms.ITEM_EVENTS:
+        raise Refusal(422, 'invalid', 'Unknown item decision')
+    _record, lines = _decisions_open(project, interview_id)
+    existing = next((line for line in reversed(lines) if line['kind'] == 'item-event'
+                     and line['operation_id'] == operation_id), None)
+    if existing is not None:
+        if (existing['target_sequence'] == sequence and existing['event'] == event and existing['text'] == text
+                and existing.get('title') == title and existing['record'] == record
+                and existing.get('parent') == parent):
+            return dict(_current_item(lines, sequence), replayed=True)
+        raise Refusal(409, 'operation_reused', 'That operation id already wrote a different interview line.')
+    if event == 'accept' and operation_id in rooms._cancelled_identities(lines):
+        raise Refusal(409, 'cancelled', 'That acceptance was cancelled; reload the item and decide it afresh.')
+    pending = rooms.pending_accept_intent(lines, sequence)
+    if pending is not None and not (event == 'accept' and operation_id == pending['identity']):
+        raise Refusal(409, 'accepting', 'That item is being accepted; retry that acceptance.')
+    current = _current_item(lines, sequence)
+    if current['state'] not in ('proposed', 'amended'):
+        raise Refusal(409, 'final', 'That item is already decided.')
+    if event == 'accept':
+        if current['item_kind'] == 'question':
+            raise Refusal(400, 'invalid', 'A question is answered, not accepted.')
+        if record is None:
+            raise Refusal(422, 'invalid', 'An accepted item needs the record it became.')
+        record = rooms.check_record(record, rooms.INTERVIEW_EVIDENCE)
+        if record['evidence'] != current['evidence']:
+            raise Refusal(422, 'invalid', 'The record pointer does not name this interview summary.')
+        if not isinstance(text, str):
+            raise Refusal(422, 'invalid', 'An acceptance note must be text')
+        if text:
+            text = check_text(text, ANSWER_MAX, 'An acceptance note')
+    elif record is not None:
+        raise Refusal(422, 'invalid', 'Only an acceptance carries a record pointer.')
+    if event == 'answer':
+        if current['item_kind'] != 'question':
+            raise Refusal(400, 'invalid', 'Only a question is answered.')
+        text = check_text(text, ANSWER_MAX, 'An answer')
+    elif event == 'reject':
+        text = rooms.check_reason(text)
+    elif event == 'amend':
+        title = check_title(title)
+        text = check_text(text, DRAFT_TEXT_MAX, 'An amendment')
+        if parent is not None:
+            if current['item_kind'] != 'requirement':
+                raise Refusal(422, 'invalid', 'Only a requirement item names a parent job')
+            if not isinstance(parent, str) or not OPERATION_ID.fullmatch(parent):
+                raise Refusal(422, 'invalid', 'Invalid parent job id')
+        if current['title'] == title and current['text'] == text and (parent is None or parent == current['parent']):
+            return dict(current, replayed=True)
+    if event != 'amend' and parent is not None:
+        raise Refusal(422, 'invalid', 'Only an amendment names a parent job')
+    fields = {'target_sequence': sequence, 'event': event, 'state': rooms.ITEM_EVENTS[event], 'text': text,
+              'record': record}
+    if event == 'amend':
+        fields['title'] = title
+        if parent is not None:
+            fields['parent'] = parent
+    line = _next_line(lines, operation_id, 'item-event', author, **fields)
+    _append(project, interview_id, line, _limits(limits_values))
+    lines.append(line)
+    return dict(_current_item(lines, sequence), replayed=False)
+
+
+def accept_item(project, interview_id, sequence, operation_id, author, record, text='', limits_values=None):
+    return _decide_item(project, interview_id, sequence, 'accept', operation_id, author, limits_values,
+                        text=text, record=record)
+
+
+def reject_item(project, interview_id, sequence, operation_id, author, reason, limits_values=None):
+    return _decide_item(project, interview_id, sequence, 'reject', operation_id, author, limits_values,
+                        text=reason)
+
+
+def amend_item(project, interview_id, sequence, operation_id, author, title, text, parent=None,
+               limits_values=None):
+    return _decide_item(project, interview_id, sequence, 'amend', operation_id, author, limits_values,
+                        text=text, title=title, parent=parent)
+
+
+def answer_item(project, interview_id, sequence, operation_id, author, text, limits_values=None):
+    return _decide_item(project, interview_id, sequence, 'answer', operation_id, author, limits_values,
+                        text=text)
+
+
+def export_jsonl(lines):
+    """The stored lines as JSON Lines (the caller passes them as a member reads them)."""
+    return ''.join(json.dumps(line, ensure_ascii=False, sort_keys=True) + '\n' for line in lines)
+
+
+def export_markdown(record, lines):
+    """The interview as Markdown: the transcript without the decision bookkeeping, then the items."""
+    out = ['# Interview: %s' % record['label'], '', '- Interview ID: %s' % record['id'],
+           '- Project: %s' % record['project'], '- Invited by: %s' % record['inviter_name'],
+           '- Progress: %s' % (progress(record, lines) or 'n/a'), '', '## Transcript', '']
+    for line in lines:
+        if line['kind'] in ITEM_LINE_KINDS:
+            continue
+        if line['kind'] == 'note':
+            out.append('- #%d [note]: %s' % (line['sequence'], json.dumps(line['points'], ensure_ascii=False,
+                                                                          sort_keys=True)))
+        else:
+            out.append('- #%d [%s] %s: %s' % (line['sequence'], line['kind'], line['author']['name'], line['text']))
+    items = items_from_lines(lines)
+    if items:
+        out.extend(['', '## Items', '', ACCEPT_NOTICE, ''])
+        for item in items:
+            out.extend(['### #%d (%s, %s): %s' % (item['sequence'], item['item_kind'], item['state'], item['title']),
+                        '', item['text'], '', 'Provenance: %s · %s' % (item['provenance'], item['evidence']), ''])
+    return '\n'.join(out) + '\n'
 
 
 # -- the guest stamps sidecar ---------------------------------------------------------------------
