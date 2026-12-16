@@ -163,6 +163,29 @@ class ShouldTwoWriterRecordTests(FencedRestoreCase):
         self.assertEqual(record_before, Path(str(self.state_path) + WRITER_SUFFIX).read_bytes())
         self.assertEqual([self.free], self.reload())                  # .607 still suspends the live fenced one
 
+    def test_should2_a_refused_replace_leaves_the_trusted_file_trusted(self):
+        """A service started during the write: the check before the replace refuses, the live file is unchanged,
+        and the pending writer record still trusts it (write_state_bytes keeps the old entry beside the new)."""
+        before = self.state_path.read_bytes()
+        self.assertIsNotNone(self.trusted_now())
+        real = admin.refuse_running_http_service
+        calls = []
+
+        def started_meanwhile(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                return real(*args, **kwargs)
+            raise ValueError('Stop the service first (started during the write)')
+        with patch.object(admin, 'http_service_processes', return_value=[]), \
+                patch.object(admin, 'refuse_running_http_service', side_effect=started_meanwhile):
+            with self.assertRaisesRegex(ValueError, 'started during the write'):
+                admin.interview_link_maintenance(self.tmp, str(self.state_path), 'revoke-unfinished',
+                                                 reason='upgrade after rollback', now=self.clock())
+        self.assertEqual(2, len(calls))
+        self.assertEqual(before, self.state_path.read_bytes())
+        self.assertIsNotNone(self.trusted_now(), 'a refused replace must not leave the old file untrusted')
+        self.assertEqual([], self.reload())
+
     def test_should2_nothing_to_change_writes_nothing(self):
         self.maintain('revoke-unfinished')
         before = (self.state_path.read_bytes(), Path(str(self.state_path) + WRITER_SUFFIX).read_bytes())
