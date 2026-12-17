@@ -32,9 +32,12 @@ let uncertain = false;
 let question = true;
 let nonce = null;
 let count = 0;
+let summary = null;
+const confirmed = [];
 const messages = [];
 const publicStatus = () => ({ link, state: 'bound', csrf, label: 'Morning desk', intro: '<b>Hand over</b>',
-  open_question: question ? { text: 'What should change?' } : null, messages });
+  open_question: question ? { text: 'What should change?' } : null, messages,
+  progress: summary ? '2 of 2 covered' : '0 of 2 covered', summary });
 
 async function transport(method, path, headers, encoded) {
   const body = encoded && JSON.parse(encoded);
@@ -74,6 +77,18 @@ async function transport(method, path, headers, encoded) {
     const line = { kind: 'answer', text: body.text, author: { name: 'Morning desk' }, sequence: count };
     messages.push(line);
     return { status: 200, data: { line, paused: false } };
+  }
+  if (path === endpoint + 'correct') {
+    count += 1;
+    const line = { kind: 'correction', text: body.text, author: { name: 'Morning desk' }, sequence: count };
+    messages.push(line);
+    return { status: 200, data: { line, paused: false, replayed: false } };
+  }
+  if (path === endpoint + 'confirm') {
+    confirmed.push(body);
+    closed = 'interview_closed';
+    return { status: 200, data: { link, state: 'finished', summary_sequence: body.summary_sequence,
+      transcript: 'Interview: Morning desk\n\nSummary: <i>One list</i>\n' } };
   }
   if (path === endpoint + 'forget') {
     closed = 'guest_session_refused';
@@ -138,6 +153,41 @@ if (scenario === 'member-finished-binding') {
   process.exit(0);
 }
 
+if (scenario === 'member-items') {
+  // Step 3c (kittrial-5bb.673): the items part of the member's page, design 2.5 step 6.
+  const { detail } = await import(new URL('./views/interviews.js', appFile));
+  const notice = "Drafted by an automated assistant from a guest's answers. Read the whole text before accepting: it becomes a project record that agents act on.";
+  const markup = '<img src=x onerror=alert(1)>';
+  const long = 'Full text ' + 'A'.repeat(1200) + ' END_MARKER';
+  const actions = [];
+  const source = { enabled: true, may_invite: true, lines: [], last_sequence: 6, preparing: true,
+    preparing_message: 'The confirmed items are being prepared', items: null, notice: null, confirmed_summary: null,
+    interview: { state: 'closed', label: 'Morning desk', intro: 'Hand over',
+      links: [{ id: link, state: 'finished', inviter: 'usr_inviter', binding_confirmed_at: '2026-12-16T10:00:00Z' }] } };
+  const ctx = { me: { id: 'usr_inviter' }, projects: [{ id: 'north' }], href: (value) => '#' + value,
+    api: { interview: async () => source, interviewAction: async (...args) => { actions.push(args); return {}; } } };
+  let memberPage = await detail(ctx, { pid: 'north', iid: 'iv-000000000002' });
+  assert.match(memberPage.textContent, /The confirmed items are being prepared/);
+  Object.assign(source, { preparing: false, preparing_message: null, notice,
+    confirmed_summary: { sequence: 3, text: 'Summary ' + markup },
+    items: [{ sequence: 4, item_kind: 'requirement', title: markup, text: long, state: 'proposed',
+      provenance: 'answered by guest Morning desk, invited by Cora' },
+    { sequence: 5, item_kind: 'question', title: 'Which desk?', text: 'Which desk owns it?', state: 'proposed',
+      provenance: 'answered by guest Morning desk, invited by Cora' }] });
+  memberPage = await detail(ctx, { pid: 'north', iid: 'iv-000000000002' });
+  assert.ok(memberPage.textContent.includes(notice));
+  assert.ok(memberPage.textContent.includes('Summary ' + markup));
+  assert.ok(memberPage.textContent.includes(long));
+  assert.ok(memberPage.textContent.includes(markup));
+  assert.equal(memberPage.querySelector('img'), null);
+  const accept = memberPage.all((node) => node.getAttribute('data-action') === 'item-accept');
+  assert.equal(accept.length, 1);
+  await accept[0].dispatch('click');
+  assert.deepEqual(actions, [['north', 'iv-000000000002', 'items/4/accept', {}]]);
+  assert.equal(memberPage.all((node) => node.getAttribute('data-action') === 'item-answer').length, 1);
+  process.exit(0);
+}
+
 if (scenario === 'unknown') {
   miss = true;
   const root = await boot('#/interview/' + secret);
@@ -182,6 +232,34 @@ if (scenario === 'resume') {
   await send('Third');
   assert.equal(count, 3);
   assert.equal(requests.filter((item) => item.path === '/v1/interview/bind').length, 2);
+} else if (scenario === 'confirm' || scenario === 'correct') {
+  // Step 3c (kittrial-5bb.673): the end summary as text, "Fix something" and "Confirm".
+  await send('The list');
+  summary = { sequence: 7, revision: 1, text: '<i>One list</i>' };
+  root = await boot(sessionHash);
+  assert.match(root.textContent, /2 of 2 covered/);
+  assert.ok(root.textContent.includes('<i>One list</i>'));
+  assert.equal(root.querySelector('i'), null);
+  if (scenario === 'correct') {
+    const fix = root.querySelector('#interview-correction') || root.all((node) => node.getAttribute('id') === 'interview-correction')[0];
+    assert.ok(fix, root.textContent);
+    fix.value = 'Two lists, not one';
+    const forms = root.all((node) => node.tagName === 'FORM');
+    await forms[forms.length - 1].dispatch('submit');
+    const sent = requests.filter((item) => item.path === endpoint + 'correct');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body.text, 'Two lists, not one');
+    assert.ok(root.textContent.includes('Two lists, not one'));
+  } else {
+    await root.all((node) => node.getAttribute('data-action') === 'interview-confirm')[0].dispatch('click');
+    assert.equal(confirmed.length, 1);
+    assert.equal(confirmed[0].summary_sequence, 7);
+    assert.match(root.textContent, /This interview is finished/);
+    assert.ok(root.textContent.includes('Summary: <i>One list</i>'));
+    assert.equal(root.querySelector('i'), null);
+    assert.equal(root.querySelector('textarea'), null);
+    assert.deepEqual([...sessionStorage.entries], []);
+  }
 } else if (scenario === 'forget') {
   await type(root, 'A private draft');
   await root.all((node) => node.getAttribute('data-action') === 'interview-forget')[0].dispatch('click');
