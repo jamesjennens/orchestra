@@ -1005,7 +1005,19 @@ def _restarted_interviews(folder):
 
 
 def _notices(service, record, enabled, interview=None, lines=(), *, restarted=False):
-    """Notices carry identifiers and a display sentence, for the inviter only."""
+    """Notices carry identifiers and a display sentence, for the inviter only. A recovery fault (C6)
+    comes first, beside the link's other notices, for as long as it stands; its audit line is once."""
+    output = _link_notices(service, record, enabled, interview, lines, restarted=restarted)
+    if record['state'] == 'finished' and record['recovery_fault_at'] is not None:
+        output.insert(0, dict(kind='recovery_fault', link_id=record['id'], project=record['project'],
+                              interview_id=record['interview_id'], since=record['recovery_fault_at'],
+                              message='%s’s confirmed items could not be prepared: the summary they '
+                                      'confirmed is not the one in the interview. Ask an operator to look at '
+                                      'it.' % record['label']))
+    return output
+
+
+def _link_notices(service, record, enabled, interview=None, lines=(), *, restarted=False):
     label = record['label']
     link = record['id']
 
@@ -1033,11 +1045,6 @@ def _notices(service, record, enabled, interview=None, lines=(), *, restarted=Fa
                   RECHECK_UNUSABLE: 'the project can no longer run interviews',
                   RECHECK_INVITER: 'you no longer hold the right to run interviews in %s' % record['project']}
         return [notice('recheck', '%s’s interview ended: %s.' % (label, detail[cause]))]
-    if state == 'finished' and record['recovery_fault_at'] is not None:
-        # C6: once, as one notice for as long as the fault stands (its audit line is written once).
-        return [notice('recovery_fault', '%s’s confirmed items could not be prepared: the summary they '
-                       'confirmed is not the one in the interview. Ask an operator to look at it.' % label,
-                       since=record['recovery_fault_at'])]
     if state == 'expired':
         return [notice('expired', '%s’s link expired unused.' % label)]
     if state == 'revoked' or (state == 'finished' and record['binding_confirmed_at'] is not None):
@@ -2139,7 +2146,7 @@ def _me(record, interview, lines):
     of THIS session, as its text only (I4), or None."""
     summary = summary_to_confirm(lines, record)
     return {'link': record['id'], 'state': 'bound', 'csrf': record['bound_csrf'], 'label': record['label'],
-            'intro': interview['intro'], 'paused': _paused(lines), 'progress': interview_store.progress(interview, lines),
+            'intro': interview['intro'], 'paused': _paused(lines), 'progress': interview_store.progress(interview, lines) or None,
             'open_question': interview_store.open_question(lines), 'messages': guest_messages(lines, record['id']),
             'summary': None if summary is None else {
                 'sequence': summary['sequence'], 'revision': summary['revision'], 'text': summary['text'],

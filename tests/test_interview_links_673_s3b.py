@@ -444,7 +444,10 @@ class ItemsReadTests(ItemsHttp, GuestCase):
 
     def test_preparing_after_the_confirm_until_the_marker_then_the_items(self):
         made = self.finished(items=False)
-        _status, read = self.call('GET', self.path(made), token=self.cora)
+        # Step 3c completes the items on a member read (C6); here the read is held back from it, to
+        # show the state between the confirm's save and the marker.
+        with patch.object(interview_links, 'complete_items', return_value=None):
+            _status, read = self.call('GET', self.path(made), token=self.cora)
         self.assertEqual((True, interview_store.PREPARING_MESSAGE, None),
                          (read['preparing'], read['preparing_message'], read['items']))
         status, answer = self.call('GET', self.path(made, '/items/%d' % self.req), token=self.cora)
