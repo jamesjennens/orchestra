@@ -12894,6 +12894,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         bound binds no more."""
         return self._guest_route(ctx, 'forget')
 
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/confirm', anonymous=True, csrf=False)
+    def interview_confirm(self, ctx):
+        """The guest confirms the end summary they read (design 2.5, kittrial-5bb.673 step 3c): the link
+        is finished, its items are written and the interview closes; the link's cookie ends."""
+        return self._guest_route(ctx, 'confirm')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/correct', anonymous=True, csrf=False)
+    def interview_correct(self, ctx):
+        """"Fix something": the guest's correction of the end summary, a line in the folder (at most 3)."""
+        return self._guest_route(ctx, 'correct')
+
     def _guest_route(self, ctx, action):
         """The guest route family's one way in (1.5): the fields the action takes, then
         ``interview_links.guest_request``, which reads the link's own cookie and nothing else of the

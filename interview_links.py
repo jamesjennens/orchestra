@@ -48,7 +48,7 @@ from datetime import datetime
 import interview_store
 from http_auth import (AUDIT_LIMIT, HttpError, address_group, conflict, forbidden, hash_password, invalid, needs_rehash,
                        new_token, not_found, now_iso, token_hash, verify_password)
-from http_authority import CAP_INTERVIEWS_INVITE, CAP_READ, ROLE_CAPABILITIES
+from http_authority import CAP_INTERVIEWS_INVITE, CAP_READ, ROLE_CAPABILITIES, is_fenced
 from rooms import _timestamp
 from server_address import origin_form
 
@@ -1033,6 +1033,11 @@ def _notices(service, record, enabled, interview=None, lines=(), *, restarted=Fa
                   RECHECK_UNUSABLE: 'the project can no longer run interviews',
                   RECHECK_INVITER: 'you no longer hold the right to run interviews in %s' % record['project']}
         return [notice('recheck', '%s’s interview ended: %s.' % (label, detail[cause]))]
+    if state == 'finished' and record['recovery_fault_at'] is not None:
+        # C6: once, as one notice for as long as the fault stands (its audit line is written once).
+        return [notice('recovery_fault', '%s’s confirmed items could not be prepared: the summary they '
+                       'confirmed is not the one in the interview. Ask an operator to look at it.' % label,
+                       since=record['recovery_fault_at'])]
     if state == 'expired':
         return [notice('expired', '%s’s link expired unused.' % label)]
     if state == 'revoked' or (state == 'finished' and record['binding_confirmed_at'] is not None):
@@ -1126,7 +1131,7 @@ BRIEF_EDITOR_WARNING = ('The person you invite may see this. The assistant uses 
                         'and can be asked about it.')
 #: What a member reads of a guest's words or of the assistant's drafts is marked as not reviewed
 #: (design 2.5, I4): it is evidence, not a decision. (``correction`` joins it in step 3c.)
-UNREVIEWED_KINDS = ('answer', 'note', 'summary')
+UNREVIEWED_KINDS = ('answer', 'correction', 'note', 'summary')
 
 
 def member_line(line):
@@ -1189,27 +1194,39 @@ def reader_lines(service, principal, project_id, folder, interview_id):
 def read(service, principal, project_id, folder, interview_id, since, limit, *, enabled=True):
     """One interview: its record, the lines from ``since`` on (at most ``limit``, as ``member_line``),
     the open question and the last sequence; the progress line, the brief warning and the items part
-    (``items_view``). Only a reader (``reader_lines``)."""
-    with service.store.lock:      # one section, as before: ``store.lock`` is reentrant
-        records, matching, interview, lines = reader_lines(service, principal, project_id, folder, interview_id)
-        moment = service._expiry_now()
-        restarted = (interview['state'] == 'closed'
-                     and interview_id in _restarted_interviews(folder))
-        answer = {
-            'interview': interview_view(service, interview, records, moment),
-            'lines': [member_line(line) for line in lines[since:since + limit]],
-            'open_question': interview_store.open_question(lines),
-            'last_sequence': interview['last_sequence'],
-            'enabled': enabled is True,
-            'may_invite': _holds_invite(service, principal, project_id),
-            'notices': _notices(service, matching[0], enabled, interview, lines, restarted=restarted)
-            if matching and matching[0]['inviter'] == principal.user_id else [],
-            'progress': interview_store.progress(interview, lines),
-            'brief_warning': BRIEF_EDITOR_WARNING,
-        }
-        answer.update(items_view(interview, lines, [dict(rec, state=status(service, rec, moment))
-                                                    for rec in matching]))
-        return answer
+    (``items_view``). Only a reader (``reader_lines``). A finished link whose items are not all written
+    is completed first, after the reader check and outside the read's section (C6, ``complete_items``)."""
+    with service.store.lock:
+        found = reader_lines(service, principal, project_id, folder, interview_id)
+        if not any(rec['state'] == 'finished' and rec['items_complete_at'] is None for rec in found[1]):
+            return _read_answer(service, principal, project_id, folder, interview_id, since, limit, enabled, found)
+    complete_items(service, folder, project_id, interview_id, enabled=enabled)
+    with service.store.lock:
+        found = reader_lines(service, principal, project_id, folder, interview_id)
+        return _read_answer(service, principal, project_id, folder, interview_id, since, limit, enabled, found)
+
+
+def _read_answer(service, principal, project_id, folder, interview_id, since, limit, enabled, found):
+    """(store.lock held.) ``read``'s answer from what ``reader_lines`` found."""
+    records, matching, interview, lines = found
+    moment = service._expiry_now()
+    restarted = (interview['state'] == 'closed'
+                 and interview_id in _restarted_interviews(folder))
+    answer = {
+        'interview': interview_view(service, interview, records, moment),
+        'lines': [member_line(line) for line in lines[since:since + limit]],
+        'open_question': interview_store.open_question(lines),
+        'last_sequence': interview['last_sequence'],
+        'enabled': enabled is True,
+        'may_invite': _holds_invite(service, principal, project_id),
+        'notices': _notices(service, matching[0], enabled, interview, lines, restarted=restarted)
+        if matching and matching[0]['inviter'] == principal.user_id else [],
+        'progress': interview_store.progress(interview, lines),
+        'brief_warning': BRIEF_EDITOR_WARNING,
+    }
+    answer.update(items_view(interview, lines, [dict(rec, state=status(service, rec, moment))
+                                                for rec in matching]))
+    return answer
 
 
 def revoke(service, principal, project_id, interview_id, link_id):
@@ -1462,10 +1479,16 @@ BIND_BODY = ('token', 'nonce', 'code')
 ANSWER_FIELDS = ('text', 'operation_id')
 SKIP_FIELDS = ('operation_id', 'text')
 #: What each guest route takes in its body: a read takes nothing, and a forget its operation id (its pause).
+CONFIRM_FIELDS = ('summary_sequence', 'operation_id')
+#: What each guest route takes in its body: a read takes nothing, and a forget its operation id (its pause).
+#: Step 3c: a confirm names the summary the guest read, and a correction ("Fix something") is a text.
 GUEST_FIELDS = {'me': (), 'answer': ANSWER_FIELDS, 'skip': SKIP_FIELDS, 'pause': SKIP_FIELDS,
-              'forget': ('operation_id',)}
+              'forget': ('operation_id',), 'confirm': CONFIRM_FIELDS, 'correct': ANSWER_FIELDS}
 #: The guest route family's actions; a write (every one but ``me``) is behind ``guest_csrf_ok``.
-GUEST_ACTIONS = ('me', 'answer', 'skip', 'pause', 'forget')
+GUEST_ACTIONS = ('me', 'answer', 'skip', 'pause', 'forget', 'confirm', 'correct')
+#: The line a guest action writes, where it is not the action's own name.
+GUEST_LINE_KIND = {'correct': 'correction'}
+NO_SUMMARY = 'There is no summary to confirm yet.'
 
 HTTPS_REQUIRED = ('An interview link needs HTTPS: this request came over plain HTTP, so it is refused and '
                   'the link is untouched.')
@@ -2098,14 +2121,29 @@ def guest_messages(lines, link_id):
             for line in session_lines(lines, link_id) if line['kind'] not in GUEST_HIDDEN_KINDS]
 
 
+def summary_to_confirm(lines, record):
+    """The summary the guest of ``record`` may confirm: the newest of this session (``session_lines``).
+    A re-issued link's session takes only a summary written after its own guest's first line, so the
+    guest never confirms a summary of an earlier session's answers (design G14, S2's rule)."""
+    mine = session_lines(lines, record['id'])
+    if record['reissued_from'] is not None:
+        first = next((number for number, line in enumerate(mine) if line.get('link_id') == record['id']), None)
+        mine = [] if first is None else mine[first:]
+    return interview_store.latest_summary(mine)
+
+
 def _me(record, interview, lines):
     """``GET me``'s answer (1.5): the intro, the label, whether the interview is paused, the open
-    question, this session's lines (``guest_messages``) and the session's CSRF value. The progress
-    line and the summary to confirm come with the guest's confirm (step 3c): None until then."""
+    question, this session's lines (``guest_messages``) and the session's CSRF value. Step 3c fills
+    the progress line ("N of M covered", design 2.3) and the summary to confirm: the newest summary
+    of THIS session, as its text only (I4), or None."""
+    summary = summary_to_confirm(lines, record)
     return {'link': record['id'], 'state': 'bound', 'csrf': record['bound_csrf'], 'label': record['label'],
-            'intro': interview['intro'], 'paused': _paused(lines), 'progress': None,
+            'intro': interview['intro'], 'paused': _paused(lines), 'progress': interview_store.progress(interview, lines),
             'open_question': interview_store.open_question(lines), 'messages': guest_messages(lines, record['id']),
-            'summary': None}
+            'summary': None if summary is None else {
+                'sequence': summary['sequence'], 'revision': summary['revision'], 'text': summary['text'],
+                'created_at': summary['created_at']}}
 
 
 def _bound_guest(service, link_id, cookie_token):
@@ -2219,6 +2257,8 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
             check_record(record)
             _narrowing(service)
             return 200, {'link': record['id'], 'state': 'bound', 'forgotten': True}, True
+        if action == 'confirm':
+            return _confirm(service, folder, record, held, lines, payload, limits, request_id)
         if action == 'pause' and _paused(lines):
             # Already paused: no line, and the idle limit is not refreshed (G15).
             if record['bind_nonce_hash'] is not None:
@@ -2235,8 +2275,8 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
         text = payload.get('text', '') if action in ('skip', 'pause') else payload.get('text')
         try:
             line = interview_store.guest_post(
-                folder, record['interview_id'], action, text, payload.get('operation_id'), record['id'],
-                guest_name(service, record), now=service._now())
+                folder, record['interview_id'], GUEST_LINE_KIND.get(action, action), text,
+                payload.get('operation_id'), record['id'], guest_name(service, record), now=service._now())
         except interview_store.Refusal as error:
             raise _refused(error) from None
         # Spend the bind nonce only once the write itself succeeded (G4, G19).
@@ -2248,6 +2288,162 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
         if not line['replayed']:
             _touch(service, folder, record)
         return 200, {'line': line, 'paused': action == 'pause', 'replayed': line['replayed']}, False
+
+
+def _digest(service, record):
+    """(Lock held.) The key of ``record`` in the state's links."""
+    return next(digest for digest, kept in service.state['interview_links'].items() if kept is record)
+
+
+def provenance(service, record):
+    """The one line every item of a confirmed summary carries (design 1.8 [S8]): who answered, who
+    invited them, and whether and how a member confirmed the binding."""
+    label, inviter = record['label'], _name_of(service, record['inviter'])
+    if record['binding_confirmed_at'] is None:
+        line = "answered by whoever opened %s's link, invited by %s" % (label, inviter)
+    elif record['binding_confirmed_how'] == 'check code':
+        line = ('answered by guest %s, invited by %s, binding confirmed by the check code at %s'
+                % (label, inviter, record['binding_confirmed_at']))
+    else:
+        line = ('answered by guest %s, invited by %s, binding confirmed by %s at %s'
+                % (label, inviter, _name_of(service, record['binding_confirmed_by']), record['binding_confirmed_at']))
+    return _CONTROL.sub(' ', line)[:interview_store.PROVENANCE_MAX]
+
+
+def transcript(record, interview, lines):
+    """The guest's own copy of the interview, handed over once, with the confirm (design 2.5): what
+    ``GET me`` showed them, as plain text. No note and no draft item (I4)."""
+    parts = ['Interview: %s' % record['label'], '']
+    said = {'question': 'Question', 'ack': 'Note', 'answer': 'Your answer', 'correction': 'Your correction',
+            'summary': 'Summary'}
+    for line in guest_messages(lines, record['id']):
+        if line['kind'] == 'skip':
+            parts.append('Your answer: (skipped)')
+        elif line['kind'] in said:
+            parts.append('%s: %s' % (said[line['kind']], line['text']))
+    return '\n'.join(parts).strip() + '\n'
+
+
+def _confirm(service, folder, record, held, lines, payload, limits, request_id):
+    """(interview_lock, then store.lock, held by ``guest_request``, which has re-checked in THIS section
+    that the link is bound to this session, the decision holds and the interview is open: C3.) The
+    guest confirms the end summary they read (design 2.5 steps 5-6):
+
+    1. the summary named must be the newest of this session (409 ``no_summary`` / ``summary_changed``);
+    2. ONE widening: the link is ``finished`` with its receipt (``confirmed_summary_sequence``,
+       ``confirmed_drafts_digest``), the session ends, and the interviewer's fenced credential, if
+       the link names one, is revoked. A failed save takes it all back and nothing else is written;
+    3. the items and the completion marker (``interview_store.add_items``), the interview closed,
+       and ``items_complete_at`` saved. A failure here leaves a finished link whose receipt is not
+       complete: the next member read completes it (``complete_items``, C6).
+
+    Answers the finished state and the guest's transcript, and ends the link's cookie."""
+    try:
+        interview_store.check_client_operation_id(payload.get('operation_id'))
+    except interview_store.Refusal as error:
+        raise _refused(error) from None
+    sequence = payload.get('summary_sequence')
+    if type(sequence) is not int or sequence < 1:
+        raise invalid('summary_sequence must be a positive whole number')
+    _take_slots(service, (('guest-write', record['id'], held), limits['write_interval_seconds'], 1))
+    summary = summary_to_confirm(lines, record)
+    if summary is None:
+        raise HttpError(409, 'no_summary', NO_SUMMARY)
+    if summary['sequence'] != sequence:
+        raise HttpError(409, 'summary_changed', interview_store.SUMMARY_CHANGED_MESSAGE)
+    interview = _meta(folder, record['interview_id'])
+    handed = transcript(record, interview, lines)
+    digest = _digest(service, record)
+    when = now_iso(service._now())
+    with service._widening() as change:
+        change.remember(service.state['interview_links'], digest)
+        credential_id = record['interviewer_credential_id']
+        credentials = service.state.get('credentials', {})
+        credential = credentials.get(credential_id) if credential_id else None
+        if is_fenced(credential) and credential.get('revoked') is not True:
+            change.remember(credentials, credential_id)
+            credentials[credential_id] = dict(credential, revoked=True)
+        record['state'] = 'finished'
+        record['finished_at'] = when
+        record['bound_session_hash'] = None
+        record['bound_csrf'] = None
+        record['bind_nonce_hash'] = None
+        record['bind_nonce_until'] = None
+        record['confirmed_summary_sequence'] = sequence
+        record['confirmed_drafts_digest'] = summary['drafts_digest']
+        check_record(record)
+        change.save()
+    _guest_audit(service, record, 'confirmed', request_id)
+    try:
+        _complete(service, folder, record)
+    except Exception:
+        # The confirm is committed and saved: whatever stops the items here (a folder that cannot be
+        # read or written, a save that fails) leaves the receipt incomplete, and the next member read
+        # completes it (C6). The guest's answer is the same either way.
+        pass
+    return 200, {'link': record['id'], 'state': 'finished', 'summary_sequence': sequence,
+                 'transcript': handed}, True
+
+
+def _complete(service, folder, record):
+    """(interview_lock, then store.lock, held.) Write the items of a finished link's confirmed summary,
+    close the interview and save ``items_complete_at``: idempotent by stable id, so a second run, or
+    one after a crash anywhere in it, writes only what is missing. A summary that is not the one the
+    receipt names (its digest differs, or it is gone) is a recovery fault: ``recovery_fault_at`` is set
+    and audited once, and the inviter is told (``_notices``). Answers 'complete', 'damaged' or
+    'stalled' (the folder could not be written: the next read tries again)."""
+    lines = _lines(folder, record)
+    sequence = record['confirmed_summary_sequence']
+    summary = next((line for line in lines if line['kind'] == 'summary' and line['sequence'] == sequence), None)
+    marker = interview_store.completion_marker(lines)
+    if (summary is None or summary['drafts_digest'] != record['confirmed_drafts_digest']
+            or (marker is not None and marker['summary_sequence'] != sequence)):
+        if record['recovery_fault_at'] is None:
+            with service._widening() as change:
+                change.remember(service.state['interview_links'], _digest(service, record))
+                record['recovery_fault_at'] = now_iso(service._now())
+                check_record(record)
+                service.audit(None, None, 'interviews.recovery', 'damaged', project_id=record['project'],
+                              reason='interview=%s link=%s summary=%d' % (record['interview_id'], record['id'],
+                                                                         sequence))
+                change.save()
+        return 'damaged'
+    try:
+        interview_store.add_items(folder, record['interview_id'], sequence, provenance(service, record))
+        interview_store.close(folder, record['interview_id'])
+    except (interview_store.Refusal, OSError):
+        return 'stalled'
+    with service._widening() as change:
+        change.remember(service.state['interview_links'], _digest(service, record))
+        record['items_complete_at'] = now_iso(service._now())
+        record['recovery_fault_at'] = None
+        check_record(record)
+        change.save()
+    return 'complete'
+
+
+def _incomplete(service, project_id, interview_id):
+    """(Lock held.) The interview's finished link whose receipt is not complete, or None."""
+    return next((record for record in _of_interview(links(service), project_id, interview_id)
+                 if record['state'] == 'finished' and record['items_complete_at'] is None), None)
+
+
+def complete_items(service, folder, project_id, interview_id, *, enabled):
+    """C6: on a member's read, after the reader check (``reader_lines``), complete the items of the
+    interview's finished link whose receipt is not complete (S1 step 4 only: no other recovery runs,
+    and none at start). Nothing runs while interview links are switched off. Under the interview's
+    lock, then ``store.lock``, the link is found again, so two reads complete it once. A save that
+    fails is the read's 500, as any failed save of a read's change is."""
+    if enabled is not True:
+        return None
+    with service.store.lock:
+        if _incomplete(service, project_id, interview_id) is None:
+            return None
+    with interview_lock(folder, interview_id), service.store.lock:
+        record = _incomplete(service, project_id, interview_id)
+        if record is None:
+            return None
+        return _complete(service, folder, record)
 
 
 def _lines(folder, record):

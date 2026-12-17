@@ -67,7 +67,9 @@ AUTHOR_FIELDS = {'id', 'name', 'role'}
 #: (kittrial-5bb.673 step 3a) adds the interviewer's ack, note and summary, posted by a member by
 #: hand as the question is (design 2.2-2.5).
 MEMBER_KINDS = ('question', 'ack', 'note', 'summary')
-GUEST_KINDS = ('answer', 'skip', 'pause')
+#: Step 3c adds the guest's correction of the end summary ("Fix something", design 2.5): a guest line
+#: under its link, as an answer is.
+GUEST_KINDS = ('answer', 'skip', 'pause', 'correction')
 #: Step 3b: the items a confirmed summary becomes and their completion marker, both the service's
 #: (design 2.5 step 6), and a member's decisions on them, which are a room item's lines (rooms.py)
 #: with an interview's evidence pointer.
@@ -111,6 +113,7 @@ DRAFTS_MAX = 20
 DRAFT_TEXT_MAX = 600
 POINT_MAX = 200
 ANSWER_MAX = 4000
+CORRECTIONS_MAX = 3
 INTRO_MAX = 600
 BRIEF_MAX = 4000
 LABEL_MAX = 60
@@ -1137,14 +1140,17 @@ def post_question(project, interview_id, text, operation_id, author, limits_valu
 
 def guest_post(project, interview_id, kind, text, operation_id, link_id, name, limits_values=None, *, now=None):
     """A guest's line under its link: an answer or a skip closes the open question (there must be
-    one), a pause interrupts nothing and carries no text."""
+    one), a pause interrupts nothing and carries no text. A correction (step 3c, design 2.5) answers
+    the end summary: there must be one, and an interview takes at most ``CORRECTIONS_MAX``."""
     if kind not in GUEST_KINDS:
-        raise Refusal(422, 'invalid', 'A guest sends an answer, a skip or a pause.')
+        raise Refusal(422, 'invalid', 'A guest sends an answer, a skip, a pause or a correction.')
     link_id = check_link_id(link_id)
     author = _guest_author(link_id, name)
     operation_id = check_client_operation_id(operation_id)
     if kind == 'answer':
         text = check_text(text, ANSWER_MAX, 'An answer')
+    elif kind == 'correction':
+        text = check_text(text, ANSWER_MAX, 'A correction')
     elif not isinstance(text, str) or text != '':
         raise Refusal(422, 'invalid', 'A %s carries no text; send an empty text.' % kind)
     _record, lines, replayed = _replay_or_lines(project, interview_id, operation_id, kind, {'text': text}, author)
@@ -1152,6 +1158,12 @@ def guest_post(project, interview_id, kind, text, operation_id, link_id, name, l
         return replayed
     if kind in ('answer', 'skip') and open_question(lines) is None:
         raise Refusal(409, 'no_open_question', 'No question is open; wait for the next one.')
+    if kind == 'correction':
+        if latest_summary(lines) is None:
+            raise Refusal(409, 'no_summary', 'There is no summary to correct yet.')
+        if sum(1 for line in lines if line['kind'] == 'correction') >= CORRECTIONS_MAX:
+            raise Refusal(409, 'correction_limit',
+                          'An interview takes at most %d corrections.' % CORRECTIONS_MAX)
     line = {'schema_version': SCHEMA_VERSION, 'sequence': (lines[-1]['sequence'] + 1) if lines else 1,
             'operation_id': operation_id, 'kind': kind, 'author': author, 'link_id': link_id,
             'created_at': now_iso() if now is None else epoch_iso(now), 'text': text}
