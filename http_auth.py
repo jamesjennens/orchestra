@@ -2665,6 +2665,16 @@ class Service:
         return policy.get('profile') == 'home' and \
             policy.get('revoke_agent_credentials_on_account_change') is False
 
+    def _always_revoked_on_account_change(self, credential):
+        """kittrial-5bb.674 r6 (674r5-r01): an interview credential, and any credential of a flagged interviewer
+        agent, ends with every account change, whatever the .631 policy says about agent credentials. Interview
+        credentials end with the owner's account (INTERVIEW_LINKS_DESIGN 2.6); the policy's keep choice is for
+        ordinary agents."""
+        if http_authority.INTERVIEW_SCOPE in (credential.get('scopes') or ()):
+            return True
+        agent_id = credential.get('agent_id')
+        return bool(agent_id) and http_authority._agent_is_interviewer(self.state, agent_id)
+
     def _account_change_revocation(self, requested=None):
         keep_permitted = self._account_change_keep_permitted()
         if requested is None:
@@ -2688,9 +2698,10 @@ class Service:
             if credential.get('user_id') != user_id or not agent_id or credential.get('revoked'):
                 continue
             agent = self.state['agents'].get(agent_id) or {}
+            ends = revoke or self._always_revoked_on_account_change(credential)
             items.append({'agent_id': agent_id, 'agent_name': agent.get('name') or agent_id,
                           'credential_id': credential_id,
-                          'disposition': 'revoke' if revoke else 'keep'})
+                          'disposition': 'revoke' if ends else 'keep'})
         items.sort(key=lambda item: item['credential_id'])
         return {'revoke_agent_credentials_on_account_change': revoke, 'agent_credentials': items}
 
@@ -2702,7 +2713,7 @@ class Service:
             agent_id = credential.get('agent_id')
             if agent_id:
                 agent_ids.add(agent_id)
-            if agent_id and not revoke:
+            if agent_id and not revoke and not self._always_revoked_on_account_change(credential):
                 kept.append(credential_id)
             else:
                 target.append(credential_id)
@@ -2943,7 +2954,8 @@ class Service:
         agents = self.state.get('agents') or {}
         for credential in self.state['credentials'].values():
             if credential['user_id'] == user_id and (
-                    revoke_agent_credentials or not credential.get('agent_id')):
+                    revoke_agent_credentials or not credential.get('agent_id')
+                    or self._always_revoked_on_account_change(credential)):
                 if not credential.get('revoked'):
                     credential['revoked'] = True
                     credential['revoked_at'] = revoked_iso
