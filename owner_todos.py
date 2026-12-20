@@ -119,6 +119,12 @@ def party(principal):
 
 
 class OwnerTodos(OwnerFacts):
+    def __init__(self, service, *, reply_projects_within=None):
+        """``reply_projects_within`` (kittrial-5bb.207 rc-207r4 F1): a wait pass's own project set. The unread
+        replies are read within it, BEFORE the 50-reply limit, so a reply outside it never takes one of the 50."""
+        super().__init__(service)
+        self.reply_projects_within = None if reply_projects_within is None else frozenset(reply_projects_within)
+
     def eligible_subject(self, db, project, subject):
         self.check_subject(project, subject)
         if self.role(project, subject) != 'owner' and self.steward(db, project, subject) is None:
@@ -422,6 +428,8 @@ class OwnerTodos(OwnerFacts):
             projects = self.reply_projects(principal, moment)
             if project is not None:
                 projects.intersection_update((project,))
+            if self.reply_projects_within is not None:
+                projects.intersection_update(self.reply_projects_within)
             if not projects:
                 return []
             with ledger.transaction(self.store) as db:

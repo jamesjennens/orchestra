@@ -1977,7 +1977,7 @@ class HeldLockTests(Case):
                     waiting, log = self.logged(lambda: self.create(self.olive, 'gamma', key=key))
                 self.assertEqual(self.said(waiting), (503, 'busy', pc.MADE_WAITING % 'gamma'))
                 self.assertEqual(waiting.headers.get('retry-after'), '60')
-                self.assertEqual(self.waits[-1], 5.0)                             # the refusal did not wait a minute
+                self.assertEqual(self.waits[-1], 0.0)                             # the refusal did not wait a minute
                 self.assertIn('busy: the audit entry of a refusal was not saved, the state lock could not be had; it is '
                               'kept in memory and written with the next save', log)
                 # The entry is in memory, and the next save writes it.
@@ -2001,7 +2001,7 @@ class HeldLockTests(Case):
         nobody, _ = self.logged(lambda: self.request('GET', '/v1/projects', token='not-a-session-token'))
         self.assertEqual(nobody.status, 401)
         self.assertEqual(self.audit('authorization')[-1]['outcome'], 'denied')
-        self.assertEqual(set(self.waits), {5.0, 0.0})                             # nobody waited a minute
+        self.assertEqual(set(self.waits), {0.0})                             # nobody waited a minute
 
     # ---- 6. a read does not wait a minute for its last-use stamp -------------------------------------------
     def test_a_due_read_keeps_its_stamp_pending_until_the_next_save(self):

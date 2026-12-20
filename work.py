@@ -429,6 +429,16 @@ def review_move(state, task, owned, named_reviewer=False, pending_items=0, redel
     return move, text
 
 
+def project_coordinators(authority, authority_state, project):
+    """The project's coordinators as the lane board counts them (kittrial-5bb.663 A, factored from queue).
+
+    The operators plus the project's ``coordinator`` and ``owner`` members. The board and the
+    lane-state writer (``waiting_on_actor``) both call this, so they name the same coordinator.
+    """
+    from waits import _http_project_role_members
+    return set(authority.operators) | _http_project_role_members(authority_state, project, ('coordinator', 'owner'))
+
+
 def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
     """Provide a named destination only when it matches the effective role."""
     verdict = None
@@ -1072,10 +1082,216 @@ def workflow(issue,scopes=None,operators=None,reverts=None,journal=None,invalid_
             result['next_actor']='assignee'
     return result
 
+
+def _read_request_journal(request_dir):
+    """Validate the handoff request journal once: (pending records, malformed-file errors)."""
+    journal_requests = []
+    journal_errors = []
+    if request_dir and request_dir.is_dir():
+        request_files = sorted(request_dir.glob('*.json'))
+        if len(request_files) > 1000:
+            raise ValueError('Handoff request journal exceeds bounded queue coverage')
+        for request_file in request_files:
+            try:
+                from handoff import read_journal_json, validate_request_record
+                request = read_journal_json(request_file)
+                validate_request_record(request)
+                journal_requests.append(request)
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                journal_errors.append({'path': request_file.name, 'error': str(exc)[:300]})
+    return journal_requests, journal_errors
+
+
+def attention_queue(rows, actor, args, *, claiming_state, owner, subject, operators=None, journal=None,
+                    provenance_writes=True, comment_authority=None, owners=None, authority_state=None,
+                    project_id=None, request_dir=None, bound=None):
+    """The Agents page's light projection over rows the caller already holds (kittrial-5bb.596 r3 F2).
+
+    The same review/claimability/checkpoint facts the full queue projects, but only the fields the
+    agents page's attention reads. Every active row is considered and sorted in the queue's own
+    ``(whose_move, review state, task)`` order, then only the displayed page builds the heavier
+    checkpoint fields; a page with rows past its bound reports the true ``total`` and ``next_offset``
+    so a truncated read is never reported complete and never writes a partial index (r4, M1). The
+    full ``work`` read is unchanged (it calls :func:`queue`).
+    """
+    a = args
+    from lifecycle import events_by_dimension, integration_evidence
+    page_events = events_by_dimension(rows)
+    evidence = {r['id']: r['scopes'] for r in integration_evidence(rows, events=page_events)}
+    from review_state import reverts_by_task, OPEN_ITEMS_MAX, open_review_items
+    revert_map, revert_problems = reverts_by_task(rows, operators, journal)
+    from reserved_comments import is_record_anchor
+    from coordination import is_merge_slot
+    from briefing import (checkpoint_state, newer_comment_by_other, assignee_comment_pending,
+                          checkpoint_snapshot, checkpoint_queue_fields, comment_author_allowed, snapshot_index)
+    authority = comment_authority or (lambda author: comment_author_allowed(author, operators, owners))
+    journal_name = journal.name if journal is not None else (project_id or '')
+    dep_index = dependency_index(rows)
+    task_rows = {row['id']: row for row in rows if isinstance(row, dict) and row.get('id')}
+    snap_index = snapshot_index(rows)
+    _journal_requests, journal_errors = _read_request_journal(request_dir)
+    page_size = WORK_WHOLE_MAX if a.whole else a.limit
+    items = []
+    checkpoint_states = {}
+    attention_snapshots = {}
+    attention_selections = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get('malformed'):
+            rid = row.get('id')
+            if not rid:
+                continue
+            if record_json.selected(row, ['gt:slot'], ['event', 'gate']) or is_record_anchor(row):
+                continue
+            if a.state and a.state != 'error':
+                continue
+            items.append({'task': rid, 'title': str(row.get('title', ''))[:200], 'owner': None,
+                          'status': 'unknown', 'review_state': 'error', 'claimable': False,
+                          'contribution_id': None, 'commit': None, 'pending_review_items': 0,
+                          'open_items': None, 'blocking_items': None, 'checkpoint_at': None,
+                          'newer_activity': None, 'pending_change_requests': [], 'assignee_comment_pending': False,
+                          'redelivered': False, 'open_review_items': [], 'open_review_items_total': 0,
+                          'pending_review_requests': [], 'recommended_by': [], 'contribution_author': None,
+                          'all_assignment_notices': [], 'assignment_notices': {}, 'whose_move': 'unknown'})
+            continue
+        if row.get('issue_type') in ('event', 'gate') or is_merge_slot(row):
+            continue
+        if is_record_anchor(row):
+            continue
+        if not row.get('id'):
+            continue
+        task_reverts = revert_map.get(row['id'], [])
+        task_scopes = evidence.get(row['id'])
+        try:
+            review = workflow(row, task_scopes, operators=operators, reverts=task_reverts, journal=journal,
+                              invalid_reverts=revert_problems.get(row['id']), followon={},
+                              provenance_writes=provenance_writes)
+            state = review['review_state']
+        except ValueError:
+            review = {}
+            state = 'error'
+        select_state = state
+        if journal_errors:
+            state = 'error'
+            review = dict(review, work_state='error', next_actor='operator',
+                          reconciliation_needed=False, reconciliation_reasons=[])
+        if state == 'error' and not review.get('next_actor'):
+            review = dict(review, work_state='error', next_actor='operator',
+                          reconciliation_needed=False, reconciliation_reasons=[])
+        closed_open_item = bool(review.get('pending_requests'))
+        if not active_work(row.get('status'), select_state, closed_open_item):
+            continue
+        if a.state:
+            if a.state == RECONCILIATION_STATE:
+                if not review.get('reconciliation_needed'):
+                    continue
+            elif a.state == 'error':
+                if select_state != 'error' and state != 'error':
+                    continue
+            elif a.state != select_state:
+                continue
+        contribution = review.get('contribution') or {}
+        pending_requests = review.get('pending_requests', [])
+        pending_items = len(pending_requests)
+        pending_change_requests = []
+        for pending in pending_requests:
+            if pending.get('request') not in pending_change_requests:
+                pending_change_requests.append(pending.get('request'))
+        contribution_id = contribution.get('comment_id')
+        redelivered = is_redelivery(contribution_id, pending_requests)
+        review_items_open = open_review_items(pending_requests)
+        row_open_deps = open_dependency_ids(row, rows, index=dep_index)
+        row_claimable = claimable(row.get('issue_type'), row.get('status'), row.get('assignee'),
+                                  contribution_id, state, record_anchor=is_record_anchor(row),
+                                  labels=row.get('labels'), open_dependencies=row_open_deps,
+                                  claiming=claiming_state['claiming'])
+        checkpoint_at = None
+        newer_activity = None
+        try:
+            checkpoint_data = checkpoint_state(row, normalize=False)
+            checkpoint_states[row['id']] = checkpoint_data
+            latest_checkpoint = checkpoint_data['current']
+            open_items = len(latest_checkpoint[0]['open_items']) if latest_checkpoint else 0
+            blocking_items = sum(item['kind'] in ('blocker', 'dependency')
+                                 for item in latest_checkpoint[0]['open_items']) if latest_checkpoint else 0
+            if latest_checkpoint:
+                checkpoint_at = latest_checkpoint[1].get('created_at')
+                newer_activity = newer_comment_by_other(row, latest_checkpoint[1])
+        except (ValueError, TypeError, KeyError, StopIteration):
+            checkpoint_data = None
+            open_items = None
+            blocking_items = None
+        full = None
+        try:
+            full = checkpoint_snapshot(rows, row, checkpoint_data or checkpoint_state(row, normalize=False),
+                                       index=snap_index)
+            attention_snapshots[row['id']] = full
+        except (ValueError, TypeError, KeyError, StopIteration):
+            full = None
+        comment_pending = (assignee_comment_pending(row, checkpoint_data, review.get('last_response'), full=full,
+                                                    selection_cache=attention_selections, authority=authority,
+                                                    comment_caller=None)
+                           if state != 'error' else False)
+        review_requests = [{'request': r.get('request'), 'reviewer': r.get('reviewer'),
+                            'contribution': r.get('contribution'), 'summary': r.get('summary'),
+                            'author': r.get('author'), 'timestamp': r.get('timestamp')}
+                           for r in (review.get('pending_review_requests') or [])
+                           if subject is not None and author_key(r.get('reviewer')) == author_key(subject)]
+        review_request = bool(review_requests) and not (subject and actor_holds(row.get('assignee'), subject))
+        move, _move_text, _role = move_decision(
+            state, row['id'], bool(subject) and actor_holds(row.get('assignee'), subject),
+            named_reviewer=review_request, pending_items=pending_items, redelivered=redelivered,
+            assignee=row.get('assignee'), closed=row.get('status') == 'closed', claimable=row_claimable,
+            followon=None, checkpoint_available=provenance_writes, comment_pending=comment_pending,
+            open_items=review_items_open, plan_wait=None, coordinate=False)
+        if journal is not None:
+            from task_assignment import notices as assignment_notices
+            all_notices = assignment_notices(row, journal_name, None, limit=5)
+            all_items = all_notices['items']
+        else:
+            all_items = []
+        item = {
+            'task': row['id'], 'title': str(row.get('title', ''))[:200], 'owner': row.get('assignee'),
+            'status': row.get('status'), 'review_state': state, 'claimable': row_claimable,
+            'contribution_id': contribution_id, 'commit': contribution.get('commit'),
+            'pending_review_items': pending_items,
+            'open_items': open_items, 'blocking_items': blocking_items,
+            'checkpoint_at': checkpoint_at, 'newer_activity': newer_activity,
+            'pending_change_requests': pending_change_requests[:PENDING_REQUEST_IDS_MAX],
+            'assignee_comment_pending': comment_pending, 'redelivered': redelivered,
+            'open_review_items': [{'request': i['request'], 'item': i['item']} for i in review_items_open[:OPEN_ITEMS_MAX]],
+            'open_review_items_total': len(review_items_open),
+            'pending_review_requests': [{'request': r.get('request'), 'reviewer': r.get('reviewer'),
+                                         'contribution': r.get('contribution'), 'summary': r.get('summary'),
+                                         'author': r.get('author'), 'timestamp': r.get('timestamp')}
+                                        for r in (review.get('pending_review_requests') or [])[:20]],
+            'recommended_by': [entry['author'] for entry in review.get('recommendations') or []],
+            'contribution_author': (review.get('contribution') or {}).get('author'),
+            'all_assignment_notices': all_items,
+            'assignment_notices': {},
+            'whose_move': move,
+        }
+        items.append(item)
+    priority = {'changes-requested': 0, 'error': 1, 'awaiting-review': 2, 'legacy-review-ready': 2,
+                'awaiting-integration': 3, 'held': 3}
+    items.sort(key=lambda r: (0 if r['whose_move'] == 'you' else 1, priority.get(r['review_state'], 4), r['task']))
+    page_items = items[a.offset:a.offset + page_size]
+    for item in page_items:
+        task = item['task']
+        row = task_rows.get(task, {})
+        fields = checkpoint_queue_fields(rows, row, checkpoint_states.get(task), provenance_writes=provenance_writes,
+                                         full=attention_snapshots.get(task), selection_cache=attention_selections,
+                                         index=snap_index)
+        item.update(fields)
+    return {'owner': owner, 'total': len(items), 'items': page_items,
+            'next_offset': a.offset + page_size if a.offset + page_size < len(items) else None,
+            'coverage': 'Fresh current view; light agents-page projection (kittrial-5bb.596 r3 F2).'}
+
 def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes=None, journal=None,
           reference_attention=False, verifiers=None,independent_approval=False,owners=None,provenance_writes=True,
           identity_names=None,comment_authority=None,comment_caller=None,authority_state=None,now=None,
-          attention_service=False, project_id=None):
+          attention_service=False, project_id=None, attention_bound=None):
     """One page of the work queue.
 
     ``reverts`` and ``scopes`` are PER TASK: each is a mapping of task id to that
@@ -1150,18 +1366,13 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     # reads `whose_move` 'you' and counts in `your_move`; `--mine` answers for the
     # caller; an unfiltered scan keeps the caller-relative answer and `next_actor`.
     subject=move_subject(actor,owner)
-    journal_requests=[];journal_errors=[]
-    if request_dir and request_dir.is_dir():
-        request_files=sorted(request_dir.glob('*.json'))
-        if len(request_files)>1000:raise ValueError('Handoff request journal exceeds bounded queue coverage')
-        for request_file in request_files:
-            try:
-                from handoff import read_journal_json, validate_request_record
-                request=read_journal_json(request_file)
-                validate_request_record(request)
-                journal_requests.append(request)
-            except (OSError,json.JSONDecodeError,ValueError,TypeError) as exc:
-                journal_errors.append({'path':request_file.name,'error':str(exc)[:300]})
+    if attention_bound is not None:
+        return attention_queue(rows, actor, a, claiming_state=claiming_state, owner=owner, subject=subject,
+                               operators=operators, journal=journal, provenance_writes=provenance_writes,
+                               comment_authority=comment_authority, owners=owners,
+                               authority_state=authority_state, project_id=project_id, request_dir=request_dir,
+                               bound=attention_bound)
+    journal_requests,journal_errors=_read_request_journal(request_dir)
     # kittrial-5bb.339: the classified-events walk is computed ONCE for the whole
     # page and shared by every lifecycle reader (it was paid four times per read on
     # jjbp: 2.1 s of the 4.5 s join).
@@ -1176,9 +1387,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                        project_event_times, project_terminal_statuses)
     project = project_id or (journal.name if journal is not None else '')
     authority = _AuthorityResolver(project, operators, owners, authority_state)
-    coordinators = set(authority.operators) | _http_project_role_members(
-        authority_state, project, ('coordinator', 'owner'),
-    )
+    coordinators = project_coordinators(authority, authority_state, project)
     coordinator = next(iter(coordinators)) if len(coordinators) == 1 else None
     coordinator_allowed = comment_authority or (lambda who: authority.matches(who, 'coordinator'))
     now = now if now is not None else datetime.now(timezone.utc)
@@ -1584,6 +1793,19 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                       # requests, and whether this row is in their queue because they
                       # were NAMED rather than because they own the task.
                       'review_request':review_request,'review_requests':review_requests,
+                      # Additive (kittrial-5bb.637): bounded full list of open pending review
+                      # requests on this task (unfiltered by caller, omitted when empty to preserve
+                      # backward-compatible v1 item shape) and connected assignment notices so HTTP
+                      # /v1/agents/me/next & /wait can route named review requests to workers, scope
+                      # reviewer queues (.606), and wake reassigned workers to stop.
+                      **({'pending_review_requests':[{'request':r.get('request'),'reviewer':r.get('reviewer'),
+                                                      'contribution':r.get('contribution'),'summary':r.get('summary'),
+                                                      'author':r.get('author'),'timestamp':r.get('timestamp')}
+                                                     for r in (review.get('pending_review_requests') or [])[:20]]}
+                         if (review.get('pending_review_requests') or []) else {}),
+                      **({'all_assignment_notices':all_notices['items']}
+                         if (all_notices := (assignment_notices(row,journal.name,None,limit=5)
+                                             if journal is not None else {'items':[]}))['items'] else {}),
                       # Additive (kittrial-5bb.115): a reviewer recommends approving the current
                       # contribution and nobody has decided yet; and who recommends it.
                       'recommended':bool(review.get('recommended')),
@@ -1813,13 +2035,148 @@ def pin_tool_model(payload,std_extracted):
     return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
 
 
-def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
+def _wake_agent_id(actor, agents):
+    """Resolve an agent ID from a lane actor or credential sub-label ('<agent_id>/<label>').
+
+    Reuses the namespace-head rule of ``claim_limit.actor_holds`` and ``lanes.holder_retired``.
+    """
+    if not isinstance(actor, str) or not actor:
+        return None
+    head = actor.split('/', 1)[0]
+    if not actor_holds(actor, head):
+        return None
+    return head if isinstance(agents.get(head), dict) else None
+
+
+def _wake_row_project_eligible(row, rec, authority_state, project_id, http_authority):
+    """Whether a held lane row is currently eligible in ``project_id`` for wake enrichment (R20-02).
+
+    Uses ``lanes.py``'s ``holder_retired`` signal plus current project grant / owner membership;
+    a disabled agent that is STILL granted in ``project_id`` keeps ``agent-disabled`` reporting.
+    """
+    if project_id:
+        if project_id not in (rec.get('projects') or ()):
+            return False
+        if not http_authority.account_in_project(authority_state, rec.get('owner'), project_id):
+            return False
+    retired = bool(row.get('holder_retired') or 'holder_retired' in (row.get('flag_tasks') or {}))
+    if retired and (not project_id or rec.get('enabled', False)):
+        return False
+    return True
+
+
+def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_root, wake_context=None, project_id=None):
+    """Fold NOT AWAKE held-task web agents into ``lanes_payload`` inside the ONE canonical wait read (kittrial-5bb.637 r14/r15)."""
+    if not isinstance(lanes_payload, dict) or not isinstance(authority_state, dict) or wake_status_root is None:
+        return lanes_payload
+    items = lanes_payload.get('items') or []
+    agents = authority_state.get('agents') or {}
+    if not items or not isinstance(agents, dict):
+        return lanes_payload
+    held_web = [row.get('actor') for row in items
+                if isinstance(row, dict) and row.get('held')
+                and _wake_agent_id(row.get('actor'), agents) is not None]
+    if not held_web:
+        return lanes_payload
+    import math
+    import time
+    import http_authority
+    import wake_status
+    store = wake_status.WakeStatusStore(wake_status_root)
+    ctx = wake_context if isinstance(wake_context, dict) else {}
+    has_service_writes = isinstance(wake_context, dict) and isinstance(wake_context.get('last_write_at'), dict)
+    wall_now = time.time()
+    expiry_now = ctx.get('now') if http_authority._finite_clock(ctx.get('now')) else wall_now
+    raw_now = ctx.get('raw_now') if http_authority._finite_clock(ctx.get('raw_now')) else wall_now
+    credential_ttl = (ctx.get('credential_ttl')
+                      if http_authority._finite_clock(ctx.get('credential_ttl')) else (30 * 86400))
+    raw_writes = ctx.get('last_write_at') if has_service_writes else {}
+    writes = {k: v for k, v in raw_writes.items() if isinstance(k, str) and isinstance(v, str)}
+    raw_seen = ctx.get('last_seen_at') if isinstance(ctx.get('last_seen_at'), dict) else {}
+    seen_map = {k: v for k, v in raw_seen.items() if isinstance(k, str) and isinstance(v, str)}
+    creds_all = (authority_state.get('credentials') or {}).values() if isinstance(authority_state.get('credentials'), dict) else ()
+    changed = False
+    enriched = []
+    for row in items:
+        if not isinstance(row, dict) or not row.get('held'):
+            enriched.append(row)
+            continue
+        actor = row.get('actor')
+        aid = _wake_agent_id(actor, agents)
+        rec = agents.get(aid) if aid is not None else None
+        if not isinstance(rec, dict) or not _wake_row_project_eligible(row, rec, authority_state, project_id, http_authority):
+            enriched.append(row)
+            continue
+        sidecar = store.read(aid)
+        if not isinstance(sidecar, dict) or sidecar.get('client_kind') != 'vscode-bridge':
+            enriched.append(row)
+            continue
+        creds = []
+        for raw in creds_all:
+            if not isinstance(raw, dict) or raw.get('agent_id') != rec.get('id'):
+                continue
+            expires = raw.get('expires_at')
+            cap = http_authority.credential_expiry_cap(raw)
+            eff_exp = expires
+            if cap is not None and type(expires) is not bool and isinstance(expires, (int, float)) and math.isfinite(expires):
+                eff_exp = min(float(expires), cap)
+            working = http_authority.credential_live(
+                raw, expiry_now, raw_now, credential_ttl=credential_ttl,
+            )
+            c_item = {'id': raw.get('id'), 'working': working, 'revoked': bool(raw.get('revoked')), 'expires_at': eff_exp}
+            if raw.get('revoked_at') is not None:
+                c_item['revoked_at'] = raw.get('revoked_at')
+            creds.append(c_item)
+        persisted_seen = rec.get('last_seen_at')
+        observed_seen = seen_map.get(aid)
+        effective_seen = persisted_seen
+        if observed_seen is not None:
+            obs_dt = wake_status._parse_iso(observed_seen)
+            per_dt = wake_status._parse_iso(persisted_seen)
+            if obs_dt is not None and (per_dt is None or obs_dt >= per_dt):
+                effective_seen = observed_seen
+        snap = {
+            'id': rec['id'],
+            'enabled': bool(rec.get('enabled')),
+            'disabled_at': rec.get('disabled_at'),
+            'last_credential_ended_at': rec.get('last_credential_ended_at'),
+            'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+            'last_seen_at': effective_seen,
+            'credentials': creds,
+        }
+        # Rule 6 (server-detected copilot-no-response) depends on the HTTP service's in-memory
+        # last_write_at map; without wake_context (CLI wait), skip rule 6 while keeping rules 1-5
+        # (disabled, key deadlines, explicit Bridge reasons, watch-off, auto-wake-disabled, heartbeat).
+        # Designed residual (kittrial-5bb.637 Opus r16 N-1): because standalone CLI wait cannot see
+        # the service's in-memory writes, a genuinely silent agent after a wake is detected by the
+        # HTTP coordinator wait (with wake_context), not by standalone CLI wait.
+        has_act = has_service_writes and any(
+            isinstance(e, dict) and e.get('whose_move') in ('holder', 'you') for e in (row.get('held') or [])
+        )
+        ev = wake_status.evaluate(
+            snap, sidecar, now=raw_now, has_actionable_work=has_act,
+            last_write_at=writes.get(aid),
+        )
+        if ev.get('wake_state') == 'not-awake':
+            updated = dict(row)
+            updated['agent_not_awake'] = True
+            updated['wake_reason'] = ev.get('wake_reason')
+            updated['not_awake_since'] = ev.get('not_awake_since')
+            enriched.append(updated)
+            changed = True
+        else:
+            enriched.append(row)
+    return dict(lanes_payload, items=enriched) if changed else lanes_payload
+
+
+def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
-            own_actors=None,nudges=None,
+            attention_bound=None, own_actors=None,nudges=None,
             full=False,budget_seconds=None,coordinate_holder=None,authority_clock=None,
-            attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None):
+            attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None,
+            wake_status_root=None,wake_context=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1931,6 +2288,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                          operators=operators,journal=path,scope=lanes_scope,comment_authority=comment_authority,
                                          project=path.name,authority_state=authority_state,
                                          comment_caller=comment_caller)
+                lanes_payload=_enrich_coordinator_lanes_wake(lanes_payload,authority_state,wake_status_root,wake_context=wake_context,project_id=path.name)
                 queue_payload=queue(rows,actor,['--limit',str(WORK_LIMIT_MAX)],path/'.handoff-requests',
                                     operators=operators,journal=path,reference_attention=False,
                                     verifiers=verifiers,independent_approval=independent_approval,
@@ -1980,7 +2338,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                      reference_attention=True, verifiers=verifiers,
                      independent_approval=independent_approval,owners=owners,
                      provenance_writes=provenance_writes,identity_names=identity_names,comment_authority=comment_authority,
-                     authority_state=authority_state,attention_service=attention_service,now=attention_now)
+                     authority_state=authority_state,attention_service=attention_service,now=attention_now,
+                     **({'attention_bound': attention_bound} if attention_bound is not None else {}))
     if len(args) not in (1,2):raise ValueError('Use review TASK [--rounds | --file payload.json] or handoff TASK --file payload.json')
     task=args[0]
     if action=='review' and (len(args)==1 or args[1:]==['--rounds']):

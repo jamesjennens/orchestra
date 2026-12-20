@@ -1081,6 +1081,7 @@ def _holder_question_episodes(row, task, holder, project, resolver, pending_revi
     caller runs this before its terminal return, so a question on a task that later closes ends
     'closed_unanswered' at closed_at and reaches the metrics while the waiting list shows nothing.
     """
+    from activity import history_comment_entry_id
     from lane_state import ROLES
     asks = []
     for comment in row.get('comments') or []:
@@ -1097,7 +1098,8 @@ def _holder_question_episodes(row, task, holder, project, resolver, pending_revi
         position = {str(e.get('entry_id')): index for index, e in enumerate(entries)}
         ordered = []
         for cid, target in asks:
-            pos = position.get('%s-c%s' % (task, cid))
+            # The same bounded ``<task>-c<comment id>`` the snapshot emits (kittrial-5bb.529 r6, N3).
+            pos = position.get(history_comment_entry_id(task, cid))
             if pos is not None:
                 ordered.append((pos, cid, target))
         ordered.sort()
@@ -1215,6 +1217,7 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
     open_checkpoint_ep = None
 
     # --- Sources 1 & 2: holder-anchored checkpoint chain H ---
+    from activity import history_comment_entry_id
     from lane_state import FAULT_STATE
     paired_ls_map = _paired_holder_lane_states(row, task, holder)
     fault_cids = {cid for cid, (_c, p) in paired_ls_map.items() if p.get('state') == FAULT_STATE}
@@ -1437,7 +1440,7 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                         selected = [
                             e for e in snap['entries']
                             if e.get('kind') == 'comment'
-                            and e.get('entry_id') != f'{task}-c{cid}'
+                            and e.get('entry_id') != history_comment_entry_id(task, cid)
                             and (not anchor_ts or str(e.get('timestamp') or '') > anchor_ts)
                         ]
                         auth_fn = lambda author: resolver.matches(
@@ -2002,6 +2005,23 @@ def _median_seconds(values):
     if len(s) % 2 == 1:
         return s[mid]
     return int(round((s[mid - 1] + s[mid]) / 2.0))
+
+
+def nearest_rank_percentile(values, pct):
+    """Shared nearest-rank percentile over a sequence of numeric durations (kittrial-5bb.637).
+
+    Returns ``None`` for empty input. ``pct`` must be in ``(0, 100]``.
+    Nearest-rank index is ``ceil(pct / 100 * N) - 1`` (clamped to ``[0, N - 1]``).
+    """
+    if not values:
+        return None
+    if not isinstance(pct, (int, float)) or pct <= 0 or pct > 100:
+        raise ValueError('pct must be in (0, 100]')
+    s = sorted(values)
+    n = len(s)
+    rank = int(-(-(pct * n) // 100))  # exact ceiling division without float drift for integer pct
+    idx = max(0, min(n - 1, rank - 1))
+    return s[idx]
 
 
 def compute_daily_metrics(rows, *, now=None, days=DEFAULT_METRICS_DAYS, project=None,

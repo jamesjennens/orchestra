@@ -648,6 +648,13 @@
       ],
       "timeout_seconds": 600,
       "note": "covers read_cache.py:425 one-day history cache retention boundary (tests/test_changes_since_checkpoint.py:502, :821, :846)"
+    },
+    {
+      "module": "tests.test_wake_path_637",
+      "covers": [
+        "wake_status.py"
+      ],
+      "timeout_seconds": 600
     }
   ],
   "stamp_only_wall_clock": {

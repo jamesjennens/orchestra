@@ -2867,7 +2867,7 @@ def work_row(warnings=(WARNING,)):
 
 
 _PASSWORD_FORMS_RUN = {}
-FOCUS_KEYS = ('signInFocus', 'signInFocusKeptWhenTyping', 'redeemFocus', 'accountFocus')
+FOCUS_KEYS = ('signInFocus', 'signInFocusKeptWhenTyping', 'redeemFocus', 'accountFocus', 'accountOneCharCancel')
 
 
 class LoginNameCopyCase(unittest.TestCase):
@@ -2940,7 +2940,7 @@ class PasswordPageCase(unittest.TestCase):
             'accountHintFive': 'At least 5 characters.',
             'accountFourChars': 'Use at least 5 characters.',
             'accountFourCharsCalls': 0,
-            'accountFiveCharsCalls': 1,
+            'accountFiveCharsCalls': 2,
             'accountFiveCharsMessage': 'Password changed. All sessions have been signed out; sign in again.',
             'accountHintRaised': 'At least 8 characters. A short sentence is easier to remember.',
             'accountTooShort': 'Use at least 8 characters.',
@@ -2976,6 +2976,10 @@ class PasswordPageCase(unittest.TestCase):
             'redeemSignedOutOneCharCalls': 1,
         }, {k: v for k, v in observed.items() if k not in FOCUS_KEYS})
 
+    def test_change_password_cancel_leaves_form_without_success(self):
+        self.assertEqual({'next': 'x', 'statusHidden': True, 'status': '', 'sameForm': True},
+                         self._observed()['accountOneCharCancel'])
+
     def test_sign_in_cursor_opens_in_the_username_box(self):
         self.assertEqual('username', self._observed()['signInFocus'])
 
@@ -2987,6 +2991,23 @@ class PasswordPageCase(unittest.TestCase):
 
     def test_change_password_cursor_opens_in_the_current_password(self):
         self.assertEqual('current', self._observed()['accountFocus'])
+
+    def test_agent_impact_preview_requires_confirmation(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed; the static password checks still apply')
+        tests = Path(__file__).resolve().parent
+        done = run_node_module(self, node, 'await import(process.argv[1])',
+                               (tests / 'web_account_agent_policy.mjs').as_uri(),
+                               (tests / 'web_dom_shim.mjs').as_uri(),
+                               (WEB / 'js' / 'api.js').as_uri(),
+                               (WEB / 'js' / 'views' / 'admin.js').as_uri(),
+                               (WEB / 'js' / 'views' / 'auth.js').as_uri())
+        self.assertEqual(0, done.returncode, done.stderr[-3000:])
+        observed = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertIs(True, observed['ok'])
+        self.assertEqual('api defaults, redeem, password, Home reset both defaults, Office policy, disable',
+                         observed['checks'])
 
 
 class ReviewQueueWarningsTests(unittest.TestCase):
@@ -3243,6 +3264,105 @@ class CanonicalReadCostCase(EndpointCase):
         self.assertEqual(200, work.status, work.data)
         self.assertEqual(http_service.ME_WORK_DETAIL_MAX, self.backend.calls.count('brief'))
         self.assertEqual(http_service.ME_WORK_DETAIL_MAX + 3, len(work.data['assigned']))
+
+
+class AccountChangeReviewR6NodeTests(unittest.TestCase):
+    def test_policy_order_confirmation_lifetime_and_preview_markers(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        tests = Path(__file__).resolve().parent
+        done = run_node_module(self, node, 'await import(process.argv[1])',
+                               (tests / 'web_account_change_review_r6.mjs').as_uri(),
+                               (tests / 'web_dom_shim.mjs').as_uri(),
+                               (WEB / 'js' / 'views' / 'admin.js').as_uri(),
+                               (WEB / 'js' / 'views' / 'auth.js').as_uri())
+        self.assertEqual(0, done.returncode, done.stderr[-3000:])
+        observed = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual({'ok': True, 'checks': 'policy order, confirmation lifetime, preview markers'}, observed)
+
+
+class AccountChangeReviewR7NodeTests(unittest.TestCase):
+    def _run(self, group):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        tests = Path(__file__).resolve().parent
+        with mock.patch.dict(os.environ, {'R7_ONLY': group}):
+            done = run_node_module(self, node, 'await import(process.argv[1])',
+                                   (tests / 'web_account_change_review_r7.mjs').as_uri(),
+                                   (tests / 'web_dom_shim.mjs').as_uri(),
+                                   (WEB / 'js' / 'views' / 'admin.js').as_uri(),
+                                   (WEB / 'js' / 'views' / 'auth.js').as_uri())
+        self.assertEqual(0, done.returncode, done.stderr[-3000:])
+        observed = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual({'ok': True, 'checks': 'r7 policy state, confirmation lifetime and preview feedback'}, observed)
+
+    def test_failed_policy_read_says_and_sends_revocation(self):
+        self._run('fallback')
+
+    def test_failed_refresh_retains_saved_home_policy(self):
+        self._run('policy-refresh')
+
+    def test_late_panel_read_does_not_replace_newer_row_policy(self):
+        self._run('policy-late')
+
+    def test_initial_row_read_first_still_draws_latest_policy(self):
+        self._run('policy-initial-order')
+
+    def test_committed_save_wins_over_row_read(self):
+        self._run('policy-save-read')
+
+    def test_row_refresh_updates_policy_editor_and_dialog(self):
+        self._run('policy-row-refresh')
+
+    def test_overlapping_policy_saves_are_serialized(self):
+        self._run('policy-save-overlap')
+
+    def test_policy_change_requires_new_disable_preview(self):
+        self._run('disable-policy-change')
+
+    def test_password_edit_restore_expires_confirmation(self):
+        self._run('account-edit')
+
+    def test_password_double_submit_has_one_final(self):
+        self._run('account-double')
+
+    def test_password_edit_during_preview_drops_result(self):
+        self._run('account-preview-edit')
+
+    def test_password_edit_during_confirmation_drops_result(self):
+        self._run('account-confirm-edit')
+
+    def test_password_non429_final_requires_new_preview(self):
+        self._run('account-final-error')
+
+    def test_password_preview_refusal_uses_field_not_banner(self):
+        self._run('password-preview-errors')
+
+    def test_redemption_edit_restore_expires_confirmation(self):
+        self._run('redemption-edit')
+
+    def test_redemption_double_submit_has_one_final(self):
+        self._run('redemption-double')
+
+    def test_redemption_edit_during_preview_drops_result(self):
+        self._run('redemption-preview-edit')
+
+    def test_redemption_edit_during_confirmation_drops_result(self):
+        self._run('redemption-confirm-edit')
+
+    def test_redemption_edit_during_final_requires_new_preview(self):
+        self._run('redemption-final-edit')
+
+    def test_empty_password_preview_has_visible_error(self):
+        self._run('empty-password')
+
+    def test_empty_redemption_preview_has_visible_error(self):
+        self._run('empty-redemption')
+
+    def test_empty_disable_preview_has_visible_error(self):
+        self._run('empty-disable')
 
 
 if __name__ == '__main__':

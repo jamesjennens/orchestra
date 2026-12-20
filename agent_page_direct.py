@@ -227,11 +227,14 @@ def new_index(database, clock_utc, closed_open, guard_row, fingerprint):
     return entry
 
 
-def build_batch(projects, index, guard_only=()):
+def build_batch(projects, index, guard_only=(), cold=()):
     """The whole read for one agents request: ``projects`` is [(project id, database name)] of the caller's
     already-authorized projects (V1, b); ``index`` maps project id to its index entry. ``guard_only`` are the other
     candidates, whose index must be (re)built after the work path reads them: only their guard is read, in the same
-    transaction, so a page starts ONE dolt process (r7, codexrev 9; PM a). One read-only transaction."""
+    transaction, so a page starts ONE dolt process (r7, codexrev 9; PM a). ``cold`` are the projects with an ABSENT
+    index: their rows are read in this same transaction too, so a clean first page can build their index without a
+    work process (kittrial-5bb.596 r3 F2); a damaged index is not cold and takes the work path. One read-only
+    transaction."""
     lines = ['START TRANSACTION READ ONLY;',
              "SELECT '_/clock' AS q, JSON_ARRAYAGG(JSON_OBJECT('t', UTC_TIMESTAMP(6))) AS j FROM DUAL;"]
     for pid, db in projects:
@@ -239,10 +242,12 @@ def build_batch(projects, index, guard_only=()):
         if entry is None:
             entry = {'t': '1970-01-01 00:00:00', 'closed_open': []}      # pure tests; the reader never sends this
         lines.extend(_project_queries(pid, db, entry))
+    for pid, db in cold:
+        lines.extend(_project_queries(pid, db, {'t': '1970-01-01 00:00:00', 'closed_open': []}))
     lines.extend(_guard_query(pid, db) for pid, db in guard_only)
     # r10 (GLM MUST-1): every project's working set, so a fallback is prepared for an index rebuild only when the
     # export cache it answers from can hold what this guard read.
-    lines.extend(_dirty_query(pid, db) for pid, db in list(projects) + list(guard_only))
+    lines.extend(_dirty_query(pid, db) for pid, db in list(projects) + list(cold) + list(guard_only))
     lines.append('COMMIT;')
     return '\n'.join(lines) + '\n'
 
@@ -629,6 +634,16 @@ def write_index(project, entry):
     from pathlib import Path
     import coordination
     coordination.atomic(Path(project) / INDEX_NAME, entry)
+
+
+def index_absent(project):
+    """True only when NO index file exists (kittrial-5bb.596 r3 F2). An existing but unreadable or invalid
+    file is damaged, not absent, and keeps the .592 visible work-path fallback."""
+    from pathlib import Path
+    try:
+        return not os.path.lexists(Path(project) / INDEX_NAME)
+    except OSError:
+        return False
 
 
 def index_usable(entry, database, fingerprint):

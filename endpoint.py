@@ -93,7 +93,13 @@ def comment_contact_authority(root, path, operators, authority_config=None, stat
         if 'state' not in cached:
             try:
                 from http_authority import read_state, AuthorityDenied
-                store = authority_config.store if authority_config is not None else root / 'http-state.json'
+                if authority_config is not None:
+                    store = authority_config.store
+                else:
+                    from admin import resolve_http_state_path
+                    store, _ = resolve_http_state_path(root)
+                    if store is None:
+                        store = root / 'http-state.json'
                 cached['state'] = read_state(store)
             except (ValueError, OSError, AuthorityDenied):
                 cached['state'] = None
@@ -1928,7 +1934,7 @@ def execute_jjbp_staging(root, request, *, wrapper, key_projects, key_principal)
 
 
 def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-            rows=None,authority_state=None,*,_jjbp_wrapper=None):
+            rows=None,authority_state=None,attention_bound=None,*,_jjbp_wrapper=None):
     key_project_refusal(request,key_projects)
     # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
     # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
@@ -1948,15 +1954,41 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
     import interface_lock
     try:
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
-                        rows=rows,authority_state=authority_state,jjbp_wrapper=_jjbp_wrapper)
+                        rows=rows,authority_state=authority_state,attention_bound=attention_bound,
+                        jjbp_wrapper=_jjbp_wrapper)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
+def _briefing_membership(root,authority_config=None):
+    """The membership snapshot the checkpoint writer's coordinator set reads (kittrial-5bb.663 r2 cx01).
+
+    The lane board reads the same authority document, so both name the same coordinator. It is read only
+    while the waiting_on_actor switch is ON: with the switch off nothing is resolved and nothing can refuse.
+    No authority document is None (a host with no web service: operators only, as the board counts it).
+    An unreadable one refuses the write, because a coordinator set read from a damaged document could name
+    the wrong person.
+    """
+    from admin import waiting_on_actor_writes
+    if not waiting_on_actor_writes(root):
+        return None
+    store=authority_config.store if authority_config is not None else root/'http-state.json'
+    if not os.path.lexists(str(store)):
+        return None
+    try:
+        import http_authority
+        state=http_authority.read_state(store)
+    except Exception as error:      # noqa: BLE001 - any failure to read is a refusal here, never a guess
+        raise ValueError('the authority document could not be read, so the coordinator set for '
+                         'waiting_on_actor cannot be checked (%s)'%type(error).__name__) from None
+    return state if isinstance(state,dict) else None
+
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-             rows=None,authority_state=None,jjbp_wrapper=None):
+             rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None):
     # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
     if rows is not None and not (isinstance(request,dict) and request.get('action')=='work'):
+        raise ValueError('Rows are given only to the work read')
+    if attention_bound is not None and rows is None:
         raise ValueError('Rows are given only to the work read')
     if isinstance(request,dict) and request.get('action')=='delivery':
         from review_workflow import DELIVERY_SSH_ONLY_HTTP
@@ -2267,6 +2299,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                             ]
                 except (OSError, ValueError, http_authority.AuthorityDenied):
                     read_context['authority_state'] = None
+                if action == 'wait' and '--coordinator' in args:
+                    read_context['wake_status_root'] = Path(store).parent
+                    if (authority_config is not None and isinstance(request, dict)
+                            and isinstance(request.get('wake_context'), dict)):
+                        read_context['wake_context'] = request['wake_context']
                 read_context['attention_service'] = authority_config is not None and (
                     require_authority or (action == 'work' and '--wake-candidates' in args))
                 if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
@@ -2357,6 +2394,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 ci_gate=ci_gate,
                                 # Only the direct read passes rows: every other read's call is as it was.
                                 **({'rows':rows} if rows is not None else {}),
+                                **({'attention_bound':attention_bound} if attention_bound is not None else {}),
                                 **read_context)
             # A handoff request and a decline are recorded in the kit's handoff journal and move
             # nothing in bd, so the runner saw no write; they are writes all the same (review
@@ -3424,7 +3462,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              identity_names=assignee_display_names(root,path,authority_config),
                                                              git_observation=brief_git_obs,
                                                              standards_same_party_pair=std_pair,
-                                                             standards_active_person=std_active),'stderr':''.join(run_warnings)}
+                                                             standards_active_person=std_active,
+                                                             # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
+                                                             authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),briefing_effect,
                                authority_config=authority_config,

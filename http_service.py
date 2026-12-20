@@ -51,7 +51,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 import actor_names
 import agent_prompts
 import bd_refusals
-from field_limits import DESCRIPTION_MAX, DESCRIPTION_TOO_LONG
+from field_limits import DESCRIPTION_MAX, DESCRIPTION_TOO_LONG, MAX_ATTACHMENT_BYTES
 from review_workflow import TEXT_LIMITS, limited
 
 #: The approval_basis field value for each basis the approve route names (kittrial-5bb.515 B, with the
@@ -72,7 +72,7 @@ import task_files
 import rooms
 from coordination import MERGE_SLOT_SUFFIX, is_merge_slot, merge_slot_sentence
 from reserved_comments import (ANCHOR_READ_IDS_MAX, carries_record_label, hide_records,
-                               is_record_anchor)
+                               is_record_anchor, is_record_comment)
 from http_auth import (Principal, AGENT_CREDENTIAL_POLICY_FIELDS, AGENT_CREDENTIAL_PROFILES,
                        AGENT_ROLES, AGENT_SECRET_ENV, agent_secret_file, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF, CAP_AGENTS,
                        CAP_NUDGE_CARRY, NUDGES_SCOPE, FENCED_SCOPES,
@@ -127,8 +127,13 @@ MAX_BODY_BYTES = 262144
 #: only after authentication, the capability and the membership role passed (_read_deferred_body).
 DESIGN_BODY_BYTES = 1536 * 1024
 MAX_ATTACHMENTS = 8
-MAX_ATTACHMENT_BYTES = 65536
+#: Reused from ``field_limits.MAX_ATTACHMENT_BYTES`` (64 KiB, kittrial-5bb.529 condition 3).
 MAX_ATTACHMENT_TOTAL = 262144
+#: Opt-in history capabilities confirmed in ``/history`` responses when any new selector is used
+#: (kittrial-5bb.529 condition 4: lets clients detect old servers that ignore unknown query keys).
+HISTORY_CAPABILITIES = ('order', 'since', 'whole', 'entry')
+#: Aggregate encoded JSON payload cap per opt-in whole-body history page (1 MiB).
+HISTORY_WHOLE_PAGE_BYTES = 1024 * 1024
 MAX_FILENAME = 128
 MAX_PAGE = 100
 DEFAULT_PAGE = 50
@@ -445,17 +450,24 @@ def _slice_logical_entries(items, offset, limit):
     return [item for group in _logical_entries(items)[offset:offset + limit] for item in group]
 
 
-def _pack_history_cursor(cursor, project_id, task_id, recent):
-    """Compact a canonical ``briefing.history_page`` token by omitting route-known fields."""
+def _pack_history_cursor(cursor, project_id, task_id, newest, *, since=None, kind=None, whole=False):
+    """Compact a canonical ``briefing.history_page`` token by omitting route-known fields.
+
+    Every selector (``project``, ``task``, ``order``, ``since``, ``kind``, ``whole``) is
+    already bound into the HMAC-signed HTTP cursor's ``b`` digest, so omitting those
+    route-known fields keeps even max-length project/task/checkpoint opt-in cursors well
+    under ``MAX_CURSOR`` (512 chars; kittrial-5bb.529 r3).
+    """
     if cursor is None or not isinstance(cursor, str):
         return cursor
     try:
-        from briefing import untoken
+        from briefing import HISTORY_SNAPSHOT_RULES_VERSION, untoken
         c = untoken(cursor)
-        if (not isinstance(c, dict) or c.get('v') != 1 or c.get('kind') != 'history'
+        if (not isinstance(c, dict) or c.get('v') != HISTORY_SNAPSHOT_RULES_VERSION or c.get('kind') != 'history'
                 or c.get('project') != str(project_id) or c.get('task') != str(task_id)
-                or c.get('since') is not None or c.get('entry_kind') is not None
-                or c.get('order', 'oldest') != ('newest' if recent else 'oldest')):
+                or c.get('since') != since or c.get('entry_kind') != kind
+                or bool(c.get('whole', False)) != bool(whole)
+                or c.get('order', 'oldest') != ('newest' if newest else 'oldest')):
             return cursor
         snap_bytes = bytes.fromhex(c['snapshot'])
         snap_b64 = base64.urlsafe_b64encode(snap_bytes).decode('ascii').rstrip('=')
@@ -469,39 +481,63 @@ def _pack_history_cursor(cursor, project_id, task_id, recent):
             packed.append(scp)
             if mcp:
                 packed.append(True)
+        # Trailing int rules_version binds visibility rules inside the signed cursor without
+        # altering the [snap_b64, index, offset, ...] prefix layout (kittrial-5bb.529 r4).
+        packed.append(HISTORY_SNAPSHOT_RULES_VERSION)
         return packed
     except Exception:
         return cursor
 
 
-def _unpack_history_cursor(packed, project_id, task_id, recent):
+def _unpack_history_cursor(packed, project_id, task_id, newest, *, since=None, kind=None, whole=False):
     """Restore a canonical ``briefing.history_page`` token from :func:`_pack_history_cursor`."""
-    if packed is None or isinstance(packed, str):
+    if packed is None:
+        return None
+    from briefing import HISTORY_SNAPSHOT_RULES_VERSION, token, untoken
+    if isinstance(packed, str):
+        # String continuations (including pre-r3 kind=comment/kind=event default cursors)
+        # must carry the current rules generation; pre-r4 strings get the restart error (r5).
+        try:
+            c = untoken(packed)
+        except ValueError:
+            raise conflict('History snapshot unavailable/expired; restart history without a cursor') from None
+        if (not isinstance(c, dict) or c.get('kind') != 'history'
+                or type(c.get('v')) is not int or c.get('v') != HISTORY_SNAPSHOT_RULES_VERSION):
+            raise conflict('History snapshot unavailable/expired; restart history without a cursor')
         return packed
-    if not isinstance(packed, list) or len(packed) not in (3, 4, 5):
+    if not isinstance(packed, list) or len(packed) not in (3, 4, 5, 6):
         raise conflict('Invalid cursor')
-    snap_b64, index, start = packed[0], packed[1], packed[2]
+    # Pre-r4 packed cursors lacked the trailing integer rules_version element.
+    if len(packed) == 3 or type(packed[-1]) is not int:
+        raise conflict('History snapshot unavailable/expired; restart history without a cursor')
+    if packed[-1] != HISTORY_SNAPSHOT_RULES_VERSION:
+        raise conflict('History snapshot unavailable/expired; restart history without a cursor')
+    body = packed[:-1]
+    snap_b64, index, start = body[0], body[1], body[2]
     if not isinstance(snap_b64, str) or type(index) is not int or type(start) is not int:
         raise conflict('Invalid cursor')
     try:
-        from briefing import token
         padded = snap_b64 + '=' * (-len(snap_b64) % 4)
         digest = base64.urlsafe_b64decode(padded.encode('ascii')).hex()
         if len(digest) != 64:
             raise ValueError('bad snapshot digest')
-        c = {'v': 1, 'kind': 'history', 'project': str(project_id), 'task': str(task_id),
-             'snapshot': digest, 'since': None, 'index': index, 'offset': start}
-        if recent:
+        c = {'v': HISTORY_SNAPSHOT_RULES_VERSION, 'kind': 'history', 'project': str(project_id), 'task': str(task_id),
+             'snapshot': digest, 'since': since, 'index': index, 'offset': start}
+        if newest:
             c['order'] = 'newest'
-        if len(packed) >= 4 and packed[3] is not None:
-            scp = packed[3]
+        if kind is not None:
+            c['entry_kind'] = kind
+        if whole:
+            c['whole'] = True
+        if len(body) >= 4 and body[3] is not None:
+            scp = body[3]
             if not isinstance(scp, str):
                 raise ValueError('bad scp')
             if scp.startswith('~'):
                 scp = str(task_id) + '-' + scp[1:]
             c['scp'] = scp
-        if len(packed) == 5:
-            if packed[4] is not True:
+        if len(body) == 5:
+            if body[4] is not True:
                 raise ValueError('bad mcp')
             c['mcp'] = True
         return token(c)
@@ -705,6 +741,9 @@ class InProcessBackend:
     # Disposable local installations use the same opt-in write semantics.
     review_workflow_writes = False
     lane_state_defer_writes = False
+    #: kittrial-5bb.663 (A): the deployment root whose ``waiting_on_actor_writes`` switch the
+    #: checkpoint writer reads (and whose audit gives the flip time). None: the switch is OFF.
+    waiting_on_actor_root = None
     #: Optional project-directory root holding per-project ``.ci-gate.json`` files for
     #: ``--backend inprocess`` (kittrial-5bb.680 G1). Without a configured root, the
     #: disposable in-process backend has no host project directory and reads ``mode: off``.
@@ -1462,7 +1501,8 @@ class InProcessBackend:
                 record = dict(id='comment_' + secrets.token_hex(8), issue_id=task['id'], author=actor,
                               text=argv[3], created_at=now_iso(self.service._now()))
                 task.setdefault('comments', []).append(record)
-                self._event(project_id, task['id'], 'comment', principal, actor)
+                self._event(project_id, task['id'], 'comment', principal, actor,
+                            comment_id=record['id'])
                 return json.dumps(record)
             raise ValueError('unexpected native command')
         try:
@@ -1472,17 +1512,38 @@ class InProcessBackend:
             raise files_error(refusal) from None
         return dict(result, status=status)
 
-    def _event(self, project_id, task_id, action, principal, actor=None):
-        events = self.state.setdefault('events', [])
-        moment = now_iso(self.service._now())
-        events.append({'time': moment, 'project': project_id,
-                       'task': task_id, 'action': action, 'user_id': principal.user_id,
-                       'actor': actor or principal.actor})
-        task = self.state['tasks'].get(task_id) if task_id else None
-        if isinstance(task, dict):
-            task['updated_at'] = moment
-        if len(events) > 5000:
-            del events[:len(events) - 5000]
+    def _event(self, project_id, task_id, action, principal, actor=None, *, comment_id=None):
+        with self.service.store.lock:
+            events = self.state.setdefault('events', [])
+            moment = now_iso(self.service._now())
+            trimmed = int(self.state.get('events_trimmed') or 0)
+            seq = trimmed + len(events)
+            events.append({'time': moment, 'project': project_id,
+                           'task': task_id, 'action': action, 'user_id': principal.user_id,
+                           'actor': actor or principal.actor})
+            if comment_id is not None:
+                # Side-index uses JSON-durable string keys so associations survive Store reload
+                # without adding keys to stored event dicts (kittrial-5bb.529 r4).
+                self.state.setdefault('event_comment_ids', {})[str(seq)] = comment_id
+            task = self.state['tasks'].get(task_id) if task_id else None
+            if isinstance(task, dict):
+                task['updated_at'] = moment
+            if len(events) > 5000:
+                dropped = len(events) - 5000
+                del events[:dropped]
+                # Track evicted count so monotonic `-eN` IDs never shift onto a different event
+                # after a trim (kittrial-5bb.529 ruling 4); event dicts themselves stay untouched.
+                new_trimmed = trimmed + dropped
+                self.state['events_trimmed'] = new_trimmed
+                cid_map = self.state.get('event_comment_ids')
+                if isinstance(cid_map, dict):
+                    for old_k in list(cid_map):
+                        try:
+                            old_seq = int(old_k)
+                        except (TypeError, ValueError):
+                            continue
+                        if old_seq < new_trimmed:
+                            del cid_map[old_k]
 
     def _task(self, project_id, task_id):
         task = self.state['tasks'].get(task_id)
@@ -1567,9 +1628,46 @@ class InProcessBackend:
                       author=principal.actor, text=payload['text'],
                       created_at=now_iso(self.service._now()))
         task.setdefault('comments', []).append(record)
-        self._event(project_id, task['id'], 'comment', principal)
+        self._event(project_id, task['id'], 'comment', principal,
+                    comment_id=record['id'])
         self.state['events'][-1]['detail'] = record['text']
         return record
+
+    def _actor_lane(self, declared, task, project_id):
+        """kittrial-5bb.663 (A): ``(lane, warnings)`` with ``waiting_on_actor`` where one actor resolves.
+
+        Coordinators are the lane board's set (``work.project_coordinators``); reviewers are the
+        invited reviewers of this task's open review request. Nothing is read or added while the
+        switch is off.
+        """
+        import admin, lane_state, work
+        from datetime import datetime, timezone
+        from waits import _AuthorityResolver
+        root = self.waiting_on_actor_root
+        enabled = bool(root is not None and admin.waiting_on_actor_writes(root))
+        flip_warnings = []
+        flip = admin.waiting_on_actor_flip_at(root, warnings=flip_warnings) if enabled else None
+        if not isinstance(declared, dict):
+            return declared, []
+        reviewers, coordinators = [], []
+        if enabled:
+            records = self.state.get('contributions', {}).get(task['id'], [])
+            contributions = [r for r in records if r.get('kind') == 'contribution']
+            current = contributions[-1]['id'] if contributions else None
+            closed = task.get('status') == 'closed'
+            reviewers = sorted({str(inv['reviewer'])
+                                for inv in self._attention_invitations(records, current, closed=closed)})
+            # The lane board's coordinator set (kittrial-5bb.663 r2 cx01): the installation operators AND the
+            # membership snapshot, the same inputs the board passes to work.project_coordinators.
+            operators = admin.operators(root)
+            coordinators = sorted(work.project_coordinators(
+                _AuthorityResolver(project_id, operators=operators, authority_state=self.service.state),
+                self.service.state, project_id))
+        now = datetime.fromtimestamp(self.service._now(), timezone.utc)
+        applied, warnings = lane_state.apply_waiting_on_actor(
+            declared, {'coordinator': coordinators, 'reviewer': reviewers},
+            enabled=enabled, flip_at=flip, now=now)
+        return applied, flip_warnings + warnings
 
     def _checkpoint_add(self, principal, project_id, payload):
         task = self._task(project_id, payload.get('task_id'))
@@ -1592,6 +1690,7 @@ class InProcessBackend:
                   'actor': payload.get('actor') or principal.actor,
                   'open_items': open_items,
                   'created_at': now_iso(self.service._now())}
+        actor_warnings = []
         if 'lane_state' in payload:
             import lane_state
             declared = dict(payload['lane_state']) if isinstance(payload['lane_state'], dict) else payload['lane_state']
@@ -1606,9 +1705,13 @@ class InProcessBackend:
                 # wait this record continues, as the native writer and the board measure it.
                 history = [(item.get('actor'), item['lane_state'].get('state'), item.get('created_at'))
                            for item in checkpoints if isinstance(item.get('lane_state'), dict)]
-                lane_state.validate(declared, task['id'], now=moment,
-                                    began=lane_state.own_job_write_began(history, record['actor'], moment))
+                began = lane_state.own_job_write_began(history, record['actor'], moment)
+                lane_state.validate(declared, task['id'], now=moment, began=began)
                 lane_state.check_defer_write(declared, self.lane_state_defer_writes)
+                declared, actor_warnings = self._actor_lane(declared, task, project_id)
+                # kittrial-5bb.663 r3 F2: the RESOLVED record is validated whole, with the same clock and wait, before
+                # it is stored; the declared one was validated above, before the actor was added.
+                lane_state.validate(declared, task['id'], now=moment, began=began)
             except ValueError as error:
                 raise invalid(str(error)) from None
             if (isinstance(declared, dict) and 'not_before' in declared
@@ -1619,7 +1722,10 @@ class InProcessBackend:
         checkpoints.append(record)
         task['version'] += 1
         self._event(project_id, task['id'], 'checkpoint-added', principal, record['actor'])
-        return {'checkpoint': record, 'task_version': task['version']}
+        answer = {'checkpoint': record, 'task_version': task['version']}
+        if actor_warnings:
+            answer['warnings'] = actor_warnings
+        return answer
 
     def approval_basis_advertised(self, project_id=None):
         """Whether this backend's review help lists ``approval_basis`` for ``approve`` (kittrial-5bb.515).
@@ -2635,27 +2741,319 @@ class InProcessBackend:
                 return item
         raise not_found('Contribution not found')
 
+    def _task_history_entries(self, project_id, task_id):
+        """Canonicalized in-process task history entries without mutating ``state['events']``.
+
+        Takes one consistent snapshot under the existing ``service.store.lock`` (refusing
+        record anchors and reading ``events_trimmed``, ``event_comment_ids``, ``events``,
+        and ``task['comments']`` atomically; kittrial-5bb.529 r3). Suppresses reserved
+        comments (including detail-less comment events matched to a reserved native
+        comment), assembles already-fragmented legacy entries into logical entries before
+        ID/body projection, and derives each entry's ID in priority order:
+        1. explicit ``event['entry_id']`` if present -> seq-bound Form X
+           (``activity.history_entry_id_variant(raw, seq0)`` = ``<prefix>~sha:<sha256>~e<seq0>``);
+        2. exact ``<task>-c<comment_id>`` from ``event_comment_ids[seq]`` (or an
+           unambiguous ``(author, created_at, text)`` match for legacy state), normalized
+           into Form V (verbatim) or Form H (``<prefix>~sha:<sha256>``);
+        3. ``<task>-e<trimmed + global_index>`` (identical to :meth:`_wait_activity_marker`
+           before any 5000-entry trim), normalized into Form V or Form H.
+
+        Forms V, H and X are pairwise disjoint and each entry's ID depends only on its
+        own stored event and persisted global sequence number ``seq0 = trimmed + idx0``
+        (kittrial-5bb.529 r7, c1), so an emitted ID never changes owner across trims or
+        reloads and :meth:`task_history_entry` never has two holders of one ID.
+        """
+        from activity import (history_entry_id_variant, normalize_history_entry_id, parse_moment,
+                              utc_text)
+        from briefing import HISTORY_ENTRY_ID_MAX
+        with self.service.store.lock:
+            task = self._task(project_id, task_id)
+            self._refuse_record_anchor_row(task)
+            trimmed = int(self.state.get('events_trimmed') or 0)
+            raw_cid_map = dict(self.state.get('event_comment_ids') or {})
+            cid_map = {
+                int(k): v for k, v in raw_cid_map.items()
+                if type(k) is int or (isinstance(k, str) and k.isascii() and k.isdigit())
+            }
+            events_snap = [
+                (global_idx, dict(event))
+                for global_idx, event in enumerate(self.state.get('events') or [])
+                if isinstance(event, dict)
+                and event.get('project') == project_id
+                and event.get('task') == task_id
+            ]
+            comments_snap = [
+                dict(c) for c in (task.get('comments') or [])
+                if isinstance(c, dict) and c.get('id') is not None
+            ]
+
+        comments_by_id = {c['id']: c for c in comments_snap}
+        claimed_cids = set(cid_map.values())
+        unclaimed_comments = [c for c in comments_snap if c['id'] not in claimed_cids]
+        # ``unclaimed_source[n]`` is the index of ``unclaimed_comments[n]`` in ``comments_snap``.
+        unclaimed_source = [ci for ci, c in enumerate(comments_snap) if c['id'] not in claimed_cids]
+
+        def matches_detail(comment, ev):
+            """The exact (text, author, time) claim of one detailed comment event."""
+            return (comment.get('text') == ev.get('detail')
+                    and comment.get('author') in (ev.get('actor'), None, '')
+                    and (not comment.get('created_at') or not ev.get('time')
+                         or comment.get('created_at') == ev.get('time')))
+
+        # Group already-fragmented legacy events (continued=True sequences) into logical entries.
+        groups = []
+        current = []
+        for pair in events_snap:
+            current.append(pair)
+            if not pair[1].get('continued'):
+                groups.append(current)
+                current = []
+        if current:
+            groups.append(current)
+
+        # A detailed comment event owns the comment its exact (author, time, text) matches, the
+        # same claim the pairing walk below makes for it. A same-second detail-less event then pairs,
+        # in order, with the comments that are left (kittrial-5bb.529 r6, N2): comments and their
+        # events are appended in lockstep, so in-order pairing is exact at ``trimmed == 0`` and the
+        # ordinary task-file record beside a reserved comment is neither dropped nor duplicated.
+        exact_claims = set()
+        for grp in groups:
+            idx0, ev0 = grp[0]
+            if (ev0.get('action') != 'comment' or ev0.get('entry_id') or ev0.get('detail') is None
+                    or any('body' in ev for _i, ev in grp) or (trimmed + idx0) in cid_map):
+                continue
+            for ci, comment in enumerate(comments_snap):
+                if (ci not in exact_claims and comment['id'] not in claimed_cids
+                        and matches_detail(comment, ev0)):
+                    exact_claims.add(ci)
+                    break
+
+        # Count unmapped surviving comment events per (actor, time, detail) so that after a
+        # trim we never match a surviving event to an evicted duplicate comment.
+        unmapped_counts = {}
+        for grp in groups:
+            idx0, ev0 = grp[0]
+            if ev0.get('action') == 'comment' and not ev0.get('entry_id') and (trimmed + idx0) not in cid_map:
+                key = (ev0.get('actor'), ev0.get('time'), ev0.get('detail'))
+                unmapped_counts[key] = unmapped_counts.get(key, 0) + 1
+
+        pairs = []
+        for grp in groups:
+            idx0, ev0 = grp[0]
+            seq0 = trimmed + idx0
+            action = ev0.get('action')
+            detail = ev0.get('detail')
+            if action == 'comment' and is_record_comment(detail):
+                continue
+
+            # Require one uniform entry identity across every multi-fragment group (r5).
+            if len(grp) > 1:
+                first_eid = ev0.get('entry_id')
+                if (not isinstance(first_eid, str) or not first_eid
+                        or any(ev.get('entry_id') != first_eid for _i, ev in grp[1:])):
+                    continue
+
+            has_fragment_body = any('body' in ev for _i, ev in grp)
+            if has_fragment_body:
+                # Validate offset and body types BEFORE sorting so malformed rows never raise 500 (r5).
+                if any(type(ev.get('body_offset', 0)) is not int or not isinstance(ev.get('body'), str)
+                       for _i, ev in grp):
+                    continue
+                ordered = sorted(enumerate(grp), key=lambda pair: (pair[1][1].get('body_offset', 0), pair[0]))
+                ordered_raws = [ev for _pos, (_i, ev) in ordered]
+                # Drop incomplete fragment groups (e.g., first fragment evicted by a 5000-event
+                # trim) so an entry ID never returns a truncated body with a new SHA-256 (r4).
+                expected_offset = 0
+                complete = True
+                for ev in ordered_raws:
+                    frag_offset = ev.get('body_offset', 0)
+                    frag_body = ev.get('body')
+                    if (type(frag_offset) is not int or frag_offset != expected_offset
+                            or not isinstance(frag_body, str)):
+                        complete = False
+                        break
+                    expected_offset += len(frag_body)
+                if complete and ordered_raws[-1].get('continued'):
+                    complete = False
+                if complete:
+                    total_chars = ordered_raws[0].get('body_total_chars')
+                    if total_chars is not None and (type(total_chars) is not int or total_chars != expected_offset):
+                        complete = False
+                if not complete:
+                    continue
+                body_text = ''.join(ev['body'] for ev in ordered_raws)
+            else:
+                ordered_raws = [ev for _i, ev in grp]
+                body_text = None
+
+            matched_comment = None
+            ambiguous_after_trim = False
+            if action == 'comment' and not ev0.get('entry_id') and not has_fragment_body:
+                mapped_cid = cid_map.get(seq0)
+                if mapped_cid is not None:
+                    matched_comment = comments_by_id.get(mapped_cid)
+                    if matched_comment is not None and is_record_comment(matched_comment.get('text')):
+                        continue
+                else:
+                    actor = ev0.get('actor')
+                    ev_time = ev0.get('time')
+                    key = (actor, ev_time, detail)
+                    matching_positions = []
+                    for pos, comment in enumerate(unclaimed_comments):
+                        c_author = comment.get('author')
+                        c_time = comment.get('created_at')
+                        if detail is not None:
+                            if (comment.get('text') == detail
+                                    and c_author in (actor, None, '')
+                                    and (not c_time or not ev_time or c_time == ev_time)):
+                                matching_positions.append(pos)
+                        else:
+                            # A detail-less event never takes the comment a detailed event owns (r6, N2).
+                            if (c_author == actor and c_time == ev_time
+                                    and unclaimed_source[pos] not in exact_claims):
+                                matching_positions.append(pos)
+                    if matching_positions:
+                        if trimmed > 0 and len(matching_positions) > unmapped_counts.get(key, 0):
+                            # Evicted duplicate comment cannot be separated from its surviving twin:
+                            # refuse to assign a `-c` ID that could mis-associate (r4).
+                            if any(is_record_comment(unclaimed_comments[p].get('text')) for p in matching_positions):
+                                continue
+                            ambiguous_after_trim = True
+                        else:
+                            # In-order pairing (r4, kept by r6): take the first candidate, and suppress
+                            # only this event when that candidate is itself a reserved comment.
+                            matched_comment = unclaimed_comments.pop(matching_positions[0])
+                            del unclaimed_source[matching_positions[0]]
+                            unmapped_counts[key] = max(0, unmapped_counts.get(key, 1) - 1)
+                            if is_record_comment(matched_comment.get('text')):
+                                continue
+
+            if not has_fragment_body:
+                if action == 'comment':
+                    if isinstance(detail, str):
+                        body_text = detail
+                    elif matched_comment is not None and not ambiguous_after_trim and isinstance(matched_comment.get('text'), str):
+                        body_text = matched_comment['text']
+                    else:
+                        # Unresolved detail-less comment event: visibility cannot be established,
+                        # so suppress on opt-in reads rather than emitting an empty-body entry (r4).
+                        continue
+                else:
+                    body_text = detail if isinstance(detail, str) else (str(action) if action else '')
+
+            # Classify every logical comment on its assembled body before emitting or hashing (r4).
+            if action == 'comment' and is_record_comment(body_text):
+                continue
+
+            # One-pass, trim-invariant entry ID (kittrial-5bb.529 r7, c1):
+            # - Every stored explicit event['entry_id'] takes Form X (<prefix>~sha:<64 hex>~e<seq0>),
+            #   which is disjoint from Form V (no '~sha:') and Form H (<prefix>~sha:<64 hex>), and
+            #   bound to the event's persisted global sequence number seq0 = trimmed + idx0.
+            # - Derived comment/event IDs take Form V when verbatim-safe, else Form H.
+            if ev0.get('entry_id'):
+                entry_id = history_entry_id_variant(ev0['entry_id'], seq0, HISTORY_ENTRY_ID_MAX)
+            elif matched_comment is not None and not ambiguous_after_trim:
+                entry_id = normalize_history_entry_id('%s-c%s' % (task_id, matched_comment['id']), HISTORY_ENTRY_ID_MAX)
+            else:
+                entry_id = normalize_history_entry_id('%s-e%d' % (task_id, seq0), HISTORY_ENTRY_ID_MAX)
+
+            raw_time = ev0.get('time') or (matched_comment.get('created_at') if matched_comment else '') or ''
+            try:
+                ts_norm = utc_text(parse_moment(raw_time, 'event time'))
+            except (ValueError, OverflowError):
+                ts_norm = raw_time
+            pairs.append((ordered_raws, {
+                'entry_id': entry_id,
+                'kind': 'comment' if action == 'comment' else 'event',
+                'timestamp': ts_norm,
+                'author': ev0.get('actor') or ev0.get('user_id') or 'unknown',
+                'body': body_text,
+            }))
+        return pairs
+
+    def task_history_entry(self, project_id, task_id, entry_id):
+        """Fetch one history entry by exact ``entry_id`` from the in-process backend."""
+        from briefing import HISTORY_WHOLE_ENTRY_BYTES, whole_history_entry
+        pairs = self._task_history_entries(project_id, task_id)
+        for _raws, entry in pairs:
+            if entry['entry_id'] == entry_id:
+                item, body_bytes, over = whole_history_entry(entry)
+                if over:
+                    return {'task': task_id, 'found': True, 'over_limit': True,
+                            'entry_id': entry['entry_id'], 'body_bytes': body_bytes,
+                            'limit_bytes': HISTORY_WHOLE_ENTRY_BYTES, 'entry': None}
+                return {'task': task_id, 'found': True, 'over_limit': False,
+                        'entry_id': entry['entry_id'], 'entry': item}
+        return {'task': task_id, 'found': False, 'over_limit': False,
+                'entry_id': entry_id, 'entry': None}
+
     def task_history(self, project_id, task_id, limit, offset, canonical=None,
                      recent=False, since_checkpoint=False, kind=None,
                      since_my_checkpoint=False, my_actor=None, latest_checkpoint=False,
-                     authority=None):
-        """The task's events, oldest first or (``recent``) newest first. This backend has no
-        continuation cursor, so only the first page is reachable: the route says so in
-        ``truncated`` when more exists (kittrial-5bb.353). ``since_checkpoint`` keeps the
-        events after the newest ``checkpoint-added`` (all of them when there is none);
-        ``since_my_checkpoint`` uses only a checkpoint of ``my_actor`` and
-        ``latest_checkpoint`` answers the checkpoint keys with no entries
-        (kittrial-5bb.244)."""
-        self._task(project_id, task_id)
-        events = [e for e in self.state.get('events', [])
-                  if e.get('project') == project_id and e.get('task') == task_id]
+                     authority=None, order=None, since=None, whole=False, opt_in=False):
+        """The task's events, oldest first or (``recent``/``order=newest``) newest first.
+
+        Default reads keep the legacy raw-event shape and ``canonical_cursor: None`` (so
+        ``truncated`` behaves identically to the released kit). Opt-in reads using
+        ``order=``, ``since=`` or ``whole=`` (including explicit ``whole=false``) apply
+        inclusive timezone-aware ``since``, canonical sort/tie-break, reserved-comment
+        exclusion, whole-body 64 KiB / 1 MiB caps with ``body`` + ``text`` alias +
+        ``body_sha256``, and snapshot-bound cursors.
+        """
+        is_opt_in = bool(opt_in) or (order is not None) or (since is not None) or bool(whole)
+        if not is_opt_in:
+            with self.service.store.lock:
+                task = self._task(project_id, task_id)
+                self._refuse_record_anchor_row(task)
+                events = [dict(e) for e in self.state.get('events', [])
+                          if isinstance(e, dict) and e.get('project') == project_id and e.get('task') == task_id]
+            checkpoint = None
+            if since_checkpoint or since_my_checkpoint or latest_checkpoint:
+                marks = [i for i, e in enumerate(events) if e.get('action') == 'checkpoint-added'
+                         and (not since_my_checkpoint or e.get('actor') == my_actor)]
+                if marks:
+                    checkpoint = events[marks[-1]]
+                    events = events[marks[-1] + 1:]
+            selection = {}
+            if since_checkpoint or since_my_checkpoint or latest_checkpoint:
+                if checkpoint:
+                    who = ('your newest valid checkpoint: ' if since_my_checkpoint
+                           else 'newest valid checkpoint, by anyone: ')
+                    note = who + str(checkpoint.get('time')) + ' by ' + str(checkpoint.get('actor'))
+                elif since_my_checkpoint:
+                    note = ('you have no checkpoint of your own on this task, so --since-my-checkpoint returned the '
+                            'whole history with a null baseline; write a checkpoint to make this a delta read.')
+                else:
+                    note = None
+                selection = {'since_checkpoint': checkpoint.get('time') if checkpoint else None,
+                             'checkpoint_author': checkpoint.get('actor') if checkpoint else None,
+                             'checkpoint_timestamp': checkpoint.get('time') if checkpoint else None,
+                             'checkpoint_coverage': None, 'unverified_entries': 0,
+                             'checkpoint_note': note}
+            if latest_checkpoint:
+                return dict({'items': [], 'total': 0, 'canonical_cursor': None,
+                             'activity_cursor': None}, **selection)
+            if kind is not None:
+                events = [e for e in events if (e.get('action') == 'comment') == (kind == 'comment')]
+            logical = _logical_entries(events)
+            if recent:
+                logical = logical[::-1]
+            selected = [item for group in logical[offset:offset + limit] for item in group]
+            result = {'items': selected, 'total': len(logical),
+                      'canonical_cursor': None, 'activity_cursor': None}
+            result.update(selection)
+            return result
+
+        from activity import parse_moment
+        from briefing import HISTORY_SNAPSHOT_RULES_VERSION, HISTORY_WHOLE_ENTRY_BYTES, whole_history_entry
+        pairs = self._task_history_entries(project_id, task_id)
         checkpoint = None
         if since_checkpoint or since_my_checkpoint or latest_checkpoint:
-            marks = [i for i, e in enumerate(events) if e.get('action') == 'checkpoint-added'
-                     and (not since_my_checkpoint or e.get('actor') == my_actor)]
+            marks = [i for i, (raws, _e) in enumerate(pairs) if raws[0].get('action') == 'checkpoint-added'
+                     and (not since_my_checkpoint or raws[0].get('actor') == my_actor)]
             if marks:
-                checkpoint = events[marks[-1]]
-                events = events[marks[-1] + 1:]
+                checkpoint = pairs[marks[-1]][0][0]
+                pairs = pairs[marks[-1] + 1:]
         selection = {}
         if since_checkpoint or since_my_checkpoint or latest_checkpoint:
             if checkpoint:
@@ -2675,14 +3073,90 @@ class InProcessBackend:
         if latest_checkpoint:
             return dict({'items': [], 'total': 0, 'canonical_cursor': None,
                          'activity_cursor': None}, **selection)
+
+        def sort_key(pair):
+            ent = pair[1]
+            try:
+                moment = parse_moment(ent['timestamp'], 'event time')
+            except (ValueError, OverflowError):
+                moment = datetime.min.replace(tzinfo=timezone.utc)
+            return (moment, ent['entry_id'])
+
+        pairs.sort(key=sort_key)
+        if since is not None:
+            since_dt = parse_moment(since, 'since')
+            pairs = [p for p in pairs if sort_key(p)[0] >= since_dt]
         if kind is not None:
-            events = [e for e in events if (e.get('action') == 'comment') == (kind == 'comment')]
-        logical = _logical_entries(events)
-        if recent:
-            logical = logical[::-1]
-        selected = [item for group in logical[offset:offset + limit] for item in group]
-        result = {'items': selected, 'total': len(logical),
-                  'canonical_cursor': None, 'activity_cursor': None}
+            pairs = [p for p in pairs if p[1]['kind'] == kind]
+        effective_newest = (order == 'newest') or (order is None and bool(recent))
+        if effective_newest:
+            pairs = pairs[::-1]
+        snap = request_hash([e for _raws, e in pairs])[:16]
+        if canonical is not None:
+            if isinstance(canonical, dict) and canonical.get('m') == 'mem':
+                if type(canonical.get('rv')) is not int or canonical.get('rv') != HISTORY_SNAPSHOT_RULES_VERSION:
+                    raise conflict('History snapshot unavailable/expired; restart history without a cursor')
+            if (not isinstance(canonical, dict) or canonical.get('m') != 'mem'
+                    or canonical.get('snap') != snap
+                    or type(canonical.get('o')) is not int
+                    or not 0 <= canonical['o'] <= len(pairs)):
+                raise conflict('Cursor is stale or belongs to a different query')
+            start_idx = canonical['o']
+        else:
+            start_idx = offset
+
+        if whole:
+            page_cap = HISTORY_WHOLE_PAGE_BYTES - 4096
+            used = 2
+            selected = []
+            idx = start_idx
+            while idx < len(pairs) and len(selected) < limit:
+                _raws, entry = pairs[idx]
+                item, body_bytes, over = whole_history_entry(entry)
+                skip_tok = (
+                    {'m': 'mem', 'snap': snap, 'o': idx + 1, 'rv': HISTORY_SNAPSHOT_RULES_VERSION}
+                    if (idx + 1) < len(pairs) else None
+                )
+                if over:
+                    if selected:
+                        break
+                    return dict({'items': [], 'total': len(pairs), 'canonical_cursor': None,
+                                 'activity_cursor': None, 'over_limit': True,
+                                 'over_limit_entry': {'entry_id': entry['entry_id'],
+                                                      'body_bytes': body_bytes,
+                                                      'limit_bytes': HISTORY_WHOLE_ENTRY_BYTES,
+                                                      'skip_cursor': skip_tok}},
+                                **selection)
+                item_bytes = len(json.dumps(item, ensure_ascii=False).encode('utf-8')) + 64
+                if used + item_bytes > page_cap:
+                    if selected:
+                        break
+                    return dict({'items': [], 'total': len(pairs), 'canonical_cursor': None,
+                                 'activity_cursor': None, 'over_limit': True,
+                                 'over_limit_entry': {'entry_id': entry['entry_id'],
+                                                      'body_bytes': body_bytes,
+                                                      'limit_bytes': HISTORY_WHOLE_ENTRY_BYTES,
+                                                      'skip_cursor': skip_tok}},
+                                **selection)
+                selected.append(item)
+                used += item_bytes
+                idx += 1
+            next_cursor_token = (
+                {'m': 'mem', 'snap': snap, 'o': idx, 'rv': HISTORY_SNAPSHOT_RULES_VERSION}
+                if idx < len(pairs) else None
+            )
+        else:
+            chunk = pairs[start_idx:start_idx + limit]
+            selected = [dict(raw, entry_id=entry['entry_id'])
+                        for raw_group, entry in chunk for raw in raw_group]
+            next_idx = start_idx + len(chunk)
+            next_cursor_token = (
+                {'m': 'mem', 'snap': snap, 'o': next_idx, 'rv': HISTORY_SNAPSHOT_RULES_VERSION}
+                if next_idx < len(pairs) else None
+            )
+
+        result = {'items': selected, 'total': len(pairs),
+                  'canonical_cursor': next_cursor_token, 'activity_cursor': None}
         result.update(selection)
         return result
 
@@ -2894,6 +3368,36 @@ class InProcessBackend:
         return {'states': {t['id']: t.get('review_state') or 'none'
                            for t in self.read_tasks(project_id)['items']},
                 'complete': True}
+
+    def agent_owner_rows(self, project_id, actor):
+        """kittrial-5bb.207 r2 (R11): the actor's own rows and the rows it is NAMED to review (an open review
+        invitation on the current contribution of a task someone else holds); the endpoint backend's shape."""
+        from claim_limit import actor_holds
+        from review_workflow import author_key
+        own = self.agent_tasks(project_id, actor)['tasks']
+        named = []
+        for task in self._project_rows(project_id):
+            if task.get('status') == 'closed' or actor_holds(task.get('assignee'), actor):
+                continue
+            review = self._review_view(task)
+            if review['state'] not in REVIEW_AWAITING:
+                continue
+            records = self.state.get('contributions', {}).get(task['id'], [])
+            contributions = [record for record in records if record['kind'] == 'contribution']
+            if not contributions:
+                continue
+            invitations = self._attention_invitations(records, contributions[-1]['id'])
+            if any(author_key(invitation.get('reviewer')) == author_key(actor) for invitation in invitations):
+                named.append({'id': task['id'], 'title': task.get('title'), 'status': task.get('status'),
+                              'assignee': task.get('assignee'), 'review_state': review['state'],
+                              'contribution_id': (review['contribution'] or {}).get('id'),
+                              'contribution_author': (review['contribution'] or {}).get('author'),
+                              'recommended_by': [r['author'] for r in review['recommendations']],
+                              'pending_review_requests': list(task.get('pending_review_requests') or invitations)[:20],
+                              'assignment_notices': list(task.get('assignment_notices') or [])[:5],
+                              'pending_review_items': review['open_requests'], 'review_request': True,
+                              **self._agent_fields(task, review)})
+        return {'own': own, 'named': named, 'complete': True}
 
     def agent_tasks(self, project_id, actor=None, queue=None):
         """The tasks one actor holds (every held task when ``actor`` is None), each with
@@ -3526,6 +4030,7 @@ class InProcessBackend:
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
         import waiting
+        import wake_status
         from lanes import LANES_LIMIT_MAX
         from work import move_decision
         with self.service.store.lock:
@@ -3547,23 +4052,103 @@ class InProcessBackend:
             board = self.lanes_read(project_id, principal, ['--idle-minutes', str(idle_minutes),
                                     '--limit', str(LANES_LIMIT_MAX)], actor, **board_kwargs)
             filtered = self.service.filter_coordinator_wait_lanes(project_id, board)
-            view = waiting.coordinator_view(rows, filtered, pointers)
-            nudge_by_actor = {
-                (row.get('actor') or row.get('lane')): row['nudge']
-                for row in (filtered.get('items') if isinstance(filtered, dict) else None) or []
-                if isinstance(row, dict) and isinstance(row.get('nudge'), dict)
-            }
-            if nudge_by_actor:
-                for row in view.get('triggers', {}).get('lane-quiet') or []:
+            import http_authority
+            snaps = {}
+            moment = self.service._expiry_now()
+            raw_moment = self.service._raw_now() if hasattr(self.service, '_raw_now') else self.service._now()
+            agents = self.service.state.get('agents') or {}
+            for lane in (filtered.get('items') if isinstance(filtered, dict) else None) or []:
+                if not isinstance(lane, dict) or not lane.get('held'):
+                    continue
+                l_actor = lane.get('actor')
+                if not isinstance(l_actor, str) or l_actor in snaps:
+                    continue
+                head = l_actor.split('/', 1)[0]
+                if not claim_limit.actor_holds(l_actor, head):
+                    continue
+                rec = agents.get(head)
+                if not isinstance(rec, dict):
+                    continue
+                if project_id not in (rec.get('projects') or ()):
+                    continue
+                if not http_authority.account_in_project(self.service.state, rec.get('owner'), project_id):
+                    continue
+                if lane.get('holder_retired') and rec.get('enabled', False):
+                    continue
+                creds = []
+                for raw in self.service._agent_credentials(rec):
+                    if not isinstance(raw, dict):
+                        continue
+                    c_item = {
+                        'id': raw.get('id'),
+                        'working': bool(self.service._credential_live(raw, moment, raw_moment=raw_moment)),
+                        'revoked': bool(raw.get('revoked')),
+                        'expires_at': self.service.credential_effective_expiry(raw),
+                    }
+                    if raw.get('revoked_at') is not None:
+                        c_item['revoked_at'] = raw.get('revoked_at')
+                    creds.append(c_item)
+                snaps[l_actor] = {
+                    'id': rec['id'],
+                    'enabled': bool(rec.get('enabled')),
+                    'disabled_at': rec.get('disabled_at'),
+                    'last_credential_ended_at': rec.get('last_credential_ended_at'),
+                    'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+                    'last_seen_at': self.service._agent_last_seen(rec),
+                    'credentials': creds,
+                }
+        # Outside self.service.store.lock: fold wake-status sidecars into held-task lanes (kittrial-5bb.637).
+        if snaps and isinstance(filtered, dict):
+            store = self.service.__dict__.get('_wake_status_store')
+            if store is None:
+                store = wake_status.WakeStatusStore(self.service.store.path.parent)
+                self.service.__dict__['_wake_status_store'] = store
+            writes = self.service.__dict__.get('_agent_last_write_at') or {}
+            now = self.service._now()
+            enriched_items = []
+            for lane in filtered.get('items') or []:
+                if not isinstance(lane, dict) or not lane.get('held'):
+                    enriched_items.append(lane)
+                    continue
+                l_actor = lane.get('actor')
+                snap = snaps.get(l_actor)
+                if snap is None:
+                    enriched_items.append(lane)
+                    continue
+                aid = snap['id']
+                sidecar = store.read(aid)
+                has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you')
+                              for e in (lane.get('held') or []))
+                ev = wake_status.evaluate(
+                    snap, sidecar, now=now, has_actionable_work=has_act,
+                    last_write_at=writes.get(aid),
+                )
+                if ev.get('wake_state') == 'not-awake':
+                    updated = dict(lane)
+                    updated['agent_not_awake'] = True
+                    updated['wake_reason'] = ev.get('wake_reason')
+                    updated['not_awake_since'] = ev.get('not_awake_since')
+                    enriched_items.append(updated)
+                else:
+                    enriched_items.append(lane)
+            filtered = dict(filtered, items=enriched_items)
+        view = waiting.coordinator_view(rows, filtered, pointers)
+        nudge_by_actor = {
+            (row.get('actor') or row.get('lane')): row['nudge']
+            for row in (filtered.get('items') if isinstance(filtered, dict) else None) or []
+            if isinstance(row, dict) and isinstance(row.get('nudge'), dict)
+        }
+        if nudge_by_actor:
+            for row in view.get('triggers', {}).get('lane-quiet') or []:
+                key = row.get('actor') or row.get('lane')
+                if key in nudge_by_actor:
+                    row['nudge'] = dict(nudge_by_actor[key])
+            for row in view.get('items') or []:
+                if row.get('trigger') == 'lane-quiet':
                     key = row.get('actor') or row.get('lane')
                     if key in nudge_by_actor:
                         row['nudge'] = dict(nudge_by_actor[key])
-                for row in view.get('items') or []:
-                    if row.get('trigger') == 'lane-quiet':
-                        key = row.get('actor') or row.get('lane')
-                        if key in nudge_by_actor:
-                            row['nudge'] = dict(nudge_by_actor[key])
-            return view
+        return view
 
     def review_queue(self, project_id, comment_caller=None):
         """Every task with current work, highest-attention review states first.
@@ -3591,7 +4176,9 @@ class InProcessBackend:
                 recommended_by=[r['author'] for r in review['recommendations']],
                 contribution_author=(review['contribution'] or {}).get('author'),
                 claimable=claimable_task(task, review,
-                                          claiming=self.claiming_state(project_id)['claiming'])))
+                                          claiming=self.claiming_state(project_id)['claiming']),
+                pending_review_requests=list(task.get('pending_review_requests') or [])[:20],
+                assignment_notices=list(task.get('assignment_notices') or [])[:5]))
         items.sort(key=queue_order)
         return {'items': items, 'complete': True, 'warnings': []}
 
@@ -3616,9 +4203,16 @@ class InProcessBackend:
         return dict(row, comments=comments), {'current': (saved[-1], anchor), 'history': []}
 
     @staticmethod
-    def _attention_invitations(records, contribution):
+    def _attention_invitations(records, contribution, closed=False):
+        """The open review invitations of one contribution, by the canonical rules (kittrial-5bb.663 r2 cx11).
+
+        A withdraw closes the contribution's requests (review_workflow: ``reviews.clear()`` on withdraw), and a
+        closed task has none (review_workflow: closure settles them). A new contribution has its own list.
+        """
         from review_workflow import author_key, settle_review_invitations
 
+        if closed:
+            return []
         invitations = {}
         for record in records:
             if record.get('contribution_id') != contribution:
@@ -3631,6 +4225,8 @@ class InProcessBackend:
                 invited = invitations.get(record.get('request'))
                 if invited and author_key(invited['reviewer']) == author_key(record.get('actor')):
                     del invitations[record['request']]
+            elif kind == 'withdraw':
+                invitations.clear()
             else:
                 settle_review_invitations(invitations, kind, contribution, record.get('actor'))
         return list(invitations.values())
@@ -3763,6 +4359,28 @@ def unsupported_fields_text(keys):
     return ', '.join(shown)
 
 
+import contextvars as _contextvars
+
+#: kittrial-5bb.207 r2 (R4; plan 2 item 4): the time.monotonic() deadline of the opt-in worker hold's pass on THIS
+#: request, or None. A canonical read started inside it is given only the time that is left, and runs through the
+#: process-group helper so a timed-out read leaves no child behind. Per request (a context variable), never a
+#: backend-wide timeout another request would see.
+_NATIVE_READ_DEADLINE = _contextvars.ContextVar('native_read_deadline', default=None)
+
+
+#: The review states in which a NAMED reviewer's move is the review (work.move_decision).
+REVIEW_AWAITING = ('awaiting-review', 'legacy-review-ready')
+
+
+@contextmanager
+def native_read_deadline(deadline):
+    token = _NATIVE_READ_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _NATIVE_READ_DEADLINE.reset(token)
+
+
 def refuse_ambiguous_query(raw_query, names):
     """Refuse a blank or repeated query value instead of quietly taking the first.
 
@@ -3822,7 +4440,8 @@ def queue_order(item):
 def queue_item(project_id, task, review_state, contribution, open_requests,
                pending_request_ids=None, waiting_since=None, integration=None,
                integration_warnings=None, attention=None, recommended_by=None, contribution_author=None,
-               claimable=None, followon=None, requirement_record=False, requirement_state=None):
+               claimable=None, followon=None, requirement_record=False, requirement_state=None,
+               pending_review_requests=None, assignment_notices=None):
     """One review-queue row, in the shape both backends return.
 
     ``pending_request_ids`` and ``waiting_since`` (time of the latest review record)
@@ -3874,7 +4493,11 @@ def queue_item(project_id, task, review_state, contribution, open_requests,
             # what it asks of its assignee (requirement_records.assigned_state), from the
             # canonical `work` row. None where the backend does not say.
             'requirement_record': bool(requirement_record),
-            'requirement_state': requirement_state}
+            'requirement_state': requirement_state,
+            # Additive (kittrial-5bb.637): bounded open named review requests and
+            # reassignment notices so /v1/agents/me/next and /wait route them accurately.
+            'pending_review_requests': list(pending_review_requests or [])[:20],
+            'assignment_notices': list(assignment_notices or [])[:5]}
 
 
 def claimable_task(task, review, claiming='open'):
@@ -3988,6 +4611,34 @@ def own_queue_tasks(queue, actor=None):
         if row.get('lifecycle_reasons'):
             tasks[-1]['lifecycle_reasons'] = dict(row['lifecycle_reasons'])
     return {'tasks':tasks,'complete':bool(queue.get('complete'))}
+
+
+#: The fields the Agents page attention reads from a service queue item (kittrial-5bb.596 r3 F2). The
+#: direct read's light snapshot carries only these; the work path's full rows project to the same shape
+#: through :func:`agent_page_light_item`, one shared projection for the parity pin.
+AGENT_PAGE_LIGHT_ITEM_FIELDS = ('id', 'project_id', 'title', 'status', 'assignee', 'review_state',
+                                'contribution', 'open_requests', 'claimable', 'recommended_by', 'recommended',
+                                'contribution_author', 'pending_review_requests', 'assignment_notices')
+AGENT_PAGE_LIGHT_ATTENTION_FIELDS = (
+    'assignee_comment_pending', 'pending_change_requests', 'open_items', 'blocking_items',
+    'redelivered', 'open_review_items', 'open_review_items_total', 'checkpoint_at', 'newer_activity',
+    'newer_activity_marker', 'newer_activity_fields', 'wait_newer_activity_marker', 'lane_not_before',
+    'newer_activity_by_others', 'newer_activity_own', 'newer_activity_coverage',
+    'unresolved_directions', 'wake_summary')
+
+
+def agent_page_light_item(item):
+    """The light Agents-page view of one service queue item (kittrial-5bb.596 r3 F2).
+
+    The direct read already builds only this much; the work path's full rows are projected through this
+    SAME function in the parity test, so the two cannot drift apart field by field."""
+    if not isinstance(item, dict):
+        return item
+    light = {field: item.get(field) for field in AGENT_PAGE_LIGHT_ITEM_FIELDS}
+    attention = item.get('attention')
+    light['attention'] = ({field: attention.get(field) for field in AGENT_PAGE_LIGHT_ATTENTION_FIELDS}
+                          if isinstance(attention, dict) else attention)
+    return light
 
 
 class EndpointBackend:
@@ -4367,15 +5018,22 @@ class EndpointBackend:
         if action == 'owner-requirements':
             argv.extend(['--terminal-endpoint-timeout', str(timeout or self.timeout)])
         env = dict(os.environ, PYTHONUTF8='1')
+        limit = timeout or self.timeout
+        deadline = _NATIVE_READ_DEADLINE.get()
+        if deadline is not None:
+            # r2 (R4): a read inside a hold's pass budget gets only what is left of it.
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise HttpError(503, 'unavailable', 'The read budget ran out before this read could start')
+            limit = min(limit, left)
         try:
-            if action == 'owner-requirements':
+            if action == 'owner-requirements' or deadline is not None:
                 import endpoint_process
-                completed = endpoint_process.run(argv, input=json.dumps(payload),
-                                                 timeout=timeout or self.timeout, env=env)
+                completed = endpoint_process.run(argv, input=json.dumps(payload), timeout=limit, env=env)
             else:
                 completed = subprocess.run(argv,
                                            input=json.dumps(payload), text=True, encoding='utf-8',
-                                           env=env, capture_output=True, timeout=timeout or self.timeout)
+                                           env=env, capture_output=True, timeout=limit)
         except subprocess.TimeoutExpired:
             raise uncertain('Canonical endpoint timed out; outcome may be unknown')
         if completed.returncode:
@@ -5601,12 +6259,43 @@ class EndpointBackend:
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """One canonical wait read: queue and lanes share the endpoint's export."""
+        now = self.service._expiry_now()
+        raw_now = self.service._raw_now() if hasattr(self.service, '_raw_now') else self.service._now()
+        import http_authority
+        with self.service.store.lock:
+            agents = self.service.state.get('agents') or {}
+            raw_writes = self.service.__dict__.get('_agent_last_write_at') or {}
+            writes = {}
+            last_seen = {}
+            for aid, rec in agents.items():
+                if not isinstance(aid, str) or not isinstance(rec, dict):
+                    continue
+                if project_id not in (rec.get('projects') or ()):
+                    continue
+                if not http_authority.account_in_project(self.service.state, rec.get('owner'), project_id):
+                    continue
+                seen_iso = self.service._agent_last_seen(rec)
+                if isinstance(seen_iso, str):
+                    last_seen[aid] = seen_iso
+                w_iso = raw_writes.get(aid)
+                if isinstance(w_iso, str):
+                    writes[aid] = w_iso
+        credential_ttl = getattr(self.service, 'credential_ttl', 30 * 86400)
         reply = self._endpoint('wait', project_id, self.service.bind_actor(principal, None),
                                ['--coordinator', '--idle-minutes', str(idle_minutes)]
                                + (['--comments-others'] if comments else []),
                                authority=authority_request(principal, project_id, CAP_COORDINATE,
-                                                           now=self.service._expiry_now()),
-                               extra={'lanes_scope': 'all'})
+                                                           now=now),
+                               extra={
+                                   'lanes_scope': 'all',
+                                   'wake_context': {
+                                       'now': now,
+                                       'raw_now': raw_now,
+                                       'last_write_at': writes,
+                                       'last_seen_at': last_seen,
+                                       'credential_ttl': credential_ttl,
+                                   },
+                               })
         payload = self._checked(reply, reading=True)
         if not isinstance(payload, dict) or payload.get('form') != 'coordinator':
             raise uncertain('The canonical coordinator wait returned an unexpected shape')
@@ -5966,38 +6655,52 @@ class EndpointBackend:
     HISTORY_CHECKPOINT_KEYS = ('since_checkpoint', 'checkpoint_author', 'checkpoint_timestamp',
                                'checkpoint_coverage', 'unverified_entries', 'checkpoint_note')
 
+    def _history_endpoint_call(self, project_id, actor, argv, *, opt_in=False, **run_options):
+        """Run canonical ``history`` via endpoint, mapping anchor refusals to 404 and old-endpoint flag refusals to 501."""
+        reply = self._endpoint('history', project_id, actor, argv, **run_options)
+        code = reply.get('returncode') if isinstance(reply, dict) else None
+        fault = reply.get('fault') if isinstance(reply, dict) else None
+        stderr = (reply.get('stderr') or '') if isinstance(reply, dict) else ''
+        last_line = stderr.strip().splitlines()[-1].strip() if stderr.strip() else ''
+        # Preserve structured faults (tracker -> 503, unreadable-rows, merge-slot, os-error)
+        # ahead of anchor / old-endpoint refusal mapping (kittrial-5bb.529 r4).
+        if fault is None and code == 2 and last_line == 'ValueError: Task not found: record anchor':
+            raise not_found('Task not found')
+        if fault is None and code == 2 and last_line == 'ValueError: History snapshot unavailable/expired; restart history without a cursor':
+            raise conflict('History snapshot unavailable/expired; restart history without a cursor')
+        if fault is None and opt_in and code == 2 and ('unrecognized arguments' in stderr or 'Unknown action' in stderr):
+            raise not_implemented(
+                'The canonical endpoint is older than this HTTP service and does not support '
+                'this history mode; install the same kit for both'
+            )
+        return self._checked(reply, 'history', reading=True)
+
+    def task_history_entry(self, project_id, task_id, entry_id):
+        """Fetch one logical history entry by exact ``entry_id`` from the canonical snapshot."""
+        actor = self.actor_namespace + '/read'
+        payload = self._history_endpoint_call(
+            project_id, actor, [str(task_id), '--entry-id', str(entry_id), '--json'], opt_in=True,
+        )
+        if not isinstance(payload, dict) or 'found' not in payload:
+            raise uncertain('Canonical history entry read returned an unexpected shape')
+        return payload
+
     def task_history(self, project_id, task_id, limit, offset, canonical=None,
                      recent=False, since_checkpoint=False, kind=None,
                      since_my_checkpoint=False, my_actor=None, latest_checkpoint=False,
-                     authority=None):
+                     authority=None, order=None, since=None, whole=False, opt_in=False):
         """Page the canonical snapshot cursor, never asking for more than its limit.
 
         ``recent`` reads the same snapshot newest first (the canonical ``--recent``, whose
         cursor walks toward older entries and keeps a long comment's fragments together in
-        body order); ``since_checkpoint`` passes ``--since-checkpoint``, whose boundary the
-        canonical cursor carries (kittrial-5bb.353). ``kind`` filters comment/event,
-        ``since_my_checkpoint`` reads from the caller's own newest checkpoint (the
-        canonical ``--since-my-checkpoint`` requires that caller as its actor), and
-        ``latest_checkpoint`` returns the newest checkpoint's keys with no entries
-        (kittrial-5bb.244 G1/G2/G4 and the HTTP read).
-
-        The canonical ``history`` action accepts 1..20 entries per call and binds its
-        continuation cursor to a snapshot digest. Accumulating exact-size canonical
-        pages keeps the HTTP offset slice correct for any page size (the previous
-        ``--limit offset+limit`` form was rejected for every page above 20).
-
-        A canonical continuation cursor already points AT the first entry the previous
-        page did not return, so the entries collected from it begin at the absolute
-        ``offset`` the cursor carries: the page is the FIRST ``limit`` of them. Slicing
-        them with the absolute offset again dropped a whole page (kittrial-5bb.273: a
-        five-comment task at ``limit=2`` returned entries 1-2 and then entry 5 only,
-        never 3 and 4).
-
-        A long comment is several consecutive entries: they share ``entry_id`` and carry
-        ``body_offset`` (the fragment's character offset in the whole body) and
-        ``continued`` (more of the same body follows). The canonical page boundary can
-        fall at a different character than a whole read does; concatenating the fragments
-        in page order reconstructs the body exactly, whatever page size a walk uses.
+        body order); ``order`` (``oldest`` or ``newest``) chooses direction with ``limit``;
+        ``since`` passes inclusive timezone-aware ``--since`` before total/page selection;
+        ``whole`` passes ``--whole`` for unfragmented entries capped at 64 KiB per entry
+        and 1 MiB encoded JSON per page (kittrial-5bb.529). ``since_checkpoint`` passes
+        ``--since-checkpoint``, whose boundary the canonical cursor carries (kittrial-5bb.353).
+        ``kind`` filters comment/event, ``since_my_checkpoint`` reads from the caller's own
+        newest checkpoint, and ``latest_checkpoint`` returns the newest checkpoint's keys
+        with no entries (kittrial-5bb.244 G1/G2/G4 and the HTTP read).
         """
         actor = my_actor if since_my_checkpoint and my_actor else self.actor_namespace + '/read'
         # A caller-account actor is an HTTP-shaped actor, so the canonical endpoint needs
@@ -6009,24 +6712,41 @@ class EndpointBackend:
         if latest_checkpoint:
             # One canonical checkpoint-relative read is the only read that returns the
             # baseline's identity and coverage; discard its one entry (kittrial-5bb.244).
-            reply = self._run('history', project_id, actor,
-                              [str(task_id), '--limit', '1', '--json', '--since-checkpoint'],
-                              **run_options)
+            reply = self._history_endpoint_call(
+                project_id, actor,
+                [str(task_id), '--limit', '1', '--json', '--since-checkpoint'],
+                opt_in=False, **run_options,
+            )
             if isinstance(reply, dict):
                 selection = {key: reply.get(key) for key in self.HISTORY_CHECKPOINT_KEYS}
                 activity = reply.get('activity_cursor')
             return dict({'items': [], 'total': 0, 'canonical_cursor': None,
                          'activity_cursor': activity}, **selection)
+        effective_newest = (order == 'newest') or (order is None and bool(recent))
+        opt_in_endpoint = (order is not None) or bool(whole)
         needed = limit if canonical else offset + limit
         collected = []
         completed = 0
-        cursor = _unpack_history_cursor(canonical, project_id, task_id, recent)
+        cursor = _unpack_history_cursor(
+            canonical, project_id, task_id, effective_newest,
+            since=since, kind=kind, whole=whole,
+        )
         total = 0
         pages = 0
+        # Reserve headroom for HTTP envelope + per-item user_name so wire bytes stay <= 1 MiB.
+        remaining_bytes = (HISTORY_WHOLE_PAGE_BYTES - 4096) if whole else None
         while completed < needed and pages < 500:
             pages += 1
-            argv = [str(task_id), '--recent' if recent else '--limit',
-                    str(min(20, needed - completed)), '--json']
+            if recent:
+                argv = [str(task_id), '--recent', str(min(20, needed - completed)), '--json']
+            else:
+                argv = [str(task_id), '--limit', str(min(20, needed - completed)), '--json']
+            if order is not None:
+                argv += ['--order', order]
+            if since is not None:
+                argv += ['--since', since]
+            if whole:
+                argv += ['--whole', '--whole-budget', str(max(1, remaining_bytes))]
             if since_checkpoint:
                 argv.append('--since-checkpoint')
             if since_my_checkpoint:
@@ -6035,28 +6755,52 @@ class EndpointBackend:
                 argv += ['--kind', kind]
             if cursor:
                 argv += ['--cursor', cursor]
-            reply = self._run('history', project_id, actor, argv, **run_options)
+            reply = self._history_endpoint_call(project_id, actor, argv, opt_in=opt_in_endpoint, **run_options)
             if isinstance(reply, list):
                 collected.extend(reply)
                 total = len(_logical_entries(reply))
                 cursor = None
                 break
-            entries = reply.get('entries') or []
             if reply.get('activity_cursor'):
                 activity = reply['activity_cursor']
             if since_checkpoint or since_my_checkpoint:
                 selection = {key: reply.get(key) for key in self.HISTORY_CHECKPOINT_KEYS}
+            if reply.get('over_limit'):
+                if collected:
+                    # Earlier sub-pages already collected entries; keep `cursor` pointing at
+                    # this over-limit entry so the next page receives the explicit 413.
+                    break
+                info = dict(reply.get('over_limit_entry') or {})
+                if info.get('skip_cursor'):
+                    info['skip_cursor'] = _pack_history_cursor(
+                        info['skip_cursor'], project_id, task_id, effective_newest,
+                        since=since, kind=kind, whole=whole,
+                    )
+                return dict({'items': [], 'total': reply.get('total_entries', 0),
+                             'canonical_cursor': None, 'activity_cursor': activity,
+                             'over_limit': True,
+                             'over_limit_entry': info},
+                            **selection)
+            entries = reply.get('entries') or []
             collected.extend(entries)
             completed = _logical_entry_count(collected)
             total = reply.get('total_entries', len(_logical_entries(collected)))
             cursor = reply.get('next_cursor')
+            if whole:
+                added_bytes = sum(len(json.dumps(e, ensure_ascii=False).encode('utf-8')) + 64 for e in entries)
+                remaining_bytes -= added_bytes
+                if reply.get('byte_limited') or remaining_bytes <= 0:
+                    break
             if cursor is None or not entries:
                 break
         items = (_slice_logical_entries(collected, 0, limit) if canonical
                  else _slice_logical_entries(collected, offset, limit))
         return dict({'items': items,
                      'total': total,
-                     'canonical_cursor': _pack_history_cursor(cursor, project_id, task_id, recent),
+                     'canonical_cursor': _pack_history_cursor(
+                         cursor, project_id, task_id, effective_newest,
+                         since=since, kind=kind, whole=whole,
+                     ),
                      'activity_cursor': activity}, **selection)
 
     def list_feedback(self, project_id, limit, offset):
@@ -6937,6 +7681,50 @@ class EndpointBackend:
                              **self._attention_fields(row)))
         return {'tasks': rows, 'complete': complete}
 
+    def agent_owner_rows(self, project_id, actor):
+        """kittrial-5bb.207 r2 (R11): one canonical ``work --owner ACTOR`` read, split into the actor's own rows and
+        the rows it was only NAMED to review (``review_request``), which :meth:`agent_tasks` leaves out. The same
+        bound and completeness rule as every whole-queue read."""
+        if not isinstance(actor, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@/-]{0,95}', actor):
+            return {'own': [], 'named': [], 'complete': True}
+        page, complete = self._whole_queue(project_id, ['--owner', caller_arg(actor, 'actor')])
+        from claim_limit import actor_holds
+        own, named = [], []
+        for row in page.get('items') or []:
+            if not isinstance(row, dict) or self._reserved_row(project_id, row):     # rc-207r4 F2b
+                continue
+            # rc-207r3 m2 / rc-207r4 F2: the review state, count and contribution id as the project converter reads
+            # them, so one canonical row fingerprints alike whichever read carried it.
+            state, pending, contribution_id = self._wait_row_facts(row)
+            raw_notices = row.get('all_assignment_notices')
+            if not raw_notices:
+                an = row.get('assignment_notices')
+                raw_notices = an.get('items') if isinstance(an, dict) else an
+            converted = dict({'id': row.get('task'), 'title': row.get('title'), 'status': row.get('status'),
+                              'assignee': row.get('owner'), 'review_state': state,
+                              'contribution_id': contribution_id,
+                              'contribution_author': (row.get('contribution_author')
+                                                      if isinstance(row.get('contribution_author'), str) else None),
+                              'recommended_by': [name for name in row.get('recommended_by') or []
+                                                 if isinstance(name, str)],
+                              'pending_review_requests': [r for r in (row.get('pending_review_requests') or [])
+                                                          if isinstance(r, dict)][:20],
+                              'assignment_notices': [n for n in (raw_notices or [])
+                                                     if isinstance(n, dict)][:5],
+                              'pending_review_items': pending},
+                             **self._attention_fields(row))
+            # r3 (M1d): the move fields _queue_item_from_row keeps, so move_decision reads the same row facts.
+            if isinstance(row.get('claimable'), bool):
+                converted['claimable'] = row['claimable']
+            for field in ('next_actor_id', 'due_at', 'move_source', 'move_needs_triage', 'plan_answer_pending'):
+                if field in row:
+                    converted[field] = row[field]
+            if actor_holds(row.get('owner'), actor):
+                own.append(converted)
+            elif row.get('review_request') is True:
+                named.append(dict(converted, review_request=True))
+        return {'own': own, 'named': named, 'complete': complete}
+
     def _whole_queue(self, project_id, filters=(), read=None):
         """The canonical ``work`` queue in ONE endpoint read (kittrial-5bb.592 r4).
 
@@ -6990,18 +7778,30 @@ class EndpointBackend:
     def agent_snapshot(self,project_id):
         return self.review_queue(project_id,stop_if_over_bound=True)
 
+    @staticmethod
+    def _wait_row_facts(row):
+        """A `work` row's review state, open-item count and contribution id: one normalization for every converter
+        whose rows a wait fingerprints (rc-207r3 m2; the id rc-207r4 F2), the project page's queue item and the owner
+        read's row. A false-valued id (absent, null or empty) is no contribution."""
+        return (row.get('review_state') or 'none', row.get('pending_review_items') or 0,
+                row.get('contribution_id') or None)
+
+    @staticmethod
+    def _reserved_row(project_id, row):
+        """The row bd keeps as the project's merge slot. This kit's `work` never lists it; an older endpoint did, and
+        a slot that lost its label would be listed again. No converter offers it (kittrial-5bb.113 review; both
+        converters since rc-207r4 F2b)."""
+        return row.get('task') == '%s%s' % (project_id, MERGE_SLOT_SUFFIX)
+
     def _queue_item_from_row(self, project_id, row, warnings):
         """One `work` row as the service's queue item (shared by the work path and the direct read), or None."""
         if not isinstance(row, dict):
             return None
-        if row.get('task') == '%s%s' % (project_id, MERGE_SLOT_SUFFIX):
-            # The row bd keeps as the project's merge slot. This kit's `work` never
-            # lists it; an older endpoint did, and a slot that lost its label would
-            # be listed again. It is never offered here (kittrial-5bb.113 review).
+        if self._reserved_row(project_id, row):
             return None
-        contribution = ({'id': row.get('contribution_id'), 'commit': row.get('commit'),
-                         'revision': None, 'at': None}
-                        if row.get('contribution_id') else None)
+        state, pending, contribution_id = self._wait_row_facts(row)
+        contribution = ({'id': contribution_id, 'commit': row.get('commit'), 'revision': None, 'at': None}
+                        if contribution_id else None)
         task = {'id': row.get('task'), 'title': row.get('title'),
                 'status': row.get('status'), 'assignee': row.get('owner')}
         row_warnings = [w for w in row.get('integration_warnings') or []
@@ -7009,8 +7809,8 @@ class EndpointBackend:
         for warning in row_warnings:
             if warning not in warnings:
                 warnings.append(warning)
-        projected = queue_item(project_id, task, row.get('review_state'),
-                          contribution, row.get('pending_review_items') or 0,
+        projected = queue_item(project_id, task, state,
+                          contribution, pending,
                           integration=row.get('integration'),
                           integration_warnings=row_warnings,
                           attention=self._attention_fields(row),
@@ -7024,7 +7824,13 @@ class EndpointBackend:
                           if isinstance(row.get('followon'), dict) else None,
                           requirement_record=row.get('requirement_record') is True,
                           requirement_state=row.get('requirement_state')
-                          if isinstance(row.get('requirement_state'), str) else None)
+                          if isinstance(row.get('requirement_state'), str) else None,
+                          pending_review_requests=[r for r in (row.get('pending_review_requests') or [])
+                                                   if isinstance(r, dict)][:20],
+                          assignment_notices=[n for n in (row.get('all_assignment_notices')
+                                                          or (row.get('assignment_notices') or {}).get('items')
+                                                          or [])
+                                              if isinstance(n, dict)][:5])
         for field in ('next_actor_id', 'due_at', 'move_source', 'move_needs_triage', 'plan_answer_pending'):
             if field in row:
                 projected[field] = row[field]
@@ -7054,22 +7860,27 @@ class EndpointBackend:
         def read(args):
             reply = endpoint.execute(Path(self.root), {'project': project_id, 'actor': self.actor_namespace + '/read',
                                                        'action': 'work', 'args': list(args)},
-                                     authority_config=config, rows=rows, authority_state=authority_state)
+                                     authority_config=config, rows=rows, authority_state=authority_state,
+                                     attention_bound=self.QUEUE_MAX_PAGES * MAX_PAGE)
             if not isinstance(reply, dict) or reply.get('returncode') != 0:
                 raise uncertain('The direct read was refused')
             return json.loads(reply.get('stdout') or 'null')
         snapshot = self._paged_queue(project_id, read, True)
-        kept = [item['id'] for item in snapshot['items']
+        items = [agent_page_light_item(item) for item in snapshot.get('items') or []]
+        light = dict(snapshot, items=items)
+        kept = [item['id'] for item in items
                 if item.get('status') == 'closed' and isinstance(item.get('id'), str)]
-        return snapshot, kept
+        return light, kept
 
     def agent_page_direct(self, project_ids, prepared=None):
-        """kittrial-5bb.592 r5-r7: the authorized projects' queues in ONE read-only dolt process (PM a-f, V1-V6, R1-R5).
+        """kittrial-5bb.592 r5-r7, .596 r3 F2: the authorized projects' queues in ONE read-only dolt process.
 
         {pid: snapshot or None}; None means that project takes the work path for this request. A project is read
         here only with a usable index (same database, same host fingerprints) and a guard that still matches; after a
-        COMPLETE read its index rolls forward to this batch's own moment. ``prepared``, when given, is filled with
-        what the work path needs to rebuild the index of each candidate that falls back, from the SAME batch (its
+        COMPLETE read its index rolls forward to this batch's own moment. A project with an ABSENT index whose working
+        set is clean is read in the SAME batch and its index is built from it, so a cold page costs ONE batch and no
+        work processes; a damaged index or a dirty working set keeps the work path. ``prepared``, when given, is filled
+        with what the work path needs to rebuild the index of each candidate that falls back, from the SAME batch (its
         clock and guard): a page never starts a second dolt client (r7, codexrev 9). Linux only.
         """
         import agent_page_direct as direct
@@ -7077,18 +7888,21 @@ class EndpointBackend:
         if not sys.platform.startswith('linux') or not direct.enabled(Path(self.root)):
             return results                      # r6/r7: Linux-only, and the deployment may turn it off
         candidates = self._direct_candidates(project_ids)
-        chosen, index, others = [], {}, []
+        chosen, cold, index, others = [], [], {}, []
         for pid, (path, database, fingerprint) in candidates.items():
             entry = direct.read_index(path)
             if direct.index_usable(entry, database, fingerprint):
                 chosen.append((pid, database))
                 index[pid] = entry
+            elif direct.index_absent(path):
+                cold.append((pid, database))
             else:
                 others.append((pid, database))
-        if not chosen and not others:
+        if not chosen and not cold and not others:
             return results
         try:
-            answer = direct.run_batch(Path(self.root), direct.build_batch(chosen, index, guard_only=others))
+            answer = direct.run_batch(Path(self.root), direct.build_batch(
+                chosen, index, guard_only=others, cold=cold))
             clock = direct.batch_clock(answer)
         except (direct.DirectReadFailed, KeyError, IndexError, TypeError, ValueError):
             return results
@@ -7102,19 +7916,39 @@ class EndpointBackend:
                     direct.working_set_clean(answer, pid):
                 path, database, fingerprint = candidates[pid]
                 prepared[pid] = (path, database, fingerprint, clock, guard)
+
+        def write_built(pid, guard, kept):
+            path, database, fingerprint = candidates[pid]
+            try:
+                direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
         for pid, _database in others:
             prepare(pid)
-        if not chosen:
-            return results
-        # The live authority document, parsed ONCE for every project's work read (not up to twice per project).
-        try:
-            import http_authority
-            authority_state = http_authority.read_state(self.authority_store)
-        except Exception:                       # noqa: BLE001 - each read then reads it itself, as the work path does
-            authority_state = None
-        if not isinstance(authority_state, dict):
-            authority_state = None
-        for pid, database in chosen:
+        authority_state = None
+        if chosen or cold:
+            try:
+                import http_authority
+                authority_state = http_authority.read_state(self.authority_store)
+            except Exception:                   # noqa: BLE001 - each read then reads it itself, as the work path does
+                authority_state = None
+            if not isinstance(authority_state, dict):
+                authority_state = None
+        # F2: an absent index on a clean working set reads directly from this same batch and builds its index.
+        for pid, _database in cold:
+            guard = answer.get('%s/guard' % pid)
+            if not direct.working_set_clean(answer, pid) or not (isinstance(guard, list) and len(guard) == 1):
+                continue
+            try:
+                snapshot, kept = self._direct_snapshot(pid, direct.export_rows(answer, pid), authority_state)
+            except Exception:                   # noqa: BLE001 - any failure: the work path for this project
+                prepare(pid)
+                continue
+            results[pid] = snapshot
+            if isinstance(snapshot, dict) and snapshot.get('complete') is True:
+                write_built(pid, guard, kept)
+        for pid, _database in chosen:
             guard = answer.get('%s/guard' % pid)
             if not direct.guard_matches(index[pid], guard):
                 prepare(pid)
@@ -7129,13 +7963,8 @@ class EndpointBackend:
                 # r7, codexrev 2: a partial read (the queue truncated at its bound) is shown as partial and never
                 # replaces the index: its kept ids are only a part.
                 continue
-            path, database, fingerprint = candidates[pid]
-            if not direct.index_needs_write(index[pid], kept, clock):
-                continue
-            try:
-                direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
+            if direct.index_needs_write(index[pid], kept, clock):
+                write_built(pid, guard, kept)
         return results
 
     def agent_page_prepare(self, project_ids):
@@ -7785,21 +8614,32 @@ class WaitSlots:
         self._lock = threading.Lock()
         self._total = 0
         self._by_key = {}
+        self._by_address = {}
+        self._key_addresses = {}
 
-    def take(self, key, total_cap, key_cap):
+    def take(self, key, total_cap, key_cap, address=None, address_cap=None):
         with self._lock:
             if self._total >= total_cap or self._by_key.get(key, 0) >= key_cap:
                 return False
+            if address_cap is not None and self._by_address.get(address, 0) >= address_cap:
+                return False
             self._total += 1
             self._by_key[key] = self._by_key.get(key, 0) + 1
+            self._key_addresses.setdefault(key, []).append(address)
+            self._by_address[address] = self._by_address.get(address, 0) + 1
             return True
 
     def release(self, key):
         with self._lock:
             self._total -= 1
             self._by_key[key] -= 1
+            address = self._key_addresses[key].pop()
+            self._by_address[address] -= 1
+            if not self._by_address[address]:
+                del self._by_address[address]
             if not self._by_key[key]:
                 del self._by_key[key]
+                del self._key_addresses[key]
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -7941,6 +8781,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._agent_task_cache = {}
         self._agent_own_cache = {}
         self._request_reads = {}
+        self._wait_scope_at_read = None
+        #: kittrial-5bb.207 addendum 2 (MUST-3): the wait's outcome (outcome, binding, the exact response), set by the
+        #: route and by each rebuild, read once by _send_wait. Reset for every request on a keep-alive connection.
+        self._wait_completion = None
         # What the answer to a lock wait that runs out depends on: whether the route had begun
         # (before it, nothing can have been carried out), which route, and whether a key came.
         begun = None
@@ -7998,8 +8842,24 @@ class ApiHandler(BaseHTTPRequestHandler):
             if status is not None:              # None: the route sent its own answer (a file download)
                 if status < 400 and method in WRITE_METHODS and ctx.principal is not None:
                     self.service.complete_activity(ctx.principal)
-                self._send_json(status, response)
+                if name == 'agents_me_wait':
+                    status, response = self._finalize_wait(ctx, status, response)
+                    self._send_wait(ctx, status, response)
+                else:
+                    self._send_json(status, response)
         except HttpError as error:
+            if begun is not None and begun[0] == 'agents_me_wait' \
+                    and self._wait_scope_at_read is not None:
+                try:
+                    status, response = self._finalize_wait(ctx, error.status, error.body(request_id))
+                except HttpError as current_error:
+                    error = current_error
+                else:
+                    if status >= 400:
+                        self._note_denied(error, request_id)
+                        self._retry_after = getattr(error, 'retry_after', None)
+                    self._send_wait(ctx, status, response)
+                    return
             self._note_denied(error, request_id)
             self._retry_after = getattr(error, 'retry_after', None)
             self._send_json(error.status, error.body(request_id))
@@ -8323,7 +9183,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._guest_cookie = None            # kittrial-5bb.672: the interview page's own cookie (a bind, a forget)
         auth_source = None
         if not anonymous:
-            self._principal, auth_source = self._authenticate()
+            # kittrial-5bb.207 addendum 2 (MUST-1): on the wait route the use observation stays private to the request.
+            self._principal, auth_source = self._authenticate(private_activity=route_name == 'agents_me_wait')
             if csrf and method in WRITE_METHODS:
                 if auth_source == 'cookie':
                     supplied = self.headers.get('X-CSRF-Token')
@@ -8386,7 +9247,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise ConnectionAbortedError('the request body did not arrive')
         return body
 
-    def _authenticate(self):
+    def _authenticate(self, private_activity=False):
         header = self.headers.get('Authorization')
         token = None
         source = None
@@ -8402,7 +9263,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not token:
             raise unauthenticated()
         defer_activity = self.command in WRITE_METHODS
-        return self.service.authenticate(token, source=self._source(), defer_activity=defer_activity), source
+        return self.service.authenticate(token, source=self._source(), defer_activity=defer_activity,
+                                         private_activity=private_activity), source
 
     def _note_denied(self, error, request_id):
         if getattr(self, '_audited_refusal', False):
@@ -8429,6 +9291,22 @@ class ApiHandler(BaseHTTPRequestHandler):
         """``Strict-Transport-Security``, only on an HTTPS answer and only when it is turned on."""
         if getattr(self, 'hsts', False) and getattr(self.server, 'tls_context', None) is not None:
             self.send_header('Strict-Transport-Security', HSTS_HEADER)
+
+    def _send_wait(self, ctx, status, response):
+        """The ONE send of a wait reply, for both dispatcher branches (kittrial-5bb.207 addendum 2, MUST-3).
+
+        The reply is written first (the handler's write stream is unbuffered, so the bytes are with the socket when
+        _send_json returns; a write error raises and nothing is handed off). Then the private use observation is
+        accepted ONLY for an 'answered' outcome whose exact body was sent with 200, bound to the scope that authorized
+        it, and the post-reply offer tries the store lock without waiting."""
+        self._send_json(status, response)
+        done, self._wait_completion = self._wait_completion, None
+        if (done is not None and done[0] == 'answered' and status == 200 and done[2] is response
+                and done[1] is not None and self._wait_scope_at_read is not None
+                and done[1] == self.service.wait_binding(self._wait_scope_at_read, done[1][0])
+                and ctx.principal is not None):
+            if self.service.accept_wait_activity(ctx.principal, done[1]):
+                self.service.offer_activity()
 
     def _send_json(self, status, body):
         self._expect_100 = False            # r2 (s4c): one request's Expect ends with its answer
@@ -8586,17 +9464,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                 public, stored = fn()
         except UncertainOutcome as error:
             self.service.idempotency_unknown(digest)
-            event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
-                                       project_id=project_id, reason=reason or 'uncertain')
             # The lifecycle write records the step's task, dimension and deterministic
             # operation identity on an uncertain answer too, so the integration-check
             # ledger can say which step to resume with the same identity
             # (kittrial-5bb.383). Other routes carry no such metadata.
-            if audit_metadata:
-                event.update(audit_metadata)
+            metadata = dict(audit_metadata or {})
             err_detail = getattr(error, 'detail', None)
             if isinstance(err_detail, dict) and err_detail.get('comment_id') is not None:
-                event['comment_id'] = err_detail['comment_id']
+                metadata['comment_id'] = err_detail['comment_id']
+            self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
+                               project_id=project_id, reason=reason or 'uncertain', metadata=metadata)
             self.service.store.save()
             msg = getattr(error, 'message', None) or (
                 self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY
@@ -8633,10 +9510,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # A narrowing (revoke, demote, remove, disable) whose save failed keeps its effect in memory
                 # (kittrial-5bb.487, http_auth.Service._save_narrowing). Its audit event says so; it is
                 # written with the next save that succeeds, together with the narrowing itself.
-                event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed-unsaved',
-                                           project_id=project_id, reason=reason)
-                if audit_metadata:
-                    event.update(audit_metadata)
+                self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed-unsaved',
+                                   project_id=project_id, reason=reason, metadata=audit_metadata)
             raise
         # The server's time of the write, at the top level of the answer and of what is kept for
         # a retry, so that the same request sent again is answered with the time the write was
@@ -8651,6 +9526,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         if isinstance(public, dict) and isinstance(public.get('server_time'), str):
             at = public['server_time']
         self._written_at = at
+        # kittrial-5bb.637: track the agent's latest accepted kit write in memory (no http-state.json write)
+        # so GET /v1/agents/me/next exposes last_write_at and Bridge clears R1 even on CLI/curl writes.
+        if (getattr(ctx.principal, 'agent_id', None)
+                and route_name not in ('agents.me.wake-status', 'lanes.nudge.claim', 'lanes.nudge.outcome', 'agents.me.checks')):
+            write_ts = at or now_iso(self.service._now())
+            writes = self.service.__dict__.setdefault('_agent_last_write_at', {})
+            writes[ctx.principal.agent_id] = write_ts
         with self.service.store.lock:
             if self.service.state.get('wake_requests') and route_name in (
                 'tasks.comment', 'checkpoints.add', 'reviews.add', 'notes.noted', 'notes.write',
@@ -8671,10 +9553,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                             project_id, self._lanes_actor(ctx.principal), task, note,
                         )
             if audit_success:
-                event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
-                                           project_id=project_id, reason=reason)
-                if audit_metadata:
-                    event.update(audit_metadata)
+                self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
+                                   project_id=project_id, reason=reason, metadata=audit_metadata)
             if state_saved:
                 # Credential issuance/revocation owns a persistence boundary. A
                 # crash before its receipt must not replay a nonexistent credential.
@@ -10921,50 +11801,100 @@ class ApiHandler(BaseHTTPRequestHandler):
                                                 ctx.query.get('username'),
                                                 request_id=ctx.request_id)
 
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/password/preview')
+    def account_password_preview(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('current_password', 'new_password'), 'A password change preview')
+        return 200, self.service.change_password(
+            ctx.principal, ctx.params['uid'], payload.get('current_password'),
+            payload.get('new_password'), source=self._source(),
+            shared_source=self._source_is_shared(), preview=True)
+
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/password')
     def account_password(self, ctx):
         payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('current_password', 'new_password', 'preview'), 'A password change')
+        preview = payload.get('preview', False)
+        if type(preview) is not bool:
+            raise invalid('preview must be a boolean')
+        if preview:
+            return 200, self.service.change_password(
+                ctx.principal, ctx.params['uid'], payload.get('current_password'),
+                payload.get('new_password'), source=self._source(),
+                shared_source=self._source_is_shared(), preview=True)
+        metadata = {}
 
         def change():
-            result = self.service.change_password(ctx.principal, ctx.params['uid'],
-                                                  payload.get('current_password'),
-                                                  payload.get('new_password'),
-                                                  source=self._source(),
-                                                  shared_source=self._source_is_shared())
+            try:
+                result = self.service.change_password(ctx.principal, ctx.params['uid'],
+                                                      payload.get('current_password'),
+                                                      payload.get('new_password'),
+                                                      source=self._source(),
+                                                      shared_source=self._source_is_shared())
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
             return result, result
         return self._mutate(ctx, 'accounts.password', None, change,
                             capability=CAP_ACCOUNTS_ADMIN,
                             allow_self_user=ctx.params['uid'],
-                            idempotent=bool(ctx.idempotency_key))
+                            idempotent=bool(ctx.idempotency_key), audit_metadata=metadata)
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/reset')
     def account_reset(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('revoke_agent_credentials_on_account_change',), 'A reset request')
+        if 'revoke_agent_credentials_on_account_change' in payload and \
+                type(payload['revoke_agent_credentials_on_account_change']) is not bool:
+            raise invalid('revoke_agent_credentials_on_account_change must be a boolean')
+        requested = payload.get('revoke_agent_credentials_on_account_change')
+        metadata = {}
+
         def issue():
-            result = self.service.issue_reset(ctx.principal, ctx.params['uid'],
-                                              request_id=ctx.request_id)
+            try:
+                result = self.service.issue_reset(
+                    ctx.principal, ctx.params['uid'], request_id=ctx.request_id,
+                    revoke_agent_credentials_on_account_change=requested)
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
             # The reset value is delivered exactly once; an idempotent replay must
             # return metadata only, never the value again.
             stored = {key: value for key, value in result.items() if key != 'reset_value'}
             stored['reset_value_available'] = False
             return result, stored
         return self._mutate(ctx, 'accounts.reset', None, issue, status=201,
-                            capability=CAP_ACCOUNTS_ADMIN, replay_status=200)
+                            capability=CAP_ACCOUNTS_ADMIN, replay_status=200,
+                            audit_metadata=metadata)
 
-    def _account_reset_redeem(self, ctx, identifier, exact_id):
+    def _account_reset_redeem(self, ctx, identifier, exact_id, force_preview=False):
         payload = ctx.payload or {}
-        allowed = ('reset_value', 'new_password') if exact_id else \
-            ('identifier', 'reset_value', 'new_password')
+        allowed = ['reset_value', 'new_password'] if exact_id else \
+            ['identifier', 'reset_value', 'new_password']
+        if not force_preview:
+            allowed.append('preview')
+        metadata = {}
         try:
             refuse_unknown_fields(payload, allowed, 'A reset redemption')
+            preview = force_preview or payload.get('preview', False)
+            if type(preview) is not bool:
+                raise invalid('preview must be a boolean')
             result = self.service.redeem_reset(identifier, payload.get('reset_value'),
                                                payload.get('new_password'), source=self._source(),
-                                               shared_source=self._source_is_shared(), exact_id=exact_id)
+                                               shared_source=self._source_is_shared(), exact_id=exact_id,
+                                               preview=preview)
+            if preview:
+                return 200, result
+            metadata.update(result.pop('_account_change_audit'))
         except Exception as error:
             if getattr(error, 'kept_narrowing', False):
                 # kittrial-5bb.487: the new password was taken back, the sessions and credentials it
                 # ended stay ended; this route is not a _mutate route, so it says so here itself.
                 self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed-unsaved',
-                                   reason='account=%s' % error.reset_user_id)
+                                   reason='account=%s' % error.reset_user_id,
+                                   metadata=getattr(error, 'account_change_audit', {}))
             elif isinstance(error, HttpError):
                 if error.status == 429 and invites.quiet_throttle(self.service, self._source(),
                                                                   self._source_is_shared()):
@@ -10979,9 +11909,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         # Redemption is anonymous but token-authorized: record the resolved account, never the
         # supplied identifier, reset value or new password.
         self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed',
-                           reason='account=%s' % result['id'])
+                           reason='account=%s' % result['id'], metadata=metadata)
         self.service.store.save()
         return 200, result
+
+    @route('POST', r'/v1/accounts/reset/redeem/preview', anonymous=True, csrf=False)
+    def account_reset_redeem_preview_by_name(self, ctx):
+        payload = ctx.payload or {}
+        return self._account_reset_redeem(ctx, payload.get('identifier'), exact_id=False,
+                                          force_preview=True)
+
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/reset/redeem/preview', anonymous=True,
+           csrf=False)
+    def account_reset_redeem_preview(self, ctx):
+        return self._account_reset_redeem(ctx, ctx.params['uid'], exact_id=True, force_preview=True)
 
     @route('POST', r'/v1/accounts/reset/redeem', anonymous=True, csrf=False)
     def account_reset_redeem_by_name(self, ctx):
@@ -11117,6 +12058,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise
         return self._mutate(ctx, 'invites.accept', None, accept, status=201, capability=CAP_AGENTS,
                             replay_status=200)
+
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable/preview')
+    def account_disable_preview(self, ctx):
+        refuse_unknown_fields(ctx.payload or {}, (), 'An account disable preview')
+        return 200, self.service.disable_user(ctx.principal, ctx.params['uid'], preview=True)
 
     # -- interview links (kittrial-5bb.672, slice 1; interview_links.py, interview_store.py) ------------
     #
@@ -11591,10 +12537,23 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable')
     def account_disable(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('preview',), 'An account disable')
+        preview = payload.get('preview', False)
+        if type(preview) is not bool:
+            raise invalid('preview must be a boolean')
+        if preview:
+            return 200, self.service.disable_user(ctx.principal, ctx.params['uid'], preview=True)
         metadata = {}
+
         def disable():
-            metadata.update(self._revocation_metadata(user_id=ctx.params['uid']))
-            return self._account_disabled(ctx)
+            try:
+                result, _ = self._account_disabled(ctx)
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
+            return result, result
         return self._mutate(ctx, 'accounts.disable', None,
                             disable, audit_metadata=metadata,
                             capability=CAP_ACCOUNTS_ADMIN,
@@ -13317,6 +14276,250 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'agents.self_check', None, report, status=201,
                             capability=CAP_AGENT_SELF, audit_metadata=metadata)
 
+    # -- wake status sidecar & wake latency metrics (kittrial-5bb.637) ---------------------------
+    def _wake_status_store(self):
+        store = self.service.__dict__.get('_wake_status_store')
+        if store is None:
+            import wake_status
+            store = wake_status.WakeStatusStore(self.service.store.path.parent)
+            self.service.__dict__['_wake_status_store'] = store
+        return store
+
+    def _wake_credential_record(self, raw, moment):
+        """Internal wake-status credential summary with capped 366-day expiry (r9 R8-2)."""
+        item = {
+            'id': raw.get('id'),
+            'working': bool(self.service._credential_live(raw, moment)),
+            'revoked': bool(raw.get('revoked')),
+            'expires_at': self.service.credential_effective_expiry(raw),
+        }
+        if raw.get('revoked_at') is not None:
+            item['revoked_at'] = raw.get('revoked_at')
+        return item
+
+    def _wake_credentials_with_revoked_at(self, rec, moment):
+        """Internal credential snapshot for ``wake_status.evaluate`` (includes ALL dead keys + capped expiry + ``revoked_at``)."""
+        return [self._wake_credential_record(raw, moment)
+                for raw in self.service._agent_credentials(rec) if isinstance(raw, dict)]
+
+    def _wake_agent_view(self, agent_item, *, moment=None, wake_snapshot=None):
+        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1, r8, r9, r10).
+
+        When ``wake_snapshot`` is supplied (captured from the ONE consistent per-page credential
+        snapshot under ``store.lock``, r10 PM-2 / R1), uses it directly with zero extra scans of
+        ``state['credentials'].values()`` and zero mid-page key-rotation skew.
+        """
+        aid = agent_item.get('id') if isinstance(agent_item, dict) else None
+        if not aid:
+            return agent_item
+        if isinstance(wake_snapshot, dict):
+            view = dict(agent_item)
+            if wake_snapshot.get('disabled_at') is not None:
+                view['disabled_at'] = wake_snapshot['disabled_at']
+            if wake_snapshot.get('last_credential_ended_at') is not None:
+                view['last_credential_ended_at'] = wake_snapshot['last_credential_ended_at']
+            if wake_snapshot.get('last_credential_end_unknown'):
+                view['last_credential_end_unknown'] = True
+            view['credentials'] = list(wake_snapshot.get('credentials') or [])
+            return view
+        shown_creds = agent_item.get('credentials') if isinstance(agent_item.get('credentials'), list) else None
+        moment = self.service._expiry_now() if moment is None else moment
+        with self.service.store.lock:
+            rec = (self.service.state.get('agents') or {}).get(aid)
+            if not isinstance(rec, dict):
+                return agent_item
+            disabled_at = rec.get('disabled_at')
+            last_cred_ended_at = rec.get('last_credential_ended_at')
+            last_cred_end_unknown = bool(rec.get('last_credential_end_unknown'))
+            creds_map = self.service.state.get('credentials') or {}
+            if shown_creds is not None:
+                creds = []
+                for shown in shown_creds:
+                    if not isinstance(shown, dict):
+                        continue
+                    item = dict(shown)
+                    raw = creds_map.get(item.get('id'))
+                    if isinstance(raw, dict):
+                        item['working'] = bool(self.service._credential_live(raw, moment))
+                        item['revoked'] = bool(raw.get('revoked'))
+                        item['expires_at'] = self.service.credential_effective_expiry(raw)
+                        if raw.get('revoked_at') is not None:
+                            item['revoked_at'] = raw.get('revoked_at')
+                    elif item.get('id'):
+                        item['working'] = False
+                    creds.append(item)
+                if not any(c.get('working') is True for c in creds):
+                    creds = self._wake_credentials_with_revoked_at(rec, moment)
+            else:
+                creds = self._wake_credentials_with_revoked_at(rec, moment)
+        view = dict(agent_item)
+        if disabled_at is not None:
+            view['disabled_at'] = disabled_at
+        if last_cred_ended_at is not None:
+            view['last_credential_ended_at'] = last_cred_ended_at
+        if last_cred_end_unknown:
+            view['last_credential_end_unknown'] = True
+        view['credentials'] = creds
+        return view
+
+    def _wake_agent_snapshots(self, actors, project_id=None):
+        import http_authority
+        wanted = {a for a in actors if isinstance(a, str) and a}
+        if not wanted:
+            return {}
+        moment = self.service._expiry_now()
+        snaps = {}
+        with self.service.store.lock:
+            agents = self.service.state.get('agents') or {}
+            for actor in wanted:
+                head = actor.split('/', 1)[0]
+                if not claim_limit.actor_holds(actor, head):
+                    continue
+                rec = agents.get(head)
+                if not isinstance(rec, dict):
+                    continue
+                if project_id is not None:
+                    if project_id not in (rec.get('projects') or ()):
+                        continue
+                    if not http_authority.account_in_project(self.service.state, rec.get('owner'), project_id):
+                        continue
+                snaps[actor] = {
+                    'id': rec['id'],
+                    'enabled': bool(rec.get('enabled')),
+                    'disabled_at': rec.get('disabled_at'),
+                    'last_credential_ended_at': rec.get('last_credential_ended_at'),
+                    'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+                    'last_seen_at': self.service._agent_last_seen(rec),
+                    'credentials': self._wake_credentials_with_revoked_at(rec, moment),
+                }
+        return snaps
+
+    def _attach_owner_wake(self, agent_item, attention, *, moment=None, wake_snapshot=None):
+        """Attach owner-diagnostic ``wake`` object outside ``store.lock`` (kittrial-5bb.637)."""
+        import wake_status
+        aid = agent_item.get('id')
+        sidecar = self._wake_status_store().read(aid) if aid else None
+        has_actionable = bool((attention.get('counts') or {}).get('actionable')) if isinstance(attention, dict) else False
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
+        wake = wake_status.owner_wake_view(
+            self._wake_agent_view(agent_item, moment=moment, wake_snapshot=wake_snapshot),
+            sidecar, now=self.service._now(),
+            has_actionable_work=has_actionable, last_write_at=last_write_at,
+        )
+        agent_item['wake'] = wake
+        if wake.get('wake_state') == 'not-awake' and isinstance(agent_item.get('attention'), dict):
+            att = dict(agent_item['attention'])
+            att['state'] = 'not-awake'
+            att['summary'] = 'Not awake (%s).' % (wake.get('wake_reason') or 'unknown')
+            agent_item['attention'] = att
+        return agent_item
+
+    def _attach_project_agent_wake(self, project_agent_item, *, has_actionable_work=False, moment=None):
+        """Attach strictly the 5 justified wake liveness/version fields outside ``store.lock``."""
+        import wake_status
+        aid = project_agent_item.get('id')
+        sidecar = self._wake_status_store().read(aid) if aid else None
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
+        fields = wake_status.project_agent_wake_fields(
+            self._wake_agent_view(project_agent_item, moment=moment), sidecar, now=self.service._now(),
+            has_actionable_work=has_actionable_work, last_write_at=last_write_at,
+        )
+        out = dict(project_agent_item)
+        out.update(fields)
+        return out
+
+    def _project_agent_has_actionable(self, principal, project_id, agent_item, *, moment=None,
+                                      page_reads=None, credential_ids=None):
+        """Whether ``agent_item`` has actionable work in ``project_id`` (M12, kittrial-5bb.637).
+
+        Reuses :meth:`_agent_attention` scoped strictly to ``[project_id]`` so held tasks,
+        reassignment notices, eligible named reviews, and available claimable work follow the
+        exact same actionability rules as the owner view while staying within ``project_id``.
+        The project route passes its one shared project read and index (kittrial-5bb.596 r3 F1).
+        """
+        aid = agent_item.get('id') if isinstance(agent_item, dict) else None
+        if not aid:
+            return False
+        with self.service.store.lock:
+            rec = (self.service.state.get('agents') or {}).get(aid)
+            if isinstance(rec, dict):
+                scoped = dict(rec, projects=[project_id])
+            else:
+                scoped = dict(agent_item, projects=[project_id])
+        att = self._agent_attention(principal, scoped, many=True, moment=moment,
+                                    page_reads=page_reads, credential_ids=credential_ids)
+        return bool((att.get('counts') or {}).get('actionable'))
+
+    def _attach_lanes_wake(self, rows, project_id):
+        """Enrich existing held-task lane rows with ``agent_not_awake`` outside ``store.lock``.
+
+        NEVER synthesizes 0-task lane rows (no read widening, kittrial-5bb.637).
+        """
+        import wake_status
+        held_actors = [row.get('actor') for row in rows
+                       if isinstance(row, dict) and row.get('held') and isinstance(row.get('actor'), str)]
+        if not held_actors:
+            return rows
+        snaps = self._wake_agent_snapshots(held_actors, project_id=project_id)
+        store = self._wake_status_store()
+        writes = self.service.__dict__.get('_agent_last_write_at') or {}
+        now = self.service._now()
+        enriched = []
+        for row in rows:
+            if not isinstance(row, dict) or not row.get('held'):
+                enriched.append(row)
+                continue
+            actor = row.get('actor')
+            snap = snaps.get(actor)
+            if snap is None:
+                enriched.append(row)
+                continue
+            if row.get('holder_retired') and snap.get('enabled', False):
+                enriched.append(row)
+                continue
+            aid = snap['id']
+            sidecar = store.read(aid)
+            has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you')
+                          for e in (row.get('held') or []))
+            ev = wake_status.evaluate(
+                snap, sidecar, now=now, has_actionable_work=has_act,
+                last_write_at=writes.get(aid),
+            )
+            not_awake = ev.get('wake_state') == 'not-awake'
+            updated = dict(row)
+            updated['agent_not_awake'] = not_awake
+            updated['wake_reason'] = ev.get('wake_reason') if not_awake else None
+            updated['not_awake_since'] = ev.get('not_awake_since') if not_awake else None
+            if not_awake and isinstance(updated.get('flags'), list) and 'agent_not_awake' not in updated['flags']:
+                updated['flags'] = list(updated['flags']) + ['agent_not_awake']
+            enriched.append(updated)
+        return enriched
+
+    @route('POST', r'/v1/agents/me/wake-status')
+    def agents_me_wake_status(self, ctx):
+        """Bridge reports its own wakeability status to a dedicated per-agent sidecar (kittrial-5bb.637).
+
+        Writes ONLY ``<store_dir>/wake-status/<agent_id>.json`` outside ``store.lock`` (never touches
+        ``http-state.json`` and never emits a success audit event). Validation refusals return 422;
+        lock contention past 1.0 s returns 503 with ``Retry-After: 15``.
+        """
+        import wake_status
+        self.require(ctx, CAP_AGENT_SELF)
+        agent_id = ctx.principal.agent_id
+        if not agent_id:
+            raise forbidden('Only an agent credential may report wake status')
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        store = self._wake_status_store()
+        try:
+            record, wrote = store.write(agent_id, payload, now=self.service._now())
+        except ValueError as err:
+            raise invalid(str(err)) from None
+        except wake_status.WakeStatusLockUnsupported as err:
+            raise not_implemented(str(err)) from None
+        except wake_status.WakeStatusBusy:
+            raise busy('Wake-status store is momentarily busy; retry shortly.', retry_after=15) from None
+        return 200, {'wake_status': record, 'wrote': wrote, 'links': {'self': '/v1/agents/me'}}
+
     @route('GET', r'/v1/agents/me/next')
     def agents_me_next(self, ctx):
         role_override = validate_agent_role(ctx.query['role']) if 'role' in ctx.query else None
@@ -13338,14 +14541,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                       'reason': 'Read your addressed reply in Notes.', 'owner_reply': reply,
                       'links': reply['links']} for reply in replies)
         if notes:
-            attention = dict(attention, actions=notes + list(attention['actions']))
+            for item in notes:
+                item.setdefault('actionable', True)
+            actions_all = notes + list(attention['actions'])
+            new_counts = dict(attention['counts'])
+            new_counts['actionable'] = sum(1 for a in actions_all if a.get('actionable') is True)
+            new_counts['waiting_on_others'] = sum(1 for a in actions_all if a.get('actionable') is False)
+            attention = dict(attention, actions=actions_all, counts=new_counts)
         # `repository` is where the project's owner says its code lives (kittrial-5bb.118):
         # a label, null when not recorded. Data for the agent, never an instruction.
         projects = [{'id': p['id'], 'name': p['name'], 'repository': p.get('repository')}
                     for p in self.service.list_projects(ctx.principal, moment=moment)]
         next_action = attention['actions'][0] if attention['actions'] else None
         if next_action is None and not projects:
-            next_action = {'kind': 'no-project', 'reason': self.NO_PROJECT_NEXT_ACTION}
+            next_action = {'kind': 'no-project', 'reason': self.NO_PROJECT_NEXT_ACTION, 'actionable': False}
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(agent.get('id'))
         return 200, {
             'agent': agent,
             'attention': self._agent_attention_view(agent, attention),
@@ -13354,6 +14564,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'claim_limit': self._agent_claim_limit_view(agent, attention),
             'next_action': next_action,
             'next_actions': attention['actions'],
+            'last_write_at': last_write_at,
             'projects': projects,
             'repositories_note': self.service.REPOSITORY_NOTE
             if any(project['repository'] for project in projects) else None,
@@ -13383,7 +14594,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         import waiting
         from work import move_decision
-        agent = self.service.agent_for_credential(ctx.principal)
+        agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
+        self._wait_held = None                  # r2 (R1): which hold, if any, produced this answer
         actor = agent.get('actor') or agent.get('id')
         refuse_ambiguous_query(urlsplit(self.path).query, ('form', 'since', 'idle_minutes', 'timeout', 'comments'))
         # Both forms share this query, so a malformed threshold is refused even on the
@@ -13400,6 +14612,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         # coordinator form still refuses it, as it always did).
         if since is not None and not waiting.is_fingerprint(since):
             since = None
+        hold = self._worker_hold_timeout(ctx.query.get('timeout'))
+        if not hold or since is None:
+            # No timeout, timeout=0, or no usable since: the worker form exactly as before (C3); it never sleeps.
+            return self._worker_pass(ctx, agent, actor, since)
+        return self._worker_hold(ctx, agent, actor, since, hold)
+
+    def _worker_pass(self, ctx, agent, actor, since, budget=None):
+        """One worker-form read: the rows that are this agent's move, over the pass's eligible set.
+
+        ``budget`` (a time.monotonic() deadline) is given only by the opt-in hold (kittrial-5bb.207, D4): the pass is
+        checked against it at each project boundary, and an incomplete project read is an explicit refusal there.
+        A read already running is not interrupted: the budget is soft, as the hold's deadline is."""
+        import waiting
+        from work import move_decision
         rows = []
         #: One entry per project this read covered: its full queue rows (the closest
         #: HTTP fact to the CLI's ``work --mine`` list) and the rows that are its move.
@@ -13410,22 +14636,82 @@ class ApiHandler(BaseHTTPRequestHandler):
         #: /v1/agents/me/next use, so an empty wait under 'assigned' carries the
         #: sentence saying who hands work out instead of looking idle.
         claiming_modes = {}
+        # kittrial-5bb.207 (MUST-2): the projects this pass's decision phase found readable, archived ones excluded:
+        # the one eligible set every reader of the pass uses, never a fresh check of its own.
+        readable = self._wait_eligible(CAP_READ)
+        # r2 (R6/F1, MUST-2): the plan-answer row's coordinate right comes from the same pass's set E, never a live
+        # check of its own; the worker binding holds it (Service.wait_binding).
+        coordinable = self._wait_eligible(CAP_COORDINATE)
+        held = budget is not None
+        partial = False                         # r2 (R11): a project answered from its owner recovery only
         for project_id in agent.get('projects') or []:
-            if not self._agent_may_read(ctx.principal, project_id):
+            if project_id not in readable:
                 continue
-            claiming_modes[project_id] = self._claiming_mode(project_id)
+            self._worker_budget_check(budget)
+            claiming_modes[project_id] = self._held_read(budget, self._claiming_mode, project_id)
+            self._worker_budget_check(budget)
             # The guidance acknowledgement is a move row too (kittrial-5bb.325), so a web
             # agent's wait wakes for a new version and its fingerprint changes with it;
             # the row is the same one /v1/agents/me/next shows as its first next_action.
             # Withheld while this service has no HTTP guidance read/ack route to clear it
             # (kittrial-5bb.334): a row that cannot be acted on must not be a wake.
-            item = self._agent_guidance_item(project_id, actor)
+            item = self._agent_guidance_item(project_id, actor, strict=held)
             if item is not None:
                 rows.append(dict(item, project=project_id))
-            read = self._agent_project_tasks(project_id)
+            self._worker_budget_check(budget)
+            read = self._held_read(budget, self._agent_project_tasks, project_id)
+            self._worker_budget_check(budget)
+            tasks = read.get('tasks') or []
+            named = set()
+            if held:
+                # kittrial-5bb.207 r2 (R11; plan 2 B item 3): the bounded owner-filtered read establishes the rows a
+                # snapshot cannot: a NAMED review of a task someone else holds, and an own move past the snapshot's
+                # bound. It runs only when the snapshot leaves one of those open. Unresolved coverage stays a 503.
+                recover = not read.get('complete')
+                maybe_named = any(isinstance(task, dict) and task.get('review_state') in REVIEW_AWAITING
+                                  and not claim_limit.actor_holds(task.get('assignee'), actor) for task in tasks)
+                if recover or maybe_named:
+                    owner_rows = getattr(self.backend, 'agent_owner_rows', None)
+                    if owner_rows is None:
+                        if recover:
+                            raise self._worker_hold_unavailable('This project read was incomplete')
+                    else:
+                        owner = self._held_read(budget, owner_rows, project_id, actor)
+                        self._worker_budget_check(budget)
+                        # r3 (M1b): a truncated owner read cannot rule out a named review or an own move.
+                        if not owner.get('complete'):
+                            raise self._worker_hold_unavailable('This project read was incomplete')
+                        named = {row.get('id') for row in owner.get('named') or [] if isinstance(row, dict)}
+                        if recover:
+                            if project_id in coordinable:
+                                # r3 (M1c): a plan answer this coordinator owes on a task it does not hold is a
+                                # move no owner read lists; past the snapshot's bound it is unknown.
+                                raise self._worker_hold_unavailable('Part of a project could not be read')
+                            # Not coordinating here, the agent's moves are its own rows and its named reviews
+                            # (move_decision), both complete in the owner read, so they stand for the project.
+                            recovered = [row for row in (owner.get('own') or []) + (owner.get('named') or [])
+                                         if isinstance(row, dict)]
+                            # rc-207r3 m3: the two reads share no snapshot. A row the page shows this agent holding
+                            # that the owner read omits is a disagreement nothing here resolves, never a removal.
+                            known = {row.get('id') for row in recovered}
+                            if any(isinstance(task, dict) and task.get('id') not in known
+                                   and claim_limit.actor_holds(task.get('assignee'), actor) for task in tasks):
+                                raise self._worker_hold_unavailable('Part of a project could not be read')
+                            # kittrial-5bb.637 r22 (RULING Q4, Option 4A): preserve any unacknowledged
+                            # reassigned-away row already visible on the incomplete page.
+                            for task in tasks:
+                                if (isinstance(task, dict) and task.get('id') not in known
+                                        and self._reassigned_away_notice(task, actor) is not None):
+                                    recovered.append(task)
+                                    known.add(task.get('id'))
+                            partial = True
+                            tasks = recovered
+            # kittrial-5bb.637 r22 (RULING Q1a): keep agent_wait_authority untouched and reuse the pass's clock.
+            moment = self.service._expiry_now()
+            may_review_proj, _ = self.service.agent_review_standing(agent.get('id'), project_id, moment=moment)
             project_rows = []
             project_move_rows = []
-            for task in read.get('tasks') or []:
+            for task in tasks:
                 if not isinstance(task, dict):
                     continue
                 state = task.get('review_state')
@@ -13435,15 +14721,30 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not isinstance(pending, int):
                     pending = 0
                 holds = claim_limit.actor_holds(task.get('assignee'), actor)
+                named_rev = bool(self._eligible_named_review_requests(
+                    agent, project_id, task, moment=moment, may_review=may_review_proj,
+                    owner_named=held and task.get('id') in named)) and not holds
+                reassigned = self._reassigned_away_notice(task, actor) if not holds else None
                 move, _text, next_actor_value = move_decision(
-                    state, task.get('id'), holds,
+                    state, task.get('id'), holds, named_reviewer=named_rev,
                     pending_items=pending, redelivered=bool(task.get('redelivered')),
                     assignee=task.get('assignee'), closed=task.get('status') == 'closed',
                     claimable=task.get('claimable') if isinstance(task.get('claimable'), bool) else None,
                     comment_pending=attention_field(task, 'assignee_comment_pending') is True,
                     plan_wait=task.get('plan_answer_pending') is True,
-                    coordinate=(task.get('next_actor_id') == actor and
-                                self._program_coordinates(ctx.principal, project_id)))
+                    coordinate=task.get('next_actor_id') == actor and project_id in coordinable)
+                if reassigned is not None and move != 'you':
+                    notice_id = str(reassigned.get('operation_id') or reassigned.get('at') or 'notice')
+                    row = dict(task, task=task.get('id'), project=project_id,
+                               whose_move='you', next_actor='assignee',
+                               review_state='reassigned-away',
+                               wait_newer_activity_marker='reassigned:%s' % notice_id,
+                               reassigned_away=True,
+                               reassigned_notice_id=notice_id)
+                    rows.append(row)
+                    project_rows.append(row)
+                    project_move_rows.append(row)
+                    continue
                 if not holds and move != 'you':
                     continue
                 row = dict(task, task=task.get('id'), project=project_id,
@@ -13484,6 +14785,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         view = waiting.worker_view(rows, claiming=claiming, empty_message=empty_message)
         if since is not None:
             view['changed'] = since != view['fingerprint']
+        notes = replies = None
+        if partial:
+            # r2 (R11): rows past a snapshot's bound other than the owner's and named ones are unknown; only an
+            # established change may answer. r3 (M1a): judged on the answer's final fingerprint, notes (and the
+            # owner replies, rc-207r2 m5) folded in, on a copy, so the answer's own fields keep their order.
+            self._worker_budget_check(budget)
+            notes = self._held_read(budget, self._notes_waking, ctx.principal, projects=self._wait_notes())
+            self._worker_budget_check(budget)
+            replies = self._held_read(budget, self._owner_replies, ctx.principal)
+            final = dict(view)
+            self._fold_notes(final, notes, since)
+            self._fold_owner_replies(final, ctx.principal, since, replies)
+            if not final.get('changed'):
+                raise self._worker_hold_unavailable('Part of a project could not be read')
+        self._worker_budget_check(budget)       # r3 (N2): before any wake-log I/O
         # kittrial-5bb.397: one bounded host log per project, written only for the actor
         # this credential resolves to. Any error is a warning on the answer, never a
         # failed wait; no tracker record is written.  It runs on every poll, exactly as
@@ -13491,27 +14807,120 @@ class ApiHandler(BaseHTTPRequestHandler):
         import wake_log
         warnings = []
         for project_id, project_rows, project_move_rows in project_reads:
+            # rc-207r2 m3: a slow lookup or observation of one project starts no I/O for the next.
+            self._worker_budget_check(budget)
             try:
                 project_dir = self.backend.wake_project_dir(project_id)
             except (OSError, ValueError):
                 project_dir = None
             if project_dir is None:
                 continue
-            warnings.extend(wake_log.observe(
-                project_dir, actor, since,
-                dict(view, items=waiting.movement(project_move_rows),
-                     fingerprint=view['fingerprint']),
-                project_rows))
+            observed = dict(view, items=waiting.movement(project_move_rows), fingerprint=view['fingerprint'])
+            # rc-207r3 m1: the clock is read after the per-project projection, immediately before the observation.
+            self._worker_budget_check(budget)
+            warnings.extend(wake_log.observe(project_dir, actor, since, observed, project_rows))
         if warnings:
             view['warnings'] = warnings
-        self._fold_notes(view, self._notes_waking(ctx.principal), since)
-        self._fold_owner_replies(view, ctx.principal, since)
+        if notes is None:
+            self._worker_budget_check(budget)
+            notes = self._held_read(budget, self._notes_waking, ctx.principal, projects=self._wait_notes())
+        if replies is None:
+            self._worker_budget_check(budget)
+            replies = self._held_read(budget, self._owner_replies, ctx.principal)
+        self._fold_notes(view, notes, since)
+        self._fold_owner_replies(view, ctx.principal, since, replies)
+        # r2 (R4): the budget covers the whole pass, its last read included, before it can be accepted.
+        self._worker_budget_check(budget)
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
         view['manual_cadence'] = ('Read this route again to see a change; it never blocks, '
                                   'never sleeps and schedules nothing. --since is the caller\'s '
                                   'own memory of the last fingerprint it acted on.')
+        # kittrial-5bb.207 (MUST-3, Q1): no project contributed means the unentitled empty 200, which stamps nothing.
+        self._wait_completion = ('answered' if claiming_modes else 'unentitled',
+                                 self.service.wait_binding(self._wait_scope_at_read, 'worker'), view)
         return 200, view
+
+    def _finalize_wait(self, ctx, status, response):
+        """Discard a projection if its authority changed before it could be sent.
+
+        Each attempt opens its own request clock and re-decides authority, so a lost identity or grant answers its
+        ordinary refusal. kittrial-5bb.207 r2 (R1/F2): only a PROJECTION is rebuilt. A refusal, a capacity answer or
+        an input error carries no projection, so it keeps its status, headers and body. A held answer is rebuilt as
+        one pass of the same hold (its read budget, its coverage rules and its wait block), never as a plain poll.
+        Rebuilding never sleeps again and clears all request-local read memos. Persistent scope churn is unavailable,
+        never an old authorized payload.
+        """
+        held = getattr(self, '_wait_held', None)
+        capacity = self._wait_completion is not None and self._wait_completion[0] == 'busy'
+        prior_wait = response.get('wait') if isinstance(response, dict) else None
+        rebuild_budget = None       # rc-207r2 m1: one read budget for every rebuild of this reply
+        for _attempt in range(3):
+            # kittrial-5bb.207 addendum 2 (P3): each attempt is a fresh pass clock, primed outside the store lock by
+            # agent_wait_authority, so the final validation judges expiry now, not at the request's first reading.
+            self.service.begin_request_clock()
+            agent, scope = self.service.agent_wait_authority(ctx.principal)
+            if scope == self._wait_scope_at_read:
+                return status, response
+            if status >= 400 or capacity:
+                if capacity and not any(any(capability == CAP_COORDINATE for capability, _role in rights)
+                                        for _project, rights in scope[2]):
+                    raise forbidden('A current project coordinator grant is required for coordinator wait')
+                self._wait_scope_at_read = scope
+                return status, response
+            # kittrial-5bb.207 (MUST-3): the old outcome and header never outlive a rebuild, even one that raises.
+            self._wait_completion = None
+            self._retry_after = None
+            self._agent_task_cache = {}
+            self._request_reads = {}
+            self._agent_own_cache = {}
+            if held == 'worker':
+                if rebuild_budget is None:
+                    rebuild_budget = time.monotonic() + self.WORKER_READ_BUDGET
+                status, response = self._worker_rebuild(ctx, agent, scope, prior_wait, rebuild_budget)
+                continue
+            query = ctx.query
+            try:
+                ctx.query = dict(query, timeout='0')
+                status, response = self.agents_me_wait(ctx)
+            finally:
+                ctx.query = query
+            if held == 'coordinator' and isinstance(prior_wait, dict):
+                response['wait'] = dict(prior_wait, timed_out=not response.get('changed'))
+                self._wait_held = held
+        raise busy()
+
+    def _worker_rebuild(self, ctx, agent, scope, prior_wait, budget):
+        """One pass of a worker hold under the fresh scope: the same budget and coverage rules, the same wait block.
+
+        r3 (M3): an answer that held nothing (no eligible project at the time) is still a hold's answer: if the fresh
+        scope has a project, it is answered as one held pass with a full wait block, never as a plain poll.
+        rc-207r2 m1: the held pass reads inside a wait place, taken again here (the hold released its own when it
+        answered; a busy credential or server is the hold's ordinary 503), and every rebuild of one reply spends the
+        one ``budget`` the finalizer opened, so a reply stays within its timeout and two read budgets."""
+        self._wait_scope_at_read = scope
+        actor = agent.get('actor') or agent.get('id')
+        since = ctx.query.get('since')
+        if not self._worker_entitled(agent):
+            return self._worker_pass(ctx, agent, actor, since)
+        key = ctx.principal.credential_id
+        if not self._take_wait_slot(key):
+            raise busy('This credential already holds a wait, or the server has no room for another hold. '
+                       'Poll without timeout, or try again shortly.', retry_after=5)
+        try:
+            status, view = self._worker_pass(ctx, agent, actor, since, budget=budget)
+        finally:
+            self._wait_slots.release(key)
+        wait = dict(prior_wait) if isinstance(prior_wait, dict) else self._worker_wait_block(
+            getattr(self, '_wait_hold_began', None) or time.monotonic())
+        view['wait'] = dict(wait, timed_out=not view.get('changed'))
+        view['manual_cadence'] = self.WORKER_HOLD_CADENCE
+        return status, view
+
+    def _worker_wait_block(self, began):
+        return {'blocked': True, 'timed_out': True, 'seconds': round(time.monotonic() - began, 1),
+                'deadline_kind': 'soft', 'scan_floor_seconds': self.WAIT_INTERVAL,
+                'read_budget_seconds': int(self.WORKER_READ_BUDGET)}
 
     def _agent_coordinator_wait(self, ctx, agent):
         """Live project grants bound this read, never the service's host identity."""
@@ -13530,43 +14939,173 @@ class ApiHandler(BaseHTTPRequestHandler):
         comments = ctx.query.get('comments')
         if comments is not None and comments != 'others':
             raise HttpError(400, 'invalid_request', 'comments must be others')
+        key = None
+        if timeout and since is not None:
+            # Entry authority is checked before a capacity answer, but no project
+            # projection is done until a slot has been reserved.
+            if not any(any(capability == CAP_COORDINATE for capability, _role in rights)
+                       for _project, rights in self._wait_scope_at_read[2]):
+                raise forbidden('A current project coordinator grant is required for coordinator wait')
+            key = ctx.principal.credential_id
+            if not self._take_wait_slot(key):
+                self._retry_after = 5
+                busy_view = {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator',
+                             'agent': agent.get('id'), 'fingerprint': since, 'changed': False,
+                             'wait': {'blocked': False, 'reason': 'busy'}}
+                self._wait_completion = ('busy', None, busy_view)     # never hands off
+                return 200, busy_view
         began = time.monotonic()
-        view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)
-        cost = time.monotonic() - began
-        # A baseline read (no since) has nothing to wait for, so it never blocks.
-        if timeout == 0 or since is None or view['changed']:
-            return 200, view
-        key = agent.get('id')
-        if not self._wait_slots.take(key, self.WAIT_GLOBAL_CAP, self.WAIT_PER_CREDENTIAL):
-            view['wait'] = {'blocked': False, 'reason': 'busy'}
-            return 200, view
         try:
-            # A soft bound, not a hard one: the deadline counts from before the first read (not from
-            # authentication or admission), and a pass only starts when the slowest pass so far
-            # still fits in what is left. A pass slower than every earlier one, or a loaded
-            # backend, can overrun it because nothing interrupts a read. wait.seconds says so.
+            view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)
+            cost = time.monotonic() - began
+            if timeout == 0 or since is None or view['changed']:
+                self._wait_completion = ('answered', self.service.wait_binding(self._wait_scope_at_read, 'coordinator'), view)
+                return 200, view
+            # Soft bound: a slower pass can overrun it. Nothing is held during
+            # sleep except this request's admission slot and connection.
             deadline = began + timeout
             pause = self._wait_pause(deadline, cost)
             while pause > 0:
-                # Nothing is held here: no lock, no transaction and no backend read while asleep.
                 if not self._sleep_unless_gone(pause):
                     break
-                # Each pass re-decides the caller's authority; a revoked credential or a lost
-                # grant raises here and the wait ends with that refusal. Each pass takes its own clock
-                # reading (kittrial-5bb.592 r5): the request's first one must not stand for a long wait.
+                # Each pass re-decides the caller's authority (one atomic phase, kittrial-5bb.207 candidate B); a
+                # revoked credential or a lost grant raises here and the wait ends with that refusal. Each pass takes
+                # its own clock reading (kittrial-5bb.592 r5): the request's first one must not stand for a long wait.
                 self.service.begin_request_clock()
-                agent = self.service.agent_for_credential(ctx.principal)
+                agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
                 pass_began = time.monotonic()
                 view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)
                 cost = max(cost, time.monotonic() - pass_began)
                 if view['changed']:
                     break
                 pause = self._wait_pause(deadline, cost)
+            view['wait'] = {'blocked': True, 'timed_out': not view['changed'],
+                            'seconds': round(time.monotonic() - began, 1)}
+            self._wait_completion = ('answered', self.service.wait_binding(self._wait_scope_at_read, 'coordinator'), view)
+            self._wait_held = 'coordinator'
+            return 200, view
+        finally:
+            if key is not None:
+                self._wait_slots.release(key)
+
+    def _take_wait_slot(self, key):
+        """Share credential/global/address headroom between both hold forms."""
+        total_cap = min(self.WAIT_GLOBAL_CAP,
+                        int(getattr(self.server, 'connection_limit', CONNECTION_LIMIT)) // 2)
+        address_cap = int(getattr(self.server, 'address_limit', ADDRESS_LIMIT)) // 2
+        return self._wait_slots.take(key, total_cap, self.WAIT_PER_CREDENTIAL,
+                                     address_group(self._source()), address_cap)
+
+    #: kittrial-5bb.207 (plan 2 alternative B, D4): the opt-in worker hold's bounds. The deadline is SOFT: a pass that
+    #: has begun finishes (within its read budget), so a reply can come a little after the timeout.
+    WORKER_TIMEOUT_MAX = 25
+    WORKER_READ_BUDGET = 30.0
+
+    def _worker_hold_timeout(self, value):
+        """The worker form's optional timeout: whole seconds 0..25, else a 400 (a malformed opt-in is refused)."""
+        if value is None:
+            return 0
+        if not re.fullmatch(r'[0-9]{1,2}', value) or int(value) > self.WORKER_TIMEOUT_MAX \
+                or (len(value) > 1 and value.startswith('0')):
+            raise HttpError(400, 'invalid_request',
+                            'timeout must be whole seconds from 0 to %d' % self.WORKER_TIMEOUT_MAX)
+        return int(value)
+
+    def _worker_hold_unavailable(self, why):
+        error = HttpError(503, 'unavailable',
+                          '%s, so this hold cannot say whether anything changed. Read /v1/agents/me/next, or '
+                          'poll this route without timeout.' % why)
+        error.retry_after = 5
+        return error
+
+    def _worker_budget_check(self, budget):
+        if budget is not None and time.monotonic() > budget:
+            raise self._worker_hold_unavailable('This pass ran past its %d s read budget' % self.WORKER_READ_BUDGET)
+
+    def _held_read(self, budget, read, *args, **kwargs):
+        """One read of a pass. On the hold (``budget`` given) a native read gets only the time left (r2 R4), and a
+        read that could not finish is unresolved coverage: 503 with Retry-After 5, never "unchanged"."""
+        if budget is None:
+            return read(*args, **kwargs)
+        try:
+            with native_read_deadline(budget):
+                return read(*args, **kwargs)
+        except HttpError as error:
+            if error.status in (503, 504):
+                raise self._worker_hold_unavailable('A read did not finish within this pass') from None
+            raise
+
+    def _worker_entitled(self, agent):
+        """r2 (R2/F4): whether the pass's decision phase left the agent any eligible project to hold for."""
+        readable = self._wait_eligible(CAP_READ)
+        return any(project_id in readable for project_id in agent.get('projects') or [])
+
+    WORKER_HOLD_CADENCE = ('Held up to the timeout (a soft deadline: a pass that has begun finishes) and answered at '
+                           'the first pass that saw your own move change. Send the fingerprint back as since to hold '
+                           'again.')
+
+    def _worker_hold(self, ctx, agent, actor, since, timeout):
+        """The opt-in worker hold (kittrial-5bb.207, plan steps 3-4; D3 and D4).
+
+        No eligible project: the ordinary empty answer, no admission and no sleep (r2 R2). Otherwise admission first
+        (D3): the shared per-credential/global/address slot is taken after the entry authority phase and BEFORE any
+        project read; a busy hold is 503 with Retry-After 5 and carries no task data. Then pass, sleep, pass, until the
+        caller's own move changes or the soft deadline leaves no room for another pass. Scans start at least
+        WAIT_INTERVAL (and four times the slowest pass) apart, measured from the previous scan's start; the clock is
+        read again after each sleep, so a deadline can end the hold without another scan (r2 R3). Each later pass
+        opens its own request clock, re-decides authority in the one read-only decision phase (a loss ends the hold
+        with that refusal; losing the last eligible project ends it with the ordinary empty answer) and clears the
+        request's read memos. Nothing but the slot and the connection is held while it sleeps. The slot is released
+        on every exit."""
+        # r3 (M3): every answer from here on is this hold's, so final validation rebuilds it as a held pass.
+        self._wait_held = 'worker'
+        self._wait_hold_began = time.monotonic()
+        if not self._worker_entitled(agent):
+            return self._worker_pass(ctx, agent, actor, since)
+        key = ctx.principal.credential_id
+        if not self._take_wait_slot(key):
+            raise busy('This credential already holds a wait, or the server has no room for another hold. '
+                       'Poll without timeout, or try again shortly.', retry_after=5)
+        began = time.monotonic()
+        try:
+            scan_began = began
+            status, view = self._worker_pass(ctx, agent, actor, since, budget=began + self.WORKER_READ_BUDGET)
+            cost = time.monotonic() - began
+            deadline = began + timeout
+            while not view.get('changed'):
+                next_scan = scan_began + max(self.WAIT_INTERVAL, 4 * cost)
+                if next_scan + cost > deadline:
+                    break
+                pause = next_scan - time.monotonic()
+                if pause > 0 and not self._sleep_unless_gone(pause):
+                    break
+                if time.monotonic() + cost > deadline:       # the actual clock, after the sleep
+                    break
+                completion, scope_read = self._wait_completion, self._wait_scope_at_read
+                self._wait_completion = None
+                self.service.begin_request_clock()
+                agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
+                actor = agent.get('actor') or agent.get('id')
+                self._agent_task_cache = {}
+                self._request_reads = {}
+                self._agent_own_cache = {}
+                if not self._worker_entitled(agent):
+                    return self._worker_pass(ctx, agent, actor, since)
+                if time.monotonic() + cost > deadline:
+                    # r3 (S1): the renewed decision itself ran into the deadline, so no scan starts. The answer is
+                    # the last pass's, under the scope it was read with; final validation rebuilds it if that
+                    # scope has changed since.
+                    self._wait_completion, self._wait_scope_at_read = completion, scope_read
+                    break
+                scan_began = time.monotonic()
+                status, view = self._worker_pass(ctx, agent, actor, since,
+                                                 budget=scan_began + self.WORKER_READ_BUDGET)
+                cost = max(cost, time.monotonic() - scan_began)
+            view['wait'] = dict(self._worker_wait_block(began), timed_out=not view.get('changed'))
+            view['manual_cadence'] = self.WORKER_HOLD_CADENCE
+            return status, view
         finally:
             self._wait_slots.release(key)
-        view['wait'] = {'blocked': True, 'timed_out': not view['changed'],
-                        'seconds': round(time.monotonic() - began, 1)}
-        return 200, view
 
     WAIT_TIMEOUT_MAX = 50
     WAIT_INTERVAL = 5.0
@@ -13634,17 +15173,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 pass
 
     def _coordinator_pass(self, ctx, agent, idle_minutes, comments, since):
-        """One read of the coordinator wait: the grant is judged afresh for every project."""
+        """One read of the coordinator wait: the grant is judged afresh for every pass, by the pass's decision phase.
+
+        kittrial-5bb.207 (MUST-2): the projects are the phase's eligible set with the coordinate capability (archived
+        ones excluded), the same set the binding records, never a separate check."""
         import waiting
-        projects = []
-        for project_id in sorted(set(agent.get('projects') or [])):
-            try:
-                self.service.check_authority(ctx.principal, project_id, CAP_COORDINATE)
-            except HttpError as error:
-                if error.status not in (403, 404):
-                    raise
-                continue
-            projects.append(project_id)
+        projects = sorted(self._wait_eligible(CAP_COORDINATE))
         if not projects:
             raise forbidden('A current project coordinator grant is required for coordinator wait')
         if not hasattr(self.backend, 'coordinator_wait'):
@@ -13659,9 +15193,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         else:
             triggers = {name: [] for name in waiting.COORDINATOR_TRIGGERS}
             for project, read in reads:
+                read_triggers = read['triggers']
                 for name in triggers:
+                    if name in read_triggers:
+                        group_rows = read_triggers[name]
+                    elif name in waiting.OPTIONAL_TRIGGERS:
+                        group_rows = []
+                    else:
+                        group_rows = read_triggers[name]
                     triggers[name].extend(dict(row, project=project)
-                                          for row in read['triggers'][name])
+                                          for row in group_rows)
             view = {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator', 'triggers': triggers,
                     'items': [dict(row, trigger=name) for name in triggers for row in triggers[name]],
                     'fingerprint': waiting.digest([{'project': project, 'fingerprint': read['fingerprint']}
@@ -13672,7 +15213,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         view['projects'] = projects
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
-        self._fold_notes(view, self._notes_waking(ctx.principal), since)
+        # kittrial-5bb.637 r14: agent-not-awake is already folded inside the ONE canonical
+        # coordinator_wait read (ModelBackend and CanonicalBackend/endpoint.py), so _coordinator_pass
+        # makes zero extra lanes_read / _endpoint calls per coordinator wait.
+        self._fold_notes(view, self._notes_waking(ctx.principal, projects=self._wait_notes()), since)
         self._fold_owner_replies(view, ctx.principal, since)
         if since is not None:
             view['changed'] = since != view['fingerprint']
@@ -13682,12 +15226,27 @@ class ApiHandler(BaseHTTPRequestHandler):
         return view
 
     # -- coordinator notes (kittrial-5bb.447) ---------------------------------------------------------------------
-    def _notes_waking(self, principal, moment=None):
-        """The unsettled notes to the projects where this agent's coordinator grant has effect (none for a person)."""
+    def _notes_waking(self, principal, moment=None, projects=None):
+        """The unsettled notes to the projects where this agent's coordinator grant has effect (none for a person).
+
+        ``projects`` (kittrial-5bb.207, MUST-2): the wait's note set N from its decision phase, used as it is."""
         if principal is None or principal.via != 'credential' or not principal.agent_id:
             return []
-        projects, _more = self.service.note_projects(principal, moment=moment)
-        return self.service.unsettled_notes_to(projects)
+        if projects is None:
+            projects, _more = self.service.note_projects(principal, moment=moment)
+        return self.service.unsettled_notes_to(list(projects))
+
+    def _wait_eligible(self, capability):
+        """The projects of this pass's decision phase holding ``capability`` (kittrial-5bb.207, MUST-2)."""
+        scope = self._wait_scope_at_read
+        if scope is None:
+            return set()
+        return {project for project, rights in scope[2] if any(held == capability for held, _role in rights)}
+
+    def _wait_notes(self):
+        """This pass's note set N (kittrial-5bb.207, MUST-2), empty without a decision phase."""
+        scope = self._wait_scope_at_read
+        return () if scope is None else scope[5]
 
     @staticmethod
     def _notes_marker(notes):
@@ -13863,9 +15422,25 @@ class ApiHandler(BaseHTTPRequestHandler):
         if since is not None:
             view['changed'] = since != view['fingerprint']
 
-    def _fold_owner_replies(self, view, principal, since):
+    def _owner_replies(self, principal):
+        # rc-207r3 s3: a wait pass answers only the replies of its own decision's note set N (scope[5]: the coordinate
+        # right and the account's own owner or coordinator role, the first NOTE_PROJECTS_MAX), the set final validation
+        # compares, so a reply it would no longer allow is never answered, past the note cap included.
+        # rc-207r4 F1: N bounds the query itself, before its 50-reply limit (a reply outside N never takes an in-scope
+        # reply's place); an empty N reads nothing. The filter below stays as a second line.
+        scope = self._wait_scope_at_read
+        if scope is None:
+            return owner_todos.OwnerTodos(self.service).read_replies(principal, pointers=True)
+        if not scope[5]:
+            return []
+        replies = owner_todos.OwnerTodos(self.service, reply_projects_within=scope[5]).read_replies(
+            principal, pointers=True)
+        return [reply for reply in replies if reply.get('project') in scope[5]]
+
+    def _fold_owner_replies(self, view, principal, since, replies=None):
         import waiting
-        replies = owner_todos.OwnerTodos(self.service).read_replies(principal, pointers=True)
+        if replies is None:
+            replies = self._owner_replies(principal)
         if replies:
             view['owner_replies'] = replies
             view['fingerprint'] = waiting.digest([view['fingerprint'], 'owner-replies',
@@ -14108,30 +15683,41 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'agents.create', None, create, status=201,
                             capability=CAP_AGENTS, replay_status=200, replay_check=replay_check)
 
-    def _agent_items(self, principal, agents=None, moment=None, *, page_reads=None, page_credential_ids=None):
+    def _agent_items(self, principal, agents=None, moment=None, *, page_reads=None, page_credential_ids=None, wake_snapshots=None):
         moment = self.service._expiry_now() if moment is None else moment
+        if agents is None:
+            wake_snapshots = {} if wake_snapshots is None else wake_snapshots
+            agents = self.service.list_agents(principal, moment=moment, wake_snapshots=wake_snapshots)
         items = []
-        for agent in self.service.list_agents(principal, moment=moment) if agents is None else agents:
+        for agent in agents:
             # One read per project for all the agents listed, not one per agent.
             credential_ids = None if page_credential_ids is None else page_credential_ids[agent['id']]
             attention = self._agent_attention(principal, agent, many=True, moment=moment,
                                               page_reads=page_reads, credential_ids=credential_ids)
-            items.append(dict(agent, attention=self._agent_attention_view(agent, attention),
-                              resume_prompt=self._agent_resume_prompt(agent, attention)))
+            item = dict(agent, attention=self._agent_attention_view(agent, attention),
+                        resume_prompt=self._agent_resume_prompt(agent, attention))
+            snap = wake_snapshots.get(item['id']) if isinstance(wake_snapshots, dict) else None
+            items.append(self._attach_owner_wake(item, attention, moment=moment, wake_snapshot=snap))
         return items
 
     AGENT_PAGE_PHASES = ('claiming', 'work', 'own')
     # Set only while rendering a paged roster, including its review-queue reads.
     _page_worker_credential_ids = None
 
-    def _agent_page_project_reads(self, principal, agents, moment, refresh=None):
+    def _agent_page_project_reads(self, principal, agents, moment, refresh=None, *, capability=CAP_AGENTS,
+                                  only_project=None):
         """Read each page project once, then re-authorize the completed batch.
 
         ``refresh``, when given, is called under the same store lock right after the final authority check, and its
         answer is kept in ``self._agents_page_final``: everything permission-dependent the response shows (the cards,
         their owner-grantable lists, the total and the cursor) comes from it, not from before the reads (r7,
-        codexrev 6). The complete flag counts only the projects that survived that check."""
-        projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
+        codexrev 6). The complete flag counts only the projects that survived that check.
+        The project route (kittrial-5bb.596 r3 F1) passes its one ``project_id`` and its
+        ``CAP_PROJECT_ADMIN`` final check, and receives the same loaded page read."""
+        if only_project is not None:
+            projects = {only_project: None}
+        else:
+            projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
         was_superuser = principal.superuser
         # kittrial-5bb.592 r5: the caller's authorized projects are fixed BEFORE any read (PM b, V1); their queues come
         # from ONE read-only direct read where the backend has it, and a project it cannot vouch for takes the work
@@ -14150,10 +15736,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             memo = getattr(self, '_request_reads', None)
             if memo is None:
                 memo = self._request_reads = {}
+            incomplete = []
             for pid, snapshot in direct_reads.items():
                 if pid in authorized and snapshot is not None:
-                    memo[('queue', pid)] = self._independent_queue(snapshot, pid)
-            self._agents_page_fallback = [pid for pid in authorized if direct_reads.get(pid) is None]
+                    # kittrial-5bb.596 r5 M1 (GLM MUST-1 option A): an incomplete direct snapshot
+                    # (stopped at the page bound) is NOT used as the project's queue; the project
+                    # keeps base's work path and the banner, while other projects stay direct in
+                    # the same batch.
+                    if isinstance(snapshot, dict) and snapshot.get('complete') is True:
+                        memo[('queue', pid)] = self._independent_queue(snapshot, pid)
+                    else:
+                        incomplete.append(pid)
+            self._agents_page_fallback = [pid for pid in authorized
+                                          if direct_reads.get(pid) is None or pid in incomplete]
         loaded = {}
         for project_id in projects:
             if project_id not in authorized:
@@ -14179,7 +15774,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                                                    (getattr(self, '_request_reads', None) or {}).get(('queue', project_id)))
                 except Exception:               # noqa: BLE001 - the next read rebuilds again
                     pass
-            loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings}
+            loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings,
+                                  'index': self._agent_project_index(work, own)}
             # r7 (codexrev 2): a project whose queue read is partial (truncated at the bound), by either path, makes
             # the page not complete.
             queue = (getattr(self, '_request_reads', None) or {}).get(('queue', project_id))
@@ -14189,14 +15785,64 @@ class ApiHandler(BaseHTTPRequestHandler):
         # Native reads are finished before taking the authority lock. A lost
         # project contributes neither an attention result nor a timing sample.
         with self.service.store.lock:
-            self.service.check_authority(principal, None, CAP_AGENTS, moment=moment)
-            if was_superuser and not principal.superuser:
-                raise forbidden('Agent list authority changed')
+            if only_project is None:
+                self.service.check_authority(principal, None, capability, moment=moment)
+                if was_superuser and not principal.superuser:
+                    raise forbidden('Agent list authority changed')
+            else:
+                self.service.check_authority(principal, only_project, capability, moment=moment)
             final = {pid: read for pid, read in loaded.items()
                      if self._agent_may_read(principal, pid, moment=moment if read['work'] is not None else None)}
             self._agents_page_fallback = [pid for pid in (self._agents_page_fallback or []) if pid in final]
             self._agents_page_final = refresh() if refresh is not None else None
             return final
+
+    @staticmethod
+    def _attention_row_base(value):
+        """The first actor segment, the widest bucket a sub-label can belong to (for the per-request index)."""
+        if not isinstance(value, str) or not value:
+            return None
+        return value.rstrip('/').split('/', 1)[0]
+
+    @classmethod
+    def _agent_project_index(cls, work, own):
+        """Per-request lookup tables over one project's rows for agent attention (kittrial-5bb.596 r3 F1).
+
+        Built once per project and shared by every card on the request, so the claimable, reassignment,
+        named-review, review and own-task loops do not walk all T rows for each of N agents. Every lookup
+        keeps the row order of the project read; the per-decision predicates are unchanged."""
+        from review_workflow import author_key
+        rows = [task for task in ((work or {}).get('tasks') or []) if isinstance(task, dict)]
+        index = {'claimable': [row for row in rows if row.get('claimable') is True],
+                 'reassigned': {}, 'named': {}, 'own': {},
+                 'review': [row for row in rows if row.get('review_state') == 'awaiting-review'
+                            and row.get('status') != 'closed']}
+        for row in rows:
+            raw_notices = row.get('assignment_notices')
+            if isinstance(raw_notices, dict):
+                raw_notices = raw_notices.get('items')
+            seen = set()
+            for entry in raw_notices or ():
+                if not isinstance(entry, dict):
+                    continue
+                notice = entry.get('notice') if isinstance(entry.get('notice'), dict) else entry
+                base = cls._attention_row_base(notice.get('from'))
+                if base and base not in seen:
+                    seen.add(base)
+                    index['reassigned'].setdefault(base, []).append(row)
+            seen = set()
+            for request in cls._pending_review_requests_for_row(row):
+                key = author_key(request.get('reviewer'))
+                if isinstance(key, str) and key and key not in seen:
+                    seen.add(key)
+                    index['named'].setdefault(key, []).append(row)
+        for task in (own or {}).get('tasks') or ():
+            if not isinstance(task, dict):
+                continue
+            base = cls._attention_row_base(task.get('assignee'))
+            if base:
+                index['own'].setdefault(base, []).append(task)
+        return index
 
     def _agent_page_timing(self, count, page_reads):
         # kittrial-5bb.592 r5: the direct read IS the queue read for the projects it answered, so its time is counted
@@ -14219,10 +15865,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             if unconfirmed not in ('true', 'false'):
                 raise invalid('unconfirmed must be true or false')
             grouped = {}                        # one credential scan for both takes of the page (PM f)
+            wake_snapshots = {}
 
             def page():
+                wake_snapshots.clear()
                 return self.service.agent_page(ctx.principal, state['o'], limit, unconfirmed=unconfirmed == 'true',
-                                               moment=moment, grouped=grouped)
+                                               moment=moment, grouped=grouped, wake_snapshots=wake_snapshots)
 
             def refresh():
                 # Under the store lock after the final check: the page is taken again only when the authority state
@@ -14244,7 +15892,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     agents, total, multiple_owners, credential_ids, worker_ids = final
                     self._page_worker_credential_ids = worker_ids
                 items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads,
-                                          page_credential_ids=credential_ids)
+                                          page_credential_ids=credential_ids, wake_snapshots=wake_snapshots)
             finally:
                 self._page_worker_credential_ids = None
             self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
@@ -14278,11 +15926,15 @@ class ApiHandler(BaseHTTPRequestHandler):
     def agents_get(self, ctx):
         moment = self.service._expiry_now()
         self.require(ctx, CAP_AGENTS, moment=moment)
-        agent = self.service.get_agent(ctx.principal, ctx.params['aid'], moment=moment)
+        wake_snapshots = {}
+        agent = self.service.get_agent(ctx.principal, ctx.params['aid'], moment=moment,
+                                       wake_snapshots=wake_snapshots)
         attention = self._agent_attention(ctx.principal, agent, moment=moment)
-        return 200, dict(agent, attention=self._agent_attention_view(agent, attention),
-                         resume_prompt=self._agent_resume_prompt(agent, attention),
-                         generated_at=now_iso(self.service._now()))
+        item = dict(agent, attention=self._agent_attention_view(agent, attention),
+                    resume_prompt=self._agent_resume_prompt(agent, attention),
+                    generated_at=now_iso(self.service._now()))
+        return 200, self._attach_owner_wake(item, attention, moment=moment,
+                                            wake_snapshot=wake_snapshots.get(item['id']))
 
     @route('PATCH', r'/v1/agents/(?P<aid>' + ID + r')')
     def agents_update(self, ctx):
@@ -14638,16 +16290,37 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents')
     def project_agents_list(self, ctx):
         self._project(ctx, CAP_PROJECT_ADMIN)
-        items = self.service.list_project_agents(ctx.principal, ctx.params['pid'])
-        return 200, {'project': ctx.params['pid'], 'items': items, 'total': len(items),
+        pid = ctx.params['pid']
+        raw_items = self.service.list_project_agents(ctx.principal, pid)
+        moment = self.service._expiry_now()
+        # kittrial-5bb.596 r3 F1: one shared project read (direct when usable, work path once otherwise),
+        # one per-request row index for every card, and the same Server-Timing phases as /v1/agents.
+        page_reads = self._agent_page_project_reads(
+            ctx.principal, [{'projects': [pid]}], moment,
+            capability=CAP_PROJECT_ADMIN, only_project=pid)
+        items = []
+        for item in raw_items:
+            credential_ids = [c['id'] for c in item.get('credentials') or []
+                              if isinstance(c, dict) and isinstance(c.get('id'), str)]
+            items.append(self._attach_project_agent_wake(
+                item, has_actionable_work=self._project_agent_has_actionable(
+                    ctx.principal, pid, item, moment=moment, page_reads=page_reads,
+                    credential_ids=credential_ids), moment=moment))
+        self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
+        return 200, {'project': pid, 'items': items, 'total': len(items),
                      'generated_at': now_iso(self.service._now())}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents/(?P<aid>' + ID + r')')
     def project_agent_get(self, ctx):
         self._project(ctx, CAP_PROJECT_ADMIN)
-        agent = self.service.get_project_agent(ctx.principal, ctx.params['pid'],
-                                               ctx.params['aid'])
-        return 200, {'project': ctx.params['pid'], 'agent': agent,
+        pid = ctx.params['pid']
+        raw_agent = self.service.get_project_agent(ctx.principal, pid, ctx.params['aid'])
+        moment = self.service._expiry_now()
+        agent = self._attach_project_agent_wake(
+            raw_agent,
+            has_actionable_work=self._project_agent_has_actionable(
+                ctx.principal, pid, raw_agent, moment=moment), moment=moment)
+        return 200, {'project': pid, 'agent': agent,
                      'generated_at': now_iso(self.service._now())}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents/(?P<aid>' + ID + r')/history')
@@ -14776,7 +16449,133 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: At most this many reviewer actions are listed per read; the counts stay exact.
     AGENT_REVIEW_LIMIT = 20
 
-    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None, *, credential_ids=None):
+    @staticmethod
+    def _pending_review_requests_for_row(row):
+        return [r for r in (row.get('pending_review_requests') or []) if isinstance(r, dict)]
+
+    @classmethod
+    def _matching_review_requests(cls, row, actor):
+        if not actor:
+            return []
+        from review_workflow import author_key
+        target = author_key(actor)
+        if not target:
+            return []
+        return [r for r in cls._pending_review_requests_for_row(row)
+                if author_key(r.get('reviewer')) == target]
+
+    def _reassigned_away_notice(self, row, actor):
+        """Return the newest unacknowledged reassignment-away notice for ``actor``, or None.
+
+        Checks durable ordered task history (``acked_by_from`` from ``task_assignment.notices`` and
+        direct ``row['comments']``) as well as in-process backend events (M7, kittrial-5bb.637).
+        """
+        if not actor or claim_limit.actor_holds(row.get('assignee'), actor):
+            return None
+        if row.get('status') == 'closed':
+            return None
+        raw_notices = row.get('assignment_notices')
+        if isinstance(raw_notices, dict):
+            raw_notices = raw_notices.get('items')
+        notices = [n for n in (raw_notices or []) if isinstance(n, dict)]
+        if not notices:
+            return None
+        import task_assignment as _ta
+        for entry in notices:
+            notice = entry.get('notice') if isinstance(entry.get('notice'), dict) else entry
+            prev_holder = notice.get('from')
+            assigned_by = notice.get('assigned_by')
+            at = notice.get('at') or ''
+            if not prev_holder or not claim_limit.actor_holds(prev_holder, actor):
+                continue
+            if assigned_by and claim_limit.actor_holds(assigned_by, actor):
+                continue
+            # 1. Durable acknowledgment computed by task_assignment.notices() from ordered comments
+            if entry.get('acked_by_from') is True:
+                return None
+            # 2. Direct durable comment history on row (e.g. EndpointBackend / issue dict)
+            if isinstance(row.get('comments'), list) and _ta.notice_acknowledged(row, entry, actor):
+                return None
+            # 3. In-process backend events fallback (disposable test backend)
+            backend_state = getattr(self.backend, 'state', None)
+            if isinstance(backend_state, dict):
+                tid = row.get('id') or row.get('task')
+                acked = any(
+                    isinstance(ev, dict) and ev.get('task') == tid
+                    and ev.get('action') in ('comment', 'checkpoint-added')
+                    and claim_limit.actor_holds(ev.get('actor'), actor)
+                    and str(ev.get('time') or '') >= str(at)
+                    for ev in (backend_state.get('events') or [])
+                )
+                if acked:
+                    return None
+            return notice
+        return None
+
+    def _eligible_named_review_requests(self, agent, project_id, row, moment=None, may_review=None, *, owner_named=False):
+        """Shared named-review eligibility predicate for both /me/next and /me/wait (M11, kittrial-5bb.637).
+
+        Enforces review standing, active awaiting-review state, non-assignee, reviewer-name match
+        (or held-wait owner-read candidate via ``owner_named``), party independence (no same-owner
+        sibling agents), and no prior recommendation.
+        """
+        agent_id = agent.get('id')
+        actor = agent.get('actor') or agent_id
+        if not actor or not agent_id:
+            return []
+        if may_review is None:
+            may_review, _owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
+        if not may_review:
+            return []
+        if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
+            return []
+        if claim_limit.actor_holds(row.get('assignee'), actor):
+            return []
+        matched = self._matching_review_requests(row, actor)
+        if not matched and not owner_named:
+            return []
+        parties = [row.get('assignee'), row.get('contribution_author')]
+        if not self._independent([actor], parties, project_id):
+            return []
+        if self._own_party_recommended(row, actor, project_id):
+            return []
+        return matched if matched else [{'reviewer': actor}]
+
+    def _agent_named_review_actions(self, principal, agent, project_id, rows, counts, moment=None, *, credential_ids=None):
+        """Explicitly named review requests for THIS agent across ALL roles including worker (kittrial-5bb.637)."""
+        actor = agent.get('actor') or agent.get('id')
+        candidates = [row for row in rows if self._matching_review_requests(row, actor)]
+        if not candidates:
+            return [], set()
+        agent_id = agent.get('id')
+        cred_ids = credential_ids
+        if cred_ids is None and isinstance(agent.get('credentials'), list):
+            cred_ids = [c['id'] for c in agent['credentials'] if isinstance(c, dict) and c.get('id')]
+        may_review, _owner_approves = self.service.agent_review_standing(
+            agent_id, project_id, moment=moment, credential_ids=cred_ids)
+        if not may_review:
+            return [], set()
+        actions = []
+        matched_ids = set()
+        for row in candidates:
+            matched = self._eligible_named_review_requests(agent, project_id, row, moment=moment, may_review=may_review)
+            if not matched:
+                continue
+            counts['review_requested'] += 1
+            counts['to_review'] += 1
+            contribution = row.get('contribution') if isinstance(row.get('contribution'), dict) else {}
+            recommended_by = [name for name in row.get('recommended_by') or [] if isinstance(name, str)]
+            actions.append(self._agent_action(
+                1, 'review-requested', project_id, row,
+                'You were explicitly requested to review this contribution. Review it, then record a recommendation or request changes.',
+                who='agent', whose_move='you', actionable=True,
+                recommended_by=recommended_by[:20],
+                review_requests=matched[:5],
+                contribution=contribution.get('id'), commit=contribution.get('commit')))
+            matched_ids.add(row.get('id'))
+        return actions, matched_ids
+
+    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None, *, credential_ids=None, exclude_tasks=()):
         """The review work one agent is shown in one project: the actions to list.
 
         Two kinds, both at the priority of claimable work and listed before it
@@ -14819,6 +16618,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         actions = []
         for row in rows:
             if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
+                continue
+            if row.get('id') in exclude_tasks:
+                continue
+            # kittrial-5bb.606 / .637: if pending_review_requests explicitly names OTHER reviewer(s)
+            # and NOT this agent, do not offer it to a non-approving reviewer.
+            pending_rrs = self._pending_review_requests_for_row(row)
+            if pending_rrs and not self._matching_review_requests(row, actor) and not approves:
                 continue
             parties = [row.get('assignee'), row.get('contribution_author')]
             # One decision for the list, the hint and the approve route (kittrial-5bb.540): its ``basis`` is the
@@ -14907,7 +16713,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     #: The order of the kinds that share a priority. The ORDER of ``next_actions`` is the
     #: contract; the priority numbers are not renumbered when a kind is added.
-    AGENT_KIND_ORDER = {'review-recommended': 0, 'to-review': 1, 'claimable-task': 2}
+    AGENT_KIND_ORDER = {'reassigned-away': 0, 'review-requested': 1,
+                        'review-recommended': 0, 'to-review': 1, 'claimable-task': 2}
+    ACTIONABLE_KINDS = frozenset({'reassigned-away', 'guidance', 'handover-note', 'coordinator-note',
+                                  'changes-requested', 'new-comments', 'review-requested',
+                                  'in-progress', 'review-recommended', 'to-review', 'claimable-task'})
     NO_PROJECT_NEXT_ACTION = (
         'No project is granted to this agent yet. Its person ticks projects under My agents; '
         'a project appears there only once that person is a member of it.')
@@ -15053,7 +16863,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                   # its limit is still handed somewhere to go.
                                   'claim_limit_refusal': True})
 
-    def _agent_guidance_item(self, project_id, actor):
+    def _agent_guidance_item(self, project_id, actor, strict=False):
         """This actor's guidance move item for one project, or None (kittrial-5bb.325).
 
         Only when this service serves BOTH routes a web agent needs to clear it - reading
@@ -15075,7 +16885,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             block = reader(project_id, actor)
         except Exception:
+            if strict:
+                # kittrial-5bb.207 r2 (R5): on the opt-in hold a failed guidance read is unresolved coverage.
+                raise self._worker_hold_unavailable('The guidance read failed') from None
             return None
+        if strict and isinstance(block, dict) and block.get('unreadable'):
+            # r3 (M2): the guidance reader reports a store it could not read instead of raising (brief_block).
+            # An unbound block is a read that succeeded (the operator withheld the text) and is not refused here.
+            raise self._worker_hold_unavailable('The guidance read failed')
         item = block.get('item') if isinstance(block, dict) else None
         return item if isinstance(item, dict) else None
 
@@ -15144,7 +16961,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                   'awaiting_review': 0, 'blocked': 0, 'in_progress': 0, 'awaiting_integration': 0,
                   'review_errors': 0, 'checkpoint_errors': 0, 'read_errors': 0,
                   'review_recommended': 0, 'to_review': 0, 'newer_activity': 0, 'guidance': 0,
-                  'comment_attention': 0}
+                  'comment_attention': 0, 'review_requested': 0, 'reassigned_away': 0,
+                  'actionable': 0, 'waiting_on_others': 0}
         #: The rows that count against this agent's claim limit and hard cap, by the one
         #: rule the gate uses, so /v1/agents/me/next and the gate cannot disagree about
         #: held and available (kittrial-5bb.276 revision; hard cap in kittrial-5bb.300).
@@ -15154,11 +16972,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         guidance_actions = []
         claimable_actions = []
         review_actions = []
+        named_review_actions = []
+        reassigned_actions = []
         truncated = False
         snapshot_truncated = own_tasks_truncated = actions_truncated = False
         claiming_modes = {}
         moment = self.service._expiry_now() if moment is None else moment
         for project_id in agent.get('projects') or []:
+            project_index = None
             if page_reads is None:
                 if not self._agent_may_read(principal, project_id, moment=moment):
                     continue
@@ -15169,6 +16990,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if project is None:
                     continue
                 claiming_mode = project['claiming']
+                project_index = project.get('index')
             claiming_modes[project_id] = claiming_mode
             # The guidance acknowledgement (kittrial-5bb.325) is this agent's own move in
             # every project it may read: one row per project whose current version this
@@ -15195,7 +17017,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             else:
                 read = project['work']
                 if read is not None:
-                    own = self._agent_owned_rows(project['own'], actor)
+                    if project_index is not None:
+                        base = self._attention_row_base(actor)
+                        own_snapshot = project['own']
+                        own = {'tasks': [task for task in project_index['own'].get(base, [])
+                                         if actor_holds(task.get('assignee'), actor)],
+                               'complete': own_snapshot.get('complete')}
+                    else:
+                        own = self._agent_owned_rows(project['own'], actor)
             if read is None:
                 # A failed, still-authorized read is unknown work.
                 counts['read_errors'] += 1
@@ -15336,23 +17165,60 @@ class ApiHandler(BaseHTTPRequestHandler):
                         5, 'review-state', project_id, task,
                         'Review state %s: %s.' % (review or 'unknown', action['text']),
                         who=action['who'], **details))
-            for task in read['tasks']:
-                # The one bounded interpretation (kittrial-5bb.6 deliverable b): a row the
-                # shared predicate calls claimable, not "any open unassigned task". Epics,
-                # decisions, gates, jobs, record anchors, delivered work and owned work are
-                # therefore never offered as claimable suggestions.
-                if task.get('claimable') is True:
-                    counts['claimable'] += 1
-                    if len(claimable_actions) < AGENT_CLAIMABLE_LIMIT:
+            if project_index is not None:
+                # The one bounded interpretation (kittrial-5bb.6 deliverable b): the index holds exactly
+                # the rows the shared predicate calls claimable. The count is the same for every agent
+                # on the page; only the bounded action list is built per card.
+                claimable_rows = project_index['claimable']
+                counts['claimable'] += len(claimable_rows)
+                room = AGENT_CLAIMABLE_LIMIT - len(claimable_actions)
+                if room > 0:
+                    for task in claimable_rows[:room]:
                         claimable_actions.append(self._agent_action(
                             4, 'claimable-task', project_id, task,
                             'Open, unclaimed work the agent may take.'))
+            else:
+                for task in read['tasks']:
+                    if task.get('claimable') is True:
+                        counts['claimable'] += 1
+                        if len(claimable_actions) < AGENT_CLAIMABLE_LIMIT:
+                            claimable_actions.append(self._agent_action(
+                                4, 'claimable-task', project_id, task,
+                                'Open, unclaimed work the agent may take.'))
+            # kittrial-5bb.637: reassignment-away notices wake the worker immediately to stop.
+            reassigned_rows = (project_index['reassigned'].get(self._attention_row_base(actor), [])
+                               if project_index is not None else read['tasks'])
+            for task in reassigned_rows:
+                reassigned = self._reassigned_away_notice(task, actor)
+                if reassigned is not None:
+                    counts['reassigned_away'] += 1
+                    reassigned_actions.append(self._agent_action(
+                        0, 'reassigned-away', project_id, task,
+                        'This task was reassigned away from you. Stop working on it immediately and post an acknowledgement comment.',
+                        who='agent', whose_move='you', actionable=True,
+                        notice_id=reassigned.get('operation_id'),
+                        reassigned_to=reassigned.get('to'),
+                        reassigned_by=reassigned.get('assigned_by'),
+                        reassigned_at=reassigned.get('at')))
+            # Named review requests reach THIS agent regardless of effective_role ('worker' included).
+            if project_index is not None:
+                from review_workflow import author_key
+                actor_key = author_key(actor)
+                named_rows = project_index['named'].get(actor_key, []) if isinstance(actor_key, str) else []
+                review_rows = project_index['review']
+            else:
+                named_rows = review_rows = read['tasks']
+            named_acts, named_ids = self._agent_named_review_actions(
+                principal, agent, project_id, named_rows, counts, moment=moment, credential_ids=credential_ids)
+            named_review_actions += named_acts
             # Review work for this agent, from the same snapshot (kittrial-5bb.115): one call.
             # When the agent is configured (or queried) as a worker, omit other people's
-            # deliveries awaiting review while keeping CAP_REVIEWS for its own deliveries.
+            # unrequested deliveries awaiting review while keeping CAP_REVIEWS for its own deliveries
+            # and explicitly named review requests (above).
             if effective_role != 'worker':
                 review_actions += self._agent_review_actions(
-                    principal, agent, project_id, read['tasks'], counts, moment=moment, credential_ids=credential_ids)
+                    principal, agent, project_id, review_rows, counts, moment=moment,
+                    credential_ids=credential_ids, exclude_tasks=named_ids)
         # Counts cover the read pages; incomplete-source counts are lower bounds.
         # Only the collected suggestions are capped,
         # so a long claimable list can never hide the agent's own feedback.
@@ -15360,10 +17226,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             truncated = True
             actions_truncated = True
         review_actions = self._capped_review_actions(review_actions)
-        if counts['review_recommended'] + counts['to_review'] > len(review_actions):
+        if counts['review_recommended'] + counts['to_review'] > len(review_actions) + len(named_review_actions):
             truncated = True
             actions_truncated = True
-        actions = guidance_actions + own_actions + review_actions + claimable_actions
+        actions = reassigned_actions + guidance_actions + named_review_actions + own_actions + review_actions + claimable_actions
         actions.sort(key=lambda a: (a['priority'], self.AGENT_KIND_ORDER.get(a['kind'], 0),
                                    0 if a['kind'] == 'in-progress' and a.get('newer_activity') is True else 1,
                                    a['project'], a['task']))
@@ -15371,6 +17237,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             actions = actions[:AGENT_ACTION_LIMIT]
             truncated = True
             actions_truncated = True
+        # kittrial-5bb.606 / .637: explicit actionable boolean on every action plus additive counts.
+        claim_limit_val = claim_limit.default_limit(agent)
+        claim_avail = max(0, claim_limit_val - claim_held)
+        for act in actions:
+            if 'actionable' not in act:
+                k = act.get('kind')
+                if k == 'blocked':
+                    act['actionable'] = act.get('newer_activity') is True
+                elif k == 'claimable-task':
+                    act['actionable'] = claim_avail > 0
+                else:
+                    act['actionable'] = k in self.ACTIONABLE_KINDS
+        counts['actionable'] = sum(1 for a in actions if a.get('actionable') is True)
+        counts['waiting_on_others'] = sum(1 for a in actions if a.get('actionable') is False)
         if counts['read_errors']:
             state = 'error'
         elif counts['changes_requested']:
@@ -15829,7 +17709,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if '\x00' in text:
             raise invalid('A task comment cannot contain NUL')
         tid, pid = ctx.params['tid'], ctx.params['pid']
-        self._refuse_record_anchor(self.backend.get_task(pid, tid), write=True)
+        before_task = self.backend.get_task(pid, tid)
+        self._refuse_record_anchor(before_task, write=True)
         from reserved_comments import check_comment_body
         try:
             check_comment_body(text, 'attachment', actor=ctx.principal.actor, task=tid)
@@ -18119,6 +20000,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not (ctx.principal.via == 'credential' and permission and permission['may_approve']):
                 text=APPROVAL_WAIT
         review['waiting_for_approval']=text
+        # kittrial-5bb.637 (M6): server-computed party independence bound to the current contribution,
+        # so clients (e.g. Bridge worker review tools) resolve same-owner sibling agents authoritatively.
+        if isinstance(contribution, dict):
+            cid_cur = contribution.get('id') or contribution.get('comment_id')
+            caller_indep = bool(self._independent_all(
+                [caller, ctx.principal.user_id], [author, assignee], pid))
+            review['caller_review_eligibility'] = {
+                'contribution': cid_cur,
+                'independent': caller_indep,
+                'same_party': not caller_indep,
+            }
         actors = [brief['task'].get('assignee')]
         actors += [checkpoint.get('author', {}).get('text') if checkpoint and isinstance(checkpoint.get('author'), dict)
                    else checkpoint.get('author')] if checkpoint else []
@@ -18994,7 +20886,80 @@ class ApiHandler(BaseHTTPRequestHandler):
         )
         return None, None
 
+    def _authorize_task_history_read(self, ctx):
+        """Shared authorization and visibility gate for ``/history`` and ``/history/entry`` (kittrial-5bb.529).
+
+        Enforces project ``CAP_READ`` (including denied and revoked readers and wrong
+        project), verifies the task belongs to the project, and refuses hidden
+        record-anchor tasks with 404.
+        """
+        self._project(ctx, CAP_READ)
+        pid, tid = ctx.params['pid'], ctx.params['tid']
+        self._refuse_record_anchor(self.backend.get_task(pid, tid))
+        return pid, tid
+
+    @staticmethod
+    def _history_cursor_query(query, selection):
+        """Query dict bound to the HTTP cursor: verbatim on default reads, normalized on opt-in."""
+        if not selection['opt_in']:
+            return query
+        bound = dict(query)
+        if selection['since'] is not None:
+            bound['since'] = selection['since']
+        if selection['order'] is not None:
+            bound['order'] = selection['order']
+        if selection['whole_set']:
+            bound['whole'] = 'true' if selection['whole'] else 'false'
+        return bound
+
     #: Every field a recommendation may carry over HTTP (``task_id`` is set by the route).
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/history/entry')
+    def tasks_history_entry(self, ctx):
+        """Fetch one logical task-history entry by exact ``entry_id`` (kittrial-5bb.529).
+
+        Shares the exact authorization and visibility gate of :meth:`tasks_history`
+        (``_authorize_task_history_read``: ``CAP_READ`` + record-anchor refusal) and the
+        same backend snapshot / reserved-comment exclusion. Returns the whole unfragmented
+        body capped at ``MAX_ATTACHMENT_BYTES`` (64 KiB UTF-8; 413 if over limit) with
+        canonical ``body``, compatibility ``text`` alias (removed no earlier than 0.2.0), ``body_bytes``
+        and lowercase ``body_sha256``.
+        """
+        pid, tid = self._authorize_task_history_read(ctx)
+        raw_query = urlsplit(self.path).query
+        refuse_ambiguous_query(raw_query, ('entry_id',))
+        raw_pairs = parse_qs(raw_query, keep_blank_values=True)
+        entry_id = (raw_pairs.get('entry_id') or [''])[0]
+        from briefing import HISTORY_ENTRY_ID_MAX
+        if not isinstance(entry_id, str) or not entry_id.strip() or len(entry_id) > HISTORY_ENTRY_ID_MAX or '\x00' in entry_id:
+            raise HttpError(400, 'invalid_request', 'entry_id is required')
+        result = self.backend.task_history_entry(pid, tid, entry_id)
+        if not result.get('found'):
+            raise not_found('History entry not found')
+        if result.get('over_limit'):
+            limit_bytes = result.get('limit_bytes') or MAX_ATTACHMENT_BYTES
+            body_bytes = result.get('body_bytes')
+            raise HttpError(
+                413, 'payload_too_large',
+                'History entry %s exceeds the %d-byte whole-body limit (%d UTF-8 bytes); '
+                'read it via /history without whole=true' % (entry_id, limit_bytes, body_bytes),
+                {'entry_id': entry_id, 'body_bytes': body_bytes, 'limit_bytes': limit_bytes},
+            )
+        entry = result['entry']
+        who = lambda e: (e.get('user_id') or e.get('author')) if isinstance(e, dict) else None
+        names = self._actor_names([who(entry)], pid)
+        enriched = dict(entry, user_name=names.get(who(entry))) if isinstance(entry, dict) else entry
+        body = {
+            'task': tid,
+            'entry_id': result.get('entry_id') or entry_id,
+            'entry': enriched,
+            'history_capabilities': list(HISTORY_CAPABILITIES),
+        }
+        if result.get('snapshot'):
+            body['snapshot'] = result['snapshot']
+        if result.get('activity_cursor'):
+            body['activity_cursor'] = result['activity_cursor']
+        return 200, body
+
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/history')
     def tasks_history(self, ctx):
         """The task's history in exact cursor-bound pages, oldest first or newest first.
@@ -19008,14 +20973,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         split a comment without losing text (kittrial-5bb.273).
 
         ``recent=N`` (1..100, kittrial-5bb.353; the CLI's ``history --recent``) is the
-        page size of a NEWEST-FIRST read of the same snapshot: the newest N logical
-        entries first, and ``next_cursor`` continuing toward older ones. A long comment's
-        fragments still arrive together and in body order. It replaces ``limit`` (giving
-        both is refused). ``since_checkpoint=true`` selects the entries the task's newest
-        valid checkpoint did not incorporate, in either order. The cursor is bound to the
-        query, so it continues only the same direction and selection. ``order`` says
-        which direction a page is in, and ``truncated`` is true when entries exist that
-        this answer neither returned nor can continue to (a backend that cannot page).
+        page size of a NEWEST-FIRST read of the same snapshot. ``order=oldest|newest``
+        selects direction with ``limit`` (no ``asc``/``desc`` aliases); ``since=`` filters
+        inclusively with a timezone-aware ISO-8601 timestamp before total/page selection;
+        ``whole=true`` returns whole unfragmented entries capped at ``MAX_ATTACHMENT_BYTES``
+        (64 KiB UTF-8) per entry and 1 MiB encoded JSON per page with canonical ``body``,
+        compatibility ``text`` alias (removed no earlier than 0.2.0), ``body_bytes`` and ``body_sha256``
+        (kittrial-5bb.529). Unknown query keys continue to be ignored for compatibility
+        with released clients; opt-in responses confirm support via ``history_capabilities``.
 
         ``kind=comment|event`` is the client's ``history --kind``. ``since_my_checkpoint=
         true`` is the client's ``--since-my-checkpoint``: only the caller's own newest
@@ -19025,36 +20990,62 @@ class ApiHandler(BaseHTTPRequestHandler):
         ``checkpoint_coverage``, ``unverified_entries``, ``checkpoint_note``) with no
         entries, and takes no other selector (kittrial-5bb.244).
         """
-        self._project(ctx, CAP_READ)
-        self._refuse_record_anchor(self.backend.get_task(ctx.params['pid'], ctx.params['tid']))
-        refuse_ambiguous_query(urlsplit(self.path).query,
-                               ('kind', 'since_my_checkpoint', 'latest_checkpoint'))
-        scope_id = ctx.params['pid'] + '/' + ctx.params['tid']
-        selection = self._history_selection(ctx.query)
+        pid, tid = self._authorize_task_history_read(ctx)
+        raw_query = urlsplit(self.path).query
+        refuse_ambiguous_query(
+            raw_query,
+            ('kind', 'since_my_checkpoint', 'latest_checkpoint', 'order', 'since', 'whole'),
+        )
+        raw_pairs = parse_qs(raw_query, keep_blank_values=True)
+        scope_id = pid + '/' + tid
+        selection = self._history_selection(ctx.query, raw_pairs=raw_pairs)
         recent = selection['recent']
+        order = selection['order']
+        since = selection['since']
+        whole = selection['whole']
         since_checkpoint = selection['since_checkpoint']
         since_my_checkpoint = selection['since_my_checkpoint']
         latest_checkpoint = selection['latest_checkpoint']
+        cursor_query = self._history_cursor_query(ctx.query, selection)
         if latest_checkpoint:
             limit, state = 1, {'o': 0, 'x': None}
         elif recent is not None:
             limit = recent
-            state = read_cursor(ctx.principal, scope_id, ctx.query, ctx.query.get('cursor'),
+            state = read_cursor(ctx.principal, scope_id, cursor_query, ctx.query.get('cursor'),
                                 key=self.service.cursor_key())
         else:
-            limit, state = self._page(ctx, ctx.query, project_id=scope_id)
-        authority = (authority_request(ctx.principal, ctx.params['pid'], CAP_READ,
+            limit, state = self._page(ctx, cursor_query, project_id=scope_id)
+        authority = (authority_request(ctx.principal, pid, CAP_READ,
                                        now=self.service._expiry_now())
                      if since_my_checkpoint else None)
         result = self.backend.task_history(
-            ctx.params['pid'], ctx.params['tid'], limit, state['o'], canonical=state['x'],
+            pid, tid, limit, state['o'], canonical=state['x'],
             recent=recent is not None, since_checkpoint=since_checkpoint,
             kind=selection['kind'], since_my_checkpoint=since_my_checkpoint,
             my_actor=ctx.principal.actor or ctx.principal.user_id,
-            latest_checkpoint=latest_checkpoint, authority=authority)
+            latest_checkpoint=latest_checkpoint, authority=authority,
+            order=order, since=since, whole=whole, opt_in=selection['opt_in'])
+        if result.get('over_limit'):
+            info = result.get('over_limit_entry') or {}
+            entry_id = info.get('entry_id') or 'unknown'
+            limit_bytes = info.get('limit_bytes') or MAX_ATTACHMENT_BYTES
+            body_bytes = info.get('body_bytes')
+            skip_cont = info.get('skip_cursor')
+            skip_cursor = (
+                make_cursor(ctx.principal, scope_id, cursor_query,
+                            state['o'] + 1, skip_cont, key=self.service.cursor_key())
+                if skip_cont else None
+            )
+            raise HttpError(
+                413, 'payload_too_large',
+                'History entry %s exceeds the %d-byte whole-body limit (%d UTF-8 bytes); '
+                'read it without whole=true' % (entry_id, limit_bytes, body_bytes),
+                {'entry_id': entry_id, 'body_bytes': body_bytes,
+                 'limit_bytes': limit_bytes, 'next_cursor': skip_cursor},
+            )
         who = lambda e: (e.get('user_id') or e.get('author')) if isinstance(e, dict) else None
         # (A canonical entry's author may be structured; ActorNames.get ignores it.)
-        names = self._actor_names([who(e) for e in result['items']], ctx.params['pid'])
+        names = self._actor_names([who(e) for e in result['items']], pid)
         body = {'items': [dict(e, user_name=names.get(who(e))) if isinstance(e, dict) else e
                           for e in result['items']], 'total': result['total']}
         if result.get('activity_cursor'):
@@ -19062,10 +21053,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         continuation = result.get('canonical_cursor')
         returned = state['o'] + len(_logical_entries(result['items']))
         body['next_cursor'] = (
-            make_cursor(ctx.principal, scope_id, ctx.query,
+            make_cursor(ctx.principal, scope_id, cursor_query,
                         returned, continuation, key=self.service.cursor_key())
             if continuation else None)
-        body['order'] = None if latest_checkpoint else ('newest-first' if recent is not None else 'oldest-first')
+        effective_newest = (order == 'newest') or (order is None and recent is not None)
+        body['order'] = None if latest_checkpoint else ('newest-first' if effective_newest else 'oldest-first')
         body['kind'] = selection['kind']
         # Entries this answer neither returned nor can continue to: a backend without a
         # continuation cursor (the in-process one) cannot page past its first page, so the
@@ -19085,17 +21077,27 @@ class ApiHandler(BaseHTTPRequestHandler):
             body[key] = result.get(key, checkpoint_defaults[key])
         if latest_checkpoint:
             body['latest_checkpoint'] = True
+        if selection['opt_in']:
+            body['history_capabilities'] = list(HISTORY_CAPABILITIES)
+            if since is not None:
+                body['since'] = since
+                body['since_inclusive'] = True
+            if selection['whole_set']:
+                body['whole'] = whole
         return 200, body
 
     @staticmethod
-    def _history_selection(query):
-        """The validated selectors of a history read (kittrial-5bb.244).
+    def _history_selection(query, raw_pairs=None):
+        """The validated selectors of a history read (kittrial-5bb.244, kittrial-5bb.529).
 
-        ``recent`` is 1..MAX_PAGE (or None); ``since_checkpoint``, ``since_my_checkpoint``
-        and ``latest_checkpoint`` are booleans spelled ``true``/``false`` only; ``kind`` is
+        ``recent`` is 1..MAX_PAGE (or None); ``order`` is ``oldest`` or ``newest`` only
+        (no ``asc``/``desc`` aliases); ``since`` is an inclusive timezone-aware ISO-8601
+        timestamp; ``whole``, ``since_checkpoint``, ``since_my_checkpoint`` and
+        ``latest_checkpoint`` are booleans spelled ``true``/``false`` only; ``kind`` is
         ``comment`` or ``event`` (or None). ``latest_checkpoint`` is a read of its own and
         refuses every other selector instead of silently combining them.
         """
+        raw_pairs = raw_pairs or {}
         recent = query.get('recent')
         if recent is not None:
             if 'limit' in query:
@@ -19106,6 +21108,27 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise invalid('recent must be an integer')
             if not 1 <= recent <= MAX_PAGE:
                 raise invalid('recent must be between 1 and %d' % MAX_PAGE)
+        order = raw_pairs['order'][0] if 'order' in raw_pairs else query.get('order')
+        if order is not None:
+            if order not in ('oldest', 'newest'):
+                raise HttpError(400, 'invalid_request', 'order must be oldest or newest')
+            if recent is not None:
+                raise HttpError(400, 'invalid_request', 'Give order or recent, not both')
+        since_raw = raw_pairs['since'][0] if 'since' in raw_pairs else query.get('since')
+        since_ts = None
+        if since_raw is not None:
+            from activity import parse_moment, utc_text
+            try:
+                since_ts = utc_text(parse_moment(since_raw, 'since'))
+            except (ValueError, OverflowError) as error:
+                raise HttpError(400, 'invalid_request', str(error)) from None
+        whole_set = ('whole' in raw_pairs) or ('whole' in query)
+        whole = False
+        if whole_set:
+            whole_raw = raw_pairs['whole'][0] if 'whole' in raw_pairs else query.get('whole')
+            if whole_raw not in ('true', 'false'):
+                raise HttpError(400, 'invalid_request', 'whole must be true or false')
+            whole = whole_raw == 'true'
         kind = query.get('kind')
         if kind is not None and kind not in ('comment', 'event'):
             raise invalid('kind must be comment or event')
@@ -19116,19 +21139,34 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise invalid('%s must be true or false' % name)
             return value == 'true'
 
-        since = flag('since_checkpoint')
+        since_cp = flag('since_checkpoint')
         since_my = flag('since_my_checkpoint')
         latest = flag('latest_checkpoint')
         if latest:
+            new_conflicts = []
+            if order is not None:
+                new_conflicts.append('order')
+            if since_ts is not None:
+                new_conflicts.append('since')
+            if whole:
+                new_conflicts.append('whole=true')
             conflicts = [name for name in ('recent', 'limit', 'cursor', 'kind') if name in query]
-            if since:
+            if since_cp:
                 conflicts.append('since_checkpoint=true')
             if since_my:
                 conflicts.append('since_my_checkpoint=true')
+            if new_conflicts:
+                raise HttpError(
+                    400, 'invalid_request',
+                    'latest_checkpoint takes no other selector: %s' % ', '.join(conflicts + new_conflicts),
+                )
             if conflicts:
                 raise invalid('latest_checkpoint takes no other selector: %s' % ', '.join(conflicts))
-        return {'recent': recent, 'since_checkpoint': since,
-                'since_my_checkpoint': since_my, 'latest_checkpoint': latest, 'kind': kind}
+        opt_in = (order is not None) or (since_ts is not None) or whole_set
+        return {'recent': recent, 'order': order, 'since': since_ts,
+                'whole': whole, 'whole_set': whole_set, 'opt_in': opt_in,
+                'since_checkpoint': since_cp, 'since_my_checkpoint': since_my,
+                'latest_checkpoint': latest, 'kind': kind}
 
     # -- review queue and personal work ---------------------------------------
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/queue')
@@ -19152,6 +21190,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                            generated_at=now_iso(self.service._now()))
         rows = body['items']
         views = self._task_views(rows, ctx.params['pid'])
+        # S7 (kittrial-5bb.637): strip internal /me/next & /wait routing-only fields from the CAP_READ project queue.
+        for view in views:
+            if isinstance(view, dict):
+                view.pop('pending_review_requests', None)
+                view.pop('assignment_notices', None)
         self._add_approval_permissions(ctx.principal, ctx.params['pid'], rows, views)
         body['items'] = views
         return 200, body
@@ -19232,6 +21275,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                               carrier_seen=bool(carried.get(row.get('actor'))))
                          if isinstance(row, dict) else row
                          for row in body.get('items') or []]
+        # kittrial-5bb.637: enrich existing held-task lane rows with NOT AWAKE state outside store.lock.
+        # NEVER adds 0-task rows (zero read widening).
+        body['items'] = self._attach_lanes_wake(body['items'], ctx.params['pid'])
+        if isinstance(body.get('flags'), dict):
+            flags = dict(body['flags'])
+            flags['agent_not_awake'] = sum(
+                1 for row in body['items'] if isinstance(row, dict) and row.get('agent_not_awake') is True
+            )
+            body['flags'] = flags
         return 200, body
 
     @staticmethod
@@ -21882,13 +23934,27 @@ def bootstrap_refusal_advice(error, password_min_length=DEFAULT_PASSWORD_MIN):
     return 'Run the command again with a name of 2 to 64 characters of letters, digits, . _ @ -.'
 
 
+def startup_root(args):
+    """The deployment root the backend reads its switches and operators from, or ``None`` (kittrial-5bb.663 r2 Q1).
+
+    ``--root`` is that root for the endpoint backend, and for the disposable in-process backend when it is
+    given. Without it the in-process backend keeps its defaults: the waiting_on_actor switch OFF and no
+    installation operators.
+    """
+    return getattr(args, 'root', None) or None
+
+
 def build_backend(service, args):
     """Select the canonical backend. ``endpoint`` is the documented Linux service."""
     if args.backend == 'endpoint':
         return EndpointBackend(args.endpoint_python, args.endpoint, args.root,
                                service=service, actor_namespace=args.actor_namespace,
                                timeout=args.endpoint_timeout, create_timeout=getattr(args, 'create_timeout', 900))
-    return InProcessBackend(service, getattr(args, 'actor_namespace', None))
+    backend = InProcessBackend(service, getattr(args, 'actor_namespace', None))
+    # The switch is supplied where the backend is built, as the endpoint backend is (kittrial-5bb.663 r2 m1).
+    root = startup_root(args)
+    backend.waiting_on_actor_root = None if root is None else Path(root)
+    return backend
 
 
 def settings_lines(service):
@@ -22135,7 +24201,7 @@ def main(argv=None):
         parser.error(str(error))
     service.LOGINS_PER_ADDRESS = args.logins_per_address
     backend = build_backend(service, args)
-    for line in operator_allowlist_warnings(args.root if args.backend == 'endpoint' else None):
+    for line in operator_allowlist_warnings(startup_root(args)):
         print(line, file=sys.stderr)
     try:
         httpd = create_server(service, backend, host=args.host, port=args.port,

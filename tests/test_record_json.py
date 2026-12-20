@@ -376,6 +376,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # that untrusted data can only remove authority, never grant it.
             'delegations.py': 5,
             'host_notes.py': 5,  # enrollment, private frames, preflight, reconciliation and owner to-do input
+            'wake_status.py': 1,  # kittrial-5bb.637: dedicated per-agent wake-status sidecar
             # kittrial-5bb.454 r2: a comment's record, a journal entry and the comment-write receipt.
             # endpoint.py's seventeenth is the same action's request body. r6: the time a comment no journal
             # honours states, which is text nobody has validated.
