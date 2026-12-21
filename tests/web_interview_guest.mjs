@@ -261,6 +261,26 @@ if (scenario === 'member-recovery-fault') {
   process.exit(0);
 }
 
+if (scenario === 'member-inviter-fault') {
+  // kittrial-5bb.673 r3 (agy addendum a2): the inviter's notices carry the recovery fault; the items
+  // part shows neither a second alert nor the 'being prepared' line that would contradict it.
+  const { detail } = await import(new URL('./views/interviews.js', appFile));
+  const message = 'Morning desk’s confirmed items could not be prepared: the summary they confirmed is not the one in the interview. Ask an operator to look at it.';
+  const fault = { link_id: link, since: '2026-12-21T10:00:00Z', message };
+  const source = { enabled: true, may_invite: true, lines: [], last_sequence: 5, preparing: true,
+    notices: [{ ...fault, kind: 'recovery_fault', project: 'north', interview_id: 'iv-000000000002' }],
+    preparing_message: 'The confirmed items are being prepared', items: null, notice: null, confirmed_summary: null,
+    recovery_fault: fault,
+    interview: { state: 'open', label: 'Morning desk', intro: 'Hand over',
+      links: [{ id: link, state: 'finished', inviter: 'usr_inviter', binding_confirmed_at: '2026-12-21T09:00:00Z' }] } };
+  const ctx = { me: { id: 'usr_inviter' }, projects: [{ id: 'north' }], href: (value) => '#' + value,
+    api: { interview: async () => source, interviewAction: async () => ({}) } };
+  const memberPage = await detail(ctx, { pid: 'north', iid: 'iv-000000000002' });
+  assert.equal(memberPage.textContent.split(message).length - 1, 1, memberPage.textContent);
+  assert.doesNotMatch(memberPage.textContent, /being prepared/);
+  process.exit(0);
+}
+
 if (scenario === 'unknown') {
   miss = true;
   const root = await boot('#/interview/' + secret);

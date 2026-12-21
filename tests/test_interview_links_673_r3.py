@@ -18,6 +18,7 @@ r06 (SHOULD): no partial batch shows before the marker: the member read's lines 
 no item line until the marker is written.
 """
 import json
+import unittest
 from unittest.mock import patch
 
 import interview_links
@@ -277,6 +278,50 @@ class PartialBatchTests(Helpers, GuestCase):
                          [line['kind'] for line in jsonl])
 
 
+
+class CorrectRefusalOrderTests(Helpers, GuestCase):
+    """agy addendum a1 (N1), pins: the correct's ``no_summary`` refusal comes before the guest's write
+    limit and pacing slot. These writes do NOT advance the clock (``GuestCase.write``, not the
+    ``Confirming`` helper that steps past ``GUEST_WRITE_INTERVAL``), so a refused correct that spent the
+    slot would make the next write a 429."""
+
+    def raw(self, link, morsel, answer, action, body):
+        return GuestCase.write(self, link, morsel.value, action, body, csrf=answer['csrf'])
+
+    def replacement(self):
+        made, _answer, _cookie, _sequence = self.summarised()
+        two = self.act('reissue', made, expect=201)[1]
+        answer, morsel, _ = self.start(two)
+        self.assertEqual(201, self.call('POST', self.posts(made), {'kind': 'question', 'text': 'Anything else?'},
+                                        self.cora, key='web-question-pin')[0])
+        return made, two, answer, morsel
+
+    def test_a_refused_correct_spends_no_pacing_slot(self):
+        _made, two, answer, morsel = self.replacement()
+        self.assertRefused(self.raw(two, morsel, answer, 'correct', {'text': 'Not quite.', 'operation_id': 'g-fix-1'}),
+                           409, 'no_summary')
+        status, body, _ = self.raw(two, morsel, answer, 'answer', {'text': 'Nothing.', 'operation_id': 'g-a-pin'})
+        self.assertEqual(200, status, body)
+
+    def test_with_the_write_limit_reached_a_correct_is_still_no_summary(self):
+        _made, two, answer, morsel = self.replacement()
+        with patch.object(interview_links, 'GUEST_WRITE_LIMIT', 1):
+            self.assertRefused(self.raw(two, morsel, answer, 'correct', {'text': 'Not quite.',
+                                                                           'operation_id': 'g-fix-2'}),
+                               409, 'no_summary')
+            status, body, _ = self.raw(two, morsel, answer, 'answer', {'text': 'Nothing.', 'operation_id': 'g-a-cap'})
+            self.assertEqual((409, 'conflict'), (status, body['error']['code']), body)
+
+
+class InviterFaultPageTests(unittest.TestCase):
+    """agy addendum a2 (N4.1): an inviter whose notices carry the recovery fault sees no 'being
+    prepared' line under it (tests/web_interview_guest.mjs, a new scenario)."""
+
+    run_page = r2.MemberPageTests.run_page
+
+    def test_the_inviter_sees_the_fault_once_and_no_preparing_line(self):
+        self.run_page('member-inviter-fault')
+
+
 if __name__ == '__main__':
-    import unittest
     unittest.main()
