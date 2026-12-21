@@ -6513,7 +6513,10 @@ class EndpointBackend:
             text = detail.split('\n')[-1] if detail else 'The room decision was refused.'
             if text.startswith('ValueError: '):
                 text = text[len('ValueError: '):]
-            if 'changed' in text:
+            # An interview decision item (kittrial-5bb.673 step 3b) is also refused 409 while its
+            # binding is unconfirmed (G12) or its items are still being written.
+            if ('changed' in text or interview_store.BINDING_UNCONFIRMED in text
+                    or interview_store.PREPARING_MESSAGE in text):
                 raise conflict(text)
             raise forbidden(text) if 'Only the project owner' in text or 'signed-in' in text \
                 else invalid(text)
@@ -11284,8 +11287,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         return outcomes.get((pending['identity'], authors), ((), True))
 
     def _room_item_record(self, ctx, pid, item, evidence, parent=None, base=None,
-                          record_kind=None, earlier=(), intent=None, log_attempt=None):
+                          record_kind=None, earlier=(), intent=None, log_attempt=None, interview=None):
         """The record an accepted requirement/decision item becomes (round 5, b1).
+
+        ``interview`` names the interview of an interview item (kittrial-5bb.673 step 3b): its
+        requirement or proposal text opens with the fixed ``Source: guest interview (...)`` line
+        (design 1.8), and its decision is the endpoint's ``room-decision`` with ``source:
+        interview``, which reads the item from the interview's folder.
 
         ``record_kind`` and ``parent`` come from the intent, never from the caller's role
         now. ``earlier`` lists everyone who tried this intent before the caller: each of
@@ -11299,6 +11307,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         if base is None:
             base = rooms.item_decision_operation(ctx.params['rid'], item['sequence'], 'accept')
+        source = '' if interview is None else rooms.guest_interview_source_line(evidence) + '\n\n'
         if record_kind is None:
             if item['item_kind'] == 'decision':
                 record_kind = 'decision'
@@ -11328,7 +11337,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             body = {'schema_version': 1, 'operation': 'submit',
                     'submitter': 'account:' + ctx.principal.user_id,
                     'target': {'kind': 'requirement-new'},
-                    'text': item['text'], 'rationale': item['title'],
+                    'text': (source + item['text']), 'rationale': item['title'],
                     'evidence': [evidence], 'operation_id': base + '-proposal'}
             result = self.backend.invoke(
                 'proposals.submit', ctx.principal, pid,
@@ -11363,7 +11372,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                             'decision_id': acceptance['decision'].get('decision_id'),
                             'evidence': evidence}
             else:
-                description = item['text'] + '\n\n' + evidence
+                description = source + item['text'] + '\n\n' + evidence
                 fields = {'kind': 'requirement', 'title': item['title'], 'description': description}
                 if parent is not None:
                     fields['parent'] = parent
@@ -11383,12 +11392,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not hasattr(self.backend, 'room_decision'):
             raise not_implemented('Room decisions need the canonical tracker backend')
         operation = self._room_decision_operation(base, ctx.principal.user_id)
-        result = self.backend.room_decision(
-            ctx.principal, pid,
-            {'operation': 'issue', 'room': ctx.params['rid'], 'sequence': item['sequence'],
-             'title': item['title'], 'text': item['text'], 'evidence': evidence,
-             'operation_id': operation},
-            operation)
+        fields = ({'operation': 'issue', 'source': 'interview', 'interview_id': interview}
+                  if interview is not None else {'operation': 'issue', 'room': ctx.params['rid']})
+        fields.update(sequence=item['sequence'], title=item['title'], text=item['text'],
+                      evidence=evidence, operation_id=operation)
+        result = self.backend.room_decision(ctx.principal, pid, fields, operation)
         decision_id = (result or {}).get('decision_id') if isinstance(result, dict) else None
         if not isinstance(decision_id, str) or not decision_id:
             raise uncertain('The canonical decision write named no decision; reconcile it')
@@ -12310,12 +12318,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                                          ctx.params['ivid'], since, limit,
                                          enabled=self._interview_links_enabled())
 
-    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
-    def interviews_post(self, ctx):
-        """A member asks the interview's next question using the member's own authority."""
-        self._interviews_key(ctx)
+    #: The fields each kind of member post takes (kittrial-5bb.673 step 3a): a question and an ack are a
+    #: text; a note maps the brief's points; a summary is a text with its draft items.
+    INTERVIEW_POST_FIELDS = {'question': {'kind', 'text'}, 'ack': {'kind', 'text'},
+                             'note': {'kind', 'points'}, 'summary': {'kind', 'text', 'drafts'}}
+
+    def _interview_writer(self, ctx, kind):
+        """The authority of every member write to an interview's folder (a post, the brief): a person,
+        the switch, ``interviews.invite`` in an open project, a reader of the interview, and no finished
+        link. An interviewer post (any kind but S1's question) also re-checks, in the same
+        ``store.lock`` section as its append, that the interview is open and has a live link (C3).
+        Returns ``authorize(folder)``, called with ``store.lock`` held; it answers the caller's role."""
         pid, iid = ctx.params['pid'], ctx.params['ivid']
-        payload = ctx.payload or {}
 
         def authorize(folder):
             interview_links._person(self.service, ctx.principal)
@@ -12328,14 +12342,27 @@ class ApiHandler(BaseHTTPRequestHandler):
             if any(interview_links.status(self.service, rec) == 'finished'
                    for rec in interview_links._of_interview(interview_links.links(self.service), pid, iid)):
                 raise conflict(interview_links.FINISHED_LINK)
+            if kind not in ('question', 'brief'):
+                interview_links.check_post_target(self.service, pid, interview)
             return role
+        return authorize
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
+    def interviews_post(self, ctx):
+        """A member posts the interview's next line by hand, under the member's own authority: a
+        question, or the interviewer's ack, note or summary (design 2.2-2.5; Q2 of kittrial-5bb.673)."""
+        self._interviews_key(ctx)
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+        payload = ctx.payload or {}
 
         def post():
             interview_links._person(self.service, ctx.principal)
             interview_links.require_enabled(self._interview_links_enabled())
-            refuse_unknown_fields(payload, {'kind', 'text'}, 'An interview question')
-            if payload.get('kind') != 'question':
-                raise invalid('A hand-run interview post must be a question.')
+            kind = payload.get('kind')
+            if kind not in self.INTERVIEW_POST_FIELDS:
+                raise invalid('A hand-run interview post is a question, an ack, a note or a summary.')
+            refuse_unknown_fields(payload, self.INTERVIEW_POST_FIELDS[kind], 'An interview %s' % kind)
+            authorize = self._interview_writer(ctx, kind)
             folder = self._interviews_project(ctx)
             with self.service.store.lock:
                 authorize(folder)
@@ -12343,9 +12370,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                 with self.service.store.lock:
                     role = authorize(folder)
                     actor = self._rooms_actor(ctx, role)
+                    key = ctx.idempotency_key
                     try:
-                        line = interview_store.post_question(folder, iid, payload.get('text'),
-                                                             ctx.idempotency_key, actor)
+                        if kind == 'question':
+                            line = interview_store.post_question(folder, iid, payload.get('text'), key, actor)
+                        elif kind == 'ack':
+                            line = interview_store.post_ack(
+                                folder, iid, payload.get('text'), key, actor,
+                                session_link=interview_links.live_link(self.service, pid, iid))
+                        elif kind == 'note':
+                            line = interview_store.post_note(folder, iid, payload.get('points'), key, actor)
+                        else:
+                            line = interview_store.post_summary(
+                                folder, iid, payload.get('text'), payload.get('drafts', []), key, actor,
+                                session_link=interview_links.live_link(self.service, pid, iid))
                     except interview_store.Refusal as error:
                         raise interview_links._refused(error) from None
             result = {'line': line}
@@ -12360,6 +12398,387 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'interviews.post', pid, post, capability=CAP_INTERVIEWS_INVITE,
                             serialize=False, status=201, replay_status=200, replay_check=replay,
                             reason='interview=' + iid[:40])
+
+    #: Shown beside the brief editor (design 2.2).
+    BRIEF_EDITOR_WARNING = interview_links.BRIEF_EDITOR_WARNING
+
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/brief')
+    def interviews_brief(self, ctx):
+        """Set the interview's brief and its checklist of points (design 2.2), as a post is made:
+        ``interviews.invite``, a reader, an open interview with no finished link."""
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+        payload = ctx.payload or {}
+
+        def write():
+            interview_links._person(self.service, ctx.principal)
+            interview_links.require_enabled(self._interview_links_enabled())
+            refuse_unknown_fields(payload, {'brief', 'points'}, 'An interview brief')
+            if 'brief' not in payload or 'points' not in payload:
+                raise invalid('Send the brief and its points.')
+            authorize = self._interview_writer(ctx, 'brief')
+            folder = self._interviews_project(ctx)
+            with self.service.store.lock:
+                authorize(folder)
+            with interview_links.interview_lock(folder, iid):
+                with self.service.store.lock:
+                    authorize(folder)
+                    try:
+                        record = interview_store.set_brief(folder, iid, payload['brief'], payload['points'])
+                    except interview_store.Refusal as error:
+                        raise interview_links._refused(error) from None
+            result = {'brief': record['brief'], 'points': record['points'], 'warning': self.BRIEF_EDITOR_WARNING}
+            return result, result
+
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
+
+        return self._mutate(ctx, 'interviews.brief', pid, write, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, replay_check=replay, reason='interview=' + iid[:40])
+
+    # -- interview items and decisions (kittrial-5bb.673 step 3b; plan section 7, C4) ------------------
+    # An item is a room item's twin: the same decisions, intents and records (the room routes above),
+    # with the interview's authority and locks. Items exist only once a guest's confirm finished the
+    # link and wrote the completion marker (step 3c), and S1 refuses a revoke, a "Not them" or a
+    # re-issue of a finished link, so no revoke can land between an intent and its tracker write
+    # (C4); every decision still re-checks the closed interview and its marker under store.lock in
+    # the section of its append (interview_store._decisions_open).
+
+    def _interview_items_reader(self, ctx):
+        """``(folder, interview, lines)`` for an items read or an export, through the read's one gate."""
+        interview_links._person(self.service, ctx.principal)
+        self._project(ctx, CAP_READ)
+        folder = self._interviews_project(ctx)
+        _records, matching, interview, lines = interview_links.reader_lines(
+            self.service, ctx.principal, ctx.params['pid'], folder, ctx.params['ivid'])
+        return folder, interview, lines, matching
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items')
+    def interviews_items(self, ctx):
+        """The interview's items (design 2.5 step 6): None until the completion marker."""
+        _folder, interview, lines, matching = self._interview_items_reader(ctx)
+        with self.service.store.lock:
+            moment = self.service._expiry_now()
+            states = [dict(rec, state=interview_links.status(self.service, rec, moment)) for rec in matching]
+        return 200, interview_links.items_view(interview, lines, states)
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})')
+    def interviews_item(self, ctx):
+        _folder, _interview, lines, _matching = self._interview_items_reader(ctx)
+        if interview_store.completion_marker(lines) is None:
+            # Design 2.5 step 6 and I12: no item is served before the marker, so none exists to a
+            # reader; the decisions keep 409 ``preparing`` (r3, Codex R2-03).
+            raise HttpError(404, 'not_found', 'No such item in this interview.')
+        try:
+            return 200, interview_store.current_item(lines, int(ctx.params['seq']))
+        except rooms.Refusal as refusal:
+            raise self._rooms_refusal(refusal) from None
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/export')
+    def interviews_export(self, ctx):
+        """The interview as Markdown or as its stored lines (``member_line``: no intent nonce)."""
+        pairs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if set(pairs) - {'format'} or any(len(values) != 1 for values in pairs.values()):
+            raise invalid('Use only one format')
+        wanted = pairs.get('format', ['markdown'])[0]
+        if wanted not in ('markdown', 'jsonl'):
+            raise invalid('format must be markdown or jsonl')
+        _folder, interview, lines, _matching = self._interview_items_reader(ctx)
+        text = (interview_store.export_markdown(interview, lines) if wanted == 'markdown'
+                else interview_store.export_jsonl([interview_links.member_line(line)
+                                                   for line in interview_links.batch_lines(lines, lines)]))
+        return 200, {'interview_id': interview['id'], 'format': wanted, 'text': text}
+
+    def _interview_decider(self, ctx):
+        """The authority of every item decision: a person, the switch, ``interviews.invite`` in an
+        open project and a reader of the interview, as a post (Q2), with no link check (C4: a decided
+        item's link is finished, and may be pruned). ``authorize(folder)`` is called with
+        ``store.lock`` held and answers ``(role, interview)``."""
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+
+        def authorize(folder):
+            interview_links._person(self.service, ctx.principal)
+            interview_links.require_enabled(self._interview_links_enabled())
+            project, role = self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
+            interview_links._check_open_project(project)
+            interview = interview_links._meta(folder, iid)
+            if not interview_links.can_read_interview(self.service, ctx.principal, pid, interview):
+                raise forbidden(interview_links.NOT_A_READER)
+            return role, interview
+        return authorize
+
+    @staticmethod
+    def _interview_binding_confirmed(interview):
+        """G12: an item is accepted or answered only after a member confirmed who bound the link."""
+        if not interview['binding_confirmed_at']:
+            raise HttpError(409, 'binding_unconfirmed', interview_store.BINDING_UNCONFIRMED)
+
+    def _interview_decision_replay(self, ctx):
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, ctx.params['pid'], CAP_INTERVIEWS_INVITE)
+        return replay
+
+    def _interview_jobs(self, pid):
+        if not hasattr(self.backend, 'requirements_read'):
+            return []
+        return (self.backend.requirements_read(pid, ['list']) or {}).get('jobs') or []
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/accept')
+    def interviews_item_accept(self, ctx):
+        """Accept an item: the room's accept (``rooms_item_accept``) on the interview's seams. The intent
+        is written under interview_lock and then store.lock; the tracker write runs under
+        interview_lock only (the endpoint is not called with store.lock held); the accepted event is
+        appended under store.lock after the authority and the item are checked again."""
+        self._interviews_key(ctx)
+        pid, iid, sequence = ctx.params['pid'], ctx.params['ivid'], int(ctx.params['seq'])
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        if set(payload) - {'note', 'parent'} or not isinstance(payload.get('note', ''), str):
+            raise invalid('An interview item accept takes only an optional note or parent')
+        interview_links._person(self.service, ctx.principal)
+        authorize = self._interview_decider(ctx)
+        folder = self._interviews_project(ctx)
+        try:
+            with self.service.store.lock:
+                role, interview = authorize(folder)
+                item = interview_store.read_item(folder, iid, sequence)
+                self._interview_binding_confirmed(interview)
+            if item['item_kind'] == 'question':
+                raise HttpError(400, 'invalid', 'A question is answered, not accepted.')
+        except rooms.Refusal as refusal:
+            raise self._rooms_refusal(refusal) from None
+        capability = self._rooms_item_capability(ctx, pid, item)
+        actor = self._rooms_actor(ctx, role)
+        note = (payload.get('note') or '').strip()
+        payload_parent = payload.get('parent')
+        editor = self._requirement_editor_here(ctx, pid) is not None
+
+        def write():
+            try:
+                with interview_links.interview_lock(folder, iid):
+                    with self.service.store.lock:
+                        _role, live = authorize(folder)
+                        self._interview_binding_confirmed(live)
+                        current = interview_store.decidable_item(folder, iid, sequence, 'accept')
+                        pending = rooms.pending_accept_intent(interview_store.load_lines(folder, iid), sequence)
+                    fresh = pending is None
+                    if pending is None:
+                        record_kind = ('decision' if current['item_kind'] == 'decision'
+                                       else 'requirement' if editor else 'proposal')
+                        chosen = (payload_parent or current['parent']) if editor else current['parent']
+                        if record_kind == 'requirement':
+                            jobs = self._interview_jobs(pid)
+                            ids = [job.get('id') for job in jobs]
+                            if chosen is None and len(jobs) == 1:
+                                chosen = jobs[0].get('id')
+                            if chosen is None:
+                                raise invalid('A requirement item needs an existing job to hang under; name one '
+                                              'with the item (or accept it while the project has exactly one job).')
+                            if chosen not in ids:
+                                raise invalid('That parent is not a job of this project; a requirement hangs '
+                                              'under an existing job.')
+                        else:
+                            chosen = None
+                        with self.service.store.lock:
+                            authorize(folder)
+                            lines = interview_store.load_lines(folder, iid)
+                            identity = interview_store.accept_identity(lines, iid, current)
+                            intent = interview_store.intend_accept(
+                                folder, iid, sequence, identity, actor, record_kind,
+                                rooms.item_content_digest(current['title'], current['text']), chosen)
+                    else:
+                        intent = pending
+                        identity = pending['identity']
+                        record_kind = pending['record_kind']
+                        chosen = pending.get('parent')
+                        if payload_parent is not None and payload_parent != chosen:
+                            raise conflict('This acceptance was started under parent %s; retry without a parent, '
+                                           'or a project owner or coordinator cancels it first.'
+                                           % (chosen or '(none)'))
+                    if record_kind in ('requirement', 'decision'):
+                        if not editor:
+                            raise forbidden('Only a current project owner or coordinator can complete this '
+                                            'acceptance.')
+                    elif intent['author']['id'] != ctx.principal.user_id:
+                        raise conflict('This acceptance is a proposal by %s; only they can finish it, or a '
+                                       'project owner or coordinator cancels it.' % intent['author']['name'])
+                    with self.service.store.lock:
+                        earlier = [author for author in rooms.intent_authors(
+                            interview_store.load_lines(folder, iid), identity)
+                            if not (fresh and author['id'] == actor['id'])]
+
+                    def log_attempt():
+                        with self.service.store.lock:
+                            authorize(folder)
+                            interview_store.record_attempt(folder, iid, sequence, identity, actor)
+
+                    record = self._room_item_record(ctx, pid, current, current['evidence'], chosen,
+                                                    base=rooms.intent_base(intent), record_kind=record_kind,
+                                                    earlier=earlier, intent=intent, log_attempt=log_attempt,
+                                                    interview=iid)
+                    with self.service.store.lock:
+                        authorize(folder)
+                        result = interview_store.accept_item(folder, iid, sequence, identity, actor, record,
+                                                             text=note)
+            except rooms.Refusal as refusal:
+                raise self._rooms_refusal(refusal) from None
+            return result, {key: result.get(key) for key in
+                            ('sequence', 'kind', 'item_kind', 'state', 'accepted_at')}
+        return self._mutate(ctx, 'interviews.item.accept', pid, write, capability=capability,
+                            serialize=False, replay_check=self._interview_decision_replay(ctx),
+                            reason='interview=%s item=%d' % (iid[:40], sequence))
+
+    def _interview_attempt_outcomes(self, pid, pending, lines, evidence):
+        """The records an intent's attempts wrote, and whether any outcome is unknown (as
+        ``_room_attempt_outcomes``): read from the endpoint's journal with store.lock NOT held."""
+        records, unknown = [], False
+        for author in rooms.intent_authors(lines, pending['identity']):
+            try:
+                state, value = self._room_prior_record(pid, pending, author['id'], rooms.intent_base(pending),
+                                                       evidence)
+            except (HttpError, ValueError, OSError):
+                state, value = 'uncertain', None
+            if state in ('record', 'created'):
+                records.append(value['id'])
+            elif state != 'none':
+                unknown = True
+        return records, unknown
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/intent/cancel')
+    def interviews_item_intent_cancel(self, ctx):
+        """Cancel a pending accept intent (``rooms_item_intent_cancel``): an owner or coordinator any,
+        the intent's author only their own proposal while they still hold the proposal authority."""
+        self._interviews_key(ctx)
+        pid, iid, sequence = ctx.params['pid'], ctx.params['ivid'], int(ctx.params['seq'])
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        if set(payload) != {'reason'}:
+            raise invalid('Send exactly: reason')
+        interview_links._person(self.service, ctx.principal)
+        authorize = self._interview_decider(ctx)
+        folder = self._interviews_project(ctx)
+        with self.service.store.lock:
+            role, _interview = authorize(folder)
+        actor = self._rooms_actor(ctx, role)
+
+        def write():
+            try:
+                with interview_links.interview_lock(folder, iid):
+                    with self.service.store.lock:
+                        role, _interview = authorize(folder)
+                        lines = interview_store.load_lines(folder, iid)
+                        pending = rooms.pending_accept_intent(lines, sequence)
+                        if pending is None:
+                            raise rooms.Refusal(409, 'not_accepting', 'That item has no acceptance in progress.')
+                        item = interview_store.current_item(lines, sequence)
+                    if role not in ('owner', 'coordinator', 'superuser'):
+                        if not (pending.get('record_kind') == 'proposal'
+                                and pending['author']['id'] == ctx.principal.user_id
+                                and CAP_PROPOSALS in self.service.capabilities_for(ctx.principal, pid)):
+                            raise forbidden('Only a project owner or coordinator can cancel this acceptance; its '
+                                            'author can cancel only their own proposal.')
+                    records, unknown = self._interview_attempt_outcomes(pid, pending, lines, item['evidence'])
+                    with self.service.store.lock:
+                        authorize(folder)
+                        if interview_store.load_lines(folder, iid) != lines:
+                            unknown = True          # something changed meanwhile: a record may exist
+                        result = interview_store.cancel_intent(folder, iid, sequence, payload['reason'], actor,
+                                                               records, unknown)
+            except rooms.Refusal as refusal:
+                raise self._rooms_refusal(refusal) from None
+            return result, {key: result.get(key) for key in
+                            ('sequence', 'kind', 'target_sequence', 'identity', 'records', 'record_may_exist')}
+        return self._mutate(ctx, 'interviews.item.intent.cancel', pid, write, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, replay_check=self._interview_decision_replay(ctx),
+                            reason='interview=%s item=%d intent' % (iid[:40], sequence))
+
+    def _interview_item_event(self, ctx, event):
+        """Reject, amend or answer an item (``_rooms_item_event``): only an owner or coordinator
+        amends or rejects (the author of every item is the service); answering a question is any
+        decider's, after the binding was confirmed (G12)."""
+        self._interviews_key(ctx)
+        pid, iid, sequence = ctx.params['pid'], ctx.params['ivid'], int(ctx.params['seq'])
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        interview_links._person(self.service, ctx.principal)
+        authorize = self._interview_decider(ctx)
+        folder = self._interviews_project(ctx)
+
+        def check(folder, decidable=True):
+            role, interview = authorize(folder)
+            current = (interview_store.decidable_item(folder, iid, sequence, event) if decidable
+                       else interview_store.read_item(folder, iid, sequence))
+            self._rooms_item_rights(ctx, current, role, event)
+            if event == 'answer':
+                self._interview_binding_confirmed(interview)
+            return role, current
+
+        try:
+            with self.service.store.lock:      # before the key's replay: the state is checked in write()
+                role, _current = check(folder, decidable=False)
+        except rooms.Refusal as refusal:
+            raise self._rooms_refusal(refusal) from None
+        actor = self._rooms_actor(ctx, role)
+
+        def write():
+            try:
+                with interview_links.interview_lock(folder, iid):
+                    with self.service.store.lock:
+                        _role, current = check(folder)
+                    parent = title = None
+                    if event == 'amend':
+                        parent = payload.get('parent')
+                        title = (payload.get('title') or '').strip()
+                        text = payload.get('text')
+                        previous = current['history'][-1]['sequence'] if current['history'] else current['sequence']
+                        operation_id = interview_store.item_decision_operation(
+                            iid, sequence, event,
+                            content=rooms.item_content_digest(title, text, parent, 'after-%d' % previous))
+                        if parent is not None:
+                            if current['item_kind'] != 'requirement':
+                                raise invalid('Only a requirement item names a parent job')
+                            if parent not in [job.get('id') for job in self._interview_jobs(pid)]:
+                                raise invalid('That parent is not a job of this project; a requirement hangs '
+                                              'under an existing job.')
+                    else:
+                        text = payload.get('text') if event == 'answer' else payload.get('reason')
+                        operation_id = interview_store.item_decision_operation(iid, sequence, event)
+                    with self.service.store.lock:
+                        check(folder)
+                        if event == 'answer':
+                            result = interview_store.answer_item(folder, iid, sequence, operation_id, actor, text)
+                        elif event == 'reject':
+                            result = interview_store.reject_item(folder, iid, sequence, operation_id, actor, text)
+                        else:
+                            result = interview_store.amend_item(folder, iid, sequence, operation_id, actor, title,
+                                                                text, parent=parent)
+            except rooms.Refusal as refusal:
+                raise self._rooms_refusal(refusal) from None
+            return result, {key: result.get(key) for key in ('sequence', 'kind', 'item_kind', 'state')}
+        return self._mutate(ctx, 'interviews.item.' + event, pid, write, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, replay_check=self._interview_decision_replay(ctx),
+                            reason='interview=%s item=%d' % (iid[:40], sequence))
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/reject')
+    def interviews_item_reject(self, ctx):
+        if set(ctx.payload if isinstance(ctx.payload, dict) else {}) != {'reason'}:
+            raise invalid('Send exactly: reason')
+        return self._interview_item_event(ctx, 'reject')
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/amend')
+    def interviews_item_amend(self, ctx):
+        if set(ctx.payload if isinstance(ctx.payload, dict) else {}) not in ({'title', 'text'},
+                                                                            {'title', 'text', 'parent'}):
+            raise invalid('Send exactly: title and text, and optionally a parent job')
+        return self._interview_item_event(ctx, 'amend')
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/answer')
+    def interviews_item_answer(self, ctx):
+        if set(ctx.payload if isinstance(ctx.payload, dict) else {}) != {'text'}:
+            raise invalid('Send exactly: text')
+        return self._interview_item_event(ctx, 'answer')
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/revoke')
     def interviews_revoke(self, ctx):
@@ -12656,6 +13075,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         and the link's cookie ends. To go on, the inviter re-issues the link (1.6): a link that is
         bound binds no more."""
         return self._guest_route(ctx, 'forget')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/confirm', anonymous=True, csrf=False)
+    def interview_confirm(self, ctx):
+        """The guest confirms the end summary they read (design 2.5, kittrial-5bb.673 step 3c): the link
+        is finished, its items are written and the interview closes; the link's cookie ends."""
+        return self._guest_route(ctx, 'confirm')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/correct', anonymous=True, csrf=False)
+    def interview_correct(self, ctx):
+        """"Fix something": the guest's correction of the end summary, a line in the folder (at most 3)."""
+        return self._guest_route(ctx, 'correct')
 
     def _guest_route(self, ctx, action):
         """The guest route family's one way in (1.5): the fields the action takes, then

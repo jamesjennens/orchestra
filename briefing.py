@@ -566,6 +566,13 @@ def clip(value,limit):
     value=str(value or '')
     return {'text':value[:limit],'omitted_chars':max(0,len(value)-limit)}
 
+def guest_interview_source(text):
+    """'guest interview' when a record opens with the fixed ``Source: guest interview (...)`` line
+    (design 1.8; kittrial-5bb.673), else None."""
+    import rooms
+    return 'guest interview' if rooms.parse_guest_interview_source(text) is not None else None
+
+
 def plain_text(value):
     """Terminal-safe text: C0/C1 controls (DEL included) other than tab and newline, the
     Unicode line/paragraph separators and the bidi controls become the same \\uXXXX escape
@@ -831,6 +838,9 @@ class ContextPointers:
         entry['state']='superseded' if {'superseded','withdrawn'} & set(flags) else 'live'
         entry['flags']=flags
         entry['reference']={'id':row['id'],'revision':number,'sha256':record['sha256']}
+        source=guest_interview_source(record.get('description')) or guest_interview_source(row.get('description'))
+        if source:
+            entry['source']=source
         return record.get('title'),'requirements get '+str(row['id'])
 
     def _design(self,entry,scope,section):
