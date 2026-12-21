@@ -171,16 +171,19 @@ class FactoryTests(TeamHarness):
         return self.request('POST', base, {'previous': None, 'summary': 'Waiting', 'lane_state': lane},
                             token=self.carl)
 
+    def flip_time(self):
+        return datetime.fromtimestamp(self.service._now(), timezone.utc) - DAY
+
     def test_factory_root_on_names_the_single_candidate(self):
         # No operators and one owner: one candidate. The base factory builds the backend without the root.
-        config(self.deploy, [], True)
+        config(self.deploy, [], True, self.flip_time())
         self.factory_server(self.deploy)
         answer = self.post_checkpoint()
         self.assertEqual(201, answer.status, answer.data)
         self.assertEqual(self.ids['olive'], answer.data['checkpoint']['lane_state']['waiting_on_actor'])
 
     def test_factory_root_on_with_an_operator_and_the_owner_writes_no_field(self):
-        config(self.deploy, ['ops-1'], True)
+        config(self.deploy, ['ops-1'], True, self.flip_time())
         self.factory_server(self.deploy)
         answer = self.post_checkpoint()
         self.assertEqual(201, answer.status, answer.data)
@@ -194,7 +197,7 @@ class FactoryTests(TeamHarness):
         self.assertNotIn('waiting_on_actor', answer.data['checkpoint']['lane_state'])
 
     def test_factory_without_a_root_is_off_even_when_a_deployment_is_on(self):
-        config(self.deploy, [], True)
+        config(self.deploy, [], True, self.flip_time())
         self.factory_server(None)
         answer = self.post_checkpoint()
         self.assertEqual(201, answer.status, answer.data)
@@ -219,7 +222,8 @@ class InProcessCoordinatorSetTests(TeamHarness):
         self.deploy = Path(deploy.name)
 
     def write_checkpoint(self, operators):
-        config(self.deploy, operators, True)
+        flip = datetime.fromtimestamp(self.service._now(), timezone.utc) - DAY
+        config(self.deploy, operators, True, flip)
         self.backend.waiting_on_actor_root = self.deploy
         self.claim(self.carl)
         base = self.path('/tasks/%s/checkpoints' % self.task)
@@ -515,7 +519,7 @@ class ValidationBeforeWriteTests(EndpointHarness):
         self.save()
         self.deployment(operators=['x' * 97], waiting_on_actor_writes=True)
         entry = dict(schema_version=1, waiting_on_actor_writes=True, set_by='ops-1', previous=False,
-                     set_at=(NOW - DAY).isoformat())
+                     set_at=(b.utc_now() - DAY).isoformat())
         (self.root / admin.WAITING_ACTOR_AUDIT).write_text(json.dumps(dict(schema_version=1, entries=[entry])),
                                                            encoding='utf-8')
         data = [self.tracker.row]
