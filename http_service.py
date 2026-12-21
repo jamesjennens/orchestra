@@ -22500,7 +22500,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         earliest addressed wait. The store's wait facts reach this route only (``OWED_WAIT_FACTS``).
         """
         from datetime import datetime, timezone
-        from work import merge_owed_project, owed_sort_key, owed_wait_pages
+        from work import merge_owed_project, owed_sort_key, owed_wait_page_problems, owed_wait_pages
         principal = ctx.principal
         if principal.via == 'credential':
             raise forbidden('Session authority required; an agent reads /v1/agents/me/next')
@@ -22540,17 +22540,23 @@ class ApiHandler(BaseHTTPRequestHandler):
                     finally:
                         OWED_WAIT_FACTS.reset(marker)
                 wread = owed_wait_pages(read_page)
-                named = self.backend.owed_snapshot(pid, now, principal, actor)
+                if owed_wait_page_problems(wread):
+                    # kittrial-5bb.664 r6 (R5-2): keep the first detected page failure and skip
+                    # a redundant named read so its HttpError cannot overwrite unexpected_shape.
+                    project_error = 'unexpected_shape'
+                else:
+                    named = self.backend.owed_snapshot(pid, now, principal, actor)
             except HttpError as error:
                 project_error = error.code
             else:
-                try:
-                    entries, project_unreadable, project_truncated = merge_owed_project(
-                        pid, now, wread, named, actor=actor)
-                except ValueError:
-                    # kittrial-5bb.664 r4 (R3-1): a malformed field is one project's failure, staged like
-                    # any other, so the caller's other projects are still answered.
-                    project_error = 'unexpected_shape'
+                if project_error is None:
+                    try:
+                        entries, project_unreadable, project_truncated = merge_owed_project(
+                            pid, now, wread, named, actor=actor)
+                    except ValueError:
+                        # kittrial-5bb.664 r4 (R3-1): a malformed field is one project's failure, staged like
+                        # any other, so the caller's other projects are still answered.
+                        project_error = 'unexpected_shape'
             with self.service.store.lock:
                 if not self._agent_may_read(principal, pid):
                     continue

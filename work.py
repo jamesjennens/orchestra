@@ -687,14 +687,15 @@ def owed_wait_pages(read_page, page=100, max_pages=OWED_WAIT_PAGE_MAX):
         stale_next = read.get('stale_next_offset')
         if merged is None:
             # The counts (total, stale_count, aged_out_count) and the notes are whole-read values:
-            # page 1's counts anchor drift detection; next_offset/stale_next_offset track the last page.
-            first_total = read.get('total') or 0
-            first_stale_count = read.get('stale_count') or 0
+            # page 1's validated raw counts anchor drift detection (None vs 0 is drift, R5-1);
+            # next_offset/stale_next_offset track the last page.
+            first_total = read.get('total')
+            first_stale_count = read.get('stale_count')
             merged = dict(read, items=list(read.get('items') or []), stale=list(read.get('stale') or []))
         else:
             merged['items'].extend(read.get('items') or [])
             merged['stale'].extend(read.get('stale') or [])
-            if (read.get('total') or 0) != first_total or (read.get('stale_count') or 0) != first_stale_count:
+            if read.get('total') != first_total or read.get('stale_count') != first_stale_count:
                 merged['count_drift'] = True
             if (read.get('aged_out_count') or 0) > (merged.get('aged_out_count') or 0):
                 merged['aged_out_count'] = read.get('aged_out_count')
@@ -1078,6 +1079,11 @@ def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_
     wread = owed_wait_pages(lambda args: waits_read(
         rows, actor, registry, args, operators=operators, journal=journal, scope=lanes_scope,
         project=project, authority_state=authority_state, identity_names=identity_names, now=now))
+    if owed_wait_page_problems(wread):
+        # kittrial-5bb.664 r6 (R5-2): keep the first detected page failure without a redundant named read.
+        return {'actor': actor, 'items': [],
+                'unavailable': [{'project': project, 'reason': 'unexpected_shape'}],
+                'truncated': False, 'complete': False, 'next_cursor': None}
     named = owed_snapshot_rows(rows, actor, project, now, operators=operators, owners=owners,
                                authority_state=authority_state, journal=journal,
                                comment_authority=comment_authority, provenance_writes=provenance_writes)
