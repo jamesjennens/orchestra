@@ -567,8 +567,8 @@ class _InlineWait:
                           'guidance_version', 'wait_newer_activity_marker')
     COORDINATOR_TRIGGERS = ('awaiting-review', 'awaiting-integration',
                             'checkpoint-to-coordinator', 'lane-quiet', 'empty-wake', 'needs-investigation',
-                            'timer-due')
-    OPTIONAL_TRIGGERS = ('empty-wake', 'needs-investigation', 'timer-due')
+                            'timer-due', 'agent-not-awake')
+    OPTIONAL_TRIGGERS = ('empty-wake', 'needs-investigation', 'timer-due', 'agent-not-awake')
     #: kittrial-5bb.509: a pending not_before caps the sleep at the time remaining plus
     #: TIMER_WAKE_EPSILON, so the wait re-reads at the due instant; a re-poll while the
     #: reader's clock has not caught up runs no faster than TIMER_REPOLL_SECONDS.
@@ -1052,6 +1052,19 @@ class _InlineWait:
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
     @staticmethod
+    def _not_awake_row(lane):
+        return {'lane': _InlineWait._scalar(lane.get('lane')), 'actor': _InlineWait._scalar(lane.get('actor')),
+                'reason': _InlineWait._scalar(lane.get('wake_reason')),
+                'since': _InlineWait._scalar(lane.get('not_awake_since'))}
+
+    @staticmethod
+    def _not_awake_fingerprinted(row):
+        out = {name: row.get(name) for name in ('lane', 'actor', 'reason')}
+        if 'project' in row:
+            out['project'] = row.get('project')
+        return out
+
+    @staticmethod
     def _fault_fingerprinted(row):
         return {name: row.get(name) for name in ('lane', 'actor', 'task', 'raised_on', 'record', 'since')}
 
@@ -1096,12 +1109,15 @@ class _InlineWait:
             count = lane.get('empty_wakes_24h')
             if isinstance(count, int) and count >= _InlineWait.EMPTY_WAKE_TRIGGER:
                 triggers['empty-wake'].append(_InlineWait._empty_wake_row(lane))
+            if lane.get('agent_not_awake') is True:
+                triggers['agent-not-awake'].append(_InlineWait._not_awake_row(lane))
         grouped = {name: _InlineWait._sorted_rows(rows) for name, rows in triggers.items()}
         flat = [dict(row, trigger=name) for name in _InlineWait.COORDINATOR_TRIGGERS
                 for row in grouped[name]]
         fingerprinted = {name: _InlineWait._sorted_rows(
             [_InlineWait._fault_fingerprinted(row) if name == 'needs-investigation'
-             else _InlineWait._fingerprinted(row) for row in rows])
+             else (_InlineWait._not_awake_fingerprinted(row) if name == 'agent-not-awake'
+                   else _InlineWait._fingerprinted(row)) for row in rows])
             for name, rows in triggers.items() if rows or name not in _InlineWait.OPTIONAL_TRIGGERS}
         return {'schema': _InlineWait.WAIT_SCHEMA, 'form': 'coordinator', 'triggers': grouped,
                 'items': flat, 'fingerprint': _InlineWait.digest(fingerprinted)}
@@ -1891,6 +1907,7 @@ CONTRIBUTOR_COMMANDS = (
     ('history TASK', "the task's comments and review records, newest first"),
     ('checkpoint TASK --file FILE', 'record where you are on a task, for the next run'),
     ('work', 'the tasks whose move is yours, and the ones you may claim'),
+    ('owed [--actor ME]', 'the tasks whose move points at you, oldest first'),
     ('wait', 'block until something is your move, then print it and its fingerprint'),
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
@@ -1956,7 +1973,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','scores','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'owed','wait','waiting','find','scores','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 
@@ -2002,7 +2019,7 @@ def contributor_help_text(unknown=None):
 
 # Copy of work.py:502-507 and its constants at 213-218; client.py stays standalone.
 HELP_TOKENS = ('-h', '--help')
-VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
+VALUE_OPTIONS = {'--owner', '--actor', '--state', '--limit', '--offset', '--handoff-limit',
                  '--handoff-offset', '--file', '-f', '--items-offset', '--items-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
@@ -2027,6 +2044,7 @@ _COMMAND_HELP_USAGE = {
             '[--handoff-limit N] [--handoff-offset N] [--ref-limit N] [--ref-offset N] [--json]'
             ' | work lanes [--idle-minutes N] [--limit N] [--offset N] [--json]'
                 ' | work summary TASK [TASK ...] [--json]',
+    'owed': 'owed [--actor ME] [--limit N] [--json]',
     'review': 'review TASK [--rounds | --file payload.json]',
     'handoff': 'handoff TASK --file payload.json',
     'brief': 'brief TASK [--items-offset N] [--items-limit N] [--full] [--json]',

@@ -39,14 +39,16 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import ssl
 import sys
 import tempfile
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 
 DESIGN_DOCUMENT_MAX_BYTES = 1024 * 1024
+ACCOUNT_CHANGE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z')
 
 
 def _document_from_git(entry, repo):
@@ -228,6 +230,31 @@ class Client:
 
     # -- wire ------------------------------------------------------------------
     def request(self, method, path, body=None, *, key=None, anonymous=False, headers=None):
+        if path.startswith('//'):
+            path = '/' + path.lstrip('/')
+        account_post = method == 'POST' and path.startswith('/v1/accounts/')
+        parsed = urlsplit(path)
+        canonical_path = unquote(parsed.path)
+        segments = canonical_path.split('/')
+        preview_path = canonical_path == '/v1/accounts/reset/redeem' or (
+            len(segments) == 5 and segments[:3] == ['', 'v1', 'accounts'] and segments[3]
+            and segments[4] in ('password', 'disable')) or (
+            len(segments) == 6 and segments[:3] == ['', 'v1', 'accounts'] and segments[3]
+            and segments[4:] == ['reset', 'redeem'])
+        if method == 'POST' and preview_path and isinstance(body, dict) and 'preview' in body \
+                and type(body['preview']) is not bool:
+            raise TypeError('preview must be a boolean')
+        if account_post and (any(control in path for control in '\t\r\n') or '%' in parsed.path):
+            raise ValueError('account change request path must be canonical')
+        if method == 'POST' and preview_path and (
+                '%' in parsed.path or parsed.path != canonical_path or (
+                    len(segments) in (5, 6) and not ACCOUNT_CHANGE_ID.fullmatch(segments[3]))):
+            raise ValueError('account change request path must be canonical')
+        if method == 'POST' and preview_path and isinstance(body, dict) and body.get('preview') is True:
+            # Legacy preview calls must never reach a released server's mutation route.
+            path = parsed._replace(path=parsed.path + '/preview').geturl()
+            body = dict(body)
+            body.pop('preview')
         headers = dict(headers or {})
         payload = None
         if body is not None:
@@ -295,21 +322,45 @@ class Client:
     def list_accounts(self):
         return self.request('GET', '/v1/accounts')['items']
 
-    def change_password(self, user_id, new_password, current_password=None, key=None):
+    def change_password(self, user_id, new_password, current_password=None, key=None, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
+        if not isinstance(user_id, str) or user_id in ('.', '..') \
+                or re.search(r'[/\\%\x00-\x1f\x7f-\x9f]', user_id):
+            raise ValueError('account change request path must be canonical')
+        body = {'new_password': new_password, 'current_password': current_password}
+        if preview is True:
+            body['preview'] = True
         return self.request('POST', '/v1/accounts/%s/password' % quote(user_id, safe=''),
-                            {'new_password': new_password,
-                             'current_password': current_password}, key=key)
+                            body, key=key)
 
-    def issue_reset(self, user_id, key=None):
-        return self.request('POST', '/v1/accounts/%s/reset' % quote(user_id, safe=''), key=key)
+    def issue_reset(self, user_id, key=None, revoke_agent_credentials_on_account_change=None):
+        path = '/v1/accounts/%s/reset' % quote(user_id, safe='')
+        if revoke_agent_credentials_on_account_change is None:
+            return self.request('POST', path, key=key)
+        return self.request('POST', path,
+                            {'revoke_agent_credentials_on_account_change':
+                             revoke_agent_credentials_on_account_change}, key=key)
 
-    def redeem_reset(self, identifier, reset_value, new_password):
-        return self.request('POST', '/v1/accounts/reset/redeem',
-                            {'identifier': identifier, 'reset_value': reset_value,
-                             'new_password': new_password}, anonymous=True)
+    def redeem_reset(self, identifier, reset_value, new_password, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
+        body = {'identifier': identifier, 'reset_value': reset_value,
+                'new_password': new_password}
+        if preview is True:
+            body['preview'] = True
+        return self.request('POST', '/v1/accounts/reset/redeem', body, anonymous=True)
 
-    def disable_account(self, user_id, key=None):
-        return self.request('POST', '/v1/accounts/%s/disable' % quote(user_id, safe=''), key=key)
+    def disable_account(self, user_id, key=None, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
+        if not isinstance(user_id, str) or user_id in ('.', '..') \
+                or re.search(r'[/\\%\x00-\x1f\x7f-\x9f]', user_id):
+            raise ValueError('account change request path must be canonical')
+        path = '/v1/accounts/%s/disable' % quote(user_id, safe='')
+        if preview is False:
+            return self.request('POST', path, key=key)
+        return self.request('POST', path, {'preview': True}, key=key)
 
     # -- projects and membership ----------------------------------------------
     def create_project(self, name, project_id=None, key=None):
@@ -856,10 +907,84 @@ class Client:
         query = urlencode({key: value for key, value in filters.items() if value is not None})
         return self.request('GET', path + ('?' + query if query else ''))
 
-    def history(self, project, task, limit=None, cursor=None):
-        return self.request('GET', '/v1/projects/%s/tasks/%s/history%s'
-                            % (quote(project, safe=''), quote(task, safe=''),
-                               _query(limit, cursor)))
+    def history(self, project, task, limit=None, cursor=None, *, order=None, since=None,
+                whole=None, recent=None, kind=None, since_checkpoint=False,
+                since_my_checkpoint=False, latest_checkpoint=False):
+        params = {}
+        if limit is not None:
+            params['limit'] = limit
+        if cursor:
+            params['cursor'] = cursor
+        if recent is not None:
+            params['recent'] = recent
+        if order is not None:
+            params['order'] = order
+        if since is not None:
+            params['since'] = since
+        if whole is not None:
+            params['whole'] = 'true' if whole else 'false'
+        if kind is not None:
+            params['kind'] = kind
+        if since_checkpoint:
+            params['since_checkpoint'] = 'true'
+        if since_my_checkpoint:
+            params['since_my_checkpoint'] = 'true'
+        if latest_checkpoint:
+            params['latest_checkpoint'] = 'true'
+        qs = ('?' + urlencode(params)) if params else ''
+        data = self.request('GET', '/v1/projects/%s/tasks/%s/history%s'
+                            % (quote(project, safe=''), quote(task, safe=''), qs))
+        # kittrial-5bb.529 condition 4: older released servers ignore unknown query keys and
+        # return 200 with the old behaviour. Refuse an unconfirmed 200 when any new mode is requested.
+        requested = []
+        if order is not None:
+            requested.append('order')
+        if since is not None:
+            requested.append('since')
+        if whole is not None:
+            requested.append('whole')
+        if requested:
+            caps = data.get('history_capabilities') if isinstance(data, dict) else None
+            supported = isinstance(caps, list) and all(mode in caps for mode in requested)
+            if supported and order is not None:
+                expected_order = 'newest-first' if order == 'newest' else 'oldest-first'
+                supported = data.get('order') == expected_order
+            if supported and since is not None:
+                echoed = data.get('since')
+                if not isinstance(echoed, str) or data.get('since_inclusive') is not True:
+                    supported = False
+                else:
+                    from datetime import datetime, timezone
+                    def _parse_utc(value):
+                        text = value.strip()
+                        if text.endswith(('Z', 'z')):
+                            text = text[:-1] + '+00:00'
+                        dt = datetime.fromisoformat(text)
+                        if dt.tzinfo is None or dt.utcoffset() is None:
+                            raise ValueError('naive timestamp')
+                        return dt.astimezone(timezone.utc)
+                    try:
+                        supported = _parse_utc(echoed) == _parse_utc(since)
+                    except (ValueError, OverflowError):
+                        supported = False
+            if supported and whole is not None:
+                supported = data.get('whole') is bool(whole)
+            if not supported:
+                raise HttpApiError(
+                    501, 'unsupported_server',
+                    'Server does not support history mode(s) %s (answered 200 without capability '
+                    'confirmation); upgrade the HTTP service' % ', '.join(requested),
+                )
+        return data
+
+    def history_entry(self, project, task, entry_id):
+        """Fetch one logical history entry by exact ``entry_id`` from ``/history`` (kittrial-5bb.529).
+
+        Pass an ``entry_id`` returned by :meth:`history` (not a ``/wait`` activity marker).
+        """
+        qs = '?' + urlencode({'entry_id': entry_id})
+        return self.request('GET', '/v1/projects/%s/tasks/%s/history/entry%s'
+                            % (quote(project, safe=''), quote(task, safe=''), qs))
 
     def add_feedback(self, project, text, source_task=None, evidence=None, actor=None, key=None):
         return self.request('POST', '/v1/projects/%s/feedback' % quote(project, safe=''),
@@ -1133,6 +1258,10 @@ def _build_parser():
                       help='the new limit: a whole number from 1 up to the current one')
     mine.add_argument('--idempotency-key',
                       help='reuse exactly this key and request after an uncertain result')
+    owed = sub.add_parser('owed', help='the tasks whose move points at you, oldest first (kittrial-5bb.664)')
+    owed.add_argument('--actor', help='you (the default); another actor is refused')
+    owed.add_argument('--limit', type=int, help='page size, 1 to 100')
+    owed.add_argument('--cursor', help='the next_cursor of the previous page')
     work_read = sub.add_parser('work', help='bounded task checkpoint/post summaries')
     work_read.add_argument('project')
     work_read.add_argument('operation', choices=('summary',))
@@ -1438,6 +1567,11 @@ def main(argv=None):
             return 0
         if args.command == 'ledger':
             print(json.dumps(client.ledger(args.project, args.task, args.target), indent=2))
+            return 0
+        if args.command == 'owed':
+            pairs = (('actor', args.actor), ('limit', args.limit), ('cursor', args.cursor))
+            query = urlencode([(key, value) for key, value in pairs if value is not None])
+            print(json.dumps(client.request('GET', '/v1/me/owed' + ('?' + query if query else '')), indent=2))
             return 0
         if args.command == 'owner-todo':
             op = args.operation

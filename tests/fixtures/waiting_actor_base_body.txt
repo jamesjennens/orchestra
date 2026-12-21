@@ -1,0 +1,2 @@
+Kind: lane-state-v1
+{"checkpoint":"c1","schema_version":1,"state":"waiting-on-coordinator","task":"trial-task","waiting_on":"coordinator"}

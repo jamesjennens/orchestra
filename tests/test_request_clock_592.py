@@ -89,8 +89,11 @@ class RequestClock(fixes.Harness):
     def test_d_the_wait_loop_opens_a_reading_before_each_pass(self):
         import inspect
         source = inspect.getsource(http_service.ApiHandler)
-        loop = source[source.index('            while pause > 0:'):source.index('        finally:\n            self._wait_slots.release(key)')]
-        self.assertLess(loop.index('self.service.begin_request_clock()'), loop.index('self.service.agent_for_credential('))
+        # kittrial-5bb.207 (candidate B as carried): the pass's authority is agent_wait_authority, and the slot release
+        # sits under `if key is not None:`. The pin is unchanged: a fresh reading opens before each pass's authority.
+        loop = source[source.index('            while pause > 0:'):
+                      source.index('        finally:\n            if key is not None:\n                self._wait_slots.release(key)')]
+        self.assertLess(loop.index('self.service.begin_request_clock()'), loop.index('self.service.agent_wait_authority('))
 
 
 if __name__ == '__main__':

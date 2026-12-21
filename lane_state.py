@@ -58,6 +58,17 @@ WAITING_ON_STATES = tuple(state for state in WAITING_STATES if state != OWN_JOB_
 #: The roles ``waiting_on`` may name instead of an actor id. The flag keys off the role;
 #: an actor id is shown beside it and is never converted into a role by guessing.
 ROLES = ('coordinator', 'reviewer', 'user')
+#: kittrial-5bb.663 (A): the roles the checkpoint writer resolves to one actor. ``user`` is not
+#: resolved (ruling Q4): no record field names the human a lane waits on.
+ACTOR_ROLES = ('coordinator', 'reviewer')
+#: The warning week, measured from the switch's flip time in its audit record (ruling Q5).
+ACTOR_WEEK = timedelta(days=7)
+#: The off-state message, DEFER-style (like DEFER_WRITE_OFF below): the rollback limit is named.
+ACTOR_WRITE_OFF = (
+    'waiting_on_actor_writes is OFF (the installation default): no waiting_on_actor is written and a lane '
+    'names its role word as today. An older kit refuses a record that carries waiting_on_actor (unknown '
+    'fields), so enable it only after the rollback target reads the field.'
+)
 #: The bound shared with every other actor-shaped field in the kit (field_limits).
 WAITING_ON_LIMIT = 96
 CHECKPOINT_LIMIT = 128
@@ -100,7 +111,7 @@ REQUIRED_FIELDS = ('schema_version', 'task', 'state')
 #: ``waiting-on-own-job`` only, ``local_fact`` allows any state, and ``defer_reason`` needs ``not_before``.
 #: Older records omit fields they did not use. The schema version stays 1.
 OPTIONAL_FIELDS = ('checkpoint', 'waiting_on', 'expect_by', 'not_before', 'reason', 'about_task', 'job', 'local_fact',
-                   'defer_reason')
+                   'defer_reason', 'waiting_on_actor')
 FIELDS = REQUIRED_FIELDS + OPTIONAL_FIELDS
 
 #: A ``not_before`` may be set at most this far ahead (kittrial-5bb.509): a wake time is
@@ -259,6 +270,87 @@ def _reason_problems(value):
     return []
 
 
+def _waiting_on_actor_problems(payload):
+    value = payload['waiting_on_actor']
+    if not (isinstance(payload.get('state'), str) and payload.get('state') in WAITING_ON_STATES
+            and payload.get('waiting_on') in ACTOR_ROLES):
+        return ['Invalid lane state: waiting_on_actor is refused unless waiting_on is a coordinator or reviewer '
+                'role word in a waiting state; it names the one actor that role resolved to']
+    if not isinstance(value, str) or not ACTOR.fullmatch(value):
+        return ['Invalid lane state: waiting_on_actor must be an actor id']
+    return []
+
+
+def resolve_waiting_on_actor(payload, candidates):
+    """``(actor, None)`` when the role word resolves to exactly one actor.
+
+    ``(None, sentence)`` when it names no single actor (zero or two-plus candidates); the
+    sentence says what to write instead. ``(None, None)`` when the record names no role this
+    rule resolves (an actor id, ``user``, or no waiting state). ``candidates`` maps ``coordinator``
+    and ``reviewer`` to the actor ids the caller found.
+    """
+    if not isinstance(payload, dict) or payload.get('state') not in WAITING_ON_STATES:
+        return None, None
+    role = payload.get('waiting_on')
+    if role not in ACTOR_ROLES:
+        return None, None
+    found = sorted(set(str(who) for who in ((candidates or {}).get(role) or []) if who))
+    if len(found) == 1:
+        return found[0], None
+    if role == 'coordinator':
+        if not found:
+            detail = 'this project has no coordinator'
+        else:
+            detail = 'this project has %d coordinators' % len(found)
+        return None, ("waiting_on 'coordinator' names no single actor (%s); write waiting_on as the actor id "
+                      "you are waiting on, not the role word." % detail)
+    if not found:
+        detail = 'the open review request has no invited reviewer'
+    else:
+        detail = 'the open review request has %d invited reviewers' % len(found)
+    return None, ("waiting_on 'reviewer' names no single actor (%s); write waiting_on as that reviewer's actor "
+                  "id, or ask the coordinator to invite one." % detail)
+
+
+def actor_write_rule(flip_at, now):
+    """``'silent'``, ``'warn'`` or ``'refuse'`` for a record that names no single actor, with the switch on.
+
+    The week runs from ``flip_at``, the switch's flip time from its audit record. Before a known
+    flip nothing is said (ruling Q5, kittrial-5bb.663 r2 cx10). An unreadable flip time (``None``)
+    never refuses: it warns. The comparison is on the elapsed time, so a flip near the end of the
+    calendar does not overflow when a week is added to it.
+    """
+    if flip_at is None or now is None:
+        return 'warn'
+    if now < flip_at:
+        return 'silent'
+    return 'refuse' if now - flip_at >= ACTOR_WEEK else 'warn'
+
+
+def apply_waiting_on_actor(payload, candidates, *, enabled, flip_at=None, now=None):
+    """``(payload, warnings)``: the one entry the checkpoint writers call for ``waiting_on_actor``.
+
+    A request may not carry the field (the writer sets it). With the switch off nothing is added
+    and nothing is warned or refused. With it on, a resolved role gets the field beside its role
+    word; an unresolved one warns inside the week and is refused after it.
+    """
+    if 'waiting_on_actor' in payload:
+        raise ValueError('waiting_on_actor is written by the checkpoint writer; omit it from the request')
+    if not enabled:
+        return payload, []
+    actor, sentence = resolve_waiting_on_actor(payload, candidates)
+    if actor is not None:
+        return dict(payload, waiting_on_actor=actor), []
+    if sentence is None:
+        return payload, []
+    rule = actor_write_rule(flip_at, now)
+    if rule == 'refuse':
+        raise ValueError(sentence)
+    if rule == 'silent':
+        return payload, []
+    return payload, [sentence]
+
+
 def problems(payload, task, checkpoint=None, now=None, began=None):
     """Every problem with one lane-state payload, in order, so one refusal names them all.
 
@@ -334,6 +426,8 @@ def problems(payload, task, checkpoint=None, now=None, began=None):
     elif waiting_on is not None:
         found.append('Invalid lane state: waiting_on is refused when state is %r; it names who is waited on '
                      'and is required only with a waiting state' % (state,))
+    if 'waiting_on_actor' in payload:
+        found.extend(_waiting_on_actor_problems(payload))
     if state == FAULT_STATE:
         if 'reason' not in payload:
             found.append('Invalid lane state: reason is required when state is %r' % state)
@@ -570,16 +664,26 @@ def body(payload, task, checkpoint, now=None):
     return PREFIX + canonical_bytes(record(payload, task, checkpoint, now=now)).decode()
 
 
-def ensure(run, comments, actor, task, payload, checkpoint, now=None, *, defer_writes=False):
+def caller_fields(record_):
+    """A lane-state record without ``waiting_on_actor``: the fields the caller authored (kittrial-5bb.663 r2 cx05)."""
+    return {key: value for key, value in record_.items() if key != 'waiting_on_actor'}
+
+
+def ensure(run, comments, actor, task, payload, checkpoint, now=None, *, defer_writes=False, resolve=None):
     """The lane-state record for this checkpoint, written now if it is not already there.
 
     A retry of a checkpoint request that was already recorded (``save_checkpoint``'s
     reconciled path) must not publish a second lane-state record, and a crash between the
-    two writes leaves none: this completes it. Exact identity is the writing actor, the
-    checkpoint it names and the same fields; a retry that would REVISE the state of an
-    already-published checkpoint is refused, because a record is written only with its own
-    checkpoint and names the newest checkpoint at that moment. ``now`` is the write-time
-    clock for ``not_before`` (kittrial-5bb.509); the writer supplies it.
+    two writes leaves none: this completes it. Identity is the writing actor, the checkpoint
+    it names and the fields the CALLER authored (``waiting_on_actor`` is the writer's and is
+    not compared): an exact retry returns the stored record whatever the current policy would
+    resolve to. A retry that would REVISE the caller's fields of an already-published
+    checkpoint is refused, because a record is written only with its own checkpoint and names
+    the newest checkpoint at that moment.
+
+    ``resolve`` is called only when a record must be written, and returns the payload with its
+    writer-derived field, so the resolution (and its refusal) happens only when it is needed and
+    before the write. ``now`` is the write-time clock for ``not_before`` (kittrial-5bb.509).
     """
     wanted = record(payload, task, checkpoint, now=now)
     for comment in comments or []:
@@ -588,11 +692,14 @@ def ensure(run, comments, actor, task, payload, checkpoint, now=None, *, defer_w
         existing = parse(comment.get('text'))
         if existing is None or existing.get('checkpoint') != checkpoint:
             continue
-        if existing == wanted:
+        if caller_fields(existing) == caller_fields(wanted):
             return {'comment_id': str(comment.get('id')), 'reconciled': True}
         raise ValueError('The checkpoint was already published with a different lane state; a lane-state '
                          'record is written only with its own checkpoint and is never revised on a retry. '
                          'Write the change with a NEW checkpoint instead')
+    if resolve is not None:
+        payload = resolve()
+        wanted = record(payload, task, checkpoint, now=now)
     check_defer_write(wanted, defer_writes)
     result = json.loads(run(['comments', 'add', task, body(payload, task, checkpoint), '--json']))
     return {'comment_id': str(result['id']), 'reconciled': False}

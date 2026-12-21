@@ -49,6 +49,7 @@ EXPECTED_KWONLY = (
     ('standards_context', None),
     ('rows', None),
     ('attention_service', False),
+    ('attention_bound', None),
     ('own_actors', None),
     ('nudges', None),
     ('full', False),
@@ -60,6 +61,8 @@ EXPECTED_KWONLY = (
     ('ci_gate', None),
     ('external_builder', False),
     ('known_names', None),
+    ('wake_status_root', None),
+    ('wake_context', None),
 )
 
 

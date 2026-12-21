@@ -538,6 +538,35 @@ class AgentRevocationTests(AgentHarness):
         self.assertEqual(401, self.request('GET', '/v1/projects/%s/tasks' % project,
                                            token=secret).status)
 
+    def test_kept_agent_credential_of_disabled_owner_cannot_authenticate_or_refresh(self):
+        admin = self.admin_token()
+        user_id = self.create_account(admin, 'alex', 'alex-password-1')
+        self.create_account(admin, 'blair', 'blair-password-1')
+        alex = self.login('alex', 'alex-password-1')[0]
+        _, blair_user = self.login('blair', 'blair-password-1')
+        project = self.create_project(alex, 'Alpha')
+        agent_id, secret, data = self.agent_secret(alex, projects=[project])
+        credential_id = data['credential']['id']
+        principal = self.service.authenticate(secret)
+        self.assertEqual(200, self.request('GET', '/v1/agents/me', token=secret).status)
+        policy = self.request('PATCH', '/v1/admin/agent-credential-policy',
+                              {'profile': 'home', 'reason': 'Keep the synthetic credential'},
+                              token=admin)
+        self.assertEqual(200, policy.status, policy.data)
+        promoted = self.request('PUT', '/v1/projects/%s/members/%s'
+                                % (project, blair_user['id']), {'role': 'owner'}, token=admin)
+        self.assertEqual(200, promoted.status, promoted.data)
+        disabled = self.request('POST', '/v1/accounts/%s/disable' % user_id, {}, token=admin)
+        self.assertEqual(200, disabled.status, disabled.data)
+        self.assertIs(False, self.service.state['credentials'][credential_id]['revoked'])
+        self.assertTrue(self.service.state['agents'][agent_id]['enabled'])
+        self.assertEqual(401, self.request('GET', '/v1/agents/me', token=secret).status)
+        with self.service.store.lock:
+            with self.assertRaises(http_auth.HttpError) as refused:
+                self.service._refresh_authority(principal)
+        self.assertEqual(401, refused.exception.status)
+        self.assertIs(False, self.service.state['credentials'][credential_id]['revoked'])
+
     def test_removing_the_owner_membership_stops_the_agent(self):
         admin = self.admin_token()
         self.create_account(admin, 'alex', 'alex-password-1')
@@ -877,6 +906,9 @@ class ProjectOwnerAgentTests(AgentHarness):
     #: (kittrial-5bb.650.4); none carries a path, credential secret or wider registry.
     SAFE_FIELDS = {'id', 'name', 'owner', 'owner_display_name', 'actor', 'enabled',
                    'model', 'model_first_seen_at', 'last_seen_at', 'coordinator', 'release', 'credentials'}
+    #: kittrial-5bb.637 adds strictly 5 liveness/version wake fields on GET project agent reads
+    #: (withholding owner-private knobs such as on_work, max_wakes_per_hour, poll_seconds, watching).
+    WAKE_FIELDS = {'wake_state', 'wake_reason', 'not_awake_since', 'last_wake_at', 'bridge_version'}
 
     def setUp(self):
         super().setUp()
@@ -901,8 +933,9 @@ class ProjectOwnerAgentTests(AgentHarness):
                                    {'title': title}, token=self.alex)
             self.assertEqual(201, created.status, created.data)
 
-    def assert_safe_view(self, agent):
-        self.assertEqual(self.SAFE_FIELDS, set(agent))
+    def assert_safe_view(self, agent, *, with_wake=False):
+        expected = self.SAFE_FIELDS | self.WAKE_FIELDS if with_wake else self.SAFE_FIELDS
+        self.assertEqual(expected, set(agent))
         for row in agent['credentials']:
             self.assertEqual({'id', 'expires_at', 'working', 'revoked', 'expires_soon'}, set(row))
         self.assertNotIn('working_directory', agent)
@@ -915,7 +948,7 @@ class ProjectOwnerAgentTests(AgentHarness):
         self.assertEqual(self.alpha, listed.data['project'])
         self.assertEqual(1, listed.data['total'])
         item = listed.data['items'][0]
-        self.assert_safe_view(item)
+        self.assert_safe_view(item, with_wake=True)
         self.assertEqual(self.agent_id, item['id'])
         self.assertEqual('Kestrel', item['name'])
         self.assertEqual(self.alex_user['id'], item['owner'])
@@ -929,7 +962,7 @@ class ProjectOwnerAgentTests(AgentHarness):
         single = self.request('GET', '/v1/projects/%s/agents/%s'
                               % (self.alpha, self.agent_id), token=self.alex)
         self.assertEqual(200, single.status, single.data)
-        self.assert_safe_view(single.data['agent'])
+        self.assert_safe_view(single.data['agent'], with_wake=True)
         self.assertNotIn('/home/priya', single.body.decode('utf-8'))
         self.assertNotIn('working_directory', single.body.decode('utf-8'))
         # A superuser holds the same project administration boundary.

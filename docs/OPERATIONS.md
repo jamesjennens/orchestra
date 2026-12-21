@@ -2077,6 +2077,17 @@ them is therefore staged in two steps, and this kit is step one.
   from main. `hold`/`release-hold` also read the project's actor-to-principal map whatever
   the coordinator rules say, so "never the author's or assignee's party" holds by default;
   an unreadable registry compares names and the answer says parties could not be compared.
+* **`waiting_on_actor_writes` (kittrial-5bb.663).** `deployment.private.json` gains one boolean,
+  `waiting_on_actor_writes`. Absent or `false` means **OFF**: no `waiting_on_actor` is written and
+  nothing is warned or refused. `admin waiting-actor-writes status|on|off --actor NAME` (an actor on the
+  operator allowlist) flips it. Each flip appends to `waiting-actor-writes.audit.json` and the audit is
+  written before the switch, so an interrupted flip is completed by a retry under the deployment lock.
+  The warning week starts at the **last ON flip** in that audit: before the flip nothing is warned; from
+  the flip until seven days later a role word that names zero or two actors warns; after that it is
+  refused. A damaged or disagreeing audit gives no flip time, so nothing is refused, and `status` and the
+  writer say why. Rollback: an older kit refuses a record that carries the field. **After OFF, wait one
+  minute before any rollback**: an OFF acknowledgement is not yet a rollback boundary, and field-bearing
+  records already written still need a reader that accepts them.
 * **The coordinator turns it on** once the rollback target is a kit that reads the
   new shapes:
 
