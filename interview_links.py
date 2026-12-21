@@ -2145,9 +2145,13 @@ def guest_messages(lines, link_id):
 def summary_to_confirm(lines, record):
     """The summary the guest of ``record`` may confirm: the newest of this session (``session_lines``).
     A re-issued link's session takes only a summary written after its own guest's first line, so the
-    guest never confirms a summary of an earlier session's answers (design G14, S2's rule)."""
+    guest never confirms a summary of an earlier session's answers (design G14, S2's rule). A link
+    follows an earlier session when it names the link it replaces (``reissued_from``) or when another
+    link's guest has written in the interview: a re-issue with no ``link_id`` after a revoke files a
+    link with ``reissued_from`` None (kittrial-5bb.673 r2)."""
     mine = session_lines(lines, record['id'])
-    if record['reissued_from'] is not None:
+    if record['reissued_from'] is not None or any(
+            line['kind'] in interview_store.GUEST_KINDS and line.get('link_id') != record['id'] for line in lines):
         first = next((number for number, line in enumerate(mine) if line.get('link_id') == record['id']), None)
         mine = [] if first is None else mine[first:]
     return interview_store.latest_summary(mine)
