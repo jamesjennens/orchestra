@@ -106,10 +106,12 @@ function messageText(line) {
 // accept notice is shown verbatim, the confirmed summary beside the items, and each item's whole text,
 // never clipped. Text goes through h() as text, never as markup.
 function itemsPart(ctx, pid, iid, data, mayDecide, done) {
-  // kittrial-5bb.673 r2 (agy F4): a recovery fault is shown to every reader, unless the inviter's
-  // notices above carry it already.
+  // kittrial-5bb.673 r2 (agy F4): a recovery fault is shown to every reader. When the inviter's
+  // notices above carry it already, nothing more is shown here: no second alert, and no 'being
+  // prepared' line that would contradict it (r3, agy addendum a2).
   const fault = data.recovery_fault;
-  if (fault && !(data.notices || []).some((item) => item.kind === 'recovery_fault')) {
+  if (fault) {
+    if ((data.notices || []).some((item) => item.kind === 'recovery_fault')) return null;
     return h('p', { role: 'alert' }, fault.message);
   }
   if (data.preparing) return h('p', { role: 'status' }, data.preparing_message);

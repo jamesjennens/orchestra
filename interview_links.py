@@ -2158,10 +2158,12 @@ SESSION_KINDS = ('ack', 'summary')
 
 def guest_messages(lines, link_id):
     """``session_lines`` as the guest may see them: no note, no summary's draft items, and no ack or
-    summary of another session (design G14; r3, Codex R2-05). The transcript is made of these."""
+    summary that names another session (design G14; r3, Codex R2-05). The transcript is made of these.
+    An ack or summary that names no session (written before r3) follows S1's ``session_lines`` cut, as
+    it did before r3; it is never offered to confirm or correct (``summary_to_confirm``)."""
     return [{field: value for field, value in line.items() if field not in GUEST_HIDDEN_FIELDS}
             for line in session_lines(lines, link_id) if line['kind'] not in GUEST_HIDDEN_KINDS
-            and (line['kind'] not in SESSION_KINDS or line.get('session_link') == link_id)]
+            and (line['kind'] not in SESSION_KINDS or line.get('session_link', link_id) == link_id)]
 
 
 def summary_to_confirm(lines, record):
