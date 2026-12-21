@@ -616,40 +616,99 @@ def owed_by_move(named, actor):
 OWED_WAIT_PAGE_MAX = 3
 
 
+def _is_nonneg_int_or_null(value):
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+
+
+def _check_wait_records(where, read, problems):
+    if where not in read:
+        return
+    value = read[where]
+    if not isinstance(value, list):
+        problems.append('%s must be a list of records naming a task' % where)
+        return
+    for record in value:
+        if not isinstance(record, dict) or not isinstance(record.get('task'), str) or not record.get('task'):
+            problems.append('%s must be a list of records naming a task' % where)
+            continue
+        for key in ('started_at', 'expect_by', 'waiting_on', 'waiting_on_actor', 'episode_id'):
+            field = record.get(key)
+            if field is not None and not isinstance(field, str):
+                problems.append('%s record %r: %s must be a string or null' % (where, record.get('task'), key))
+        age = record.get('age_seconds')
+        if age is not None and (isinstance(age, bool) or not isinstance(age, int)):
+            problems.append('%s record %r: age_seconds must be an integer or null' % (where, record.get('task')))
+
+
+def owed_wait_page_problems(read):
+    """kittrial-5bb.664 r5 (R4-1, R4-2): type-check one raw waiting page BEFORE iterating or advancing."""
+    if not isinstance(read, dict):
+        return ['the waiting read must be an object']
+    problems = []
+    for key in ('items', 'stale'):
+        _check_wait_records(key, read, problems)
+    for key in ('unreadable', 'unreadable_tasks'):
+        if key in read:
+            value = read[key]
+            if not isinstance(value, list) or any(not isinstance(entry, dict) for entry in value):
+                problems.append('%s must be a list of objects' % key)
+    for key in ('total', 'stale_count', 'aged_out_count', 'next_offset', 'stale_next_offset'):
+        if not _is_nonneg_int_or_null(read.get(key)):
+            problems.append('%s must be a non-negative integer or null' % key)
+    if 'count_drift' in read and not isinstance(read['count_drift'], bool):
+        problems.append('count_drift must be a boolean')
+    return problems
+
+
 def owed_wait_pages(read_page, page=100, max_pages=OWED_WAIT_PAGE_MAX):
-    """kittrial-5bb.664 r4 (Codex R3-6): every page of both age groups of the ``waiting --on-me`` read.
+    """kittrial-5bb.664 r4/r5 (Codex R3-6, R4-1..R4-3): every page of both age groups of ``waiting --on-me``.
 
     ``waits.read`` lists unknown-start waits first (waits.py ``compute_waits`` order) and cuts each
     age group at ``--limit``; one page can therefore hold a hundred undated waits ahead of one dated
     16-day wait. Owed reads on with ``--offset`` / ``--stale-offset`` until both groups are exhausted
     or ``max_pages`` pages were read, and returns ONE read-shaped dict whose uncovered pages still
-    show in ``next_offset`` / ``stale_next_offset`` / the counts, so ``merge_owed_project`` reports
-    the project as truncated honestly. ``read_page(args)`` runs one read and may raise.
+    show in ``next_offset`` / ``stale_next_offset`` / the counts (and ``count_drift`` when a later
+    page's ``total`` or ``stale_count`` differs from page 1's), so ``merge_owed_project`` reports
+    the project as truncated honestly. Every raw page is type-checked before iterating or advancing;
+    a malformed page stops paging immediately and is returned verbatim so ``merge_owed_project``
+    stages ``unexpected_shape``. ``read_page(args)`` runs one read and may raise.
     """
     merged = None
+    first_total = None
+    first_stale_count = None
     offset = 0
     stale_offset = 0
     for _ in range(max_pages):
         args = ['--on-me', '--limit', str(page), '--offset', str(offset), '--stale-offset', str(stale_offset)]
         read = read_page(args)
-        if not isinstance(read, dict):
+        if owed_wait_page_problems(read):
             return read
+        next_offset = read.get('next_offset')
+        stale_next = read.get('stale_next_offset')
         if merged is None:
             # The counts (total, stale_count, aged_out_count) and the notes are whole-read values:
-            # the first page's are kept.
+            # page 1's counts anchor drift detection; next_offset/stale_next_offset track the last page.
+            first_total = read.get('total') or 0
+            first_stale_count = read.get('stale_count') or 0
             merged = dict(read, items=list(read.get('items') or []), stale=list(read.get('stale') or []))
         else:
             merged['items'].extend(read.get('items') or [])
             merged['stale'].extend(read.get('stale') or [])
-        next_offset = read.get('next_offset')
-        stale_next = read.get('stale_next_offset')
+            if (read.get('total') or 0) != first_total or (read.get('stale_count') or 0) != first_stale_count:
+                merged['count_drift'] = True
+            if (read.get('aged_out_count') or 0) > (merged.get('aged_out_count') or 0):
+                merged['aged_out_count'] = read.get('aged_out_count')
+            for key in ('unreadable', 'unreadable_tasks'):
+                if read.get(key):
+                    merged[key] = list(merged.get(key) or []) + list(read[key])
+            merged['next_offset'] = next_offset
+            merged['stale_next_offset'] = stale_next
         if next_offset is None and stale_next is None:
-            merged['next_offset'] = None
-            merged['stale_next_offset'] = None
             return merged
         # An exhausted group is asked for a page past its end (empty), never the same page twice.
-        offset = next_offset if isinstance(next_offset, int) else (merged.get('total') or 0)
-        stale_offset = stale_next if isinstance(stale_next, int) else (merged.get('stale_count') or 0)
+        offset = next_offset if next_offset is not None else max(merged.get('total') or 0, read.get('total') or 0, offset)
+        stale_offset = (stale_next if stale_next is not None
+                        else max(merged.get('stale_count') or 0, read.get('stale_count') or 0, stale_offset))
     return merged
 
 
@@ -681,54 +740,36 @@ def owed_lane_by_task(open_waits):
 
 
 def owed_shape_problems(wread, named):
-    """kittrial-5bb.664 r4 (Codex R3-1): every field the merge consumes, checked before it is consumed."""
-    problems = []
-
-    def integer_or_null(where, value):
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-            problems.append('%s must be an integer or null' % where)
-
-    def rows(where, value):
-        if not isinstance(value, list) or any(not isinstance(item, dict) or not item.get('task') for item in value):
-            problems.append('%s must be a list of records naming a task' % where)
-
-    if not isinstance(wread, dict):
-        return ['the waiting read must be an object']
-    rows('items', wread.get('items') or [])
-    rows('stale', wread.get('stale') or [])
-    for key in ('unreadable', 'unreadable_tasks'):
-        if not isinstance(wread.get(key) or [], list):
-            problems.append('%s must be a list' % key)
-    for key in ('total', 'stale_count', 'aged_out_count', 'next_offset', 'stale_next_offset'):
-        integer_or_null(key, wread.get(key))
-    if isinstance(wread, dict):
-        # The fields the merge emits verbatim are typed before they are consumed.
-        for where, record in ([(key, item) for key in ('items', 'stale') for item in (wread.get(key) or [])]):
-            if not isinstance(record, dict):
-                continue
-            for key in ('started_at', 'expect_by', 'waiting_on', 'waiting_on_actor', 'episode_id'):
-                value = record.get(key)
-                if value is not None and not isinstance(value, str):
-                    problems.append('%s record %r: %s must be a string or null' % (where, record.get('task'), key))
-            age = record.get('age_seconds')
-            if age is not None and (isinstance(age, bool) or not isinstance(age, int)):
-                problems.append('%s record %r: age_seconds must be an integer or null' % (where, record.get('task')))
+    """kittrial-5bb.664 r4/r5 (Codex R3-1, R4-1, R4-2): every field the merge consumes, checked before use."""
+    problems = owed_wait_page_problems(wread)
     if not isinstance(named, dict):
         problems.append('the named read must be an object')
-    else:
-        rows('items', named.get('items') or [])
-        for item in named.get('items') or []:
-            for key in ('owed_by', 'waiting_on', 'source', 'since', 'due_at'):
-                value = item.get(key)
-                if value is not None and not isinstance(value, str):
-                    problems.append('named record %r: %s must be a string or null' % (item.get('task'), key))
-        for key in ('unreadable', 'unreadable_tasks'):
-            if not isinstance(named.get(key) or [], list):
-                problems.append('named %s must be a list' % key)
-        if not isinstance(named.get('named_due') or {}, dict):
-            problems.append('named_due must be an object')
-        if not isinstance(named.get('lane_by_task') or {}, dict):
-            problems.append('lane_by_task must be an object')
+        return problems
+    if 'items' in named:
+        named_items = named['items']
+        if not isinstance(named_items, list):
+            problems.append('named items must be a list of records naming a task')
+        else:
+            for item in named_items:
+                if not isinstance(item, dict) or not isinstance(item.get('task'), str) or not item.get('task'):
+                    problems.append('named items must be a list of records naming a task')
+                    continue
+                for key in ('owed_by', 'waiting_on', 'source', 'since', 'due_at'):
+                    value = item.get(key)
+                    if value is not None and not isinstance(value, str):
+                        problems.append('named record %r: %s must be a string or null' % (item.get('task'), key))
+    for key in ('unreadable', 'unreadable_tasks'):
+        if key in named:
+            value = named[key]
+            if not isinstance(value, list) or any(not isinstance(entry, dict) for entry in value):
+                problems.append('named %s must be a list of objects' % key)
+    for key in ('named_due', 'lane_by_task'):
+        if key in named:
+            value = named[key]
+            if not isinstance(value, dict):
+                problems.append('%s must be an object' % key)
+            elif any(not isinstance(k, str) or (v is not None and not isinstance(v, str)) for k, v in value.items()):
+                problems.append('%s entries must map task strings to strings or null' % key)
     return problems
 
 
@@ -740,13 +781,13 @@ def merge_owed_project(pid, now, wread, named, *, actor=None):
       ``waiting_on_actor`` > ``wait`` > ``named_move``), oldest applicable start, earliest parseable
       due (Q4), covering multiple wait episodes and overlap between separate HTTP reads.
     - Includes stale waits (> ``STALE_DAYS``) and sets ``truncated`` honestly whenever fresh pages,
-      stale pages, or ``aged_out_count`` are uncovered (F6).
+      stale pages, ``aged_out_count``, or cross-page ``count_drift`` are uncovered (F6, R4-3).
     - Computes ``overdue`` from the effective ``due_at``, keeping unknown-start handling (F7).
     - Emits ``owed_by='waiting_on_actor'`` when the lane's ``waiting_on_actor`` names the caller (F8).
     - Collects both hard-unreadable tasks and scoped tolerant-recovery advisories as ``{task, reason}``
       (no titles or note text) so callers surface them in ``unavailable`` (F2).
-    - kittrial-5bb.664 r4 (R3-1): a malformed field in either half raises ValueError before anything
-      is consumed; the caller stages the project as a failure.
+    - kittrial-5bb.664 r4/r5 (R3-1, R4-1, R4-2): a malformed field in either half raises ValueError
+      before anything is consumed; the caller stages the project as a failure.
     - kittrial-5bb.664 r4 (Q1, owed-only): the task's lane actor (``named['lane_by_task']``) decides
       for every wait the ``--on-me`` read returned on that task.
     """
@@ -766,6 +807,7 @@ def merge_owed_project(pid, now, wread, named, *, actor=None):
         or (wread.get('stale_count') or 0) > len(stale_items)
         or wread.get('stale_next_offset') is not None
         or (wread.get('aged_out_count') or 0) > 0
+        or bool(wread.get('count_drift'))
     )
 
     named_due = dict(named.get('named_due') or {})
