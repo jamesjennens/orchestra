@@ -12199,12 +12199,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                         if kind == 'question':
                             line = interview_store.post_question(folder, iid, payload.get('text'), key, actor)
                         elif kind == 'ack':
-                            line = interview_store.post_ack(folder, iid, payload.get('text'), key, actor)
+                            line = interview_store.post_ack(
+                                folder, iid, payload.get('text'), key, actor,
+                                session_link=interview_links.live_link(self.service, pid, iid))
                         elif kind == 'note':
                             line = interview_store.post_note(folder, iid, payload.get('points'), key, actor)
                         else:
-                            line = interview_store.post_summary(folder, iid, payload.get('text'),
-                                                                payload.get('drafts', []), key, actor)
+                            line = interview_store.post_summary(
+                                folder, iid, payload.get('text'), payload.get('drafts', []), key, actor,
+                                session_link=interview_links.live_link(self.service, pid, iid))
                     except interview_store.Refusal as error:
                         raise interview_links._refused(error) from None
             result = {'line': line}
@@ -12289,7 +12292,9 @@ class ApiHandler(BaseHTTPRequestHandler):
     def interviews_item(self, ctx):
         _folder, _interview, lines, _matching = self._interview_items_reader(ctx)
         if interview_store.completion_marker(lines) is None:
-            raise HttpError(409, 'preparing', interview_store.PREPARING_MESSAGE)
+            # Design 2.5 step 6 and I12: no item is served before the marker, so none exists to a
+            # reader; the decisions keep 409 ``preparing`` (r3, Codex R2-03).
+            raise HttpError(404, 'not_found', 'No such item in this interview.')
         try:
             return 200, interview_store.current_item(lines, int(ctx.params['seq']))
         except rooms.Refusal as refusal:
@@ -12306,7 +12311,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise invalid('format must be markdown or jsonl')
         _folder, interview, lines, _matching = self._interview_items_reader(ctx)
         text = (interview_store.export_markdown(interview, lines) if wanted == 'markdown'
-                else interview_store.export_jsonl([interview_links.member_line(line) for line in lines]))
+                else interview_store.export_jsonl([interview_links.member_line(line)
+                                                   for line in interview_links.batch_lines(lines, lines)]))
         return 200, {'interview_id': interview['id'], 'format': wanted, 'text': text}
 
     def _interview_decider(self, ctx):

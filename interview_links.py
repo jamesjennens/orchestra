@@ -535,6 +535,13 @@ def check_post_target(service, project_id, interview):
         raise conflict(NO_LIVE_LINK)
 
 
+def live_link(service, project_id, interview_id):
+    """(``store.lock`` held.) The id of the interview's live link (pending or bound), or None. A
+    member's ack and summary are written in its session (``session_link``; r3, Codex R2-04)."""
+    return next((record['id'] for record in _of_interview(links(service), project_id, interview_id)
+                 if status(service, record) in ('pending', 'bound')), None)
+
+
 def can_read_interview(service, principal, project_id, interview, links_of_it=()):
     """Q4's ONE reader rule: whether ``principal`` may read the interview ``interview`` describes.
 
@@ -1158,6 +1165,14 @@ def member_line(line):
     return view
 
 
+def batch_lines(shown, lines):
+    """``shown`` (some of ``lines``) without an item line while ``lines`` have no completion marker:
+    no partial batch shows anywhere before the marker (design 2.5 step 6; r3, Codex R2-06)."""
+    if interview_store.completion_marker(lines) is not None:
+        return list(shown)
+    return [line for line in shown if line['kind'] != 'item']
+
+
 def items_view(interview, lines, matching=()):
     """The items part of a member's read (design 2.5 step 6): ``items`` is None until the completion
     marker, ``preparing`` says a guest has confirmed and the items are not all written yet, and
@@ -1229,7 +1244,7 @@ def _read_answer(service, principal, project_id, folder, interview_id, since, li
                  and interview_id in _restarted_interviews(folder))
     answer = {
         'interview': interview_view(service, interview, records, moment),
-        'lines': [member_line(line) for line in lines[since:since + limit]],
+        'lines': [member_line(line) for line in batch_lines(lines[since:since + limit], lines)],
         'open_question': interview_store.open_question(lines),
         'last_sequence': interview['last_sequence'],
         'enabled': enabled is True,
@@ -1323,15 +1338,17 @@ def reissue(service, principal, project_id, folder, interview_id, payload, *, en
         if usable is not None:
             usable(project_id)
         interview = _meta(folder, interview_id)
+        records = links(service)
+        siblings = _of_interview(records, project_id, interview_id)
+        # A finished link answers first: a normal confirm closes the folder too, and its inviter is
+        # told the interview is finished, not that someone else used its link (r3, Codex R2-01).
+        if any(status(service, other) == 'finished' for other in siblings):
+            raise conflict(FINISHED_LINK)
         if interview['state'] != 'open':
             raise conflict(CLOSED % interview['label'])
-        records = links(service)
         old = None
         if payload.get('link_id') is not None:
             old = _find_link(service, project_id, interview_id, payload['link_id'])[1]
-        siblings = _of_interview(records, project_id, interview_id)
-        if any(status(service, other) == 'finished' for other in siblings):
-            raise conflict(FINISHED_LINK)
         for other in siblings:
             if other is not old and status(service, other) in ('pending', 'bound'):
                 raise conflict(HAS_A_LINK)
@@ -2133,28 +2150,30 @@ def session_lines(lines, link_id):
 #: What of an interviewer line the guest sees: a note never (design 2.3), and a summary as its
 #: text only, never its draft items (I4).
 GUEST_HIDDEN_KINDS = ('note',) + interview_store.ITEM_LINE_KINDS
-GUEST_HIDDEN_FIELDS = ('drafts', 'drafts_digest')
+GUEST_HIDDEN_FIELDS = ('drafts', 'drafts_digest', 'session_link')
+#: The member lines that belong to one guest's session: written while that link was live
+#: (``session_link``). Another session's, or one that names none, is never shown to this guest.
+SESSION_KINDS = ('ack', 'summary')
 
 
 def guest_messages(lines, link_id):
-    """``session_lines`` as the guest may see them: no note, and no summary's draft items."""
+    """``session_lines`` as the guest may see them: no note, no summary's draft items, and no ack or
+    summary of another session (design G14; r3, Codex R2-05). The transcript is made of these."""
     return [{field: value for field, value in line.items() if field not in GUEST_HIDDEN_FIELDS}
-            for line in session_lines(lines, link_id) if line['kind'] not in GUEST_HIDDEN_KINDS]
+            for line in session_lines(lines, link_id) if line['kind'] not in GUEST_HIDDEN_KINDS
+            and (line['kind'] not in SESSION_KINDS or line.get('session_link') == link_id)]
 
 
 def summary_to_confirm(lines, record):
-    """The summary the guest of ``record`` may confirm: the newest of this session (``session_lines``).
-    A re-issued link's session takes only a summary written after its own guest's first line, so the
-    guest never confirms a summary of an earlier session's answers (design G14, S2's rule). A link
-    follows an earlier session when it names the link it replaces (``reissued_from``) or when another
-    link's guest has written in the interview: a re-issue with no ``link_id`` after a revoke files a
-    link with ``reissued_from`` None (kittrial-5bb.673 r2)."""
-    mine = session_lines(lines, record['id'])
-    if record['reissued_from'] is not None or any(
-            line['kind'] in interview_store.GUEST_KINDS and line.get('link_id') != record['id'] for line in lines):
-        first = next((number for number, line in enumerate(mine) if line.get('link_id') == record['id']), None)
-        mine = [] if first is None else mine[first:]
-    return interview_store.latest_summary(mine)
+    """The summary the guest of ``record`` may see, confirm and correct (``me``, confirm, correct): the
+    newest summary written in THIS link's session, the one its line names (``session_link``, set when
+    a member writes it while the link is live; r3, Codex R2-04). The rule does not depend on how the
+    link was filed or on whose answers came before: a summary written for this guest before their
+    first answer is theirs, and no earlier session's is (design G14). A summary line that names no
+    session (written before r3) belongs to no guest: it is never shown or confirmed, and the member
+    writes a new one."""
+    return interview_store.latest_summary([line for line in lines if line['kind'] == 'summary'
+                                           and line.get('session_link') == record['id']])
 
 
 def _me(record, interview, lines):

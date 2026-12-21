@@ -84,6 +84,9 @@ GUEST_LINE_FIELDS = LINE_FIELDS | {'link_id'}
 NOTE_LINE_FIELDS = (LINE_FIELDS - {'text'}) | {'points'}
 #: A summary carries its revision number, its draft items and their digest (design 2.5).
 SUMMARY_LINE_FIELDS = LINE_FIELDS | {'revision', 'drafts', 'drafts_digest'}
+#: A member's ack and summary name the guest session they were written in: the link that was live
+#: (r3). A line written before r3 has no such field and belongs to no guest's session.
+SESSION_FIELD = frozenset({'session_link'})
 DRAFT_FIELDS = {'kind', 'title', 'text', 'point'}
 #: An item names its interview, the summary it came from and its place among the drafts.
 ITEM_LINE_FIELDS = {'schema_version', 'sequence', 'operation_id', 'kind', 'stable_id', 'item_kind',
@@ -322,12 +325,14 @@ def _validate_line(line, expected=None, interview_id=None):
     if not isinstance(line, dict):
         raise ValueError('Invalid interview line')
     kind = line.get('kind')
-    if kind in ('question', 'ack'):
+    if kind == 'question':
         required = LINE_FIELDS
+    elif kind == 'ack':
+        required = LINE_FIELDS | SESSION_FIELD.intersection(line)
     elif kind == 'note':
         required = NOTE_LINE_FIELDS
     elif kind == 'summary':
-        required = SUMMARY_LINE_FIELDS
+        required = SUMMARY_LINE_FIELDS | SESSION_FIELD.intersection(line)
     elif kind in GUEST_KINDS:
         required = GUEST_LINE_FIELDS
     elif kind == 'item':
@@ -357,6 +362,9 @@ def _validate_line(line, expected=None, interview_id=None):
     if not isinstance(line['operation_id'], str) or not OPERATION_ID.fullmatch(line['operation_id']):
         raise ValueError('Invalid interview line operation id')
     _timestamp(line['created_at'], 'interview line time')
+    if 'session_link' in line and not (isinstance(line['session_link'], str)
+                                       and LINK_ID.fullmatch(line['session_link'])):
+        raise ValueError('Invalid interview line session')
     if kind == 'items-complete':
         if type(line['summary_sequence']) is not int or line['summary_sequence'] < 1:
             raise ValueError('Invalid interview completion marker')
@@ -1033,9 +1041,9 @@ def _since(lines, kind, sequence):
     return any(line['kind'] == kind and line['sequence'] > sequence for line in lines)
 
 
-def post_ack(project, interview_id, text, operation_id, author, limits_values=None):
+def post_ack(project, interview_id, text, operation_id, author, limits_values=None, *, session_link=None):
     """A short line with no question after a guest's answer: at most one per answer, never after a
-    newer question (design 2.2)."""
+    newer question (design 2.2). ``session_link`` is the link live when it is written (r3)."""
     operation_id = check_client_operation_id(operation_id)
     text = check_text(text, ACK_MAX, 'An acknowledgement')
     author = _check_member_author(author)
@@ -1049,7 +1057,7 @@ def post_ack(project, interview_id, text, operation_id, author, limits_values=No
         raise Refusal(409, 'after_question', 'A question was asked since the last answer: nothing to acknowledge.')
     if _since(lines, 'ack', answered):
         raise Refusal(409, 'ack_limit', 'The last answer is acknowledged already: one acknowledgement per answer.')
-    line = _next_line(lines, operation_id, 'ack', author, text=text)
+    line = _next_line(lines, operation_id, 'ack', author, text=text, **_session(session_link))
     _append(project, interview_id, line, _limits(limits_values))
     return dict(line, replayed=False)
 
@@ -1103,9 +1111,11 @@ def check_drafts(drafts, points):
     return cleaned
 
 
-def post_summary(project, interview_id, text, drafts, operation_id, author, limits_values=None):
+def post_summary(project, interview_id, text, drafts, operation_id, author, limits_values=None, *,
+                 session_link=None):
     """The end summary with its draft items (design 2.5): at most ``SUMMARIES_MAX`` (the first and
-    three revisions). A summary that fails any check is refused whole."""
+    three revisions). A summary that fails any check is refused whole. ``session_link`` is the link
+    live when it is written: that link's guest alone sees, confirms and corrects it (r3)."""
     operation_id = check_client_operation_id(operation_id)
     text = check_text(text, SUMMARY_MAX, 'A summary')
     author = _check_member_author(author)
@@ -1120,9 +1130,14 @@ def post_summary(project, interview_id, text, drafts, operation_id, author, limi
         raise Refusal(409, 'summary_limit', 'An interview has at most %d summaries: the first and %d revisions.'
                       % (SUMMARIES_MAX, SUMMARIES_MAX - 1))
     line = _next_line(lines, operation_id, 'summary', author, text=text, revision=made + 1, drafts=drafts,
-                      drafts_digest=drafts_digest(drafts))
+                      drafts_digest=drafts_digest(drafts), **_session(session_link))
     _append(project, interview_id, line, _limits(limits_values))
     return dict(line, replayed=False)
+
+
+def _session(session_link):
+    """The ``session_link`` field of a member's ack or summary, or nothing when none is named."""
+    return {} if session_link is None else {'session_link': check_link_id(session_link)}
 
 
 def post_question(project, interview_id, text, operation_id, author, limits_values=None):
