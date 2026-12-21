@@ -188,6 +188,79 @@ if (scenario === 'member-items') {
   process.exit(0);
 }
 
+if (scenario === 'member-lines') {
+  // kittrial-5bb.673 r2 (agy F2): a confirmed interview's read, with every kind of stored line the
+  // member read returns. The service's item lines and the completion marker (no author) are not
+  // messages; the note is shown by its points.
+  const { detail } = await import(new URL('./views/interviews.js', appFile));
+  const cora = { id: 'usr_00000000000000c0', name: 'Cora Lee', role: 'coordinator' };
+  const guest = { id: 'guest:' + link, name: 'Morning desk', role: 'guest' };
+  const service = { id: 'service', name: 'Orchestra service', role: 'service' };
+  const at = '2026-12-21T10:00:00Z';
+  const base = (sequence, kind, fields) => ({ schema_version: 1, sequence, operation_id: 'op-' + sequence, kind,
+    created_at: at, ...fields });
+  const lines = [
+    base(1, 'question', { author: cora, text: 'What changes in the hand-over?' }),
+    base(2, 'answer', { author: guest, link_id: link, text: 'The list moves.', trust: 'unreviewed' }),
+    base(3, 'ack', { author: cora, text: 'Thanks.' }),
+    base(4, 'note', { author: cora, points: { 'Morning hand-over': { status: 'covered', note: 'One list.' } },
+      trust: 'unreviewed' }),
+    base(5, 'summary', { author: cora, text: 'You want one list.', revision: 1,
+      drafts: [{ kind: 'requirement', title: 'Hand-over list', text: 'Keep one list.', point: 'Morning hand-over' }],
+      drafts_digest: 'c'.repeat(64), trust: 'unreviewed' }),
+    base(6, 'correction', { author: guest, link_id: link, text: 'Two lists, really.', trust: 'unreviewed' }),
+    base(7, 'summary', { author: cora, text: 'You want two lists.', revision: 2,
+      drafts: [{ kind: 'requirement', title: 'Hand-over list', text: 'Keep two lists.', point: 'Morning hand-over' }],
+      drafts_digest: 'd'.repeat(64), trust: 'unreviewed' }),
+    base(8, 'item', { author: service, stable_id: 'iv-000000000002#7:0', item_kind: 'requirement',
+      title: 'Hand-over list', text: 'Keep two lists.', point: 'Morning hand-over', source_summary_sequence: 7,
+      evidence: 'interview:iv-000000000002#7', provenance: 'answered by guest Morning desk, invited by Cora' }),
+    base(9, 'items-complete', { summary_sequence: 7, drafts_digest: 'd'.repeat(64) }),
+  ];
+  const source = { enabled: true, may_invite: true, lines, last_sequence: 9, preparing: false,
+    preparing_message: null, recovery_fault: null,
+    notice: "Drafted by an automated assistant from a guest's answers. Read the whole text before accepting: it becomes a project record that agents act on.",
+    confirmed_summary: { sequence: 7, revision: 2, text: 'You want two lists.', created_at: at, trust: 'unreviewed' },
+    items: [{ sequence: 8, item_kind: 'requirement', title: 'Hand-over list', text: 'Keep two lists.', state: 'proposed',
+      provenance: 'answered by guest Morning desk, invited by Cora' }],
+    interview: { state: 'closed', label: 'Morning desk', intro: 'Hand over',
+      links: [{ id: link, state: 'finished', inviter: 'usr_inviter', binding_confirmed_at: at }] } };
+  const ctx = { me: { id: 'usr_inviter' }, projects: [{ id: 'north' }], href: (value) => '#' + value,
+    api: { interview: async () => source, interviewAction: async () => ({}) } };
+  const memberPage = await detail(ctx, { pid: 'north', iid: 'iv-000000000002' });
+  const list = memberPage.all((node) => node.tagName === 'OL' && node.getAttribute('aria-label') === 'Interview messages');
+  assert.equal(list.length, 1, memberPage.textContent);
+  const rows = list[0].all((node) => node.tagName === 'LI').map((node) => node.textContent);
+  assert.equal(rows.length, 7, rows.join(' | '));
+  for (const text of ['What changes in the hand-over?', 'The list moves.', 'Thanks.', 'You want one list.',
+    'Two lists, really.', 'You want two lists.']) {
+    assert.ok(rows.some((row) => row.includes(text)), text + ' in ' + rows.join(' | '));
+  }
+  assert.ok(rows.some((row) => row.includes('Morning hand-over: covered') && row.includes('One list.')), rows.join(' | '));
+  assert.ok(rows.every((row) => !row.includes('undefined')), rows.join(' | '));
+  assert.ok(rows.every((row) => !row.includes('Orchestra service')), rows.join(' | '));
+  assert.equal(rows.filter((row) => row.includes('(unreviewed)')).length, 5, rows.join(' | '));
+  assert.equal(memberPage.all((node) => node.getAttribute('data-item') === '8').length, 1);
+  process.exit(0);
+}
+
+if (scenario === 'member-recovery-fault') {
+  // kittrial-5bb.673 r2 (agy F4): a reader who is not the inviter has no notices, and still sees the fault.
+  const { detail } = await import(new URL('./views/interviews.js', appFile));
+  const message = 'Morning desk’s confirmed items could not be prepared: the summary they confirmed is not the one in the interview. Ask an operator to look at it.';
+  const source = { enabled: true, may_invite: true, lines: [], last_sequence: 5, notices: [], preparing: true,
+    preparing_message: 'The confirmed items are being prepared', items: null, notice: null, confirmed_summary: null,
+    recovery_fault: { link_id: link, since: '2026-12-21T10:00:00Z', message },
+    interview: { state: 'open', label: 'Morning desk', intro: 'Hand over',
+      links: [{ id: link, state: 'finished', inviter: 'usr_inviter', binding_confirmed_at: '2026-12-21T09:00:00Z' }] } };
+  const ctx = { me: { id: 'usr_owner' }, projects: [{ id: 'north' }], href: (value) => '#' + value,
+    api: { interview: async () => source, interviewAction: async () => ({}) } };
+  const memberPage = await detail(ctx, { pid: 'north', iid: 'iv-000000000002' });
+  const alerts = memberPage.all((node) => node.getAttribute('role') === 'alert').map((node) => node.textContent);
+  assert.deepEqual(alerts, [message], memberPage.textContent);
+  process.exit(0);
+}
+
 if (scenario === 'unknown') {
   miss = true;
   const root = await boot('#/interview/' + secret);
