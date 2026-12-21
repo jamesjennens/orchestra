@@ -167,6 +167,38 @@ class ReissuedCorrectTests(Helpers, GuestCase):
         self.assertEqual(('correction', two['link']['id']), (body['line']['kind'], body['line']['link_id']))
 
 
+class ReissueWithoutLinkIdSessionTests(Helpers, GuestCase):
+    """Found in r2 (G14, beside agy F1 and F3): a link filed by a re-issue with no ``link_id``, after the
+    earlier link was revoked, has ``reissued_from`` None. Its guest must still confirm or correct only
+    a summary of their own session, never the earlier guest's."""
+
+    def test_after_a_revoke_and_a_reissue_without_link_id_the_earlier_summary_is_not_this_guests(self):
+        made, _answer, _cookie, sequence = self.summarised()
+        self.act('revoke', made)
+        two = self.reissue(made, None, 201)
+        self.assertIsNone(two['link']['reissued_from'])
+        answer, morsel, _ = self.start(two)
+        status, me, _ = self.me(two, morsel.value)
+        self.assertEqual(200, status, me)
+        self.assertIsNone(me['summary'])
+        before = self.everything(made)
+        self.assertRefused(self.write(two, morsel.value, 'confirm', {'summary_sequence': sequence,
+                                                                      'operation_id': 'g-old'},
+                                      csrf=answer['csrf']), 409, 'no_summary')
+        self.assertRefused(self.write(two, morsel.value, 'correct', {'text': 'Not quite.', 'operation_id': 'g-fix'},
+                                      csrf=answer['csrf']), 409, 'no_summary')
+        self.assertEqual(before, self.everything(made))
+        # This session's own summary is confirmed as usual.
+        self.assertEqual(201, self.call('POST', self.posts(made), {'kind': 'question', 'text': 'Anything else?'},
+                                        self.cora, key='web-question-2')[0])
+        self.assertEqual(200, self.write(two, morsel.value, 'answer', {'text': 'No.', 'operation_id': 'g-a2'},
+                                         csrf=answer['csrf'])[0])
+        newer = self.summary(made, key='web-summary-3', text='You want one list, still.')
+        status, body, _ = self.write(two, morsel.value, 'confirm', {'summary_sequence': newer, 'operation_id': 'g-new'},
+                                     csrf=answer['csrf'])
+        self.assertEqual((200, newer), (status, body.get('summary_sequence')), body)
+
+
 class RecoveryFaultTests(Helpers, GuestCase):
     """F4: the fault reaches every reader; a newer summary while completing is a fault."""
 
