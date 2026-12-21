@@ -451,7 +451,7 @@ class ItemsReadTests(ItemsHttp, GuestCase):
         self.assertEqual((True, interview_store.PREPARING_MESSAGE, None),
                          (read['preparing'], read['preparing_message'], read['items']))
         status, answer = self.call('GET', self.path(made, '/items/%d' % self.req), token=self.cora)
-        self.assertEqual((409, 'preparing'), (status, answer['error']['code']))
+        self.assertEqual((404, 'not_found'), (status, answer['error']['code']))
         with self.store.lock:
             folder = self.files_root / 'north'
             interview_store.add_items(folder, made['interview']['id'], self.summary_sequence, PROVENANCE)

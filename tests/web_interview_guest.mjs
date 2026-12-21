@@ -189,9 +189,9 @@ if (scenario === 'member-items') {
 }
 
 if (scenario === 'member-lines') {
-  // kittrial-5bb.673 r2 (agy F2): a confirmed interview's read, with every kind of stored line the
-  // member read returns. The service's item lines and the completion marker (no author) are not
-  // messages; the note is shown by its points.
+  // kittrial-5bb.673 r2 (agy F2): a confirmed interview's read with eight kinds of stored line (no
+  // skip, pause, decision or intent line). The service's item lines and the completion marker (no
+  // author) are not messages; the note is shown by its points.
   const { detail } = await import(new URL('./views/interviews.js', appFile));
   const cora = { id: 'usr_00000000000000c0', name: 'Cora Lee', role: 'coordinator' };
   const guest = { id: 'guest:' + link, name: 'Morning desk', role: 'guest' };
@@ -214,7 +214,7 @@ if (scenario === 'member-lines') {
       drafts_digest: 'd'.repeat(64), trust: 'unreviewed' }),
     base(8, 'item', { author: service, stable_id: 'iv-000000000002#7:0', item_kind: 'requirement',
       title: 'Hand-over list', text: 'Keep two lists.', point: 'Morning hand-over', source_summary_sequence: 7,
-      evidence: 'interview:iv-000000000002#7', provenance: 'answered by guest Morning desk, invited by Cora' }),
+      evidence: 'orchestra:interview/iv-000000000002#7', provenance: 'answered by guest Morning desk, invited by Cora' }),
     base(9, 'items-complete', { summary_sequence: 7, drafts_digest: 'd'.repeat(64) }),
   ];
   const source = { enabled: true, may_invite: true, lines, last_sequence: 9, preparing: false,
