@@ -12291,7 +12291,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if interview_store.completion_marker(lines) is None:
             raise HttpError(409, 'preparing', interview_store.PREPARING_MESSAGE)
         try:
-            return 200, interview_store._current_item(lines, int(ctx.params['seq']))
+            return 200, interview_store.current_item(lines, int(ctx.params['seq']))
         except rooms.Refusal as refusal:
             raise self._rooms_refusal(refusal) from None
 
@@ -12491,7 +12491,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         pending = rooms.pending_accept_intent(lines, sequence)
                         if pending is None:
                             raise rooms.Refusal(409, 'not_accepting', 'That item has no acceptance in progress.')
-                        item = interview_store._current_item(lines, sequence)
+                        item = interview_store.current_item(lines, sequence)
                     if role not in ('owner', 'coordinator', 'superuser'):
                         if not (pending.get('record_kind') == 'proposal'
                                 and pending['author']['id'] == ctx.principal.user_id

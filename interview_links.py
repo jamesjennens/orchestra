@@ -1008,13 +1008,21 @@ def _notices(service, record, enabled, interview=None, lines=(), *, restarted=Fa
     """Notices carry identifiers and a display sentence, for the inviter only. A recovery fault (C6)
     comes first, beside the link's other notices, for as long as it stands; its audit line is once."""
     output = _link_notices(service, record, enabled, interview, lines, restarted=restarted)
-    if record['state'] == 'finished' and record['recovery_fault_at'] is not None:
-        output.insert(0, dict(kind='recovery_fault', link_id=record['id'], project=record['project'],
-                              interview_id=record['interview_id'], since=record['recovery_fault_at'],
-                              message='%s’s confirmed items could not be prepared: the summary they '
-                                      'confirmed is not the one in the interview. Ask an operator to look at '
-                                      'it.' % record['label']))
+    fault = recovery_fault(record)
+    if fault is not None:
+        output.insert(0, dict(fault, kind='recovery_fault', project=record['project'],
+                              interview_id=record['interview_id']))
     return output
+
+
+def recovery_fault(record):
+    """A finished link's standing recovery fault (C6) as every reader of the interview reads it
+    (``read``'s ``recovery_fault``; r2, agy F4), or None. The inviter is also told in the notices."""
+    if record['state'] != 'finished' or record['recovery_fault_at'] is None:
+        return None
+    return {'link_id': record['id'], 'since': record['recovery_fault_at'],
+            'message': '%s’s confirmed items could not be prepared: the summary they confirmed is not '
+                       'the one in the interview. Ask an operator to look at it.' % record['label']}
 
 
 def _link_notices(service, record, enabled, interview=None, lines=(), *, restarted=False):
@@ -1228,6 +1236,7 @@ def _read_answer(service, principal, project_id, folder, interview_id, since, li
         'may_invite': _holds_invite(service, principal, project_id),
         'notices': _notices(service, matching[0], enabled, interview, lines, restarted=restarted)
         if matching and matching[0]['inviter'] == principal.user_id else [],
+        'recovery_fault': next((fault for fault in map(recovery_fault, matching) if fault is not None), None),
         'progress': interview_store.progress(interview, lines),
         'brief_warning': BRIEF_EDITOR_WARNING,
     }
@@ -1291,10 +1300,13 @@ def not_them(service, principal, project_id, folder, interview_id, link_id):
 def reissue(service, principal, project_id, folder, interview_id, payload, *, enabled, usable=None):
     """A new link for an open interview, and the old one revoked with its guest session.
 
-    ``link_id`` names the link to replace: it must belong to this interview, may be pending, bound,
-    expired or revoked already, and may not be finished (409). When another link of the interview
-    is live, or when ``link_id`` is absent and the interview has a live link, 409: a link is replaced,
-    never added beside a live one. The re-issuer becomes the inviter of the new link; its check
+    ``link_id`` names the link to replace: it must belong to this interview, and may be pending, bound,
+    expired or revoked already. While ANY link of the interview is finished, 409 ``FINISHED_LINK``
+    whatever ``link_id`` names or when it is absent (as the posts route refuses): a confirmed interview
+    whose items are not all written yet is still open, and a new link would clear its binding
+    confirmation and show a new guest the confirmed summary (kittrial-5bb.673 r2, agy F1). When another
+    link of the interview is live, or when ``link_id`` is absent and the interview has a live link,
+    409: a link is replaced, never added beside a live one. The re-issuer becomes the inviter of the new link; its check
     code is needed whatever the default says. The old link ends and is saved first (a narrowing,
     kept if that save fails), then the new link is filed (a widening, taken back if that save
     fails): the old link is dead whatever happens, and a new token is handed out only when its
@@ -1317,9 +1329,10 @@ def reissue(service, principal, project_id, folder, interview_id, payload, *, en
         old = None
         if payload.get('link_id') is not None:
             old = _find_link(service, project_id, interview_id, payload['link_id'])[1]
-            if status(service, old) == 'finished':
-                raise conflict(FINISHED_LINK)
-        for other in _of_interview(records, project_id, interview_id):
+        siblings = _of_interview(records, project_id, interview_id)
+        if any(status(service, other) == 'finished' for other in siblings):
+            raise conflict(FINISHED_LINK)
+        for other in siblings:
             if other is not old and status(service, other) in ('pending', 'bound'):
                 raise conflict(HAS_A_LINK)
         label = check_label(interview['label'], service.state)
@@ -1496,6 +1509,7 @@ GUEST_ACTIONS = ('me', 'answer', 'skip', 'pause', 'forget', 'confirm', 'correct'
 #: The line a guest action writes, where it is not the action's own name.
 GUEST_LINE_KIND = {'correct': 'correction'}
 NO_SUMMARY = 'There is no summary to confirm yet.'
+NO_CORRECTION = 'There is no summary to correct yet.'
 
 HTTPS_REQUIRED = ('An interview link needs HTTPS: this request came over plain HTTP, so it is refused and '
                   'the link is untouched.')
@@ -2274,6 +2288,10 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
                 check_record(record)
                 _narrowing(service)
             return 200, {'line': None, 'paused': True, 'replayed': False}, False
+        if action == 'correct' and summary_to_confirm(lines, record) is None:
+            # Only a summary of this session can be corrected, as only one can be confirmed: a
+            # re-issued link's guest never learns or answers an earlier session's summary (G14; r2, F3).
+            raise HttpError(409, 'no_summary', NO_CORRECTION)
         operation = payload.get('operation_id')
         if not any(line['operation_id'] == operation for line in lines):
             if sum(line['kind'] in interview_store.GUEST_KINDS for line in lines) >= limits['writes_per_interview']:
@@ -2396,8 +2414,9 @@ def _complete(service, folder, record):
     """(interview_lock, then store.lock, held.) Write the items of a finished link's confirmed summary,
     close the interview and save ``items_complete_at``: idempotent by stable id, so a second run, or
     one after a crash anywhere in it, writes only what is missing. A summary that is not the one the
-    receipt names (its digest differs, or it is gone) is a recovery fault: ``recovery_fault_at`` is set
-    and audited once, and the inviter is told (``_notices``). Answers 'complete', 'damaged' or
+    receipt names (its digest differs, or it is gone), or a newer summary after it (``add_items``' 409
+    ``summary_changed``), is a recovery fault: ``recovery_fault_at`` is set and audited once, every
+    reader sees it (``recovery_fault``) and the inviter is told (``_notices``). Answers 'complete', 'damaged' or
     'stalled' (the folder could not be written: the next read tries again)."""
     lines = _lines(folder, record)
     sequence = record['confirmed_summary_sequence']
@@ -2405,20 +2424,15 @@ def _complete(service, folder, record):
     marker = interview_store.completion_marker(lines)
     if (summary is None or summary['drafts_digest'] != record['confirmed_drafts_digest']
             or (marker is not None and marker['summary_sequence'] != sequence)):
-        if record['recovery_fault_at'] is None:
-            with service._widening() as change:
-                change.remember(service.state['interview_links'], _digest(service, record))
-                record['recovery_fault_at'] = now_iso(service._now())
-                check_record(record)
-                service.audit(None, None, 'interviews.recovery', 'damaged', project_id=record['project'],
-                              reason='interview=%s link=%s summary=%d' % (record['interview_id'], record['id'],
-                                                                         sequence))
-                change.save()
-        return 'damaged'
+        return _recovery_damaged(service, record, sequence)
     try:
         interview_store.add_items(folder, record['interview_id'], sequence, provenance(service, record))
         interview_store.close(folder, record['interview_id'])
-    except (interview_store.Refusal, OSError):
+    except interview_store.Refusal as error:
+        if error.code == 'summary_changed':
+            return _recovery_damaged(service, record, sequence)
+        return 'stalled'
+    except OSError:
         return 'stalled'
     with service._widening() as change:
         change.remember(service.state['interview_links'], _digest(service, record))
@@ -2427,6 +2441,20 @@ def _complete(service, folder, record):
         check_record(record)
         change.save()
     return 'complete'
+
+
+def _recovery_damaged(service, record, sequence):
+    """(Locks held.) Set ``recovery_fault_at`` and audit it, once; answers 'damaged'."""
+    if record['recovery_fault_at'] is None:
+        with service._widening() as change:
+            change.remember(service.state['interview_links'], _digest(service, record))
+            record['recovery_fault_at'] = now_iso(service._now())
+            check_record(record)
+            service.audit(None, None, 'interviews.recovery', 'damaged', project_id=record['project'],
+                          reason='interview=%s link=%s summary=%d' % (record['interview_id'], record['id'],
+                                                                     sequence))
+            change.save()
+    return 'damaged'
 
 
 def _incomplete(service, project_id, interview_id):

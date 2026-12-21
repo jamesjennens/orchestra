@@ -89,10 +89,29 @@ export async function list(ctx, { pid }) {
     actions, rows);
 }
 
+// The kinds of an interview's lines that are its messages (interview_store MEMBER_KINDS + GUEST_KINDS).
+const MESSAGE_KINDS = ['question', 'ack', 'note', 'summary', 'answer', 'skip', 'pause', 'correction'];
+
+function messageText(line) {
+  if (line.kind === 'pause') return 'Paused';
+  if (line.kind === 'skip') return 'Skipped';
+  if (line.kind === 'note') {
+    return 'Note: ' + Object.entries(line.points || {})
+      .map(([point, value]) => `${point}: ${value.status}${value.note ? ` (${value.note})` : ''}`).join('; ');
+  }
+  return line.text;
+}
+
 // kittrial-5bb.673 step 3c: the items a guest's confirmed summary became (design 2.5 step 6). The
 // accept notice is shown verbatim, the confirmed summary beside the items, and each item's whole text,
 // never clipped. Text goes through h() as text, never as markup.
 function itemsPart(ctx, pid, iid, data, mayDecide, done) {
+  // kittrial-5bb.673 r2 (agy F4): a recovery fault is shown to every reader, unless the inviter's
+  // notices above carry it already.
+  const fault = data.recovery_fault;
+  if (fault && !(data.notices || []).some((item) => item.kind === 'recovery_fault')) {
+    return h('p', { role: 'alert' }, fault.message);
+  }
   if (data.preparing) return h('p', { role: 'status' }, data.preparing_message);
   if (!Array.isArray(data.items)) return null;
   const decide = (seq, name, body, target) => submission(target,
@@ -180,6 +199,9 @@ export async function detail(ctx, { pid, iid }) {
     const items = itemsPart(ctx, pid, iid, data, data.may_invite && !project.archived, () => refresh(host));
     const lines = data.lines || [];
     const last = lines.length ? lines[lines.length - 1].sequence : 0;
+    // kittrial-5bb.673 r2 (agy F2): the messages only. The service's item lines, the decisions and
+    // the completion marker (which has no author) are shown by the items part, not here.
+    const messages = lines.filter((line) => MESSAGE_KINDS.includes(line.kind));
     const more = last < data.last_sequence ? h('button', { type: 'button', onclick: async () => {
       const next = await ctx.api.interview(pid, iid, { since: last });
       if (host.isConnected) draw({ ...next, lines: [...lines, ...next.lines] });
@@ -189,8 +211,8 @@ export async function detail(ctx, { pid, iid }) {
       notices(ctx, data.notices), issued, actions, form,
       question ? h('p', { role: 'status' }, 'Waiting for an answer') : null,
       items,
-      lines.length ? h('ol', { 'aria-label': 'Interview messages' }, lines.map((line) => h('li', null,
-        h('strong', null, line.author.name), ' ', line.kind === 'pause' ? 'Paused' : line.kind === 'skip' ? 'Skipped' : line.text,
+      messages.length ? h('ol', { 'aria-label': 'Interview messages' }, messages.map((line) => h('li', null,
+        h('strong', null, line.author ? line.author.name : ''), ' ', messageText(line),
         line.trust === 'unreviewed' ? h('span', { class: 'small muted' }, ' (unreviewed)') : null))) : null,
       more,
       h('button', { type: 'button', onclick: () => refresh(host) }, 'Refresh'));

@@ -316,7 +316,9 @@ def _validate_author(value, kind, link_id=None):
     return value
 
 
-def _validate_line(line, expected=None):
+def _validate_line(line, expected=None, interview_id=None):
+    """One stored line's shape. ``interview_id``, when given, is the interview whose folder holds the
+    line: an item line's stable id and evidence must name it (r2, agy F5 note 4)."""
     if not isinstance(line, dict):
         raise ValueError('Invalid interview line')
     kind = line.get('kind')
@@ -371,7 +373,7 @@ def _validate_line(line, expected=None):
         _validate_note_points(line['points'])
         return line
     if kind in ITEM_LINE_KINDS:
-        _validate_item_line(line)
+        _validate_item_line(line, interview_id)
         return line
     text = line['text']
     # Today's settings are not a stored line's bounds: only its shape is checked here.
@@ -418,9 +420,10 @@ def _validate_summary(line):
         raise ValueError('Invalid interview summary digest')
 
 
-def _validate_item_line(line):
+def _validate_item_line(line, interview_id=None):
     """The kind's own fields of an item line or a decision line (step 3b): a room item's rules with
-    an interview's evidence pointer, and the room's intent and cancel bounds."""
+    an interview's evidence pointer, and the room's intent and cancel bounds. An item names the
+    interview ``interview_id`` when it is given."""
     kind = line['kind']
     if kind == 'item':
         stable = STABLE_ID.fullmatch(line['stable_id']) if isinstance(line['stable_id'], str) else None
@@ -429,7 +432,8 @@ def _validate_item_line(line):
         if (stable is None or evidence is None or line['item_kind'] not in ITEM_KINDS
                 or type(line['source_summary_sequence']) is not int
                 or str(line['source_summary_sequence']) != stable.group(2)
-                or (evidence.group(1), evidence.group(2)) != (stable.group(1), stable.group(2))):
+                or (evidence.group(1), evidence.group(2)) != (stable.group(1), stable.group(2))
+                or (interview_id is not None and stable.group(1) != interview_id)):
             raise ValueError('Invalid interview item')
         if not all(_stored_string(line[field]) for field in ('title', 'text', 'point', 'provenance')):
             raise ValueError('Invalid interview item')
@@ -524,8 +528,8 @@ def _set_aside(path, tail):
         raise Refusal(500, 'damaged', str(error).replace('Room recovery', 'Interview recovery')) from None
 
 
-def _read_segment(path, first_sequence):
-    """Validated lines of one segment, quarantining a torn last line."""
+def _read_segment(path, first_sequence, interview_id=None):
+    """Validated lines of one segment of ``interview_id``, quarantining a torn last line."""
     _refuse_symlink(path)
     try:
         raw = read_regular_text(path, raw=True)
@@ -533,7 +537,7 @@ def _read_segment(path, first_sequence):
         parsed = []
         expected = first_sequence
         for line in lines:
-            _validate_line(line, expected)
+            _validate_line(line, expected, interview_id)
             parsed.append(line)
             expected += 1
         if tail:
@@ -541,7 +545,7 @@ def _read_segment(path, first_sequence):
             # anything else is a torn write and is set aside, as a room's is.
             try:
                 line = record_json.loads(tail.decode('utf-8'))
-                _validate_line(line, expected)
+                _validate_line(line, expected, interview_id)
             except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                 _set_aside(path, tail)
                 _atomic_write(path, raw[:len(raw) - len(tail)])
@@ -602,8 +606,8 @@ def load_lines(project, interview_id, start=1):
         expected = chosen.get('first') or start
     lines = []
     for number, path in pairs[first_index:]:
-        for line in _read_segment(path, expected):
-            _validate_line(line, expected)
+        for line in _read_segment(path, expected, interview_id):
+            _validate_line(line, expected, interview_id)
             lines.append(line)
             expected += 1
     return lines
@@ -655,7 +659,7 @@ def rebuild_index(project, tolerant=False):
                 parsed, _tail = _parse(raw)
                 first = None
                 for line in parsed:
-                    _validate_line(line, expected)
+                    _validate_line(line, expected, interview_id)
                     first = line['sequence'] if first is None else first
                     expected = line['sequence'] + 1
                 if parsed:
@@ -916,7 +920,7 @@ def _append(project, interview_id, line, limits_values):
 
     The line passes the same check a stored line passes on read (``_validate_line``) before any
     byte is written, so no writer can store a line that its own reader would refuse."""
-    _validate_line(line)
+    _validate_line(line, interview_id=interview_id)
     index = read_index(project)
     entry = _index_entry(index, interview_id)
     encoded = json.dumps(line, ensure_ascii=False, sort_keys=True,
@@ -1275,7 +1279,9 @@ def _decisions_open(project, interview_id):
     return record, lines
 
 
-def _current_item(lines, sequence):
+def current_item(lines, sequence):
+    """The current view of item ``sequence`` (422 for a bad number, 404 for no such item); the routes'
+    one way to it (r2, agy F5 note 1)."""
     if type(sequence) is not int or sequence < 1:
         raise Refusal(422, 'invalid', 'The item number must be a positive whole number')
     current = next((item for item in items_from_lines(lines) if item['sequence'] == sequence), None)
@@ -1289,7 +1295,7 @@ def read_item(project, interview_id, sequence):
     lines = load_lines(project, interview_id)
     if completion_marker(lines) is None:
         raise Refusal(409, 'preparing', PREPARING_MESSAGE)
-    return _current_item(lines, sequence)
+    return current_item(lines, sequence)
 
 
 def decidable_item(project, interview_id, sequence, event):
@@ -1298,7 +1304,7 @@ def decidable_item(project, interview_id, sequence, event):
     if event not in rooms.ITEM_EVENTS:
         raise Refusal(422, 'invalid', 'Unknown item decision')
     _record, lines = _decisions_open(project, interview_id)
-    current = _current_item(lines, sequence)
+    current = current_item(lines, sequence)
     if current['state'] not in ('proposed', 'amended'):
         raise Refusal(409, 'final', 'That item is already decided.')
     if event == 'accept' and current['item_kind'] == 'question':
@@ -1314,7 +1320,7 @@ def read_item_for_decision(project, interview_id, sequence):
     record, lines = _decisions_open(project, interview_id)
     if not record['binding_confirmed_at']:
         raise Refusal(409, 'binding_unconfirmed', BINDING_UNCONFIRMED)
-    return _current_item(lines, sequence)
+    return current_item(lines, sequence)
 
 
 BINDING_UNCONFIRMED = ('Confirm that the right person used this interview link before accepting or '
@@ -1382,7 +1388,7 @@ def intend_accept(project, interview_id, sequence, identity, author, record_kind
         if pending['identity'] == identity:
             return dict(pending, replayed=True)
         raise Refusal(409, 'accepting', 'That item is being accepted; retry that acceptance.')
-    current = _current_item(lines, sequence)
+    current = current_item(lines, sequence)
     if current['state'] not in ('proposed', 'amended'):
         raise Refusal(409, 'final', 'That item is already decided.')
     fields = {'target_sequence': sequence, 'action': 'accept', 'identity': identity,
@@ -1448,14 +1454,14 @@ def _decide_item(project, interview_id, sequence, event, operation_id, author, l
         if (existing['target_sequence'] == sequence and existing['event'] == event and existing['text'] == text
                 and existing.get('title') == title and existing['record'] == record
                 and existing.get('parent') == parent):
-            return dict(_current_item(lines, sequence), replayed=True)
+            return dict(current_item(lines, sequence), replayed=True)
         raise Refusal(409, 'operation_reused', 'That operation id already wrote a different interview line.')
     if event == 'accept' and operation_id in rooms._cancelled_identities(lines):
         raise Refusal(409, 'cancelled', 'That acceptance was cancelled; reload the item and decide it afresh.')
     pending = rooms.pending_accept_intent(lines, sequence)
     if pending is not None and not (event == 'accept' and operation_id == pending['identity']):
         raise Refusal(409, 'accepting', 'That item is being accepted; retry that acceptance.')
-    current = _current_item(lines, sequence)
+    current = current_item(lines, sequence)
     if current['state'] not in ('proposed', 'amended'):
         raise Refusal(409, 'final', 'That item is already decided.')
     if event == 'accept':
@@ -1499,7 +1505,7 @@ def _decide_item(project, interview_id, sequence, event, operation_id, author, l
     line = _next_line(lines, operation_id, 'item-event', author, **fields)
     _append(project, interview_id, line, _limits(limits_values))
     lines.append(line)
-    return dict(_current_item(lines, sequence), replayed=False)
+    return dict(current_item(lines, sequence), replayed=False)
 
 
 def accept_item(project, interview_id, sequence, operation_id, author, record, text='', limits_values=None):
