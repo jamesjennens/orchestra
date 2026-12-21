@@ -217,7 +217,7 @@ MISTAKEN_FLAGS = {
 # token before it is an option that takes a value: `work --owner -h` is still the
 # option error it has always been, never a help request.
 HELP_TOKENS = ('-h', '--help')
-VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
+VALUE_OPTIONS = {'--owner', '--actor', '--state', '--limit', '--offset', '--handoff-limit',
                  '--handoff-offset', '--file', '-f', '--items-offset', '--items-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
@@ -582,6 +582,532 @@ def deadline_order(item):
     return stamp or datetime.max.replace(tzinfo=timezone.utc), item.get('project', ''), item.get('task') or item['note']
 
 
+def owed_sort_key(item):
+    """kittrial-5bb.664 (Q5): oldest first by the age stamp, then project and task; nulls last.
+
+    Not ``deadline_order``: that sorts by due date, which is not the age.
+    """
+    from waits import _parse_moment
+    stamp = _parse_moment(item.get('since'))
+    return (stamp is None, stamp or datetime.max.replace(tzinfo=timezone.utc),
+            item.get('project') or '', item.get('task') or '')
+
+
+def owed_stamp(*stamps):
+    """kittrial-5bb.664 (Q3): the first present timestamp of those given (the wait's start, then the move's)."""
+    return next((stamp for stamp in stamps if stamp), None)
+
+
+def owed_due(expect_by, due_at):
+    """kittrial-5bb.664 (Q4): the earlier of the wait's ``expect_by`` and the move's ``due_at``; None if neither."""
+    from waits import _parse_moment
+    known = [(_parse_moment(value), value) for value in (expect_by, due_at)
+             if value and _parse_moment(value) is not None]
+    return min(known)[1] if known else None
+
+
+def owed_by_move(named, actor):
+    """kittrial-5bb.664: the named move's recipient is ``actor`` (the comparison the waits reader already uses)."""
+    from briefing import same_activity_actor
+    recipient = named.get('next_actor_id')
+    return bool(recipient) and same_activity_actor(recipient, actor)
+
+
+OWED_WAIT_PAGE_MAX = 3
+
+
+def _is_nonneg_int_or_null(value):
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+
+
+def _check_wait_records(where, read, problems):
+    if where not in read:
+        return
+    value = read[where]
+    if not isinstance(value, list):
+        problems.append('%s must be a list of records naming a task' % where)
+        return
+    for record in value:
+        if not isinstance(record, dict) or not isinstance(record.get('task'), str) or not record.get('task'):
+            problems.append('%s must be a list of records naming a task' % where)
+            continue
+        for key in ('started_at', 'expect_by', 'waiting_on', 'waiting_on_actor', 'episode_id'):
+            field = record.get(key)
+            if field is not None and not isinstance(field, str):
+                problems.append('%s record %r: %s must be a string or null' % (where, record.get('task'), key))
+        age = record.get('age_seconds')
+        if age is not None and (isinstance(age, bool) or not isinstance(age, int)):
+            problems.append('%s record %r: age_seconds must be an integer or null' % (where, record.get('task')))
+
+
+def owed_wait_page_problems(read):
+    """kittrial-5bb.664 r5 (R4-1, R4-2): type-check one raw waiting page BEFORE iterating or advancing."""
+    if not isinstance(read, dict):
+        return ['the waiting read must be an object']
+    problems = []
+    for key in ('items', 'stale'):
+        _check_wait_records(key, read, problems)
+    for key in ('unreadable', 'unreadable_tasks'):
+        if key in read:
+            value = read[key]
+            if not isinstance(value, list) or any(not isinstance(entry, dict) for entry in value):
+                problems.append('%s must be a list of objects' % key)
+    for key in ('total', 'stale_count', 'aged_out_count', 'next_offset', 'stale_next_offset'):
+        if not _is_nonneg_int_or_null(read.get(key)):
+            problems.append('%s must be a non-negative integer or null' % key)
+    if 'count_drift' in read and not isinstance(read['count_drift'], bool):
+        problems.append('count_drift must be a boolean')
+    return problems
+
+
+def owed_wait_pages(read_page, page=100, max_pages=OWED_WAIT_PAGE_MAX):
+    """kittrial-5bb.664 r4/r5 (Codex R3-6, R4-1..R4-3): every page of both age groups of ``waiting --on-me``.
+
+    ``waits.read`` lists unknown-start waits first (waits.py ``compute_waits`` order) and cuts each
+    age group at ``--limit``; one page can therefore hold a hundred undated waits ahead of one dated
+    16-day wait. Owed reads on with ``--offset`` / ``--stale-offset`` until both groups are exhausted
+    or ``max_pages`` pages were read, and returns ONE read-shaped dict whose uncovered pages still
+    show in ``next_offset`` / ``stale_next_offset`` / the counts (and ``count_drift`` when a later
+    page's ``total`` or ``stale_count`` differs from page 1's), so ``merge_owed_project`` reports
+    the project as truncated honestly. Every raw page is type-checked before iterating or advancing;
+    a malformed page stops paging immediately and is returned verbatim so ``merge_owed_project``
+    stages ``unexpected_shape``. ``read_page(args)`` runs one read and may raise.
+    """
+    merged = None
+    first_total = None
+    first_stale_count = None
+    offset = 0
+    stale_offset = 0
+    for _ in range(max_pages):
+        args = ['--on-me', '--limit', str(page), '--offset', str(offset), '--stale-offset', str(stale_offset)]
+        read = read_page(args)
+        if owed_wait_page_problems(read):
+            return read
+        next_offset = read.get('next_offset')
+        stale_next = read.get('stale_next_offset')
+        if merged is None:
+            # The counts (total, stale_count, aged_out_count) and the notes are whole-read values:
+            # page 1's validated raw counts anchor drift detection (None vs 0 is drift, R5-1);
+            # next_offset/stale_next_offset track the last page.
+            first_total = read.get('total')
+            first_stale_count = read.get('stale_count')
+            merged = dict(read, items=list(read.get('items') or []), stale=list(read.get('stale') or []))
+        else:
+            merged['items'].extend(read.get('items') or [])
+            merged['stale'].extend(read.get('stale') or [])
+            if read.get('total') != first_total or read.get('stale_count') != first_stale_count:
+                merged['count_drift'] = True
+            if (read.get('aged_out_count') or 0) > (merged.get('aged_out_count') or 0):
+                merged['aged_out_count'] = read.get('aged_out_count')
+            for key in ('unreadable', 'unreadable_tasks'):
+                if read.get(key):
+                    merged[key] = list(merged.get(key) or []) + list(read[key])
+            merged['next_offset'] = next_offset
+            merged['stale_next_offset'] = stale_next
+        if next_offset is None and stale_next is None:
+            return merged
+        # An exhausted group is asked for a page past its end (empty), never the same page twice.
+        offset = next_offset if next_offset is not None else max(merged.get('total') or 0, read.get('total') or 0, offset)
+        stale_offset = (stale_next if stale_next is not None
+                        else max(merged.get('stale_count') or 0, read.get('stale_count') or 0, stale_offset))
+    return merged
+
+
+def owed_lane_by_task(open_waits):
+    """kittrial-5bb.664 r4 (Q1, owed-only): ``{task: lane actor}`` from the open lane-state waits.
+
+    The newest open ``lane-state-v1`` wait of a task names the actor its holder waits on: the lane's
+    ``waiting_on_actor`` when it carries one, else its ``waiting_on`` when that is an actor id rather
+    than a role word. A role-word lane, or no lane-state wait, names nobody and gets no entry.
+    """
+    from lane_state import ROLES
+    newest = {}
+    for wait in open_waits:
+        if not isinstance(wait, dict) or wait.get('source') != 'lane-state-v1' or not wait.get('task'):
+            continue
+        tid = str(wait['task'])
+        key = (str(wait.get('started_at') or ''), str(wait.get('episode_id') or ''))
+        if tid not in newest or key > newest[tid][0]:
+            newest[tid] = (key, wait)
+    lanes = {}
+    for tid, (_key, wait) in newest.items():
+        named = wait.get('waiting_on_actor')
+        if not (isinstance(named, str) and named):
+            target = wait.get('waiting_on')
+            named = target if isinstance(target, str) and target and target not in ROLES else None
+        if named:
+            lanes[tid] = named
+    return lanes
+
+
+def owed_shape_problems(wread, named):
+    """kittrial-5bb.664 r4/r5 (Codex R3-1, R4-1, R4-2): every field the merge consumes, checked before use."""
+    problems = owed_wait_page_problems(wread)
+    if not isinstance(named, dict):
+        problems.append('the named read must be an object')
+        return problems
+    if 'items' in named:
+        named_items = named['items']
+        if not isinstance(named_items, list):
+            problems.append('named items must be a list of records naming a task')
+        else:
+            for item in named_items:
+                if not isinstance(item, dict) or not isinstance(item.get('task'), str) or not item.get('task'):
+                    problems.append('named items must be a list of records naming a task')
+                    continue
+                for key in ('owed_by', 'waiting_on', 'source', 'since', 'due_at'):
+                    value = item.get(key)
+                    if value is not None and not isinstance(value, str):
+                        problems.append('named record %r: %s must be a string or null' % (item.get('task'), key))
+    for key in ('unreadable', 'unreadable_tasks'):
+        if key in named:
+            value = named[key]
+            if not isinstance(value, list) or any(not isinstance(entry, dict) for entry in value):
+                problems.append('named %s must be a list of objects' % key)
+    for key in ('named_due', 'lane_by_task'):
+        if key in named:
+            value = named[key]
+            if not isinstance(value, dict):
+                problems.append('%s must be an object' % key)
+            elif any(not isinstance(k, str) or (v is not None and not isinstance(v, str)) for k, v in value.items()):
+                problems.append('%s entries must map task strings to strings or null' % key)
+    return problems
+
+
+def merge_owed_project(pid, now, wread, named, *, actor=None):
+    """kittrial-5bb.664: merge one project's wait half and named-move half.
+
+    Returns ``(entries, unreadable, truncated)``:
+    - Consolidates by ``(project, task)`` before sorting and paging (F5): lane precedence (Q1:
+      ``waiting_on_actor`` > ``wait`` > ``named_move``), oldest applicable start, earliest parseable
+      due (Q4), covering multiple wait episodes and overlap between separate HTTP reads.
+    - Includes stale waits (> ``STALE_DAYS``) and sets ``truncated`` honestly whenever fresh pages,
+      stale pages, ``aged_out_count``, or cross-page ``count_drift`` are uncovered (F6, R4-3).
+    - Computes ``overdue`` from the effective ``due_at``, keeping unknown-start handling (F7).
+    - Emits ``owed_by='waiting_on_actor'`` when the lane's ``waiting_on_actor`` names the caller (F8).
+    - Collects both hard-unreadable tasks and scoped tolerant-recovery advisories as ``{task, reason}``
+      (no titles or note text) so callers surface them in ``unavailable`` (F2).
+    - kittrial-5bb.664 r4/r5 (R3-1, R4-1, R4-2): a malformed field in either half raises ValueError
+      before anything is consumed; the caller stages the project as a failure.
+    - kittrial-5bb.664 r4 (Q1, owed-only): the task's lane actor (``named['lane_by_task']``) decides
+      for every wait the ``--on-me`` read returned on that task.
+    """
+    from briefing import same_activity_actor
+    from waits import _parse_moment
+
+    problems = owed_shape_problems(wread, named)
+    if problems:
+        raise ValueError('Malformed owed read: ' + '; '.join(problems[:5]))
+
+    fresh_items = list(wread.get('items') or [])
+    stale_items = list(wread.get('stale') or [])
+    wait_items = fresh_items + stale_items
+    truncated = (
+        (wread.get('total') or 0) > len(fresh_items)
+        or wread.get('next_offset') is not None
+        or (wread.get('stale_count') or 0) > len(stale_items)
+        or wread.get('stale_next_offset') is not None
+        or (wread.get('aged_out_count') or 0) > 0
+        or bool(wread.get('count_drift'))
+    )
+
+    named_due = dict(named.get('named_due') or {})
+    lane_by_task = dict(named.get('lane_by_task') or {}) if actor is not None else {}
+    named_items = list(named.get('items') or [])
+    for item in named_items:
+        if isinstance(item, dict) and item.get('task') and item.get('due_at'):
+            tid = str(item['task'])
+            named_due[tid] = owed_due(named_due.get(tid), item.get('due_at'))
+
+    waits_by_task = {}
+    for wait in wait_items:
+        if not isinstance(wait, dict) or not wait.get('task'):
+            continue
+        waits_by_task.setdefault(str(wait['task']), []).append(wait)
+
+    def _wait_owed_by(w):
+        la = w.get('waiting_on_actor')
+        if isinstance(la, str) and la and (actor is None or same_activity_actor(la, actor)):
+            return 'waiting_on_actor'
+        return 'wait'
+
+    def _wait_rank(w):
+        tier = 0 if _wait_owed_by(w) == 'waiting_on_actor' else 1
+        stamp = _parse_moment(w.get('started_at'))
+        return (
+            tier,
+            stamp is None,
+            stamp or datetime.max.replace(tzinfo=timezone.utc),
+            str(w.get('episode_id') or ''),
+            str(w.get('waiting_on') or ''),
+        )
+
+    entries = []
+    seen_tasks = set()
+    for tid, group in waits_by_task.items():
+        seen_tasks.add(tid)
+        lane_actor = lane_by_task.get(tid)
+        if isinstance(lane_actor, str) and lane_actor and not same_activity_actor(lane_actor, actor):
+            # Q1 (owed-only): the lane names someone else, so nothing on this task is owed to the
+            # caller, whichever wait the addressee test admitted. Its named row is dropped with it.
+            continue
+        has_actor_wait = any(_wait_owed_by(w) == 'waiting_on_actor' for w in group)
+        applicable = [w for w in group if _wait_owed_by(w) == 'waiting_on_actor'] if has_actor_wait else group
+        applicable.sort(key=_wait_rank)
+        winner = applicable[0]
+        owed_by = _wait_owed_by(winner)
+        since_str = winner.get('started_at')
+        since_dt = _parse_moment(since_str)
+        eff_due = named_due.get(tid)
+        for w in applicable:
+            eff_due = owed_due(eff_due, w.get('expect_by'))
+        due_dt = _parse_moment(eff_due)
+        unknown_start = (since_dt is None) or bool(winner.get('timestamp_unparseable'))
+        if unknown_start:
+            overdue = True
+            age_seconds = None
+        else:
+            overdue = bool(due_dt is not None and now >= due_dt)
+            age_seconds = (
+                winner.get('age_seconds')
+                if winner.get('age_seconds') is not None
+                else max(0, int((now - since_dt).total_seconds()))
+            )
+        entries.append(dict(
+            project=pid,
+            task=tid,
+            owed_by=owed_by,
+            waiting_on=winner.get('waiting_on'),
+            source=winner.get('episode_id'),
+            since=since_str,
+            age_seconds=age_seconds,
+            due_at=eff_due,
+            overdue=overdue,
+        ))
+
+    named_by_task = {}
+    for item in named_items:
+        if not isinstance(item, dict) or not item.get('task'):
+            continue
+        tid = str(item['task'])
+        if tid in seen_tasks:
+            continue
+        named_by_task.setdefault(tid, []).append(item)
+
+    def _named_rank(item):
+        stamp = _parse_moment(item.get('since'))
+        return (
+            stamp is None,
+            stamp or datetime.max.replace(tzinfo=timezone.utc),
+            str(item.get('source') or ''),
+        )
+
+    for tid, group in named_by_task.items():
+        group.sort(key=_named_rank)
+        winner = group[0]
+        since_dt = _parse_moment(winner.get('since'))
+        eff_due = named_due.get(tid)
+        for item in group:
+            eff_due = owed_due(eff_due, item.get('due_at'))
+        due_dt = _parse_moment(eff_due)
+        entries.append(dict(
+            winner,
+            project=pid,
+            task=tid,
+            owed_by='named_move',
+            due_at=eff_due,
+            age_seconds=(max(0, int((now - since_dt).total_seconds())) if since_dt else None),
+            overdue=bool(due_dt is not None and now >= due_dt),
+        ))
+
+    seen = set()
+    unreadable = []
+    advisory_sources = (
+        list(named.get('unreadable') or [])
+        + list(named.get('unreadable_tasks') or [])
+        + list(wread.get('unreadable') or [])
+        + list(wread.get('unreadable_tasks') or [])
+    )
+    for wait in wait_items:
+        if isinstance(wait, dict) and wait.get('waits_unreadable_reason'):
+            advisory_sources.append({
+                'task': wait.get('task') or '',
+                'reason': wait.get('waits_unreadable_reason'),
+            })
+    for entry in advisory_sources:
+        if not isinstance(entry, dict):
+            continue
+        tid = str(entry.get('task') or '')
+        reason = str(entry.get('reason') or entry.get('waits_unreadable_reason') or 'unreadable')
+        key = tid if tid else ('', reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        unreadable.append({'task': tid, 'reason': reason})
+    return entries, unreadable, truncated
+
+
+def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None, authority_state=None,
+                       journal=None, comment_authority=None, provenance_writes=True):
+    """The named-move half of owed-to-me on canonical export rows (kittrial-5bb.664 r2).
+
+    Mirrors ``InProcessBackend.owed_snapshot``: reads every open task (not only overdue ones), skips
+    tasks with an open wait (Q1: lane decides), records ``named_due`` for every readable open task (Q4),
+    and returns ``{'items', 'named_due', 'unreadable'}``.
+    """
+    from briefing import checkpoint_state, same_activity_actor
+    from coordination import is_merge_slot
+    from reserved_comments import is_record_anchor
+    from review_state import next_actor, reverts_by_task
+    from waits import (_AuthorityResolver, load_frozen_ledger, project_event_times,
+                       project_terminal_statuses, task_waits_recovering, unreadable_wait_reason)
+    authority = _AuthorityResolver(project, operators, owners, authority_state)
+    is_coord = authority.matches(actor, 'coordinator')
+    coordinators = project_coordinators(authority, authority_state, project)
+    single = next(iter(coordinators)) if len(coordinators) == 1 else None
+    coordinator_allowed = comment_authority or (lambda who: authority.matches(who, 'coordinator'))
+    now = now if now is not None else datetime.now(timezone.utc)
+    wait_terminal_statuses = project_terminal_statuses(journal)
+    wait_ledger = load_frozen_ledger(journal)
+    wait_event_times = project_event_times(rows)
+    page_events = events_by_dimension(rows)
+    evidence = {r['id']: r['scopes'] for r in integration_evidence(rows, events=page_events)}
+    revert_map, revert_problems = reverts_by_task(rows, operators, journal)
+    items = []
+    named_due = {}
+    lane_by_task = {}
+    unreadable = []
+    unreadable_tasks = []
+    for row in rows:
+        if not isinstance(row, dict):
+            unreadable.append({'task': '', 'reason': 'unparseable_issue_row'})
+            continue
+        if row.get('malformed'):
+            if record_json.selected(row, ['gt:slot'], ['event', 'gate']) or is_record_anchor(row):
+                continue
+            unreadable.append({'task': str(row.get('id') or ''), 'reason': row.get('error') or 'Malformed issue row'})
+            continue
+        if row.get('issue_type') in ('event', 'gate') or is_merge_slot(row) or is_record_anchor(row):
+            continue
+        if not row.get('id'):
+            unreadable.append({'task': '', 'reason': 'unparseable_issue_row'})
+            continue
+        if row.get('status') in wait_terminal_statuses:
+            continue
+        tid = str(row['id'])
+        try:
+            review = workflow(row, evidence.get(row['id']), operators=operators,
+                              reverts=revert_map.get(row['id'], []), journal=journal,
+                              invalid_reverts=revert_problems.get(row['id']), followon={},
+                              provenance_writes=provenance_writes)
+            state = review['review_state']
+        except ValueError:
+            unreadable.append({'task': tid, 'reason': 'review_state_unreadable'})
+            continue
+        pending = review.get('pending_requests') or []
+        role = next_actor(state, row.get('assignee'), False, pending_items=len(pending))
+        try:
+            checkpoint_data = checkpoint_state(row, normalize=False)
+        except (ValueError, TypeError, KeyError, StopIteration):
+            checkpoint_data = {'current': None, 'invalid': True, 'history': []}
+        try:
+            open_waits, _episodes, damaged = task_waits_recovering(
+                row, project, now, authority, review=review, ledger=wait_ledger,
+                checkpoint_data=checkpoint_data, terminal_statuses=wait_terminal_statuses,
+                event_times=wait_event_times)
+        except ValueError:
+            unreadable.append({'task': tid, 'reason': unreadable_wait_reason(row, tid)})
+            continue
+        plan = coordinator_plan_wait(open_waits, coordinator_allowed) if state == 'none' else None
+        if plan is not None:
+            role = 'coordinator'
+        named = named_move(row, review, role, plan, single, coordinator_allowed)
+        named_due[tid] = named.get('due_at')
+        lane_by_task.update(owed_lane_by_task(open_waits))
+        move_owed = owed_by_move(named, actor)
+        if damaged:
+            holder = row.get('assignee')
+            if (is_coord or move_owed or (holder and (
+                    same_activity_actor(holder, actor) or authority.caller_owns_lane(actor, holder)))):
+                unreadable_tasks.append({'task': tid, 'reason': damaged})
+        if open_waits or not move_owed:
+            continue
+        # Q3: move's source timestamp: approval comment's created_at, else current contribution's timestamp.
+        approval = review.get('approval_move') or {}
+        approval_ts = approval.get('timestamp')
+        if not approval_ts and approval.get('source'):
+            for comment in row.get('comments') or []:
+                if isinstance(comment, dict) and str(comment.get('id') or '') == str(approval['source']):
+                    approval_ts = comment.get('created_at')
+                    break
+        stamp = owed_stamp(approval_ts, (review.get('contribution') or {}).get('timestamp'))
+        items.append(dict(task=tid, owed_by='named_move', waiting_on=None,
+                          source=named.get('move_source'), since=stamp, due_at=named.get('due_at')))
+    return {'items': items, 'named_due': named_due, 'unreadable': unreadable,
+            'unreadable_tasks': unreadable_tasks, 'lane_by_task': lane_by_task}
+
+
+def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_state=None, journal=None,
+         lanes_scope='all', project='', comment_authority=None, identity_names=None,
+         provenance_writes=True, attention_service=False, now=None):
+    """kittrial-5bb.664 (B) r2: endpoint ``owed`` read for one project (CLI ``client.py owed`` and
+    service-internal ``--named-only`` snapshot).
+
+    kittrial-5bb.664 r4 (Q11): owed honours a bare actor-id lane (Q1, through ``lane_by_task``) while
+    ``waiting --on-me`` does not; the lane actor alone is owed the task, since its earliest addressed wait.
+    """
+    if help_requested(args):
+        return help_payload('owed')
+    parser = Parser(add_help=False)
+    parser.add_argument('--actor')
+    parser.add_argument('--limit', type=int, default=50)
+    parser.add_argument('--json', action='store_true')
+    parser.add_argument('--named-only', action='store_true', help=argparse.SUPPRESS)
+    a = parser.parse_args(args)
+    now = now if now is not None else datetime.now(timezone.utc)
+    if a.named_only:
+        if not attention_service:
+            raise ValueError('The private owed-snapshot read requires the coordination service')
+        return owed_snapshot_rows(rows, actor, project, now, operators=operators, owners=owners,
+                                  authority_state=authority_state, journal=journal,
+                                  comment_authority=comment_authority, provenance_writes=provenance_writes)
+    if a.actor is not None and a.actor != actor:
+        raise ValueError('owed lists only the caller; another actor has no owed list here')
+    if not 1 <= a.limit <= 100:
+        raise ValueError('Invalid owed page: --limit must be 1..100')
+    from waits import read as waits_read
+    wread = owed_wait_pages(lambda args: waits_read(
+        rows, actor, registry, args, operators=operators, journal=journal, scope=lanes_scope,
+        project=project, authority_state=authority_state, identity_names=identity_names, now=now))
+    if owed_wait_page_problems(wread):
+        # kittrial-5bb.664 r6 (R5-2): keep the first detected page failure without a redundant named read.
+        return {'actor': actor, 'items': [],
+                'unavailable': [{'project': project, 'reason': 'unexpected_shape'}],
+                'truncated': False, 'complete': False, 'next_cursor': None}
+    named = owed_snapshot_rows(rows, actor, project, now, operators=operators, owners=owners,
+                               authority_state=authority_state, journal=journal,
+                               comment_authority=comment_authority, provenance_writes=provenance_writes)
+    try:
+        entries, project_unreadable, project_truncated = merge_owed_project(project, now, wread, named, actor=actor)
+    except ValueError:
+        # kittrial-5bb.664 r4 (R3-1): a malformed read is named, not raised.
+        return {'actor': actor, 'items': [],
+                'unavailable': [{'project': project, 'reason': 'unexpected_shape'}],
+                'truncated': False, 'complete': False, 'next_cursor': None}
+    entries.sort(key=owed_sort_key)
+    unavailable = ([{'project': project, 'reason': 'unreadable_tasks', 'tasks': project_unreadable}]
+                   if project_unreadable else [])
+    truncated = project_truncated or len(entries) > a.limit
+    return {
+        'actor': actor,
+        'items': entries[:a.limit],
+        'unavailable': unavailable,
+        'truncated': truncated,
+        'complete': not truncated and not unavailable,
+        'next_cursor': None,
+    }
+
+
 def is_redelivery(contribution_id, open_requests):
     """Whether every open review item was filed on an earlier contribution.
 
@@ -702,6 +1228,7 @@ def help_payload(action='work'):
                 '[--handoff-limit N] [--handoff-offset N] [--ref-limit N] [--ref-offset N] [--json]'
                 ' | work lanes [--idle-minutes N] [--limit N] [--offset N] [--json]'
                 ' | work summary TASK [TASK ...] [--json]',
+        'owed': 'owed [--actor ME] [--limit N] [--json]',
         'review': 'review TASK [--rounds | --file payload.json]',
         'handoff': 'handoff TASK --file payload.json',
         'brief': 'brief TASK [--items-offset N] [--items-limit N] [--full] [--json]',
@@ -717,6 +1244,14 @@ def help_payload(action='work'):
                'options': help_options(action),
                'exit_codes': {'0': 'result or help JSON on stdout',
                               '2': 'validation/transport error on stderr; stdout is not written'}}
+    if action == 'owed':
+        # kittrial-5bb.664 r4 (Q11): the two surfaces differ on purpose, so nobody reads it as a bug.
+        payload['notes'] = [
+            'A bare actor-id lane (a lane whose waiting_on names one actor) is honoured by owed and by '
+            'GET /v1/me/owed only: that actor alone is owed the task, since the earliest wait on it '
+            'addressed to them. waiting --on-me keeps the base addressee rule and lists every wait '
+            'addressed to the caller on that task. A waiting_on_actor field is honoured by both.',
+        ]
     if action == 'work':
         import lanes
         payload['limits'] = {
@@ -940,6 +1475,12 @@ def help_options(action):
             {'flag': '--capability-limit N', 'description': 'capability attention items per page %d..%d (default 20)' % (WORK_LIMIT_MIN, WORK_LIMIT_MAX)},
             {'flag': '--capability-offset N', 'description': 'capability attention offset >= %d (default 0)' % WORK_OFFSET_MIN},
             {'flag': '--attention', 'description': 'include the caller’s current overdue and verdict-triage items'},
+            *common,
+        ]
+    if action == 'owed':
+        return [
+            {'flag': '--actor ME', 'description': 'the caller actor (another actor is refused)'},
+            {'flag': '--limit N', 'description': 'page size 1..100 (default 50)'},
             *common,
         ]
     if action == 'review':
@@ -2238,7 +2779,7 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
             # before paging; otherwise one page of this project's report.
             return agent_scores.filter_scores(report, lane=parsed['lane'], model=parsed['model'],
                                               limit=parsed['limit'], offset=parsed['offset'],full=full)
-    if action in ('work','wait','waiting'):
+    if action in ('work','owed','wait','waiting'):
         summary_ids = None
         if action == 'work' and args[:1] == ['summary']:
             from work_summary import parse_args as summary_args
@@ -2271,6 +2812,13 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
                               journal=path,scope=lanes_scope,project=path.name,
                               authority_state=authority_state,identity_names=identity_names,
                               now=waiting_now)
+        if action=='owed':
+            from sessions import read_registry
+            return owed(rows,actor,read_registry(path),args,operators=operators,owners=owners,
+                        authority_state=authority_state,journal=path,lanes_scope=lanes_scope,
+                        project=path.name,comment_authority=comment_authority,
+                        identity_names=identity_names,provenance_writes=provenance_writes,
+                        attention_service=attention_service,now=attention_now)
         if action=='wait':
             # The blocking wait's ONE read per poll (kittrial-5bb.285). The export is already
             # in hand: the worker form needs no further read, and the coordinator form's lane
