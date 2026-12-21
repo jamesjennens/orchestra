@@ -69,7 +69,7 @@ class LazyMembershipTests(EndpointHarness):
         self.save()
         self.deployment(operators=['ops-1'], waiting_on_actor_writes=True)
         entry = dict(schema_version=1, waiting_on_actor_writes=True, set_by='ops-1', previous=False,
-                     set_at=(NOW - DAY).isoformat())
+                     set_at=(b.utc_now() - DAY).isoformat())
         (self.root / admin.WAITING_ACTOR_AUDIT).write_text(json.dumps(dict(schema_version=1, entries=[entry])),
                                                            encoding='utf-8')
         # The host path reads the membership snapshot from root/http-state.json (no authority config).
@@ -168,7 +168,8 @@ class InProcessRevalidateTests(TeamHarness):
         self.deploy = Path(deploy.name)
 
     def switch_on(self, operators):
-        config(self.deploy, operators, True, datetime.now(timezone.utc) - timedelta(hours=1))
+        flip = datetime.fromtimestamp(self.service._now(), timezone.utc) - timedelta(hours=1)
+        config(self.deploy, operators, True, flip)
         self.backend.waiting_on_actor_root = self.deploy
 
     def post(self, lane):
@@ -327,7 +328,8 @@ class InvitationHttpTests(TeamHarness):
         deploy = tempfile.TemporaryDirectory(prefix='r3-663-http-')
         self.addCleanup(deploy.cleanup)
         self.deploy = Path(deploy.name)
-        config(self.deploy, [], True, datetime.now(timezone.utc) - timedelta(hours=1))
+        flip = datetime.fromtimestamp(self.service._now(), timezone.utc) - timedelta(hours=1)
+        config(self.deploy, [], True, flip)
         self.backend.waiting_on_actor_root = self.deploy
 
     def invite(self, withdraw=False):
