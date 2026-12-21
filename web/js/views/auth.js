@@ -1,4 +1,4 @@
-import { h, brandMark } from '../dom.js';
+import { h, brandMark, confirmDialog } from '../dom.js';
 import { field, setFieldError, formValues, describe, focusFirstEmpty,
          passwordHint, passwordTooShort, PASSWORD_MISMATCH } from '../ui.js';
 
@@ -92,6 +92,15 @@ function passwordField(ctx) {
   return box;
 }
 
+function agentImpact(preview) {
+  const credentials = Array.isArray(preview.agent_credentials) ? preview.agent_credentials : [];
+  if (!credentials.length) return 'This account has no active agent credentials.';
+  return 'Agent credential impact: ' + credentials.map((credential) => {
+    const disposition = credential.disposition === 'keep' ? 'keep' : 'revoke';
+    return `${credential.agent_name} (${credential.agent_id}), credential ${credential.credential_id}: ${disposition}`;
+  }).join('; ') + '.';
+}
+
 export function redeem(ctx) {
   const status = h('div', { class: 'banner crit', role: 'alert', hidden: true });
   const form = h('form', { class: 'form', novalidate: true },
@@ -100,20 +109,59 @@ export function redeem(ctx) {
     field({ id: 'new_password', label: 'New password', type: 'password', autocomplete: 'new-password', hint: passwordHint(ctx.me), required: true }),
     field({ id: 'confirm_password', label: 'Repeat new password', type: 'password', autocomplete: 'new-password', required: true }),
     h('button', { type: 'submit', class: 'primary' }, 'Set password'));
+  let confirmedRedemption = null;
+  let submitting = false;
+  let inputRevision = 0;
+  const edited = () => { inputRevision += 1; confirmedRedemption = null; };
+  form.addEventListener('input', edited);
+  for (const control of form.querySelectorAll('input')) control.addEventListener('input', edited);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const v = formValues(form);
-    const tooShort = passwordTooShort(ctx.me, v.new_password);
-    if (tooShort) return setFieldError(form, 'new_password', tooShort);
-    setFieldError(form, 'new_password', '');
-    if (v.new_password !== v.confirm_password) return setFieldError(form, 'confirm_password', PASSWORD_MISMATCH);
-    setFieldError(form, 'confirm_password', '');
+    if (submitting) return;
+    submitting = true;
     try {
-      await ctx.api.redeemReset(v.account.trim(), v.code.trim(), v.new_password);
-      ctx.root.replaceChildren(login(ctx));
-    } catch (error) {
-      status.textContent = error.status === 401 || error.status === 404 ? 'That reset code is not valid or has expired. Ask your administrator for a new one.' : describe(error);
-      status.hidden = false;
+      const v = formValues(form);
+      const submittedRevision = inputRevision;
+      const tooShort = passwordTooShort(ctx.me, v.new_password);
+      if (tooShort) return setFieldError(form, 'new_password', tooShort);
+      setFieldError(form, 'new_password', '');
+      if (v.new_password !== v.confirm_password) return setFieldError(form, 'confirm_password', PASSWORD_MISMATCH);
+      setFieldError(form, 'confirm_password', '');
+      const inputs = { account: v.account.trim(), code: v.code.trim(), password: v.new_password };
+      const finalRedeem = () => ctx.api.redeemReset(inputs.account, inputs.code, inputs.password);
+      const unchanged = confirmedRedemption && confirmedRedemption.account === inputs.account
+        && confirmedRedemption.code === inputs.code && confirmedRedemption.password === inputs.password;
+      try {
+        if (unchanged) {
+          await finalRedeem();
+        } else {
+          confirmedRedemption = null;
+          const preview = await ctx.api.redeemReset(inputs.account, inputs.code, inputs.password, true);
+          if (submittedRevision !== inputRevision) return;
+          if (!preview || preview.preview !== true) {
+            status.textContent = 'The password preview response was not valid. Your password has not been changed.';
+            status.hidden = false;
+            return;
+          }
+          status.hidden = true;
+          const confirmed = await confirmDialog({
+            title: 'Confirm your new password',
+            body: `The reset code is valid. ${agentImpact(preview)} All existing sessions will be signed out.`,
+            confirmLabel: 'Set password',
+          });
+          if (!confirmed || submittedRevision !== inputRevision) return;
+          confirmedRedemption = inputs;
+          await finalRedeem();
+        }
+        confirmedRedemption = null;
+        ctx.root.replaceChildren(login(ctx));
+      } catch (error) {
+        if (error.status !== 429) confirmedRedemption = null;
+        status.textContent = error.status === 401 || error.status === 404 ? 'That reset code is not valid or has expired. Ask your administrator for a new one.' : describe(error);
+        status.hidden = false;
+      }
+    } finally {
+      submitting = false;
     }
   });
   // Once the card is in the page (kittrial-5bb.503).

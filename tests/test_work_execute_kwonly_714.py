@@ -49,6 +49,7 @@ EXPECTED_KWONLY = (
     ('standards_context', None),
     ('rows', None),
     ('attention_service', False),
+    ('attention_bound', None),
     ('own_actors', None),
     ('nudges', None),
     ('full', False),

@@ -99,30 +99,57 @@ def identity(value):
     if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,160}',value):raise ValueError('Invalid task/item ID')
     return value
 
-def task_row(rows,task):
+def task_row(rows,task,index=None):
     identity(task)
-    found=[r for r in rows if r.get('id')==task]
+    found=(index['by_id'].get(task,[]) if index is not None else [r for r in rows if r.get('id')==task])
     if len(found)!=1:raise ValueError('Task missing or duplicated')
     if found[0].get('malformed'):
         raise ValueError('Task %s is malformed: %s'%(task,found[0].get('error') or 'JSON nested too deeply'))
     return found[0]
 
-def snapshot(rows,project,task,exclude=None,normalize_ids=False):
+
+def snapshot_index(rows):
+    """One pass over the rows for snapshot/task lookups (kittrial-5bb.596 r3 F2): a light projection of
+    many rows must not scan the whole export for every task. Preserves duplicate ids and event parents.
+
+    The index keeps raw rows; snapshot() applies the kittrial-5bb.529 visibility rules on both the
+    index None and index given paths (record anchors, record comments on task and event rows)."""
+    by_id={}; events={}
+    for row in rows:
+        if not isinstance(row,dict):continue
+        rid=row.get('id')
+        if isinstance(rid,str):by_id.setdefault(rid,[]).append(row)
+        if row.get('issue_type')=='event':
+            seen=set()
+            for dep in row.get('dependencies') or []:
+                if isinstance(dep,dict) and dep.get('type')=='parent-child' and isinstance(dep.get('depends_on_id'),str):
+                    parent=dep['depends_on_id']
+                    if parent in seen:continue
+                    seen.add(parent)
+                    events.setdefault(parent,[]).append(row)
+    return {'by_id':by_id,'events_by_parent':events}
+
+
+def snapshot(rows,project,task,exclude=None,normalize_ids=False,index=None):
     from reserved_comments import is_record_anchor,is_record_comment
-    issue=task_row(rows,task)
+    issue=task_row(rows,task,index=index)
     # Reference/proposal/settings/capability record comments never reach a history,
     # brief or checkpoint read, on an anchor, the task row or any child event row
-    # (kittrial-5bb.64, kittrial-5bb.529 r3).
+    # (kittrial-5bb.64, kittrial-5bb.529 r3). Both the indexed and unindexed paths
+    # filter after selecting event rows, so the index never leaks them.
     def _visible_comments(row,skip_id=None):
         return [c for c in (row.get('comments') or [])
                 if not isinstance(c,dict) or ((skip_id is None or c.get('id') is None or str(c.get('id'))!=skip_id)
                                               and not is_record_comment(c.get('text')))]
     selected=[dict(issue,comments=_visible_comments(issue,skip_id=exclude))]
+    if index is None:
+        event_rows=[r for r in rows if r.get('issue_type')=='event' and r['id']!=task and any(d.get('type')=='parent-child' and d.get('depends_on_id')==task for d in (r.get('dependencies') or []))]
+    else:
+        event_rows=[r for r in index['events_by_parent'].get(task,()) if r.get('id')!=task]
     selected.extend(
         dict(r,comments=_visible_comments(r))
-        for r in rows
-        if r.get('issue_type')=='event' and r['id']!=task and not is_record_anchor(r)
-        and any(d.get('type')=='parent-child' and d.get('depends_on_id')==task for d in (r.get('dependencies') or []))
+        for r in event_rows
+        if not is_record_anchor(r)
     )
     entries=build_entries(selected,normalize_ids=normalize_ids)
     # Titles live in task state; history carries immutable entry content, not a
@@ -1143,11 +1170,11 @@ def pending_other_comments(entries, owner, selected=None, acknowledged=None, aut
         comment_caller=comment_caller))
 
 
-def checkpoint_snapshot(rows, row, state):
+def checkpoint_snapshot(rows, row, state, index=None):
     """One full activity snapshot for both queue selection and displayed fields."""
     has_checkpoint = state['current'] is not None and not state['invalid']
     project = untoken(state['current'][0]['activity_cursor']).get('project', 'work-queue') if has_checkpoint else 'work-queue'
-    return snapshot(rows, project, row['id'])
+    return snapshot(rows, project, row['id'], index=index)
 
 
 def checkpoint_selection(full, state, index, comment, cache=None):
@@ -2612,7 +2639,7 @@ def lane_not_before(row,task):
     return value
 
 
-def checkpoint_queue_fields(rows,row,state=None,provenance_writes=True,full=None,selection_cache=None):
+def checkpoint_queue_fields(rows,row,state=None,provenance_writes=True,full=None,selection_cache=None,index=None):
     """Bounded queue fields; share the brief's linked state and full-row snapshot.
 
     This is the ONE computation of the newer-activity fields (kittrial-5bb.354,
@@ -2639,7 +2666,7 @@ def checkpoint_queue_fields(rows,row,state=None,provenance_writes=True,full=None
         # task's full snapshot for every row. The project name only seeds the snapshot's
         # task key; the marker reads entries and task fields, never the project.
         has_checkpoint=state['current'] is not None and not state['invalid']
-        full=full if full is not None else checkpoint_snapshot(rows,row,state)
+        full=full if full is not None else checkpoint_snapshot(rows,row,state,index=index)
         wait_marker=wait_activity_marker(full,row)
         # The lane's wake time does not depend on a checkpoint either (kittrial-5bb.509):
         # it is the holder's newest lane-state record's own field, carried beside the

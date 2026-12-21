@@ -3448,7 +3448,8 @@ revoked one that was wider then seeded the next renewal once nothing worked).
   `agent_ids` and `target_credential_ids`, captured before revocation/pruning.
   These events have no project ID: project-filtered HTTP audit reads do not expose
   them. They are available only in the private service state; no new audit-read
-  permission or endpoint is implied.
+  permission or endpoint is implied. On `accounts.disable`, `agent_ids` names only agents
+  with classified live credentials and `owner_agent_ids` separately names every owned agent.
   "Newest" is by the host clock at issue, so after a backward clock
   step a newer dead record can be deleted before an older one; nothing but that short
   history depends on the order.
@@ -4735,8 +4736,50 @@ accounts are throttled before the token is examined, and a failure feeds both ac
 the token match never selects a throttle bucket. Failed-redemption audits contain neither the
 identifier nor the code and each 401 refusal writes one audit entry, successes name only the
 resolved account ID, and repeated 429 responses use the invite routes' audit-flood suppression.
-A password change or reset revokes every session for the account, including the session that
-requested a password change.
+A password change, reset redemption or account disable always revokes every session and
+worker credential for the account. The effective agent credential policy controls only
+agent credentials: Office always revokes them; a validated Home policy whose
+`revoke_agent_credentials_on_account_change` is exactly `false` keeps them. An unreadable
+or malformed policy fails closed to revocation. A kept credential cannot authenticate or
+refresh while its owner is disabled; any future account re-enable must revoke those
+credentials or explicitly ask about them. No account re-enable route is added.
+
+A superuser issuing a reset under Home may choose revocation instead of the default keep;
+Office and any effective policy requiring revocation refuse a keep request. The resolved
+choice is frozen on the reset record. Redemption accepts no keep/revoke input: a frozen
+revoke stays revoked, and a frozen keep becomes revoke if the current policy tightens or
+cannot be read. A legacy token without the field, or a malformed value, revokes. Issuing
+the token itself changes no credentials.
+
+Dedicated preview routes are available at `POST /v1/accounts/reset/redeem/preview`,
+`POST /v1/accounts/{id}/reset/redeem/preview`, `POST /v1/accounts/{id}/password/preview`
+and `POST /v1/accounts/{id}/disable/preview`. Their request bodies are the corresponding
+final fields without a `preview` field. A released server that does not know these routes
+refuses them instead of performing the final mutation. The older routes retain their
+optional JSON boolean `preview` for compatibility, but the browser and Python client use
+only the dedicated routes. A valid preview performs the same password, live-token,
+account-binding, enabled and expiry checks and returns each currently unrevoked agent
+credential's ID, agent ID/name and intended `keep`/`revoke` disposition without consuming
+the token or changing the account. Authenticated previews run after the final operation's
+authority, password and ownership guards. Previews reveal nothing for an invalid or
+mismatched reset token and never let the requester choose a disposition. The browser shows
+this impact and requires a separate explicit confirmation before the final mutation. If
+that final request is throttled after confirmation, resubmitting unchanged inputs retries
+the final request rather than consuming another preview attempt. Any input edit expires
+that confirmation, and a form never starts a second submission while one is in flight.
+
+Compatibility: the final password-change, reset-issue and account-disable routes now
+refuse unknown top-level JSON body fields with 422 `invalid_payload` instead of ignoring
+them. Released browser and Python clients send only the documented fields; third-party
+integrations must remove any extra fields before upgrading.
+
+Reset-issue audit entries record the frozen policy choice and projected credential/agent
+IDs under `projected_*` keys, plus whether issuing withdrew a previous reset. Final
+password-change, redemption and disable audit entries record the recomputed revoked and
+kept credential IDs and policy choice, including `committed-unsaved` rather than durable
+success when the whole-state save fails before atomic replacement. Their `agent_ids` come
+only from the classified credential rows; account disable separately records every owned
+agent under `owner_agent_ids`. Audit metadata is complete before the event is appended.
 
 The server remains the authority: `http_auth.py` refuses an empty password and one longer
 than 1024 characters, refuses one shorter than the configured minimum with a sentence
@@ -4774,8 +4817,13 @@ profile and source. `PATCH` accepts a profile or any of the five settings with a
 can read or change the policy. Changing profile applies the selected defaults before any
 explicit settings in the same PATCH. The lifetime is a whole number from 1 through 366.
 Warnings are zero to disable or whole days up to the lifetime. An enabled urgent band
-must be below the warning band. The two switches require JSON booleans. The service saves
-each change and its actor, reason and before/after values together in the state and audit.
+must be below the warning band. The two switches require JSON booleans. Office always
+revokes agent credentials on account change: PATCH refuses `profile=office` together with
+`revoke_agent_credentials_on_account_change=false` with `Office always revokes agent
+credentials on account change (decision kittrial-2cic)`. A stored Office record written
+before this rule with that switch false is not honoured; GET reports its effective value
+as true. The service saves each accepted change and its actor, reason and before/after
+values together in the state and audit.
 
 Worker credentials, sessions, reset values and keys already issued keep their deadlines.
 The common issuance path applies the effective lifetime to agent creation, new keys,

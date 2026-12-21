@@ -4775,6 +4775,34 @@ def own_queue_tasks(queue, actor=None):
     return {'tasks':tasks,'complete':bool(queue.get('complete'))}
 
 
+#: The fields the Agents page attention reads from a service queue item (kittrial-5bb.596 r3 F2). The
+#: direct read's light snapshot carries only these; the work path's full rows project to the same shape
+#: through :func:`agent_page_light_item`, one shared projection for the parity pin.
+AGENT_PAGE_LIGHT_ITEM_FIELDS = ('id', 'project_id', 'title', 'status', 'assignee', 'review_state',
+                                'contribution', 'open_requests', 'claimable', 'recommended_by', 'recommended',
+                                'contribution_author', 'pending_review_requests', 'assignment_notices')
+AGENT_PAGE_LIGHT_ATTENTION_FIELDS = (
+    'assignee_comment_pending', 'pending_change_requests', 'open_items', 'blocking_items',
+    'redelivered', 'open_review_items', 'open_review_items_total', 'checkpoint_at', 'newer_activity',
+    'newer_activity_marker', 'newer_activity_fields', 'wait_newer_activity_marker', 'lane_not_before',
+    'newer_activity_by_others', 'newer_activity_own', 'newer_activity_coverage',
+    'unresolved_directions', 'wake_summary')
+
+
+def agent_page_light_item(item):
+    """The light Agents-page view of one service queue item (kittrial-5bb.596 r3 F2).
+
+    The direct read already builds only this much; the work path's full rows are projected through this
+    SAME function in the parity test, so the two cannot drift apart field by field."""
+    if not isinstance(item, dict):
+        return item
+    light = {field: item.get(field) for field in AGENT_PAGE_LIGHT_ITEM_FIELDS}
+    attention = item.get('attention')
+    light['attention'] = ({field: attention.get(field) for field in AGENT_PAGE_LIGHT_ATTENTION_FIELDS}
+                          if isinstance(attention, dict) else attention)
+    return light
+
+
 class EndpointBackend:
     """Production seam: map authorized HTTP operations onto canonical ``endpoint.py``.
 
@@ -7994,22 +8022,27 @@ class EndpointBackend:
         def read(args):
             reply = endpoint.execute(Path(self.root), {'project': project_id, 'actor': self.actor_namespace + '/read',
                                                        'action': 'work', 'args': list(args)},
-                                     authority_config=config, rows=rows, authority_state=authority_state)
+                                     authority_config=config, rows=rows, authority_state=authority_state,
+                                     attention_bound=self.QUEUE_MAX_PAGES * MAX_PAGE)
             if not isinstance(reply, dict) or reply.get('returncode') != 0:
                 raise uncertain('The direct read was refused')
             return json.loads(reply.get('stdout') or 'null')
         snapshot = self._paged_queue(project_id, read, True)
-        kept = [item['id'] for item in snapshot['items']
+        items = [agent_page_light_item(item) for item in snapshot.get('items') or []]
+        light = dict(snapshot, items=items)
+        kept = [item['id'] for item in items
                 if item.get('status') == 'closed' and isinstance(item.get('id'), str)]
-        return snapshot, kept
+        return light, kept
 
     def agent_page_direct(self, project_ids, prepared=None):
-        """kittrial-5bb.592 r5-r7: the authorized projects' queues in ONE read-only dolt process (PM a-f, V1-V6, R1-R5).
+        """kittrial-5bb.592 r5-r7, .596 r3 F2: the authorized projects' queues in ONE read-only dolt process.
 
         {pid: snapshot or None}; None means that project takes the work path for this request. A project is read
         here only with a usable index (same database, same host fingerprints) and a guard that still matches; after a
-        COMPLETE read its index rolls forward to this batch's own moment. ``prepared``, when given, is filled with
-        what the work path needs to rebuild the index of each candidate that falls back, from the SAME batch (its
+        COMPLETE read its index rolls forward to this batch's own moment. A project with an ABSENT index whose working
+        set is clean is read in the SAME batch and its index is built from it, so a cold page costs ONE batch and no
+        work processes; a damaged index or a dirty working set keeps the work path. ``prepared``, when given, is filled
+        with what the work path needs to rebuild the index of each candidate that falls back, from the SAME batch (its
         clock and guard): a page never starts a second dolt client (r7, codexrev 9). Linux only.
         """
         import agent_page_direct as direct
@@ -8017,18 +8050,21 @@ class EndpointBackend:
         if not sys.platform.startswith('linux') or not direct.enabled(Path(self.root)):
             return results                      # r6/r7: Linux-only, and the deployment may turn it off
         candidates = self._direct_candidates(project_ids)
-        chosen, index, others = [], {}, []
+        chosen, cold, index, others = [], [], {}, []
         for pid, (path, database, fingerprint) in candidates.items():
             entry = direct.read_index(path)
             if direct.index_usable(entry, database, fingerprint):
                 chosen.append((pid, database))
                 index[pid] = entry
+            elif direct.index_absent(path):
+                cold.append((pid, database))
             else:
                 others.append((pid, database))
-        if not chosen and not others:
+        if not chosen and not cold and not others:
             return results
         try:
-            answer = direct.run_batch(Path(self.root), direct.build_batch(chosen, index, guard_only=others))
+            answer = direct.run_batch(Path(self.root), direct.build_batch(
+                chosen, index, guard_only=others, cold=cold))
             clock = direct.batch_clock(answer)
         except (direct.DirectReadFailed, KeyError, IndexError, TypeError, ValueError):
             return results
@@ -8042,19 +8078,39 @@ class EndpointBackend:
                     direct.working_set_clean(answer, pid):
                 path, database, fingerprint = candidates[pid]
                 prepared[pid] = (path, database, fingerprint, clock, guard)
+
+        def write_built(pid, guard, kept):
+            path, database, fingerprint = candidates[pid]
+            try:
+                direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
         for pid, _database in others:
             prepare(pid)
-        if not chosen:
-            return results
-        # The live authority document, parsed ONCE for every project's work read (not up to twice per project).
-        try:
-            import http_authority
-            authority_state = http_authority.read_state(self.authority_store)
-        except Exception:                       # noqa: BLE001 - each read then reads it itself, as the work path does
-            authority_state = None
-        if not isinstance(authority_state, dict):
-            authority_state = None
-        for pid, database in chosen:
+        authority_state = None
+        if chosen or cold:
+            try:
+                import http_authority
+                authority_state = http_authority.read_state(self.authority_store)
+            except Exception:                   # noqa: BLE001 - each read then reads it itself, as the work path does
+                authority_state = None
+            if not isinstance(authority_state, dict):
+                authority_state = None
+        # F2: an absent index on a clean working set reads directly from this same batch and builds its index.
+        for pid, _database in cold:
+            guard = answer.get('%s/guard' % pid)
+            if not direct.working_set_clean(answer, pid) or not (isinstance(guard, list) and len(guard) == 1):
+                continue
+            try:
+                snapshot, kept = self._direct_snapshot(pid, direct.export_rows(answer, pid), authority_state)
+            except Exception:                   # noqa: BLE001 - any failure: the work path for this project
+                prepare(pid)
+                continue
+            results[pid] = snapshot
+            if isinstance(snapshot, dict) and snapshot.get('complete') is True:
+                write_built(pid, guard, kept)
+        for pid, _database in chosen:
             guard = answer.get('%s/guard' % pid)
             if not direct.guard_matches(index[pid], guard):
                 prepare(pid)
@@ -8069,13 +8125,8 @@ class EndpointBackend:
                 # r7, codexrev 2: a partial read (the queue truncated at its bound) is shown as partial and never
                 # replaces the index: its kept ids are only a part.
                 continue
-            path, database, fingerprint = candidates[pid]
-            if not direct.index_needs_write(index[pid], kept, clock):
-                continue
-            try:
-                direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
+            if direct.index_needs_write(index[pid], kept, clock):
+                write_built(pid, guard, kept)
         return results
 
     def agent_page_prepare(self, project_ids):
@@ -9559,17 +9610,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                 public, stored = fn()
         except UncertainOutcome as error:
             self.service.idempotency_unknown(digest)
-            event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
-                                       project_id=project_id, reason=reason or 'uncertain')
             # The lifecycle write records the step's task, dimension and deterministic
             # operation identity on an uncertain answer too, so the integration-check
             # ledger can say which step to resume with the same identity
             # (kittrial-5bb.383). Other routes carry no such metadata.
-            if audit_metadata:
-                event.update(audit_metadata)
+            metadata = dict(audit_metadata or {})
             err_detail = getattr(error, 'detail', None)
             if isinstance(err_detail, dict) and err_detail.get('comment_id') is not None:
-                event['comment_id'] = err_detail['comment_id']
+                metadata['comment_id'] = err_detail['comment_id']
+            self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
+                               project_id=project_id, reason=reason or 'uncertain', metadata=metadata)
             self.service.store.save()
             msg = getattr(error, 'message', None) or (
                 self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY
@@ -9606,10 +9656,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # A narrowing (revoke, demote, remove, disable) whose save failed keeps its effect in memory
                 # (kittrial-5bb.487, http_auth.Service._save_narrowing). Its audit event says so; it is
                 # written with the next save that succeeds, together with the narrowing itself.
-                event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed-unsaved',
-                                           project_id=project_id, reason=reason)
-                if audit_metadata:
-                    event.update(audit_metadata)
+                self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed-unsaved',
+                                   project_id=project_id, reason=reason, metadata=audit_metadata)
             raise
         # The server's time of the write, at the top level of the answer and of what is kept for
         # a retry, so that the same request sent again is answered with the time the write was
@@ -9651,10 +9699,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                             project_id, self._lanes_actor(ctx.principal), task, note,
                         )
             if audit_success:
-                event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
-                                           project_id=project_id, reason=reason)
-                if audit_metadata:
-                    event.update(audit_metadata)
+                self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
+                                   project_id=project_id, reason=reason, metadata=audit_metadata)
             if state_saved:
                 # Credential issuance/revocation owns a persistence boundary. A
                 # crash before its receipt must not replay a nonexistent credential.
@@ -11901,50 +11947,100 @@ class ApiHandler(BaseHTTPRequestHandler):
                                                 ctx.query.get('username'),
                                                 request_id=ctx.request_id)
 
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/password/preview')
+    def account_password_preview(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('current_password', 'new_password'), 'A password change preview')
+        return 200, self.service.change_password(
+            ctx.principal, ctx.params['uid'], payload.get('current_password'),
+            payload.get('new_password'), source=self._source(),
+            shared_source=self._source_is_shared(), preview=True)
+
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/password')
     def account_password(self, ctx):
         payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('current_password', 'new_password', 'preview'), 'A password change')
+        preview = payload.get('preview', False)
+        if type(preview) is not bool:
+            raise invalid('preview must be a boolean')
+        if preview:
+            return 200, self.service.change_password(
+                ctx.principal, ctx.params['uid'], payload.get('current_password'),
+                payload.get('new_password'), source=self._source(),
+                shared_source=self._source_is_shared(), preview=True)
+        metadata = {}
 
         def change():
-            result = self.service.change_password(ctx.principal, ctx.params['uid'],
-                                                  payload.get('current_password'),
-                                                  payload.get('new_password'),
-                                                  source=self._source(),
-                                                  shared_source=self._source_is_shared())
+            try:
+                result = self.service.change_password(ctx.principal, ctx.params['uid'],
+                                                      payload.get('current_password'),
+                                                      payload.get('new_password'),
+                                                      source=self._source(),
+                                                      shared_source=self._source_is_shared())
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
             return result, result
         return self._mutate(ctx, 'accounts.password', None, change,
                             capability=CAP_ACCOUNTS_ADMIN,
                             allow_self_user=ctx.params['uid'],
-                            idempotent=bool(ctx.idempotency_key))
+                            idempotent=bool(ctx.idempotency_key), audit_metadata=metadata)
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/reset')
     def account_reset(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('revoke_agent_credentials_on_account_change',), 'A reset request')
+        if 'revoke_agent_credentials_on_account_change' in payload and \
+                type(payload['revoke_agent_credentials_on_account_change']) is not bool:
+            raise invalid('revoke_agent_credentials_on_account_change must be a boolean')
+        requested = payload.get('revoke_agent_credentials_on_account_change')
+        metadata = {}
+
         def issue():
-            result = self.service.issue_reset(ctx.principal, ctx.params['uid'],
-                                              request_id=ctx.request_id)
+            try:
+                result = self.service.issue_reset(
+                    ctx.principal, ctx.params['uid'], request_id=ctx.request_id,
+                    revoke_agent_credentials_on_account_change=requested)
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
             # The reset value is delivered exactly once; an idempotent replay must
             # return metadata only, never the value again.
             stored = {key: value for key, value in result.items() if key != 'reset_value'}
             stored['reset_value_available'] = False
             return result, stored
         return self._mutate(ctx, 'accounts.reset', None, issue, status=201,
-                            capability=CAP_ACCOUNTS_ADMIN, replay_status=200)
+                            capability=CAP_ACCOUNTS_ADMIN, replay_status=200,
+                            audit_metadata=metadata)
 
-    def _account_reset_redeem(self, ctx, identifier, exact_id):
+    def _account_reset_redeem(self, ctx, identifier, exact_id, force_preview=False):
         payload = ctx.payload or {}
-        allowed = ('reset_value', 'new_password') if exact_id else \
-            ('identifier', 'reset_value', 'new_password')
+        allowed = ['reset_value', 'new_password'] if exact_id else \
+            ['identifier', 'reset_value', 'new_password']
+        if not force_preview:
+            allowed.append('preview')
+        metadata = {}
         try:
             refuse_unknown_fields(payload, allowed, 'A reset redemption')
+            preview = force_preview or payload.get('preview', False)
+            if type(preview) is not bool:
+                raise invalid('preview must be a boolean')
             result = self.service.redeem_reset(identifier, payload.get('reset_value'),
                                                payload.get('new_password'), source=self._source(),
-                                               shared_source=self._source_is_shared(), exact_id=exact_id)
+                                               shared_source=self._source_is_shared(), exact_id=exact_id,
+                                               preview=preview)
+            if preview:
+                return 200, result
+            metadata.update(result.pop('_account_change_audit'))
         except Exception as error:
             if getattr(error, 'kept_narrowing', False):
                 # kittrial-5bb.487: the new password was taken back, the sessions and credentials it
                 # ended stay ended; this route is not a _mutate route, so it says so here itself.
                 self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed-unsaved',
-                                   reason='account=%s' % error.reset_user_id)
+                                   reason='account=%s' % error.reset_user_id,
+                                   metadata=getattr(error, 'account_change_audit', {}))
             elif isinstance(error, HttpError):
                 if error.status == 429 and invites.quiet_throttle(self.service, self._source(),
                                                                   self._source_is_shared()):
@@ -11959,9 +12055,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         # Redemption is anonymous but token-authorized: record the resolved account, never the
         # supplied identifier, reset value or new password.
         self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed',
-                           reason='account=%s' % result['id'])
+                           reason='account=%s' % result['id'], metadata=metadata)
         self.service.store.save()
         return 200, result
+
+    @route('POST', r'/v1/accounts/reset/redeem/preview', anonymous=True, csrf=False)
+    def account_reset_redeem_preview_by_name(self, ctx):
+        payload = ctx.payload or {}
+        return self._account_reset_redeem(ctx, payload.get('identifier'), exact_id=False,
+                                          force_preview=True)
+
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/reset/redeem/preview', anonymous=True,
+           csrf=False)
+    def account_reset_redeem_preview(self, ctx):
+        return self._account_reset_redeem(ctx, ctx.params['uid'], exact_id=True, force_preview=True)
 
     @route('POST', r'/v1/accounts/reset/redeem', anonymous=True, csrf=False)
     def account_reset_redeem_by_name(self, ctx):
@@ -12097,6 +12204,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise
         return self._mutate(ctx, 'invites.accept', None, accept, status=201, capability=CAP_AGENTS,
                             replay_status=200)
+
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable/preview')
+    def account_disable_preview(self, ctx):
+        refuse_unknown_fields(ctx.payload or {}, (), 'An account disable preview')
+        return 200, self.service.disable_user(ctx.principal, ctx.params['uid'], preview=True)
 
     # -- interview links (kittrial-5bb.672, slice 1; interview_links.py, interview_store.py) ------------
     #
@@ -12571,10 +12683,23 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable')
     def account_disable(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('preview',), 'An account disable')
+        preview = payload.get('preview', False)
+        if type(preview) is not bool:
+            raise invalid('preview must be a boolean')
+        if preview:
+            return 200, self.service.disable_user(ctx.principal, ctx.params['uid'], preview=True)
         metadata = {}
+
         def disable():
-            metadata.update(self._revocation_metadata(user_id=ctx.params['uid']))
-            return self._account_disabled(ctx)
+            try:
+                result, _ = self._account_disabled(ctx)
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
+            return result, result
         return self._mutate(ctx, 'accounts.disable', None,
                             disable, audit_metadata=metadata,
                             capability=CAP_ACCOUNTS_ADMIN,
@@ -14449,12 +14574,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         out.update(fields)
         return out
 
-    def _project_agent_has_actionable(self, principal, project_id, agent_item, *, moment=None):
+    def _project_agent_has_actionable(self, principal, project_id, agent_item, *, moment=None,
+                                      page_reads=None, credential_ids=None):
         """Whether ``agent_item`` has actionable work in ``project_id`` (M12, kittrial-5bb.637).
 
         Reuses :meth:`_agent_attention` scoped strictly to ``[project_id]`` so held tasks,
         reassignment notices, eligible named reviews, and available claimable work follow the
         exact same actionability rules as the owner view while staying within ``project_id``.
+        The project route passes its one shared project read and index (kittrial-5bb.596 r3 F1).
         """
         aid = agent_item.get('id') if isinstance(agent_item, dict) else None
         if not aid:
@@ -14465,7 +14592,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 scoped = dict(rec, projects=[project_id])
             else:
                 scoped = dict(agent_item, projects=[project_id])
-        att = self._agent_attention(principal, scoped, many=True, moment=moment)
+        att = self._agent_attention(principal, scoped, many=True, moment=moment,
+                                    page_reads=page_reads, credential_ids=credential_ids)
         return bool((att.get('counts') or {}).get('actionable'))
 
     def _attach_lanes_wake(self, rows, project_id):
@@ -15722,14 +15850,20 @@ class ApiHandler(BaseHTTPRequestHandler):
     # Set only while rendering a paged roster, including its review-queue reads.
     _page_worker_credential_ids = None
 
-    def _agent_page_project_reads(self, principal, agents, moment, refresh=None):
+    def _agent_page_project_reads(self, principal, agents, moment, refresh=None, *, capability=CAP_AGENTS,
+                                  only_project=None):
         """Read each page project once, then re-authorize the completed batch.
 
         ``refresh``, when given, is called under the same store lock right after the final authority check, and its
         answer is kept in ``self._agents_page_final``: everything permission-dependent the response shows (the cards,
         their owner-grantable lists, the total and the cursor) comes from it, not from before the reads (r7,
-        codexrev 6). The complete flag counts only the projects that survived that check."""
-        projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
+        codexrev 6). The complete flag counts only the projects that survived that check.
+        The project route (kittrial-5bb.596 r3 F1) passes its one ``project_id`` and its
+        ``CAP_PROJECT_ADMIN`` final check, and receives the same loaded page read."""
+        if only_project is not None:
+            projects = {only_project: None}
+        else:
+            projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
         was_superuser = principal.superuser
         # kittrial-5bb.592 r5: the caller's authorized projects are fixed BEFORE any read (PM b, V1); their queues come
         # from ONE read-only direct read where the backend has it, and a project it cannot vouch for takes the work
@@ -15748,10 +15882,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             memo = getattr(self, '_request_reads', None)
             if memo is None:
                 memo = self._request_reads = {}
+            incomplete = []
             for pid, snapshot in direct_reads.items():
                 if pid in authorized and snapshot is not None:
-                    memo[('queue', pid)] = self._independent_queue(snapshot, pid)
-            self._agents_page_fallback = [pid for pid in authorized if direct_reads.get(pid) is None]
+                    # kittrial-5bb.596 r5 M1 (GLM MUST-1 option A): an incomplete direct snapshot
+                    # (stopped at the page bound) is NOT used as the project's queue; the project
+                    # keeps base's work path and the banner, while other projects stay direct in
+                    # the same batch.
+                    if isinstance(snapshot, dict) and snapshot.get('complete') is True:
+                        memo[('queue', pid)] = self._independent_queue(snapshot, pid)
+                    else:
+                        incomplete.append(pid)
+            self._agents_page_fallback = [pid for pid in authorized
+                                          if direct_reads.get(pid) is None or pid in incomplete]
         loaded = {}
         for project_id in projects:
             if project_id not in authorized:
@@ -15777,7 +15920,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                                                    (getattr(self, '_request_reads', None) or {}).get(('queue', project_id)))
                 except Exception:               # noqa: BLE001 - the next read rebuilds again
                     pass
-            loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings}
+            loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings,
+                                  'index': self._agent_project_index(work, own)}
             # r7 (codexrev 2): a project whose queue read is partial (truncated at the bound), by either path, makes
             # the page not complete.
             queue = (getattr(self, '_request_reads', None) or {}).get(('queue', project_id))
@@ -15787,14 +15931,64 @@ class ApiHandler(BaseHTTPRequestHandler):
         # Native reads are finished before taking the authority lock. A lost
         # project contributes neither an attention result nor a timing sample.
         with self.service.store.lock:
-            self.service.check_authority(principal, None, CAP_AGENTS, moment=moment)
-            if was_superuser and not principal.superuser:
-                raise forbidden('Agent list authority changed')
+            if only_project is None:
+                self.service.check_authority(principal, None, capability, moment=moment)
+                if was_superuser and not principal.superuser:
+                    raise forbidden('Agent list authority changed')
+            else:
+                self.service.check_authority(principal, only_project, capability, moment=moment)
             final = {pid: read for pid, read in loaded.items()
                      if self._agent_may_read(principal, pid, moment=moment if read['work'] is not None else None)}
             self._agents_page_fallback = [pid for pid in (self._agents_page_fallback or []) if pid in final]
             self._agents_page_final = refresh() if refresh is not None else None
             return final
+
+    @staticmethod
+    def _attention_row_base(value):
+        """The first actor segment, the widest bucket a sub-label can belong to (for the per-request index)."""
+        if not isinstance(value, str) or not value:
+            return None
+        return value.rstrip('/').split('/', 1)[0]
+
+    @classmethod
+    def _agent_project_index(cls, work, own):
+        """Per-request lookup tables over one project's rows for agent attention (kittrial-5bb.596 r3 F1).
+
+        Built once per project and shared by every card on the request, so the claimable, reassignment,
+        named-review, review and own-task loops do not walk all T rows for each of N agents. Every lookup
+        keeps the row order of the project read; the per-decision predicates are unchanged."""
+        from review_workflow import author_key
+        rows = [task for task in ((work or {}).get('tasks') or []) if isinstance(task, dict)]
+        index = {'claimable': [row for row in rows if row.get('claimable') is True],
+                 'reassigned': {}, 'named': {}, 'own': {},
+                 'review': [row for row in rows if row.get('review_state') == 'awaiting-review'
+                            and row.get('status') != 'closed']}
+        for row in rows:
+            raw_notices = row.get('assignment_notices')
+            if isinstance(raw_notices, dict):
+                raw_notices = raw_notices.get('items')
+            seen = set()
+            for entry in raw_notices or ():
+                if not isinstance(entry, dict):
+                    continue
+                notice = entry.get('notice') if isinstance(entry.get('notice'), dict) else entry
+                base = cls._attention_row_base(notice.get('from'))
+                if base and base not in seen:
+                    seen.add(base)
+                    index['reassigned'].setdefault(base, []).append(row)
+            seen = set()
+            for request in cls._pending_review_requests_for_row(row):
+                key = author_key(request.get('reviewer'))
+                if isinstance(key, str) and key and key not in seen:
+                    seen.add(key)
+                    index['named'].setdefault(key, []).append(row)
+        for task in (own or {}).get('tasks') or ():
+            if not isinstance(task, dict):
+                continue
+            base = cls._attention_row_base(task.get('assignee'))
+            if base:
+                index['own'].setdefault(base, []).append(task)
+        return index
 
     def _agent_page_timing(self, count, page_reads):
         # kittrial-5bb.592 r5: the direct read IS the queue read for the projects it answered, so its time is counted
@@ -16245,10 +16439,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         pid = ctx.params['pid']
         raw_items = self.service.list_project_agents(ctx.principal, pid)
         moment = self.service._expiry_now()
-        items = [self._attach_project_agent_wake(
-                     item, has_actionable_work=self._project_agent_has_actionable(
-                         ctx.principal, pid, item, moment=moment), moment=moment)
-                 for item in raw_items]
+        # kittrial-5bb.596 r3 F1: one shared project read (direct when usable, work path once otherwise),
+        # one per-request row index for every card, and the same Server-Timing phases as /v1/agents.
+        page_reads = self._agent_page_project_reads(
+            ctx.principal, [{'projects': [pid]}], moment,
+            capability=CAP_PROJECT_ADMIN, only_project=pid)
+        items = []
+        for item in raw_items:
+            credential_ids = [c['id'] for c in item.get('credentials') or []
+                              if isinstance(c, dict) and isinstance(c.get('id'), str)]
+            items.append(self._attach_project_agent_wake(
+                item, has_actionable_work=self._project_agent_has_actionable(
+                    ctx.principal, pid, item, moment=moment, page_reads=page_reads,
+                    credential_ids=credential_ids), moment=moment))
+        self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
         return 200, {'project': pid, 'items': items, 'total': len(items),
                      'generated_at': now_iso(self.service._now())}
 
@@ -16921,6 +17125,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         claiming_modes = {}
         moment = self.service._expiry_now() if moment is None else moment
         for project_id in agent.get('projects') or []:
+            project_index = None
             if page_reads is None:
                 if not self._agent_may_read(principal, project_id, moment=moment):
                     continue
@@ -16931,6 +17136,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if project is None:
                     continue
                 claiming_mode = project['claiming']
+                project_index = project.get('index')
             claiming_modes[project_id] = claiming_mode
             # The guidance acknowledgement (kittrial-5bb.325) is this agent's own move in
             # every project it may read: one row per project whose current version this
@@ -16957,7 +17163,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             else:
                 read = project['work']
                 if read is not None:
-                    own = self._agent_owned_rows(project['own'], actor)
+                    if project_index is not None:
+                        base = self._attention_row_base(actor)
+                        own_snapshot = project['own']
+                        own = {'tasks': [task for task in project_index['own'].get(base, [])
+                                         if actor_holds(task.get('assignee'), actor)],
+                               'complete': own_snapshot.get('complete')}
+                    else:
+                        own = self._agent_owned_rows(project['own'], actor)
             if read is None:
                 # A failed, still-authorized read is unknown work.
                 counts['read_errors'] += 1
@@ -17098,19 +17311,30 @@ class ApiHandler(BaseHTTPRequestHandler):
                         5, 'review-state', project_id, task,
                         'Review state %s: %s.' % (review or 'unknown', action['text']),
                         who=action['who'], **details))
-            for task in read['tasks']:
-                # The one bounded interpretation (kittrial-5bb.6 deliverable b): a row the
-                # shared predicate calls claimable, not "any open unassigned task". Epics,
-                # decisions, gates, jobs, record anchors, delivered work and owned work are
-                # therefore never offered as claimable suggestions.
-                if task.get('claimable') is True:
-                    counts['claimable'] += 1
-                    if len(claimable_actions) < AGENT_CLAIMABLE_LIMIT:
+            if project_index is not None:
+                # The one bounded interpretation (kittrial-5bb.6 deliverable b): the index holds exactly
+                # the rows the shared predicate calls claimable. The count is the same for every agent
+                # on the page; only the bounded action list is built per card.
+                claimable_rows = project_index['claimable']
+                counts['claimable'] += len(claimable_rows)
+                room = AGENT_CLAIMABLE_LIMIT - len(claimable_actions)
+                if room > 0:
+                    for task in claimable_rows[:room]:
                         claimable_actions.append(self._agent_action(
                             4, 'claimable-task', project_id, task,
                             'Open, unclaimed work the agent may take.'))
+            else:
+                for task in read['tasks']:
+                    if task.get('claimable') is True:
+                        counts['claimable'] += 1
+                        if len(claimable_actions) < AGENT_CLAIMABLE_LIMIT:
+                            claimable_actions.append(self._agent_action(
+                                4, 'claimable-task', project_id, task,
+                                'Open, unclaimed work the agent may take.'))
             # kittrial-5bb.637: reassignment-away notices wake the worker immediately to stop.
-            for task in read['tasks']:
+            reassigned_rows = (project_index['reassigned'].get(self._attention_row_base(actor), [])
+                               if project_index is not None else read['tasks'])
+            for task in reassigned_rows:
                 reassigned = self._reassigned_away_notice(task, actor)
                 if reassigned is not None:
                     counts['reassigned_away'] += 1
@@ -17123,8 +17347,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                         reassigned_by=reassigned.get('assigned_by'),
                         reassigned_at=reassigned.get('at')))
             # Named review requests reach THIS agent regardless of effective_role ('worker' included).
+            if project_index is not None:
+                from review_workflow import author_key
+                actor_key = author_key(actor)
+                named_rows = project_index['named'].get(actor_key, []) if isinstance(actor_key, str) else []
+                review_rows = project_index['review']
+            else:
+                named_rows = review_rows = read['tasks']
             named_acts, named_ids = self._agent_named_review_actions(
-                principal, agent, project_id, read['tasks'], counts, moment=moment, credential_ids=credential_ids)
+                principal, agent, project_id, named_rows, counts, moment=moment, credential_ids=credential_ids)
             named_review_actions += named_acts
             # Review work for this agent, from the same snapshot (kittrial-5bb.115): one call.
             # When the agent is configured (or queried) as a worker, omit other people's
@@ -17132,7 +17363,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             # and explicitly named review requests (above).
             if effective_role != 'worker':
                 review_actions += self._agent_review_actions(
-                    principal, agent, project_id, read['tasks'], counts, moment=moment,
+                    principal, agent, project_id, review_rows, counts, moment=moment,
                     credential_ids=credential_ids, exclude_tasks=named_ids)
         # Counts cover the read pages; incomplete-source counts are lower bounds.
         # Only the collected suggestions are capped,
