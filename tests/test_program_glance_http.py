@@ -556,6 +556,34 @@ class GlanceAuthorizationTests:
         self.assertEqual(401, answer.status, ('admin probe', answer.data))
         self.assertNotIn('areas', answer.data)
 
+    def test_r4_06_a_401_from_the_first_scope_read_is_the_pages_401(self):
+        # r4-06 (agy R3-N2): the 401 is armed BEFORE the backend's read. The first scope question for north (the host
+        # read inside _program_lanes_as, which decides the scope the backend reads with) meets it. It is the page's
+        # 401: the backend is never asked, and no area is shown.
+        self.member('north', 'sam', 'coordinator')
+        met, reached = [], []
+
+        def host_coordination(project_id, fresh=False, timeout=None):
+            if not met:
+                met.append(project_id)
+                raise http_service.HttpError(401, 'unauthenticated', 'Session expired')
+            return {'schema_version': 1, 'operators': [], 'sessions': [], 'sessions_note': None}
+        inner = self.backend.program
+
+        def program(*args, **kw):
+            reached.append(1)
+            return inner(*args, **kw)
+        self.backend.host_coordination = host_coordination
+        self.backend.program = program
+        try:
+            answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.tokens['sam'])
+        finally:
+            self.backend.program = inner
+        self.assertEqual(['north'], met, 'the fixture: the first scope read asks the host for north')
+        self.assertEqual(401, answer.status, ('first scope read', answer.data))
+        self.assertEqual([], reached, 'the backend read after a 401')
+        self.assertNotIn('areas', answer.data)
+
     def test_rows_name_their_lanes_and_never_show_an_actor_id(self):
         north = self.rows('nora')['north']['glance']
         items = [item for section in ('waits', 'stalls', 'signals') for item in north[section]['items']]
@@ -1287,6 +1315,94 @@ class HostScopeTests(GlanceCase):
                 self.assert_nothing_of_north(answer, view, 'damaged registry, ' + who)
                 south = next(row for row in answer['areas']['items'] if row['area'] == 'south')
                 self.assertTrue(south.get('visible'), (view, who, 'the rest of the page'))
+
+
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class InterfaceGuardTests(unittest.TestCase):
+    """r4-05 (rc-6505A-r3 addendum 1, agy R3-N1): the interfaces section of the full view reads an area through
+    ``interface_rows``, which is not the page's area loop. prog defines iface.quotes.v1 and links ``area``, whose
+    accepted capability consumes it (test_interfaces' own fixture, real records). A bound key whose principal does not
+    hold the actor in ``area`` (another owner, no binding, a registry that cannot be read) gets nothing of ``area``:
+    no read of it, no consumer row, an incomplete section. The same key with the actor bound in ``area`` is the
+    control."""
+
+    ACTOR = 'kim-host'
+
+    def setUp(self):
+        import capability_records
+        import test_interfaces
+        from test_capability_records import entry as capability_entry
+        from test_reference_records import acceptance
+        case = test_interfaces.InterfaceCase('test_shared_anchor_draft_accept_exact_replay_and_reserved_visibility')
+        case.setUp()                        # the fixture alone, composed: none of its own tests runs here
+        self.addCleanup(case.doCleanups)
+        self.operator = test_interfaces.OPERATOR
+        case.apply(test_interfaces.payload())
+        case.accept()
+        case.area.actor = self.operator
+        consumer = capability_entry(operation='draft', operation_id='view-consumer',
+                                    interfaces=[{'iface': 'iface:prog/iface.quotes.v1@2', 'role': 'consumes'}],
+                                    acceptance_state='accepted', acceptance=acceptance())
+        capability_records.apply_native(consumer, self.operator, case.area, case.path.parent / 'area', operator=True,
+                                        operators=[self.operator])
+        self.case, self.root = case, case.path.parent
+        for project in ('prog', 'area'):
+            (self.root / project / '.beads').mkdir(parents=True, exist_ok=True)
+            (self.root / project / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+
+    def full(self, area_registry):
+        endpoint = fixture.endpoint
+        import copy
+        exported = []
+
+        def export(root_, path, run, name=None):
+            exported.append(name or Path(path).name)
+            return copy.deepcopy(self.case.projects[name or Path(path).name])
+
+        def run(command, env, timeout=None):
+            # The native reads go to the fixture's own record double (``bd list`` and ``bd show`` over real records):
+            # the refused area's link fact comes from its program.member-of key alone.
+            where = Path(command[command.index('--directory') + 1]).name
+            rest = list(command[command.index('--directory') + 2:])
+            while rest[:1] in (['--sandbox'], ['--actor']):
+                rest = rest[2:] if rest[0] == '--actor' else rest[1:]
+            self.natives.append((where, rest[:1]))
+            double = self.case.native if where == 'prog' else self.case.area
+            return subprocess.CompletedProcess(command, 0, stdout=double(rest), stderr='')
+        self.natives = []
+        source = RegistrySource({'prog': {self.ACTOR: 'p-kim'}, 'area': area_registry})
+        with patch('read_cache.cached_export_rows', export), patch('sessions.read_registry', source), \
+                patch.object(endpoint, 'configured_operators', lambda root_: [self.operator]), \
+                patch.object(endpoint, 'environment', lambda root_: {}), patch.object(endpoint.native, 'run', run):
+            answer, _warnings = endpoint.program_answer(self.root, self.case.path, 'prog', [], self.ACTOR,
+                                                        key_principal='p-kim', project_path=lambda other: self.root / other)
+        return answer, exported
+
+    def test_r4_05_an_interface_naming_a_refused_area_shows_nothing_of_it(self):
+        import program_isolation
+        ops = {self.operator: 'p-ops'}
+        answer, exported = self.full({self.ACTOR: 'p-kim', **ops})
+        row = answer['interfaces']['items'][0]
+        self.assertEqual(('iface.quotes.v1', [{'area': 'area', 'minimum': 2}]), (row['key'], row['consumers']),
+                         'control: the area the key may read is a consumer')
+        self.assertIn('area', exported)
+        control = next(item for item in answer['areas']['items'] if item['area'] == 'area')
+        self.assertEqual(('linked', True), (control['state'], control['visible']), 'control: the area row')
+        for registry, who in (({self.ACTOR: 'p-ivy', **ops}, 'another owner'), (dict(ops), 'no binding'),
+                              (UNREADABLE, 'registry unreadable')):
+            answer, exported = self.full(registry)
+            self.assertNotIn('area', exported, (who, 'area read'))
+            section = answer['interfaces']
+            self.assertEqual([], section['items'][0]['consumers'], who)
+            self.assertFalse(section['complete'], who)
+            program_isolation.assert_interfaces_section_hidden(self, section, {'area'}, 'unreadable')
+            self.assertNotIn('"area": "area"', json.dumps(section), who)
+            # The row: the area's name and the same link fact the program-links read gives every reader ("linked"),
+            # read from its member-of key alone (r4-01: never its export).
+            row = next(item for item in answer['areas']['items'] if item['area'] == 'area')
+            self.assertEqual(program_view.area_row('area', 'linked'), row, who)
+            self.assertTrue(all(verb in (['list'], ['show']) for where, verb in self.natives if where == 'area'),
+                            (who, self.natives))
 
 
 class PortableScopeTests(unittest.TestCase):
