@@ -1530,8 +1530,16 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset,ori
         views,usage,complete,lambda record:interface_records.flags(record,usage,complete),offset)
 
 
+def _area_owners(area_path):
+    """The area's actor -> principal map, read only when a bound key's scope needs it (``lanes_scope_for``)."""
+    def load():
+        import sessions
+        return sessions.owners(area_path)
+    return load
+
+
 def _glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service,options,operators,when,
-                 authority_config,state,program,program_path,decided):
+                 authority_config,state,program,program_path,decided,key_principal=None,key_projects=None):
     """One readable area's glance row (kittrial-5bb.650.5): the lanes read the full view makes, and the waiting
     read the area's own Waiting page makes, at the same scope and actor, over the same rows."""
     import lanes
@@ -1539,7 +1547,8 @@ def _glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service
     import waits
     from lifecycle import host_snapshot
     from sessions import read_registry
-    scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service)
+    scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,
+                                                        key_projects,operators,_area_owners(area_path))
     registry=read_registry(area_path)
     page=lanes.read(area_rows,lanes_actor,registry,
                     ['--idle-minutes',str(options['idle_minutes']),'--limit',str(program_view.LANE_ROWS_MAX)],
@@ -1566,7 +1575,7 @@ def _glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service
 
 
 def program_answer(root,path,name,args,actor,authority_config=None,key_projects=None,by_service=False,project_path=None,
-                   now=None):
+                   now=None,key_principal=None):
     """(answer, warnings) of one page of the program view (kittrial-5bb.453; PROGRAM_DESIGN.md section 5).
 
     The readable set is .449's rule exactly: the web service's own --readable, honoured only from its launch; on
@@ -1670,12 +1679,14 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             # (no second gate). The waits are read at the area's own Lanes scope, the one the lane rows use, widened
             # only as they are (Q13); nothing of the area is kept once its row is built, and no trace snapshot.
             areas.append(_glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service,options,
-                                      operators,when,authority_config,state,name,path,decided))
+                                      operators,when,authority_config,state,name,path,decided,key_principal,
+                                      key_projects))
             continue
         # Section 5: the lanes are read with the scope the caller's own Lanes page for this area has (the service
         # names it per area; an area it did not name is read as the program's own lane only), widened to the whole
         # area only for a program coordinator over a link live on both sides. Counts and rows come from the one read.
-        scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service)
+        scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,
+                                                            key_projects,operators,_area_owners(area_path))
         page=lanes.read(area_rows,lanes_actor,read_registry(area_path),
                         ['--idle-minutes',str(options['idle_minutes']),'--limit',str(program_view.LANE_ROWS_MAX)],
                         now=when,operators=operators,journal=area_path,scope=scope,
@@ -2521,7 +2532,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # kittrial-5bb.453: the program view. The same readable-set rule and the same resolver as the trace above;
         # the program's path is this request's, already through the gate.
         result=program_answer(root,path,name,request.get('args',[]),actor,authority_config,key_projects=key_projects,
-                              by_service=authority_config is not None,project_path=lambda other:project_dir(root,other))
+                              by_service=authority_config is not None,project_path=lambda other:project_dir(root,other),
+                              key_principal=key_principal)
         return {'returncode':0,'stdout':json.dumps(result[0],ensure_ascii=False)+'\n','stderr':result[1]}
     if action=='owner-requirements':
         from requirement_http import web_action

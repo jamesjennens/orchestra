@@ -184,13 +184,20 @@ def split_lanes_as(args):
     return rest, found
 
 
-def lanes_scope_for_area(given, area, link, program_actor, by_service):
-    """``(scope, actor)`` an area's lanes are read with. A caller other than the web service reads ``all`` (the
-    host's own rule). The web service always names the scope of each area it asks for; an area it did not name is
-    read as the program's own lane only, never wider. ``own`` becomes ``all`` for a program coordinator only when
-    the link is ``linked`` (live, owner-accepted on both sides): the owner accepting the link is the consent."""
+def lanes_scope_for_area(given, area, link, program_actor, by_service, key_principal=None, key_projects=None,
+                         operators=None, owners=None):
+    """``(scope, actor)`` an area's lanes are read with. A caller other than the web service reads at the scope the
+    host's ordinary Lanes and Waiting reads give it in that area (``endpoint.lanes_scope_for``: the host route and a
+    key bound to an operator read ``all``; a project-only key and any other bound key read ``own``; ``owners`` is
+    the AREA's actor -> principal map, or a callable returning it). The web service always names the scope of each
+    area it asks for; an area it did not name is read as the program's own lane only, never wider. ``own`` becomes
+    ``all`` for a program coordinator only when the link is ``linked`` (live, owner-accepted on both sides): the
+    owner accepting the link is the consent."""
     if not by_service:
-        return 'all', program_actor
+        # kittrial-5bb.650.5 r2 (review A-01): never 'all' for every host caller; the ordinary endpoint rule.
+        from endpoint import lanes_scope_for
+        return lanes_scope_for(program_actor, operators, key_principal, owners, key_projects=key_projects), \
+            program_actor
     if given is None or area not in given:
         return 'own', program_actor
     scope, elevated, actor = given[area]
@@ -524,8 +531,10 @@ def expected_areas(rows, operators):
     import reference_records
     entries, _incomplete = reference_records.catalog(rows or [], operators)
     found = [entry for entry in entries if isinstance(entry, dict) and entry.get('key') == EXPECTED_KEY]
-    accepted = [entry for entry in found if entry.get('state') == 'accepted' and isinstance(entry.get('record'), dict)
-                and not entry.get('acceptance_inert')]
+    # r2 (A-06): the catalog's selected record is the newest revision with LIVE acceptance evidence; a newer
+    # revision with only inert evidence (``acceptance_inert``) or a newer draft does not unseat it. A draft-only,
+    # conflicted or malformed entry has no accepted state and still counts for nothing.
+    accepted = [entry for entry in found if entry.get('state') == 'accepted' and isinstance(entry.get('record'), dict)]
     if not accepted:
         return {'state': 'none', 'areas': []}
     statement = accepted[0]['record'].get('statement')
@@ -604,6 +613,14 @@ def split_glance_args(args):
     return rest, days
 
 
+def ordinary_task(row):
+    """The task routes' rule for a row a fold may count (web_lifecycle.task_state): not a merge slot and not a
+    record anchor (kittrial-5bb.650.5 r2, review A-04)."""
+    from coordination import is_merge_slot
+    from reserved_comments import is_record_anchor
+    return not is_merge_slot(row) and not is_record_anchor(row)
+
+
 def glance_releases(rows, now, days=RELEASES_DAYS):
     """The area's recent releases (ruling B4, Q10): one row per release and environment, from the trusted
     ``deployed=passed`` facts of ``lifecycle.scoped_evidence`` (an untrusted or voided fact gives no row), dated by
@@ -615,8 +632,12 @@ def glance_releases(rows, now, days=RELEASES_DAYS):
     from datetime import timedelta
     recorded = {str(row.get('id')): str(row.get('created_at') or '') for row in rows or []
                 if isinstance(row, dict) and row.get('issue_type') == 'event'}
+    internal = {row.get('id') for row in rows or [] if isinstance(row, dict) and row.get('issue_type') != 'event'
+                and not ordinary_task(row)}
     groups = {}
     for entry in lifecycle.scoped_evidence(rows or [], ('deployed', lifecycle.LIVE)):
+        if entry['id'] in internal:
+            continue                    # r2 (A-04): an internal row is no task of a release
         for scope in entry['scopes']:
             fact = scope.get('deployed') or {}
             release, environment = scope['scope'].get('release_id'), scope['scope'].get('environment')
@@ -729,7 +750,8 @@ def glance_milestones(rows, now):
     event or gate). ``overdue`` is a readable target before ``now``'s UTC day. A row shows its id, title (cut),
     target, the state of its line and its ``updated_at``; nothing else of it, so not who wrote the date."""
     from decision_attest import NOT_WORK_TYPES
-    rows = [row for row in rows or [] if isinstance(row, dict) and isinstance(row.get('id'), str)]
+    rows = [row for row in rows or [] if isinstance(row, dict) and isinstance(row.get('id'), str)
+            and ordinary_task(row)]     # r2 (A-04): the task routes' rule, for the epics and their children
     children = {}
     for row in rows:
         if row.get('issue_type') in NOT_WORK_TYPES:

@@ -19128,10 +19128,13 @@ class ApiHandler(BaseHTTPRequestHandler):
     PROGRAM_READS_MAX = 3
 
     def _program_coordinates(self, principal, program):
-        """Whether the caller coordinates or owns the PROGRAM project now (a live check, nothing cached)."""
+        """Whether the caller coordinates or owns the PROGRAM project now (a live check, nothing cached). A lost
+        session (401) is the caller's error, never a mere "no" (kittrial-5bb.650.5 r2, review A-03)."""
         try:
             self.service.check_authority(principal, program, CAP_COORDINATE)
-        except HttpError:
+        except HttpError as error:
+            if error.status == 401:
+                raise
             return False
         return True
 
@@ -19231,7 +19234,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if wide.get(row['area']) and not self._program_coordinates(ctx.principal, pid):
                         # The program role that widened this area's lanes is gone since the read.
                         raise forbidden('no longer coordinating the program')
-                except HttpError:
+                    if (lanes_as.get(row['area']) or ['own'])[0] == 'all' \
+                            and self._lanes_scope(ctx.principal, row['area'])[0] != 'all':
+                        # kittrial-5bb.650.5 r2 (review A-02): the area's own role gave the read "all" and is gone
+                        # since (a coordinator demoted to viewer, say): the rows read area-wide are not this
+                        # caller's any more. The area is lost, as a lost read right is.
+                        raise forbidden('no longer reading the area whole')
+                except HttpError as error:
+                    if error.status == 401:
+                        raise                   # r2 (review A-03): a lost session is the page's 401, not a lost area
                     lost.append(row['area'])
                     hidden = program_view.area_row(row['area'], row['state'])
                     row.clear()
@@ -19268,7 +19279,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             for area in sorted((set(readable) | named) - rechecked - {pid}):
                 try:
                     self.service.coordinators_of(ctx.principal, area)
-                except HttpError:
+                except HttpError as error:
+                    if error.status == 401:
+                        raise                   # r2 (review A-03)
                     lost.append(area)
             if lost and isinstance(result.get('interfaces'), dict) and result['interfaces'].get('state') == 'ok':
                 # Never left in an answer, even for a moment: the re-read below replaces it, and the last attempt's
@@ -19290,6 +19303,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             for row in (result.get('areas') or {}).get('items') or []:
                 if isinstance(row, dict) and row.get('visible') and isinstance(row.get('glance'), dict):
                     row['glance']['owner_todos'] = self._glance_owner_todos(ctx.principal, row['area'])
+        # kittrial-5bb.650.5 r2 (review A-03): the program's own read right, checked again before anything of the
+        # program is answered, with the first gate's answers: its 401, else the one 404.
+        try:
+            self._project(ctx, CAP_READ)
+        except HttpError as error:
+            if error.status == 401:
+                raise
+            raise absent from None
         result['coverage'] = program_view.coverage(result['areas']['items'], result['areas']['total'], state['o'],
                                                    result['requirements'])
         self.service.set_program_flag(pid, bool(result.pop('is_program', False)))
@@ -22797,6 +22818,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             if error.status == 401:
                 raise
             return program_view.glance_owner_todos(None, unavailable=error.status == 503)
+        except (LookupError, ValueError, TypeError):
+            # kittrial-5bb.650.5 r2 (review A-05): a stored row that does not decode (a horizon out of range, say)
+            # is a damaged ledger: the block is unavailable and the page stays whole (T6). A 401 is still raised
+            # above; the decode in owner_todos itself is a follow-up.
+            return program_view.glance_owner_todos(None, unavailable=True)
         return program_view.glance_owner_todos(page)
 
     def _glance_display_names(self, block, project_id):
