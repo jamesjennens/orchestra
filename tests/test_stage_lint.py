@@ -1,0 +1,608 @@
+"""tools/stage_lint.py: the staging lint (kittrial-5bb.749).
+
+Every fixture is built under $TMPDIR from a tiny repository made here with a fixed author and date; no real bundle,
+state, actor or key file is opened. The tool is loaded by path (the tests/test_stack_trial.py pattern); when the file
+is missing the loader gives None, and every test asserts it first, so on an older commit these tests FAIL rather than
+ERROR. Assertion messages name the property they pin (P1-P32 of the plan's section 8 and the build brief), and the
+mutant runner (tests/stage_lint_mutants.py) requires each mutant to fail on the assertion naming its property.
+"""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+KIT = Path(__file__).resolve().parents[1]
+TOOL_PATH = KIT / 'tools' / 'stage_lint.py'
+
+
+def _tool():
+    if not TOOL_PATH.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('stage_lint', TOOL_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+TOOL = _tool()
+NOT_REGULAR = 'not a regular file'
+UNDEFINED = '**Undefined term rule:** if a term is unclear to you, write it as a QUESTION. Never guess.'
+FIXTURE_ENV = dict(GIT_AUTHOR_NAME='fixture', GIT_AUTHOR_EMAIL='fixture@localhost',
+                   GIT_COMMITTER_NAME='fixture', GIT_COMMITTER_EMAIL='fixture@localhost',
+                   GIT_AUTHOR_DATE='@1700000000 +0000', GIT_COMMITTER_DATE='@1700000000 +0000',
+                   GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
+EMPTY_PACK = b'PACK' + struct.pack('>II', 2, 0)
+EMPTY_PACK += hashlib.sha1(EMPTY_PACK).digest()
+REAL_OPEN = os.open
+
+
+def git(repo, *args, data=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(FIXTURE_ENV)
+    done = subprocess.run(['git', '-C', str(repo), *args], input=data, capture_output=True, env=env, check=False)
+    if done.returncode:
+        raise RuntimeError('fixture git %s failed: %s' % (' '.join(args), done.stderr.decode('utf-8', 'replace')))
+    return done.stdout
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Fixture:
+    """One small repository and its bundles, built once per module under $TMPDIR.
+
+    A-B-C-D on feat (base B, head D, so 2 commits on base); branch base at B and mid at C. lone is an unrelated root
+    commit L. two is a merge of D and L, so a bundle of two ^feat ^lone has two prerequisites (D and L).
+    """
+
+    def __init__(self, root):
+        self.root = Path(root)
+        repo = self.repo = self.root / 'repo'
+        repo.mkdir()
+        git(repo, 'init', '-q')
+        for name, text in (('a.txt', 'a'), ('b.txt', 'b'), ('c.txt', 'c'), ('d.txt', 'the blob only D has')):
+            (repo / name).write_text(text + '\n')
+            git(repo, 'add', name)
+            git(repo, 'commit', '-q', '-m', name)
+            if name == 'b.txt':
+                git(repo, 'branch', 'base')
+            if name == 'c.txt':
+                git(repo, 'branch', 'mid')
+        git(repo, 'branch', '-M', 'feat')
+        self.A = git(repo, 'rev-parse', 'feat~3').decode().strip()
+        self.B = git(repo, 'rev-parse', 'base').decode().strip()
+        self.C = git(repo, 'rev-parse', 'mid').decode().strip()
+        self.D = git(repo, 'rev-parse', 'feat').decode().strip()
+        git(repo, 'checkout', '-q', '--orphan', 'lone')
+        git(repo, 'rm', '-q', '-r', '--cached', '.')
+        for name in ('a.txt', 'b.txt', 'c.txt', 'd.txt'):
+            (repo / name).unlink()
+        (repo / 'lone.txt').write_text('the blob only L has\n')
+        git(repo, 'add', 'lone.txt')
+        git(repo, 'commit', '-q', '-m', 'lone')
+        self.L = git(repo, 'rev-parse', 'lone').decode().strip()
+        git(repo, 'checkout', '-q', '-b', 'two', 'feat')
+        git(repo, 'merge', '-q', '--allow-unrelated-histories', '-m', 'two', 'lone')
+        self.M = git(repo, 'rev-parse', 'two').decode().strip()
+        git(repo, 'checkout', '-q', 'feat')
+        self.bundles = {}
+        self.make('full_D', 'feat')
+        self.make('full_B', 'base')
+        self.make('full_L', 'lone')
+        self.make('thin_C', 'mid', '^base')           # prerequisite B, head mid C
+        self.make('thin_DC', 'feat', '^mid')          # prerequisite C, head feat D
+        self.make('thin_DB', 'feat', '^base')         # prerequisite B, head feat D
+        two = self.make('two', 'two', '^feat', '^lone')  # prerequisites D and L
+        self.bundles['two'] = self.reorder_prerequisites(two, [self.D, self.L])
+        self.bundles['miss_D'] = self.missing_blob('feat', 'd.txt')
+        self.bundles['miss_L'] = self.missing_blob('lone', 'lone.txt')
+        self.bundles['p8'] = ('# v2 git bundle\n-%s c\n%s refs/heads/old\n\n' % (self.C, self.B)).encode() + EMPTY_PACK
+        self.bundles['zero'] = b'# v2 git bundle\n\n' + EMPTY_PACK
+
+    def make(self, name, *revs):
+        path = self.root / (name + '.bundle')
+        git(self.repo, 'bundle', 'create', '-q', str(path), *revs)
+        self.bundles[name] = path.read_bytes()
+        return self.bundles[name]
+
+    def reorder_prerequisites(self, data, order):
+        header, _, pack = data.partition(b'\n\n')
+        lines = header.split(b'\n')
+        prerequisites = {line[1:41].decode(): line for line in lines if line.startswith(b'-')}
+        assert sorted(prerequisites) == sorted(order), (prerequisites, order)
+        rest = [line for line in lines[1:] if not line.startswith(b'-')]
+        return b'\n'.join([lines[0]] + [prerequisites[sha] for sha in order] + rest) + b'\n\n' + pack
+
+    def missing_blob(self, branch, path):
+        """A full bundle of ``branch`` whose pack lacks the blob of ``path``: unbundle takes it, fsck does not."""
+        head = git(self.repo, 'rev-parse', branch).decode().strip()
+        blob = git(self.repo, 'rev-parse', '%s:%s' % (branch, path)).decode().strip()
+        objects = [line.split()[0] for line in git(self.repo, 'rev-list', '--objects', branch).decode().splitlines()]
+        listing = ''.join(sha + '\n' for sha in objects if sha != blob).encode()
+        pack = git(self.repo, 'pack-objects', '--stdout', data=listing)
+        return ('# v2 git bundle\n%s refs/heads/%s\n\n' % (head, branch)).encode() + pack
+
+    def with_header(self, name, header):
+        """The pack of bundle ``name`` behind a hand-written header (text, without the blank line)."""
+        return header.encode() + b'\n\n' + self.bundles[name].partition(b'\n\n')[2]
+
+
+FIX = None
+FIX_ROOT = None
+
+
+def fixture():
+    global FIX, FIX_ROOT
+    if FIX is None:
+        FIX_ROOT = tempfile.mkdtemp(prefix='k749-fixture-')
+        FIX = Fixture(FIX_ROOT)
+    return FIX
+
+
+def tearDownModule():
+    if FIX_ROOT is not None:
+        shutil.rmtree(FIX_ROOT, ignore_errors=True)
+
+
+def default_fields(fix):
+    return [('task', 'kittrial-5bb.1'), ('kind', 'build'), ('base-sha', fix.B), ('base-bundle', 'main.bundle'),
+            ('head-sha', fix.D), ('head-bundle', 'main.bundle'), ('branch', 'feat'), ('commits-on-base', '2'),
+            ('builder-vendor', 'claude'), ('security', 'no'), ('needs-loopback', 'no'),
+            ('runs-from', 'user=fixture; cwd=its own task folder; readable=yes'),
+            ('binding-inputs', 'NOTES.md'), ('property', 'P1: the fixture property holds; mutant: M1')]
+
+
+def set_field(fields, key, value):
+    """Replace every ``key`` line by one line (value None removes them); appended when absent."""
+    out, done = [], False
+    for k, v in fields:
+        if k == key:
+            if not done and value is not None:
+                out.append((k, value))
+            done = True
+        else:
+            out.append((k, v))
+    if not done and value is not None:
+        out.append((key, value))
+    return out
+
+
+def brief_text(fields, undefined=UNDEFINED, extra='', fence='```'):
+    block = ''.join('%s: %s\n' % pair for pair in fields)
+    head = '# Build: kittrial-5bb.1, a fixture. Builder: fixture (Claude).\n\nFrom the Kittrial coordinator.\n\n'
+    if undefined is not None:
+        head += undefined + '\n\n'
+    return head + '## The block\n\n' + fence + 'brief-v2\n' + block + fence + '\n' + extra
+
+
+class StageCase(unittest.TestCase):
+    """A clean stage per test: in/ with TASK-k1.md, NOTES.md, sub/data.txt, main.bundle (A-D, feat at D) and
+    SHA256SUMS."""
+
+    def setUp(self):
+        self.assertIsNotNone(TOOL, 'tools/stage_lint.py missing')
+        self.fix = fixture()
+        self.tmp = Path(tempfile.mkdtemp(prefix='k749-t-'))
+        self.addCleanup(self.cleanup)
+        self.stage = self.tmp / 'in'
+        self.stage.mkdir()
+        self.fields = default_fields(self.fix)
+        self.put('main.bundle', self.fix.bundles['full_D'])
+        self.put('NOTES.md', b'notes the brief cites\n')
+        self.put('sub/data.txt', b'a file in a subfolder\n')
+        self.write_brief()
+        self.write_sums()
+
+    def cleanup(self):
+        for path in self.tmp.rglob('*'):
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    path.chmod(0o700)
+            except OSError:
+                pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def put(self, rel, data):
+        path = self.stage / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data if isinstance(data, bytes) else data.encode())
+        return path
+
+    def write_brief(self, fields=None, name='TASK-k1.md', **kwargs):
+        if fields is not None:
+            self.fields = fields
+        self.put(name, brief_text(self.fields, **kwargs))
+
+    def regular_files(self):
+        found = []
+        for path in sorted(self.stage.rglob('*')):
+            rel = path.relative_to(self.stage).as_posix()
+            if path.is_file() and not path.is_symlink() and rel not in ('SHA256SUMS', 'SHA256SUMS.stage'):
+                found.append(rel)
+        return found
+
+    def write_sums(self, name='SHA256SUMS', mode=' ', prefix='', skip=(), extra=(), final_newline=True):
+        lines = []
+        for rel in self.regular_files():
+            if rel not in skip:
+                lines.append('%s %s%s%s' % (sha256((self.stage / rel).read_bytes()), mode, prefix, rel))
+        lines.extend(extra)
+        for old in ('SHA256SUMS', 'SHA256SUMS.stage'):
+            if (self.stage / old).exists() and old != name:
+                (self.stage / old).unlink()
+        text = '\n'.join(lines) + ('\n' if final_newline else '')
+        (self.stage / name).write_text(text, encoding='utf-8', errors='surrogateescape')
+
+    def refresh(self, **kwargs):
+        """Rewrite the brief from self.fields and the sums file over what is now in the stage."""
+        self.write_brief(**kwargs)
+        self.write_sums()
+
+    def lint(self, *extra, folder=None):
+        self.assertIsNotNone(TOOL, 'tools/stage_lint.py missing')
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                code = TOOL.main(['--json', str(folder or self.stage), *extra])
+        except SystemExit as exit_:
+            code = exit_.code
+        except Exception as error:                      # noqa: BLE001 - a traceback is a test failure, not an error
+            self.fail('the lint raised %r: a traceback, not a finding' % (error,))
+        text = out.getvalue()
+        report = None
+        if code in (0, 1):
+            try:
+                report = json.loads(text)
+            except ValueError:
+                self.fail('exit %r without a JSON report: %r %r' % (code, text, err.getvalue()))
+        return code, report, err.getvalue()
+
+    @staticmethod
+    def findings(report):
+        return [(f['rule'], f['path'], f['reason']) for f in (report or {}).get('findings', [])]
+
+    def assert_clean(self, *extra, msg='the stage should pass'):
+        code, report, err = self.lint(*extra)
+        self.assertEqual((code, self.findings(report)), (0, []), '%s: %s' % (msg, err))
+        return report
+
+    def assert_refused(self, rule, path, reason, *extra, msg='', only=False):
+        """Exit 1 with a finding of ``rule`` on ``path`` whose reason holds ``reason``; ``only``: no other finding."""
+        code, report, err = self.lint(*extra)
+        found = self.findings(report)
+        hits = [f for f in found if f[0] == rule and (path is None or f[1] == path) and reason in f[2]]
+        self.assertTrue(hits, '%s: no %s finding on %r holding %r; findings: %r %s' % (msg, rule, path, reason, found, err))
+        self.assertEqual(code, 1, '%s: exit %r' % (msg, code))
+        if only:
+            self.assertEqual(len(found), 1, '%s: one finding expected: %r' % (msg, found))
+        return found
+
+    @staticmethod
+    def run_with_timeout(function, seconds=20, label='call'):
+        """Run ``function()`` with a wall-clock timeout (the tests/test_attest_delivery_host.py:337-351 pattern): a
+        mutant that blocks fails this by assertion instead of hanging the module."""
+        box = {}
+
+        def target():
+            try:
+                box['value'] = function()
+            except BaseException as error:              # noqa: BLE001 - ferried to the caller
+                box['error'] = error
+
+        worker = threading.Thread(target=target, daemon=True)
+        worker.start()
+        worker.join(seconds)
+        if worker.is_alive():
+            raise AssertionError('%s did not return within %s s (blocked)' % (label, seconds))
+        if 'error' in box:
+            raise box['error']
+        return box.get('value')
+
+
+class OpenSpy:
+    """Records the (st_dev, st_ino) of everything os.open opens, and can run a hook before a chosen open."""
+
+    def __init__(self, before=None):
+        self.opened = set()
+        self.before = before
+
+    def __call__(self, path, flags, mode=0o777, *, dir_fd=None):
+        if self.before is not None:
+            self.before(path, flags, dir_fd)
+        fd = REAL_OPEN(path, flags, mode, dir_fd=dir_fd)
+        try:
+            info = os.fstat(fd)
+            self.opened.add((info.st_dev, info.st_ino))
+        except OSError:
+            pass
+        return fd
+
+
+def identity(path):
+    info = os.stat(path, follow_symlinks=False)
+    return info.st_dev, info.st_ino
+
+
+class SkeletonTests(StageCase):
+    """S1: usage, exit codes and the clean stage."""
+
+    def test_usage_gives_2(self):
+        for argv in ([], ['--bogus', str(self.stage)], [str(self.stage), 'extra']):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                try:
+                    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                        code = TOOL.main(argv)
+                except SystemExit as exit_:
+                    code = exit_.code
+                self.assertEqual(code, 2, 'P12: usage is exit 2: %r' % err.getvalue())
+
+    def test_a_clean_minimal_folder_gives_0(self):
+        report = self.assert_clean()
+        self.assertEqual(report['exit'], 0)
+        self.assertEqual(report['brief'], 'TASK-k1.md')
+
+    def test_an_unopenable_folder_gives_2(self):
+        link = self.tmp / 'link-to-in'
+        link.symlink_to(self.stage, target_is_directory=True)
+        for folder in (self.tmp / 'absent', self.stage / 'NOTES.md', link):
+            with self.subTest(folder=folder.name):
+                code, report, err = self.lint(folder=folder)
+                self.assertEqual(code, 2, 'P12: an unopenable FOLDER is exit 2: %r' % err)
+                self.assertNotIn('Traceback', err)
+
+    def test_the_text_output_names_each_finding_and_the_result(self):
+        self.put('stray.txt', b'unlisted\n')
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = TOOL.main([str(self.stage)])
+        self.assertEqual(code, 1)
+        self.assertIn('L1 stray.txt: not listed in the sums file', out.getvalue())
+        self.assertIn('REFUSED', out.getvalue())
+
+
+class SumsTests(StageCase):
+    """S1: the sums sweep and the sums-file sweep (P1, P2, P17)."""
+
+    def test_p01_every_listed_file_changed_by_one_byte_is_refused(self):
+        for rel in self.regular_files():
+            with self.subTest(file=rel):
+                path = self.stage / rel
+                original = path.read_bytes()
+                path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                try:
+                    self.assert_refused('L1', rel, 'digest does not match', msg='P1: every listed digest is checked')
+                finally:
+                    path.write_bytes(original)
+        self.assert_clean()
+
+    def test_p02_every_file_dropped_from_the_list_is_refused(self):
+        for rel in self.regular_files():
+            with self.subTest(file=rel):
+                self.write_sums(skip=(rel,))
+                self.assert_refused('L1', rel, 'not listed in the sums file', msg='P2: an unlisted file is refused')
+        self.write_sums()
+        self.put('extra.txt', b'not in the list\n')
+        self.assert_refused('L1', 'extra.txt', 'not listed in the sums file', msg='P2: an unlisted file is refused')
+
+    def test_a_listed_file_that_is_absent_is_refused(self):
+        self.write_sums(extra=('%s  gone.txt' % ('0' * 64),))
+        self.assert_refused('L1', 'gone.txt', 'not in the folder', only=True)
+
+    def test_symlinks_to_a_file_and_to_a_folder_are_refused_and_never_read(self):
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        (outside / 'secret.txt').write_bytes(b'outside the stage\n')
+        for name, target, is_dir in (('link.txt', outside / 'secret.txt', False), ('linkdir', outside, True)):
+            with self.subTest(link=name):
+                link = self.stage / name
+                link.symlink_to(target, target_is_directory=is_dir)
+                spy = OpenSpy()
+                with patch.object(os, 'open', spy):
+                    found = self.assert_refused('L1', name, NOT_REGULAR, msg='P3: a symlink is not a regular file')
+                self.assertNotIn(identity(outside / 'secret.txt'), spy.opened, 'P15: the link target was opened')
+                self.assertNotIn(identity(outside), spy.opened, 'P15: the linked folder was opened')
+                self.assertNotIn(sha256(b'outside the stage\n'), json.dumps(found))
+                link.unlink()
+
+    def test_p17_either_sums_name_alone_passes(self):
+        for name in ('SHA256SUMS', 'SHA256SUMS.stage'):
+            with self.subTest(name=name):
+                self.write_sums(name=name)
+                self.assert_clean(msg='P17: %s alone is a sums file' % name)
+
+    def test_p17_both_sums_files_together_are_refused(self):
+        self.write_sums(name='SHA256SUMS')
+        shutil.copy(str(self.stage / 'SHA256SUMS'), str(self.stage / 'SHA256SUMS.stage'))
+        self.assert_refused('L1', '.', 'two sums files', msg='P17: exactly one sums file')
+
+    def test_p17_no_sums_file_is_refused(self):
+        (self.stage / 'SHA256SUMS').unlink()
+        self.assert_refused('L1', '.', 'no sums file', msg='P17: exactly one sums file')
+
+    def test_p17_text_and_binary_lines_and_a_dot_slash_prefix_pass(self):
+        for mode, prefix in ((' ', ''), ('*', ''), (' ', './'), ('*', './')):
+            with self.subTest(mode=mode, prefix=prefix):
+                self.write_sums(mode=mode, prefix=prefix)
+                self.assert_clean(msg='P17: mode %r with prefix %r is accepted' % (mode, prefix))
+        self.write_sums(final_newline=False)
+        self.assert_clean(msg='a last line with no newline is accepted')
+
+    def test_p17_two_dot_slash_prefixes_are_refused(self):
+        self.write_sums(prefix='././')
+        self.assert_refused('L1', None, 'segment', msg='P17: at most one leading ./')
+
+    def test_an_escaped_or_malformed_sums_line_is_refused(self):
+        for line, reason in (('\\%s  NOTES.md' % sha256(b'x'), 'escaped'),
+                             ('%s NOTES.md' % sha256(b'x'), 'malformed'),
+                             ('xyz  NOTES.md', 'malformed')):
+            with self.subTest(line=line):
+                self.write_sums(extra=(line,))
+                self.assert_refused('L1', None, reason)
+
+
+class ContainmentTests(StageCase):
+    """S1: every path from the sums file stays inside the folder (P15)."""
+
+    def test_p15_the_containment_sweep(self):
+        beside = self.tmp / 'beside.txt'
+        beside.write_bytes(b'beside the stage, never to be read\n')
+        digest = sha256(beside.read_bytes())
+        cases = (('../beside.txt', 'leaves the folder'), ('sub/../../beside.txt', 'leaves the folder'),
+                 (str(beside), 'absolute'), ('C:beside.txt', 'drive letter'), ('sub\\data.txt', 'backslash'),
+                 ('sub\x00data.txt', 'NUL'), ('sub//data.txt', 'empty segment'), ('sub/./data.txt', '. segment'))
+        for path, reason in cases:
+            with self.subTest(path=path):
+                self.write_sums(extra=('%s  %s' % (digest, path),))
+                spy = OpenSpy()
+                with patch.object(os, 'open', spy):
+                    found = self.assert_refused('L1', None, reason, only=True,
+                                                msg='P15: paths stay inside the folder (%r)' % path)
+                self.assertNotIn(identity(beside), spy.opened, 'P15: the file beside the stage was opened')
+                self.assertNotIn(digest, json.dumps(found), 'P15: the digest of the file beside the stage appeared')
+
+    def test_p15_a_duplicate_line_is_refused_whatever_its_spelling(self):
+        digest = sha256((self.stage / 'NOTES.md').read_bytes())
+        for spelling in ('NOTES.md', './NOTES.md'):
+            with self.subTest(spelling=spelling):
+                self.write_sums(extra=('%s  %s' % (digest, spelling),))
+                self.assert_refused('L1', 'NOTES.md', 'listed twice', only=True, msg='P15: no duplicate')
+
+
+@unittest.skipUnless(hasattr(os, 'mkfifo'), 'FIFOs are POSIX-only')
+class FifoTests(StageCase):
+    """S1: a FIFO is refused at once, wherever it is named (P3, P16)."""
+
+    def release(self, fifo):
+        """Unblock a reader a mutant left waiting on ``fifo``."""
+        try:
+            fd = REAL_OPEN(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+
+    def test_p03_a_fifo_in_the_folder(self):
+        fifo = self.stage / 'pipe'
+        os.mkfifo(str(fifo))
+        self.addCleanup(self.release, fifo)
+        self.run_with_timeout(lambda: self.assert_refused('L1', 'pipe', NOT_REGULAR, msg='P3'), label='lint')
+
+    def test_p03_a_fifo_named_by_the_sums_file(self):
+        fifo = self.stage / 'pipe.bundle'
+        os.mkfifo(str(fifo))
+        self.addCleanup(self.release, fifo)
+        self.write_sums(extra=('%s  pipe.bundle' % sha256(b''),))
+        found = self.run_with_timeout(lambda: self.assert_refused('L1', 'pipe.bundle', NOT_REGULAR, msg='P3'),
+                                      label='lint')
+        self.assertEqual(len([f for f in found if f[1] == 'pipe.bundle']), 1, 'reported once: %r' % found)
+
+    def test_p03_a_fifo_as_the_brief(self):
+        fifo = self.stage / 'TASK-pipe.md'
+        os.mkfifo(str(fifo))
+        self.addCleanup(self.release, fifo)
+        self.run_with_timeout(lambda: self.assert_refused('L1', 'TASK-pipe.md', NOT_REGULAR, '--brief', 'TASK-pipe.md',
+                                                          msg='P3'), label='lint')
+
+    def test_p03_p16_a_file_swapped_for_a_fifo_before_it_is_opened(self):
+        """The walk saw a regular file; it is a FIFO by the time it is opened. O_NONBLOCK keeps the open from blocking
+        (P16), and the fstat of the opened descriptor says it is not a regular file (P3)."""
+        target = self.stage / 'NOTES.md'
+        self.addCleanup(self.release, target)
+        state = {'done': False}
+
+        def swap(path, flags, dir_fd):
+            if path == 'NOTES.md' and dir_fd is not None and not state['done'] and not flags & os.O_DIRECTORY:
+                state['done'] = True
+                target.unlink()
+                os.mkfifo(str(target))
+
+        def run():
+            with patch.object(os, 'open', OpenSpy(before=swap)):
+                return self.assert_refused('L1', 'NOTES.md', NOT_REGULAR,
+                                           msg='P3: the opened descriptor is judged by fstat')
+
+        self.run_with_timeout(run, seconds=15, label='P16: lint over a file swapped for a FIFO (O_NONBLOCK)')
+        self.assertTrue(state['done'], 'the swap never ran: NOTES.md was not opened')
+
+
+class WalkTests(StageCase):
+    """S1: the walk never leaves the folder (P32)."""
+
+    def test_p32_a_subfolder_swapped_for_a_symlink_is_never_followed(self):
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        (outside / 'data.txt').write_bytes(b'outside the stage\n')
+        state = {'done': False}
+
+        def swap(path, flags, dir_fd):
+            if path == 'sub' and dir_fd is not None and not state['done']:
+                state['done'] = True
+                os.rename(str(self.stage / 'sub'), str(self.tmp / 'sub-moved'))
+                (self.stage / 'sub').symlink_to(outside, target_is_directory=True)
+
+        spy = OpenSpy(before=swap)
+        with patch.object(os, 'open', spy):
+            found = self.assert_refused('L1', 'sub', '', msg='P32: a swapped subfolder is refused')
+        self.assertTrue(state['done'], 'the swap never ran: sub was not opened')
+        self.assertNotIn(identity(outside), spy.opened, 'P32: the walk followed a symlinked subfolder out of the stage')
+        self.assertNotIn(sha256(b'outside the stage\n'), json.dumps(found))
+
+    def test_a_folder_nested_too_deep_is_refused(self):
+        deep = 'd1/d2/d3/d4/d5/d6/d7/d8/d9'
+        self.put(deep + '/x.txt', b'deep\n')
+        self.write_sums()
+        self.assert_refused('L1', None, 'deeper than')
+
+
+class BriefChoiceTests(StageCase):
+    """S1: which file is the brief (P24c, Q7)."""
+
+    def test_one_task_file_is_the_brief(self):
+        report = self.assert_clean()
+        self.assertEqual(report['brief'], 'TASK-k1.md')
+
+    def test_p24_two_task_files_without_brief_are_refused_and_ask_for_it(self):
+        self.put('TASK-k0.md', b'the previous round\n')
+        self.write_sums()
+        self.assert_refused('L1', '.', '--brief', msg='P24: two TASK-*.md need --brief')
+        self.assert_clean('--brief', 'TASK-k1.md', msg='with --brief the stage passes')
+
+    def test_no_task_file_is_refused(self):
+        (self.stage / 'TASK-k1.md').rename(self.stage / 'BRIEF.md')
+        self.write_sums()
+        self.assert_refused('L1', '.', 'no TASK-*.md')
+
+    def test_an_escaping_brief_is_refused_and_never_opened(self):
+        beside = self.tmp / 'TASK-beside.md'
+        beside.write_text(brief_text(self.fields))
+        spy = OpenSpy()
+        with patch.object(os, 'open', spy):
+            self.assert_refused('L1', None, 'leaves the folder', '--brief', '../TASK-beside.md',
+                                msg='P15: --brief stays inside the folder')
+        self.assertNotIn(identity(beside), spy.opened, 'P15: the brief beside the stage was opened')
+
+    def test_examples_files_are_still_checked_by_l1(self):
+        self.put('examples/TASK-old.md', b'an example brief\n')
+        self.write_sums()
+        self.assert_clean(msg='examples/ TASK files are not candidates for the brief')
+        (self.stage / 'examples' / 'TASK-old.md').write_bytes(b'an example brief, changed\n')
+        self.assert_refused('L1', 'examples/TASK-old.md', 'digest does not match')
+        self.write_sums(skip=('examples/TASK-old.md',))
+        self.assert_refused('L1', 'examples/TASK-old.md', 'not listed in the sums file')
+
+
+if __name__ == '__main__':
+    unittest.main()
