@@ -571,3 +571,114 @@ def glance_answer(program, areas, total_areas, offset, limit, expected, missing)
                          'label': NOT_LINKED, 'not_linked': list(missing or [])},
             'interfaces': dict(NOT_READ), 'requirements': requirements, 'decisions': dict(NOT_READ),
             'suggestions': dict(NOT_READ), 'coverage': coverage(areas, total_areas, offset, requirements)}
+
+
+# -- slice S2: releases and decisions not adopted (kittrial-5bb.650.5; ruling B4, Q10) ------------------------------
+#: B4: a recent release is one recorded in the last ``releases_days`` days (default 14), at most 10 rows, newest
+#: first. The other lists keep GLANCE_ROWS_MAX.
+RELEASES_DAYS = 14
+RELEASES_DAYS_MAX = 365
+RELEASE_ROWS_MAX = 10
+NO_RELEASES = 'no releases recorded'
+RELEASES_ARG = '--releases-days'
+
+
+def split_glance_args(args):
+    """``(the other arguments, releases_days)``: ``--releases-days N`` (1..365) at most once, for the glance view
+    only (checked by :func:`check_view`'s caller). Kept apart from :func:`parse_args` as ``--view`` is."""
+    rest, days, index = [], None, 0
+    args = list(args)
+    while index < len(args):
+        if args[index] != RELEASES_ARG:
+            rest.append(args[index])
+            index += 1
+            continue
+        value = args[index + 1] if index + 1 < len(args) else ''
+        if days is not None or not value.isdigit() or len(value) > 3 or not 1 <= int(value) <= RELEASES_DAYS_MAX:
+            raise ValueError('Invalid program read: %s takes a whole number of days from 1 to %d, once'
+                             % (RELEASES_ARG, RELEASES_DAYS_MAX))
+        days = int(value)
+        index += 2
+    return rest, days
+
+
+def glance_releases(rows, now, days=RELEASES_DAYS):
+    """The area's recent releases (ruling B4, Q10): one row per release and environment, from the trusted
+    ``deployed=passed`` facts of ``lifecycle.scoped_evidence`` (an untrusted or voided fact gives no row), dated by
+    the ``created_at`` of the newest such event (when Orchestra recorded it, not proof of a deploy), with how many
+    tasks it covers and how many of them ``lifecycle.environment_liveness`` reads as still live there. No evidence
+    pointer and no issuer name. Newest first, RELEASE_ROWS_MAX rows; ``total`` counts the window whole and
+    ``older`` the releases before it."""
+    import lifecycle
+    from datetime import timedelta
+    recorded = {str(row.get('id')): str(row.get('created_at') or '') for row in rows or []
+                if isinstance(row, dict) and row.get('issue_type') == 'event'}
+    groups = {}
+    for entry in lifecycle.scoped_evidence(rows or [], ('deployed', lifecycle.LIVE)):
+        for scope in entry['scopes']:
+            fact = scope.get('deployed') or {}
+            release, environment = scope['scope'].get('release_id'), scope['scope'].get('environment')
+            if fact.get('value') != 'passed' or not release or not environment:
+                continue
+            group = groups.setdefault((release, environment), {'tasks': {}, 'recorded_at': ''})
+            group['tasks'][entry['id']] = entry['scopes']
+            group['recorded_at'] = max(group['recorded_at'], recorded.get(fact.get('event_id'), ''))
+    floor = (now - timedelta(days=days)).astimezone(now.tzinfo).isoformat().replace('+00:00', 'Z')
+    items, older = [], 0
+    for (release, environment), group in groups.items():
+        if not group['recorded_at'] or _moment_text(group['recorded_at']) < _moment_text(floor):
+            older += 1
+            continue
+        live = 0
+        for scopes in group['tasks'].values():
+            where, value = lifecycle.environment_liveness(scopes, environment)
+            if where is not None and value in ('live', 'deployed') and where['scope'].get('release_id') == release:
+                live += 1
+        tasks = len(group['tasks'])
+        items.append({'release_id': release, 'environment': environment, 'recorded_at': group['recorded_at'],
+                      'tasks': tasks, 'live_tasks': live,
+                      'liveness': 'live' if live == tasks else 'partly-live' if live else 'superseded'})
+    items.sort(key=lambda r: (_moment_text(r['recorded_at']), r['release_id'], r['environment']), reverse=True)
+    return {'state': 'ok' if groups else 'none', 'note': None if groups else NO_RELEASES,
+            'window_days': days, 'total': len(items), 'older': older, 'items': items[:RELEASE_ROWS_MAX]}
+
+
+def _moment_text(text):
+    """A recorded moment as comparable UTC text ('' when it does not parse)."""
+    from datetime import datetime, timezone
+    try:
+        moment = datetime.fromisoformat(str(text).replace('Z', '+00:00'))
+    except ValueError:
+        return ''
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')
+
+
+def program_decisions_of(program_rows, program, state, operators, journals=None):
+    """The program's decisions as ``decisions_section`` builds them, once a read: ``(decisions, chains, superseded)``."""
+    import program_decisions as pd
+    decisions = [d for d in (pd.program_decision(row, program, state, operators, journals)
+                             for row in program_rows or []) if d]
+    decisions.sort(key=lambda d: d['id'])
+    by_id = {d['id']: d for d in decisions}
+    for decision in decisions:
+        pd.check_supersession(decision, by_id.get(decision['supersedes']))
+    links = pd.chains(decisions)
+    superseded = {old for chain in links.values() for old in chain[:1]}
+    return decisions, links, superseded
+
+
+def glance_decisions(decided, program, area, area_rows, state, operators, journals=None):
+    """``{'not_adopted'}``: the program's decisions that count, are not superseded, bind this area and read anything
+    but ``adopted`` for it, by ``program_decisions.area_state``, the full view's own rule, on the rows in hand."""
+    import program_decisions as pd
+    decisions, links, superseded = decided
+    count = 0
+    for decision in decisions:
+        if decision['flags'] or decision['id'] in superseded or area not in decision['binds']:
+            continue
+        found = pd.area_state(decision, links[decision['id']], program, area, area_rows, state, operators, journals)
+        if found.get('state') != 'adopted':
+            count += 1
+    return {'not_adopted': count}

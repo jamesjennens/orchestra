@@ -1531,7 +1531,7 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset,ori
 
 
 def _glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service,options,operators,when,
-                 authority_config,state):
+                 authority_config,state,program,program_path,decided):
     """One readable area's glance row (kittrial-5bb.650.5): the lanes read the full view makes, and the waiting
     read the area's own Waiting page makes, at the same scope and actor, over the same rows."""
     import lanes
@@ -1553,7 +1553,14 @@ def _glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service
     waiting=waits.read(snapshot,lanes_actor,registry,
                        list(program_view.GLANCE_WAITS_ARGS),now=when,operators=operators,journal=area_path,
                        scope=scope,project=area,authority_state=state,identity_names=names)
-    return program_view.glance_area_row(area,link,area_rows,page,program_view.glance_block(waiting,page))
+    # Slice S2: the area's recent releases at CAP_READ (Q10; a reader of the area already reads each task's release
+    # facts), over the same host snapshot a task's facts are read from, and the program's decisions it has not
+    # adopted, by the full view's own rule.
+    releases=program_view.glance_releases(snapshot,when,options['releases_days'])
+    decisions=program_view.glance_decisions(decided,program,area,area_rows,state,operators,
+                                            {program:program_path,area:area_path})
+    return program_view.glance_area_row(area,link,area_rows,page,
+                                        program_view.glance_block(waiting,page,releases,decisions))
 
 
 def program_answer(root,path,name,args,actor,authority_config=None,key_projects=None,by_service=False,project_path=None,
@@ -1580,8 +1587,12 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     readable=frozenset(given or ()) if by_service else key_projects
     facts=None if (by_service or key_projects is None) else key_projects
     args,view=program_view.split_view(args)               # kittrial-5bb.650.5: full (the default) or glance
+    args,releases_days=program_view.split_glance_args(args)
     options=program_view.parse_args(args)
     program_view.check_view(view,options)
+    if releases_days is not None and view!='glance':
+        raise ValueError('Invalid program read: %s is an argument of the glance view'%program_view.RELEASES_ARG)
+    options['releases_days']=releases_days or program_view.RELEASES_DAYS
     operators=configured_operators(root)
     when=trace_read.snapshot_now(now)
     run_warnings=[]
@@ -1626,6 +1637,7 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         # rows read above; this page's cards follow its order. Paging is the full view's.
         expected=program_view.expected_areas(rows,operators)
         page=program_view.order_by_expected(page,expected)
+        decided=program_view.program_decisions_of(rows,name,state,operators,{name:path})
     link_states={}
     for area,own_item in page:
         # Review of .453, B1: the program's own side first, from its records alone. A side that is not in (proposed,
@@ -1656,7 +1668,7 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             # (no second gate). The waits are read at the area's own Lanes scope, the one the lane rows use, widened
             # only as they are (Q13); nothing of the area is kept once its row is built, and no trace snapshot.
             areas.append(_glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service,options,
-                                      operators,when,authority_config,state))
+                                      operators,when,authority_config,state,name,path,decided))
             continue
         # Section 5: the lanes are read with the scope the caller's own Lanes page for this area has (the service
         # names it per area; an area it did not name is read as the program's own lane only), widened to the whole

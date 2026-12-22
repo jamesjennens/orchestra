@@ -2601,7 +2601,8 @@ class InProcessBackend:
                               journal=pdir, scope=scope, project=area, authority_state=self.service.state)
 
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
-                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full'):
+                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full',
+                releases_days=None):
         """kittrial-5bb.453: the program view from this backend's own link reads. It holds no native rows (a test may
         give some in ``native_rows``, {project: rows}), so a readable area has no open task and the program no
         requirement; the rules are the endpoint's (program_view, program_decisions), over the same link facts and
@@ -2621,6 +2622,12 @@ class InProcessBackend:
             expected = program_view.expected_areas(native.get(project_id) or [],
                                                    list(getattr(self, 'operators', ()) or ()))
             page = program_view.order_by_expected(page, expected)
+            from copy import deepcopy
+            with self.service.store.lock:
+                glance_state = deepcopy(self.service.state)
+            glance_operators = list(getattr(self, 'operators', ()) or ())
+            decided = program_view.program_decisions_of(native.get(project_id) or [], project_id, glance_state,
+                                                        glance_operators, getattr(self, 'journals', None))
         for area, own in page:
             side = program_view.program_side(project_id, area, own, memberships, users)
             if side != 'in':
@@ -2646,9 +2653,17 @@ class InProcessBackend:
                     area, None, ['--idle-minutes', str(idle_minutes), '--limit', str(program_view.LANE_ROWS_MAX)],
                     lane_actor, scope=scope, project_rows=area_rows)
                 if view == 'glance':
+                    from datetime import datetime, timezone
                     waiting = self._glance_waiting(area, lane_actor, scope, area_rows)
+                    releases = program_view.glance_releases(
+                        list(area_rows or []), datetime.fromtimestamp(self.service._now(), tz=timezone.utc),
+                        releases_days or program_view.RELEASES_DAYS)
+                    decisions = program_view.glance_decisions(decided, project_id, area, list(area_rows or []),
+                                                              glance_state, glance_operators,
+                                                              getattr(self, 'journals', None))
                     areas.append(program_view.glance_area_row(
-                        area, state, [], lane_page, program_view.glance_block(waiting, lane_page)))
+                        area, state, [], lane_page,
+                        program_view.glance_block(waiting, lane_page, releases, decisions)))
                     continue
                 areas.append(program_view.area_row(
                     area, state, program_view.area_details([], lane_page['flags'], lane_page)))
@@ -6302,7 +6317,8 @@ class EndpointBackend:
         return payload
 
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
-                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full'):
+                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full',
+                releases_days=None):
         """kittrial-5bb.453: one page of the program view through the endpoint's read-only `program` action, with the
         caller's readable projects as the service's own --readable arguments (the .449 rule). ``lanes_as`` is
         {area: [scope, elevated, actor]}, the Lanes scope of the caller for each area (kittrial-5bb.507); an area it
@@ -6317,6 +6333,8 @@ class EndpointBackend:
         if view != 'full':
             # kittrial-5bb.650.5: the full view's arguments stay exactly what they were.
             args += ['--view', caller_arg(view, 'view')]
+        if releases_days is not None:
+            args += ['--releases-days', str(int(releases_days))]
         reply = self._endpoint('program', project_id, self.actor_namespace + '/read', args)
         payload = self._checked(reply, 'program', reading=True)
         if not isinstance(payload, dict):
@@ -19103,7 +19121,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                    coordinator=True, key_param=True, status=200)
 
     PROGRAM_QUERY = ('cursor', 'limit', 'idle_minutes', 'requirements_offset', 'decisions_offset', 'suggestions_offset',
-                     'interfaces_offset', 'view')
+                     'interfaces_offset', 'view', 'releases_days')
     #: Reads of one page when rights change under it (review of .453, B2): each re-read leaves out the areas lost.
     PROGRAM_READS_MAX = 3
 
@@ -19185,6 +19203,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             raise invalid(str(error).replace('Invalid program read: ', '')) from None
         viewed = {} if view == 'full' else {'view': view}
+        if 'releases_days' in ctx.query:
+            days = ctx.query.get('releases_days')
+            if view != 'glance':
+                raise invalid('releases_days is an argument of view=glance')
+            if not isinstance(days, str) or not days.isdigit() or len(days) > 3 \
+                    or not 1 <= int(days) <= program_view.RELEASES_DAYS_MAX:
+                raise invalid('releases_days must be a whole number from 1 to %d' % program_view.RELEASES_DAYS_MAX)
+            viewed['releases_days'] = int(days)
         raw = str(offsets['requirements_offset'])
         pid = ctx.params['pid']
         readable = list(self._readable_projects(ctx.principal))
