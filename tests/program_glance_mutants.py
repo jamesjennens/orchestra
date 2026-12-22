@@ -32,6 +32,7 @@ MIL = 'test_program_glance_milestones.MilestoneTests.'
 OT = 'owner_todos.py'
 IN4 = 'test_program_glance_http.InProcessGlanceTodoTests.'
 EN4 = 'test_program_glance_http.EndpointGlanceTodoTests.'
+HOST = 'test_program_glance_http.HostScopeTests.'
 
 
 def both4(name):
@@ -235,7 +236,7 @@ MUTANTS = {
         ('test_program_glance_cost.NativeGlanceCostTests.test_c3_native_the_glance_view_builds_no_trace_snapshot',)),
     # unit A r2 (review rc-6505A): one mutant per item
     'A01-host-scope-all': (
-        PV, "        from endpoint import lanes_scope_for\n"
+        PV, "        from review_workflow import lanes_scope_for\n"
             "        return lanes_scope_for(program_actor, operators, key_principal, owners, key_projects=key_projects), \\\n"
             "            program_actor",
         "        return 'all', program_actor",
@@ -285,6 +286,63 @@ MUTANTS = {
         "    accepted = [entry for entry in found if entry.get('state') == 'accepted' "
         "and isinstance(entry.get('record'), dict)\n                and not entry.get('acceptance_inert')]",
         (PURE + 'ExpectedAreaTests.test_the_live_accepted_revision_counts_under_a_newer_draft_or_inert_acceptance',)),
+    # unit A r3 (rc-6505A-r2): one mutant per item, and agy's R4 mutants that fit the new checks
+    'R3-01-area-identity-unchecked': (
+        EP, "        if loaded is not None and _area_identity_refused(loaded[0],actor,key_principal):\n",
+        "        if False:\n",
+        (HOST + 'test_r3_01_an_actor_another_principal_owns_in_the_area_reads_nothing_of_it',
+         HOST + 'test_r3_01_an_actor_with_no_binding_in_the_area_reads_nothing_of_it')),
+    'AM-A01-program-owners-for-the-area': (
+        [(EP, "    scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
+             "                                                        key_projects,operators,_area_owners(area_path))",
+         "    scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
+         "                                                        key_projects,operators,_area_owners(program_path))"),
+        (EP, "                                                            key_projects,operators,_area_owners(area_path))",
+         "                                                            key_projects,operators,_area_owners(path))")],
+        None, None,
+        (HOST + 'test_r3_01_an_actor_with_no_binding_in_the_area_reads_nothing_of_it',)),
+    'R3-02-recheck-not-fresh': (
+        HS, "                                                  fresh=bases.get(row['area']) == 'operator',\n",
+        "                                                  fresh=False,\n",
+        both('test_r3_02_a_host_operator_withdrawn_during_the_read_keeps_no_area_wide_row')),
+    'AM-A02-agent-grant-not-rechecked': (
+        HS, "                    if (lanes_as.get(row['area']) or ['own'])[0] == 'all' \\\n"
+            "                            and self._lanes_scope(ctx.principal, row['area'],\n",
+        "                    if ctx.principal.via == 'session' and (lanes_as.get(row['area']) or ['own'])[0] == 'all' \\\n"
+        "                            and self._lanes_scope(ctx.principal, row['area'],\n",
+        both('test_r3_02_a_host_operator_withdrawn_during_the_read_keeps_no_area_wide_row')),
+    'R3-03-service-scope-swallows-401': (
+        HS, "        except HttpError as error:\n            if raise_401 and error.status == 401:\n                raise\n"
+            "            return 'own', 'own', None",
+        "        except HttpError as error:\n            return 'own', 'own', None",
+        both('test_r3_03_a_401_from_the_area_scope_check_is_the_pages_401')),
+    'R3-03b-host-read-swallows-401': (
+        HS, "            except HttpError as error:\n                if raise_401 and error.status == 401:\n"
+            "                    raise\n                document = {}",
+        "            except HttpError as error:\n                document = {}",
+        both('test_r3_03_a_401_from_the_host_operator_read_is_the_pages_401')),
+    'R3-03c-admin-probe-swallows-401': (
+        'http_auth.py', "            except HttpError as error:\n                if error.status == 401:\n"
+                        "                    raise               # a lost session is the caller's 401, never \"not an admin\"",
+        "            except HttpError as error:\n                if False:\n"
+        "                    raise               # a lost session is the caller's 401, never \"not an admin\"",
+        both('test_r3_03_a_401_from_the_admin_probe_is_the_pages_401')),
+    'AM-A03-second-loop-and-final-401-swallowed': (
+        [(HS, "                    if error.status == 401:\n                        raise                   # r2 (review A-03)\n",
+         ""),
+        (HS, "        try:\n            self._project(ctx, CAP_READ)\n        except HttpError as error:\n"
+             "            if error.status == 401:\n                raise\n            raise absent from None\n"
+             "        result['coverage']",
+         "        try:\n            self._project(ctx, CAP_READ)\n        except HttpError as error:\n"
+         "            raise absent from None\n"
+         "        result['coverage']")],
+        None, None,
+        both('test_r3_03_a_401_from_the_area_scope_check_is_the_pages_401')
+        + both('test_r3_03_a_401_from_the_admin_probe_is_the_pages_401')),
+    'R3-04-scope-rule-from-endpoint': (
+        PV, "        from review_workflow import lanes_scope_for\n",
+        "        from endpoint import lanes_scope_for\n",
+        ('test_program_glance_http.PortableScopeTests.test_r3_04_the_scope_rule_answers_with_endpoint_and_fcntl_unavailable',)),
 }
 
 
