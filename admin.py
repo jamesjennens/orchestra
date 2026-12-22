@@ -9485,6 +9485,9 @@ def office_service_lock(root, *, command='--restore-http-state', again=None):
     would reintroduce the loss it exists for). admin.py does not import http_service for it."""
     try:
         import fcntl
+        # CI addendum W-02: an fcntl without a non-blocking flock (a Windows stand-in) is no POSIX lock either.
+        if not (hasattr(fcntl,'flock') and hasattr(fcntl,'LOCK_EX') and hasattr(fcntl,'LOCK_NB')):
+            raise ImportError('fcntl has no non-blocking flock')
     except ImportError:
         if command != '--restore-http-state':
             raise ValueError(command + ' needs the POSIX runtime lock. Nothing was changed.') from None
