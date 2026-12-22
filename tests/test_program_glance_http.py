@@ -1198,7 +1198,10 @@ class HostScopeTests(GlanceCase):
 
             def run(command, env, timeout=None):
                 where = Path(command[command.index('--directory') + 1]).name
-                commands.append((where, list(command[command.index('--directory') + 2:])))
+                rest = list(command[command.index('--directory') + 2:])
+                while rest[:1] == ['--sandbox'] or rest[:1] == ['--actor']:     # native.argv's fixed prefix
+                    rest = rest[2:] if rest[0] == '--actor' else rest[1:]
+                commands.append((where, rest))
                 return subprocess.CompletedProcess(command, 0, stdout='[]',
                                                    stderr='native-diagnostic-of-%s\n' % where)
 
