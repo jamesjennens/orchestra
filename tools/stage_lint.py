@@ -7,6 +7,14 @@ FOLDER is a stage: the files a worker or reviewer gets, a sums file, and the bri
   L1  the folder, the sums file and path containment: exactly one sums file (SHA256SUMS or SHA256SUMS.stage); every
       regular file listed and its digest matching; no symlink, FIFO, socket or device; every path from the sums file
       or the brief relative and inside the folder. The brief is --brief PATH, or else the one TASK-*.md at the top.
+  L3  a full base bundle: base-bundle has no prerequisite, and base-sha is a commit reachable from one of its heads
+      (it need not be advertised).
+  L4  every *.bundle: an anchored v2/v3 signature, a terminated header under its caps, accepted ref names, at least
+      one head.
+
+Each bundle is copied into the scratch folder from the descriptor that was hashed, and git is only ever given those
+copies. git runs offline in a scratch bare repository: an allow-list of read-only subcommands, a scrubbed environment
+with HOME and XDG_CONFIG_HOME in the scratch folder, protocol.allow=never, core.hooksPath=/dev/null and a timeout.
 
 Everything below FOLDER is reached from one directory descriptor, component by component, with O_NOFOLLOW and
 O_NONBLOCK, and every opened descriptor is judged by fstat: a path can never leave the folder and a FIFO never
@@ -33,8 +41,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import tempfile
+from collections import namedtuple
 
 EXIT_CLEAN, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 #: Files are hashed in blocks of this size, never read whole (review_workflow.py BUNDLE_BLOCK_BYTES).
@@ -55,6 +66,21 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOE
 WALK_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
 #: A file: never through a symlink, and never blocking on a FIFO swapped in after the walk looked.
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+COPY_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC
+#: review_workflow.py BUNDLE_MAX_BYTES. A test may lower the caps, never raise them.
+BUNDLE_MAX_BYTES = 2 * 1024 ** 3
+HEADER_LINE_MAX_BYTES = 4096
+HEADER_MAX_BYTES = 1024 * 1024
+#: Anchored, the newline included: review_workflow.py BUNDLE_SIGNATURE (.match) also takes '# v2 git bundleJUNK'.
+SIGNATURES = {b'# v2 git bundle\n': 2, b'# v3 git bundle\n': 3}
+SHA_LENGTH = {'sha1': 40, 'sha256': 64}
+HEX_SHA = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
+REF_CHARS = re.compile(r'^[A-Za-z0-9._/-]+$')
+#: review_workflow.py BUNDLE_GIT_TIMEOUT: every git call is bounded, and running out is a finding.
+GIT_TIMEOUT = 60
+#: The only git subcommands the runner builds. No fetch, clone, ls-remote or remote; no ref is written.
+ALLOWED_GIT = frozenset(['--version', 'init', 'bundle', 'cat-file', 'merge-base', 'rev-list', 'fsck'])
+GitResult = namedtuple('GitResult', 'code out err timed_out')
 
 
 class ToolError(Exception):
@@ -274,8 +300,32 @@ class Stage:
         self.sums_name = None
         self.entries = []           # (line number, digest, relative path)
         self.checked = set()        # listed regular files whose digest matched
+        self.l1_refused = set()     # listed files L1 refused (digest, open)
+        self.bundles = {}           # relative path -> Bundle, for every stage bundle whose header passed
+        self.l4_refused = set()     # stage bundles whose header or size was refused
         self.brief_rel = None
         self.brief_text = None
+        self.copies = 0
+
+    def copy_path(self):
+        self.copies += 1
+        return os.path.join(self.scratch, 'copies', 'b%04d.bundle' % self.copies)
+
+
+class Bundle:
+    def __init__(self, rel, copy, header):
+        self.rel = rel
+        self.copy = copy
+        self.version = header['version']
+        self.algo = header['algo']
+        self.prereqs = header['prereqs']
+        self.heads = header['heads']
+        self.loaded = False
+
+
+def is_stage_bundle(rel):
+    """A *.bundle of the stage; examples/ is not loaded or checked as a bundle (L4)."""
+    return rel.endswith('.bundle') and not (rel == EXAMPLES or rel.startswith(EXAMPLES + '/'))
 
 
 def read_sums(stage):
@@ -342,29 +392,152 @@ def check_entries(stage):
             report.find('L1', rel, 'listed in the sums file but not in the folder')
             continue
         try:
-            handle, _ = open_listed(stage.root_fd, rel, found)
+            handle, info = open_listed(stage.root_fd, rel, found)
         except Refused as refused:
             report.find('L1', rel, str(refused))
+            stage.l1_refused.add(rel)
             continue
+        bundle = is_stage_bundle(rel)
+        copy = None
         try:
-            actual = check_file(stage, rel, handle)
+            if bundle and info.st_size > BUNDLE_MAX_BYTES:
+                report.find('L4', rel, 'larger than the %d-byte bundle cap (%d bytes): not hashed or loaded'
+                            % (BUNDLE_MAX_BYTES, info.st_size))
+                stage.l4_refused.add(rel)
+                continue
+            if bundle:
+                copy = stage.copy_path()
+            actual, head = hash_and_copy(handle, copy)
         finally:
             os.close(handle)
-        if actual is None:
-            continue
         if actual != digest:
             report.find('L1', rel, 'digest does not match the sums file (line %d)' % number)
+            stage.l1_refused.add(rel)
+            discard(copy)
             continue
         stage.checked.add(rel)
+        if bundle:
+            header, reason = parse_header(head)
+            if reason:
+                report.find('L4', rel, reason)
+                stage.l4_refused.add(rel)
+                discard(copy)
+            else:
+                stage.bundles[rel] = Bundle(rel, copy, header)
     listed = set(rel for _, _, rel in stage.entries)
     for rel in sorted(found.regular):
         if rel != stage.sums_name and rel not in listed:
             report.find('L1', rel, 'not listed in the sums file')
+            stage.l1_refused.add(rel)
 
 
-def check_file(stage, rel, handle):
-    """The digest of one listed file, read from its descriptor."""
-    return hash_fd(handle)
+def hash_and_copy(handle, copy):
+    """(sha256 hex digest, the first HEADER_MAX_BYTES bytes) of the descriptor, read in blocks; with ``copy``, the same
+    bytes are written there, so git later reads exactly the bytes that were hashed."""
+    digest = hashlib.sha256()
+    head = b''
+    out = None
+    if copy is not None:
+        out = os.open(copy, COPY_FLAGS, 0o600)
+    try:
+        while True:
+            block = os.read(handle, BLOCK_BYTES)
+            if not block:
+                break
+            digest.update(block)
+            head += block[:max(0, HEADER_MAX_BYTES - len(head))]
+            if out is not None:
+                view = memoryview(block)
+                while view:
+                    view = view[os.write(out, view):]
+    finally:
+        if out is not None:
+            os.close(out)
+    return digest.hexdigest(), head
+
+
+def discard(copy):
+    if copy is not None:
+        try:
+            os.unlink(copy)
+        except OSError:
+            pass
+
+
+def ref_name_problem(ref):
+    """Why an advertised ref name is refused, or None. Names are only read and compared, never written."""
+    if ref == 'HEAD':
+        return None
+    if not (ref.startswith('refs/heads/') or ref.startswith('refs/tags/')):
+        return 'not HEAD, refs/heads/... or refs/tags/...'
+    if not REF_CHARS.match(ref):
+        return 'a character outside [A-Za-z0-9._/-]'
+    if '..' in ref or '//' in ref or ref.endswith('/') or ref.endswith('.'):
+        return 'a "..", a "//", or a trailing "/" or "."'
+    for component in ref.split('/'):
+        if component.startswith('.') or component.endswith('.lock'):
+            return 'a component starting with "." or ending ".lock"'
+    return None
+
+
+def parse_header(head):
+    """(header, None), or (None, reason) for a bundle whose header is refused. ``head`` holds at most
+    HEADER_MAX_BYTES bytes of the file."""
+    end = head.find(b'\n')
+    first = head[:end + 1] if end >= 0 else head
+    if first not in SIGNATURES:
+        return None, 'not a git bundle: the first line is not exactly "# v2 git bundle" or "# v3 git bundle"'
+    version = SIGNATURES[first]
+    algo = 'sha1'
+    prereqs, heads = [], []
+    pos = len(first)
+    while True:
+        end = head.find(b'\n', pos)
+        if end < 0:
+            if len(head) - pos > HEADER_LINE_MAX_BYTES:
+                return None, 'a header line is longer than %d bytes' % HEADER_LINE_MAX_BYTES
+            if len(head) >= HEADER_MAX_BYTES:
+                return None, 'header not terminated within the %d-byte header cap' % HEADER_MAX_BYTES
+            return None, 'header not terminated: no blank line before the end of the file'
+        if end + 1 - pos > HEADER_LINE_MAX_BYTES:
+            return None, 'a header line is longer than %d bytes' % HEADER_LINE_MAX_BYTES
+        raw = head[pos:end]
+        pos = end + 1
+        if raw == b'':
+            break
+        try:
+            line = raw.decode('ascii')
+        except UnicodeDecodeError:
+            return None, 'a header line is not ASCII'
+        if line.startswith('@'):
+            if version != 3 or prereqs or heads:
+                return None, 'a capability line where none may stand'
+            if line.startswith('@filter='):
+                return None, 'a partial bundle (@filter): its objects are incomplete by design'
+            if line in ('@object-format=sha1', '@object-format=sha256'):
+                algo = line.partition('=')[2]
+                continue
+            return None, 'an unknown capability %r' % line[:80]
+        if line.startswith('-'):
+            sha = line[1:].partition(' ')[0]
+            if not _is_sha(sha, algo):
+                return None, 'a prerequisite line whose sha is not %d hex digits' % SHA_LENGTH[algo]
+            prereqs.append(sha)
+            continue
+        sha, blank, ref = line.partition(' ')
+        if not _is_sha(sha, algo):
+            return None, 'a head line whose sha is not %d hex digits' % SHA_LENGTH[algo]
+        problem = ref_name_problem(ref) if blank else 'no ref name'
+        if problem:
+            return None, 'advertised ref name %r refused: %s' % (ref[:200], problem)
+        heads.append((sha, ref))
+    if not heads:
+        return None, 'the bundle advertises no head'
+    return {'version': version, 'algo': algo, 'prereqs': prereqs, 'heads': heads}, None
+
+
+def _is_sha(text, algo):
+    return len(text) == SHA_LENGTH[algo] and all(ch in '0123456789abcdef' for ch in text)
 
 
 def choose_brief(stage, brief):
@@ -409,6 +582,197 @@ def choose_brief(stage, brief):
         report.find('L1', rel, 'the brief is not UTF-8')
 
 
+FENCE_OPEN = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
+FENCE_CLOSE = re.compile(r'^ {0,3}(`{3,}|~{3,})[ \t]*$')
+FIELD_LINE = re.compile(r'^([A-Za-z0-9-]+):(.*)$')
+LIST_KEYS = ('vendor-halves', 'binding-inputs', 'property')
+
+
+def fences(text):
+    """The fenced blocks of a Markdown text, and the lines outside any fence.
+
+    A fence opens on a line of at most 3 spaces then at least three backticks or three tildes; the rest of the line
+    is its info string (a backtick fence's info string holds no backtick). It closes on a line of the same character,
+    at least as long, with nothing else but blanks; an unclosed fence runs to the end of the text. Returns
+    (blocks, outside): each block is {'line': opening line number, 'info': info string, 'body': [(number, text)]}."""
+    blocks, outside = [], []
+    current = None
+    for number, line in enumerate(text.split('\n'), 1):
+        if current is None:
+            match = FENCE_OPEN.match(line)
+            if match and not (match.group(1)[0] == '`' and '`' in match.group(2)):
+                current = {'line': number, 'info': match.group(2).strip(), 'body': [],
+                           'char': match.group(1)[0], 'width': len(match.group(1))}
+                blocks.append(current)
+            else:
+                outside.append((number, line))
+            continue
+        match = FENCE_CLOSE.match(line)
+        if match and match.group(1)[0] == current['char'] and len(match.group(1)) >= current['width']:
+            current = None
+            continue
+        current['body'].append((number, line))
+    return blocks, outside
+
+
+def block_fields(text):
+    """The key: value fields of the brief's brief-v2 block (lists for the list keys), or None when it has none."""
+    blocks = [block for block in fences(text)[0] if block['info'] == 'brief-v2']
+    if not blocks:
+        return None
+    fields = {}
+    for _, line in blocks[0]['body']:
+        match = FIELD_LINE.match(line.strip())
+        if not match:
+            continue
+        key, value = match.group(1), match.group(2).strip()
+        if key in LIST_KEYS:
+            fields.setdefault(key, []).append(value)
+        else:
+            fields.setdefault(key, value)
+    return fields
+
+
+def scrubbed_env(home):
+    """The caller's environment minus every GIT_* variable (tools/stack_trial.py scrubbed_env), plus HOME and
+    XDG_CONFIG_HOME in the scratch folder: before git 2.32 there is no GIT_CONFIG_GLOBAL, and only an empty HOME keeps
+    a user's ~/.gitconfig out."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1',
+               LC_ALL='C')
+    env.update(HOME=home, XDG_CONFIG_HOME=home)
+    return env
+
+
+def _execute(command, env, cwd, timeout):
+    """Run ``command`` in a new session; on timeout the whole process group is killed. Never raises."""
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=env, cwd=cwd, start_new_session=True)
+    except (OSError, ValueError) as error:
+        return GitResult(None, b'', str(error).encode(), False)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        out, err = proc.communicate()
+        return GitResult(None, out, err, True)
+    return GitResult(proc.returncode, out, err, False)
+
+
+class Git:
+    """git as argument lists, in the scratch folder, offline, on the allow-list, bounded by GIT_TIMEOUT."""
+
+    def __init__(self, scratch, report):
+        self.scratch = scratch
+        self.report = report
+        self.repo = os.path.join(scratch, 'repo')
+        self.home = os.path.join(scratch, 'home')
+        os.mkdir(self.home, 0o700)
+
+    def run(self, args, rule=None, path=None):
+        if args[0] not in ALLOWED_GIT or (args[0] == 'bundle' and list(args[1:2]) != ['unbundle']):
+            raise ToolError('git %s is not on the lint\'s allow-list' % ' '.join(args[:2]))
+        command = ['git', '--no-replace-objects', '-c', 'protocol.allow=never', '-c', 'core.hooksPath=/dev/null']
+        if args[0] not in ('--version', 'init'):
+            command.append('--git-dir=' + self.repo)
+        command.extend(args)
+        result = _execute(command, scrubbed_env(self.home), self.scratch, GIT_TIMEOUT)
+        if result.timed_out and rule is not None:
+            self.report.find(rule, path, 'git %s ran out its %s s time limit' % (' '.join(args[:2]), GIT_TIMEOUT))
+        return result
+
+    def init(self):
+        result = self.run(['init', '--bare', '--quiet', '--template=', self.repo])
+        if result.code != 0:
+            raise ToolError('git init of the scratch repository failed: %s' % _first_line(result.err))
+
+    def is_commit(self, sha, rule, path):
+        return self.run(['cat-file', '-e', sha + '^{commit}'], rule, path).code == 0
+
+    def is_ancestor(self, older, newer, rule, path):
+        return self.run(['merge-base', '--is-ancestor', older, newer], rule, path).code == 0
+
+
+def _first_line(data):
+    text = data.decode('utf-8', 'replace').strip()
+    return shown(text.splitlines()[0][:300]) if text else '(no message)'
+
+
+def unbundle(stage, git, bundle):
+    result = git.run(['bundle', 'unbundle', bundle.copy], 'L4', bundle.rel)
+    if result.timed_out:
+        return
+    if result.code != 0:
+        stage.report.find('L4', bundle.rel, 'git bundle unbundle failed (a truncated or corrupt bundle?): %s'
+                          % _first_line(result.err))
+        return
+    bundle.loaded = True
+
+
+def load_bundles(stage, git):
+    """Load every full bundle into the scratch repository."""
+    for rel in sorted(stage.bundles):
+        bundle = stage.bundles[rel]
+        if not bundle.prereqs:
+            unbundle(stage, git, bundle)
+
+
+def bundle_named(stage, fields, key, rule):
+    """The stage Bundle a brief field names, or None (with a finding or a note saying why)."""
+    name = fields.get(key)
+    if not isinstance(name, str) or not name:
+        return None
+    try:
+        rel = contained(name)
+    except Refused as refused:
+        stage.report.find(rule, shown(name), '%s (%s)' % (refused, key))
+        return None
+    if stage.walk.is_flagged(rel) or rel in stage.l1_refused:
+        stage.report.note(rel, 'not checked: refused by L1')
+        return None
+    if rel in stage.l4_refused:
+        stage.report.note(rel, 'not checked: refused by L4')
+        return None
+    bundle = stage.bundles.get(rel)
+    if bundle is None:
+        stage.report.find(rule, rel, '%s is not a bundle of this stage (a listed, regular *.bundle)' % key)
+    return bundle
+
+
+def check_base(stage, git, fields):
+    """L3: base-bundle is full, and base-sha is a commit reachable from one of its heads (equal included)."""
+    bundle = bundle_named(stage, fields, 'base-bundle', 'L3')
+    if bundle is None:
+        return
+    report = stage.report
+    if bundle.prereqs:
+        report.find('L3', bundle.rel, 'base-bundle has prerequisites: the base bundle must be full')
+    sha = fields.get('base-sha')
+    if not bundle.loaded or not isinstance(sha, str) or not HEX_SHA.match(sha):
+        return
+    if not git.is_commit(sha, 'L3', bundle.rel):
+        report.find('L3', bundle.rel, 'base-sha %s is not a commit in the stage\'s bundles' % sha)
+        return
+    if not any(git.is_ancestor(sha, head, 'L3', bundle.rel) for head, _ in bundle.heads):
+        report.find('L3', bundle.rel, 'base-sha %s is not reachable from any head that base-bundle advertises' % sha)
+
+
+def check_bundles(stage, fields):
+    if not stage.bundles:
+        if fields is not None:
+            bundle_named(stage, fields, 'base-bundle', 'L3')
+        return
+    git = Git(stage.scratch, stage.report)
+    git.init()
+    load_bundles(stage, git)
+    if fields is not None:
+        check_base(stage, git, fields)
+
+
 def _clear_and_retry(function, path, _info):
     try:
         os.chmod(path, stat.S_IRWXU)
@@ -433,10 +797,13 @@ def lint(folder, brief=None):
         try:
             report = Report()
             stage = Stage(root_fd, scratch, report)
+            os.mkdir(os.path.join(scratch, 'copies'), 0o700)
             stage.walk = walk(root_fd, report)
             read_sums(stage)
             check_entries(stage)
             choose_brief(stage, brief)
+            fields = block_fields(stage.brief_text) if stage.brief_text is not None else None
+            check_bundles(stage, fields)
             return report
         finally:
             shutil.rmtree(scratch, onerror=_clear_and_retry)
