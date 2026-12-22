@@ -53,8 +53,7 @@ MUTANTS = {
         "            areas.append(program_view.area_row(area,link))\n            continue\n"
         "        area_path,area_rows,area_governance=loaded\n        import lanes\n        from sessions import read_registry\n"
         "        if view=='glance':",
-        (EN + 'test_a2_an_unreadable_area_is_the_hidden_row_and_nothing_else',
-         EN + 'test_a3_no_text_of_an_unreadable_area_is_anywhere_in_the_answer')),
+        (EN + 'test_a2_the_backend_itself_builds_no_block_outside_the_readable_set',)),
     'G2-program-gate-dropped': (
         HS, "        try:\n            self._project(ctx, CAP_READ)\n        except HttpError as error:\n"
             "            if error.status == 401:\n                raise\n            raise absent from None\n"
@@ -68,7 +67,7 @@ MUTANTS = {
         HS, "                    hidden = program_view.area_row(row['area'], row['state'])\n"
             "                    row.clear()\n                    row.update(hidden)",
         "                    row.pop('coordinators', None)\n                    row['visible'] = False",
-        both('test_a7_a_right_lost_during_the_read_hides_the_row_and_its_block')),
+        both('test_a7_on_the_last_read_allowed_the_hidden_row_has_no_block')),
     'G4-everyone-reads-all': (
         PV, "    scope, elevated, actor = given[area]\n    if scope == 'own' and elevated and link == 'linked':",
         "    scope, elevated, actor = given[area]\n    scope = 'all'\n    if scope == 'own' and elevated and link == 'linked':",
@@ -93,10 +92,15 @@ MUTANTS = {
         "    linked = [row for row in areas if row['state'] == 'linked']\n"
         "    readable_linked = len(linked)",
         both('test_a4_counts_and_coverage_cover_readable_areas_only')),
+    # The grant list is held at two points, the readable set (list_projects) and the authority decision; a mutant
+    # at one point survives because the other holds, so G12 removes both.
     'G12-grant-list-ignored': (
-        'http_authority.py', "            if project_id not in (agent.get('projects') or []):\n"
-                             "                raise deny(404, 'not_found', 'Project not found')\n        elif credential",
-        "            if False:\n                raise deny(404, 'not_found', 'Project not found')\n        elif credential",
+        [('http_authority.py', "            if project_id not in (agent.get('projects') or []):\n"
+                               "                raise deny(404, 'not_found', 'Project not found')\n        elif credential",
+          "            if False:\n                raise deny(404, 'not_found', 'Project not found')\n        elif credential"),
+         ('http_auth.py', "                    for pid in (agent.get('projects') if agent else []) or []:",
+          "                    for pid in self.state['projects']:")],
+        None, None,
         both('test_a8_an_agent_credential_reads_only_its_grant_list')),
     'G13-scope-taken-from-the-caller': (
         EP, "    args,lanes_given=program_view.split_lanes_as(args)\n"
@@ -114,8 +118,7 @@ MUTANTS = {
             "                areas.append(program_view.area_row(area, state))",
         "            if not exists or (view != 'glance' and area not in set(readable or ())):\n"
         "                areas.append(program_view.area_row(area, state))",
-        (IN + 'test_a2_an_unreadable_area_is_the_hidden_row_and_nothing_else',
-         IN + 'test_a3_no_text_of_an_unreadable_area_is_anywhere_in_the_answer')),
+        (IN + 'test_a2_the_backend_itself_builds_no_block_outside_the_readable_set',)),
     'G18-widening-removed': (
         PV, "    if scope == 'own' and elevated and link == 'linked':\n        return 'all', actor",
         "    if False:\n        return 'all', actor",
@@ -138,9 +141,9 @@ MUTANTS = {
         + both('test_not_linked_names_an_expected_area_with_no_accepted_link')),
     'R3b-not-linked-from-a-draft': (
         PV, "    accepted = [entry for entry in found if entry.get('state') == 'accepted' "
-            "and isinstance(entry.get('record'), dict)",
-        "    accepted = [entry for entry in found if (entry.get('record') or entry.get('proposed')) "
-        "and isinstance(entry.get('record') or entry.get('proposed'), dict)",
+            "and isinstance(entry.get('record'), dict)\n                and not entry.get('acceptance_inert')]",
+        "    accepted = [dict(entry, record=entry.get('record') or entry.get('proposed')) for entry in found\n"
+        "                if isinstance(entry.get('record') or entry.get('proposed'), dict)]",
         (PURE + 'ExpectedAreaTests.test_the_expected_areas_line_is_read_from_the_accepted_entry_only',)),
     'R4-q13-widening-after-the-link-ends': (
         PV, "    if scope == 'own' and elevated and link == 'linked':",
@@ -283,20 +286,25 @@ def main():
             if report['control']['returncode'] or not report['control']['complete']:
                 return 1
             for name, (file, before, after, wanted) in chosen.items():
-                path = repo / file
-                pristine = path.read_bytes()
-                source = pristine.decode('utf-8')
-                if source.count(before) != 1:
-                    raise ValueError('Mutation must have one source match: ' + name)
-                updated = source.replace(before, after)
-                ast.parse(updated, filename=file)
+                edits = file if isinstance(file, list) else [(file, before, after)]
+                pristine = {}
                 try:
-                    path.write_bytes(updated.encode('utf-8'))
-                    patch = subprocess.check_output(['git', 'diff', '--', file], cwd=repo)
+                    for one, old_text, new_text in edits:
+                        path = repo / one
+                        pristine.setdefault(path, path.read_bytes())
+                        source = path.read_bytes().decode('utf-8')
+                        if source.count(old_text) != 1:
+                            raise ValueError('Mutation must have one source match: ' + name)
+                        updated = source.replace(old_text, new_text)
+                        ast.parse(updated, filename=one)
+                        path.write_bytes(updated.encode('utf-8'))
+                    patch = subprocess.check_output(['git', 'diff', '--', *sorted({one for one, _, _ in edits})],
+                                                    cwd=repo)
                     (output / (name + '.patch')).write_bytes(patch)
                     report['mutants'][name] = run(repo, output, options, 'mutant-' + name, test_cases(wanted))
                 finally:
-                    path.write_bytes(pristine)
+                    for path, data in pristine.items():
+                        path.write_bytes(data)
             if git(repo, 'status', '--porcelain'):
                 raise ValueError('The mutation checkout did not return to its original state')
         finally:

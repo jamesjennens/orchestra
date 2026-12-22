@@ -214,7 +214,7 @@ class GlanceAuthorizationTests:
         self.assertEqual(201, quill.status, quill.data)
         for token in (self.tokens['otto'], quill.data['credential']['secret']):
             answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=token)
-            self.assertEqual((404, missing.data['error']), (answer.status, answer.data['error']))
+            self.assertEqual((404, missing.data['error']), (answer.status, answer.data.get('error')))
 
     def test_a2_an_unreadable_area_is_the_hidden_row_and_nothing_else(self):
         rows = self.rows('vera')
@@ -224,6 +224,15 @@ class GlanceAuthorizationTests:
         self.assertEqual(program_view.area_row('ghost', 'one-sided'), rows['ghost'])
         self.assertEqual(set(rows['ghost']), set(rows['south']))
         self.assertNotIn('glance', rows['south'])
+
+    def test_a2_the_backend_itself_builds_no_block_outside_the_readable_set(self):
+        # The route's recheck would hide such a row anyway; this pins the backend's own gate (G1, G15).
+        answer = self.backend.program('prog', 0, 50, 15, 0, readable=['north'], view='glance')
+        rows = {row['area']: row for row in answer['areas']['items']}
+        self.assertIn('glance', rows['north'])
+        self.assertEqual(program_view.area_row('south', 'linked'), rows['south'])
+        for canary in CANARIES:
+            self.assertNotIn(canary, json.dumps(answer))
 
     def test_a3_no_text_of_an_unreadable_area_is_anywhere_in_the_answer(self):
         for who in ('vera', 'carl', 'cleo', 'ivy'):
@@ -293,6 +302,22 @@ class GlanceAuthorizationTests:
             return answer
         self.backend.program = program
         answer = self.glance('vera')
+        rows = {row['area']: row for row in answer['areas']['items']}
+        self.assertEqual(program_view.area_row('north', 'linked'), rows['north'])
+        self.assertNotIn('Ivy quiet task', json.dumps(answer))
+
+    def test_a7_on_the_last_read_allowed_the_hidden_row_has_no_block(self):
+        # With more reads allowed the page is read again without the area, which hides it too; with one, the
+        # row the recheck hid is what is answered, so this pins the hide step itself (G3).
+        inner = self.backend.program
+
+        def program(*args, **kw):
+            answer = inner(*args, **kw)
+            self.unmember('north', 'vera')
+            return answer
+        self.backend.program = program
+        with patch.object(http_service.ApiHandler, 'PROGRAM_READS_MAX', 1):
+            answer = self.glance('vera')
         rows = {row['area']: row for row in answer['areas']['items']}
         self.assertEqual(program_view.area_row('north', 'linked'), rows['north'])
         self.assertNotIn('Ivy quiet task', json.dumps(answer))
@@ -382,10 +407,14 @@ class EndpointRefusalTests(unittest.TestCase):
     @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
     def test_a9_only_the_service_may_name_a_readable_set_or_a_scope_with_the_glance_view(self):
         for args in (['--view', 'glance', '--readable', 'qq'], ['--view', 'glance', '--lanes-as', 'qq|all|0|x']):
-            with self.assertRaises(ValueError) as refused:
+            try:
                 fixture.endpoint.program_answer(Path('/nonexistent-root'), Path('/nonexistent-root/projects/pp'),
                                                 'pp', args, 'op', key_projects=frozenset({'pp'}), by_service=False)
-            self.assertEqual(trace_read.READABLE_REFUSED, str(refused.exception))
+                refused = None
+            except Exception as error:          # anything else than the refusal is a failure, not an error
+                refused = error
+            self.assertIsInstance(refused, ValueError, args)
+            self.assertEqual(trace_read.READABLE_REFUSED, str(refused))
 
 
 # -- slice S2 over HTTP: recent releases (ruling B4, Q10) and decisions not adopted, on both backends ---------------
@@ -640,12 +669,17 @@ class GlanceTodoTests:
 
     def test_t6_a_refused_or_failed_todo_read_leaves_the_block_empty_and_the_page_whole(self):
         before = self.rows('ivy')
+        # The harness's admin made the projects, so it is a member of each; as a superuser who is NOT a member of
+        # north it still reads north, and list_todos refuses it there (owner_facts.member) (G19).
+        admin_id = self.admin_user['id'] if isinstance(self.admin_user, dict) else self.admin_user
+        left = self.request('DELETE', '/v1/projects/north/members/%s' % admin_id, token=self.admin)
+        self.assertIn(left.status, (200, 204), left.data)
         admin = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.admin)
-        self.assertEqual(200, admin.status, admin.data)                 # a superuser, a member of no area (G19)
-        for row in admin.data['areas']['items']:
-            if row.get('glance'):
-                self.assertEqual(EMPTY_TODOS, row['glance'].get('owner_todos'), row['area'])
-                self.assertIn('waits', row['glance'])
+        self.assertEqual(200, admin.status, admin.data)
+        rows = {row['area']: row for row in admin.data['areas']['items']}
+        self.assertIn('glance', rows['north'])
+        self.assertEqual(EMPTY_TODOS, rows['north']['glance'].get('owner_todos'))
+        self.assertIn('waits', rows['north']['glance'])
         with closing(sqlite3.connect(self.store.records.path)) as db, db:
             db.execute('DROP TABLE owner_todos')
         damaged = self.rows('ivy')
