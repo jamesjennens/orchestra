@@ -456,7 +456,8 @@ class SlotNative:
 
     def __call__(self, argv):
         if argv == ['export', '--all']:
-            return ''                       # merge-acquire reads for a stored hold; none here
+            # kittrial-jszp: the exact row `show` below supplies for OTHER (no hold).
+            return json.dumps({'id': OTHER, 'labels': []}) + '\n'   # merge-acquire reads for a stored hold; none here
         if argv[:2] == ['merge-slot', 'create']:
             return json.dumps({'id': SLOT, 'status': self.row['status']})
         if argv[:2] == ['merge-slot', 'check']:

@@ -900,7 +900,8 @@ class BdRowTests(unittest.TestCase):
             if cmd[:2] == ['show', 't-bad']:
                 return bad_task
             if cmd == ['export', '--all']:
-                return ''                   # the stored-hold read finds nothing
+                # kittrial-jszp: one exact, readable t-bad row (no hold); bd show's row is the malformed one.
+                return '{"id": "t-bad", "title": "Bad"}\n'   # the stored-hold read finds nothing
             return '{"available": true}'
 
         p = {'operation': 'merge-acquire', 'task': 't-bad', 'target': 'origin/main'}

@@ -65,7 +65,8 @@ class Native:
         if args == ['export', '--all']:
             # merge-acquire reads the export for a stored hold (kittrial-5bb.10 review
             # item 4) whatever the review-writes switch says; this stub holds no rows.
-            return ''
+            # kittrial-jszp: the exact rows `show` below supplies (no hold), one JSON line each.
+            return '{"id": "sample-task"}\n{"id": "sample-other"}\n'
         if args[0] == 'list':
             if self.hide_label_reads > 0:
                 self.hide_label_reads -= 1
