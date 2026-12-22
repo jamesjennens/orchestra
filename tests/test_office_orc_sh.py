@@ -816,6 +816,25 @@ class TakeOver(TwoMachines):
         self.assert_left_as_spare()
         self.assertEqual(len([p for p in self.s.base.iterdir() if p.name.startswith('runtime.next.failed-')]), 1)
 
+    def test_project_2_of_3_fails_so_no_switch_and_no_web_state(self):
+        # kittrial-9oyn answer, point 2: take-over stops at the first failed project, never switches the runtime
+        # and never restores web state into a partial runtime.
+        self.rig.projects('alpha', 'beta', 'gamma')
+        self.p.service_running()
+        import time
+        time.sleep(1.1)            # a copy is named by its UTC second; the setUp ship took one already
+        result = self.p.run('ship')
+        self.assertEqual(result.returncode, 0, text(result))
+        (self.p.home / '.fake-systemd-active').unlink()
+        (self.rig.fake / 'restore-fail').write_text('beta\n')
+        before = len(self.restores())
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        tried = self.restores()[before:]
+        self.assertEqual([line.split(' restore-new ')[1].split()[0] for line in tried], ['alpha', 'beta'], tried)
+        self.assertFalse(any('--restore-http-state' in line for line in tried), tried)
+        self.assert_left_as_spare()
+
     def test_a_failed_start_leaves_the_spare_as_spare_and_stopped(self):
         (self.rig.fake / 'start-fail').write_text('')
         result = self.s.run('take-over')
