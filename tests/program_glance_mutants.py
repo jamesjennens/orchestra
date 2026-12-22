@@ -310,7 +310,7 @@ def run(repo, output, options, name, cases):
         result = subprocess.run(
             ['nice', '-n', '10', sys.executable, '-X', 'utf8', '-m', 'unittest', '-v', *cases],
             cwd=str(repo / 'tests'), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=900 if native else 600)
+            timeout=max(900 if native else 600, 30 * len(cases)))     # r2: the control run names 60+ tests
     log = result.stdout.decode('utf-8', errors='replace')
     (output / (name + '.log')).write_bytes(result.stdout)
     summary = re.findall(r'^(?:Ran .*|OK.*|FAILED.*)$', log, re.M)
