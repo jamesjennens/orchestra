@@ -1,4 +1,4 @@
-"""Lint a staged task folder before it goes out (kittrial-5bb.749).
+r"""Lint a staged task folder before it goes out (kittrial-5bb.749).
 
   stage_lint.py FOLDER [--brief PATH] [--json]
 
@@ -15,7 +15,8 @@ FOLDER is a stage: the files a worker or reviewer gets, a sums file, and the bri
   L4  every *.bundle (examples/ apart), named by the brief or not: an anchored v2/v3 signature, a terminated header
       under its caps, accepted ref names, at least one head; loaded by passes, each bundle tried only once its
       prerequisites are commits, so a thin bundle is allowed when the stage resolves it and refused, naming each
-      missing prerequisite, when it does not; a thin bundle whose heads add no commit is prerequisite-only.
+      missing prerequisite, when it does not; a thin bundle whose heads add no commit is prerequisite-only. The
+      byte cap holds on the size and again on the running total of the copy, so a bundle that grows is refused.
   L5  the chain checks out: git fsck --connectivity-only over every advertised head of every bundle; for kind build,
       review and delta-review, head-bundle advertises head-sha under refs/heads/<branch>, base-sha is an ancestor of
       head-sha, and commits-on-base is the count of base..head.
@@ -26,7 +27,7 @@ FOLDER is a stage: the files a worker or reviewer gets, a sums file, and the bri
 
 Each bundle is copied into the scratch folder from the descriptor that was hashed, and git is only ever given those
 copies. git runs offline in a scratch bare repository: an allow-list of read-only subcommands, a scrubbed environment
-with HOME and XDG_CONFIG_HOME in the scratch folder, protocol.allow=never, core.hooksPath=/dev/null and a timeout.
+with HOME and XDG_CONFIG_HOME in the scratch folder, protocol.allow=never, core.hooksPath=os.devnull and a timeout.
 
 Everything below FOLDER is reached from one directory descriptor, component by component, with O_NOFOLLOW and
 O_NONBLOCK, and every opened descriptor is judged by fstat: a path can never leave the folder and a FIFO never
@@ -35,7 +36,8 @@ blocks. A top-level examples/ folder is still checked by L1.
 Exit codes: 0 clean; 1 refused, with every finding listed (rule, path, reason): every failure that comes from the
 stage's content is a finding, a git call that runs out its time included; 2 usage or tool error only: bad arguments,
 no git or git older than 2.20, FOLDER cannot be opened as a directory, the scratch folder cannot be made, Python
-older than 3.10.
+older than 3.10, a system without POSIX directory descriptors (os.O_DIRECTORY, os.O_NOFOLLOW, os.O_NONBLOCK and
+dir_fd; Windows): the module loads there, and the lint refuses before it opens anything.
 
 Nothing outside $TMPDIR is written; the scratch folder is removed at exit. Python >= 3.10, standard library only.
 """
@@ -73,14 +75,22 @@ EXAMPLES = 'examples'
 NOT_REGULAR = 'not a regular file'
 SUMS_LINE = re.compile(r'^([0-9a-fA-F]{64}) ([ *])(.*)$')
 DRIVE_LETTER = re.compile(r'^[A-Za-z]:')
+#: POSIX-only flags are read with getattr, so the module loads where they are missing (Windows, W-01); there
+#: posix_gaps() names them and lint() refuses with exit 2 before it opens anything.
 _CLOEXEC = getattr(os, 'O_CLOEXEC', 0)
+_DIRECTORY = getattr(os, 'O_DIRECTORY', 0)
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
+#: Read once at import, so a test that wraps os.open later does not change what the platform offers.
+_NO_DIR_FD = tuple('dir_fd for os.' + name for name, call in (('open', os.open), ('stat', os.stat))
+                   if call not in os.supports_dir_fd)
 #: The FOLDER itself, and each folder of a path opened component by component.
-DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+DIR_FLAGS = os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _NONBLOCK | _CLOEXEC
 #: A subfolder met during the walk.
-WALK_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+WALK_DIR_FLAGS = os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _NONBLOCK | _CLOEXEC
 #: A file: never through a symlink, and never blocking on a FIFO swapped in after the walk looked.
-FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
-COPY_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC
+FILE_FLAGS = os.O_RDONLY | _NOFOLLOW | _NONBLOCK | _CLOEXEC
+COPY_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC
 #: review_workflow.py BUNDLE_MAX_BYTES. A test may lower the caps, never raise them.
 BUNDLE_MAX_BYTES = 2 * 1024 ** 3
 HEADER_LINE_MAX_BYTES = 4096
@@ -439,7 +449,14 @@ def check_entries(stage):
                 continue
             if bundle:
                 copy = stage.copy_path()
-            actual, head = hash_and_copy(handle, copy)
+            try:
+                actual, head = hash_and_copy(handle, copy, BUNDLE_MAX_BYTES if bundle else None)
+            except OverCap as over:
+                report.find('L4', rel, 'grew past the %d-byte bundle cap while it was read (more than %d bytes; %d '
+                            'at its size check): not loaded' % (BUNDLE_MAX_BYTES, over.read, info.st_size))
+                stage.l4_refused.add(rel)
+                discard(copy)
+                continue
         finally:
             os.close(handle)
         if actual != digest:
@@ -463,11 +480,21 @@ def check_entries(stage):
             stage.l1_refused.add(rel)
 
 
-def hash_and_copy(handle, copy):
+class OverCap(Exception):
+    """The running total of a read passed its cap: the file grew after its size was checked (F3.2)."""
+
+    def __init__(self, read):
+        super().__init__(read)
+        self.read = read
+
+
+def hash_and_copy(handle, copy, cap=None):
     """(sha256 hex digest, the first HEADER_MAX_BYTES bytes) of the descriptor, read in blocks; with ``copy``, the same
-    bytes are written there, so git later reads exactly the bytes that were hashed."""
+    bytes are written there, so git later reads exactly the bytes that were hashed. With ``cap``, OverCap is raised as
+    soon as more than ``cap`` bytes are read, before they are written: a file that grows is never copied past it."""
     digest = hashlib.sha256()
     head = b''
+    total = 0
     out = None
     if copy is not None:
         out = os.open(copy, COPY_FLAGS, 0o600)
@@ -476,6 +503,9 @@ def hash_and_copy(handle, copy):
             block = os.read(handle, BLOCK_BYTES)
             if not block:
                 break
+            total += len(block)
+            if cap is not None and total > cap:
+                raise OverCap(total)
             digest.update(block)
             head += block[:max(0, HEADER_MAX_BYTES - len(head))]
             if out is not None:
@@ -879,7 +909,7 @@ class Git:
     def run(self, args, rule=None, path=None):
         if args[0] not in ALLOWED_GIT or (args[0] == 'bundle' and list(args[1:2]) != ['unbundle']):
             raise ToolError('git %s is not on the lint\'s allow-list' % ' '.join(args[:2]))
-        command = ['git', '--no-replace-objects', '-c', 'protocol.allow=never', '-c', 'core.hooksPath=/dev/null']
+        command = ['git', '--no-replace-objects', '-c', 'protocol.allow=never', '-c', 'core.hooksPath=' + os.devnull]
         if args[0] not in ('--version', 'init'):
             command.append('--git-dir=' + self.repo)
         command.extend(args)
@@ -1212,8 +1242,21 @@ def _clear_and_retry(function, path, _info):
         pass
 
 
+def posix_gaps():
+    """What this system lacks of the POSIX directory descriptors the lint keeps every path inside FOLDER with: the
+    O_DIRECTORY, O_NOFOLLOW and O_NONBLOCK flags, and dir_fd for os.open and os.stat. Windows lacks them all."""
+    gaps = ['os.' + name for name, flag in (('O_DIRECTORY', _DIRECTORY), ('O_NOFOLLOW', _NOFOLLOW),
+                                            ('O_NONBLOCK', _NONBLOCK)) if not flag]
+    gaps.extend(_NO_DIR_FD)
+    return gaps
+
+
 def lint(folder, brief=None):
     """Run every rule over FOLDER; returns the Report. Raises ToolError for exit 2."""
+    gaps = posix_gaps()
+    if gaps:
+        raise ToolError('this system lacks %s, the POSIX directory descriptors that keep every path inside the folder '
+                        '(Windows has none of them); nothing was checked' % ', '.join(gaps))
     try:
         root_fd = os.open(folder, DIR_FLAGS)
     except (OSError, ValueError) as error:

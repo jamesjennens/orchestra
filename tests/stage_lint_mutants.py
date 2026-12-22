@@ -1,4 +1,4 @@
-"""Run the stage lint mutants (kittrial-5bb.749, M1-M32) against a disposable clone.
+"""Run the stage lint mutants (kittrial-5bb.749, M1-M32, R1, R5, W01a/b) against a disposable clone.
 
 Example from the kit checkout (the output folder must be new)::
 
@@ -23,7 +23,8 @@ KIT = Path(__file__).resolve().parents[1]
 LINT = 'tools/stage_lint.py'
 T = 'tests.test_stage_lint.'
 
-#: id: (property, [(old, new), ...], [test ids]). The plan's section 8 (M1-M28) and agy's M29-M32.
+#: id: (property, [(old, new), ...], [test ids]). The plan's section 8 (M1-M28), agy's M29-M32, and from
+#: 749-rc-r1.md: agy's R1 and R5 (F1), M21c (F3.2) and W01a/b (W-01).
 MUTANTS = {
     'M1': ('P1', [('        if actual != digest:\n',
                    '        if actual != digest and index != len(stage.entries) - 1:\n')],
@@ -95,8 +96,8 @@ MUTANTS = {
     'M15': ('P15', [('    reason = containment_problem(path)\n    if reason:',
                      '    reason = containment_problem(path)\n    if False:')],
             [T + 'ContainmentTests.test_p15_the_containment_sweep']),
-    'M16a': ('P16', [('FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC',
-                      'FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC')],
+    'M16a': ('P16', [('FILE_FLAGS = os.O_RDONLY | _NOFOLLOW | _NONBLOCK | _CLOEXEC',
+                      'FILE_FLAGS = os.O_RDONLY | _NOFOLLOW | _CLOEXEC')],
              [T + 'FifoTests.test_p03_p16_a_file_swapped_for_a_fifo_before_it_is_opened']),
     'M16b': ('P16', [("    result = git.run(['bundle', 'unbundle', bundle.copy], 'L4', bundle.rel)",
                       "    result = git.run(['bundle', 'unbundle', os.path.join(os.readlink('/proc/self/fd/%d' "
@@ -126,6 +127,8 @@ MUTANTS = {
             [T + 'ResolveTests.test_p20_a_prerequisite_only_bundle_is_refused']),
     'M21a': ('P21', [('            if bundle and info.st_size > BUNDLE_MAX_BYTES:', '            if False:')],
              [T + 'HeaderTests.test_p21_a_bundle_over_a_lowered_byte_cap']),
+    'M21c': ('P21', [('            if cap is not None and total > cap:', '            if False:')],
+             [T + 'HeaderTests.test_p21_a_bundle_that_grows_past_the_cap_while_it_is_copied']),
     'M21b': ('P21', [('            head += block[:max(0, HEADER_MAX_BYTES - len(head))]', '            head += block')],
              [T + 'HeaderTests.test_p21_a_header_over_a_lowered_header_cap']),
     'M22': ('P22', [("    if result.code != 0:\n        stage.report.find('L4', bundle.rel, 'git bundle unbundle failed",
@@ -169,9 +172,19 @@ MUTANTS = {
                      "['fsck', '--connectivity-only', '--no-dangling'] + [sha for sha in heads "
                      "if sha == fields.get('head-sha')]")],
             [T + 'ChainTests.test_p31_a_missing_blob_in_a_bundle_the_brief_does_not_name']),
-    'M32': ('P32', [('WALK_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC',
-                     'WALK_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK | _CLOEXEC')],
+    'M32': ('P32', [('WALK_DIR_FLAGS = os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _NONBLOCK | _CLOEXEC',
+                     'WALK_DIR_FLAGS = os.O_RDONLY | _DIRECTORY | _NONBLOCK | _CLOEXEC')],
             [T + 'WalkTests.test_p32_a_subfolder_swapped_for_a_symlink_is_never_followed']),
+    'R1': ('P26', [("    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0',",
+                    "    env.update(GIT_TERMINAL_PROMPT='0',")],
+           [T + 'OfflineTests.test_p09_p26_every_git_call_is_confined']),
+    'R5': ('P9', [("'-c', 'protocol.allow=never', '-c', 'core.hooksPath=' + os.devnull]", "]")],
+           [T + 'OfflineTests.test_p09_p26_every_git_call_is_confined']),
+    'W01a': ('W-01', [('    gaps = posix_gaps()\n    if gaps:', '    gaps = posix_gaps()\n    if False:')],
+             [T + 'PlatformTests.test_w01_the_tool_loads_without_the_posix_only_names_and_refuses_with_2']),
+    'W01b': ('W-01', [('DIR_FLAGS = os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _NONBLOCK | _CLOEXEC\n#: A subfolder',
+                       'DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _NONBLOCK | _CLOEXEC\n#: A subfolder')],
+             [T + 'PlatformTests.test_w01_the_tool_loads_without_the_posix_only_names_and_refuses_with_2']),
 }
 
 BLOCK = re.compile(r'^(FAIL|ERROR): (\S+) \(([^)]*)\)(?: \((.*)\))?$', re.M)
@@ -238,7 +251,7 @@ def main(argv=None):
                            stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout
     subprocess.run(['git', 'clone', '-q', '--no-hardlinks', str(KIT), str(checkout)], check=True)
     subprocess.run(['git', '-C', str(checkout), 'checkout', '-q', '--detach', head], check=True)
-    chosen = sorted(MUTANTS, key=lambda m: (int(re.match(r'M(\d+)', m).group(1)), m))
+    chosen = sorted(MUTANTS, key=lambda m: (m[0] != 'M', int(re.match(r'[A-Z]+(\d+)', m).group(1)), m))
     if args.only:
         wanted = args.only.split(',')
         unknown = [m for m in wanted if m not in MUTANTS]
@@ -273,7 +286,7 @@ def main(argv=None):
         verdict, fail_line, assertion = judge(prop, code, log)
         results['mutants'].append({'mutant': mutant, 'property': prop, 'tests': tests, 'verdict': verdict,
                                    'fail': fail_line, 'assertion': assertion})
-        print('%-5s %-4s %-9s %s | %s' % (mutant, prop, verdict.split(' ')[0], fail_line, assertion[:160]))
+        print('%-5s %-5s %-9s %s | %s' % (mutant, prop, verdict.split(' ')[0], fail_line, assertion[:160]))
     killed = sum(1 for row in results['mutants'] if row['verdict'] == 'KILLED')
     results['killed'] = killed
     (out / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
