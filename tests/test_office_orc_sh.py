@@ -26,106 +26,211 @@ ORC = Path(os.environ.get('ORC_SH_UNDER_TEST') or INSTALL_DIR / 'orc.sh')
 README = INSTALL_DIR / 'README.md'
 # The shell orc.sh runs under: sh (dash on Debian-family hosts), or e.g. bash, as RHEL's sh is (ORC_SH_SHELL).
 SH = os.environ.get('ORC_SH_SHELL') or shutil.which('sh')
+
+
+def setUpModule():
+    # CI addendum W-01: every test here drives office-install/orc.sh through a POSIX shell and POSIX tools
+    # (tar, sha256sum, find, a fake systemctl and ssh written as shell scripts, fifos, /proc). Windows has none.
+    if not (os.name == 'posix' and SH):
+        raise unittest.SkipTest('orc.sh needs a POSIX shell (sh) and POSIX tools; this host has none')
 STAMP_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z$')
 
 FAKE_ADMIN = r'''
-import json, os, shutil, sys
+import hashlib, json, os, shutil, sys, time
 from pathlib import Path
-fake = Path(os.environ['FAKE_DIR'])
-with open(fake / 'calls.log', 'a') as log:
-    log.write('admin ' + ' '.join(sys.argv[1:]) + '\n')
-args = sys.argv[1:]
-root = Path(args[args.index('--root') + 1])
-cmd = args[args.index('--root') + 2:]
-def names(f):
-    p = fake / f
-    return [n for n in p.read_text().split() if n] if p.is_file() else []
-projects = names('projects')
-incomplete = set(names('incomplete'))
-skip = set(names('skip')) | incomplete
-backups = root / 'backups'
-if cmd[:2] == ['backup', '--all']:
-    backups.mkdir(parents=True, exist_ok=True)
-    for n in projects:
-        if n in incomplete:
-            print('project %s: backup failed' % n, file=sys.stderr); continue
-        (backups / n).mkdir(exist_ok=True)
-        (backups / n / 'native.bin').write_bytes(os.urandom(64))
-        (backups / (n + '.coordination.json')).write_text(json.dumps({'project': n}))
-    (backups / 'http-state.json').write_text('{"schema_version":1,"fixture":true}')
-    (backups / 'http-state.json.records.sqlite3').write_bytes(b'fixture records')
-    record = {'schema_version': 1, 'scope': 'all',
-              'status': 'incomplete' if incomplete else 'complete',
-              'projects': [{'name': n, 'status': 'skipped' if n in incomplete else 'complete'} for n in projects]}
-    (backups / 'backup-status.json').write_text(json.dumps(record))
-    sys.exit(1 if incomplete else 0)
-if cmd[:1] == ['backup-status']:
-    record = json.loads((backups / 'backup-status.json').read_text())
-    print(json.dumps(record))
-    if '--require-complete' in cmd and incomplete:
-        sys.exit('backup-status: not every project has a complete backup pair on disk: '
-                 + '; '.join('%s: skipped' % n for n in sorted(incomplete)))
-    sys.exit(0)
-if cmd[:1] == ['backup-copy']:
-    dest = Path(cmd[1]); dest.mkdir(parents=True, exist_ok=True)
-    copied = []
-    for n in projects:
-        if n in skip:
-            continue
-        shutil.copytree(str(backups / n), str(dest / n))
-        shutil.copy2(str(backups / (n + '.coordination.json')), str(dest / (n + '.coordination.json')))
-        copied.append(n)
-    for f in ('http-state.json', 'http-state.json.records.sqlite3'):
-        shutil.copy2(str(backups / f), str(dest / f))
-    if not skip:
-        shutil.copy2(str(backups / 'backup-status.json'), str(dest / 'backup-status.json'))
-    (dest / 'backup-copy-run.json').write_text(json.dumps(
-        {'schema_version': 1, 'kind': 'backup-copy-run', 'status': 'partial' if skip else 'complete',
-         'copied': copied, 'skipped': [{'name': n, 'reason': 'not complete'} for n in sorted(skip)]}))
-    for n in sorted(skip):
-        print('backup-copy skipped %s: not complete' % n, file=sys.stderr)
-    sys.exit('backup-copy copied %d project(s) and skipped %d' % (len(copied), len(skip)) if skip else 0)
-if cmd[:2] == ['operators', 'list']:
-    print(json.dumps({'operators': names('operators')}))
-    sys.exit(0)
-if cmd[:1] == ['backup-schedule']:
-    sys.exit(0)
-if cmd[:1] == ['restore-new']:
-    if '--help' in cmd:
-        print('usage: admin.py restore-new project destination [--restore-http-state] [--credentials {keep,revoke}]'
-              + (' [--same-name]' if (fake / 'same-name').is_file() else ''))
+
+# kittrial-kmzx r2 (T1/T2): the fake kit's records have the real shape, and orc.sh checks them with the REAL
+# kit's validators (validate_backup_status, validate_backup_copy_run), which this module hands through.
+REAL_KIT = @REAL_KIT@
+PAIR = ('http-state.json', 'http-state.json.records.sqlite3')
+
+
+def _real():
+    import importlib.util
+    if REAL_KIT not in sys.path:
+        sys.path.insert(0, REAL_KIT)
+    spec = importlib.util.spec_from_file_location('kit_real_admin', os.path.join(REAL_KIT, 'admin.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def validate_backup_status(record):
+    return _real().validate_backup_status(record)
+
+
+def validate_backup_copy_run(record):
+    return _real().validate_backup_copy_run(record)
+
+
+def now():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def main():
+    fake = Path(os.environ['FAKE_DIR'])
+    with open(fake / 'calls.log', 'a') as log:
+        log.write('admin ' + ' '.join(sys.argv[1:]) + '\n')
+    args = sys.argv[1:]
+    root = Path(args[args.index('--root') + 1])
+    cmd = args[args.index('--root') + 2:]
+
+    def names(f):
+        p = fake / f
+        return [n for n in p.read_text().split() if n] if p.is_file() else []
+
+    def flag(name):
+        return (fake / name).exists()
+
+    projects = names('projects')
+    incomplete = set(names('incomplete'))
+    skip = set(names('skip')) | incomplete
+    backups = root / 'backups'
+    if cmd[:2] == ['backup', '--all']:
+        backups.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for n in projects:
+            if n in incomplete:
+                print('project %s: backup failed' % n, file=sys.stderr)
+                entries.append({'name': n, 'status': 'skipped', 'reason': 'backup failed (fixture)'})
+                continue
+            # The kit's own check (admin.py validate_backup_target): a project keeps the absolute backup target
+            # it was given at restore, and its backup refuses when that is not this runtime's backups/NAME.
+            target = root / 'projects' / n / 'backup-target'
+            if target.is_file() and target.read_text() != str(backups / n):
+                print('project %s: backup target %s is not %s' % (n, target.read_text(), backups / n), file=sys.stderr)
+                entries.append({'name': n, 'status': 'failed', 'reason': 'backup target outside this runtime'})
+                continue
+            (backups / n).mkdir(exist_ok=True)
+            native = backups / n / 'native.bin'
+            native.write_bytes(os.urandom(64))
+            os.chmod(str(native), 0o755)                                  # a native file with an executable bit
+            os.utime(str(native), ns=(1766400000123456789, 1766400000123456789))   # a sub-second mtime
+            (backups / n / 'SHA256SUMS').write_text('a nested file of that name, inside the native backup\n')
+            (backups / (n + '.coordination.json')).write_text(json.dumps({'project': n, 'r': os.urandom(4).hex()}))
+            entries.append({'name': n, 'status': 'complete', 'completed_at': now(),
+                            'pair': {'native': 'backups/' + n, 'coordination': 'backups/' + n + '.coordination.json'}})
+        if flag('no-http'):
+            http = {'status': 'absent'}
+        else:
+            (backups / PAIR[0]).write_text('{"schema_version":1,"fixture":true}')
+            (backups / PAIR[1]).write_bytes(b'fixture records')
+            http = {'status': 'complete', 'path': str(root / PAIR[0]), 'origin': 'default',
+                    'files': [{'name': f, 'bytes': (backups / f).stat().st_size} for f in PAIR]}
+        bad = [e for e in entries if e['status'] != 'complete']
+        record = {'schema_version': 1, 'scope': 'all', 'generated_at': now(),
+                  'status': 'incomplete' if bad else 'complete', 'projects': entries, 'http_state': http}
+        (backups / 'backup-status.json').write_text(json.dumps(record))
+        sys.exit(1 if bad else 0)
+    if cmd[:1] == ['backup-status']:
+        record = json.loads((backups / 'backup-status.json').read_text())
+        print(json.dumps(record))
+        if '--require-complete' in cmd and record['status'] != 'complete':
+            sys.exit('backup-status: not every project has a complete backup pair on disk: '
+                     + '; '.join('%s: %s' % (e['name'], e['status']) for e in record['projects']
+                                 if e['status'] != 'complete'))
         sys.exit(0)
-    if '--same-name' in cmd and not (fake / 'same-name').is_file():
-        print('admin.py: error: unrecognized arguments: --same-name', file=sys.stderr); sys.exit(2)
-    src, dst = cmd[1], cmd[2]
-    if not (backups / src).is_dir():
-        sys.exit('Source backup missing')
-    if src in names('restore-fail'):
-        sys.exit('restore of %s failed (fixture)' % src)
-    swap = fake / 'swap-scratch'
-    if swap.is_file() and 'drill-scratch' in str(root):
-        # The drill's scratch folder is swapped for a symbolic link while the drill runs.
-        scratch = root.parent
-        os.rename(str(scratch), str(scratch) + '.moved')
-        os.symlink(swap.read_text().strip(), str(scratch))
-        swap.unlink()
-    (root / 'projects' / dst).mkdir(parents=True)
-    (root / 'projects' / dst / 'restored-from').write_text(str(backups / src))
-    if '--restore-http-state' in cmd:
-        print('HTTP state restored; came back enabled since the copy: agent fixture-agent (fixture)')
-    print('restored %s into %s' % (src, dst))
-    sys.exit(0)
-print('fake admin.py: unexpected command %r' % cmd, file=sys.stderr)
-sys.exit(2)
-'''
+    if cmd[:1] == ['backup-copy']:
+        dest = Path(cmd[1]); dest.mkdir(parents=True, exist_ok=True)
+        copied, skipped = [], []
+        drop = set(names('copy-drops'))      # a run record that says complete but leaves a project out (O10)
+        for n in projects:
+            if n in skip:
+                skipped.append({'name': n, 'reason': 'not complete'})
+                continue
+            shutil.copytree(str(backups / n), str(dest / n))
+            shutil.copy2(str(backups / (n + '.coordination.json')), str(dest / (n + '.coordination.json')))
+            if n not in drop:
+                copied.append({'name': n, 'generation': {'completed_at': now(),
+                                                         'coordination_sha256': sha(dest / (n + '.coordination.json'))}})
+        http = []
+        for f in PAIR:
+            if (backups / f).is_file():      # whichever are present, as the kit does: a leftover too
+                shutil.copy2(str(backups / f), str(dest / f))
+                os.chmod(str(dest / f), 0o600)
+                http.append({'name': f, 'bytes': (dest / f).stat().st_size})
+        full = None
+        if not skipped:
+            shutil.copy2(str(backups / 'backup-status.json'), str(dest / 'backup-status.json'))
+            full = {'name': 'backup-status.json', 'sha256': sha(dest / 'backup-status.json')}
+        run = {'schema_version': 1, 'kind': 'backup-copy-run', 'status': 'partial' if skipped else 'complete',
+               'generated_at': now(), 'all_or_nothing': False, 'copied': copied, 'skipped': skipped,
+               'full_record': full, 'note': 'fixture run record', 'http_state': http}
+        (dest / 'backup-copy-run.json').write_text(json.dumps(run))
+        if flag('unreadable-copy'):
+            os.chmod(str(dest / projects[0] / 'native.bin'), 0)
+        for n in sorted(skip):
+            print('backup-copy skipped %s: not complete' % n, file=sys.stderr)
+        sys.exit('backup-copy copied %d project(s) and skipped %d' % (len(copied), len(skipped)) if skipped else 0)
+    if cmd[:2] == ['operators', 'list']:
+        print(json.dumps({'operators': names('operators')}))
+        sys.exit(0)
+    if cmd[:1] == ['backup-schedule']:
+        sys.exit(0)
+    if cmd[:1] == ['restore-new']:
+        if '--help' in cmd:
+            print('usage: admin.py restore-new project destination [--restore-http-state] [--credentials {keep,revoke}]'
+                  + (' [--same-name]' if (fake / 'same-name').is_file() else ''))
+            sys.exit(0)
+        if '--same-name' in cmd and not (fake / 'same-name').is_file():
+            print('admin.py: error: unrecognized arguments: --same-name', file=sys.stderr); sys.exit(2)
+        src, dst = cmd[1], cmd[2]
+        if not (backups / src).is_dir():
+            sys.exit('Source backup missing')
+        if src in names('restore-fail'):
+            sys.exit('restore of %s failed (fixture)' % src)
+        if src in names('restore-hang'):
+            (fake / 'restore-started').write_text(src)
+            time.sleep(60)
+        swap = fake / 'swap-scratch'
+        if swap.is_file() and 'drill-scratch' in str(root):
+            # The drill's scratch folder is swapped for a symbolic link while the drill runs.
+            scratch = root.parent
+            os.rename(str(scratch), str(scratch) + '.moved')
+            os.symlink(swap.read_text().strip(), str(scratch))
+            swap.unlink()
+        (root / 'projects' / dst).mkdir(parents=True)
+        (root / 'projects' / dst / 'restored-from').write_text(str(backups / src))
+        # What the kit persists at restore with absolute paths: the project's backup target (re-pointed to this
+        # root's backups/NAME) and the rows, written into the database folder that server.json names.
+        (root / 'projects' / dst / 'backup-target').write_text(str(backups / dst))
+        if (root / 'server.json').is_file():
+            data = Path(json.loads((root / 'server.json').read_text())['data_dir']) / dst
+            data.mkdir(parents=True, exist_ok=True)
+            (data / 'rows').write_text('the rows of %s\n' % src)
+        if '--restore-http-state' in cmd:
+            print('HTTP state restored; came back enabled since the copy: agent fixture-agent (fixture)')
+        print('restored %s into %s' % (src, dst))
+        sys.exit(0)
+    print('fake admin.py: unexpected command %r' % cmd, file=sys.stderr)
+    sys.exit(2)
+
+
+if __name__ == '__main__':
+    main()
+'''.replace('@REAL_KIT@', repr(str(KIT)))
 
 FAKE_SERVICE = r'''
-import os, sys
+# (allow_plaintext_on_network: this fake release supports MODE=https and MODE=http too)
+import json, os, sys
 from pathlib import Path
 with open(Path(os.environ['FAKE_DIR']) / 'calls.log', 'a') as log:
     log.write('office_service ' + ' '.join(sys.argv[1:]) + '\n')
 if sys.argv[1:2] == ['health']:
-    print('version=fixture db=up web=up')
+    # Dolt reads server.json (prepare writes it with absolute paths): the database is up only when the data folder
+    # it names is this runtime's own (kittrial-kmzx r2, O1).
+    root = Path(sys.argv[sys.argv.index('--root') + 1])
+    server = root / 'server.json'
+    db = 'up'
+    if server.is_file():
+        settings = json.loads(server.read_text())
+        if settings.get('data_dir') != str(root / 'data') or not (root / 'data').is_dir():
+            db = 'down'
+    print('version=fixture db=%s web=up' % db)
 if sys.argv[1:2] == ['run']:
     import time
     time.sleep(120)
@@ -135,15 +240,25 @@ if Path(sys.argv[0]).name == 'office_verify.py':
 if sys.argv[1:2] == ['prepare']:
     root = Path(sys.argv[sys.argv.index('--root') + 1])
     root.mkdir(parents=True)
+    for name in ('data', 'projects', 'backups'):
+        (root / name).mkdir()
     (root / 'deployment.private.json').write_text('{"unit": "office-foreground", "fixture": true}')
+    # As office_service.py prepare does: absolute paths of THIS root.
+    (root / 'server.json').write_text(json.dumps({'listener': {'socket': str(root / 'mysql.sock')},
+                                                  'data_dir': str(root / 'data'),
+                                                  'cfg_dir': str(root / 'data' / '.doltcfg')}))
 '''
 
 # ssh [options] HOST COMMAND: runs COMMAND with sh in FAKE_SSH_HOSTS/HOST (HOME there too), stdin passed
 # through. A host with no folder is unreachable (exit 255, as ssh does).
 FAKE_SSH = r'''#!/bin/sh
+# Every argument, delimited, for the r2 checks of `--` (kittrial-kmzx r2, KMZX-03).
+for a in "$@"; do printf '<%s>' "$a"; done >> "$FAKE_DIR/ssh-argv.log"; echo >> "$FAKE_DIR/ssh-argv.log"
 while [ $# -gt 0 ]; do
   case "$1" in
+    --) shift; break ;;
     -o|-i|-p|-l|-F) shift 2 ;;
+    -oProxyCommand=*) sh -c "${1#-oProxyCommand=}" < /dev/null; shift ;;   # as real ssh runs it, locally
     -*) shift ;;
     *) break ;;
   esac
@@ -156,20 +271,49 @@ cd "$dir" && HOME=$dir/home exec sh -c "$*"
 '''
 
 FAKE_SYSTEMCTL = r'''#!/bin/sh
+# A user systemd: the unit files on disk, and the copy systemd LOADED at the last daemon-reload (kittrial-kmzx r2,
+# T1: start runs the loaded unit's ExecStartPre, as systemd does). Per-machine switches under $HOME.
 echo "systemctl $*" >> "$FAKE_DIR/calls.log"
 [ "$1" = --user ] && shift
 state=$HOME/.fake-systemd-active
+units=$HOME/.config/systemd/user
+loaded=$HOME/.fake-systemd-loaded
+enabled=$HOME/.fake-systemd-enabled
 case "$1" in
-  is-active) [ -f "$state" ] ;;
+  is-active)
+    [ -f "$HOME/.fake-systemd-unknown" ] && exit 4
+    if [ -f "$state" ]; then [ "$2" = --quiet ] || echo active; exit 0; fi
+    [ "$2" = --quiet ] || echo inactive; exit 3 ;;
+  daemon-reload)
+    [ -f "$HOME/.fake-systemd-reload-fail" ] && exit 1
+    mkdir -p "$loaded"
+    for f in "$loaded"/*; do [ -f "$f" ] && rm -f "${f:?}"; done
+    [ -d "$units" ] && for f in "$units"/*; do [ -f "$f" ] && cp "$f" "$loaded/"; done
+    exit 0 ;;
+  show)
+    # show -p PROPERTY --value UNIT
+    case "$3" in
+      ExecStartPre) [ -f "$loaded/$5" ] && sed -n 's/^ExecStartPre=\(.*\)$/{ path=\/bin\/sh ; argv[]=\1 ; }/p' "$loaded/$5" | tr -d '"' ;;
+      NeedDaemonReload) if [ -f "$units/$5" ] && ! cmp -s "$units/$5" "$loaded/$5"; then echo yes; else echo no; fi ;;
+    esac
+    exit 0 ;;
   start)
-    unit=$HOME/.config/systemd/user/$2
+    unit=$units/$2; [ -f "$loaded/$2" ] && unit=$loaded/$2
     if [ -f "$unit" ]; then
-      grep '^ExecStartPre=' "$unit" | sed 's/^ExecStartPre=//' > "$HOME/.fake-pre"
+      grep '^ExecStartPre=' "$unit" | sed 's/^ExecStartPre=//; s/%%/%/g' > "$HOME/.fake-pre"
       while read -r pre; do sh -c "$pre" < /dev/null || exit 1; done < "$HOME/.fake-pre"
     fi
     [ -f "$FAKE_DIR/start-fail" ] && exit 1
     : > "$state" ;;
-  stop) rm -f "$state" ;;
+  stop)
+    [ -f "$HOME/.fake-systemd-stop-fail" ] && exit 1
+    rm -f "${state:?}" ;;
+  enable|disable)
+    what=$1; shift; [ "$1" = --now ] && shift
+    unit=${1:?}
+    mkdir -p "$enabled"
+    if [ "$what" = enable ]; then : > "$enabled/$unit"; else rm -f "${enabled:?}/$unit"; fi ;;
+  is-enabled) [ -f "$enabled/$2" ] && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
   *) exit 0 ;;
 esac
 '''
@@ -390,11 +534,18 @@ class Ship(ShipRig):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         listed = {line.split(None, 1)[1].lstrip('*') for line in (copy / 'SHA256SUMS').read_text().splitlines()}
-        on_disk = {'./' + str(p.relative_to(copy)) for p in copy.rglob('*') if p.is_file() and p.name != 'SHA256SUMS'}
+        # kittrial-kmzx r2 T2/O11: only the ROOT SHA256SUMS is left out; a nested file of that name is listed.
+        on_disk = {'./' + str(p.relative_to(copy)) for p in copy.rglob('*')
+                   if p.is_file() and p.relative_to(copy) != Path('SHA256SUMS')}
+        self.assertIn('./alpha/SHA256SUMS', on_disk)
         self.assertEqual({x if x.startswith('./') else './' + x for x in listed}, on_disk)
         # Credential-bearing files stay private at rest on the spare.
         self.assertEqual((copy / 'http-state.json').stat().st_mode & 0o077, 0)
         self.assertEqual(copy.stat().st_mode & 0o077, 0)
+        # kittrial-kmzx r2 T2/O15: exactly 0700 folders and 0600 files, owned by this user, across the whole tree.
+        for path in [copy] + list(copy.rglob('*')):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700 if path.is_dir() else 0o600, path)
+            self.assertEqual(path.stat().st_uid, os.getuid(), path)
 
     def test_status_line_on_the_spare_names_the_last_copy(self):
         self.assertEqual(self.ship().returncode, 0)
@@ -484,11 +635,14 @@ class Receive(ShipRig):
 
     def bundle(self, stamp, mutate=None):
         src = self.rig.top / 'send' / stamp
-        src.mkdir(parents=True)
-        (src / 'alpha').mkdir()
-        (src / 'alpha' / 'native.bin').write_bytes(b'native')
-        (src / 'alpha.coordination.json').write_text('{}')
-        (src / 'backup-copy-run.json').write_text('{"status": "complete"}')
+        src.parent.mkdir(parents=True, exist_ok=True)
+        # kittrial-kmzx r2 (O10/KMZX-06): receive checks the records, so the copy is a complete one the fake kit
+        # made (backup --all, then backup-copy), with its backup status, run record and web-state pair.
+        admin = [sys.executable, str(self.p.base / 'install' / 'current' / 'kit' / 'admin.py'),
+                 '--root', str(self.p.base / 'runtime')]
+        env = dict(os.environ, FAKE_DIR=str(self.rig.fake))
+        for cmd in (['backup', '--all'], ['backup-copy', str(src)]):
+            subprocess.run(admin + cmd, env=env, check=True, stdout=subprocess.DEVNULL)
         subprocess.run('find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
                        shell=True, cwd=str(src), check=True)
         if mutate:
@@ -525,7 +679,9 @@ class Receive(ShipRig):
     def test_a_partial_copy_run_is_refused(self):
         stamp = '20261222T120000Z'
         def partial(src):
-            (src / 'backup-copy-run.json').write_text('{"status": "partial"}')
+            run = json.loads((src / 'backup-copy-run.json').read_text())
+            run['status'] = 'partial'
+            (src / 'backup-copy-run.json').write_text(json.dumps(run))
             subprocess.run('find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
                            shell=True, cwd=str(src), check=True)
         result = self.s.run('receive', stamp, stdin=self.bundle(stamp, partial))
@@ -883,6 +1039,10 @@ class TakeOver(TwoMachines):
         self.assertEqual(result.returncode, 0, text(result))
         self.assertIn(good, result.stdout.decode())
         self.assertIn(bad, text(result))
+        # kittrial-kmzx r2 KMZX-04: the exact sentences, so a same-second stamp elsewhere in the output cannot pass.
+        self.assertIn('using copy %s' % good, result.stdout.decode())
+        self.assertIn('copy %s does not check out' % bad, text(result))
+        self.assertNotIn('using copy %s' % bad, text(result))
 
     def test_no_copy_refuses(self):
         copies = self.s.base / 'copies'
@@ -936,6 +1096,8 @@ class Timer(TwoMachines):
     def test_every_systemctl_call_is_a_user_call(self):
         self.p.run('timer', 'on')
         self.s.run('timer', 'on')
+        # kittrial-kmzx r2 T2: the check below proves nothing unless systemctl was called.
+        self.assertTrue(any(line.startswith('systemctl ') for line in self.rig.calls()), self.rig.calls())
         for line in self.rig.calls():
             if line.startswith('systemctl '):
                 self.assertTrue(line.startswith('systemctl --user '), line)
@@ -1056,11 +1218,800 @@ class Drill(TwoMachines):
         self.assertIn('NOT deleted', text(result))
         links = [p for p in (self.s.base / 'drill-scratch').iterdir() if p.is_symlink()]
         self.assertEqual(len(links), 1, 'the guarded delete must leave the link alone')
+        # kittrial-kmzx r2 T2/O4: a drill whose cleanup failed is a failed drill.
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('FAILED', (self.s.base / 'drill.last').read_text())
 
     def test_not_on_the_primary(self):
         result = self.p.run('drill')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any(' restore-new ' in c and '--help' not in c for c in self.rig.calls()))
+
+
+# ---------------------------------------------------------------------------------------------------
+# kittrial-kmzx r2: one or more tests per request item (kmzx-rc-r1.md 1-18), each failing on r1 (2fa1953b).
+# ---------------------------------------------------------------------------------------------------
+
+import signal  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+def machine_env(machine):
+    return {'PATH': '%s:/usr/bin:/bin' % machine.rig.bin, 'HOME': str(machine.home), 'LANG': 'C',
+            'FAKE_DIR': str(machine.rig.fake), 'FAKE_SSH_HOSTS': str(machine.rig.hosts),
+            'TMPDIR': str(machine.rig.tmp), 'TZ': 'America/Toronto'}
+
+
+def popen(machine, *args, stdin=subprocess.DEVNULL):
+    """orc.sh started in its own process group, so a test can interrupt it as a terminal or systemd would."""
+    return subprocess.Popen([SH, str(machine.here / 'orc.sh')] + list(args), cwd=str(machine.here),
+                            env=machine_env(machine), stdin=stdin, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True)
+
+
+def wait_for(path, seconds=60):
+    end = time.time() + seconds
+    while time.time() < end:
+        if os.path.lexists(str(path)):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def read(path):
+    path = Path(path)
+    return path.read_text(errors='replace') if path.is_file() else ''
+
+
+def tree(top):
+    top = Path(top)
+    return sorted(str(p.relative_to(top)) for p in top.rglob('*')) if top.is_dir() else None
+
+
+def systemd_flag(machine, name):
+    (machine.home / ('.fake-systemd-' + name)).write_text('')
+
+
+def enabled(machine, unit):
+    return (machine.home / '.fake-systemd-enabled' / unit).exists()
+
+
+def resum(copy, drop=()):
+    """Recompute the hash of every path a copy's SHA256SUMS already lists (less ``drop``), in the same format."""
+    import hashlib
+    lines = []
+    for line in (copy / 'SHA256SUMS').read_text().splitlines():
+        name = line[66:]
+        if name in drop:
+            continue
+        lines.append('%s  %s' % (hashlib.sha256((copy / name).read_bytes()).hexdigest(), name))
+    (copy / 'SHA256SUMS').write_text('\n'.join(lines) + '\n')
+
+
+class FifoWatch:
+    """A FIFO at ``path`` and a thread that notices when anything opens it for reading (and then unblocks it)."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(str(self.path))
+        self.opened = False
+        self.stop = False
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def watch(self):
+        while not self.stop:
+            try:
+                fd = os.open(str(self.path), os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                time.sleep(0.05)
+                continue
+            self.opened = True
+            os.close(fd)
+            time.sleep(0.05)
+
+    def close(self):
+        self.stop = True
+        self.thread.join(5)
+
+
+class TakeOverBase(TwoMachines):
+    """TakeOver's starting point (a copy shipped, the primary down, the spare with its unit), without its tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.rig.same_name(True)
+        self.p.service_running()
+        result = self.p.run('ship')
+        self.assertEqual(result.returncode, 0, text(result))
+        (self.p.home / '.fake-systemd-active').unlink()
+        self.service_on(self.s)
+        self.original_runtime = tree(self.s.base / 'runtime')
+        self.stamp = read(self.s.base / 'copies' / 'last').strip()
+
+    def restores(self):
+        return [line for line in self.rig.calls() if ' restore-new ' in line and '--help' not in line]
+
+    def assert_left_as_spare(self):
+        self.assertEqual(self.s.role_now(), ['spare', '1'])
+        self.assertFalse(self.s.is_running())
+        self.assertEqual(tree(self.s.base / 'runtime'), self.original_runtime)
+        self.assertFalse((self.s.base / 'runtime.next').exists())
+        self.assertFalse((self.s.base / 'take-over.journal').exists())
+
+
+class PromotedRuntimeR2(TakeOverBase):
+    """Item 1 (O1, Critical): the promoted runtime's persisted paths name its final location."""
+
+    def test_the_promoted_runtime_names_its_own_paths_and_backs_up_from_there(self):
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        rt = self.s.base / 'runtime'
+        server = json.loads(read(rt / 'server.json') or '{}')
+        self.assertEqual(server.get('data_dir'), str(rt / 'data'))
+        self.assertEqual(server.get('listener', {}).get('socket'), str(rt / 'mysql.sock'))
+        for name in ('alpha', 'beta'):
+            # The restored rows, read where the database configuration says they are.
+            self.assertEqual(read(Path(server['data_dir']) / name / 'rows'), 'the rows of %s\n' % name)
+            self.assertEqual(read(rt / 'projects' / name / 'backup-target'), str(rt / 'backups' / name))
+        for path in rt.rglob('*'):
+            if path.is_file():
+                self.assertNotIn('runtime.next', read(path), path)
+        self.assertIn('db=up', text(self.s.run('status')))
+        backup = self.s.run('backup')
+        self.assertEqual(backup.returncode, 0, text(backup))
+        status = json.loads(read(rt / 'backups' / 'backup-status.json'))
+        self.assertEqual(status['status'], 'complete', status)
+
+    def test_the_warm_up_and_every_restore_run_at_the_final_location(self):
+        self.assertEqual(self.s.run('take-over').returncode, 0)
+        rt = str(self.s.base / 'runtime')
+        calls = self.rig.calls()
+        warm = [c for c in calls if c.startswith('office_service run ') and '--root %s ' % rt in c]
+        first = next(i for i, c in enumerate(calls) if ' restore-new ' in c and '--help' not in c)
+        self.assertTrue(warm and calls.index(warm[0]) < first, calls)
+        for line in self.restores():
+            self.assertIn('--root %s restore-new' % rt, line)
+        self.assertFalse(any('--root %s/runtime.next' % self.s.base in c for c in calls), calls)
+        self.assertFalse((self.s.base / 'runtime.next.json').exists(), 'KMZX-07: the warm-up settings were left')
+
+
+class RecoverableTransitionR2(TakeOverBase):
+    """Item 2 (O2): an archive name is never replaced; an interrupted take-over rolls back or can be recovered."""
+
+    def test_an_archive_name_in_use_is_never_replaced(self):
+        start = time.time()
+        made = []
+        for second in range(-2, 60):
+            name = 'runtime.spare-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(start + second))
+            (self.s.base / name).mkdir(exist_ok=True)
+            (self.s.base / name / 'sentinel').write_text(name)
+            made.append(name)
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        for name in made:
+            self.assertEqual(tree(self.s.base / name), ['sentinel'], name)
+        new = [p.name for p in self.s.base.iterdir() if p.name.startswith('runtime.spare-') and p.name not in made]
+        self.assertEqual(len(new), 1, new)
+        self.assertEqual(tree(self.s.base / new[0]), self.original_runtime)
+        self.assertIn(new[0], result.stdout.decode())
+
+    def interrupt(self, sig):
+        (self.rig.fake / 'restore-hang').write_text('beta\n')
+        process = popen(self.s, 'take-over')
+        try:
+            self.assertTrue(wait_for(self.rig.fake / 'restore-started'), 'the restore of beta never began')
+            os.killpg(process.pid, sig)
+            out, err = process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        (self.rig.fake / 'restore-hang').unlink()
+        return process.returncode, (out + err).decode()
+
+    def test_an_interrupted_take_over_rolls_back(self):
+        code, output = self.interrupt(signal.SIGTERM)
+        self.assertNotEqual(code, 0, output)
+        self.assert_left_as_spare()
+        self.assertEqual(len([p for p in self.s.base.iterdir() if p.name.startswith('runtime.next.failed-')]), 1,
+                         output)
+
+    def test_a_take_over_killed_outright_is_refused_at_start_until_recovered(self):
+        code, output = self.interrupt(signal.SIGKILL)
+        self.assertNotEqual(code, 0)
+        start = self.s.run('start')
+        self.assertNotEqual(start.returncode, 0)
+        self.assertIn('recover', start.stderr.decode())
+        self.boot(self.s)
+        self.assertFalse(self.s.is_running())
+        recover = self.s.run('recover')
+        self.assertEqual(recover.returncode, 0, text(recover))
+        self.assert_left_as_spare()
+
+    def test_a_failed_start_reports_a_confirmed_stop_and_the_kept_runtime(self):
+        (self.rig.fake / 'start-fail').write_text('')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_left_as_spare()
+        failed = [p.name for p in self.s.base.iterdir() if p.name.startswith('runtime.next.failed-')]
+        self.assertEqual(len(failed), 1)
+        self.assertIn(failed[0], result.stderr.decode())
+        self.assertIn('service is stopped (confirmed)', result.stderr.decode())
+
+
+class TimersFollowRolesR2(TakeOverBase):
+    """Item 6 (O3): timers and service management follow the role change; role setup comes before the first start."""
+
+    def setUp(self):
+        super().setUp()
+        (self.rig.fake / 'operators').write_text('coord\n')
+
+    def timers_on(self):
+        self.p.role('primary 1 2026-12-22T00:00:00Z')
+        self.assertEqual(self.p.run('timer', 'on').returncode, 0)
+        self.assertEqual(self.s.run('timer', 'on').returncode, 0)
+        self.assertTrue(enabled(self.p, 'orchestra-office-ship.timer'))
+        self.assertTrue(enabled(self.s, 'orchestra-office-drill.timer'))
+
+    def test_take_over_moves_the_timers_with_the_roles(self):
+        self.timers_on()
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(enabled(self.s, 'orchestra-office-ship.timer'))
+        self.assertFalse(enabled(self.s, 'orchestra-office-drill.timer'))
+        self.assertFalse(enabled(self.p, 'orchestra-office-ship.timer'), 'the fenced machine kept shipping')
+        self.assertTrue(enabled(self.p, 'orchestra-office-drill.timer'))
+
+    def test_fail_back_moves_them_back(self):
+        self.timers_on()
+        self.assertEqual(self.s.run('take-over').returncode, 0)
+        self.assertEqual(self.s.run('ship').returncode, 0)
+        self.assertEqual(self.s.run('stop').returncode, 0)
+        self.service_on(self.p)
+        result = self.p.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(enabled(self.p, 'orchestra-office-ship.timer'))
+        self.assertFalse(enabled(self.p, 'orchestra-office-drill.timer'))
+        self.assertFalse(enabled(self.s, 'orchestra-office-ship.timer'))
+        self.assertTrue(enabled(self.s, 'orchestra-office-drill.timer'))
+
+    def test_a_promoted_spare_without_a_unit_gets_its_service_unit(self):
+        self.assertEqual(self.s.run('service', 'off').returncode, 0)
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        unit = self.s.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service'
+        self.assertTrue(unit.is_file())
+        self.assertIn(' gate', read(unit))
+        self.assertTrue(enabled(self.s, 'orchestra-office.service'))
+        self.assertTrue(self.s.is_running(), 'the promoted spare runs as a plain background process')
+
+    def test_setup_names_the_role_step_before_the_first_start(self):
+        done = [line for line in ORC.read_text().splitlines() if 'SETUP DONE' in line]
+        self.assertEqual(len(done), 1, done)
+        self.assertIn('sh orc.sh role', done[0])
+
+    def test_the_readme_fail_back_steps_name_the_timers_and_the_unit(self):
+        readme = README.read_text()
+        steps = readme[readme.index('**Failing back'):]
+        steps = steps[:steps.index('\n## ')] if '\n## ' in steps else steps
+        self.assertIn('timer', steps)
+        self.assertIn('service', steps)
+
+
+class DrillCleanupR2(TwoMachines):
+    """Item 11 (O4): a drill whose cleanup fails, or that is interrupted, is a failed drill; older configs work."""
+
+    def setUp(self):
+        super().setUp()
+        self.p.service_running()
+        self.assertEqual(self.p.run('ship').returncode, 0)
+        self.rig.same_name(True)
+
+    def test_a_drill_whose_scratch_is_not_deleted_fails_and_names_where_it_is(self):
+        outside = self.rig.top / 'outside'
+        outside.mkdir()
+        (self.rig.fake / 'swap-scratch').write_text(str(outside))
+        result = self.s.run('drill')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        line = read(self.s.base / 'drill.last')
+        self.assertIn('FAILED', line)
+        self.assertIn('NOT deleted', line)
+        self.assertIn(str(self.s.base / 'drill-scratch'), line)
+
+    def test_an_older_conf_gets_the_two_drill_ports(self):
+        self.assertNotIn('DRILL_', read(self.s.here / 'orc.conf'))
+        result = self.s.run('drill')
+        self.assertEqual(result.returncode, 0, text(result))
+        calls = self.rig.calls()
+        self.assertTrue(any('prepare' in c and '--db-port 13317' in c for c in calls), calls)
+        self.assertTrue(any(c.startswith('office_service run ') and '--port 7453 ' in c for c in calls), calls)
+
+    def test_an_interrupted_drill_cleans_up_and_records_a_failure(self):
+        (self.rig.fake / 'restore-hang').write_text('beta\n')
+        process = popen(self.s, 'drill')
+        try:
+            self.assertTrue(wait_for(self.rig.fake / 'restore-started'))
+            os.killpg(process.pid, signal.SIGTERM)
+            out, err = process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        self.assertNotEqual(process.returncode, 0)
+        folder = self.s.base / 'drill-scratch'
+        self.assertEqual(sorted(p.name for p in folder.iterdir()) if folder.is_dir() else [], [])
+        self.assertIn('FAILED', read(self.s.base / 'drill.last'))
+        self.assertIn('interrupted', read(self.s.base / 'drill.last'))
+
+
+class CredentialReportR2(TakeOverBase):
+    """Item 13 (O5): only this run's evidence, and what James must reconcile from another record."""
+
+    def test_the_report_says_which_revocations_to_reconcile(self):
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        out = result.stdout.decode()
+        self.assertIn('came back enabled', out)
+        self.assertIn('after copy %s' % self.stamp, out)
+        self.assertIn('former primary', out)
+
+    def test_an_earlier_runs_web_output_is_never_shown(self):
+        (self.s.base / 'logs' / 'take-over-http.out').write_text('STALE LINE FROM AN EARLIER RUN\n')
+        # The first project fails, so this run never reaches the web-state restore that would overwrite the file.
+        (self.rig.fake / 'restore-fail').write_text('alpha\n')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('STALE LINE', text(result))
+        self.assertNotIn('STALE LINE', read(self.s.base / 'logs' / 'take-over-http.out'))
+
+
+class LegacyUnitR2(TwoMachines):
+    """Item 3 (O6): an existing unit without the gate is migrated, installed AND loaded, before the pair is joined."""
+
+    def legacy_unit(self, machine):
+        unit = machine.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service'
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text('# Written by an earlier orc.sh service on (no role gate)\n[Service]\nType=simple\n'
+                        'ExecStart=/bin/true\n\n[Install]\nWantedBy=default.target\n')
+        env = machine_env(machine)
+        for args in (['daemon-reload'], ['enable', 'orchestra-office.service']):
+            subprocess.run(['systemctl', '--user'] + args, env=env, check=True)
+        return unit
+
+    def test_setting_the_role_migrates_a_legacy_unit(self):
+        (self.s.base / 'role').unlink()
+        unit = self.legacy_unit(self.s)
+        result = self.s.run('role', 'spare')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertRegex(read(unit), r'(?m)^ExecStartPre=.*orc\.sh"? gate$')
+        self.boot(self.s)
+        self.assertFalse(self.s.is_running(), 'systemd started a spare through a legacy unit')
+
+    def test_a_spare_with_a_legacy_unit_migrates_it_before_it_takes_a_copy(self):
+        self.legacy_unit(self.s)
+        self.p.service_running()
+        result = self.p.run('ship')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.boot(self.s)
+        self.assertFalse(self.s.is_running(), 'systemd started a spare through a legacy unit')
+
+    def test_a_primary_with_a_legacy_unit_migrates_it_when_it_ships(self):
+        self.legacy_unit(self.p)
+        (self.p.home / '.fake-systemd-active').write_text('')
+        self.assertEqual(self.p.run('ship').returncode, 0)
+        (self.p.home / '.fake-systemd-active').unlink()
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        self.p.role('primary 1 2026-12-22T00:00:00Z')
+        self.boot(self.p)
+        self.assertFalse(self.p.is_running(), 'the old primary booted through a legacy unit')
+
+    def test_a_migration_that_systemd_does_not_load_refuses(self):
+        (self.s.base / 'role').unlink()
+        self.legacy_unit(self.s)
+        systemd_flag(self.s, 'reload-fail')
+        result = self.s.run('role', 'spare')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(self.s.role_now())
+
+
+class OverrideBindingR2(TwoMachines):
+    """Item 3 (O7): an override is bound to one start attempt and the epoch; an empty PEER needs SINGLE_MACHINE."""
+
+    def test_a_left_over_override_never_authorises_a_later_boot(self):
+        self.service_on(self.p)
+        self.unreachable(self.s)
+        (self.p.base / 'gate.override').write_text('1 an override some earlier start left behind\n')
+        self.boot(self.p)
+        self.assertFalse(self.p.is_running(), 'a leftover override authorised an unattended boot')
+
+    def test_the_override_is_gone_after_the_start_whatever_happens(self):
+        self.service_on(self.p)
+        result = self.p.run('start', '--spare-is-stopped', 'spare off for a disk swap')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertFalse((self.p.base / 'gate.override').exists())
+        self.assertEqual(self.p.run('stop').returncode, 0)
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        self.assertNotEqual(self.p.run('start', '--spare-is-stopped', 'again').returncode, 0)
+        self.assertFalse((self.p.base / 'gate.override').exists())
+
+    def test_an_empty_peer_starts_only_on_a_single_machine_installation(self):
+        self.p.conf()
+        self.service_on(self.p)
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SINGLE_MACHINE', result.stderr.decode())
+        self.assertFalse(self.p.is_running())
+        self.p.conf(SINGLE_MACHINE='yes')
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(self.p.is_running())
+
+
+class ConfirmedStopR2(TakeOverBase):
+    """Item 4 (O8): unknown is unknown, peer answers are validated, failed stops and fences propagate."""
+
+    def test_an_unknown_service_state_is_reported_as_unknown(self):
+        systemd_flag(self.s, 'unknown')
+        out = self.s.run('role').stdout.decode().strip().splitlines()
+        self.assertEqual(out[-1], 'role=spare epoch=1 service=unknown')
+
+    def test_take_over_refuses_a_primary_that_cannot_say_it_is_stopped(self):
+        self.service_on(self.p)
+        systemd_flag(self.p, 'unknown')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.restores(), [])
+        self.assert_left_as_spare()
+
+    def test_a_malformed_peer_answer_is_not_trusted(self):
+        liar = self.rig.top / 'liar.sh'
+        liar.write_text('echo "role=banana epoch=1 service=stopped"\n')
+        self.p.conf(PEER='spare', PEER_ORC=str(liar))
+        self.service_on(self.p)
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.p.is_running())
+
+    def test_a_failed_fence_stops_the_take_over(self):
+        wrapper = self.rig.top / 'fence-fails.sh'
+        wrapper.write_text('case "$1" in fence) echo "fence: refused (fixture)" >&2; exit 1 ;; esac\n'
+                           'exec sh %s "$@"\n' % (self.p.here / 'orc.sh'))
+        self.s.conf(PEER='primary', PEER_ORC=str(wrapper))
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_left_as_spare()
+        self.assertEqual(self.p.role_now(), ['primary', '1'])
+
+    def test_a_failed_stop_is_not_reported_as_stopped_by_ship(self):
+        self.p.service_running()
+        systemd_flag(self.p, 'stop-fail')
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        result = self.p.run('ship')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('this one is stopped and fenced', text(result))
+        self.assertIn('still running', text(result))
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+
+    def test_the_fence_command_fails_when_its_stop_fails(self):
+        self.p.role('primary 1 2026-12-22T00:00:00Z')
+        self.p.service_running()
+        systemd_flag(self.p, 'stop-fail')
+        result = self.p.run('fence', '5')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('still running', text(result))
+
+
+class EpochsR2(TwoMachines):
+    """Item 5 (O9): epochs never go backwards; a stale primary is handled explicitly; stale fences refuse."""
+
+    def setUp(self):
+        super().setUp()
+        self.p.role('primary 2 2026-12-22T01:00:00Z')
+        self.p.service_running()
+
+    def test_ship_fences_a_stale_returning_primary_instead_of_itself(self):
+        self.s.role('primary 1 2026-12-22T00:00:00Z')
+        result = self.p.run('ship')
+        self.assertEqual(self.p.role_now(), ['primary', '2'], text(result))
+        self.assertTrue(self.p.is_running())
+        self.assertEqual(self.s.role_now(), ['fenced', '2'])
+        self.assertEqual(result.returncode, 0, text(result))
+
+    def test_equal_epochs_refuse_and_fence_neither(self):
+        self.s.role('primary 2 2026-12-22T00:00:00Z')
+        result = self.p.run('ship')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.p.role_now(), ['primary', '2'])
+        self.assertEqual(self.s.role_now(), ['primary', '2'])
+        self.assertTrue(self.p.is_running())
+
+    def test_a_stale_or_equal_fence_is_refused_and_changes_nothing(self):
+        # OWN-FENCE-1 (kmzx-rc-r1.md item 12): the fence epoch comparison.
+        for epoch in ('1', '2'):
+            result = self.p.run('fence', epoch)
+            self.assertNotEqual(result.returncode, 0, epoch)
+            self.assertEqual(self.p.role_now(), ['primary', '2'])
+            self.assertTrue(self.p.is_running())
+
+
+class RoleMarkerR2(TwoMachines):
+    """Item 7 (KMZX-01): the role marker is never followed through a link; unreadable is an error."""
+
+    def test_a_symlinked_marker_is_refused(self):
+        outside = self.rig.top / 'forged-role'
+        outside.write_text('primary 99 2026-12-22T00:00:00Z\n')
+        (self.p.base / 'role').unlink()
+        os.symlink(str(outside), str(self.p.base / 'role'))
+        self.service_on(self.p)
+        result = self.p.run('role')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('epoch=99', text(result))
+        self.assertNotEqual(self.p.run('start').returncode, 0)
+        self.assertFalse(self.p.is_running())
+
+    @unittest.skipIf(os.getuid() == 0, 'root reads a mode-000 file')
+    def test_an_unreadable_marker_is_an_error(self):
+        self.p.role('primary 1 2026-12-22T00:00:00Z')
+        marker = self.p.base / 'role'
+        marker.chmod(0)
+        # A script under test may have replaced the marker; put the mode back only on the file still there.
+        self.addCleanup(lambda: marker.chmod(0o600) if marker.is_file() and not marker.is_symlink() else None)
+        result = self.p.run('role')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('role=none', text(result))
+
+
+class ManifestR2(ShipRig):
+    """Items 8 and 10 (KMZX-02, O10, O11): the manifest is checked before use; the records and the web pair too."""
+
+    def copy_dir(self):
+        return self.s.base / 'copies' / self.copies()[-1]
+
+    def bundle(self, stamp, mutate):
+        self.assertEqual(self.ship().returncode, 0)
+        src = self.copy_dir()
+        work = self.rig.top / 'send' / stamp
+        shutil.copytree(str(src), str(work))
+        mutate(work)
+        out = self.rig.top / 'send.tar'
+        with tarfile.open(str(out), 'w') as tar:
+            tar.add(str(work), arcname=stamp)
+        return out.read_bytes()
+
+    def test_receive_refuses_a_manifest_path_outside_the_copy_without_opening_it(self):
+        stamp = '20991231T000000Z'
+        watch = FifoWatch(self.s.base / 'copies' / 'incoming' / 'outside-fifo')
+        self.addCleanup(watch.close)
+
+        def outside(work):
+            with (work / 'SHA256SUMS').open('a') as sums:
+                sums.write('0' * 64 + '  ../../outside-fifo\n')
+        result = self.s.run('receive', stamp, stdin=self.bundle(stamp, outside))
+        time.sleep(0.3)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(watch.opened, 'receive opened a path outside the copy before checking the manifest')
+        self.assertNotIn(stamp, self.copies())
+
+    def test_take_over_passes_over_a_stored_manifest_path_outside_without_opening_it(self):
+        self.assertEqual(self.ship().returncode, 0)
+        watch = FifoWatch(self.s.base / 'copies' / 'outside-fifo')
+        self.addCleanup(watch.close)
+        with (self.copy_dir() / 'SHA256SUMS').open('a') as sums:
+            sums.write('0' * 64 + '  ../outside-fifo\n')
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.rig.same_name(True)
+        result = self.s.run('take-over', '--primary-is-off', 'fixture')
+        time.sleep(0.3)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(watch.opened, 'take-over opened a path outside the copy')
+
+    def test_a_malformed_manifest_line_is_refused(self):
+        stamp = '20991231T000000Z'
+
+        def malformed(work):
+            with (work / 'SHA256SUMS').open('a') as sums:
+                sums.write('not a checksum line\n')
+        result = self.s.run('receive', stamp, stdin=self.bundle(stamp, malformed))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(stamp, self.copies())
+
+    def test_a_nested_sha256sums_is_listed_and_checked(self):
+        self.assertEqual(self.ship().returncode, 0)
+        copy = self.copy_dir()
+        self.assertIn('./alpha/SHA256SUMS', read(copy / 'SHA256SUMS'))
+        (copy / 'alpha' / 'SHA256SUMS').write_text('changed after arrival\n')
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.rig.same_name(True)
+        result = self.s.run('take-over', '--primary-is-off', 'fixture')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('copy %s does not check out' % copy.name, text(result))
+        self.assertFalse([c for c in self.rig.calls() if ' restore-new ' in c and '--help' not in c])
+
+    def test_ship_refuses_a_set_without_the_web_state(self):
+        (self.rig.fake / 'no-http').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('web state', result.stderr.decode())
+        self.assertEqual(self.copies(), [])
+
+    def test_ship_refuses_a_leftover_web_pair_the_backup_did_not_write(self):
+        self.assertEqual(self.ship().returncode, 0)
+        before = self.copies()
+        time.sleep(1.1)
+        (self.rig.fake / 'no-http').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.copies(), before)
+
+    def test_a_copy_whose_run_record_leaves_a_project_out_is_refused(self):
+        (self.rig.fake / 'copy-drops').write_text('beta\n')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.copies(), [])
+
+    def test_take_over_never_selects_a_copy_without_the_web_state(self):
+        self.assertEqual(self.ship().returncode, 0)
+        copy = self.copy_dir()
+        (copy / 'http-state.json').unlink()
+        resum(copy, drop=('./http-state.json',))
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.rig.same_name(True)
+        result = self.s.run('take-over', '--primary-is-off', 'fixture')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([c for c in self.rig.calls() if ' restore-new ' in c and '--help' not in c], [])
+
+    def test_a_project_name_that_is_not_a_name_is_never_restored(self):
+        self.assertEqual(self.ship().returncode, 0)
+        copy = self.copy_dir()
+        status = json.loads(read(copy / 'backup-status.json'))
+        status['projects'].append({'name': '*', 'status': 'complete', 'completed_at': '2026-12-22T00:00:00Z',
+                                   'pair': {'native': 'backups/*', 'coordination': 'backups/*.coordination.json'}})
+        (copy / 'backup-status.json').write_text(json.dumps(status))
+        resum(copy)
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.rig.same_name(True)
+        result = self.s.run('take-over', '--primary-is-off', 'fixture')
+        self.assertNotEqual(result.returncode, 0)
+        restores = [c for c in self.rig.calls() if ' restore-new ' in c and '--help' not in c]
+        self.assertFalse([c for c in restores if 'orc.conf' in c or ' * ' in c or 'orc.sh' in c], restores)
+        self.assertEqual(restores, [])
+
+
+class QuotingR2(ShipRig):
+    """Item 9 (KMZX-03, O14) and 17 (KMZX-05): ssh options end before the host; names, statuses and units are safe."""
+
+    def test_every_ssh_call_ends_its_options_before_the_host(self):
+        self.assertEqual(self.ship().returncode, 0)
+        lines = read(self.rig.fake / 'ssh-argv.log').splitlines()
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertRegex(line, r'<--><(spare|primary)><', line)
+
+    def test_a_peer_name_that_looks_like_an_option_is_refused(self):
+        canary = self.rig.top / 'canary'
+        self.p.conf(PEER='-oProxyCommand=touch %s' % canary, PEER_ORC=str(self.s.here / 'orc.sh'))
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(canary.exists(), 'ssh ran a ProxyCommand from PEER')
+        self.assertEqual(read(self.rig.fake / 'ssh-argv.log'), '')
+
+    @unittest.skipIf(os.getuid() == 0, 'root reads a mode-000 file')
+    def test_a_file_the_checksums_cannot_read_stops_the_ship(self):
+        (self.rig.fake / 'unreadable-copy').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('NOT SHIPPED', text(result))
+        self.assertEqual(self.copies(), [])
+
+    def test_a_unit_in_a_folder_with_a_space_starts_through_its_gate(self):
+        spaced = self.p.home / 'orc dir'
+        spaced.mkdir()
+        for name in ('orc.sh', 'orc.conf'):
+            shutil.copy2(str(self.p.here / name), str(spaced / name))
+        self.p.here = spaced
+        self.p.conf(PEER='spare', PEER_ORC=str(self.s.here / 'orc.sh'))
+        (self.p.home / '.fake-systemd-active').unlink()
+        unit = self.p.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service'
+        unit.unlink()
+        result = self.p.run('service', 'on')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIn('"%s"' % (spaced / 'orc.sh'), read(unit))
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(self.p.is_running())
+
+    def test_an_address_that_is_not_a_host_name_is_refused(self):
+        self.p.conf(MODE='http', ADDRESS="'evil\",\"injected\":true,\"x\":\"'")
+        (self.p.home / '.fake-systemd-active').unlink()
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('injected', read(self.p.base / 'office.json'))
+
+    def test_a_reason_with_a_newline_is_one_log_line(self):
+        self.p.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        (self.p.home / '.fake-systemd-active').unlink()
+        self.p.run('start', '--spare-is-stopped', 'line one\nforged line')
+        for line in read(self.p.base / 'logs' / 'role.log').splitlines():
+            self.assertFalse(line.startswith('forged'), line)
+
+    def test_a_home_with_a_space_gets_a_quoted_base(self):
+        home = self.rig.top / 'home with space'
+        here = home / 'orc'
+        here.mkdir(parents=True)
+        shutil.copy2(str(ORC), str(here / 'orc.sh'))
+        env = {'PATH': '%s:/usr/bin:/bin' % self.rig.bin, 'HOME': str(home), 'LANG': 'C',
+               'FAKE_DIR': str(self.rig.fake), 'FAKE_SSH_HOSTS': str(self.rig.hosts)}
+        first = subprocess.run([SH, str(here / 'orc.sh')], cwd=str(here), env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+        self.assertEqual(first.returncode, 0, text(first))
+        second = subprocess.run([SH, str(here / 'orc.sh'), 'role'], cwd=str(here), env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        self.assertNotIn('not found', text(second))
+        self.assertEqual(second.returncode, 0, text(second))
+        probe = subprocess.run([SH, '-c', '. ./orc.conf; printf %s "$BASE"'], cwd=str(here), env=env,
+                               stdout=subprocess.PIPE)
+        self.assertEqual(probe.stdout.decode(), str(home / 'orchestra-office'))
+
+    def test_orc_conf_is_private_from_its_first_write(self):
+        conf = self.p.here / 'orc.conf'
+        conf.unlink()
+        subprocess.run([SH, str(self.p.here / 'orc.sh')], cwd=str(self.p.here), env=machine_env(self.p),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=lambda: os.umask(0o022))
+        self.assertTrue(conf.is_file())
+        self.assertEqual(conf.stat().st_mode & 0o077, 0)
+
+
+class StagingAndTransferR2(ShipRig):
+    """Items 14-16 and 18 (O12, O13, O15, KMZX-06)."""
+
+    def test_ship_refuses_a_staging_folder_that_is_a_link(self):
+        outside = self.rig.top / 'outside'
+        outside.mkdir()
+        os.symlink(str(outside), str(self.p.base / 'ship'))
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.copies(), [])
+
+    @unittest.skipIf(os.getuid() == 0, 'root removes anything')
+    def test_a_copy_that_cannot_be_pruned_is_reported(self):
+        folder = self.s.base / 'copies'
+        folder.mkdir(parents=True)
+        old = ['202612%02dT%02d0000Z' % (1 + i // 24, i % 24) for i in range(48)]
+        for name in old:
+            (folder / name).mkdir()
+        stuck = folder / old[0] / 'locked'
+        stuck.mkdir()
+        (stuck / 'file').write_text('x')
+        stuck.chmod(0o500)
+        self.addCleanup(stuck.chmod, 0o700)
+        result = self.ship()
+        self.assertIn('could not remove', text(result) + read(self.p.base / 'logs' / 'ship-send.out'))
+
+    def test_sub_second_mtimes_survive_the_ship(self):
+        self.assertEqual(self.ship().returncode, 0)
+        copy = self.s.base / 'copies' / self.copies()[-1]
+        self.assertEqual((copy / 'alpha' / 'native.bin').stat().st_mtime_ns, 1766400000123456789)
+
+    def test_an_interrupted_receive_leaves_no_partial_folder(self):
+        stamp = '20991231T000000Z'
+        process = popen(self.s, 'receive', stamp, stdin=subprocess.PIPE)
+        part = self.s.base / 'copies' / 'incoming' / (stamp + '.partial')
+        try:
+            process.stdin.write(b'x' * 100)      # part of a tar header: tar waits for the rest
+            process.stdin.flush()
+            self.assertTrue(wait_for(part, 30))
+            time.sleep(0.3)
+            os.killpg(process.pid, signal.SIGTERM)
+            process.communicate(timeout=30)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        self.assertFalse(part.exists(), 'receive left its partial folder after SIGTERM')
 
 
 if __name__ == '__main__':
