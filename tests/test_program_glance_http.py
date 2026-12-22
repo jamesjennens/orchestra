@@ -227,7 +227,10 @@ class GlanceAuthorizationTests:
 
     def test_a2_the_backend_itself_builds_no_block_outside_the_readable_set(self):
         # The route's recheck would hide such a row anyway; this pins the backend's own gate (G1, G15).
-        answer = self.backend.program('prog', 0, 50, 15, 0, readable=['north'], view='glance')
+        try:
+            answer = self.backend.program('prog', 0, 50, 15, 0, readable=['north'], view='glance')
+        except TypeError as error:          # r2 (agy F4): a backend with no view is a failure, not an error
+            raise AssertionError('the backend takes no view: %s' % error) from None
         rows = {row['area']: row for row in answer['areas']['items']}
         self.assertIn('glance', rows['north'])
         self.assertEqual(program_view.area_row('south', 'linked'), rows['south'])
