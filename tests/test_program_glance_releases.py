@@ -166,11 +166,34 @@ class ArgumentTests(unittest.TestCase):
 
 
 class DecisionCountTests(unittest.TestCase):
-    """The per-area count equals what the full view's decisions section says of that area."""
+    """The per-area count equals what the full view's decisions section says of that area.
+
+    r2 (CI addendum, 6505A-ci-borrowed-tempdir): the class owns its attestation journals. test_program_decisions'
+    module-level J is removed by that module's tearDownModule, so in a whole-suite run it is gone by the time this
+    class runs; here J is this class's own directory, and test_program_decisions.J points at it only while the
+    class runs (its ``decision`` helper attests into J)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        from unittest.mock import patch
+        import test_program_decisions
+        cls._journals = tempfile.TemporaryDirectory()
+        cls.J = {name: Path(cls._journals.name) / name for name in test_program_decisions.J}
+        for path in cls.J.values():
+            path.mkdir()
+        cls._own_journals = patch.object(test_program_decisions, 'J', cls.J)
+        cls._own_journals.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._own_journals.stop()
+        cls._journals.cleanup()
 
     def test_decisions_not_adopted_equals_the_full_views_states(self):
         import program_decisions as pd
-        from test_program_decisions import COORD, J, OPS, OWNER, P_COORD, P_OWNER, decision, web_state
+        from test_program_decisions import COORD, OPS, OWNER, P_COORD, P_OWNER, decision, web_state
+        J = self.J
         state = web_state()
         program_rows = [decision('prog-1', P_OWNER, 'Binds: north, south, east', 'Owner-only: yes'),
                         decision('prog-2', P_COORD, 'Binds: north', 'Owner-only: no',
