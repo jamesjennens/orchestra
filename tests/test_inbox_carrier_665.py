@@ -103,3 +103,24 @@ class InboxAdapterContracts(unittest.TestCase):
                 result = adapter.deliver_offer({'recipient': 'a', 'unix_uid': os.getuid(), 'reason': 'owed-threshold',
                                                 'task': 'p-1', 'age_seconds': 2700})
             self.assertEqual('unknown', result)
+
+
+class InboxBindingJsonContracts(unittest.TestCase):
+    def test_deep_binding_is_refused_by_bounded_parser(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        import overdue_inbox
+        import record_json
+        with tempfile.TemporaryDirectory() as root:
+            binding = Path(root) / 'inbox-binding.json'
+            binding.write_text('[' * 65 + '0' + ']' * 65, encoding='utf-8')
+            binding.chmod(0o600)
+            try:
+                overdue_inbox.Inbox({'a': {'uid': os.getuid(), 'path': root}}, registry_dir=root)
+            except record_json.NestingError:
+                pass
+            except ValueError as error:
+                self.fail('binding did not use the nesting guard: %s' % error)
+            else:
+                self.fail('deep binding was accepted')
