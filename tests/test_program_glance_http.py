@@ -936,6 +936,8 @@ class HostScopeTests(GlanceCase):
         for view in ('glance', 'full'):
             self.assert_own(self.host(view, key_projects=['prog', 'north', 'south'], key_principal='p-kim'), view,
                             'bound key')
+            # A key bound to a principal with no project list: only the principal makes it "own" (A01b).
+            self.assert_own(self.host(view, key_principal='p-kim'), view, 'bound key, no project list')
 
     def test_a01_the_host_route_and_an_operator_key_still_read_every_lane(self):
         for view in ('glance', 'full'):
