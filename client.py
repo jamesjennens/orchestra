@@ -2365,6 +2365,37 @@ BUNDLE_SIGNATURE = re.compile(rb'# v[23] git bundle')
 CARRY_COMMIT = re.compile(r'(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})')
 
 
+# Copy of record_json.nesting, check and loads (kittrial-5bb.108); client.py ships standalone.
+# The review read and the write receipt can carry record and comment text other people wrote.
+JSON_NESTING_MAX = 64
+JSON_NESTING_MESSAGE = 'JSON nested too deeply (more than %d levels)' % JSON_NESTING_MAX
+_JSON_NESTING_TOKEN = re.compile(r'\\.|["\[\]{}]', re.DOTALL)
+
+
+def guarded_json_loads(text):
+    """Parse text somebody else wrote: bounded nesting, and never a RecursionError."""
+    scan = text.decode('utf-8', 'replace') if isinstance(text, (bytes, bytearray)) else text
+    if isinstance(scan, str) and scan.count('[') + scan.count('{') > JSON_NESTING_MAX:
+        depth = 0
+        in_string = False
+        for match in _JSON_NESTING_TOKEN.finditer(scan):
+            token = match.group()
+            if token == '"':
+                in_string = not in_string
+            elif in_string or token[0] == '\\':
+                continue
+            elif token in '[{':
+                depth += 1
+                if depth > JSON_NESTING_MAX:
+                    raise ValueError(JSON_NESTING_MESSAGE)
+            elif depth:
+                depth -= 1
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError(JSON_NESTING_MESSAGE) from None
+
+
 def bundle_heads(raw):
     heads = []
     for line in str(raw or '').splitlines():
@@ -2511,7 +2542,7 @@ def _carry_post(config, wire, task):
                     message = message.rstrip() + '\n' + advice
                 raise ValueError(message)
             try:
-                receipt = json.loads(response['stdout'])
+                receipt = guarded_json_loads(response['stdout'])
             except (KeyError, ValueError, TypeError):
                 receipt = None
             if not isinstance(receipt, dict) or not isinstance(receipt.get('comment_id'), str) or not receipt['comment_id']:
@@ -2548,7 +2579,7 @@ def review_carry(args, cli):
             raise ValueError('Invalid review read response')
         if read['returncode']:
             raise ValueError(read['stderr'] or 'Review read failed')
-        payload = _carry_record(options, observation, head, json.loads(read['stdout']))
+        payload = _carry_record(options, observation, head, guarded_json_loads(read['stdout']))
         wire = _wire(cli.project, cli.actor, [options.task], 'review', None, review_payload=payload)
         comment_id = _carry_post(config, wire, options.task)
     except (ValueError, RuntimeError, OSError) as exc:
