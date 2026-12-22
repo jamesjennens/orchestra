@@ -643,7 +643,7 @@ class Receive(ShipRig):
         env = dict(os.environ, FAKE_DIR=str(self.rig.fake))
         for cmd in (['backup', '--all'], ['backup-copy', str(src)]):
             subprocess.run(admin + cmd, env=env, check=True, stdout=subprocess.DEVNULL)
-        subprocess.run('find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
+        subprocess.run('find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
                        shell=True, cwd=str(src), check=True)
         if mutate:
             mutate(src)
@@ -682,7 +682,7 @@ class Receive(ShipRig):
             run = json.loads((src / 'backup-copy-run.json').read_text())
             run['status'] = 'partial'
             (src / 'backup-copy-run.json').write_text(json.dumps(run))
-            subprocess.run('find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
+            subprocess.run('find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
                            shell=True, cwd=str(src), check=True)
         result = self.s.run('receive', stamp, stdin=self.bundle(stamp, partial))
         self.assertNotEqual(result.returncode, 0)
