@@ -12152,7 +12152,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         the switch, ``interviews.invite`` in an open project, a reader of the interview, and no finished
         link. An interviewer post (any kind but S1's question) also re-checks, in the same
         ``store.lock`` section as its append, that the interview is open and has a live link (C3).
-        Returns ``authorize(folder)``, called with ``store.lock`` held; it answers the caller's role."""
+        Returns ``authorize(folder)``, called with ``store.lock`` held; it answers ``(role, link)``:
+        the caller's role, and for an interviewer post the live link decided at that one check
+        (None for a question or the brief). An ack or a summary is written in that link's session."""
         pid, iid = ctx.params['pid'], ctx.params['ivid']
 
         def authorize(folder):
@@ -12166,9 +12168,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             if any(interview_links.status(self.service, rec) == 'finished'
                    for rec in interview_links._of_interview(interview_links.links(self.service), pid, iid)):
                 raise conflict(interview_links.FINISHED_LINK)
+            link = None
             if kind not in ('question', 'brief'):
-                interview_links.check_post_target(self.service, pid, interview)
-            return role
+                link = interview_links.check_post_target(self.service, pid, interview)
+            return role, link
         return authorize
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
@@ -12192,7 +12195,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 authorize(folder)
             with interview_links.interview_lock(folder, iid):
                 with self.service.store.lock:
-                    role = authorize(folder)
+                    role, link = authorize(folder)
+                    if kind in ('ack', 'summary') and link is None:
+                        raise conflict(interview_links.NO_LIVE_LINK)
                     actor = self._rooms_actor(ctx, role)
                     key = ctx.idempotency_key
                     try:
@@ -12200,14 +12205,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                             line = interview_store.post_question(folder, iid, payload.get('text'), key, actor)
                         elif kind == 'ack':
                             line = interview_store.post_ack(
-                                folder, iid, payload.get('text'), key, actor,
-                                session_link=interview_links.live_link(self.service, pid, iid))
+                                folder, iid, payload.get('text'), key, actor, session_link=link)
                         elif kind == 'note':
                             line = interview_store.post_note(folder, iid, payload.get('points'), key, actor)
                         else:
                             line = interview_store.post_summary(
                                 folder, iid, payload.get('text'), payload.get('drafts', []), key, actor,
-                                session_link=interview_links.live_link(self.service, pid, iid))
+                                session_link=link)
                     except interview_store.Refusal as error:
                         raise interview_links._refused(error) from None
             result = {'line': line}

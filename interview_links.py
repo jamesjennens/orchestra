@@ -527,19 +527,21 @@ def check_post_target(service, project_id, interview):
     critical section as its line append (kittrial-5bb.673 C3): the interview is open and one of its
     links is live (pending or bound). A revoke, a "Not them" or an expiry that lands after a route's
     first check is seen here, and nothing is appended. A finished link is refused before this
-    (``FINISHED_LINK``) by the route's own check."""
+    (``FINISHED_LINK``) by the route's own check.
+
+    Returns the live link's id, decided at ONE reading of the clock. The route writes an ack or a
+    summary in that link's session (``session_link``; r3, Codex R2-04) and reads no clock again: a
+    second reading at the write could find the link expired in between and write a line that names
+    no session, which ``guest_messages`` would show to the next link's guest (kittrial-5bb.673 r4,
+    n1). A link that expires after this decision does not change the session the line is written in."""
     if interview['state'] != 'open':
         raise conflict(CLOSED % interview['label'])
-    if not any(status(service, record) in ('pending', 'bound')
-               for record in _of_interview(links(service), project_id, interview['id'])):
+    moment = service._expiry_now()
+    live = next((record['id'] for record in _of_interview(links(service), project_id, interview['id'])
+                 if status(service, record, moment) in ('pending', 'bound')), None)
+    if live is None:
         raise conflict(NO_LIVE_LINK)
-
-
-def live_link(service, project_id, interview_id):
-    """(``store.lock`` held.) The id of the interview's live link (pending or bound), or None. A
-    member's ack and summary are written in its session (``session_link``; r3, Codex R2-04)."""
-    return next((record['id'] for record in _of_interview(links(service), project_id, interview_id)
-                 if status(service, record) in ('pending', 'bound')), None)
+    return live
 
 
 def can_read_interview(service, principal, project_id, interview, links_of_it=()):
@@ -1173,6 +1175,15 @@ def batch_lines(shown, lines):
     return [line for line in shown if line['kind'] != 'item']
 
 
+def _last_sequence_shown(interview, lines):
+    """The read's ``last_sequence``, gated as ``batch_lines`` gates the lines: while item lines wait
+    for their completion marker, the last line a read can show, so the page offers no "More
+    messages" for lines it will never show (kittrial-5bb.673 r4, n3)."""
+    if interview_store.completion_marker(lines) is not None:
+        return interview['last_sequence']
+    return max((line['sequence'] for line in lines if line['kind'] != 'item'), default=0)
+
+
 def items_view(interview, lines, matching=()):
     """The items part of a member's read (design 2.5 step 6): ``items`` is None until the completion
     marker, ``preparing`` says a guest has confirmed and the items are not all written yet, and
@@ -1246,7 +1257,7 @@ def _read_answer(service, principal, project_id, folder, interview_id, since, li
         'interview': interview_view(service, interview, records, moment),
         'lines': [member_line(line) for line in batch_lines(lines[since:since + limit], lines)],
         'open_question': interview_store.open_question(lines),
-        'last_sequence': interview['last_sequence'],
+        'last_sequence': _last_sequence_shown(interview, lines),
         'enabled': enabled is True,
         'may_invite': _holds_invite(service, principal, project_id),
         'notices': _notices(service, matching[0], enabled, interview, lines, restarted=restarted)
@@ -2152,7 +2163,9 @@ def session_lines(lines, link_id):
 GUEST_HIDDEN_KINDS = ('note',) + interview_store.ITEM_LINE_KINDS
 GUEST_HIDDEN_FIELDS = ('drafts', 'drafts_digest', 'session_link')
 #: The member lines that belong to one guest's session: written while that link was live
-#: (``session_link``). Another session's, or one that names none, is never shown to this guest.
+#: (``session_link``). One that names another session is never shown to this guest. One that names
+#: none was written before r3 and follows S1's ``session_lines`` cut (``guest_messages``); from r4
+#: the post route never writes an ack or a summary without a session (``check_post_target``).
 SESSION_KINDS = ('ack', 'summary')
 
 
