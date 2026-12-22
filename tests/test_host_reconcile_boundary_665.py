@@ -105,3 +105,40 @@ if not result.wasSuccessful() or result.testsRun == 0 or len(result.skipped) != 
     def test_fixture_module_does_not_expose_inherited_tests(self):
         suite = unittest.defaultTestLoader.loadTestsFromName('fixture_owed_665')
         self.assertEqual(0, suite.countTestCases())
+
+    def test_posix_inbox_contracts_skip_without_posix_primitives(self):
+        import subprocess
+        import sys
+        code = '''
+import os, sys, unittest
+sys.modules['endpoint'] = None
+sys.modules['fcntl'] = None
+for name in ('getuid', 'O_NOFOLLOW', 'O_DIRECTORY'):
+    if hasattr(os, name):
+        delattr(os, name)
+names = [
+    'test_inbox_carrier_665.InboxAdapterContracts.test_two_actors_cannot_share_a_unix_user',
+    'test_inbox_carrier_665.InboxAdapterContracts.test_separate_carrier_configs_cannot_bind_one_user_to_two_actors',
+    'test_inbox_carrier_665.InboxAdapterContracts.test_failed_append_is_an_unknown_terminal_outcome_not_retryable',
+    'test_inbox_end_to_end_665.InboxEndToEnd.test_carrier_append_wakes_watcher_and_clears_owed_marker',
+    'test_overdue_inbox_665.OverdueInboxContracts.test_bounded_rotation',
+    'test_overdue_inbox_665.OverdueInboxContracts.test_only_task_id_and_age_are_appended_at_0600',
+    'test_overdue_inbox_665.OverdueInboxContracts.test_inbox_size_cap_cannot_be_disabled_by_configuration',
+    'test_overdue_inbox_665.InboxSafetyR2.test_symlink_inbox_refused',
+    'test_inbox_watch_665.WatchContract.test_watch_wakes_on_a_completed_append',
+    'test_owed_reconciliation_665.ReconcileDeliveryStatus.test_real_inbox_append_clears_existing_undelivered',
+    'test_owed_reconciliation_665.ReconcileDeliveryStatus.test_unattempted_request_survives_end_and_reenrollment_without_new_identity',
+]
+suite = unittest.defaultTestLoader.loadTestsFromNames(names)
+missing = []
+for group in suite:
+    for test in group:
+        method = getattr(test, test._testMethodName, None)
+        if not (getattr(type(test), '__unittest_skip__', False) or getattr(method, '__unittest_skip__', False)):
+            missing.append(test.id())
+if missing:
+    print('missing skips:', ', '.join(missing))
+    sys.exit(1)
+'''
+        run = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)

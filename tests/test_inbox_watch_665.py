@@ -24,3 +24,23 @@ class WatchContract(unittest.TestCase):
                 self.assertTrue(watcher.wait(2))
             finally:
                 watcher.close()
+
+
+class WatchPlatformContracts(unittest.TestCase):
+    def test_missing_directory_flag_is_a_clear_refusal(self):
+        import subprocess
+        import sys
+        source = '''
+import os
+import inbox_watch
+if hasattr(os, 'O_DIRECTORY'):
+    del os.O_DIRECTORY
+try:
+    inbox_watch.Watch('.')
+except ValueError as error:
+    if 'requires' in str(error):
+        raise SystemExit(0)
+raise SystemExit(1)
+'''
+        run = subprocess.run([sys.executable, '-c', source], capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
