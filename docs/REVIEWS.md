@@ -72,6 +72,17 @@ open`), after which the first claim takes it. (Measured on bd 1.2.2.)
 
 ## Structured contribution delivery
 
+To record a delivered Git bundle, run the following command with the client's usual project, actor and configuration options.
+
+```text
+client.py review carry TASK --bundle PATH --base BASE_COMMIT --summary TEXT
+          [--lane LANE] [--head COMMIT] [--repository URL] [--supersede-approved]
+```
+
+Supply the repository for the first contribution. Later revisions inherit it unless you specify another. Carry hashes a private copy and lists its advertised branch heads and HEAD. If they name multiple commits, select one with `--head`. Both commit arguments take full 40- or 64-character hexadecimal IDs. Carry checks the byte count locally and records the supplied path and SHA-256. It checks the bundle header. Fetch the commit to check the pack and its prerequisites.
+
+The caller contributes under their own actor. Add `--lane` to carry for a listed external builder under the usual server rules. Carry follows an integrated contribution and supersedes an ordinary revision. Resetting a standing approval requires `--supersede-approved`. If the review changes after the read, inspect `review TASK` again and decide the relation afresh. Carry retries an uncertain write once with the original operation ID and payload. A successful receipt prints the contribution comment ID and the selected head.
+
 Read `b review example-task`. It returns `latest_comment_id`, the current contribution and unresolved review requests. Copy `latest_comment_id` into `previous` for every new operation; use null only for the first operation. Each new assertion has a new operation ID; uncertain retries retain the exact original payload/actor.
 
 The assigned owner submits `b review example-task --file contribution.json`:

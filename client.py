@@ -324,7 +324,7 @@ def _design_document_args(args):
     rest[files[0]+1]=handle.name
     return rest,document,handle.name
 
-def _wire(project,actor,args,action,path,document=None):
+def _wire(project,actor,args,action,path,document=None,*,review_payload=None):
     # Same actor rule as the endpoint, enforced here too: a rejected actor must not
     # reach the transport layer, and never reaches the server as a shell word.
     registering=action=='session' and args[:1]==['register']
@@ -351,7 +351,10 @@ def _wire(project,actor,args,action,path,document=None):
             else:normalized.append(token)
             position+=1
         args=normalized
-    if action == 'find':
+    if review_payload is not None:
+        converted = [*args, '@attachment:0']
+        attachments = {'0': {'flag': '--file', 'text': json.dumps(review_payload, ensure_ascii=False)}}
+    elif action == 'find':
         # Find accepts literal arguments only. Unsupported file flags must reach
         # its closed parser without opening a local file in this standalone client.
         converted, attachments = list(args), {}
@@ -442,6 +445,10 @@ def _interpreter_refusal(returncode,stdout,stderr,config):
 def request(config,project,actor,args,action='bd',path=None):
     return _send(config,_wire(project,actor,args,action,path))
 
+class UncertainResponse(RuntimeError):
+    """The endpoint may already have applied the request."""
+
+
 def _send(config,wire):
     """One request already on the wire (request, and a design document's propose or revise)."""
     argv,label = _argv(config)
@@ -451,13 +458,13 @@ def _send(config,wire):
         p = subprocess.run(argv,shell=False,input=wire,text=True,encoding='utf-8',capture_output=True,timeout=TIMEOUT,
                            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f'{label} timed out; outcome may be uncertain. Inspect state; do not blindly retry mutations.') from None
+        raise UncertainResponse(f'{label} timed out; outcome may be uncertain. Inspect state; do not blindly retry mutations.') from None
     if p.returncode:
         too_old=_interpreter_refusal(p.returncode,p.stdout,p.stderr,config)
         if too_old:raise RuntimeError(f'{label}: {too_old}')
-        raise RuntimeError(f'{label} failed ({p.returncode}); outcome may be uncertain. {server_text(p.stderr[:1000])}')
+        raise UncertainResponse(f'{label} failed ({p.returncode}); outcome may be uncertain. {server_text(p.stderr[:1000])}')
     try:return json.loads(p.stdout)
-    except json.JSONDecodeError:raise RuntimeError('Invalid endpoint response; inspect state before retrying.') from None
+    except json.JSONDecodeError:raise UncertainResponse('Invalid endpoint response; inspect state before retrying.') from None
 
 # Capability subcommands answered by the coordination endpoint (.60 slices 1a/1b, and the
 # lookup-miss log `misses`, kittrial-5bb.77); lookup, resolve and index stay in the client
@@ -2350,6 +2357,211 @@ def _standards_inspect_commit(args, out_path=None):
     return 0
 
 
+# The client ships standalone. Match the host observer’s bounds and bundle signature.
+BUNDLE_MAX_BYTES = 2 * 1024 ** 3
+BUNDLE_BLOCK_BYTES = 1024 * 1024
+BUNDLE_GIT_TIMEOUT = 60
+BUNDLE_SIGNATURE = re.compile(rb'# v[23] git bundle')
+CARRY_COMMIT = re.compile(r'(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})')
+
+
+def bundle_heads(raw):
+    heads = []
+    for line in str(raw or '').splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and CARRY_COMMIT.fullmatch(parts[0]):
+            heads.append({'commit': parts[0].lower(), 'ref': parts[1]})
+    return heads
+
+
+def _private_bundle_git(args):
+    directory = Path(args[-1]).parent
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='',
+               GIT_NO_LAZY_FETCH='1', GIT_PROTOCOL_FROM_USER='0', GIT_TERMINAL_PROMPT='0',
+               GIT_CEILING_DIRECTORIES=str(directory.parent))
+    argv = ['git', '--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
+            '-c', 'core.hooksPath=' + os.devnull, '-c', 'protocol.allow=never', '-c', 'diff.external=',
+            *args]
+    try:
+        result = subprocess.run(argv, cwd=directory, env=env, capture_output=True, timeout=BUNDLE_GIT_TIMEOUT,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired:
+        raise ValueError('git bundle list-heads timed out') from None
+    if result.returncode:
+        raise ValueError(result.stderr[:500].decode('utf-8', 'replace').strip() or 'git bundle list-heads failed')
+    return result.stdout.decode('utf-8', 'replace')
+
+
+def observe_bundle_private(path, git=None):
+    """Hash, count and list the same private copy, including for a concurrently replaced source."""
+    import stat
+    import tempfile
+    if os.path.islink(path):
+        raise ValueError('Delivered bundle must not be a symlink')
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+             | getattr(os, 'O_BINARY', 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError('Delivered bundle is not a readable file: %s' % path) from exc
+    # fstat precedes fdopen: even a directory that a buffered reader would refuse
+    # immediately has exactly one fd owner throughout.
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Delivered bundle is not a regular file: %s' % path)
+        limit_error = 'Delivered bundle exceeds the %d-byte observation limit' % BUNDLE_MAX_BYTES
+        if info.st_size > BUNDLE_MAX_BYTES:
+            raise ValueError(limit_error)
+        with os.fdopen(fd, 'rb', closefd=False) as source, tempfile.TemporaryDirectory() as directory:
+            first = source.readline(200)
+            if not BUNDLE_SIGNATURE.match(first):
+                raise ValueError('Delivered file has no git bundle signature')
+            copy = Path(directory).absolute() / 'delivery.bundle'
+            digest = hashlib.sha256()
+            size = 0
+            with copy.open('xb') as target:
+                block = first
+                while block:
+                    size += len(block)
+                    if size > BUNDLE_MAX_BYTES:
+                        raise ValueError(limit_error)
+                    target.write(block)
+                    digest.update(block)
+                    block = source.read(min(BUNDLE_BLOCK_BYTES, BUNDLE_MAX_BYTES - size + 1))
+                target.flush()
+                os.fsync(target.fileno())
+                if os.fstat(target.fileno()).st_size != size:
+                    raise ValueError('Private bundle size differs from the byte count copied')
+            runner = _private_bundle_git if git is None else git
+            raw = runner(['bundle', 'list-heads', '--', str(copy)])
+            return dict(path=os.fspath(path), bytes=size, sha256=digest.hexdigest(),
+                        heads=bundle_heads(raw), heads_error=None)
+    finally:
+        os.close(fd)
+
+
+def _carry_commit(value):
+    if not CARRY_COMMIT.fullmatch(value):
+        raise argparse.ArgumentTypeError('expected a full 40- or 64-character hexadecimal commit')
+    return value.lower()
+
+
+def _carry_head(observation, explicit):
+    if observation['heads_error']:
+        raise ValueError(observation['heads_error'])
+    heads = observation['heads']
+    candidates = {head['commit'] for head in heads
+                  if head['ref'] == 'HEAD' or head['ref'].startswith('refs/heads/')}
+    if not candidates:
+        refs = ', '.join(head['ref'] for head in heads) or '(none)'
+        raise ValueError('Bundle advertises no branch head or HEAD. Advertised refs: ' + refs)
+    if explicit is not None:
+        if explicit not in candidates:
+            raise ValueError('The requested head %s is not an advertised branch head or HEAD' % explicit)
+        return explicit
+    if len(candidates) != 1:
+        raise ValueError('Supply --head to choose among ' + ', '.join(sorted(candidates)))
+    return next(iter(candidates))
+
+
+def _carry_record(options, observation, head, state):
+    import uuid
+    required = {'contribution', 'latest_comment_id', 'review_state', 'workflow_state'}
+    if not isinstance(state, dict) or not required.issubset(state):
+        raise ValueError('Incomplete review response. Read review %s again before carrying.' % options.task)
+    prior = state['contribution']
+    relation = {'supersedes': None}
+    if prior is not None:
+        if not isinstance(prior, dict) or not prior.get('comment_id'):
+            raise ValueError('Review response is missing the current contribution id')
+        if state['review_state'] == 'integrated':
+            relation['follows'] = prior['comment_id']
+        else:
+            if (state['workflow_state'] in ('awaiting-integration', 'held') and state.get('approval_move')
+                    and not options.supersede_approved):
+                raise ValueError('A new revision would reset the standing approval. Use --supersede-approved to proceed.')
+            relation['supersedes'] = prior['comment_id']
+    repository = options.repository if options.repository is not None else (prior or {}).get('repository')
+    if not repository:
+        raise ValueError('supply --repository; this task has no earlier contribution to take it from')
+    payload = dict(schema_version=1, task=options.task, operation='contribute', operation_id=str(uuid.uuid4()),
+                   previous=state['latest_comment_id'], repository=repository, summary=options.summary,
+                   commit=head, base_commit=options.base,
+                   delivery=dict(kind='bundle', path=options.bundle, sha256=observation['sha256']), **relation)
+    if options.lane is not None:
+        payload['carried_for'] = {'lane': options.lane}
+    return payload
+
+
+def _carry_post(config, wire, task):
+    advice = 'Read review %s again and decide the relation afresh.' % task
+    for attempt in range(2):
+        try:
+            response = _send(config, wire)
+            if not isinstance(response, dict) or type(response.get('returncode')) is not int:
+                raise UncertainResponse('Invalid endpoint response after the review write')
+            if response['returncode'] == 124:
+                raise UncertainResponse(response.get('stderr') or 'Review write outcome is uncertain')
+            if response['returncode']:
+                message = response.get('stderr') or 'Review write refused'
+                # endpoint.py serializes the exception and its canonical detail line.
+                if message.startswith('StaleReviewPrevious:'):
+                    message = message.rstrip() + '\n' + advice
+                raise ValueError(message)
+            try:
+                receipt = json.loads(response['stdout'])
+            except (KeyError, ValueError, TypeError):
+                receipt = None
+            if not isinstance(receipt, dict) or not isinstance(receipt.get('comment_id'), str) or not receipt['comment_id']:
+                raise UncertainResponse('Review write returned no comment id. Inspect review %s.' % task)
+            return receipt['comment_id']
+        except UncertainResponse:
+            if attempt:
+                raise
+        except ValueError as exc:
+            if getattr(exc, 'code', None) == 'stale-previous':
+                raise ValueError('%s\n%s' % (exc, advice)) from exc
+            raise
+
+
+def review_carry(args, cli):
+    parser = argparse.ArgumentParser(prog='review carry', allow_abbrev=False)
+    parser.add_argument('task')
+    parser.add_argument('--bundle', required=True)
+    parser.add_argument('--base', required=True, type=_carry_commit)
+    parser.add_argument('--summary', required=True)
+    parser.add_argument('--lane')
+    parser.add_argument('--head', type=_carry_commit)
+    parser.add_argument('--repository')
+    parser.add_argument('--supersede-approved', action='store_true')
+    options = parser.parse_args(args)
+    if not cli.config or not cli.project:
+        parser.error('--config and --project are required')
+    try:
+        config = json.loads(Path(cli.config).read_text())
+        observation = observe_bundle_private(options.bundle)
+        head = _carry_head(observation, options.head)
+        read = request(config, cli.project, cli.actor, [options.task], 'review')
+        if not isinstance(read, dict) or type(read.get('returncode')) is not int:
+            raise ValueError('Invalid review read response')
+        if read['returncode']:
+            raise ValueError(read['stderr'] or 'Review read failed')
+        payload = _carry_record(options, observation, head, json.loads(read['stdout']))
+        wire = _wire(cli.project, cli.actor, [options.task], 'review', None, review_payload=payload)
+        comment_id = _carry_post(config, wire, options.task)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(server_text(str(exc)), file=sys.stderr)
+        return 1
+    output = '%s %s\n' % (server_text(comment_id), head)
+    if cli.out:
+        Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
 def main():
     p=argparse.ArgumentParser(epilog=contributor_help_text(),
                               formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2398,6 +2610,9 @@ def main():
                 return _capability_validate(args[2:],local_config,a.project,a.actor,a.out)
             return _capability_check(args[2:],local_config,a.project,a.actor,a.out)
         return _capability(args[1:],a.out)
+    if (args[:2] == ['review', 'carry'] and len(args) > 2
+            and args[2].split('=', 1)[0] not in ('--rounds', '--file', '-f', '--json')):
+        return review_carry(args[2:], a)
     if args[:2]==['standards','inspect-commit']:
         return _standards_inspect_commit(args[2:],a.out)
     if ((not a.config or not a.project) and args[0] in contributor_command_names()
