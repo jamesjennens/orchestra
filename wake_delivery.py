@@ -18,11 +18,12 @@ MAX_REQUESTS = 1000
 MAX_ENROLLMENTS = 1000
 MAX_IDLE_FEEDS = 1000
 RECEIPT_RETENTION_SECONDS = 24 * 60 * 60
-TERMINAL_STATES = frozenset({'accepted', 'failed', 'inactive'})
+TERMINAL_STATES = frozenset({'accepted', 'appended', 'failed', 'inactive'})
 ACTIVE_STATES = frozenset({'pending', 'claimed', 'sending'})
-STORE_FIELDS = ('wake_requests', 'wake_heartbeats', 'wake_retired_requests')
+STORE_FIELDS = ('wake_requests', 'wake_heartbeats', 'wake_retired_requests', 'wake_owed_crossings',
+                'wake_undelivered')
 RESUME_SIGNAL = 'Orchestra has a move for you. Read your Kit attention and act under your own identity.'
-DELIVERY_RESULTS = frozenset({'accepted', 'inactive', 'busy', 'unavailable', 'unsupported'})
+DELIVERY_RESULTS = frozenset({'accepted', 'appended', 'inactive', 'busy', 'unavailable', 'unsupported', 'unknown'})
 
 
 def identity(project, recipient, source, task, reason):
@@ -92,7 +93,15 @@ class Queue:
                 del self.rows[key]
                 self.changed = True
             elif binding not in bound:
-                self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now))
+                # Give an unbound threshold request a bounded window to find a
+                # carrier. An unattempted request can resume with the same ID.
+                if (row.get('reason') == 'owed-threshold' and phase == 'pending'
+                        and row['created_at'] > cutoff):
+                    continue
+                resumable = (row.get('reason') == 'owed-threshold' and phase == 'pending'
+                             and row['attempts'] == 0)
+                self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now),
+                            **({'withdrawn_unbound': True} if resumable else {}))
         for key, marker in list(self.retired.items()):
             if (marker['project'], marker['recipient']) not in bound:
                 del self.retired[key]
@@ -125,7 +134,10 @@ class Queue:
             if row['project'] != project or row['recipient'] not in recipients:
                 continue
             if row['recipient'] not in allowed or (complete and key not in incoming):
-                self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now))
+                unbound = (row['recipient'] not in allowed and row.get('reason') == 'owed-threshold'
+                           and row['state'] in ('pending', 'claimed') and row['attempts'] == 0)
+                self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now),
+                            **({'withdrawn_unbound': True} if unbound else {}))
             elif key in incoming:
                 self.expire(row)
             if (row['state'] == 'withdrawn' and key not in incoming
@@ -155,8 +167,18 @@ class Queue:
                 self.rows[key] = row
                 active_counts[recipient] += 1
                 self.changed = True
+            elif row['state'] == 'withdrawn' and row.get('withdrawn_unbound') and row['attempts'] == 0:
+                if active_counts[row['recipient']] >= MAX_REQUESTS:
+                    self.limited = True
+                    continue
+                self.update(row, state='pending', eligible_at=self.now, withdrawn_unbound=False)
+                row.pop('withdrawn_at', None)
+                active_counts[row['recipient']] += 1
             elif row['state'] != 'withdrawn':
-                self.update(row, due_at=move.get('due_at'))
+                changes = {'due_at': move.get('due_at')}
+                if 'age_seconds' in move and row['state'] == 'pending':
+                    changes['age_seconds'] = move['age_seconds']
+                self.update(row, **changes)
             if row['state'] == 'pending' and row['eligible_at'] <= self.now:
                 result.append(self.public(row))
         return sorted(result, key=lambda item: (item['created_at'], item['id']))
@@ -206,13 +228,16 @@ class Queue:
         self.update(row, result=result, reported_attempt=row['attempts'], reported_lease=lease)
         if result == 'accepted':
             self.update(row, state='accepted', accepted_at=self.now)
+        elif result == 'appended':
+            self.update(row, state='appended', finished_at=self.now)
         elif result == 'inactive':
             self.update(row, state='inactive', issue='target-inactive', finished_at=self.now,
                         owner_action={'key': key, 'state': 'pending'})
         elif result in ('busy', 'unavailable') and row['attempts'] < MAX_ATTEMPTS:
             self.update(row, state='pending', eligible_at=self.now + 15 * 2 ** (row['attempts'] - 1))
         else:
-            self.update(row, state='failed', issue=result, finished_at=self.now)
+            self.update(row, state='failed', issue='delivery-outcome-unknown' if result == 'unknown' else result,
+                        finished_at=self.now)
         return True
 
     def heartbeat(self, project, recipient):
@@ -233,7 +258,8 @@ class Queue:
 
     @staticmethod
     def public(row):
-        keys = ('id', 'project', 'recipient', 'task', 'note', 'reason', 'due_at',
+        keys = ('id', 'project', 'recipient', 'task', 'note', 'reason', 'due_at', 'age_seconds',
+                'crossed_at', 'observed_at',
                 'created_at', 'accepted_at', 'first_write_at', 'state', 'issue', 'owner_action')
         return {key: row[key] for key in keys if key in row}
 
@@ -333,14 +359,21 @@ class Carrier:
             step = path + '/' + key
             try:
                 lease = self.request('POST', step + '/claim', {})['lease']
-                if self.request('POST', step + '/begin', {'lease': lease}).get('deliver') is not True:
+                authorization = self.request('POST', step + '/begin', {'lease': lease})
+                if authorization.get('deliver') is not True:
                     continue
             except HttpApiError as error:
                 if error.status in (404, 409):
                     continue
                 raise
             adapter = self.adapters.get(offer['kind'])
-            outcome = adapter.deliver(offer['recipient'], key) if adapter else 'unsupported'
+            if offer['kind'] == 'inbox' and (type(offer.get('unix_uid')) is not int
+                                               or authorization.get('unix_uid') != offer['unix_uid']):
+                outcome = 'busy'
+            elif adapter and offer['kind'] == 'inbox':
+                outcome = adapter.deliver_offer(offer)
+            else:
+                outcome = adapter.deliver(offer['recipient'], key) if adapter else 'unsupported'
             if outcome not in DELIVERY_RESULTS:
                 raise ValueError('Adapter returned an unknown outcome')
             receipt = {'lease': lease, 'result': outcome}

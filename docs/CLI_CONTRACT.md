@@ -627,6 +627,20 @@ the next delay in seconds. An empty, complete idle reply can be reused on an
 early retry with the same `since` cursor. Lease steps always read current work. See
 [the wake carrier runbook](../tools/wake/README.md).
 
+The overdue trigger uses an owed episode's start plus its per-project threshold
+(45 minutes by default). `crossed_at` is that computed instant; `observed_at`
+is when a complete snapshot first observed the crossing. A crossing is acted
+on at the next carrier pass or owed read; with neither running, nothing is
+delivered and nothing is marked until one runs. A complete attention read also
+reconciles the caller's owed set. `owed` can show `undelivered` as
+`no-live-carrier` or `enrollment-ended`, and `inactive` only for an inactive
+carrier receipt on that same task and recipient. These are recipient-scoped
+status, not proof that a process was started. The inbox transport is OFF by
+default and the runbook describes its explicit enrollment, limits and watcher.
+Host owed and attention reads show marks already reconciled by the HTTP service;
+they do not trigger reconciliation, so a project with no web service running
+reconciles nothing.
+
 Malformed/conflicting checkpoint history gives null counts. These fields do not
 set review state or lifecycle facts. See [BRIEFINGS.md](BRIEFINGS.md) for limits,
 direction dispositions and compatibility with older kits.

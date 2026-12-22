@@ -4468,6 +4468,20 @@ class InProcessBackend:
     def wake_snapshot(self, project_id, now):
         return self.deadline_snapshot(project_id, now, waking=True)
 
+    def owed_for_wake(self, project_id, now, actor, binding=None):
+        """The owed projection, for a recipient already checked by the carrier gate."""
+        from work import merge_owed_project, owed_wait_pages, owed_wait_page_problems
+        marker = OWED_WAIT_FACTS.set(True)
+        try:
+            waits = owed_wait_pages(lambda args: self.waiting_read(project_id, None, args, actor, 'all'))
+        finally:
+            OWED_WAIT_FACTS.reset(marker)
+        if owed_wait_page_problems(waits):
+            return {'items': [], 'complete': False}
+        named = self.owed_snapshot(project_id, now, None, actor)
+        items, unreadable, truncated = merge_owed_project(project_id, now, waits, named, actor=actor)
+        return {'items': items, 'complete': not unreadable and not truncated}
+
 
 #: Review-state filter vocabulary, including open tasks awaiting integration.
 #: Closed-task eligibility comes from review_state.active_work, not this vocabulary.
@@ -8198,6 +8212,19 @@ class EndpointBackend:
         if not isinstance(block, dict) or not isinstance(block.get('items'), list):
             raise uncertain('Canonical wake candidates are unavailable')
         return block
+
+    def owed_for_wake(self, project_id, now, actor, binding=None):
+        # This private service-to-endpoint read is only reached after enrollment and
+        # authority checks. The endpoint reports incomplete when its page is capped.
+        if not isinstance(binding, dict):
+            raise uncertain('Wake enrollment is unavailable')
+        result = self._run('work', project_id, self.actor_namespace + '/read',
+                           ['--limit', '100', '--json'],
+                           extra={'wake_owed_recipient': actor, 'carrier': binding.get('carrier'),
+                                  'owner': binding.get('owner'), 'attention_now': now.isoformat()})
+        if not isinstance(result, dict) or not isinstance(result.get('items'), list):
+            raise uncertain('Canonical owed snapshot is unavailable')
+        return result
 
 
 #: What a row that cannot be read is called, in the words of the endpoint's readers
@@ -13745,6 +13772,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'projects.auto_nudge', ctx.params['pid'], update,
                             capability=CAP_PROJECT_ADMIN, audit_metadata={'auto_nudge': value})
 
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/wake-threshold')
+    def project_wake_threshold(self, ctx):
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        if set(payload) != {'minutes'}:
+            raise invalid('Send exactly the field minutes')
+        value = payload['minutes']
+        if type(value) is not int or not 1 <= value <= 10080:
+            raise invalid('minutes must be a whole number from 1 to 10080')
+        def update():
+            result = self.service.set_wake_threshold(ctx.principal, ctx.params['pid'], value)
+            return result, result
+        return self._mutate(ctx, 'projects.wake_threshold', ctx.params['pid'], update,
+                            capability=CAP_PROJECT_ADMIN, audit_metadata={'minutes': value})
+
     @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/claiming')
     def project_claiming(self, ctx):
         """Set the project's claiming mode (kittrial-5bb.352).
@@ -15544,7 +15585,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
                         try:
                             queue.observe(pid, set(bindings), candidates, allowed=live,
-                                          complete=wake_view.get('complete') is True)
+                                          complete=(wake_view.get('complete') is True
+                                                    and not state.get('wake_owed_crossings')))
                             self._save_wake_queue(state, queue)
                         except ValueError:
                             body['wake_error'] = 'Wake receipt store is unavailable'
@@ -15554,6 +15596,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                     issues = queue.attention(pid, bindings)
                     body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50,
                                 wake_receipts=queue.receipts(pid, bindings))
+        for project in projects:
+            if project_complete.get(project) is True:
+                if not self._reconcile_attention_owed(ctx.principal, project, now):
+                    body['wake_error'] = 'Owed reconciliation is incomplete'
         return 200, body
 
     def _fold_notes(self, view, notes, since):
@@ -22140,7 +22186,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/wake-requests/enrollment')
     def wake_enrollment(self, ctx):
-        refuse_unknown_fields(ctx.payload, ('recipient', 'carrier', 'kind'), 'A wake enrollment')
+        refuse_unknown_fields(ctx.payload, ('recipient', 'carrier', 'kind', 'unix_uid'), 'A wake enrollment')
         project = ctx.params['pid']
 
         def write():
@@ -22203,7 +22249,110 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.service.state.update(previous)
             raise busy() from None
 
+    def _reconcile_attention_owed(self, principal, project, now):
+        """Reconcile the caller's full owed set after a complete attention read."""
+        import threading
+        from work import merge_owed_project, owed_wait_pages, owed_wait_page_problems
+        actor = self._lanes_actor(principal)
+        with self.service.store.lock:
+            if not self._agent_may_read(principal, project):
+                return True
+            gate = self.service._wake_pass_locks.setdefault(project, threading.Lock())
+        with gate:
+            try:
+                scope, _basis, _role = self._lanes_scope(principal, project)
+                def read_page(args):
+                    marker = OWED_WAIT_FACTS.set(True)
+                    try:
+                        return self.backend.waiting_read(project, principal, args, actor, scope)
+                    finally:
+                        OWED_WAIT_FACTS.reset(marker)
+                waiting_view = owed_wait_pages(read_page)
+                if owed_wait_page_problems(waiting_view):
+                    return False
+                named = self.backend.owed_snapshot(project, now, principal, actor)
+                entries, unreadable, truncated = merge_owed_project(project, now, waiting_view, named, actor=actor)
+            except (HttpError, ValueError, OSError):
+                return False
+            with self.service.store.lock:
+                if not self._agent_may_read(principal, project):
+                    return True
+                complete = not unreadable and not truncated
+                self._reconcile_owed_snapshot(project, actor, entries, complete, observed_at=self.service._now())
+                return complete
+
+    def _reconcile_owed_snapshot(self, project, actor, entries, complete, *, observed_at=None):
+        """Reconcile a caller's complete owed snapshot while holding store.lock."""
+        if not complete:
+            return
+        import copy
+        import wake_delivery
+        from overdue_inbox import crossing_source, crossings, gaps, DEFAULT_THRESHOLD_MINUTES
+        unknown_tasks = {gap['task'] for gap in gaps(entries)}
+        bindings = self.service.live_wake_enrollments()
+        has_live = any(b['project'] == project and b['recipient'] == actor for b in bindings.values())
+        state = {field: copy.deepcopy(self.service.state.get(field, {}))
+                 for field in wake_delivery.STORE_FIELDS}
+        queue = wake_delivery.Queue(state, self.service._expiry_now())
+        settings = self.service.state.get('wake_threshold_minutes', {})
+        threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
+        try:
+            moves = crossings(state['wake_owed_crossings'], project, actor, entries, threshold,
+                              complete=True, now=queue.now, observed_at=observed_at,
+                              retained=lambda k, marker: wake_delivery.identity(
+                                  project, actor, crossing_source(k, marker), marker['task'],
+                                  'owed-threshold') in queue.rows or wake_delivery.identity(
+                                  project, actor, crossing_source(k, marker), marker['task'],
+                                  'owed-threshold') in queue.retired)
+        except ValueError:
+            return
+        enrollment_key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
+        ended = (self.service.state.get('wake_ended_enrollments') or {}).get(enrollment_key)
+        reason = 'enrollment-ended' if ended else 'no-live-carrier'
+        import json
+        tasks = {entry['task'] for entry in entries}
+        for key in list(state['wake_undelivered']):
+            try:
+                mark_project, mark_actor, mark_task = json.loads(key)
+            except (TypeError, ValueError):
+                continue
+            if mark_project == project and mark_actor == actor and mark_task not in tasks:
+                del state['wake_undelivered'][key]
+        for move in moves:
+            key = json.dumps([project, actor, move['task']], separators=(',', ':'))
+            crossing_key, _, _generation = move['source'].rpartition(':')
+            crossing = state['wake_owed_crossings'].get(crossing_key, {})
+            if (not has_live and crossing and crossing_source(crossing_key, crossing) == move['source']
+                    and not crossing.get('appended')):
+                if reason == 'enrollment-ended' or key not in state['wake_undelivered']:
+                    state['wake_undelivered'][key] = reason
+        # Create the crossing's one ledger request even without a carrier. A
+        # partial observe preserves ordinary wake sources for this actor.
+        queue.observe(project, {actor}, moves, allowed={actor}, complete=False)
+        current = {wake_delivery.identity(project, actor, move['source'], move['task'], move['reason'])
+                   for move in moves}
+        for key, row in queue.rows.items():
+            if (row.get('project') == project and row.get('recipient') == actor
+                    and row.get('reason') == 'owed-threshold' and key not in current
+                    and row.get('state') == 'pending' and row.get('task') not in unknown_tasks):
+                queue.update(row, state='withdrawn', withdrawn_at=queue.now)
+        if any(state[field] != self.service.state.get(field, {}) for field in wake_delivery.STORE_FIELDS):
+            queue.changed = True
+        self._save_wake_queue(state, queue)
+
     def _wake_pass(self, ctx, step=None):
+        # Owed snapshots are read outside the store lock. Serialize them per project
+        # so an older snapshot cannot erase a crossing observed by a newer one.
+        import threading
+        project = ctx.params['pid']
+        self._carrier_gate(ctx)
+        with self.service.store.lock:
+            self._wake_bindings(ctx, project)
+            gate = self.service._wake_pass_locks.setdefault(project, threading.Lock())
+        with gate:
+            return self._wake_pass_serial(ctx, step)
+
+    def _wake_pass_serial(self, ctx, step=None):
         import copy
         import waiting
         import wake_delivery
@@ -22232,6 +22381,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                             'poll_after': ceil(wake_delivery.IDLE_POLL_SECONDS - elapsed)}
         snapshot = (self.backend.wake_snapshot(project, datetime.fromtimestamp(now, timezone.utc)) if start
                     else {'items': [], 'complete': True})
+        owed_views = {}
+        owed_now = datetime.fromtimestamp(self.service._now(), timezone.utc)
+        for actor in start:
+            try:
+                owed_views[actor] = self.backend.owed_for_wake(
+                    project, owed_now, actor, start[actor])
+            except (HttpError, ValueError, OSError):
+                owed_views[actor] = {'items': [], 'complete': False}
         with self.service.store.lock:
             bindings = {actor: binding for actor, binding in self._wake_bindings(ctx, project).items()
                         if start.get(actor) == binding}
@@ -22239,6 +22396,48 @@ class ApiHandler(BaseHTTPRequestHandler):
             state = {field: copy.deepcopy(self.service.state.get(field, {}))
                      for field in wake_delivery.STORE_FIELDS}
             queue = wake_delivery.Queue(state, self.service._expiry_now())
+            from overdue_inbox import crossing_source, crossings, gaps, DEFAULT_THRESHOLD_MINUTES
+            settings = self.service.state.get('wake_threshold_minutes', {})
+            threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
+            owed_complete = True
+            owed_gaps = []
+            for actor in live:
+                view = owed_views.get(actor, {})
+                complete = view.get('complete') is True and isinstance(view.get('items'), list)
+                owed_complete = owed_complete and complete
+                try:
+                    if complete:
+                        actor_gaps = gaps(view['items'])
+                        owed_gaps.extend(dict(gap, recipient=actor) for gap in actor_gaps)
+                        if actor_gaps:
+                            # An unknown age cannot prove the episode disappeared;
+                            # retain its queue and retirement records until a good read.
+                            owed_complete = False
+                    candidates.extend(crossings(state['wake_owed_crossings'], project, actor,
+                                                view.get('items', []) if complete else [],
+                                                threshold, complete=complete, now=queue.now,
+                                                observed_at=self.service._now(),
+                                                retained=lambda k, marker: wake_delivery.identity(
+                                                    project, actor, crossing_source(k, marker),
+                                                    marker['task'], 'owed-threshold') in queue.rows
+                                                or wake_delivery.identity(
+                                                    project, actor, crossing_source(k, marker),
+                                                    marker['task'], 'owed-threshold') in queue.retired))
+                    if complete:
+                        owed_tasks = {item.get('task') for item in view['items'] if isinstance(item, dict)}
+                        for mark_key in list(state['wake_undelivered']):
+                            try:
+                                mark_project, mark_actor, mark_task = json.loads(mark_key)
+                            except (TypeError, ValueError):
+                                continue
+                            if mark_project == project and mark_actor == actor and mark_task not in owed_tasks:
+                                del state['wake_undelivered'][mark_key]
+                except ValueError:
+                    owed_complete = False
+            if state['wake_owed_crossings'] != self.service.state.get('wake_owed_crossings', {}):
+                queue.changed = True
+            if state['wake_undelivered'] != self.service.state.get('wake_undelivered', {}):
+                queue.changed = True
             if step is None:
                 for actor in live:
                     queue.heartbeat(project, actor)
@@ -22251,7 +22450,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     queue.withdraw_unbound(bound)
             try:
                 offers = queue.observe(project, set(bindings), candidates, allowed=live,
-                                       complete=snapshot.get('complete') is True)
+                                       complete=snapshot.get('complete') is True and owed_complete)
             except ValueError:
                 raise HttpError(503, 'unavailable', 'Wake receipt store is unavailable') from None
             if key:
@@ -22260,7 +22459,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     raise not_found('Wake request not found')
                 if key not in queue.active:
                     self._save_wake_queue(state, queue)
-                    if not snapshot.get('complete') and row['state'] != 'withdrawn':
+                    if (not snapshot.get('complete') or not owed_complete) and row['state'] != 'withdrawn':
                         raise HttpError(503, 'unavailable', 'Wake request coverage is incomplete')
                     raise conflict('Wake request is no longer current')
                 carrier = ctx.principal.credential_id
@@ -22270,29 +22469,54 @@ class ApiHandler(BaseHTTPRequestHandler):
                 elif step == 'begin':
                     lease = ctx.payload.get('lease')
                     response = {'deliver': True} if queue.begin(key, carrier, lease) else None
+                    if response and bindings[row['recipient']]['kind'] == 'inbox':
+                        response['unix_uid'] = bindings[row['recipient']]['unix_uid']
                 else:
                     try:
-                        recorded = queue.result(key, carrier, ctx.payload.get('lease'), ctx.payload.get('result'))
+                        result = ctx.payload.get('result')
+                        kind = bindings[row['recipient']]['kind']
+                        if result == 'appended' and kind != 'inbox':
+                            raise ValueError('Only inbox delivery can report an append')
+                        if kind == 'inbox' and result in ('accepted', 'inactive'):
+                            raise ValueError('Inbox delivery cannot assert a session wake or inactivity')
+                        recorded = queue.result(key, carrier, ctx.payload.get('lease'), result)
                     except ValueError as error:
                         raise invalid(str(error)) from None
+                    if recorded and bindings[row['recipient']]['kind'] == 'inbox' and row.get('task'):
+                        from overdue_inbox import delivery_result
+                        before = dict(state['wake_undelivered'])
+                        delivery_result(state['wake_undelivered'], project, row['recipient'], row['task'], result)
+                        queue.changed |= before != state['wake_undelivered']
+                    if recorded and result in ('appended', 'accepted') and row.get('reason') == 'owed-threshold':
+                        crossing_key, _, _generation = row['source'].rpartition(':')
+                        crossing = state['wake_owed_crossings'].get(crossing_key)
+                        if (isinstance(crossing, dict) and crossing.get('active')
+                                and crossing_source(crossing_key, crossing) == row['source']):
+                            crossing['delivered'] = result
+                            if result == 'appended':
+                                crossing['appended'] = True
+                            queue.changed = True
                     response = {'recorded': True} if recorded else None
                 self._save_wake_queue(state, queue)
                 if response is None:
                     raise conflict('Wake request lease is unavailable')
                 return response
             self._save_wake_queue(state, queue)
-            offers = [dict(offer, kind=bindings[offer['recipient']]['kind']) for offer in offers]
+            offers = [dict(offer, kind=bindings[offer['recipient']]['kind'],
+                           **({'unix_uid': bindings[offer['recipient']]['unix_uid']}
+                              if bindings[offer['recipient']]['kind'] == 'inbox' else {})) for offer in offers]
             cursor = waiting.digest([(offer['id'], offer['kind']) for offer in offers])
-            complete = snapshot.get('complete') is True and not queue.limited and len(offers) <= 50
+            complete = snapshot.get('complete') is True and owed_complete and not queue.limited and len(offers) <= 50
             pending = any(key in queue.rows and queue.rows[key]['state'] in wake_delivery.ACTIVE_STATES
                           for key in queue.active)
-            idle = complete and not offers and not pending
+            idle = complete and not offers and not pending and not owed_gaps
             idle_feeds.pop(idle_key, None)
             if idle and bindings:
                 if len(idle_feeds) >= wake_delivery.MAX_IDLE_FEEDS:
                     idle_feeds.pop(next(iter(idle_feeds)))
                 idle_feeds[idle_key] = (queue.now, cursor, bindings)
             return {'items': offers[:50], 'complete': complete, 'cursor': cursor,
+                    'owed_gaps': owed_gaps[:50], 'owed_gaps_more': len(owed_gaps) > 50,
                     'changed': cursor != ctx.query.get('since'),
                     'poll_after': wake_delivery.IDLE_POLL_SECONDS if idle else wake_delivery.ACTIVE_POLL_SECONDS}
 
@@ -22753,53 +22977,69 @@ class ApiHandler(BaseHTTPRequestHandler):
             pid = project['id']
             if not self._agent_may_read(principal, pid):
                 continue
-            # kittrial-5bb.664 (C3, F1): stage EVERY per-project outcome (rows, unreadable tasks,
-            # errors, shape failures, truncation) and publish any of them only after one
-            # _agent_may_read re-check under self.service.store.lock.
-            entries = []
-            project_unreadable = []
-            project_truncated = False
-            project_error = None
-            try:
-                wait_scope, _basis, _role = self._lanes_scope(principal, pid)
-
-                def read_page(page_args):
-                    # kittrial-5bb.664 r4 (a): only this read is shown the store's checkpoint and review facts.
-                    marker = OWED_WAIT_FACTS.set(True)
-                    try:
-                        return self.backend.waiting_read(pid, principal, page_args, actor, wait_scope)
-                    finally:
-                        OWED_WAIT_FACTS.reset(marker)
-                wread = owed_wait_pages(read_page)
-                if owed_wait_page_problems(wread):
-                    # kittrial-5bb.664 r6 (R5-2): keep the first detected page failure and skip
-                    # a redundant named read so its HttpError cannot overwrite unexpected_shape.
-                    project_error = 'unexpected_shape'
-                else:
-                    named = self.backend.owed_snapshot(pid, now, principal, actor)
-            except HttpError as error:
-                project_error = error.code
-            else:
-                if project_error is None:
-                    try:
-                        entries, project_unreadable, project_truncated = merge_owed_project(
-                            pid, now, wread, named, actor=actor)
-                    except ValueError:
-                        # kittrial-5bb.664 r4 (R3-1): a malformed field is one project's failure, staged like
-                        # any other, so the caller's other projects are still answered.
-                        project_error = 'unexpected_shape'
+            import threading
             with self.service.store.lock:
-                if not self._agent_may_read(principal, pid):
-                    continue
-                if project_error is not None:
-                    unavailable.append({'project': pid, 'reason': project_error})
-                    continue
-                if project_truncated:
-                    truncated = True
-                if project_unreadable:
-                    unavailable.append({'project': pid, 'reason': 'unreadable_tasks',
-                                        'tasks': project_unreadable})
-                found.extend(entries)
+                gate = self.service._wake_pass_locks.setdefault(pid, threading.Lock())
+            with gate:
+                # kittrial-5bb.664 (C3, F1): stage EVERY per-project outcome (rows, unreadable tasks,
+                # errors, shape failures, truncation) and publish any of them only after one
+                # _agent_may_read re-check under self.service.store.lock.
+                entries = []
+                project_unreadable = []
+                project_truncated = False
+                project_error = None
+                try:
+                    wait_scope, _basis, _role = self._lanes_scope(principal, pid)
+
+                    def read_page(page_args):
+                        # kittrial-5bb.664 r4 (a): only this read is shown the store's checkpoint and review facts.
+                        marker = OWED_WAIT_FACTS.set(True)
+                        try:
+                            return self.backend.waiting_read(pid, principal, page_args, actor, wait_scope)
+                        finally:
+                            OWED_WAIT_FACTS.reset(marker)
+                    wread = owed_wait_pages(read_page)
+                    if owed_wait_page_problems(wread):
+                        # kittrial-5bb.664 r6 (R5-2): keep the first detected page failure and skip
+                        # a redundant named read so its HttpError cannot overwrite unexpected_shape.
+                        project_error = 'unexpected_shape'
+                    else:
+                        named = self.backend.owed_snapshot(pid, now, principal, actor)
+                except HttpError as error:
+                    project_error = error.code
+                else:
+                    if project_error is None:
+                        try:
+                            entries, project_unreadable, project_truncated = merge_owed_project(
+                                pid, now, wread, named, actor=actor)
+                        except ValueError:
+                            # kittrial-5bb.664 r4 (R3-1): a malformed field is one project's failure, staged like
+                            # any other, so the caller's other projects are still answered.
+                            project_error = 'unexpected_shape'
+                with self.service.store.lock:
+                    if not self._agent_may_read(principal, pid):
+                        continue
+                    if project_error is not None:
+                        unavailable.append({'project': pid, 'reason': project_error})
+                        continue
+                    if project_truncated:
+                        truncated = True
+                    if project_unreadable:
+                        unavailable.append({'project': pid, 'reason': 'unreadable_tasks',
+                                            'tasks': project_unreadable})
+                    self._reconcile_owed_snapshot(pid, actor, entries,
+                                                  not project_truncated and not project_unreadable,
+                                                  observed_at=self.service._now())
+                    from overdue_inbox import inactive, undelivered
+                    marks = self.service.state.get('wake_undelivered') or {}
+                    wake_rows = self.service.state.get('wake_requests') or {}
+                    for entry in entries:
+                        mark = undelivered(marks, pid, actor, entry['task'])
+                        if mark:
+                            entry['undelivered'] = mark
+                        if inactive(wake_rows, pid, actor, entry['task']):
+                            entry['inactive'] = True
+                    found.extend(entries)
         found.sort(key=owed_sort_key)
         return 200, self._paged(ctx, found, limit, state, actor=actor, unavailable=unavailable,
                                 truncated=truncated, complete=not truncated and not unavailable)
@@ -24210,6 +24450,8 @@ def main(argv=None):
     parser.add_argument('--host-notes', action='store_true', help='enable the private Linux host-notes adapter (requires enrollments)')
     parser.add_argument('--enable-desktop-wakes', action='store_true',
                         help='enable Desktop wake delivery after its deployment canary (default off)')
+    parser.add_argument('--enable-inbox-wakes', action='store_true',
+                        help='enable enrolled inbox delivery (default off)')
     parser.add_argument('--state', required=True, help='private service state path (outside source)')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8443)
@@ -24425,7 +24667,7 @@ def main(argv=None):
                           approval_by_another_party=args.approval_by_another_party,
                           agent_credential_profile=args.agent_credential_profile or 'office',
                           password_min_length=password_min_length,
-                          desktop_wakes_enabled=args.enable_desktop_wakes,
+                          desktop_wakes_enabled=args.enable_desktop_wakes, inbox_wakes_enabled=args.enable_inbox_wakes,
                           session_idle=session_idle, session_absolute=session_absolute,
                           interview_session_idle=interview_session[0],
                           interview_session_absolute=interview_session[1], **lifetime)

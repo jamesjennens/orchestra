@@ -1095,6 +1095,15 @@ def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_
                 'unavailable': [{'project': project, 'reason': 'unexpected_shape'}],
                 'truncated': False, 'complete': False, 'next_cursor': None}
     entries.sort(key=owed_sort_key)
+    from overdue_inbox import inactive, undelivered
+    marks = (authority_state or {}).get('wake_undelivered') or {}
+    wake_rows = (authority_state or {}).get('wake_requests') or {}
+    for entry in entries:
+        mark = undelivered(marks, project, actor, entry['task'])
+        if mark:
+            entry['undelivered'] = mark
+        if inactive(wake_rows, project, actor, entry['task']):
+            entry['inactive'] = True
     unavailable = ([{'project': project, 'reason': 'unreadable_tasks', 'tasks': project_unreadable}]
                    if project_unreadable else [])
     truncated = project_truncated or len(entries) > a.limit
@@ -2422,6 +2431,17 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         result['deadline_attention'] = {'items': deadlines[start:bound], 'total': len(deadlines),
                                         'complete': not attention_service or len(deadlines) <= bound,
                                         'next_offset': bound if not attention_service and bound < len(deadlines) else None}
+        if not attention_service:
+            from overdue_inbox import inactive, undelivered
+            marks = (authority_state or {}).get('wake_undelivered') or {}
+            wake_rows = (authority_state or {}).get('wake_requests') or {}
+            for entry in result['items'] + result['deadline_attention']['items']:
+                task = entry.get('task')
+                mark = undelivered(marks, project, actor, task)
+                if mark:
+                    entry['undelivered'] = mark
+                if inactive(wake_rows, project, actor, task):
+                    entry['inactive'] = True
     if a.wake_candidates:
         result['wake_candidates'] = {'items': candidates[:1000],
                                      'complete': wake_complete and not unparseable_count and len(candidates) <= 1000}
@@ -2717,7 +2737,7 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
             attention_bound=None, own_actors=None,nudges=None,
             full=False,budget_seconds=None,coordinate_holder=None,authority_clock=None,
             attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None,
-            wake_status_root=None,wake_context=None):
+            wake_status_root=None,wake_context=None,owed_actor=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -2814,7 +2834,7 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
                               now=waiting_now)
         if action=='owed':
             from sessions import read_registry
-            return owed(rows,actor,read_registry(path),args,operators=operators,owners=owners,
+            return owed(rows,owed_actor if owed_actor is not None else actor,read_registry(path),args,operators=operators,owners=owners,
                         authority_state=authority_state,journal=path,lanes_scope=lanes_scope,
                         project=path.name,comment_authority=comment_authority,
                         identity_names=identity_names,provenance_writes=provenance_writes,
