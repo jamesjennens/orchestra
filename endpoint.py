@@ -1695,6 +1695,7 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
                                                   memberships,users)
         if not by_service:
             result['coordinators']=program_view.COORDINATORS_ON_THE_WEB
+            result['owner_todos']=program_view.OWNER_TODOS_ON_THE_WEB
         return result,''.join(run_warnings)
     requirements=program_view.requirements_section(ContextPointers(rows,name,operators,governance=governance),
                                                    cited,pins,options['requirements_offset'])

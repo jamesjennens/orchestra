@@ -19284,10 +19284,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             result['requirements'] = program_view.unsettled()
             if (result.get('interfaces') or {}).get('state') == 'ok':
                 result['interfaces'] = program_view.interfaces_unsettled()
+        if view == 'glance':
+            # kittrial-5bb.650.5 slice S4 (A10): the owner to-dos are attached only now, after the last check, and
+            # only to rows still visible; each is the caller's own to-do list of that area.
+            for row in (result.get('areas') or {}).get('items') or []:
+                if isinstance(row, dict) and row.get('visible') and isinstance(row.get('glance'), dict):
+                    row['glance']['owner_todos'] = self._glance_owner_todos(ctx.principal, row['area'])
         result['coverage'] = program_view.coverage(result['areas']['items'], result['areas']['total'], state['o'],
                                                    result['requirements'])
         self.service.set_program_flag(pid, bool(result.pop('is_program', False)))
         result.pop('coordinators', None)        # the host route's sentence; here they are on each readable row
+        result.pop('owner_todos', None)         # the same for owner to-dos (kittrial-5bb.650.5)
         following = result['areas'].pop('next_offset', None)
         result['areas']['next_cursor'] = (make_cursor(ctx.principal, pid, ctx.query, following,
                                                       key=self.service.cursor_key())
@@ -22771,6 +22778,26 @@ class ApiHandler(BaseHTTPRequestHandler):
                     entry['waiting_on_name'] = names.get(waited, waited)
                 else:
                     entry['waiting_on_name'] = None
+
+    def _glance_owner_todos(self, principal, project_id):
+        """kittrial-5bb.650.5 slice S4: one area's owner to-dos for the glance block, from ONE call of
+        ``OwnerTodos.list_todos`` for this caller and this area, so the to-do's own audience decides every row (the
+        person it is for in their own session, their steward in the steward's session while coordinating, the
+        raiser while coordinating; ruling Q5). No ledger on this installation: no read, the empty block (the My
+        work count's test). A refusal (a superuser or agent who is no member of the area, say) is the same empty
+        block as an area with no to-do, and a damaged ledger is that block marked unavailable: neither fails the
+        page. A lost session (401) is still the page's own error."""
+        import program_view
+        if owner_todos.EXPECTED not in self.service.store.state:
+            return program_view.glance_owner_todos(None)
+        try:
+            page = owner_todos.OwnerTodos(self.service).list_todos(
+                principal, project_id, {'status': 'open', 'limit': str(program_view.TODO_READ_LIMIT)})
+        except HttpError as error:
+            if error.status == 401:
+                raise
+            return program_view.glance_owner_todos(None, unavailable=error.status == 503)
+        return program_view.glance_owner_todos(page)
 
     def _glance_display_names(self, block, project_id):
         """kittrial-5bb.650.5: the glance block's rows name their lanes and whom they wait on as the Lanes page

@@ -756,3 +756,24 @@ def glance_milestones(rows, now):
                       'children_total': all_children, 'overdue': target is not None and target < today})
     items.sort(key=lambda item: (item['target'] is None, item['target'] or '', item['id']))
     return {'state': 'ok', 'total': len(items), 'items': items[:GLANCE_ROWS_MAX]}
+
+
+# -- slice S4: owner to-dos per area, added by the web service (kittrial-5bb.650.5; ruling Q5) -----------------------
+#: One read of the to-do list per area: its own page size at most (``owner_todos.list_todos`` takes 1 to 50).
+TODO_READ_LIMIT = 50
+OWNER_TODOS_ON_THE_WEB = 'Owner to-dos are shown on the web page.'
+
+
+def glance_owner_todos(page, unavailable=False):
+    """The ``owner_todos`` list of one readable area, from ONE answer of ``OwnerTodos.list_todos`` for this caller
+    and this area (so the to-do's own audience decides every row, ruling Q5), open to-dos only. ``open`` counts the
+    rows that answer gave (at most TODO_READ_LIMIT; ``open_more`` says the list goes on), ``overdue`` those flagged
+    overdue in it. ``page`` None (no ledger, or the read was refused) is the empty block, the same as an area with
+    no to-do for this caller; ``unavailable`` (a damaged ledger) is that block with ``state: 'unavailable'``."""
+    rows = [] if not isinstance(page, dict) else [row for row in page.get('items') or [] if isinstance(row, dict)]
+    items = [{'id': row.get('id'), 'title': row.get('title'), 'horizon': row.get('horizon'),
+              'due_at': row.get('due_at'), 'overdue': bool(row.get('overdue')),
+              'raised_by': (row.get('raiser') or {}).get('name')} for row in rows]
+    return {'state': 'unavailable' if unavailable else 'ok', 'open': len(items),
+            'open_more': bool(isinstance(page, dict) and page.get('next_cursor')),
+            'overdue': sum(1 for item in items if item['overdue']), 'items': items[:GLANCE_ROWS_MAX]}
