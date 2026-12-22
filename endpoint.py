@@ -1145,9 +1145,15 @@ def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
     return actor, key_principal
 
 
-# kittrial-5bb.650.5 r3 (rc-6505A-r2, r3-04): the rule lives in review_workflow, a module the portable
-# in-process path may import (this one imports fcntl); every caller here keeps the name endpoint.lanes_scope_for.
-from review_workflow import lanes_scope_for  # noqa: E402
+def lanes_scope_for(actor,operators,key_principal,owners=None,key_projects=None):
+    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``, by ``review_workflow.lanes_scope_for``.
+
+    The rule itself lives in ``review_workflow`` since kittrial-5bb.650.5 r3 (rc-6505A-r2, r3-04): the portable
+    in-process program read asks it there, and this module imports fcntl. This name stays as the endpoint's entry to
+    the ONE rule (its callers here, and the capability record ``work.lanes-board``, point at it); it only delegates.
+    """
+    from review_workflow import lanes_scope_for as rule
+    return rule(actor,operators,key_principal,owners,key_projects=key_projects)
 
 def lanes_scope_requested(scope,requested):
     """``scope``, narrowed to ``'own'`` when the request asks for it (kittrial-5bb.263).
