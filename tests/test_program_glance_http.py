@@ -96,3 +96,293 @@ class ViewRouteTests(LinkCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# -- the glance view on both backends (slice S1: A1-A9, A11, Q13, "Not linked:") ---------------------------------
+import copy  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+import http_service  # noqa: E402
+import program_links as pl  # noqa: E402
+from program_glance_rows import Rows, expected_entry_rows  # noqa: E402
+from test_program_links import item, statement  # noqa: E402
+
+OPERATOR = 'ops-james'
+CANARIES = ('South canary title', 'south-canary-holder')
+
+
+class GlanceCase(LinkCase):
+    """prog lists north, south (both linked) and ghost (no project). On top of LinkCase's people: nora, sam and ivy
+    view prog; ivy and jo contribute to north and cleo (prog's coordinator) views it. In north ivy's lane is silent
+    and jo's wait on the coordinator is past due; in south a canary lane nobody outside south may see is silent.
+
+    ``mode`` picks the backend: the in-process one over the rows below, or the EndpointBackend driving the real
+    endpoint's program read over the same rows (the export read and the link reads injected, nothing else)."""
+
+    mode = 'in-process'
+
+    def setUp(self):
+        super().setUp()
+        for area in ('north', 'south'):
+            self.admit(area)
+            self.join(area)
+        self.admit('ghost')
+        for name, places in {'ivy': {'prog': 'viewer', 'north': 'contributor'},
+                             'jo': {'north': 'contributor'}}.items():
+            self.ids[name] = self.create_account(self.admin, name, name + '-password-1')
+            for pid, role in places.items():
+                self.member(pid, name, role)
+            self.tokens[name] = self.login(name, name + '-password-1')[0]
+        for name in ('nora', 'sam'):
+            self.member('prog', name, 'viewer')
+        self.member('north', 'cleo', 'viewer')
+        self.area_rows = {project: Rows(project) for project in ('prog', 'north', 'south')}
+        north, south = self.area_rows['north'], self.area_rows['south']
+        north.silent(self.ids['ivy'], 'Ivy quiet task', hours=6)
+        north.wait(self.ids['jo'], 'Jo overdue wait', 'coordinator', 3, expect_by=north.ago(1))
+        south.silent('south-canary-holder', 'South canary title', hours=7)
+        self.inproc = self.backend
+        self.inproc.native_rows = {name: rows.rows for name, rows in self.area_rows.items()}
+        self.inproc.operators = [OPERATOR]
+        if self.mode == 'endpoint':
+            self.use_endpoint()
+
+    def member(self, pid, name, role):
+        done = self.request('PUT', '/v1/projects/%s/members/%s' % (pid, self.ids[name]), {'role': role},
+                            token=self.admin)
+        self.assertEqual(200, done.status, done.data)
+
+    def unmember(self, pid, name):
+        done = self.request('DELETE', '/v1/projects/%s/members/%s' % (pid, self.ids[name]), token=self.admin)
+        self.assertIn(done.status, (200, 204), done.data)
+
+    def use_endpoint(self):
+        endpoint = fixture.endpoint
+        if endpoint is None:
+            self.skipTest('endpoint imports fcntl (POSIX-only)')
+        root = self.tmp_path / 'endpoint-root'
+        for project in ('prog', 'north', 'south'):
+            (root / 'projects' / project / '.beads').mkdir(parents=True)
+            (root / 'projects' / project / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        config = endpoint.AuthorityConfig(str(self.store.path))
+
+        def runner(action, project, actor, args, attachments, operation_id, authority):
+            return endpoint.execute(root, {'action': action, 'project': project, 'actor': actor, 'args': list(args)},
+                                    authority_config=config)
+
+        def export_rows(root_, path, run, name=None):
+            return self.inproc.native_rows[name or Path(path).name]
+
+        def links(rows, operators):
+            for project, held in self.inproc.native_rows.items():
+                if rows is held:
+                    return {'items': list(self.links.get(project, []))}
+            return {'items': []}
+        backend = http_service.EndpointBackend(sys.executable, str(KIT / 'endpoint.py'), str(root),
+                                               service=self.service, runner=runner)
+        backend.reference_links = self.fake_links
+        self.backend = backend
+        self.httpd.RequestHandlerClass.backend = backend
+        for target in (patch('read_cache.cached_export_rows', export_rows), patch('reference_records.links', links),
+                       patch.object(endpoint, 'configured_operators', lambda root_: [OPERATOR]),
+                       patch.object(http_service, 'project_unusable', lambda service, project: None)):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def glance(self, who, query=''):
+        answer = self.request('GET', '/v1/projects/prog/program?view=glance' + query, token=self.tokens[who])
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual('glance', answer.data.get('view'), 'not the glance view')
+        return answer.data
+
+    def rows(self, who, query=''):
+        return {row['area']: row for row in self.glance(who, query)['areas']['items']}
+
+    @staticmethod
+    def titles(row, section):
+        return sorted(item['title'] for item in row['glance'][section]['items'])
+
+
+class GlanceAuthorizationTests:
+    """A1-A9 and A11 of PLAN-6505 section 9.2, Q13 and the "Not linked:" line; each runs on both backends."""
+
+    def test_a1_a_non_reader_of_the_program_gets_the_one_404(self):
+        missing = self.request('GET', '/v1/projects/nosuch/program?view=glance', token=self.tokens['otto'])
+        self.assertEqual(404, missing.status)
+        quill = self.request('POST', '/v1/agents', {'name': 'Quill', 'working_directory': '/home/x/quill',
+                                                    'projects': ['north']}, token=self.tokens['vera'])
+        self.assertEqual(201, quill.status, quill.data)
+        for token in (self.tokens['otto'], quill.data['credential']['secret']):
+            answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=token)
+            self.assertEqual((404, missing.data['error']), (answer.status, answer.data['error']))
+
+    def test_a2_an_unreadable_area_is_the_hidden_row_and_nothing_else(self):
+        rows = self.rows('vera')
+        self.assertTrue(rows['north']['visible'])
+        self.assertIn('glance', rows['north'])
+        self.assertEqual(program_view.area_row('south', 'linked'), rows['south'])
+        self.assertEqual(program_view.area_row('ghost', 'one-sided'), rows['ghost'])
+        self.assertEqual(set(rows['ghost']), set(rows['south']))
+        self.assertNotIn('glance', rows['south'])
+
+    def test_a3_no_text_of_an_unreadable_area_is_anywhere_in_the_answer(self):
+        for who in ('vera', 'carl', 'cleo', 'ivy'):
+            text = json.dumps(self.glance(who))
+            for canary in CANARIES:
+                self.assertNotIn(canary, text, who)
+        text = json.dumps(self.glance('carl'))
+        for title in ('Ivy quiet task', 'Jo overdue wait'):
+            self.assertNotIn(title, text)
+
+    def test_a4_counts_and_coverage_cover_readable_areas_only(self):
+        answer = self.glance('vera')
+        coverage = answer['coverage']
+        self.assertEqual((2, 1, 1, 3), (coverage['linked'], coverage['linked_readable'], coverage['areas_readable'],
+                                        coverage['areas_on_page']))
+        visible = [row for row in answer['areas']['items'] if row.get('visible')]
+        self.assertEqual(['north'], [row['area'] for row in visible])
+        self.assertEqual(sum(row.get('rows_read') or 0 for row in visible), coverage['rows_read'])
+
+    def test_a5_a_contributor_sees_only_their_own_lanes_waits_and_stalls(self):
+        north = self.rows('ivy')['north']['glance']
+        self.assertEqual(('own', 'own'), (north['waits']['scope'], north['stalls']['scope']))
+        self.assertEqual((0, []), (north['waits']['total'], north['waits']['items']))
+        self.assertEqual((1, 0, 1), (north['stalls']['silent_lanes'], north['stalls']['overdue_waits'],
+                                     north['stalls']['total']))
+        self.assertEqual(['Ivy quiet task'], [item['title'] for item in north['stalls']['items']])
+        self.assertNotIn('Jo overdue wait', json.dumps(self.glance('ivy')))
+        whole = self.rows('nora')['north']['glance']
+        self.assertEqual((1, 1, 2), (whole['stalls']['silent_lanes'], whole['stalls']['overdue_waits'],
+                                     whole['stalls']['total']))
+        self.assertEqual(['Jo overdue wait'], self.titles({'glance': whole}, 'waits'))
+
+    def test_a6_a_program_coordinator_reads_a_linked_areas_waits_and_stalls_whole_and_no_other(self):
+        north = self.rows('cleo')['north']['glance']           # Q13: the one widening covers waits and stalls
+        self.assertEqual(('all', 2), (north['stalls']['scope'], north['stalls']['total']))
+        self.assertEqual(['Jo overdue wait'], self.titles({'glance': north}, 'waits'))
+        vera = self.rows('vera')['north']['glance']           # a viewer who does not coordinate prog
+        self.assertEqual(('own', 0, 0), (vera['stalls']['scope'], vera['stalls']['total'], vera['waits']['total']))
+        # the area's own side withdrawn: one-sided, and the widening ends
+        self.links['north'] = []
+        row = self.rows('cleo')['north']
+        self.assertEqual(('one-sided', 'own', 0), (row['state'], row['glance']['stalls']['scope'],
+                                                   row['glance']['stalls']['total']))
+        self.assertNotIn('Jo overdue wait', json.dumps(self.glance('cleo')))
+        # the program's side left, or only proposed: nothing of north is read
+        for extra in ({'state': 'left'}, {'proposed': True}):
+            self.links['north'] = [item(pl.MEMBER_OF, statement('Program', 'prog'), self.ids['nora'])]
+            self.links['prog'] = [entry for entry in self.links['prog'] if entry['key'] != 'program.area.north']
+            if 'state' in extra:
+                self.admit('north', text=statement('Area', 'north', state='left'))
+                hidden = 'left'
+            else:
+                self.admit('north', state='draft-only')
+                hidden = 'proposed'
+            row = self.rows('cleo')['north']
+            self.assertEqual(program_view.area_row('north', hidden), row)
+            self.assertNotIn('Jo overdue wait', json.dumps(self.glance('cleo')))
+
+    def test_a7_a_right_lost_during_the_read_hides_the_row_and_its_block(self):
+        inner = self.backend.program
+
+        def program(*args, **kw):
+            answer = inner(*args, **kw)
+            if not getattr(self, 'removed', False):
+                self.removed = True
+                self.unmember('north', 'vera')
+            return answer
+        self.backend.program = program
+        answer = self.glance('vera')
+        rows = {row['area']: row for row in answer['areas']['items']}
+        self.assertEqual(program_view.area_row('north', 'linked'), rows['north'])
+        self.assertNotIn('Ivy quiet task', json.dumps(answer))
+
+    def test_a8_an_agent_credential_reads_only_its_grant_list(self):
+        rows = {row['area']: row for row in self.request(
+            'GET', '/v1/projects/prog/program?view=glance', token=self.tokens['wren']).data['areas']['items']}
+        self.assertEqual(program_view.area_row('north', 'linked'), rows['north'])
+        self.assertTrue(self.rows('vera')['north']['visible'])          # its owner reads north
+
+    def test_a11_a_cursor_of_one_view_is_refused_for_the_other(self):
+        first = self.glance('nora', '&limit=1')
+        cursor = first['areas']['next_cursor']
+        self.assertIsNotNone(cursor)
+        same = self.request('GET', '/v1/projects/prog/program?view=glance&limit=1&cursor=' + cursor,
+                            token=self.tokens['nora'])
+        self.assertEqual(200, same.status, same.data)
+        for query in ('?limit=1&cursor=', '?view=full&limit=1&cursor='):
+            other = self.request('GET', '/v1/projects/prog/program' + query + cursor, token=self.tokens['nora'])
+            self.assertEqual((409, 'conflict'), (other.status, other.data['error']['code']), (query, other.data))
+
+    def test_rows_name_their_lanes_and_never_show_an_actor_id(self):
+        north = self.rows('nora')['north']['glance']
+        items = [item for section in ('waits', 'stalls', 'signals') for item in north[section]['items']]
+        self.assertTrue(items)
+        for item in items:
+            self.assertNotIn('actor', item)
+        text = json.dumps(north)
+        for name in ('ivy', 'jo'):
+            self.assertNotIn(self.ids[name], text)
+        self.assertEqual({'ivy', 'jo'}, {item['lane'] for item in north['stalls']['items']})
+
+    def test_not_linked_names_an_expected_area_with_no_accepted_link(self):
+        self.inproc.native_rows['prog'] = self.inproc.native_rows['prog'] + expected_entry_rows(
+            'Expected areas: south, north, west', operator=OPERATOR)
+        answer = self.glance('vera')
+        self.assertEqual({'state': 'ok', 'areas': ['south', 'north', 'west'], 'label': 'Not linked:',
+                          'not_linked': ['west']}, answer['expected'])
+        self.assertEqual(['south', 'north', 'ghost'], [row['area'] for row in answer['areas']['items']])
+        self.links['south'] = []                               # south's own side withdrawn: one-sided
+        self.assertEqual(['south', 'west'], self.glance('vera')['expected']['not_linked'])
+
+    def test_no_expected_entry_gives_no_not_linked_line(self):
+        self.assertEqual({'state': 'none', 'areas': [], 'label': 'Not linked:', 'not_linked': []},
+                         self.glance('vera')['expected'])
+
+    def test_the_full_view_is_unchanged_beside_the_glance_view(self):
+        full = self.request('GET', '/v1/projects/prog/program', token=self.tokens['nora']).data
+        self.assertNotIn('view', full)
+        self.assertNotIn('expected', full)
+        for row in full['areas']['items']:
+            self.assertNotIn('glance', row)
+        self.assertTrue(any(row.get('lanes_rows') for row in full['areas']['items'] if row.get('visible')))
+        glance = self.glance('nora')
+        self.assertEqual([], [row['lanes_rows'] for row in glance['areas']['items'] if row.get('visible')][0])
+
+
+class InProcessGlanceTests(GlanceAuthorizationTests, GlanceCase):
+    mode = 'in-process'
+
+
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class EndpointGlanceTests(GlanceAuthorizationTests, GlanceCase):
+    mode = 'endpoint'
+
+    def test_both_backends_give_the_same_glance_block(self):
+        def blocks(who):
+            found = {}
+            for row in self.glance(who)['areas']['items']:
+                if row.get('glance'):
+                    block = copy.deepcopy(row['glance'])
+                    for section in ('waits', 'stalls', 'signals'):
+                        for entry in block[section]['items']:
+                            entry.pop('age_seconds', None)
+                    found[row['area']] = block
+            return found
+        for who in ('nora', 'cleo', 'ivy', 'vera'):
+            through_endpoint = blocks(who)
+            self.httpd.RequestHandlerClass.backend = self.inproc
+            in_process = blocks(who)
+            self.httpd.RequestHandlerClass.backend = self.backend
+            self.assertEqual(through_endpoint, in_process, who)
+
+
+class EndpointRefusalTests(unittest.TestCase):
+
+    @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+    def test_a9_only_the_service_may_name_a_readable_set_or_a_scope_with_the_glance_view(self):
+        for args in (['--view', 'glance', '--readable', 'qq'], ['--view', 'glance', '--lanes-as', 'qq|all|0|x']):
+            with self.assertRaises(ValueError) as refused:
+                fixture.endpoint.program_answer(Path('/nonexistent-root'), Path('/nonexistent-root/projects/pp'),
+                                                'pp', args, 'op', key_projects=frozenset({'pp'}), by_service=False)
+            self.assertEqual(trace_read.READABLE_REFUSED, str(refused.exception))
