@@ -27,6 +27,8 @@ MUTANTS = {
                                   'backup-copy "$OUT" > "$LOGS/ship-copy.out" 2>&1 || true; then'),
                                  ('get("status")!="complete")\' "$OUT/backup-copy-run.json"',
                                   'get("status")=="never")\' "$OUT/backup-copy-run.json"')]),
+    'copies-not-private': ('slice 2: the copies at rest are readable by others (umask 077 dropped)',
+                           [('umask 077\n', 'umask 022\n')]),
     'delete-by-glob': ('slice 2: pruning deletes by a pattern',
                        [('rm -rf "$COPIES/$old"', 'rm -rf "$COPIES/$old"*')]),
     'keep-49': ('slice 2: a 49th copy is kept', [('KEEP=48', 'KEEP=49')]),
