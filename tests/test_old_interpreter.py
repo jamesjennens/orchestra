@@ -32,6 +32,7 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,
           'tools/http_security_probe.py': OWN, 'tools/strict_canonical_endpoint.py': OWN,
           'tools/demonstrate_review_targeting.py': OWN, 'tools/read_timing.py': OWN,
+          'tools/program_glance_timing.py': OWN,      # kittrial-5bb.650.5
           'tools/fenced_rollback_rehearsal.py': OWN,
           'tools/authority_audit_check.py': OWN, 'tools/clock_shift_run.py': OWN,
           'tools/wake_carrier.py': OWN, 'tools/stack_trial.py': OWN}
