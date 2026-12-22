@@ -166,6 +166,22 @@ class NoLiveLinkAtTheCheckTests(Helpers, GuestCase):
         self.next_guest_sees_none_of(made, two, ['Too late too.'])
 
 
+class NoSessionNeverWrittenTests(Helpers, GuestCase):
+    """n1: the route itself refuses an ack or summary whose checked link is None (409, nothing written),
+    even if the check were ever to answer None instead of refusing. Added after the fix, for mutant M2c."""
+
+    def test_an_ack_and_a_summary_with_no_checked_link_are_refused_and_unwritten(self):
+        made, _answer, _cookie = self.answered()
+        before = self.lines(made)
+        with patch.object(interview_links, 'check_post_target', return_value=None):
+            for kind, fields in (('ack', {}), ('summary', {'drafts': [DRAFT]})):
+                with self.subTest(kind=kind):
+                    status, body = self.post(made, kind, 'No session.', 'web-%s-none' % kind, **fields)
+                    self.assertEqual(409, status, body)
+                    self.assertEqual(interview_links.NO_LIVE_LINK, body['error']['message'], body)
+        self.assertEqual(before, self.lines(made))
+
+
 class LiveLinkIdTests(Helpers, GuestCase):
     """n1: an ordinary ack and summary still carry the live link's id, pending or bound."""
 
