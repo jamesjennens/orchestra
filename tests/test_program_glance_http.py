@@ -416,6 +416,136 @@ class GlanceAuthorizationTests:
         self.assertEqual(401, answer.status, answer.data)
         self.assertNotIn('areas', answer.data)
 
+    # -- r3 (rc-6505A-r2): the recheck asks the host again, and a 401 anywhere in it is the page's 401 ------------
+
+    def plant_host(self, operators):
+        """A host-coordination read that keeps its answer, as the endpoint backend does for HOST_NAMES_SECONDS,
+        unless asked ``fresh``. ``operators`` is a list the test changes; the kept answer does not change with it."""
+        kept = {}
+
+        def host_coordination(project_id, fresh=False, timeout=None):
+            if fresh or project_id not in kept:
+                kept[project_id] = {'schema_version': 1, 'operators': list(operators), 'sessions': [],
+                                    'sessions_note': None}
+            return dict(kept[project_id])
+        self.backend.host_coordination = host_coordination
+        return kept
+
+    def assert_hidden_north(self, answer, case):
+        self.assertEqual(200, answer.status, (case, answer.data))
+        rows = {row['area']: row for row in answer.data['areas']['items']}
+        self.assertEqual(program_view.area_row('north', 'linked'), rows['north'], case)
+        for title in ('Jo overdue wait', 'Ivy quiet task'):
+            self.assertNotIn(title, json.dumps(answer.data), case)
+
+    def test_r3_02_a_host_operator_withdrawn_during_the_read_keeps_no_area_wide_row(self):
+        # r3-02. First the agent-grant case agy asked for (R2), which r2 already narrows: nora's agent Nix holds a
+        # coordinator grant in north, so north is read at "all"; the grant is revoked between the read and the
+        # recheck, the agent still reads north, and the area is lost.
+        made = self.request('POST', '/v1/agents', {'name': 'Nix', 'working_directory': '/home/x/nix',
+                                                   'projects': ['prog', 'north']}, token=self.tokens['nora'])
+        self.assertEqual(201, made.status, made.data)
+        self.tokens['nix'], nix = made.data['credential']['secret'], made.data['agent']['id']
+        grant = '/v1/projects/north/agents/%s/coordinator' % nix
+        for view in ('glance', 'full'):
+            self.assertEqual(200, self.request('PUT', grant, {}, token=self.tokens['nora']).status, view)
+            self.assertIn('Jo overdue wait', json.dumps(self.read_with('nix', view, lambda: None).data), view)
+            answer = self.read_with('nix', view, lambda: self.assertEqual(
+                200, self.request('DELETE', grant, None, token=self.tokens['nora']).status))
+            self.assert_hidden_north(answer, ('agent grant revoked', view))
+        # Then the host operator (Codex R2-02): sam views north and is on the host's operator list, so north is read
+        # at "all" on the operator basis. The host withdraws sam between the read and the recheck; sam still reads
+        # north. The backend's kept host answer still lists sam: only a fresh host read sees the withdrawal.
+        self.member('north', 'sam', 'viewer')
+        operators = [self.ids['sam']]
+        for view in ('glance', 'full'):
+            operators[:] = [self.ids['sam']]
+            self.plant_host(operators)
+            self.assertIn('Jo overdue wait', json.dumps(self.read_with('sam', view, lambda: None).data), view)
+            answer = self.read_with('sam', view, lambda: operators.clear())
+            self.assert_hidden_north(answer, ('host operator withdrawn', view))
+
+    def armed_check(self, fail):
+        """Patch ``check_authority`` so that ``fail(project_id, capability)`` decides, once the backend's first read
+        is done (``arm``), whether that check answers 401. Returns (arm, met)."""
+        real, state, met = self.service.check_authority, {'armed': False}, []
+
+        def check_authority(principal, project_id, capability, **kw):
+            if state['armed'] and not met and fail(project_id, capability):
+                met.append((project_id, capability))
+                raise http_service.HttpError(401, 'unauthenticated', 'Session expired')
+            return real(principal, project_id, capability, **kw)
+        target = patch.object(self.service, 'check_authority', check_authority)
+        target.start()
+        self.addCleanup(target.stop)
+        return (lambda: state.update(armed=True)), met
+
+    def test_r3_03_a_401_from_the_area_scope_check_is_the_pages_401(self):
+        # r3-03. First a pin (agy R3): a 401 met in the SECOND recheck loop, for a readable area that is not on this
+        # page (sam owns south; one area a page), is the page's 401.
+        self.member('north', 'sam', 'coordinator')
+        real, met = self.service.coordinators_of, []
+
+        def coordinators_of(principal, project_id):
+            if project_id == 'south' and armed and not met:
+                met.append(project_id)
+                raise http_service.HttpError(401, 'unauthenticated', 'Session expired')
+            return real(principal, project_id)
+        armed = []
+        with patch.object(self.service, 'coordinators_of', coordinators_of):
+            inner = self.backend.program
+
+            def program(*args, **kw):
+                answer = inner(*args, **kw)
+                armed.append(1)
+                return answer
+            with patch.object(self.backend, 'program', program):
+                answer = self.request('GET', '/v1/projects/prog/program?view=glance&limit=1', token=self.tokens['sam'])
+        self.assertEqual(['south'], met, 'the fixture: south is rechecked in the second loop')
+        self.assertEqual(401, answer.status, ('second loop', answer.data))
+        # Then the inner point (Codex R2-03): sam coordinates north, so north was read at "all"; the area-scope
+        # recheck's live CAP_COORDINATE check answers 401. It is the page's 401, not "own" and a lost area.
+        arm, met = self.armed_check(lambda project, capability: project == 'north'
+                                    and capability == http_service.CAP_COORDINATE)
+        answer = self.read_with('sam', 'glance', arm)
+        self.assertEqual([('north', http_service.CAP_COORDINATE)], met)
+        self.assertEqual(401, answer.status, ('area scope check', answer.data))
+        self.assertNotIn('areas', answer.data)
+
+    def test_r3_03_a_401_from_the_host_operator_read_is_the_pages_401(self):
+        # r3-03: the host-coordination read inside the area-scope recheck answers 401 (sam coordinates north, so
+        # north was read at "all"). It is the page's 401, not an empty operator list.
+        self.member('north', 'sam', 'coordinator')
+        armed, met = [], []
+
+        def host_coordination(project_id, fresh=False, timeout=None):
+            if armed and not met:
+                met.append(project_id)
+                raise http_service.HttpError(401, 'unauthenticated', 'Session expired')
+            return {'schema_version': 1, 'operators': [], 'sessions': [], 'sessions_note': None}
+        self.backend.host_coordination = host_coordination
+        answer = self.read_with('sam', 'glance', lambda: armed.append(1))
+        self.assertEqual(['north'], met)
+        self.assertEqual(401, answer.status, ('host read', answer.data))
+        self.assertNotIn('areas', answer.data)
+
+    def test_r3_03_a_401_from_the_admin_probe_is_the_pages_401(self):
+        # r3-03. First a pin (agy R3): a 401 from the FINAL program gate (prog's CAP_READ, after the rechecks) is the
+        # page's 401, never the 404 that gate gives any other refusal.
+        arm, met = self.armed_check(lambda project, capability: project == 'prog'
+                                    and capability == http_service.CAP_READ)
+        answer = self.read_with('nora', 'glance', arm)
+        self.assertEqual([('prog', http_service.CAP_READ)], met)
+        self.assertEqual(401, answer.status, ('final gate', answer.data))
+        # Then the inner point (Codex R2-03): coordinators_of's optional admin probe (CAP_PROJECT_ADMIN in north)
+        # answers 401 for nora, north's owner. It is the page's 401, not "no admin detail".
+        arm, met = self.armed_check(lambda project, capability: project == 'north'
+                                    and capability == http_service.CAP_PROJECT_ADMIN)
+        answer = self.read_with('nora', 'glance', arm)
+        self.assertEqual([('north', http_service.CAP_PROJECT_ADMIN)], met)
+        self.assertEqual(401, answer.status, ('admin probe', answer.data))
+        self.assertNotIn('areas', answer.data)
+
     def test_rows_name_their_lanes_and_never_show_an_actor_id(self):
         north = self.rows('nora')['north']['glance']
         items = [item for section in ('waits', 'stalls', 'signals') for item in north[section]['items']]
@@ -943,3 +1073,86 @@ class HostScopeTests(GlanceCase):
         for view in ('glance', 'full'):
             self.assert_all(self.host(view), view, 'host route')
             self.assert_all(self.host(view, key_principal='p-ops'), view, 'operator key')
+
+    # -- r3-01 (rc-6505A-r2, Codex R2-01 = agy R1): the area's OWN registry decides ------------------------------
+
+    def host_registries(self, view, key_principal, registries, key_projects=None):
+        """``host`` with one registry per project (``registries``: {project: {actor: principal}}), as on a real host:
+        each project's ``.sessions.json`` is its own."""
+        endpoint = fixture.endpoint
+        request = {'action': 'program', 'project': 'prog', 'actor': self.ACTOR,
+                   'args': ['--view', view] if view == 'glance' else []}
+        with patch('sessions.owners', lambda path: dict(registries.get(Path(path).name) or {})):
+            try:
+                done = endpoint.execute(self.root, request, key_projects=key_projects, key_principal=key_principal)
+            except Exception as error:      # an endpoint that cannot answer this read fails the test, never errors
+                raise AssertionError('the host read was refused: %r' % error) from None
+        self.assertEqual(0, done.get('returncode'), done)
+        return json.loads(done['stdout'])
+
+    def assert_nothing_of_north(self, answer, view, who):
+        self.assertEqual(program_view.area_row('north', 'linked'), self.north(answer), (who, view))
+        text = json.dumps(answer)
+        for title in ('Jo overdue wait', 'Ivy quiet task'):
+            self.assertNotIn(title, text, (who, view))
+
+    def test_r3_01_an_actor_another_principal_owns_in_the_area_reads_nothing_of_it(self):
+        ops = {OPERATOR: 'p-ops'}
+        for view in ('glance', 'full'):
+            # Same owner in both registries: the ordinary rule, "own" for a non-operator.
+            same = {'prog': {self.ACTOR: 'p-kim', **ops}, 'north': {self.ACTOR: 'p-kim', **ops}}
+            self.assert_own(self.host_registries(view, 'p-kim', same), view, 'same owner')
+            # agy R1 exploit 1: in north the same actor name belongs to the OPERATOR's principal. kim's key must not
+            # read north at all, let alone at "all".
+            for other in ('p-ops', 'p-ivy'):
+                registries = {'prog': {self.ACTOR: 'p-kim', **ops}, 'north': {self.ACTOR: other, **ops}}
+                self.assert_nothing_of_north(self.host_registries(view, 'p-kim', registries), view,
+                                             'north actor owned by ' + other)
+                self.assert_nothing_of_north(
+                    self.host_registries(view, 'p-kim', registries, key_projects=['prog', 'north', 'south']), view,
+                    'north actor owned by %s, with a project list' % other)
+
+    def test_r3_01_an_actor_with_no_binding_in_the_area_reads_nothing_of_it(self):
+        ops = {OPERATOR: 'p-ops'}
+        for view in ('glance', 'full'):
+            # Same owner, an operator's key: the ordinary rule, "all".
+            same = {'prog': {self.ACTOR: 'p-ops', **ops}, 'north': {self.ACTOR: 'p-ops', **ops}}
+            self.assert_all(self.host_registries(view, 'p-ops', same), view, 'same owner, operator key')
+            # No binding of the actor in north: the ordinary read of north refuses this key, so the program shows
+            # nothing of north (never a fall-back to "own" under an identity north does not give the key).
+            for key in ('p-kim', 'p-ops'):
+                registries = {'prog': {self.ACTOR: key, **ops}, 'north': dict(ops)}
+                self.assert_nothing_of_north(self.host_registries(view, key, registries), view, 'no binding, ' + key)
+
+
+class PortableScopeTests(unittest.TestCase):
+    """r3-04 (rc-6505A-r2): the in-process path never imports ``endpoint`` (which imports fcntl, POSIX-only). In a
+    subprocess with ``endpoint`` and ``fcntl`` blocked, as on Windows, the scope rule still answers for a host
+    caller, as the portable in-process backend asks it when ``lanes_as`` is omitted."""
+
+    CASE = '''
+import json, sys
+sys.modules['endpoint'] = None
+sys.modules['fcntl'] = None
+import program_view
+f = program_view.lanes_scope_for_area
+print(json.dumps([f(None, 'north', 'linked', 'program', False),
+                  f(None, 'north', 'linked', 'program', False, key_projects=['north']),
+                  f(None, 'north', 'linked', 'kim', False, key_principal='p-kim', operators=['ops'],
+                    owners={'kim': 'p-kim'}),
+                  f(None, 'north', 'linked', 'kim', False, key_principal='p-ops', operators=['ops'],
+                    owners={'kim': 'p-ops', 'ops': 'p-ops'})]))
+'''
+
+    def test_r3_04_the_scope_rule_answers_with_endpoint_and_fcntl_unavailable(self):
+        import subprocess
+        done = subprocess.run([sys.executable, '-X', 'utf8', '-c', self.CASE], cwd=str(KIT), capture_output=True,
+                              text=True, timeout=60, env=dict(__import__('os').environ, PYTHONPATH=str(KIT)))
+        self.assertEqual(0, done.returncode, done.stderr[-2000:])
+        self.assertEqual([['all', 'program'], ['own', 'program'], ['own', 'kim'], ['all', 'kim']],
+                         json.loads(done.stdout))
+
+    @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+    def test_r3_04_the_endpoint_and_the_portable_rule_are_one_function(self):
+        import review_workflow
+        self.assertIs(getattr(review_workflow, "lanes_scope_for", None), fixture.endpoint.lanes_scope_for)
