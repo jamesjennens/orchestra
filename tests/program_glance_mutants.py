@@ -109,9 +109,14 @@ MUTANTS = {
         ('test_program_glance_http.EndpointRefusalTests.'
          'test_a9_only_the_service_may_name_a_readable_set_or_a_scope_with_the_glance_view',)),
     'G14-cursor-not-bound-to-view': (
-        HS, "        result['areas']['next_cursor'] = (make_cursor(ctx.principal, pid, ctx.query, following,",
-        "        result['areas']['next_cursor'] = (make_cursor(ctx.principal, pid, {k: v for k, v in ctx.query.items() "
-        "if k != 'view'}, following,",
+        # r2 (agy F3, AM7): view stripped from both the cursor read and the cursor mint
+        [(HS, "        limit, state = self._page(ctx, ctx.query)\n        if limit > program_view.AREAS_MAX:",
+          "        limit, state = self._page(ctx, {k: v for k, v in ctx.query.items() if k != 'view'})\n"
+          "        if limit > program_view.AREAS_MAX:"),
+         (HS, "        result['areas']['next_cursor'] = (make_cursor(ctx.principal, pid, ctx.query, following,",
+          "        result['areas']['next_cursor'] = (make_cursor(ctx.principal, pid, {k: v for k, v in ctx.query.items() "
+          "if k != 'view'}, following,")],
+        None, None,
         both('test_a11_a_cursor_of_one_view_is_refused_for_the_other')),
     'G15-backend-disagreement': (
         HS, "            if not exists or area not in set(readable or ()):\n"
@@ -141,7 +146,7 @@ MUTANTS = {
         + both('test_not_linked_names_an_expected_area_with_no_accepted_link')),
     'R3b-not-linked-from-a-draft': (
         PV, "    accepted = [entry for entry in found if entry.get('state') == 'accepted' "
-            "and isinstance(entry.get('record'), dict)\n                and not entry.get('acceptance_inert')]",
+            "and isinstance(entry.get('record'), dict)]",
         "    accepted = [dict(entry, record=entry.get('record') or entry.get('proposed')) for entry in found\n"
         "                if isinstance(entry.get('record') or entry.get('proposed'), dict)]",
         (PURE + 'ExpectedAreaTests.test_the_expected_areas_line_is_read_from_the_accepted_entry_only',)),
@@ -179,11 +184,20 @@ MUTANTS = {
         "                                         ' ORDER BY subject', (own,))",
         both4('test_t2_a_steward_session_sees_the_subjects_todos_only_where_granted')),
     'G11-todos-before-the-recheck': (
-        HS, "                if isinstance(row, dict) and row.get('visible') and isinstance(row.get('glance'), dict):\n"
-            "                    row['glance']['owner_todos'] = self._glance_owner_todos(ctx.principal, row['area'])",
-        "                if isinstance(row, dict) and row.get('area'):\n"
-        "                    row.setdefault('glance', {})['owner_todos'] = self._glance_owner_todos(ctx.principal, "
-        "row['area'])",
+        # r2 (agy F2, AM5): the to-dos attached right after each read, BEFORE the recheck, and not after it
+        [(HS, "                                 interfaces_offset=offsets['interfaces_offset'], lanes_as=lanes_as, "
+              "**viewed))\n            lost = []",
+          "                                 interfaces_offset=offsets['interfaces_offset'], lanes_as=lanes_as, "
+          "**viewed))\n            if view == 'glance':\n"
+          "                for row in (result.get('areas') or {}).get('items') or []:\n"
+          "                    if isinstance(row, dict) and row.get('visible') and isinstance(row.get('glance'), dict):\n"
+          "                        row['glance']['owner_todos'] = self._glance_owner_todos(ctx.principal, row['area'])\n"
+          "            lost = []"),
+         (HS, "                if isinstance(row, dict) and row.get('visible') and isinstance(row.get('glance'), dict):\n"
+              "                    row['glance']['owner_todos'] = self._glance_owner_todos(ctx.principal, row['area'])\n"
+              "        # kittrial-5bb.650.5 r2 (review A-03)",
+          "                pass\n        # kittrial-5bb.650.5 r2 (review A-03)")],
+        None, None,
         both4('test_a10_owner_todos_are_attached_only_after_the_last_check')),
     'G16-subject-loses-own-todos': (
         OT, "                    args = (project, own, int(coordinated), *party(principal))",
@@ -219,6 +233,58 @@ MUTANTS = {
         "verifiers=configured_verifiers(root),governance=area_governance)\n"
         "            # kittrial-5bb.650.5: the glance block, built inside",
         ('test_program_glance_cost.NativeGlanceCostTests.test_c3_native_the_glance_view_builds_no_trace_snapshot',)),
+    # unit A r2 (review rc-6505A): one mutant per item
+    'A01-host-scope-all': (
+        PV, "        from endpoint import lanes_scope_for\n"
+            "        return lanes_scope_for(program_actor, operators, key_principal, owners, key_projects=key_projects), \\\n"
+            "            program_actor",
+        "        return 'all', program_actor",
+        ('test_program_glance_http.HostScopeTests.test_a01_a_project_only_key_reads_its_own_lane_in_both_views',
+         'test_program_glance_http.HostScopeTests.test_a01_a_key_bound_to_a_non_operator_reads_its_own_lane_in_both_views')),
+    'A01b-key-principal-not-passed': (
+        EP, "                              by_service=authority_config is not None,project_path=lambda other:project_dir(root,other),\n"
+            "                              key_principal=key_principal)",
+        "                              by_service=authority_config is not None,project_path=lambda other:project_dir(root,other))",
+        ('test_program_glance_http.HostScopeTests.test_a01_a_key_bound_to_a_non_operator_reads_its_own_lane_in_both_views',)),
+    'A02-scope-recheck-skipped': (
+        HS, "                    if (lanes_as.get(row['area']) or ['own'])[0] == 'all' \\\n",
+        "                    if False and (lanes_as.get(row['area']) or ['own'])[0] == 'all' \\\n",
+        both('test_a12_a_coordinator_demoted_during_the_read_keeps_no_area_wide_row')),
+    'A03-program-recheck-dropped': (
+        HS, "        try:\n            self._project(ctx, CAP_READ)\n        except HttpError as error:\n"
+            "            if error.status == 401:\n                raise\n            raise absent from None\n"
+            "        result['coverage']",
+        "        result['coverage']",
+        both('test_a13_program_membership_lost_after_the_read_is_the_one_404')),
+    'A03b-area-401-is-a-lost-area': (
+        HS, "                    if error.status == 401:\n"
+            "                        raise                   # r2 (review A-03): a lost session is the page's 401, not a lost area\n",
+        "",
+        both('test_a13_a_401_from_an_area_recheck_is_the_pages_401')),
+    'A05-decode-failure-fails-the-page': (
+        HS, "        except (LookupError, ValueError, TypeError):\n",
+        "        except (KeyboardInterrupt,):\n",
+        both4('test_t7_a_todo_row_that_does_not_decode_gives_the_unavailable_block_and_the_page_whole')),
+    'AM10-401-swallowed-in-glance-todos': (
+        HS, "        except HttpError as error:\n            if error.status == 401:\n                raise\n"
+            "            return program_view.glance_owner_todos(None, unavailable=error.status == 503)",
+        "        except HttpError as error:\n"
+        "            return program_view.glance_owner_todos(None, unavailable=error.status == 503)",
+        both4('test_t8_a_401_from_the_todo_read_is_the_pages_401')),
+    'A04-release-counts-internal-rows': (
+        PV, "        if entry['id'] in internal:\n            continue",
+        "        if False:\n            continue",
+        (REL + 'ReleaseTests.test_an_internal_row_counts_toward_no_release',)),
+    'A04b-milestone-counts-internal-rows': (
+        PV, "            and ordinary_task(row)]",
+        "            ]",
+        (MIL + 'test_an_internal_row_is_no_milestone_and_no_child',)),
+    'A06-inert-revision-unseats-the-live-record': (
+        PV, "    accepted = [entry for entry in found if entry.get('state') == 'accepted' "
+            "and isinstance(entry.get('record'), dict)]",
+        "    accepted = [entry for entry in found if entry.get('state') == 'accepted' "
+        "and isinstance(entry.get('record'), dict)\n                and not entry.get('acceptance_inert')]",
+        (PURE + 'ExpectedAreaTests.test_the_live_accepted_revision_counts_under_a_newer_draft_or_inert_acceptance',)),
 }
 
 
@@ -248,14 +314,18 @@ def run(repo, output, options, name, cases):
     log = result.stdout.decode('utf-8', errors='replace')
     (output / (name + '.log')).write_bytes(result.stdout)
     summary = re.findall(r'^(?:Ran .*|OK.*|FAILED.*)$', log, re.M)
-    failures = set(re.findall(r'^(?:FAIL|ERROR): (test_\w+) \(([\w.]+)\)', log, re.M))
+    failures = set(re.findall(r'^FAIL: (test_\w+) \(([\w.]+)\)', log, re.M))
+    errors = set(re.findall(r'^ERROR: (test_\w+) \(([\w.]+)\)', log, re.M))
     failed = {'%s.%s' % (where, test) for test, where in failures}
+    errored = {'%s.%s' % (where, test) for test, where in errors}
     expected = set(cases)
     ran = re.search(r'^Ran (\d+) tests? in ', log, re.M)
     complete = ran is not None and int(ran[1]) == len(cases)
-    killed = result.returncode == 1 and complete and failed == expected
+    # r2: killed only when every named test FAILS by assertion; an ERROR (an import, a KeyError) is no kill
+    killed = result.returncode == 1 and complete and failed == expected and not errored
     print(name, result.returncode, ' / '.join(summary), 'KILLED' if killed else 'SURVIVED/INCOMPLETE', flush=True)
     return dict(returncode=result.returncode, summary=summary, cases=list(cases), failures=sorted(failed),
+                errors=sorted(errored),
                 complete=complete, killed=killed, sha256=hashlib.sha256(result.stdout).hexdigest())
 
 
