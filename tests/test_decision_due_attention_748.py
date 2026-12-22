@@ -281,8 +281,8 @@ class RouteTests(NoteCase):
     def due(self, seconds):
         return notes.now_iso(self.clock[0] + seconds)
 
-    def read(self, name, scope=None):
-        path = '/v1/projects/north/attention' + ('?scope=' + scope if scope else '')
+    def read(self, name, scope=None, project='north'):
+        path = '/v1/projects/%s/attention' % project + ('?scope=' + scope if scope else '')
         answer = self.request('GET', path, token=self.tokens[name])
         self.assertEqual(200, answer.status, answer.data)
         return {entry['task']: entry['reasons'] for entry in answer.data['items'] if 'task' in entry}
@@ -298,7 +298,10 @@ class RouteTests(NoteCase):
         self.assertEqual(coordinator.get(unowned), ['decision-due-overdue', 'decision-owner-missing'])
         self.assertEqual({task: reasons for task, reasons in self.read('vera').items()
                           if task in (owned, linted, unowned)}, {})
-        program = self.read('pat', 'program')
+        # pat reads north's items through the program prog, as a reader of north (test_coordinator_notes).
+        membership = '/v1/projects/north/members/' + self.ids['pat']
+        self.assertEqual(200, self.request('PUT', membership, {'role': 'viewer'}, token=self.admin).status)
+        program = self.read('pat', 'program', project='prog')
         self.assertEqual({owned, linted, unowned} - set(program), set())
 
     def test_a_viewer_named_as_the_owner_sees_their_own_item_only(self):
