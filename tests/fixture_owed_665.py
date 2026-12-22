@@ -3,8 +3,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from test_http_web import TeamHarness
-from test_owed_664 import OwedHttp
+import test_owed_664 as _owed
 
 
 class OwedFixtureMixin:
@@ -20,6 +19,6 @@ class OwedFixtureMixin:
         self.backend.waiting_on_actor_root = self.deploy
         self.claim(self.carl)
 
-    wait = OwedHttp.wait
-    owed = OwedHttp.owed
-    rows_for = OwedHttp.rows_for
+    wait = _owed.OwedHttp.wait
+    owed = _owed.OwedHttp.owed
+    rows_for = _owed.OwedHttp.rows_for
