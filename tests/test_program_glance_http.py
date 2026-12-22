@@ -183,11 +183,21 @@ class GlanceCase(LinkCase):
         backend.reference_links = self.fake_links
         self.backend = backend
         self.httpd.RequestHandlerClass.backend = backend
-        for target in (patch('read_cache.cached_export_rows', export_rows), patch('reference_records.links', links),
-                       patch.object(endpoint, 'configured_operators', lambda root_: [OPERATOR]),
-                       patch.object(http_service, 'project_unusable', lambda service, project: None)):
+        targets = [patch('read_cache.cached_export_rows', export_rows), patch('reference_records.links', links),
+                   patch.object(endpoint, 'configured_operators', lambda root_: [OPERATOR]),
+                   patch.object(http_service, 'project_unusable', lambda service, project: None)]
+        self.real_member_item = getattr(endpoint, '_area_member_item', None)
+        if self.real_member_item is not None:
+            # r4 (r4-01): an area the caller may not read gives only its link fact, read from its program.member-of
+            # key alone; here that key's item comes from the same injected link reads.
+            targets.append(patch.object(endpoint, '_area_member_item', self.member_item))
+        for target in targets:
             target.start()
             self.addCleanup(target.stop)
+
+    def member_item(self, root, area_path, area, actor, operators):
+        return next((item for item in self.links.get(area) or []
+                     if isinstance(item, dict) and item.get('key') == pl.MEMBER_OF), None)
 
     def glance(self, who, query=''):
         answer = self.request('GET', '/v1/projects/prog/program?view=glance' + query, token=self.tokens[who])
@@ -998,6 +1008,30 @@ class EndpointGlanceTodoTests(GlanceTodoTests, GlanceCase):
 # -- r2 (unit A review rc-6505A, item A-01): the host path's own scope for a bound or project-only key -------------
 import inspect  # noqa: E402
 import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+#: r4: a project's session registry that cannot be read (damaged, unreadable or not JSON), as sessions raises it.
+UNREADABLE = 'unreadable'
+
+
+class RegistrySource:
+    """Each project's session registry as the endpoint reads it (``sessions.read_registry``, under every owner map),
+    with the reads counted per project. ``registries``: {project: owner map} for a registry that holds still, a LIST of
+    owner maps read in turn (the last one stays) for one that changes during the request, or UNREADABLE."""
+
+    def __init__(self, registries, default=None):
+        self.registries, self.default, self.reads = registries, default, {}
+
+    def __call__(self, path):
+        name = Path(path).name
+        count = self.reads[name] = self.reads.get(name, 0) + 1
+        found = self.registries.get(name, self.default) or {}
+        if isinstance(found, list):
+            found = found[min(count, len(found)) - 1]
+        if found == UNREADABLE:
+            raise ValueError('The session registry cannot be read: it is damaged, unreadable or not JSON; '
+                             'nothing was changed')
+        return {'schema_version': 1, 'records': {}, 'owners': dict(found)}
 
 
 @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
@@ -1017,17 +1051,23 @@ class HostScopeTests(GlanceCase):
         shutil.copyfile(str(self.store.path), str(self.root / 'http-state.json'))
 
     def host(self, view, key_projects=None, key_principal=None, owner=None):
-        endpoint = fixture.endpoint
         owners = {self.ACTOR: owner or key_principal, OPERATOR: 'p-ops'}
+        return self.host_read(view, key_principal, RegistrySource({}, default=owners), key_projects)[0]
+
+    def host_read(self, view, key_principal, source, key_projects=None):
+        """``(answer, done)`` of the host's program read, every registry read answered by ``source`` (r4: at
+        ``sessions.read_registry``, which every owner map is read through)."""
+        endpoint = fixture.endpoint
         request = {'action': 'program', 'project': 'prog', 'actor': self.ACTOR,
                    'args': ['--view', view] if view == 'glance' else []}
-        with patch('sessions.owners', lambda path: dict(owners)):
+        with patch('sessions.read_registry', source):
             try:
                 done = endpoint.execute(self.root, request, key_projects=key_projects, key_principal=key_principal)
             except Exception as error:      # an endpoint that cannot answer this read fails the test, never errors
-                raise AssertionError('the host read was refused: %r' % error) from None
+                import traceback
+                raise AssertionError('the host read was refused: %r\n%s' % (error, traceback.format_exc()[-1500:])) from None
         self.assertEqual(0, done.get('returncode'), done)
-        return json.loads(done['stdout'])
+        return json.loads(done['stdout']), done
 
     @staticmethod
     def north(answer):
@@ -1079,16 +1119,7 @@ class HostScopeTests(GlanceCase):
     def host_registries(self, view, key_principal, registries, key_projects=None):
         """``host`` with one registry per project (``registries``: {project: {actor: principal}}), as on a real host:
         each project's ``.sessions.json`` is its own."""
-        endpoint = fixture.endpoint
-        request = {'action': 'program', 'project': 'prog', 'actor': self.ACTOR,
-                   'args': ['--view', view] if view == 'glance' else []}
-        with patch('sessions.owners', lambda path: dict(registries.get(Path(path).name) or {})):
-            try:
-                done = endpoint.execute(self.root, request, key_projects=key_projects, key_principal=key_principal)
-            except Exception as error:      # an endpoint that cannot answer this read fails the test, never errors
-                raise AssertionError('the host read was refused: %r' % error) from None
-        self.assertEqual(0, done.get('returncode'), done)
-        return json.loads(done['stdout'])
+        return self.host_read(view, key_principal, RegistrySource(registries), key_projects)[0]
 
     def assert_nothing_of_north(self, answer, view, who):
         self.assertEqual(program_view.area_row('north', 'linked'), self.north(answer), (who, view))
@@ -1128,6 +1159,131 @@ class HostScopeTests(GlanceCase):
             # not north's.
             registries = {'prog': {self.ACTOR: 'p-ops', **ops}, 'north': {self.ACTOR: 'p-ops'}}
             self.assert_own(self.host_registries(view, 'p-ops', registries), view, 'operator standing in prog only')
+
+    # -- r4-01 (rc-6505A-r3, Codex R3-C01): the area's identity is gated before anything of the area is read ---------
+
+    def test_r4_01_a_refused_area_is_not_read_before_its_gate(self):
+        # north gives the actor to another principal. Nothing of north is read for this key: no export (cached or
+        # fresh), no requirements governance, no reference catalog over its rows, and no native call beyond the one
+        # read of its program.member-of key that the link fact needs; no native diagnostic of north reaches stderr.
+        # The uncached ``interface_rows`` path reads north as None, with no read either. south, which the key may
+        # read, is the control: it is exported, and its diagnostic reaches stderr.
+        endpoint = fixture.endpoint
+        import native
+        import read_cache
+        import reference_records
+        ops = {OPERATOR: 'p-ops'}
+        registries = {'prog': {self.ACTOR: 'p-kim', **ops}, 'north': {self.ACTOR: 'p-ivy', **ops},
+                      'south': {self.ACTOR: 'p-kim', **ops}}
+        held = {id(rows): name for name, rows in self.inproc.native_rows.items()}
+        export_rows, links_of, governance_of = (read_cache.cached_export_rows, reference_records.links,
+                                                trace_read.read_governance)
+        interface_section = endpoint.interface_section
+        real_member_item = self.real_member_item
+        for view in ('glance', 'full'):
+            exported, governed, catalogued, commands, asked = [], [], [], [], []
+
+            def export(root_, path, run, name=None):
+                exported.append(name or Path(path).name)
+                run(['export', '--all'])            # as a fresh export: its native diagnostics are the read's warnings
+                return export_rows(root_, path, run, name)
+
+            def governance(rows, journal, project):
+                governed.append(project)
+                return governance_of(rows, journal, project)
+
+            def links(rows, operators):
+                catalogued.append(held.get(id(rows), 'other rows'))
+                return links_of(rows, operators)
+
+            def run(command, env, timeout=None):
+                where = Path(command[command.index('--directory') + 1]).name
+                commands.append((where, list(command[command.index('--directory') + 2:])))
+                return subprocess.CompletedProcess(command, 0, stdout='[]',
+                                                   stderr='native-diagnostic-of-%s\n' % where)
+
+            def interfaces(*args):
+                asked.append(args[4]('north'))      # the uncached path, for an area no row of the page read
+                return interface_section(*args)
+            targets = [patch('read_cache.cached_export_rows', export), patch('trace_read.read_governance', governance),
+                       patch('reference_records.links', links), patch.object(native, 'run', run),
+                       patch.object(endpoint, 'interface_section', interfaces),
+                       patch.object(endpoint, 'environment', lambda root_: {})]
+            if real_member_item is not None:
+                # The real link-fact read, over the native double: one key read, its diagnostics dropped.
+                targets.append(patch.object(endpoint, '_area_member_item', real_member_item))
+            for target in targets:
+                target.start()
+            try:
+                answer, done = self.host_read(view, 'p-kim', RegistrySource(registries))
+            finally:
+                for target in reversed(targets):
+                    target.stop()
+            self.assertIn('south', exported, (view, 'control: south is read'))
+            self.assertIn('native-diagnostic-of-south', done['stderr'], (view, 'control: the spy reaches stderr'))
+            self.assertNotIn('north', exported, (view, 'north exported before its gate'))
+            self.assertNotIn('north', governed, (view, 'north governance read before its gate'))
+            self.assertNotIn('north', catalogued, (view, 'north catalogued before its gate'))
+            self.assertNotIn('native-diagnostic-of-north', done['stderr'], (view, 'a refused area reached stderr'))
+            north_commands = [args for where, args in commands if where == 'north']
+            self.assertTrue(all('export' not in args and args[:1] in (['list'], ['show']) for args in north_commands),
+                            (view, north_commands))
+            if real_member_item is not None:
+                self.assertTrue(north_commands, (view, 'the link fact is read from north\'s member-of key'))
+                self.assertTrue(all('reference-key:program-member-of' in args for args in north_commands
+                                    if args[:1] == ['list']),
+                                (view, north_commands))
+            # The row: north's name and its link fact only (the double's key read finds no member-of row here).
+            row = self.north(answer)
+            self.assertEqual(program_view.area_row('north', row['state']), row, view)
+            self.assertNotIn('Jo overdue wait', json.dumps(answer), view)
+            self.assertEqual([None] if view == 'full' else [], asked, (view, 'interface_rows of a refused area'))
+        self.assertIsNotNone(real_member_item, 'no separate read of a refused area\'s link fact')
+
+    def test_r4_01_a_refused_area_keeps_its_link_fact(self):
+        ops = {OPERATOR: 'p-ops'}
+        for view in ('glance', 'full'):
+            registries = {'prog': {self.ACTOR: 'p-kim', **ops}, 'north': {self.ACTOR: 'p-ivy', **ops}}
+            self.assert_nothing_of_north(self.host_registries(view, 'p-kim', registries), view, 'link fact kept')
+
+    # -- r4-02 (Codex R3-C02): ONE read of the area's registry for its identity and its scope ----------------------
+
+    def test_r4_02_a_registry_changed_after_the_identity_read_gives_no_area_wide_row(self):
+        ops = {OPERATOR: 'p-ops'}
+        for view in ('glance', 'full'):
+            # north binds the listed operator name to kim's principal from its second read on ("operator added"):
+            # kim would be an operator by principal. Identity and scope come from the first read: "own".
+            source = RegistrySource({'prog': {self.ACTOR: 'p-kim', **ops},
+                                     'north': [{self.ACTOR: 'p-kim', **ops}, {self.ACTOR: 'p-kim', OPERATOR: 'p-kim'}],
+                                     'south': {self.ACTOR: 'p-kim', **ops}})
+            self.assert_own(self.host_read(view, 'p-kim', source)[0], view, 'operator added after the first read')
+            self.assertEqual(1, source.reads.get('north'), (view, 'north\'s registry is read once'))
+
+    def test_r4_02_a_registry_unreadable_after_its_one_read_never_falls_back(self):
+        ops = {OPERATOR: 'p-ops'}
+        for view in ('glance', 'full'):
+            # north gives kim to p-ops, an operator's principal: "all" from that read. Every later read of north's
+            # registry fails. r3 read it again for the scope and fell back to the listed name ("own"), then failed
+            # the page; one read gives the scope of the read the identity was checked on, and the page whole.
+            source = RegistrySource({'prog': {self.ACTOR: 'p-ops', **ops},
+                                     'north': [{self.ACTOR: 'p-ops', **ops}, UNREADABLE],
+                                     'south': {self.ACTOR: 'p-ops', **ops}})
+            self.assert_all(self.host_read(view, 'p-ops', source)[0], view, 'unreadable after the one read')
+            self.assertEqual(1, source.reads.get('north'), (view, 'north\'s registry is read once'))
+
+    # -- r4-04 (Codex R3-C03): a damaged area registry hides that area; the page stays -----------------------------
+
+    def test_r4_04_a_damaged_area_registry_hides_that_area_and_not_the_page(self):
+        ops = {OPERATOR: 'p-ops'}
+        for view in ('glance', 'full'):
+            for key in ('p-kim', 'p-ops', None):
+                who = 'key %s' % key if key else 'host route'
+                source = RegistrySource({'prog': {self.ACTOR: key or 'p-kim', **ops}, 'north': UNREADABLE,
+                                         'south': {self.ACTOR: key or 'p-kim', **ops}})
+                answer = self.host_read(view, key, source)[0]
+                self.assert_nothing_of_north(answer, view, 'damaged registry, ' + who)
+                south = next(row for row in answer['areas']['items'] if row['area'] == 'south')
+                self.assertTrue(south.get('visible'), (view, who, 'the rest of the page'))
 
 
 class PortableScopeTests(unittest.TestCase):
@@ -1172,3 +1328,21 @@ print(json.dumps([f(None, 'north', 'linked', 'program', False),
             self.assertEqual('sentinel', fixture.endpoint.lanes_scope_for('kim', ['ops'], 'p-kim', {'kim': 'p-kim'},
                                                                            key_projects=['north']))
         self.assertEqual([(('kim', ['ops'], 'p-kim', {'kim': 'p-kim'}), {'key_projects': ['north']})], asked)
+
+    def test_r4_02_the_scope_rule_compares_the_snapshot_owner_with_the_key_principal(self):
+        # The program read asks the one rule over the area's registry SNAPSHOT (a map, never a loader), and the rule
+        # itself checks that the snapshot gives the actor to the key's principal: no scope at all otherwise.
+        import review_workflow
+        rule = review_workflow.lanes_scope_for
+        if 'bound_owner' not in inspect.signature(rule).parameters:
+            raise AssertionError('the scope rule has no bound-owner check')
+        self.assertEqual('all', rule('kim', ['ops'], 'p-ops', {'kim': 'p-ops', 'ops': 'p-ops'}, bound_owner=True))
+        self.assertEqual('own', rule('kim', ['ops'], 'p-kim', {'kim': 'p-kim', 'ops': 'p-ops'}, bound_owner=True))
+        for owners in ({'kim': 'p-ops', 'ops': 'p-ops'}, {'ops': 'p-kim'}, None,
+                       lambda: {'kim': 'p-kim', 'ops': 'p-kim'}):
+            with self.assertRaises(ValueError, msg=repr(owners)):
+                rule('kim', ['ops'], 'p-kim', owners, bound_owner=True)
+        # The area's scope is asked that way.
+        with self.assertRaises(ValueError):
+            program_view.lanes_scope_for_area(None, 'north', 'linked', 'kim', False, key_principal='p-kim',
+                                              operators=['ops'], owners={'kim': 'p-ops', 'ops': 'p-ops'})
