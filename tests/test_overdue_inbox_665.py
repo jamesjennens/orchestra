@@ -146,6 +146,12 @@ if __name__ == '__main__':
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX inbox protections')
 class InboxSafetyR2(unittest.TestCase):
+    def test_crossings_require_a_supplied_observation_clock(self):
+        mod = implementation(self)
+        row = {'task': 'p-1', 'source': 's', 'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
+        with self.assertRaisesRegex(ValueError, 'observation time'):
+            mod.crossings({}, 'p', 'a', [row], 45, complete=True)
+
     def test_fifo_paths_are_refused_without_blocking(self):
         import subprocess
         import sys
