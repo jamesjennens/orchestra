@@ -189,7 +189,9 @@ def lanes_scope_for_area(given, area, link, program_actor, by_service, key_princ
     """``(scope, actor)`` an area's lanes are read with. A caller other than the web service reads at the scope the
     host's ordinary Lanes and Waiting reads give it in that area (``endpoint.lanes_scope_for``: the host route and a
     key bound to an operator read ``all``; a project-only key and any other bound key read ``own``; ``owners`` is
-    the AREA's actor -> principal map, or a callable returning it). The web service always names the scope of each
+    the AREA's actor -> principal map: r4 (rc-6505A-r3, r4-02), the snapshot the area's identity was checked on, and
+    the rule refuses (ValueError) one that does not give the actor to a bound key's principal, or any loader). The
+    web service always names the scope of each
     area it asks for; an area it did not name is read as the program's own lane only, never wider. ``own`` becomes
     ``all`` for a program coordinator only when the link is ``linked`` (live, owner-accepted on both sides): the
     owner accepting the link is the consent."""
@@ -197,8 +199,8 @@ def lanes_scope_for_area(given, area, link, program_actor, by_service, key_princ
         # kittrial-5bb.650.5 r2 (review A-01): never 'all' for every host caller; the ordinary endpoint rule. r3
         # (r3-04): from review_workflow, never from endpoint, which imports fcntl; this path runs in-process too.
         from review_workflow import lanes_scope_for
-        return lanes_scope_for(program_actor, operators, key_principal, owners, key_projects=key_projects), \
-            program_actor
+        return lanes_scope_for(program_actor, operators, key_principal, owners, key_projects=key_projects,
+                               bound_owner=True), program_actor
     if given is None or area not in given:
         return 'own', program_actor
     scope, elevated, actor = given[area]

@@ -1000,7 +1000,7 @@ def listed_operator_actor(actor, operators=None, owners=None):
     return any(mapping.get(name) == principal for name in authority)
 
 
-def lanes_scope_for(actor, operators, key_principal, owners=None, key_projects=None):
+def lanes_scope_for(actor, operators, key_principal, owners=None, key_projects=None, bound_owner=False):
     """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
 
     The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
@@ -1021,9 +1021,19 @@ def lanes_scope_for(actor, operators, key_principal, owners=None, key_projects=N
     ``fcntl``), so the portable in-process program read can ask it on a platform with no
     ``fcntl`` (kittrial-5bb.650.5 r3, rc-6505A-r2 item r3-04); ``endpoint.lanes_scope_for``
     is this same function.
+
+    ``bound_owner`` (kittrial-5bb.650.5 r4, rc-6505A-r3 item r4-02): the program read asks for a
+    bound key over ONE snapshot of the area's registry, the read its identity was checked on.
+    Then ``owners`` must be that map itself (never a loader, which would be a second, later
+    read) and it must give ``actor`` to ``key_principal``; otherwise there is no scope at all
+    (ValueError), never ``own`` under a name the snapshot does not give to this key.
     """
     if key_principal is None:
         return 'own' if key_projects is not None else 'all'
+    if bound_owner:
+        if not isinstance(owners, dict) or owners.get(actor) != key_principal:
+            raise ValueError('The area registry snapshot does not give this actor to the key\'s principal')
+        return 'all' if listed_operator_actor(actor, operators, owners) else 'own'
     try:
         allowed = listed_operator_actor(actor, operators, owners)
     except (ValueError, OSError):
