@@ -835,6 +835,15 @@ class TakeOver(TwoMachines):
         self.assertFalse(any('--restore-http-state' in line for line in tried), tried)
         self.assert_left_as_spare()
 
+    def test_the_fresh_runtime_is_started_once_before_the_first_restore(self):
+        # A freshly prepared office runtime refuses restore-new until its service has run once
+        # (admin.py temporary_office_dolt: "Start the office service once, stop it").
+        self.take_over_works()
+        calls = self.rig.calls()
+        first_restore = next(i for i, line in enumerate(calls) if ' restore-new ' in line and '--help' not in line)
+        warm = [i for i, line in enumerate(calls) if line.startswith('office_service run ') and 'runtime.next' in line]
+        self.assertTrue(warm and warm[0] < first_restore, calls)
+
     def test_a_failed_start_leaves_the_spare_as_spare_and_stopped(self):
         (self.rig.fake / 'start-fail').write_text('')
         result = self.s.run('take-over')
@@ -998,6 +1007,14 @@ class Drill(TwoMachines):
         status = self.s.run('status').stdout.decode().splitlines()
         self.assertEqual(status[1], line)
         self.assertFalse(self.s.is_running())
+
+    def test_the_scratch_runtime_is_started_once_before_the_first_restore(self):
+        self.rig.same_name(True)
+        self.assertEqual(self.s.run('drill').returncode, 0)
+        calls = self.rig.calls()
+        first_restore = next(i for i, line in enumerate(calls) if ' restore-new ' in line and '--help' not in line)
+        warm = [i for i, line in enumerate(calls) if line.startswith('office_service run ') and 'drill-scratch' in line]
+        self.assertTrue(warm and warm[0] < first_restore, calls)
 
     def test_the_drill_works_on_a_kit_without_same_name(self):
         self.rig.same_name(False)
