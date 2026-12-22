@@ -84,7 +84,11 @@ MUTANTS = {
                                    'if [ -e "$RT" ]; then rm -rf "$RT"; fi')]),
     'takeover-http-state-missing': ('slice 3: the web state is not restored with the last project',
                                     [('--same-name --restore-http-state --credentials "$CRED"', '--same-name')]),
+    'takeover-no-warm-up': ('slice 3: take-over restores into a runtime that never started',
+                            [('  warm_up "$NEXT" "$PORT" "$BASE/runtime.next.json" "$LOGS/take-over-warm-up" ||', '  true ||')]),
     # slices 5-6 (the timer; the weekly drill)
+    'drill-no-warm-up': ('slice 6: the drill restores into a scratch runtime that never started',
+                         [('  warm_up "$RUN" "$DRILL_PORT" "$SCR/drill.json" "$SCR/logs" ||', '  true ||')]),
     'timer-as-root': ('slice 5: the timer is set up as root',
                       [('  [ "$(id -u)" = 0 ] && die "never as root', '  false && die "never as root')]),
     'timer-no-1930': ('slice 5: the 19:30 ship is missing',
