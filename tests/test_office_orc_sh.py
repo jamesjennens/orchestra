@@ -757,14 +757,11 @@ class TakeOver(TwoMachines):
         return result, restores
 
     def test_take_over_end_to_end_on_this_kit(self):
-        """The fake kit answers --same-name exactly as THIS kit's admin.py does. xfail reason: kittrial-9oyn
-        (an expected failure until restore-new --same-name is in this kit; the refusal itself is checked by
-        test_a_kit_without_same_name_is_refused_before_anything)."""
+        """The fake kit answers --same-name exactly as THIS kit's admin.py does. This kit has it since the merge of
+        kittrial-9oyn, so this is a plain test (it was an expected failure before that merge)."""
+        self.assertTrue(KIT_HAS_SAME_NAME, "this kit's admin.py has no restore-new --same-name (kittrial-9oyn)")
         self.rig.same_name(KIT_HAS_SAME_NAME)
         self.take_over_works()
-
-    if not KIT_HAS_SAME_NAME:
-        test_take_over_end_to_end_on_this_kit = unittest.expectedFailure(test_take_over_end_to_end_on_this_kit)
 
     def test_take_over_with_the_primary_answering_stopped(self):
         _, restores = self.take_over_works()
