@@ -386,3 +386,97 @@ class EndpointRefusalTests(unittest.TestCase):
                 fixture.endpoint.program_answer(Path('/nonexistent-root'), Path('/nonexistent-root/projects/pp'),
                                                 'pp', args, 'op', key_projects=frozenset({'pp'}), by_service=False)
             self.assertEqual(trace_read.READABLE_REFUSED, str(refused.exception))
+
+
+# -- slice S2 over HTTP: recent releases (ruling B4, Q10) and decisions not adopted, on both backends ---------------
+from test_lifecycle_liveness_model import Scenario  # noqa: E402
+from test_lifecycle_release import ACTOR as RELEASE_ISSUER  # noqa: E402
+
+
+class GlanceReleaseTests:
+    """north also holds two releases to production, written by the kit's release code on 2026-10-01 (so outside
+    the default window of 14 days and inside a window of 365)."""
+
+    def setUp(self):
+        super().setUp()
+        released = Scenario()
+        released.run('R1')
+        released.run('R2')
+        self.area_rows['north'].rows.extend(copy.deepcopy(released.store.rows))
+
+    def get(self, query, who='vera'):
+        return self.request('GET', '/v1/projects/prog/program' + query, token=self.tokens[who])
+
+    def block(self, who, area='north', query=''):
+        row = self.rows(who, query)[area]
+        self.assertIn('glance', row, (who, area))
+        for key in ('releases', 'decisions'):
+            self.assertIn(key, row['glance'], (who, area))
+        return row['glance']
+
+    def test_releases_days_is_an_argument_of_the_glance_view_from_1_to_365(self):
+        self.assertEqual(200, self.get('?view=glance&releases_days=30').status)
+        self.assertEqual(200, self.get('?view=glance&releases_days=365').status)
+        for query in ('?releases_days=30', '?view=full&releases_days=30', '?view=glance&releases_days=0',
+                      '?view=glance&releases_days=366', '?view=glance&releases_days=x',
+                      '?view=glance&releases_days=-1', '?view=glance&releases_days=1000'):
+            answer = self.get(query)
+            self.assertIn(answer.status, (400, 422), (query, answer.data))
+
+    def test_the_window_is_14_days_unless_releases_days_says_otherwise(self):
+        default = self.block('vera')['releases']
+        self.assertEqual((14, 0, 2, [], 'ok'), (default['window_days'], default['total'], default['older'],
+                                                default['items'], default['state']))
+        wide = self.block('vera', query='&releases_days=365')['releases']
+        self.assertEqual((365, 2, 0), (wide['window_days'], wide['total'], wide['older']))
+        self.assertEqual([('R2', 'production'), ('R1', 'production')],
+                         [(r['release_id'], r['environment']) for r in wide['items']])
+
+    def test_q10_every_reader_of_the_area_reads_its_release_rows_without_evidence_or_issuer(self):
+        seen = {}
+        for who in ('vera', 'nora', 'cleo', 'ivy'):          # ivy contributes to north: scope own, releases whole
+            releases = self.block(who, query='&releases_days=365')['releases']
+            seen[who] = releases
+            for row in releases['items']:
+                self.assertEqual({'release_id', 'environment', 'recorded_at', 'tasks', 'live_tasks', 'liveness'},
+                                 set(row))
+            self.assertNotIn(RELEASE_ISSUER, json.dumps(releases))
+        self.assertEqual(1, len({json.dumps(found, sort_keys=True) for found in seen.values()}))
+
+    def test_an_area_with_no_release_reads_no_releases_recorded(self):
+        self.area_rows['north'].rows[:] = [row for row in self.area_rows['north'].rows
+                                           if not any(label.startswith('deployed:') for label in row.get('labels') or [])]
+        releases = self.block('vera')['releases']
+        self.assertEqual(('none', 'no releases recorded', 0, []),
+                         (releases['state'], releases['note'], releases['total'], releases['items']))
+
+    def test_decisions_not_adopted_is_a_count_and_zero_with_no_decision(self):
+        self.assertEqual({'not_adopted': 0}, self.block('vera')['decisions'])
+
+    def test_a_hidden_area_shows_no_releases(self):
+        released = Scenario()
+        released.run('R1')
+        self.area_rows['south'].rows.extend(released.store.rows)
+        rows = self.rows('vera', '&releases_days=365')
+        self.assertNotIn('glance', rows['south'])
+        self.assertEqual(1, json.dumps(self.glance('vera', '&releases_days=365')).count('"R1"'))
+
+
+class InProcessGlanceReleaseTests(GlanceReleaseTests, GlanceCase):
+    mode = 'in-process'
+
+
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class EndpointGlanceReleaseTests(GlanceReleaseTests, GlanceCase):
+    mode = 'endpoint'
+
+
+class EndpointReleaseArgumentTests(unittest.TestCase):
+
+    @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+    def test_the_endpoint_takes_releases_days_only_with_the_glance_view(self):
+        for args in (['--releases-days', '30'], ['--view', 'full', '--releases-days', '30'],
+                     ['--view', 'glance', '--releases-days', '0'], ['--view', 'glance', '--releases-days', '366']):
+            with self.assertRaises(ValueError, msg=args):
+                fixture.endpoint.program_answer(Path('/nonexistent-root'), Path('/nonexistent-root/projects/pp'),
+                                                'pp', args, 'op', key_projects=frozenset({'pp'}), by_service=False)
