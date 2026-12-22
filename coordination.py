@@ -499,14 +499,17 @@ def merge_task_row(rows, task):
     try:
         return task_row(rows,task)
     except ValueError as error:
+        # kittrial-jszp r2 (J-02): the caller's value is echoed bounded, as coordination.py's
+        # caller-supplied-names rule requires; a long or non-string id must not come back whole.
+        shown='%.96r'%(task,)
         if 'is malformed' in str(error):
             # kittrial-5bb.297 review item 4c: a chain this row carries cannot be read.
             raise CoordinatorRuleRefusal('merge-acquire refused for %s: %s. The merge slot is '
                                          'not taken until an operator repairs the row.'
-                                         %(task,str(error)[:200])) from error
+                                         %(shown,str(error)[:200])) from error
         raise CoordinatorRuleRefusal('merge-acquire refused for %s: %s. The task id must be exact: it must '
                                      'name exactly one native task row, so the merge slot is not taken.'
-                                     %(task,str(error)[:200])) from error
+                                     %(shown,str(error)[:200])) from error
 
 
 def require_unheld_merge_task(issue, task, operators=None, project=None):
@@ -629,6 +632,7 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
         raise ValueError('Invalid merge request fields for %s: %s. merge-acquire takes operation, task and target; '
                          'merge-create, merge-check and merge-release take only operation. The holder is always '
                          'the request actor.'%(op,'; '.join(details)))
+    export_rows=None  # the export, when the approval block has already read it (kittrial-jszp r2)
     if op=='merge-acquire' and (coordinator_writes or independent_approval):
         # Slice 7 (kittrial-5bb.197): taking the merge slot is a listed actor of the
         # project's, when the installation turned the rule on. Judged before the slot
@@ -649,7 +653,7 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
             # reader uses; a task without exactly one exact row is refused (kittrial-jszp).
             from lifecycle import read_event_rows
             from review_workflow import require_independent_approval
-            rows=read_event_rows(run)
+            rows=export_rows=read_event_rows(run)
             issue=merge_task_row(rows,p['task'])
             require_independent_approval(issue,'merge-acquire',p['task'],
                                          operators=operators,owners=owners,journal=project)
@@ -662,7 +666,9 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
         # (attest/hold/release-hold), never whether a stored hold is honoured. With nothing
         # stored the export yields no hold and the operation behaves exactly as on main.
         from lifecycle import read_event_rows
-        rows=read_event_rows(run)
+        # kittrial-jszp r2 (J-04): one export read per acquire. The approval block above has
+        # already read it when independent_approval is on, so the two blocks judge one snapshot.
+        rows=export_rows if export_rows is not None else read_event_rows(run)
         # kittrial-5bb.297 review item 4c refused a malformed row here. kittrial-jszp: a
         # missing or duplicated row is refused too; it used to give issue=None, and the bd
         # read below resolves a substring of an id, so no hold was checked.
