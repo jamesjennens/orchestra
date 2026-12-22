@@ -1,0 +1,111 @@
+"""Mutant runner for restore-new --same-name (kittrial-9oyn).
+
+Copies this checkout once (without .git) into a new folder, then for each mutant writes one exact text
+change into that copy's admin.py, runs tests/test_restore_same_name.py there, expects it to FAIL, and
+puts admin.py back. A mutant whose text is not found exactly once is reported NOT APPLIED. Exit 0 only
+when the unmutated copy passes and every mutant is killed.
+
+    python3 tests/restore_same_name_mutants.py WORK_DIR [NAME ...]      (WORK_DIR must not exist)
+"""
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parents[1]
+MODULE = 'tests.test_restore_same_name'
+
+# name: (property, [(old, new), ...]) in admin.py
+MUTANTS = {
+    'r1-removed': ('R1: --same-name accepted with two different names',
+                   [("if args.same_name and args.project!=args.destination:", "if False:")]),
+    'r9-removed': ('R9: --same-name combined with --without-coordination',
+                   [("if args.same_name and args.without_coordination:", "if False:")]),
+    'r3-removed': ('R3: a live project or creation record of the name is not refused',
+                   [("    if held or project_creation.read_record(root,name) is not None:", "    if False:")]),
+    'r5-removed': ('R5: an archived web project of the name is not refused',
+                   [("                    and project.get('archived') is True:", "                    and False:")]),
+    'r6-removed': ('R6: a database of the name on the server is not refused',
+                   [("    if name in names:", "    if False:")]),
+    'r7-removed': ('R7: --same-name does not hold the office lock or check for a running web service',
+                   [("    same_name=getattr(args,'same_name',False) and not getattr(args,'restore_http_state',False)",
+                     "    same_name=False")]),
+    'first-backup-not-skipped': ('the first backup is not skipped (the source backup is overwritten, the lock taken twice)',
+                                 [("add_project(root,args.destination,requirements_default=False,first_backup=False)",
+                                   "add_project(root,args.destination,requirements_default=False,first_backup=True)")]),
+    'initialize-ignores-flag': ('initialize_project takes the first backup even with first_backup=False',
+                                [("    if first_backup:\n        at('first-backup')", "    if True:\n        at('first-backup')")]),
+    'held-copy-skipped': ('no held copy of the source family',
+                          [("args.held=hold_same_name_source(root,args.project)", "args.held=None")]),
+    'held-copy-open-modes': ('the held copy keeps the modes it was copied with',
+                             [("            os.chmod(str(path),0o700 if path.is_dir() else 0o600)", "            pass")]),
+    'old-warning-for-same-name': ('the old "DO NOT confer" warning is printed for a same-name restore',
+                                  [("    if getattr(args,'same_name',False) and mark_family['entries']:",
+                                    "    if False and mark_family['entries']:")]),
+    'new-notice-for-other-name': ('the "keep their binding" notice is printed for a different name',
+                                  [("    if getattr(args,'same_name',False) and mark_family['entries']:",
+                                    "    if mark_family['entries']:")]),
+    'mismatched-mark-kept': ('a mark that does not match its restored native event is kept',
+                             [("        if record['project']==destination and marks.matches(entry,destination,native.get(record['event_id'])):",
+                               "        if True:")]),
+    'foreign-mark-kept': ('a mark bound to another project is kept',
+                          [("        if record['project']==destination and marks.matches(entry,destination,native.get(record['event_id'])):",
+                            "        if marks.matches(entry,record['project'],native.get(record['event_id'])):")]),
+    'damaged-family-accepted': ('a damaged mark family no longer refuses under --same-name',
+                                [("    marks.validate_backup(files)\n    members=", "    members=")]),
+    'dropped-not-named': ('dropped marks are not named',
+                          [("    if getattr(args,'same_name',False) and dropped_marks:", "    if False:")]),
+}
+
+
+def run(copy):
+    done = subprocess.run([sys.executable, '-m', 'unittest', MODULE], cwd=str(copy), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+    failed = [line.split()[1] for line in done.stdout.decode(errors='replace').splitlines()
+              if line.startswith(('FAIL: ', 'ERROR: '))]
+    return done.returncode, failed
+
+
+def main(argv):
+    if not argv:
+        sys.exit(__doc__)
+    work = Path(argv[0]).resolve()
+    if work.exists():
+        sys.exit('%s exists: give a new folder' % work)
+    copy = work / 'kit'
+    shutil.copytree(str(KIT), str(copy), ignore=shutil.ignore_patterns('.git', '__pycache__'))
+    admin = copy / 'admin.py'
+    original = admin.read_text()
+    status = 0
+    code, failed = run(copy)
+    print('baseline (unmutated admin.py): %s %s' % ('PASS' if code == 0 else 'FAIL', ' '.join(failed)))
+    if code:
+        status = 1
+    for name in argv[1:] or MUTANTS:
+        prop, changes = MUTANTS[name]
+        missing = [old for old, _ in changes if original.count(old) != 1]
+        if missing:
+            print('%-28s NOT APPLIED (text not found exactly once: %r)  %s' % (name, missing[0][:60], prop))
+            status = 1
+            continue
+        text = original
+        for old, new in changes:
+            text = text.replace(old, new)
+        admin.write_text(text)
+        try:
+            code, failed = run(copy)
+        finally:
+            admin.write_text(original)
+        killed = code != 0
+        print('%-28s %s  %s' % (name, 'KILLED (tests FAIL)' if killed else 'SURVIVED (tests pass)', prop))
+        if failed:
+            print('    failed: %s' % ', '.join(failed))
+        if not killed:
+            status = 1
+    shutil.rmtree(str(copy))
+    return status
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

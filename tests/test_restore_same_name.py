@@ -87,15 +87,17 @@ class SameNameBase(unittest.TestCase):
 class Refusals(SameNameBase):
     """R1-R9: each refusal changes nothing, and add-project is never reached."""
 
+    def projects_now(self):
+        return sorted(str(p.relative_to(self.root)) for p in (self.root / 'projects').rglob('*'))
+
     def assert_refused(self, pattern, *extra, source=NAME, destination=NAME):
-        before = self.family_bytes()
+        before, projects = self.family_bytes(), self.projects_now()
         with self.assertRaisesRegex((ValueError, SystemExit), pattern):
             self.run_restore(*extra, source=source, destination=destination)
         self.created.assert_not_called()
         self.assertEqual(self.family_bytes(), before)
         self.assertFalse((self.root / 'restore-held').exists())
-        self.assertFalse((self.root / 'projects' / destination).exists() and
-                         any((self.root / 'projects' / destination).iterdir()))
+        self.assertEqual(self.projects_now(), projects)
 
     def test_r1_same_name_with_two_different_names(self):
         self.assert_refused(r'^--same-name restores a backup into the project of the same name: give the name twice '
