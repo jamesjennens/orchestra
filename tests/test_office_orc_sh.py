@@ -24,7 +24,8 @@ KIT = Path(__file__).resolve().parents[1]
 INSTALL_DIR = KIT / 'office-install'
 ORC = Path(os.environ.get('ORC_SH_UNDER_TEST') or INSTALL_DIR / 'orc.sh')
 README = INSTALL_DIR / 'README.md'
-SH = shutil.which('sh')
+# The shell orc.sh runs under: sh (dash on Debian-family hosts), or e.g. bash, as RHEL's sh is (ORC_SH_SHELL).
+SH = os.environ.get('ORC_SH_SHELL') or shutil.which('sh')
 STAMP_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z$')
 
 FAKE_ADMIN = r'''
