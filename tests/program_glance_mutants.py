@@ -23,6 +23,7 @@ import tempfile
 PV = 'program_view.py'
 EP = 'endpoint.py'
 HS = 'http_service.py'
+RW = 'review_workflow.py'
 PURE = 'test_program_glance.'
 IN = 'test_program_glance_http.InProcessGlanceTests.'
 EN = 'test_program_glance_http.EndpointGlanceTests.'
@@ -46,14 +47,8 @@ def both(name):
 MUTANTS = {
     # PLAN-6505 section 9.2, the authorization mutants of slice S1
     'G1-readable-set-ignored': (
-        EP, "        if loaded is None or (readable is not None and area not in readable):\n"
-            "            areas.append(program_view.area_row(area,link))\n            continue\n"
-            "        area_path,area_rows,area_governance=loaded\n        import lanes\n        from sessions import read_registry\n"
-            "        if view=='glance':",
-        "        if loaded is None or (view!='glance' and readable is not None and area not in readable):\n"
-        "            areas.append(program_view.area_row(area,link))\n            continue\n"
-        "        area_path,area_rows,area_governance=loaded\n        import lanes\n        from sessions import read_registry\n"
-        "        if view=='glance':",
+        EP, "        if area_path is not None and readable is not None and area not in readable:\n",
+        "        if area_path is not None and view!='glance' and readable is not None and area not in readable:\n",
         (EN + 'test_a2_the_backend_itself_builds_no_block_outside_the_readable_set',)),
     'G2-program-gate-dropped': (
         HS, "        try:\n            self._project(ctx, CAP_READ)\n        except HttpError as error:\n"
@@ -237,8 +232,8 @@ MUTANTS = {
     # unit A r2 (review rc-6505A): one mutant per item
     'A01-host-scope-all': (
         PV, "        from review_workflow import lanes_scope_for\n"
-            "        return lanes_scope_for(program_actor, operators, key_principal, owners, key_projects=key_projects), \\\n"
-            "            program_actor",
+            "        return lanes_scope_for(program_actor, operators, key_principal, owners, key_projects=key_projects,\n"
+            "                               bound_owner=True), program_actor",
         "        return 'all', program_actor",
         ('test_program_glance_http.HostScopeTests.test_a01_a_project_only_key_reads_its_own_lane_in_both_views',
          'test_program_glance_http.HostScopeTests.test_a01_a_key_bound_to_a_non_operator_reads_its_own_lane_in_both_views')),
@@ -287,19 +282,20 @@ MUTANTS = {
         "and isinstance(entry.get('record'), dict)\n                and not entry.get('acceptance_inert')]",
         (PURE + 'ExpectedAreaTests.test_the_live_accepted_revision_counts_under_a_newer_draft_or_inert_acceptance',)),
     # unit A r3 (rc-6505A-r2): one mutant per item, and agy's R4 mutants that fit the new checks
+    # r4: the identity is checked twice over the one snapshot (the gate before the area's records, and the scope
+    # rule's own comparison), so "unchecked" turns both off; R4-01b turns off the gate alone.
     'R3-01-area-identity-unchecked': (
-        EP, "        if loaded is not None and _area_identity_refused(loaded[0],actor,key_principal):\n",
-        "        if False:\n",
+        [(EP, "    if key_principal is not None and (not isinstance(actor,str) or owners.get(actor)!=key_principal):\n",
+          "    if False:\n"),
+         (RW, "        if not isinstance(owners, dict) or owners.get(actor) != key_principal:\n",
+          "        if not isinstance(owners, dict):\n")],
+        None, None,
         (HOST + 'test_r3_01_an_actor_another_principal_owns_in_the_area_reads_nothing_of_it',
          HOST + 'test_r3_01_an_actor_with_no_binding_in_the_area_reads_nothing_of_it')),
     'AM-A01-program-owners-for-the-area': (
-        [(EP, "    scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
-             "                                                        key_projects,operators,_area_owners(area_path))",
-         "    scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
-         "                                                        key_projects,operators,_area_owners(program_path))"),
-        (EP, "                                                            key_projects,operators,_area_owners(area_path))",
-         "                                                            key_projects,operators,_area_owners(path))")],
-        None, None,
+        EP, "                                                                key_projects,operators,owners)\n",
+        "                                                                key_projects,operators,"
+        "__import__('sessions').owners(path))\n",
         (HOST + 'test_r3_01_an_actor_with_no_binding_in_the_area_reads_nothing_of_it',)),
     'R3-02-recheck-not-fresh': (
         HS, "                                                  fresh=bases.get(row['area']) == 'operator',\n",
@@ -343,6 +339,48 @@ MUTANTS = {
         PV, "        from review_workflow import lanes_scope_for\n",
         "        from endpoint import lanes_scope_for\n",
         ('test_program_glance_http.PortableScopeTests.test_r3_04_the_scope_rule_answers_with_endpoint_and_fcntl_unavailable',)),
+    # unit A r4 (rc-6505A-r3 and its addendum 1): the reverse mutant of each item, and agy's R3-N1/R3-N2 at r4's code
+    'R4-01-gate-after-the-read': (
+        EP, "            held=_area_registry(area_path,actor,key_principal)\n            if held is None:\n",
+        "            area_rows=cached_export_rows(root,area_path,runner(area_path,area),area)\n"
+        "            area_governance=trace_read.read_governance(area_rows,area_path,area)\n"
+        "            held=_area_registry(area_path,actor,key_principal)\n            if held is None:\n",
+        (HOST + 'test_r4_01_a_refused_area_is_not_read_before_its_gate',)),
+    'R4-01b-gate-dropped': (
+        EP, "    if key_principal is not None and (not isinstance(actor,str) or owners.get(actor)!=key_principal):\n",
+        "    if False:\n",
+        (HOST + 'test_r4_01_a_refused_area_is_not_read_before_its_gate',)),
+    'R4-02-second-lazy-loader': (
+        EP, "                                                                key_projects,operators,owners)\n",
+        "                                                                key_projects,operators,"
+        "lambda:__import__('sessions').owners(area_path))\n",
+        (HOST + 'test_r4_02_a_registry_changed_after_the_identity_read_gives_no_area_wide_row',
+         HOST + 'test_r4_02_a_registry_unreadable_after_its_one_read_never_falls_back')),
+    'R4-02b-second-registry-read': (
+        EP, "                                                                key_projects,operators,owners)\n",
+        "                                                                key_projects,operators,"
+        "__import__('sessions').owners(area_path))\n",
+        (HOST + 'test_r4_02_a_registry_changed_after_the_identity_read_gives_no_area_wide_row',
+         HOST + 'test_r4_02_a_registry_unreadable_after_its_one_read_never_falls_back')),
+    'R4-02c-scope-rule-skips-owner-comparison': (
+        RW, "        if not isinstance(owners, dict) or owners.get(actor) != key_principal:\n",
+        "        if not isinstance(owners, dict):\n",
+        ('test_program_glance_http.PortableScopeTests.'
+         'test_r4_02_the_scope_rule_compares_the_snapshot_owner_with_the_key_principal',)),
+    'R4-04-damaged-registry-aborts-the-page': (
+        EP, "        owners=dict(owner_map(registry))\n    except Exception:\n        return None\n",
+        "        owners=dict(owner_map(registry))\n    except KeyboardInterrupt:\n        return None\n",
+        (HOST + 'test_r4_04_a_damaged_area_registry_hides_that_area_and_not_the_page',)),
+    'AM-R4-05-interface-rows-unchecked': (
+        EP, "        snapshot,_=read_area(other,area_path,link_fact=False)\n"
+            "        return None if snapshot is None else snapshot[2]\n",
+        "        with held_coordination_lock(area_path,shared=True):\n"
+        "            return cached_export_rows(root,area_path,runner(area_path,other),other)\n",
+        ('test_program_glance_http.InterfaceGuardTests.test_r4_05_an_interface_naming_a_refused_area_shows_nothing_of_it',)),
+    'AM-R4-06-first-read-scope-swallows-401': (
+        HS, "            scope, basis, _role = self._lanes_scope(principal, area, raise_401=True)\n",
+        "            scope, basis, _role = self._lanes_scope(principal, area)\n",
+        both('test_r4_06_a_401_from_the_first_scope_read_is_the_pages_401')),
 }
 
 
