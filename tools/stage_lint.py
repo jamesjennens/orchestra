@@ -19,6 +19,10 @@ FOLDER is a stage: the files a worker or reviewer gets, a sums file, and the bri
   L5  the chain checks out: git fsck --connectivity-only over every advertised head of every bundle; for kind build,
       review and delta-review, head-bundle advertises head-sha under refs/heads/<branch>, base-sha is an ancestor of
       head-sha, and commits-on-base is the count of base..head.
+  L6  heredoc hazards: in the brief's shell fences (``` or ~~~, bare, sh or bash) and in every *.sh file L1 passed,
+      an unquoted heredoc delimiter whose body holds $, a backtick or $( (triage row 2026-12-17T06:27:02Z). A quoted
+      delimiter ('EOF', "EOF", \EOF, E"OF") is safe; its closing line is the unquoted word. Text after an unquoted #
+      that starts a word is a comment. examples/ is not scanned.
 
 Each bundle is copied into the scratch folder from the descriptor that was hashed, and git is only ever given those
 copies. git runs offline in a scratch bare repository: an allow-list of read-only subcommands, a scrubbed environment
@@ -61,6 +65,7 @@ EXIT_CLEAN, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 BLOCK_BYTES = 1024 * 1024
 SUMS_MAX_BYTES = 1024 * 1024
 BRIEF_MAX_BYTES = 1024 * 1024
+SH_MAX_BYTES = 1024 * 1024
 WALK_MAX_DEPTH = 8
 WALK_MAX_ENTRIES = 10000
 SUMS_NAMES = ('SHA256SUMS', 'SHA256SUMS.stage')
@@ -1058,6 +1063,147 @@ def check_bundles(stage, git, fields):
     check_chain(stage, git, fields)
 
 
+SHELL_INFOS = ('', 'sh', 'bash')
+#: A heredoc word ends at a blank or a shell metacharacter, and # starts a comment only at the start of a word.
+WORD_END = ' \t;|&<>()'
+
+
+def is_examples(rel):
+    return rel == EXAMPLES or rel.startswith(EXAMPLES + '/')
+
+
+def _read_word(line, j):
+    """The heredoc delimiter word that starts at ``j``: (unquoted word, the word as written, quoted?, end)."""
+    out = []
+    quoted = False
+    start, n = j, len(line)
+    while j < n:
+        ch = line[j]
+        if ch in WORD_END:
+            break
+        if ch == '\\':
+            quoted = True
+            out.append(line[j + 1:j + 2])
+            j += 2
+            continue
+        if ch in '\'"':
+            quoted = True
+            close = line.find(ch, j + 1)
+            if close < 0:
+                out.append(line[j + 1:])
+                j = n
+                break
+            out.append(line[j + 1:close])
+            j = close + 1
+            continue
+        out.append(ch)
+        j += 1
+    return ''.join(out), line[start:j], quoted, j
+
+
+def heredocs_opened(line):
+    """The heredocs one line of shell opens, outside quotes and comments: [(word, written, quoted, strip_tabs)].
+    <<< (a here-string) is none, and a word that starts with a digit is none (arithmetic such as $((1 << 2)))."""
+    found = []
+    quote = None
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch == '\\':
+            i += 2
+            continue
+        if ch in '\'"':
+            quote = ch
+            i += 1
+            continue
+        if ch == '#' and (i == 0 or line[i - 1] in WORD_END):
+            break
+        if line.startswith('<<<', i):
+            i += 3
+            continue
+        if line.startswith('<<', i):
+            if line.startswith('<<-', i):
+                strip_tabs, j = True, i + 3
+            else:
+                strip_tabs, j = False, i + 2
+            while j < n and line[j] in ' \t':
+                j += 1
+            word, written, quoted, i = _read_word(line, j)
+            if word and not written[0].isdigit():
+                found.append((word, written, quoted, strip_tabs))
+            continue
+        i += 1
+    return found
+
+
+def heredoc_hazards(lines):
+    """[(line number, word)] of each unquoted heredoc whose body holds $ or a backtick. ``lines`` is
+    [(number, text)]; a body runs to the first line equal to the unquoted word (leading tabs removed for <<-), or
+    to the end of the lines. Several heredocs on one line take their bodies in order."""
+    hazards = []
+    index = 0
+    while index < len(lines):
+        number, line = lines[index]
+        index += 1
+        for word, written, quoted, strip_tabs in heredocs_opened(line):
+            body = []
+            while index < len(lines):
+                text = lines[index][1]
+                index += 1
+                candidate = text.lstrip('\t') if strip_tabs else text
+                if candidate == word:
+                    break
+                body.append(text)
+            if not quoted and any('$' in text or '`' in text for text in body):
+                hazards.append((number, word))
+    return hazards
+
+
+def _hazard(stage, rel, number, word):
+    stage.report.find('L6', rel, "unquoted heredoc delimiter %s (line %d): its body holds $, a backtick or $(; "
+                                 "quote it (<<'%s') and pass values in another way" % (shown(word), number, shown(word)))
+
+
+def check_heredocs(stage):
+    """L6 over the brief's shell fences and every *.sh file L1 passed; examples/ is not scanned."""
+    if stage.brief_text is not None and not is_examples(stage.brief_rel):
+        for block in fences(stage.brief_text)[0]:
+            if block['info'].lower() in SHELL_INFOS:
+                for number, word in heredoc_hazards(block['body']):
+                    _hazard(stage, stage.brief_rel, number, word)
+    for rel in sorted(stage.checked):
+        if not rel.endswith('.sh') or is_examples(rel):
+            continue
+        try:
+            handle, _ = open_listed(stage.root_fd, rel, stage.walk)
+        except Refused as refused:
+            stage.report.find('L6', rel, str(refused))
+            continue
+        try:
+            data = read_small(handle, SH_MAX_BYTES)
+        finally:
+            os.close(handle)
+        if data is None:
+            stage.report.find('L6', rel, 'longer than %d bytes: not scanned' % SH_MAX_BYTES)
+            continue
+        lines = list(enumerate(data.decode('utf-8', 'replace').split('\n'), 1))
+        for number, word in heredoc_hazards(lines):
+            _hazard(stage, rel, number, word)
+
+
 def _clear_and_retry(function, path, _info):
     try:
         os.chmod(path, stat.S_IRWXU)
@@ -1091,6 +1237,7 @@ def lint(folder, brief=None):
             choose_brief(stage, brief)
             fields = check_brief(stage) if stage.brief_text is not None else None
             check_bundles(stage, git, fields)
+            check_heredocs(stage)
             return report
         finally:
             shutil.rmtree(scratch, onerror=_clear_and_retry)
