@@ -1,5 +1,6 @@
 #!/bin/sh
-# Orchestra office set-up helper. Lives beside the release file. Deletes nothing, ever.
+# Orchestra office set-up helper. Lives beside the release file. It deletes only its own ship staging
+# folders and, on the spare, the copies beyond the newest 48, each by its exact path, never by a pattern.
 #   sh orc.sh setup      install the release, verify it, prepare the data folder, write the settings
 #   sh orc.sh user NAME  create the FIRST web superuser, once (asks for a password; service must be stopped)
 #   sh orc.sh start      start the service in the background (survives log-out)
@@ -15,6 +16,8 @@
 #   sh orc.sh back       go back to the release before the last upgrade (stop first, start after)
 #   sh orc.sh service on    run it as a systemd user service from now on: starts after a reboot, restarts if it dies
 #   sh orc.sh service off   go back to the plain background start (the unit file is kept, renamed)
+#   sh orc.sh ship       back up every project, check the set is complete, copy it to the spare over ssh
+#   sh orc.sh receive STAMP   (run by ship on the spare) check a copy's checksums, keep the newest 48
 # Settings: edit orc.conf beside this file (created by the first run with the defaults below).
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -39,6 +42,10 @@ OWN_PARTY_RULE=off
 # Web sign-in: minutes without activity before a person is signed out, and the most hours one sign-in lasts.
 SESSION_IDLE_MINUTES=480
 SESSION_HOURS=12
+# Two machines (sh orc.sh ship): the ssh name of the spare machine, and the path of orc.sh on it.
+# Both empty on a machine that does not ship.
+SPARE=
+SPARE_ORC=
 EOF
   echo "Wrote $CONF with the defaults. Read it, change what is wrong, then run the command again."
   exit 0
@@ -261,6 +268,85 @@ service)
     say "SERVICE OFF. The unit is kept as $UNIT.off. Now:  sh orc.sh start  (plain background start)" ;;
   *) die "say  sh orc.sh service on  or  sh orc.sh service off" ;;
   esac ;;
+ship)
+  need_install
+  [ -n "${SPARE:-}" ] || die "no spare named: set SPARE in orc.conf to the ssh name of the spare machine: NOT SHIPPED"
+  [ -n "${SPARE_ORC:-}" ] || die "set SPARE_ORC in orc.conf to the path of orc.sh on the spare: NOT SHIPPED"
+  case "$SPARE_ORC" in *\'*) die "SPARE_ORC in orc.conf must not hold a quote: NOT SHIPPED" ;; esac
+  running || die "the service is not running here, so there is nothing to back up: NOT SHIPPED"
+  "$PY" "$KIT/admin.py" --root "$RT" backup --all > "$LOGS/ship-backup.out" 2>&1; brc=$?
+  "$PY" "$KIT/admin.py" --root "$RT" backup-status --require-complete > "$LOGS/ship-status.out" 2> "$LOGS/ship-status.err"; src=$?
+  if [ $brc -ne 0 ] || [ $src -ne 0 ]; then
+    names=$("$PY" -c 'import json,sys
+r=json.load(open(sys.argv[1]))
+print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")!="complete"))' "$LOGS/ship-status.out" 2>/dev/null)
+    tail -3 "$LOGS/ship-status.err" >&2
+    die "the backup set is not complete (not complete: ${names:-see $LOGS/ship-backup.out}): NOT SHIPPED"
+  fi
+  STAMP=$(date -u +%Y%m%dT%H%M%SZ); OUT=$BASE/ship/$STAMP
+  mkdir -p "$BASE/ship" || die "cannot create $BASE/ship: NOT SHIPPED"
+  [ -e "$OUT" ] && die "$OUT already exists (two ships in one second?): NOT SHIPPED"
+  if ! "$PY" "$KIT/admin.py" --root "$RT" backup-copy "$OUT" > "$LOGS/ship-copy.out" 2>&1; then
+    grep '^backup-copy skipped' "$LOGS/ship-copy.out" >&2
+    rm -rf "$OUT"
+    die "backup-copy did not copy every project (see the lines above and $LOGS/ship-copy.out): NOT SHIPPED"
+  fi
+  if ! "$PY" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status")!="complete")' "$OUT/backup-copy-run.json" 2>/dev/null; then
+    rm -rf "$OUT"
+    die "the copy run did not record itself complete (see $LOGS/ship-copy.out): NOT SHIPPED"
+  fi
+  if ! (cd "$OUT" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS); then
+    rm -rf "$OUT"
+    die "could not write the checksums: NOT SHIPPED"
+  fi
+  if ! tar -C "$BASE/ship" -cf - "$STAMP" | ssh -o BatchMode=yes -o ConnectTimeout=20 "$SPARE" "sh '$SPARE_ORC' receive $STAMP" > "$LOGS/ship-send.out" 2>&1; then
+    tail -5 "$LOGS/ship-send.out" >&2
+    rm -rf "$OUT"
+    die "the spare did not take copy $STAMP (see the lines above and $LOGS/ship-send.out): NOT SHIPPED"
+  fi
+  rm -rf "$OUT"
+  echo "$STAMP" > "$BASE/ship.last"
+  tail -1 "$LOGS/ship-send.out"
+  say "SHIPPED $STAMP to the spare" ;;
+receive)
+  need_install
+  STAMP=$2
+  case "$STAMP" in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
+    *) die "receive needs a copy name like 20261222T120000Z" ;;
+  esac
+  COPIES=$BASE/copies; PART=$BASE/copies/incoming/$STAMP.partial
+  mkdir -p "$COPIES/incoming" || die "cannot create $COPIES/incoming"
+  [ -e "$COPIES/$STAMP" ] && die "copy $STAMP is already here; it is not replaced"
+  mkdir "$PART" || die "cannot create $PART"
+  refuse() {
+    rm -rf "$PART"
+    die "copy $STAMP REFUSED: $1"
+  }
+  tar -xf - -C "$PART" --no-same-owner || refuse "it did not arrive whole"
+  [ "$(ls -A "$PART")" = "$STAMP" ] || refuse "it holds something other than the folder $STAMP"
+  [ -z "$(find "$PART" ! -type f ! -type d)" ] || refuse "it holds something that is not a file or a folder"
+  D=$PART/$STAMP
+  [ -f "$D/SHA256SUMS" ] || refuse "it has no SHA256SUMS"
+  (cd "$D" && sha256sum -c --quiet --strict SHA256SUMS) > "$PART.check" 2>&1 || { cat "$PART.check" >&2; rm -f "$PART.check"; refuse "the checksums do not match"; }
+  rm -f "$PART.check"
+  listed=$(cut -c67- "$D/SHA256SUMS" | sort)
+  present=$(cd "$D" && find . -type f ! -name SHA256SUMS | sort)
+  [ "$listed" = "$present" ] || refuse "the files present are not the files SHA256SUMS lists"
+  "$PY" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status")!="complete")' "$D/backup-copy-run.json" 2>/dev/null \
+    || refuse "its backup-copy-run.json is missing or does not say complete"
+  count=$(echo "$present" | wc -l)
+  mv "$D" "$COPIES/$STAMP" || refuse "could not move it into $COPIES"
+  rmdir "$PART"
+  echo "$STAMP" > "$COPIES/last.new" && mv "$COPIES/last.new" "$COPIES/last"
+  KEEP=48
+  n=$(ls "$COPIES" | grep -c -E '^[0-9]{8}T[0-9]{6}Z$')
+  if [ "$n" -gt "$KEEP" ]; then
+    for old in $(ls "$COPIES" | grep -E '^[0-9]{8}T[0-9]{6}Z$' | sort | head -n $((n-KEEP))); do
+      rm -rf "$COPIES/$old"
+    done
+  fi
+  say "RECEIVED $STAMP: $count files, checksums verified; keeping the newest $KEEP copies" ;;
 *)
-  sed -n '2,18p' "$0" ;;
+  sed -n '2,21p' "$0" ;;
 esac
