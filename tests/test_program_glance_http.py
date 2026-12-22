@@ -480,3 +480,56 @@ class EndpointReleaseArgumentTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=args):
                 fixture.endpoint.program_answer(Path('/nonexistent-root'), Path('/nonexistent-root/projects/pp'),
                                                 'pp', args, 'op', key_projects=frozenset({'pp'}), by_service=False)
+
+
+# -- slice S3 over HTTP: milestones (ruling B2, option A), on both backends -----------------------------------------
+class GlanceMilestoneTests:
+    """north has a milestone epic with two children; south (which nobody here may read) has a canary milestone."""
+
+    def setUp(self):
+        super().setUp()
+        north, south = self.area_rows['north'], self.area_rows['south']
+        epic = north.task(None, 'North launch milestone', status='open')
+        north.rows[-1].update(issue_type='epic', description='The launch.\nTarget: %s' % north.ahead(24 * 9)[:10])
+        for status in ('open', 'closed'):
+            north.task(None, 'North launch step', status=status)
+            north.rows[-1]['dependencies'] = [{'issue_id': north.rows[-1]['id'], 'depends_on_id': epic,
+                                               'type': 'parent-child'}]
+        south.task(None, 'South milestone canary', status='open')
+        south.rows[-1].update(issue_type='epic', description='Target: %s' % south.ahead(24)[:10])
+        self.epic = epic
+
+    def milestones(self, who):
+        row = self.rows(who)['north']
+        self.assertIn('glance', row, who)
+        self.assertIn('milestones', row['glance'], who)
+        return row['glance']['milestones']
+
+    def test_every_reader_of_the_area_reads_its_milestones(self):
+        for who in ('vera', 'nora', 'cleo', 'ivy'):           # ivy contributes: milestones are task rows (CAP_READ)
+            found = self.milestones(who)
+            self.assertEqual(('ok', 1), (found['state'], found['total']), who)
+            item = found['items'][0]
+            self.assertEqual((self.epic, 'North launch milestone', 'ok', 1, 2, False),
+                             (item['id'], item['title'], item['target_state'], item['children_open'],
+                              item['children_total'], item['overdue']), who)
+
+    def test_no_milestone_of_an_unreadable_area_is_anywhere_in_the_answer(self):
+        for who in ('vera', 'nora', 'cleo', 'ivy', 'carl'):
+            self.assertNotIn('South milestone canary', json.dumps(self.glance(who)), who)
+
+
+class InProcessGlanceMilestoneTests(GlanceMilestoneTests, GlanceCase):
+    mode = 'in-process'
+
+
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class EndpointGlanceMilestoneTests(GlanceMilestoneTests, GlanceCase):
+    mode = 'endpoint'
+
+    def test_both_backends_give_the_same_milestones(self):
+        through_endpoint = self.milestones('nora')
+        self.httpd.RequestHandlerClass.backend = self.inproc
+        in_process = self.milestones('nora')
+        self.httpd.RequestHandlerClass.backend = self.backend
+        self.assertEqual(through_endpoint, in_process)
