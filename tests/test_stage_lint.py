@@ -46,6 +46,13 @@ FIXTURE_ENV = dict(GIT_AUTHOR_NAME='fixture', GIT_AUTHOR_EMAIL='fixture@localhos
 EMPTY_PACK = b'PACK' + struct.pack('>II', 2, 0)
 EMPTY_PACK += hashlib.sha1(EMPTY_PACK).digest()
 REAL_OPEN = os.open
+#: W-01: every lint run opens FOLDER and walks it through POSIX directory descriptors (O_DIRECTORY, O_NOFOLLOW,
+#: O_NONBLOCK and dir_fd). Where they are missing (Windows) the tool refuses with exit 2, so the stage tests skip.
+POSIX_ONLY_NAMES = ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK')
+POSIX_FDS = (all(hasattr(os, name) for name in POSIX_ONLY_NAMES) and os.open in os.supports_dir_fd
+             and os.stat in os.supports_dir_fd)
+NO_POSIX_FDS = ('the lint needs POSIX directory descriptors (os.O_DIRECTORY, os.O_NOFOLLOW, os.O_NONBLOCK and '
+                'dir_fd), and this system lacks them (Windows)')
 
 
 def git(repo, *args, data=None):
@@ -188,6 +195,7 @@ def brief_text(fields, undefined=UNDEFINED, extra='', fence='```'):
     return head + '## The block\n\n' + fence + 'brief-v2\n' + block + fence + '\n' + extra
 
 
+@unittest.skipUnless(POSIX_FDS, NO_POSIX_FDS)
 class StageCase(unittest.TestCase):
     """A clean stage per test: in/ with TASK-k1.md, NOTES.md, sub/data.txt, main.bundle (A-D, feat at D) and
     SHA256SUMS."""
@@ -605,6 +613,41 @@ class BriefChoiceTests(StageCase):
 
 
 
+class PlatformTests(unittest.TestCase):
+    """W-01 (CI run 51114609388): the tool loads where the POSIX-only names are missing (Windows), and there it
+    refuses with exit 2 and says why, before anything is opened."""
+
+    def test_w01_the_tool_loads_without_the_posix_only_names_and_refuses_with_2(self):
+        self.assertTrue(TOOL_PATH.is_file(), 'tools/stage_lint.py missing')
+        saved = {name: getattr(os, name) for name in POSIX_ONLY_NAMES + ('mkfifo',) if hasattr(os, name)}
+        for name in saved:
+            delattr(os, name)
+        try:
+            spec = importlib.util.spec_from_file_location('stage_lint_w01', TOOL_PATH)
+            module = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(module)
+            except Exception as error:                  # noqa: BLE001 - the CI import error is a test failure here
+                self.fail('W-01: the tool does not load without os.%s: %r' % (', os.'.join(sorted(saved)), error))
+            folder = tempfile.mkdtemp(prefix='k749-w01-')
+            self.addCleanup(shutil.rmtree, folder, True)
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = module.main([folder])
+            except Exception as error:                  # noqa: BLE001 - a traceback is a test failure, not an error
+                self.fail('W-01: the lint raised %r without the POSIX-only names' % (error,))
+        finally:
+            for name, value in saved.items():
+                setattr(os, name, value)
+        said = err.getvalue()
+        self.assertEqual(code, 2, 'W-01: without POSIX directory descriptors the lint is a tool error: %r' % said)
+        self.assertEqual(out.getvalue(), '', 'W-01: no report is printed')
+        self.assertIn('nothing was checked', said, 'W-01')
+        for name in POSIX_ONLY_NAMES:
+            self.assertIn(name, said, 'W-01: the refusal names what is missing')
+
+
 class GitSpy:
     """Wraps the tool's one git executor: records every command line, its environment and its timeout, and the digest
     of every bundle file handed to unbundle (read when git is called)."""
@@ -690,6 +733,31 @@ class HeaderTests(StageCase):
         with patch.object(TOOL, 'BUNDLE_MAX_BYTES', 100, create=True):
             found = self.assert_refused('L4', 'main.bundle', 'larger than', msg='P21: the byte cap holds')
         self.assertNotIn('digest does not match', json.dumps(found))
+
+    def test_p21_a_bundle_that_grows_past_the_cap_while_it_is_copied(self):
+        """F3.2: the size passed the cap on fstat; the bundle then grows before it is read, and the running total of
+        the copy is held to the cap: refused by L4 before its digest is compared, and never given to git."""
+        path = self.stage / 'main.bundle'
+        size = path.stat().st_size
+        real = getattr(TOOL, 'open_listed', None)
+        self.assertIsNotNone(real, 'tools/stage_lint.py has no open_listed')
+        state = {'grown': False}
+
+        def growing(root_fd, rel, found):
+            handle, info = real(root_fd, rel, found)
+            if rel == 'main.bundle' and not state['grown']:
+                state['grown'] = True
+                with open(str(path), 'ab') as more:
+                    more.write(b'\0' * 4096)
+            return handle, info
+
+        spy, patcher = spy_git()
+        with patch.object(TOOL, 'BUNDLE_MAX_BYTES', size + 100, create=True), \
+                patch.object(TOOL, 'open_listed', growing, create=True), patcher:
+            found = self.assert_refused('L4', 'main.bundle', 'grew', msg='P21: the byte cap holds while it is copied')
+        self.assertTrue(state['grown'], 'main.bundle was never opened')
+        self.assertNotIn('digest does not match', json.dumps(found), 'P21: refused by the cap, before the digest')
+        self.assertEqual(spy.unbundled, [], 'P21: git was given a bundle over the cap')
 
     def test_p27_each_refused_ref_name_shape(self):
         for ref in ('refs/remotes/origin/feat', 'refs/heads/a..b', 'refs/heads/.hidden', 'refs/heads/x.lock',
@@ -938,7 +1006,8 @@ class OfflineTests(StageCase):
                 self.assertIn(name, self.ALLOWED, 'P9: %s is not on the allow-list' % name)
                 if name == 'bundle':
                     self.assertEqual(command[command.index('bundle') + 1], 'unbundle', 'P9')
-                for setting in ('protocol.allow=never', 'core.hooksPath=/dev/null'):
+                for setting in ('protocol.allow=never', 'core.hooksPath=' + os.devnull):
+                    self.assertIn(setting, command, 'P9: %s is set' % setting)
                     self.assertEqual(command[command.index(setting) - 1], '-c', 'P9: %s' % setting)
                 if name == 'init':
                     self.assertIn('--template=', command)
@@ -948,6 +1017,8 @@ class OfflineTests(StageCase):
                 self.assertTrue(Path(home).parent.name.startswith('stage-lint-'),
                                 'P26: HOME is not in the scratch folder: %r' % home)
                 self.assertNotEqual(home, os.environ.get('HOME'), 'P26')
+                self.assertEqual(env.get('GIT_CONFIG_NOSYSTEM'), '1', 'P26: GIT_CONFIG_NOSYSTEM is 1')
+                self.assertEqual(env.get('GIT_CONFIG_GLOBAL'), os.devnull, 'P26: GIT_CONFIG_GLOBAL is the null device')
                 self.assertFalse([k for k in env if k.startswith('GIT_') and k not in (
                     'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_TERMINAL_PROMPT', 'GIT_NO_LAZY_FETCH')], env)
 
