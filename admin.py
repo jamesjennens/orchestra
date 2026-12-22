@@ -9609,12 +9609,12 @@ def refuse_same_name_held(root,name):
         raise ValueError('restore-new --same-name: project %s already exists in this runtime. A same-name restore '
                          'is only for a runtime that does not hold it. Nothing was changed.'%name)
     live,_=resolve_http_state_path(root)
-    if live is not None and live.is_file():
-        try:
-            document=record_json.loads(read_regular_text(live))
-        except (OSError,ValueError) as error:
+    if live is not None and (live.is_file() or live.is_symlink()):
+        # read_sidecar_json: the kit's one guarded read of a host JSON file (regular file only, bounded nesting).
+        document,problem=read_sidecar_json(live)
+        if problem is not None:
             raise ValueError('restore-new --same-name: the web state %s cannot be read (%s), so an archived project '
-                             'of that name cannot be ruled out. Nothing was changed.'%(live,str(error)[:120])) from None
+                             'of that name cannot be ruled out. Nothing was changed.'%(live,problem))
         projects=document.get('projects') if isinstance(document,dict) else None
         for project in (projects.values() if isinstance(projects,dict) else ()):
             if isinstance(project,dict) and str(project.get('name','')).lower()==name.lower() \
