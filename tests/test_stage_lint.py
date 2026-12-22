@@ -777,5 +777,212 @@ class BaseTests(StageCase):
                          and f[2].startswith('digest does not match')], self.findings(report))
         self.assertIn({'path': 'main.bundle', 'note': 'not checked: refused by L1'}, report['notes'])
 
+
+class ResolveTests(StageCase):
+    """S3: L4, every bundle loaded by passes from the stage only (P5, P19, P20, P22)."""
+
+    def test_p19_a_thin_bundle_whose_prerequisite_is_in_the_base_bundle_passes(self):
+        self.put('thin.bundle', self.fix.bundles['thin_DB'])
+        self.write_sums()
+        spy, patcher = spy_git()
+        with patcher:
+            self.assert_clean(msg='P19: a thin bundle that resolves from the stage is allowed')
+        self.assertEqual(len(spy.unbundled), 2, 'P19: the thin bundle was not loaded: %r' % spy.unbundled)
+
+    def test_p19_a_two_hop_chain_passes_whatever_the_order_of_its_names(self):
+        for needs_c, needs_b in (('a-thin2.bundle', 'thin1.bundle'), ('thin2.bundle', 'a-thin1.bundle')):
+            with self.subTest(order=(needs_c, needs_b)):
+                for old in self.stage.glob('*.bundle'):
+                    old.unlink()
+                self.put('main.bundle', self.fix.bundles['full_B'])
+                self.put(needs_c, self.fix.bundles['thin_DC'])
+                self.put(needs_b, self.fix.bundles['thin_C'])
+                self.fields = set_field(default_fields(self.fix), 'head-bundle', needs_c)
+                self.refresh()
+                spy, patcher = spy_git()
+                with patcher:
+                    self.assert_clean(msg='P19: the passes load a two-hop chain in any name order')
+                self.assertEqual(len(spy.unbundled), 3, 'P19: %r' % spy.unbundled)
+
+    def test_p05_p19_a_missing_prerequisite_is_named_and_git_never_sees_the_bundle(self):
+        for order in ((self.fix.D, self.fix.L), (self.fix.L, self.fix.D)):
+            with self.subTest(missing_on_line=order.index(self.fix.L) + 1):
+                self.put('x.bundle', self.fix.reorder_prerequisites(self.fix.bundles['two'], list(order)))
+                self.write_sums()
+                spy, patcher = spy_git()
+                with patcher:
+                    found = self.assert_refused('L4', 'x.bundle', 'prerequisite %s is not in any bundle of this stage'
+                                                % self.fix.L, msg='P5/P19: every prerequisite line is checked')
+                self.assertFalse([f for f in found if self.fix.D in f[2]], 'D resolves: %r' % found)
+                self.assertEqual(len(spy.unbundled), 1, 'P19: git was given an unresolvable bundle: %r'
+                                 % spy.unbundled)
+
+    def test_p20_a_prerequisite_only_bundle_is_refused(self):
+        self.put('x.bundle', self.fix.bundles['p8'])
+        self.write_sums()
+        self.assert_refused('L4', 'x.bundle', 'prerequisite-only', msg='P20: judged on the objects, not the header')
+
+    def test_p22_a_truncated_bundle_is_a_finding_not_a_tool_error(self):
+        self.put('z.bundle', self.fix.bundles['full_L'][:120])
+        self.write_sums()
+        self.assert_refused('L4', 'z.bundle', 'unbundle failed', msg='P22: a content failure is exit 1')
+
+
+class ChainTests(StageCase):
+    """S3: L5, the chain checks out (P6, P7, P8, P10, P31)."""
+
+    def test_p06_the_base_must_be_an_ancestor_of_the_head(self):
+        self.assert_clean(msg='P6: B is an ancestor of D')
+        self.put('base.bundle', self.fix.bundles['full_B'])
+        for key, value in (('base-sha', self.fix.D), ('head-sha', self.fix.B), ('head-bundle', 'base.bundle'),
+                           ('branch', 'base'), ('commits-on-base', '0')):
+            self.fields = set_field(self.fields, key, value)
+        self.refresh()
+        self.assert_refused('L5', 'base.bundle', 'not an ancestor', msg='P6: D is not an ancestor of B')
+
+    def test_p07_the_head_must_be_advertised_under_its_branch(self):
+        self.fields = set_field(self.fields, 'branch', 'other')
+        self.refresh()
+        self.assert_refused('L5', 'main.bundle', 'refs/heads/other', msg='P7: the ref is checked, not only the sha')
+
+    def test_a_head_that_is_not_advertised(self):
+        for key, value in (('head-sha', self.fix.C), ('commits-on-base', '1')):
+            self.fields = set_field(self.fields, key, value)
+        self.refresh()
+        self.assert_refused('L5', 'main.bundle', 'does not advertise')
+
+    def test_the_branch_written_short_or_in_full(self):
+        for branch in ('feat', 'refs/heads/feat'):
+            with self.subTest(branch=branch):
+                self.fields = set_field(self.fields, 'branch', branch)
+                self.refresh()
+                self.assert_clean(msg='branch %r' % branch)
+
+    def test_p10_a_commit_count_off_by_one(self):
+        for count in ('1', '3'):
+            with self.subTest(count=count):
+                self.fields = set_field(self.fields, 'commits-on-base', count)
+                self.refresh()
+                self.assert_refused('L5', 'main.bundle', 'commits on base', msg='P10: the count must be equal')
+
+    def test_p08_a_missing_blob_in_the_head_bundle(self):
+        self.put('main.bundle', self.fix.bundles['miss_D'])
+        self.write_sums()
+        self.assert_refused('L5', '.', 'fsck', msg='P8: checks out is fsck over the heads')
+
+    def test_p31_a_missing_blob_in_a_bundle_the_brief_does_not_name(self):
+        self.put('lone.bundle', self.fix.bundles['miss_L'])
+        self.write_sums()
+        self.assert_refused('L5', '.', 'fsck', msg='P31: fsck is given every head of every bundle')
+
+    def test_a_plan_brief_with_no_head_fields_passes(self):
+        fields = set_field(default_fields(self.fix), 'kind', 'plan')
+        for key in ('head-sha', 'head-bundle', 'branch', 'commits-on-base', 'property'):
+            fields = set_field(fields, key, None)
+        self.fields = fields
+        self.refresh()
+        self.assert_clean(msg='a plan stage checks the base only')
+
+
+class ExitMappingTests(StageCase):
+    """S3: every content failure is exit 1, a bounded git call included (P22, P28); a missing or old git is 2."""
+
+    def stub(self, body):
+        folder = self.tmp / 'bin'
+        folder.mkdir(exist_ok=True)
+        path = folder / 'git'
+        path.write_text('#!/bin/sh\n' + body)
+        path.chmod(0o755)
+        return patch.dict(os.environ, {'PATH': str(folder) + os.pathsep + os.environ.get('PATH', '')})
+
+    def test_p28_a_git_call_that_hangs_is_a_finding(self):
+        real = shutil.which('git')
+        with self.stub('for a in "$@"; do if [ "$a" = unbundle ]; then exec sleep 40; fi; done\nexec %s "$@"\n'
+                       % real), patch.object(TOOL, 'GIT_TIMEOUT', 2, create=True):
+            self.run_with_timeout(lambda: self.assert_refused('L4', 'main.bundle', 'ran out its',
+                                                              msg='P28: a git call that runs out its time'),
+                                  seconds=20, label='P28: every git call is bounded')
+
+    def test_git_older_than_2_20_is_a_tool_error(self):
+        with self.stub('echo "git version 2.19.0"\n'):
+            code, _, err = self.lint()
+        self.assertEqual(code, 2, err)
+        self.assertIn('2.20', err)
+
+    def test_no_git_is_a_tool_error(self):
+        empty = self.tmp / 'nogit'
+        empty.mkdir()
+        with patch.dict(os.environ, {'PATH': str(empty)}):
+            code, _, err = self.lint()
+        self.assertEqual(code, 2, err)
+
+
+class OfflineTests(StageCase):
+    """S3: git runs offline, confined, bounded and without user configuration (P9, P13, P26)."""
+
+    ALLOWED = {'--version', 'init', 'bundle', 'cat-file', 'merge-base', 'rev-list', 'fsck'}
+
+    def test_p09_p26_every_git_call_is_confined(self):
+        self.put('z.bundle', self.fix.bundles['full_L'][:120])           # unbundle fails: no fallback may follow
+        self.put('thin.bundle', self.fix.bundles['thin_DB'])
+        self.write_sums()
+        spy, patcher = spy_git()
+        with patcher:
+            self.assert_refused('L4', 'z.bundle', 'unbundle failed')
+        self.assertTrue(spy.calls, 'no git call was made')
+        names = spy.subcommands()
+        self.assertIn('fsck', names)
+        self.assertIn('--version', names)
+        for (command, env, timeout), name in zip(spy.calls, names):
+            with self.subTest(command=command):
+                self.assertIn(name, self.ALLOWED, 'P9: %s is not on the allow-list' % name)
+                if name == 'bundle':
+                    self.assertEqual(command[command.index('bundle') + 1], 'unbundle', 'P9')
+                for setting in ('protocol.allow=never', 'core.hooksPath=/dev/null'):
+                    self.assertEqual(command[command.index(setting) - 1], '-c', 'P9: %s' % setting)
+                if name == 'init':
+                    self.assertIn('--template=', command)
+                self.assertEqual(timeout, TOOL.GIT_TIMEOUT, 'P28: every call has the timeout')
+                home = env.get('HOME', '')
+                self.assertEqual(env.get('XDG_CONFIG_HOME'), home, 'P26: XDG_CONFIG_HOME is the scratch HOME')
+                self.assertTrue(Path(home).parent.name.startswith('stage-lint-'),
+                                'P26: HOME is not in the scratch folder: %r' % home)
+                self.assertNotEqual(home, os.environ.get('HOME'), 'P26')
+                self.assertFalse([k for k in env if k.startswith('GIT_') and k not in (
+                    'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_TERMINAL_PROMPT', 'GIT_NO_LAZY_FETCH')], env)
+
+    def test_a_hostile_user_configuration_changes_nothing(self):
+        home = self.tmp / 'hostile-home'
+        (home / 'hooks').mkdir(parents=True)
+        (home / '.config' / 'git').mkdir(parents=True)
+        config = ('[url "file:///nonexistent/"]\n\tinsteadOf = /\n[remote "origin"]\n\turl = https://example.invalid/x\n'
+                  '[core]\n\thooksPath = %s\n[protocol]\n\tallow = always\n' % (home / 'hooks'))
+        (home / '.gitconfig').write_text(config)
+        (home / '.config' / 'git' / 'config').write_text(config)
+        with patch.dict(os.environ, {'HOME': str(home), 'XDG_CONFIG_HOME': str(home / '.config'),
+                                     'GIT_DIR': str(home), 'GIT_CONFIG_PARAMETERS': "'core.bare=false'"}):
+            self.assert_clean(msg='P26: user configuration leaves the result unchanged')
+
+    def test_p13_nothing_is_written_in_the_stage_folder(self):
+        def listing():
+            return sorted((str(p.relative_to(self.stage)), p.lstat().st_size, p.lstat().st_mtime_ns)
+                          for p in self.stage.rglob('*'))
+        before = listing()
+        during = []
+        spy, patcher = spy_git()
+        real = spy.real
+
+        def watching(command, env, cwd, timeout):
+            during.append(listing())
+            return real(command, env, cwd, timeout)
+
+        spy.real = watching
+        with patcher:
+            self.assert_clean()
+        self.assertTrue(during, 'no git call was watched')
+        for seen in during:
+            self.assertEqual(seen, before, 'P13: the stage folder changed during the run')
+        self.assertEqual(listing(), before, 'P13: the stage folder changed')
+
 if __name__ == '__main__':
     unittest.main()
