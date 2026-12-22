@@ -1159,5 +1159,16 @@ print(json.dumps([f(None, 'north', 'linked', 'program', False),
 
     @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
     def test_r3_04_the_endpoint_and_the_portable_rule_are_one_function(self):
+        # endpoint.lanes_scope_for keeps its name (callers, the work.lanes-board capability record) and answers by
+        # the ONE rule in review_workflow: replace that rule, and the endpoint's answer follows it.
         import review_workflow
-        self.assertIs(getattr(review_workflow, "lanes_scope_for", None), fixture.endpoint.lanes_scope_for)
+        self.assertIsNotNone(getattr(review_workflow, 'lanes_scope_for', None), 'no portable rule in review_workflow')
+        asked = []
+
+        def rule(*args, **kw):
+            asked.append((args, kw))
+            return 'sentinel'
+        with patch.object(review_workflow, 'lanes_scope_for', rule):
+            self.assertEqual('sentinel', fixture.endpoint.lanes_scope_for('kim', ['ops'], 'p-kim', {'kim': 'p-kim'},
+                                                                           key_projects=['north']))
+        self.assertEqual([(('kim', ['ops'], 'p-kim', {'kim': 'p-kim'}), {'key_projects': ['north']})], asked)
