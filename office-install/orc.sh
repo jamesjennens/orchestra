@@ -123,6 +123,22 @@ copy_good() {
   [ "$(cut -c67- "$1/SHA256SUMS" | sort)" = "$(cd "$1" && find . -type f ! -name SHA256SUMS | sort)" ] || return 1
   "$PY" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status")!="complete")' "$1/backup-copy-run.json" 2>/dev/null
 }
+# A freshly prepared runtime: start its service once, wait until it answers, stop it. restore-new refuses a
+# runtime whose database was never started ("Start the office service once, stop it"). $1 root, $2 port,
+# $3 config file (written here, local only), $4 log folder.
+warm_up() {
+  printf '{"schema_version":1,"http_host":"127.0.0.1","http_state":"%s/http-state.json","trusted_proxies":["127.0.0.1"],"public_url":"http://localhost:%s"}\n' "$1" "$2" > "$3" || return 1
+  mkdir -p "$4" || return 1
+  nohup "$PY" "$KIT/office_service.py" run --root "$1" --logs "$4" --config "$3" --port "$2" --stop-seconds 5 > "$4/warm-up.out" 2>&1 &
+  wpid=$!; wok=no; wi=0
+  while [ $wi -lt 30 ]; do
+    sleep 2; wi=$((wi+1))
+    kill -0 "$wpid" 2>/dev/null || break
+    case "$("$PY" "$KIT/office_service.py" health --root "$1" --port "$2" 2>&1)" in *db=up*web=up*) wok=yes; break ;; esac
+  done
+  kill -TERM "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+  [ "$wok" = yes ]
+}
 need_install() { [ -x "$PY" ] || die "not installed yet: run  sh orc.sh setup"; }
 hc() { [ -f "$CFG" ] || die "no settings file yet: run  sh orc.sh setup"; if [ "$MODE" = tunnel ]; then "$@"; else "$@" --config "$CFG"; fi; }
 release_file() {
@@ -532,6 +548,7 @@ take-over)
     die "TAKE-OVER FAILED: $1. This machine is $ROLE0 again and its service is stopped."
   }
   "$PY" "$KIT/office_service.py" prepare --root "$NEXT" --db-port "$DBPORT" >> "$LOGS/take-over.out" 2>&1 || failed "could not prepare $NEXT"
+  warm_up "$NEXT" "$PORT" "$BASE/runtime.next.json" "$LOGS/take-over-warm-up" || failed "the new runtime did not start once (see $LOGS/take-over-warm-up)"
   mkdir -p "$NEXT/backups" && cp -pR "$COPIES/$C/." "$NEXT/backups/" || failed "could not copy $C into $NEXT"
   rm -f "$NEXT/backups/SHA256SUMS"
   names=$("$PY" -c 'import json,sys
@@ -655,6 +672,7 @@ drill)
   }
   "$PY" "$KIT/office_service.py" prepare --root "$RUN" --db-port "$DRILL_DBPORT" > "$LOGS/drill.out" 2>&1 \
     || { drill_end "FAILED: could not prepare the scratch runtime"; exit 1; }
+  warm_up "$RUN" "$DRILL_PORT" "$SCR/drill.json" "$SCR/logs" || { drill_end "FAILED: the scratch runtime did not start once"; exit 1; }
   mkdir -p "$RUN/backups" && cp -pR "$COPIES/$C/." "$RUN/backups/" || { drill_end "FAILED: could not copy it"; exit 1; }
   rm -f "$RUN/backups/SHA256SUMS"
   names=$("$PY" -c 'import json,sys
@@ -672,8 +690,6 @@ print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")=="comp
     if "$PY" "$KIT/admin.py" --root "$RUN" restore-new "$n" "$dst" $flag $extra >> "$LOGS/drill.out" 2>&1; then count=$((count+1)); else bad="$bad $n"; fi
   done
   [ -z "$bad" ] || { drill_end "FAILED: restore failed for$bad (see $LOGS/drill.out)"; exit 1; }
-  printf '{"schema_version":1,"http_host":"127.0.0.1","http_state":"%s/http-state.json","trusted_proxies":["127.0.0.1"],"public_url":"http://localhost:%s"}\n' "$RUN" "$DRILL_PORT" > "$SCR/drill.json"
-  mkdir -p "$SCR/logs"
   nohup "$PY" "$KIT/office_service.py" run --root "$RUN" --logs "$SCR/logs" --config "$SCR/drill.json" --port "$DRILL_PORT" --stop-seconds 5 > "$SCR/logs/run.out" 2>&1 &
   DPID=$!
   up=no; i=0; while [ $i -lt 30 ]; do
