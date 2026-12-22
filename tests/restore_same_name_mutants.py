@@ -56,6 +56,31 @@ MUTANTS = {
                                 [("    marks.validate_backup(files)\n    members=", "    members=")]),
     'dropped-not-named': ('dropped marks are not named',
                           [("    if getattr(args,'same_name',False) and dropped_marks:", "    if False:")]),
+    # kittrial-9oyn r2 (SN1 = 9OYN-01, SN2, T3)
+    'r2-held-set-before-mkdir': ('SN1: a same-stamp collision takes the earlier held copy as its own and removes it (r1)',
+                                 [("            except FileExistsError:\n                continue\n",
+                                   "            except FileExistsError:\n                held=target\n                raise\n")]),
+    'r2-empty-parent-left': ('SN1: an empty restore-held/ this call made is left after a mid-copy failure',
+                             [("            parent.mkdir(mode=0o700)\n            made_parent=True\n",
+                               "            parent.mkdir(mode=0o700)\n")]),
+    'r2-family-every-name': ('SN1: the held family takes every NAME.* (staging and temporary names too)',
+                             [("    return sorted(backups/(name+suffix) for suffix in SAME_NAME_FAMILY_SUFFIXES\n"
+                               "                  if os.path.lexists(str(backups/(name+suffix))))",
+                               "    return sorted(entry for entry in backups.iterdir() if entry.name==name or "
+                               "entry.name.startswith(name+'.') and not entry.name.endswith('.lock'))")]),
+    'r2-no-check-under-lock': ('SN2: R3/R5 run only before the office lock',
+                               [("            if args.same_name:refuse_same_name_held(root,args.destination,locked='backup')",
+                                 "            pass")]),
+    'r2-missing-configured-state-empty': ('SN2: a configured web state that is missing counts as empty',
+                                          [("        problem='the configured file is missing'", "        return {}")]),
+    'r2-malformed-map-empty': ('SN2: a project map that is not a map counts as empty',
+                               [("                problem='its projects are not a map'", "                return {}")]),
+    'r2-locks-unnamed': ('SN2: a refusal under the locks still says "Nothing was changed."',
+                         [("    if len(locks)==1:\n", "    return 'Nothing was changed.'\n    if len(locks)==1:\n")]),
+    # CI addendum W-02
+    'w02-partial-fcntl-taken-as-posix': ('W-02: an fcntl without LOCK_NB is used as a POSIX lock (AttributeError)',
+                                         [("        if not (hasattr(fcntl,'flock') and hasattr(fcntl,'LOCK_EX') and hasattr(fcntl,'LOCK_NB')):\n",
+                                           "        if False:\n")]),
 }
 
 

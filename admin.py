@@ -9485,6 +9485,9 @@ def office_service_lock(root, *, command='--restore-http-state', again=None):
     would reintroduce the loss it exists for). admin.py does not import http_service for it."""
     try:
         import fcntl
+        # CI addendum W-02: an fcntl without a non-blocking flock (a Windows stand-in) is no POSIX lock either.
+        if not (hasattr(fcntl,'flock') and hasattr(fcntl,'LOCK_EX') and hasattr(fcntl,'LOCK_NB')):
+            raise ImportError('fcntl has no non-blocking flock')
     except ImportError:
         if command != '--restore-http-state':
             raise ValueError(command + ' needs the POSIX runtime lock. Nothing was changed.') from None
@@ -9594,33 +9597,85 @@ def http_service_processes(root,live):
             found.append(int(entry))
     return found
 
-def refuse_same_name_held(root,name):
+def same_name_locks_note(name,stage):
+    """kittrial-9oyn r2 SN2: what a --same-name refusal under the locks has left: only empty lock files.
+
+    ``stage`` is how far restore-new got: 'office' (office-service.lock), 'backup' (and backups/NAME.lock) or
+    'restore' (and backups/NAME.restore.lock). Each may have existed already; none holds data."""
+    locks=['office-service.lock']
+    if stage in ('backup','restore'):locks.append('backups/%s.lock'%name)
+    if stage=='restore':locks.append('backups/%s.restore.lock'%name)
+    if len(locks)==1:
+        return ('Nothing was restored and no project was created; the only file restore-new has written is its '
+                'empty lock file %s.'%locks[0])
+    return ('Nothing was restored and no project was created; the only files restore-new has written are its '
+            'empty lock files %s and %s.'%(', '.join(locks[:-1]),locks[-1]))
+
+def same_name_web_projects(root):
+    """kittrial-9oyn r2 SN2: the project map of the live web state, ``{}`` for a runtime with none, or ValueError.
+
+    Strict: a damaged deployment config, a configured path that is missing, a state that is not a regular
+    readable JSON object, and a project map whose entries are not objects with a text name all refuse, so an
+    archived project is never ruled out on an answer the kit could not read. Only a runtime with no configured
+    path and no default file is empty."""
+    try:
+        live,source=resolve_http_state_path(root,strict=True)
+    except (ValueError,OSError) as error:
+        raise ValueError('restore-new --same-name: the web state cannot be located (the deployment configuration: '
+                         '%s), so an archived project of that name cannot be ruled out. Nothing was changed.'
+                         %str(error)[:160]) from None
+    if live is None:
+        return {}
+    if source!='default' and not os.path.lexists(str(live)):
+        problem='the configured file is missing'
+    else:
+        # read_sidecar_json: the kit's one guarded read of a host JSON file (regular file only, bounded nesting).
+        document,problem=read_sidecar_json(live)
+        if problem is None and document is None:
+            problem='it is missing'
+        elif problem is None:
+            projects=document.get('projects') if isinstance(document,dict) else None
+            if not isinstance(document,dict):
+                problem='it is not a JSON object'
+            elif not isinstance(projects,dict):
+                problem='its projects are not a map'
+            elif not all(isinstance(project,dict) and isinstance(project.get('name'),str)
+                         for project in projects.values()):
+                problem='a project in it is not an object with a text name'
+            else:
+                return projects
+    raise ValueError('restore-new --same-name: the web state %s cannot be read (%s), so an archived project '
+                     'of that name cannot be ruled out. Nothing was changed.'%(live,problem))
+
+def refuse_same_name_held(root,name,locked=None):
     """kittrial-9oyn R3 and R5: refuse ``restore-new NAME NAME --same-name`` when this runtime holds NAME.
 
     R3: a project directory with anything in it, or any creation record of the name (an unfinished,
     removed or made creation). R5: the live web state lists a project of that name (compared as the
     web service compares names, case-insensitively) as archived. A live, unarchived registration is
     not a refusal: a take-over restores the web state with its last project, and every project it
-    restores is registered there. Raises ValueError; changes nothing."""
+    restores is registered there. Raises ValueError.
+
+    restore-new runs it twice (r2 SN2): before any lock, where a refusal changes nothing, and again with
+    ``locked`` naming the lock stage once the office lock and the backup lock are held, so a project or an
+    archive that appeared in between is seen; that refusal names the lock files it leaves."""
     import project_creation
+    tail='Nothing was changed.' if locked is None else same_name_locks_note(name,locked)
     path=project_dir(root,name)
     held=path.exists() and (not path.is_dir() or any(path.iterdir()))
     if held or project_creation.read_record(root,name) is not None:
         raise ValueError('restore-new --same-name: project %s already exists in this runtime. A same-name restore '
-                         'is only for a runtime that does not hold it. Nothing was changed.'%name)
-    live,_=resolve_http_state_path(root)
-    if live is not None and (live.is_file() or live.is_symlink()):
-        # read_sidecar_json: the kit's one guarded read of a host JSON file (regular file only, bounded nesting).
-        document,problem=read_sidecar_json(live)
-        if problem is not None:
-            raise ValueError('restore-new --same-name: the web state %s cannot be read (%s), so an archived project '
-                             'of that name cannot be ruled out. Nothing was changed.'%(live,problem))
-        projects=document.get('projects') if isinstance(document,dict) else None
-        for project in (projects.values() if isinstance(projects,dict) else ()):
-            if isinstance(project,dict) and str(project.get('name','')).lower()==name.lower() \
+                         'is only for a runtime that does not hold it. %s'%(name,tail))
+    try:
+        projects=same_name_web_projects(root)
+    except ValueError as error:
+        if locked is None:raise
+        raise ValueError(str(error).replace('Nothing was changed.',tail)) from None
+    for project in projects.values():
+        if project['name'].lower()==name.lower() \
                     and project.get('archived') is True:
-                raise ValueError('restore-new --same-name: the web state of this runtime lists project %s as '
-                                 'archived. Restore into a runtime that does not hold it. Nothing was changed.'%name)
+            raise ValueError('restore-new --same-name: the web state of this runtime lists project %s as '
+                             'archived. Restore into a runtime that does not hold it. %s'%(name,tail))
 
 def refuse_same_name_database(root,name):
     """kittrial-9oyn R6: the database server already holds a database for NAME (add-project names it NAME)."""
@@ -9628,40 +9683,61 @@ def refuse_same_name_database(root,name):
         listing=sql(root,'SHOW DATABASES;')
     except (subprocess.SubprocessError,OSError,ValueError) as error:
         raise ValueError('restore-new --same-name: the database server could not be asked which databases it holds '
-                         '(%s). Nothing was changed.'%str(error)[:160]) from None
+                         '(%s). %s'%(str(error)[:160],same_name_locks_note(name,'restore'))) from None
     import csv
     names={row[0] for row in csv.reader(io.StringIO(listing)) if row}
     if name in names:
         raise ValueError('restore-new --same-name: the database server already holds a database for %s, so a '
-                         'restore would adopt it. Nothing was changed.'%name)
+                         'restore would adopt it. %s'%(name,same_name_locks_note(name,'restore')))
+
+#: kittrial-9oyn r2 SN1: the names a project's published backup set has in ``backups/`` (what backup_project and
+#: backup-copy publish): the native directory, the coordination sidecar and its last-complete copy, the journal
+#: snapshot, rooms, interviews and standards with their last-complete copies, and the task files. A staging,
+#: temporary or lock name is never part of it.
+SAME_NAME_FAMILY_SUFFIXES=('','.coordination.json',LAST_COMPLETE_SUFFIX,JOURNAL_STORE_NAME,
+                           ROOMS_SUFFIX,ROOMS_LAST_COMPLETE_SUFFIX,INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX,
+                           STANDARDS_SUFFIX,STANDARDS_LAST_COMPLETE_SUFFIX,'.task-files')
 
 def same_name_source_family(root,name):
-    """The entries of ``backups/`` that belong to NAME's backup set: ``NAME`` and every ``NAME.*`` except locks.
-
-    Project names are ``[a-z][a-z0-9]{1,23}`` (validate_name), so no other project's entry starts ``NAME.``."""
+    """The entries of ``backups/`` that belong to NAME's published backup set (SAME_NAME_FAMILY_SUFFIXES)."""
     validate_name(name)
     backups=root/'backups'
-    return sorted(entry for entry in backups.iterdir()
-                  if (entry.name==name or entry.name.startswith(name+'.'))
-                  and not entry.name.endswith(('.lock','.restore.lock')))
+    return sorted(backups/(name+suffix) for suffix in SAME_NAME_FAMILY_SUFFIXES
+                  if os.path.lexists(str(backups/(name+suffix))))
 
 def hold_same_name_source(root,name):
     """kittrial-9oyn R8 and the held copy: copy NAME's backup set to ``restore-held/NAME-<UTC>/``; its path.
 
     Byte for byte, folders 0700 and files 0600; the kit never removes it. A link anywhere in the set, or any
-    failure, raises the R8 refusal and removes only the folder this call made."""
+    failure, raises the R8 refusal and removes only what this call made (r2 SN1): the folder it created
+    exclusively, never one that was already there (an earlier copy with the same stamp gets a new name,
+    ``NAME-<UTC>-2`` and so on), and ``restore-held/`` itself only when this call created it."""
     import shutil
     held=None
+    made_parent=False
+    parent=root/'restore-held'
     try:
         family=same_name_source_family(root,name)
         for entry in family:
             if entry.is_symlink() or any(path.is_symlink() for path in (entry.rglob('*') if entry.is_dir() else ())):
                 raise ValueError('%s is or holds a symbolic link'%entry.name)
-        parent=root/'restore-held'
         if parent.is_symlink():raise ValueError('restore-held is a symbolic link')
-        parent.mkdir(mode=0o700,exist_ok=True)
-        held=parent/('%s-%s'%(name,time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())))
-        held.mkdir(mode=0o700)
+        try:
+            parent.mkdir(mode=0o700)
+            made_parent=True
+        except FileExistsError:
+            if parent.is_symlink() or not parent.is_dir():raise ValueError('restore-held is not a folder') from None
+        stamp='%s-%s'%(name,time.strftime('%Y%m%dT%H%M%SZ',time.gmtime()))
+        for number in range(1,1000):
+            target=parent/(stamp if number==1 else '%s-%d'%(stamp,number))
+            try:
+                target.mkdir(mode=0o700)  # exclusive: an existing folder of that name raises, and is left alone
+            except FileExistsError:
+                continue
+            held=target
+            break
+        else:
+            raise ValueError('no free name for %s in restore-held/'%stamp)
         for entry in family:
             if entry.is_dir():shutil.copytree(str(entry),str(held/entry.name))
             else:shutil.copy2(str(entry),str(held/entry.name))
@@ -9669,10 +9745,14 @@ def hold_same_name_source(root,name):
             os.chmod(str(path),0o700 if path.is_dir() else 0o600)
         return held
     except (OSError,ValueError) as error:
+        # Only what this call created: ``held`` is set only after its own exclusive mkdir succeeded.
         if held is not None and held.is_dir() and not held.is_symlink():
             shutil.rmtree(str(held),ignore_errors=True)
+        if made_parent:
+            try:parent.rmdir()  # only while empty
+            except OSError:pass
         raise ValueError('restore-new --same-name: could not keep a copy of the source backup in restore-held/ (%s). '
-                         'Nothing was changed.'%str(error)[:200]) from None
+                         '%s'%(str(error)[:200],same_name_locks_note(name,'restore'))) from None
 
 @contextmanager
 def http_restore_hold(root,args):
@@ -9692,7 +9772,8 @@ def http_restore_hold(root,args):
         live,_=resolve_http_state_path(root)
         if same_name:
             refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON,
-                                        again=', then run restore-new again',command=command)
+                                        again=', then run restore-new again',command=command,
+                                        tail=same_name_locks_note(args.project,'office'))
         else:
             refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON)
         yield
@@ -16060,6 +16141,9 @@ def _main():
                              'that does not hold it, add --same-name.')
         if args.same_name:refuse_same_name_held(root,args.destination)
         with http_restore_hold(root,args), backup_lock(root,args.project):
+            # kittrial-9oyn r2 SN2: again under the office lock (and the backup lock), so a project or an
+            # archive written since the check above is seen.
+            if args.same_name:refuse_same_name_held(root,args.destination,locked='backup')
             # The sidecar decides first, before anything is created (kittrial-5bb.152): a copy
             # that exists but cannot be used refuses the restore unless --without-coordination
             # asks for the native tracker data alone; a backup with no copy at all is legacy.
