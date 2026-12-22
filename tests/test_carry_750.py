@@ -4,10 +4,12 @@ import hashlib
 import io
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -243,17 +245,20 @@ class Carry(unittest.TestCase):
                 self.assertNotIn('follows', self.writes[0])
 
     def test_stale_previous_is_reported_once(self):
+        # r3 (OR-5): a real transport carries the endpoint's refusal as text, return code 2
+        # (endpoint.py serializes the exception), never as a raised StaleReviewPrevious.
         self.prior()
         def stale(payload):
-            raise rw.StaleReviewPrevious('task-1', payload['previous'], 'later', 'changes-requested')
+            ex = rw.StaleReviewPrevious('task-1', payload['previous'], 'later', 'changes-requested')
+            return dict(returncode=2, stdout='', stderr=f'StaleReviewPrevious: {ex}\n')
         self.write_effect = stale
         code, _, err = self.carry()
-        self.assertEqual(1, len(self.writes), 'stale previous must make exactly one write attempt')
-        self.assertEqual(1, len(self.reads))
-        self.assertNotEqual(0, code)
+        self.assertEqual(1, len(self.writes), 'a stale previous must make exactly one write attempt, never a retry')
+        self.assertEqual(1, len(self.reads), 'a stale previous must not re-read on its own')
+        self.assertNotEqual(0, code, 'a stale previous must fail the command')
         self.assertIn('later', err)
-        self.assertIn('review task-1', err)
-        self.assertIn('relation', err)
+        self.assertIn('"code":"stale-previous"', err, "the endpoint's detail line must be shown")
+        self.assertIn('Read review task-1 again and decide the relation afresh.', err)
 
     def test_endpoint_stale_response(self):
         ex = rw.StaleReviewPrevious('task-1', None, 'another', 'awaiting-review')
@@ -261,7 +266,7 @@ class Carry(unittest.TestCase):
         code, _, err = self.carry()
         self.assertNotEqual(0, code)
         self.assertIn('review task-1', err)
-        self.assertEqual(1, len(self.writes))
+        self.assertEqual(1, len(self.writes), "the endpoint's stale answer must make exactly one write attempt")
 
     def test_uncertain_write_replays_identical_payload_once(self):
         def first_receipt_lost(payload):
@@ -328,14 +333,26 @@ class Carry(unittest.TestCase):
                 self.assertEqual(0o700, stat.S_IMODE(copy.parent.stat().st_mode))
             self.assertEqual(self.path.read_bytes(), copy.read_bytes())
             self.assertIn('--no-optional-locks', argv[:i])
-            env = kwargs['env']
-            self.assertNotIn('GIT_DIR', env)
-            self.assertEqual(('1', os.devnull, '', '1'),
-                             tuple(env[k] for k in ('GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL',
-                                                     'GIT_ALLOW_PROTOCOL', 'GIT_NO_LAZY_FETCH')))
+            self.assertIn('env', kwargs, 'list-heads must run with its own environment')
+            # Only the GIT_* part of the environment, so a failure names no unrelated host setting.
+            env = {k: v for k, v in (kwargs['env'] or {}).items() if k.startswith('GIT_')}
+            # r3 (OR-11, X6): every inherited GIT_* name is scrubbed, not GIT_DIR alone.
+            for name in sorted(inherited):
+                self.assertNotIn(name, env, 'inherited %s must be scrubbed' % name)
+            # r3 (OR-11, X8): membership before lookup, so a missing setting FAILs rather than ERRORs.
+            for key, expected in (('GIT_CONFIG_NOSYSTEM', '1'), ('GIT_CONFIG_GLOBAL', os.devnull),
+                                  ('GIT_ALLOW_PROTOCOL', ''), ('GIT_NO_LAZY_FETCH', '1')):
+                self.assertIn(key, env, 'list-heads must run with %s set' % key)
+                self.assertEqual(expected, env[key], 'list-heads must run with %s=%s' % (key, expected))
+            # r3 (OR-11, X9).
+            self.assertIn('timeout', sorted(kwargs), 'list-heads must run with a timeout')
             self.assertGreater(kwargs['timeout'], 0)
             return run(argv, **kwargs)
-        with patch.dict(os.environ, GIT_DIR='inherited-bogus'), patch.object(subprocess, 'run', side_effect=inspect):
+        inherited = dict(GIT_DIR='inherited-bogus', GIT_WORK_TREE='inherited-bogus', GIT_INDEX_FILE='inherited-bogus',
+                         GIT_OBJECT_DIRECTORY='inherited-bogus', GIT_ALTERNATE_OBJECT_DIRECTORIES='inherited-bogus',
+                         GIT_NAMESPACE='inherited', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.hooksPath',
+                         GIT_CONFIG_VALUE_0='hooks')
+        with patch.dict(os.environ, inherited), patch.object(subprocess, 'run', side_effect=inspect):
             code, _, err = self.carry()
         self.assertEqual(0, code, err)
         self.assertEqual(1, len(copies))
@@ -405,14 +422,19 @@ class Carry(unittest.TestCase):
         texts = ['{"a": [1, {"b": null}]}', '[' * n + ']' * n, '[' * (n + 1) + ']' * (n + 1),
                  '{"a":' * (n + 1) + '1' + '}' * (n + 1), '"' + '[' * 200 + '"',
                  '["\\"' + '[' * 200 + '"]', '["\\\\", ' + '[' * (n + 1) + ']' * (n + 1) + ']',
-                 '[' * (n + 1), 'not json', '', json.dumps(nested(n)), json.dumps(nested(n + 1))]
+                 '[' * (n + 1), 'not json', '', json.dumps(nested(n)), json.dumps(nested(n + 1)),
+                 # r3 (Codex F1): 80 sibling empty arrays, 81 openers but depth 2.
+                 '[' + ', '.join(['[]'] * 80) + ']',
+                 # r3 (agy S1R2-01, MISS-BYTES): bytes and bytearray are scanned too.
+                 b'[' * n + b']' * n, b'[' * (n + 1) + b']' * (n + 1),
+                 bytearray(b'[' * (n + 1) + b']' * (n + 1)), json.dumps(nested(n + 1)).encode('utf-8')]
         def outcome(parse, text):
             try:
                 return 'value', parse(text)
             except ValueError as ex:
                 return 'refused', str(ex) if isinstance(ex, record_json.NestingError) or 'nested' in str(ex) else ''
         for text in texts:
-            with self.subTest(text=text[:40]):
+            with self.subTest(kind=type(text).__name__, text=text[:40]):
                 self.assertEqual(outcome(record_json.loads, text), outcome(guard, text),
                                  'the inlined guard must answer as record_json.loads does')
         with patch.object(json, 'loads', side_effect=RecursionError('deep')):
@@ -472,9 +494,11 @@ class Carry(unittest.TestCase):
     def test_list_heads_argv_and_environment_are_hardened(self):
         run = subprocess.run
         calls = []
+        cwds = []
         def record(argv, **kwargs):
             # Only the GIT_* part of the environment, so a failure names no unrelated host setting.
             calls.append((list(argv), {k: v for k, v in (kwargs.get('env') or {}).items() if k.startswith('GIT_')}))
+            cwds.append(kwargs.get('cwd'))
             return run(argv, **kwargs)
         hostile = dict(GIT_CONFIG_PARAMETERS="'core.hookspath'='hooks'", GIT_TERMINAL_PROMPT='1',
                        GIT_CEILING_DIRECTORIES='', GIT_PROTOCOL_FROM_USER='1')
@@ -498,6 +522,9 @@ class Carry(unittest.TestCase):
                 self.assertIn(key, env, 'list-heads must run with %s set' % key)
                 self.assertEqual(expected, env[key], 'list-heads must run with %s=%s' % (key, expected))
         self.assertNotIn('GIT_CONFIG_PARAMETERS', env, 'inherited git configuration must be scrubbed')
+        # r3 (agy S1R2-01, MISS-CWD): git runs inside the private directory, not the caller's.
+        self.assertIsNotNone(cwds[0], 'list-heads must run with cwd set to the private directory')
+        self.assertEqual(private, Path(cwds[0]), 'list-heads must run with cwd set to the private directory')
 
     def test_copy_whose_size_differs_from_the_count_is_refused(self):
         real_fsync = os.fsync
@@ -522,3 +549,240 @@ class Carry(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'limit'):
                 client.observe_bundle_private(self.path, lambda argv: '')
         self.assertEqual(0, len(made), 'an oversize file must be refused before a private directory is made')
+
+    # --- r3 (kittrial-5bb.750 slice 1, 750s1-rc-r2).
+
+    def test_growth_of_several_blocks_stops_reading_at_the_cap(self):
+        # MUST 1 (OR-3, X15): the cap holds during the copy. The file gains several whole blocks
+        # after the size check, so a cap checked only after the copy would read all of them.
+        limit = self.path.stat().st_size
+        growth = 3 * client.BUNDLE_BLOCK_BYTES + 7
+        real_fstat, real_fdopen, real_sha256 = os.fstat, os.fdopen, hashlib.sha256
+        grown, read, hashed = [], [], []
+        def grow(fd):
+            info = real_fstat(fd)
+            if not grown:
+                with self.path.open('ab') as stream:
+                    stream.write(b'x' * growth)
+                grown.append(growth)
+            return info
+        class CountedSource:
+            def __init__(self, stream):
+                self.stream = stream
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+            def __exit__(self, *exc):
+                return self.stream.__exit__(*exc)
+            def readline(self, *args):
+                data = self.stream.readline(*args)
+                read.append(len(data))
+                return data
+            def read(self, *args):
+                data = self.stream.read(*args)
+                read.append(len(data))
+                return data
+        class CountedDigest:
+            def __init__(self, *args):
+                self.inner = real_sha256(*args)
+            def update(self, data):
+                hashed.append(len(data))
+                self.inner.update(data)
+            def hexdigest(self):
+                return self.inner.hexdigest()
+        with patch.object(client, 'BUNDLE_MAX_BYTES', limit), patch.object(os, 'fstat', side_effect=grow), \
+                patch.object(os, 'fdopen', side_effect=lambda *a, **k: CountedSource(real_fdopen(*a, **k))), \
+                patch.object(hashlib, 'sha256', CountedDigest):
+            with self.assertRaisesRegex(ValueError, 'limit', msg='growth beyond the byte cap must be refused'):
+                client.observe_bundle_private(self.path, lambda argv: '')
+        self.assertEqual([growth], grown)
+        self.assertLessEqual(sum(read), limit + 1, 'at most cap+1 bytes may be read from a growing source')
+        self.assertLessEqual(sum(hashed), limit, 'no byte past the cap may be hashed or written to the copy')
+
+    def test_remote_tracking_refs_are_not_candidates(self):
+        # OR-11 (X10): the candidates are HEAD and refs/heads/* only.
+        self.git('update-ref', 'refs/remotes/origin/other', self.second)
+        self.bundle('refs/remotes/origin/other')
+        code, _, err = self.carry()
+        self.assertNotEqual(0, code, 'a bundle with only a remote-tracking ref has no candidate')
+        self.assertIn('refs/remotes/origin/other', err)
+        self.bundle('first', 'refs/remotes/origin/other')
+        code, _, err = self.carry()
+        self.assertEqual(0, code, 'a remote-tracking ref must not make the one branch head ambiguous: ' + err)
+        self.assertEqual(self.first, self.writes[0]['commit'])
+        self.assertNotEqual(0, self.carry('--head', self.second)[0], 'a remote-tracking ref is not a choosable head')
+        self.assertEqual(1, len(self.writes))
+
+    def test_private_copy_is_made_under_tmpdir(self):
+        # OR-11 (X14): the private directory is made under TMPDIR, not beside the delivered file.
+        copies = []
+        with tempfile.TemporaryDirectory() as scratch, patch.object(tempfile, 'tempdir', scratch):
+            client.observe_bundle_private(self.path, lambda argv: copies.append(Path(argv[-1])) or '')
+            expected = Path(scratch).resolve()
+        self.assertEqual(1, len(copies))
+        self.assertEqual(expected, copies[0].parent.parent.resolve(), 'the private copy must be made under TMPDIR')
+
+    def test_signal_handlers_are_installed_only_for_the_observation(self):
+        # SHOULD 3 (OR-6): SIGTERM (and SIGHUP where it exists) become an exception while the copy
+        # and git run, a signal the caller ignores stays ignored, and both are restored afterwards.
+        hup = getattr(signal, 'SIGHUP', None)
+        # Start from the default action, as a shell-started client does, and restore the runner's own.
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, signal.SIG_DFL))
+        before_term = signal.SIG_DFL
+        if hup is not None:
+            previous_hup = signal.signal(hup, signal.SIG_IGN)
+            self.addCleanup(signal.signal, hup, previous_hup)
+        seen = []
+        def record(argv):
+            seen.append((signal.getsignal(signal.SIGTERM), signal.getsignal(hup) if hup is not None else None))
+            return client._private_bundle_git(argv)
+        real = client.observe_bundle_private
+        with patch.object(client, 'observe_bundle_private', side_effect=lambda path: real(path, record)):
+            code, _, err = self.carry()
+        self.assertEqual(0, code, err)
+        self.assertEqual(1, len(seen))
+        term, hup_during = seen[0]
+        self.assertTrue(callable(term), 'SIGTERM must raise an exception during the observation')
+        if hup is not None:
+            self.assertEqual(signal.SIG_IGN, hup_during, 'an ignored SIGHUP (nohup) must stay ignored')
+            self.assertEqual(signal.SIG_IGN, signal.getsignal(hup), 'SIGHUP must be restored after the observation')
+        self.assertEqual(before_term, signal.getsignal(signal.SIGTERM), 'SIGTERM must be restored after the observation')
+
+    def test_sigterm_and_sighup_remove_the_private_copy_and_the_git_child(self):
+        # SHOULD 3 (OR-6): a held fake git; the real client is signalled while its copy exists.
+        if not POSIX or not hasattr(signal, 'SIGHUP'):
+            self.skipTest('POSIX signals and a shell-script git are needed')
+        fake = self.root / 'fakebin'
+        fake.mkdir()
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                scratch = self.root / ('tmp-' + signum.name)
+                scratch.mkdir()
+                marker = self.root / ('git-' + signum.name)
+                git = fake / 'git'
+                git.write_text('#!/bin/sh\nprintf "%%s\\n" "$$" "$@" > "%s.part"\nmv "%s.part" "%s"\nexec sleep 30\n'
+                               % (marker, marker, marker))
+                git.chmod(0o755)
+                env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get('PATH', ''), TMPDIR=str(scratch))
+                proc = subprocess.Popen(
+                    [sys.executable, client.__file__, '--config', str(self.config), '--project', 'proj', '--actor',
+                     'ops', 'review', 'carry', 'task-1', '--bundle', str(self.path), '--base', self.first,
+                     '--summary', 'fixture change', '--repository', 'fixture/repo'],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.addCleanup(lambda p=proc: p.poll() is None and (p.kill(), p.wait()))
+                deadline = time.monotonic() + 15
+                while not marker.exists():
+                    if proc.poll() is not None:
+                        self.fail('carry ended before git listed the copy: %s' % proc.communicate()[1])
+                    if time.monotonic() > deadline:
+                        self.fail('the fake git never started')
+                    time.sleep(0.02)
+                lines = marker.read_text().splitlines()
+                pid, copy = int(lines[0]), Path(lines[-1])
+                self.addCleanup(self.kill_quietly, pid)
+                self.assertTrue(copy.exists(), 'the private copy exists while git runs')
+                proc.send_signal(signum)
+                try:
+                    out, err = proc.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.fail('carry must stop promptly on %s' % signum.name)
+                self.assertEqual([], os.listdir(scratch), '%s must remove the private copy and directory' % signum.name)
+                self.assertFalse(self.alive(pid), 'the git child must not outlive carry after %s' % signum.name)
+                self.assertEqual(128 + signum, proc.returncode, '%s must end carry with status 128+N' % signum.name)
+                self.assertEqual('', out)
+                self.assertIn('signal', err)
+
+    @staticmethod
+    def alive(pid):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            time.sleep(0.05)
+        return True
+
+    @staticmethod
+    def kill_quietly(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def test_receipt_warnings_are_printed_on_stderr(self):
+        # SHOULD 4 (QB = YES): the receipt's warnings reach the caller on stderr; stdout stays `id head`.
+        warnings = ['1 item of request r-1 is still open (i1): a new revision does not answer them',
+                    'second \x1b[31mwarning']
+        receipt = json.dumps({'comment_id': 'written-1', 'open_items_total': 1, 'warnings': warnings})
+        self.write_effect = lambda payload: dict(returncode=0, stdout=receipt, stderr='')
+        code, out, err = self.carry()
+        self.assertEqual(0, code, err)
+        self.assertEqual('written-1 %s\n' % self.first, out, 'stdout must stay `id head`')
+        self.assertIn('warning: ' + warnings[0], err, "the receipt's warnings must be printed on stderr")
+        self.assertIn('warning: second \\x1b[31mwarning', err, 'a warning is server text and is escaped')
+        self.assertNotIn('\x1b', err)
+        self.assertEqual(1, len(self.writes))
+
+    def test_receipt_without_warnings_prints_nothing_on_stderr(self):
+        for receipt in ({'comment_id': 'written-1'}, {'comment_id': 'written-1', 'warnings': []},
+                        {'comment_id': 'written-1', 'warnings': 'not a list'}):
+            with self.subTest(receipt=receipt):
+                self.write_effect = lambda payload, r=receipt: dict(returncode=0, stdout=json.dumps(r), stderr='')
+                code, out, err = self.carry()
+                self.assertEqual(0, code, err)
+                self.assertEqual('written-1 %s\n' % self.first, out)
+                self.assertEqual('', err)
+
+    def test_refusal_names_only_the_first_refs_and_the_count(self):
+        # NIT 7 (OR-10): the ref and candidate lists in a refusal are bounded.
+        shown = getattr(client, 'CARRY_REFS_SHOWN', 10)
+        tags = [{'commit': self.first, 'ref': 'refs/tags/t%04d' % i} for i in range(1000)]
+        observation = dict(heads=tags, heads_error=None)
+        with self.assertRaises(ValueError) as caught:
+            client._carry_head(observation, None)
+        text = str(caught.exception)
+        self.assertIn('refs/tags/t0000', text)
+        self.assertIn('refs/tags/t%04d' % (shown - 1), text)
+        self.assertNotIn('refs/tags/t%04d' % shown, text, 'only the first %d refs are named' % shown)
+        self.assertIn('1000', text, 'the refusal must give the number of refs')
+        self.assertLess(len(text), 2000, 'the refusal text must be bounded')
+        heads = [{'commit': '%040x' % i, 'ref': 'refs/heads/b%04d' % i} for i in range(1, 1001)]
+        with self.assertRaises(ValueError) as caught:
+            client._carry_head(dict(heads=heads, heads_error=None), None)
+        text = str(caught.exception)
+        self.assertIn('--head', text)
+        self.assertIn('1000', text, 'the ambiguity refusal must give the number of candidates')
+        self.assertLess(len(text), 2000, 'the ambiguity refusal must be bounded')
+
+    def test_invalid_actor_is_refused_before_the_copy(self):
+        # NIT 8 (OR-13).
+        args = ['client.py', '--config', str(self.config), '--project', 'proj', '--actor', 'not an actor', 'review',
+                'carry', 'task-1', '--bundle', str(self.path), '--base', self.first, '--summary', 'x']
+        opened = []
+        def observe(*a):
+            opened.append(a)
+            raise ValueError('fixture: the bundle was copied')
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', args), patch.object(client, '_send', side_effect=self.transport), \
+                patch.object(client, 'observe_bundle_private', side_effect=observe), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = client.main()
+        self.assertEqual([], opened, 'an invalid --actor must be refused before the bundle is copied')
+        self.assertEqual(1, code)
+        self.assertIn('actor', err.getvalue())
+        self.assertEqual([], self.reads)
+
+    def test_review_help_names_review_carry(self):
+        # NIT 9 (OR-14): the usage line stays the endpoint's; the help also names `review carry`.
+        text = client.contributor_command_help('review')
+        self.assertEqual('usage: review TASK [--rounds | --file payload.json]', text.splitlines()[0])
+        self.assertIn('review carry TASK --bundle', text, '`review --help` must name `review carry`')
+
+    def test_docs_name_the_follow_on_base_and_an_absolute_bundle_path(self):
+        # NIT 9 (OR-14) and QC: docs/REVIEWS.md's carry section.
+        docs = (Path(client.__file__).resolve().parent / 'docs' / 'REVIEWS.md').read_text(encoding='utf-8')
+        start = docs.index('## Structured contribution delivery')
+        section = docs[start:docs.index('Read `b review example-task`', start)]
+        self.assertIn('absolute', section, 'the docs must ask for an absolute --bundle path')
+        self.assertIn('prior integration commit', section, 'the docs must give the --base rule for follows')
