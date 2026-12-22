@@ -18,6 +18,9 @@
 #   sh orc.sh service off   go back to the plain background start (the unit file is kept, renamed)
 #   sh orc.sh ship       back up every project, check the set is complete, copy it to the spare over ssh
 #   sh orc.sh receive STAMP   (run by ship on the spare) check a copy's checksums, keep the newest 48
+#   sh orc.sh role primary|spare   set this machine's role, once; sh orc.sh role  shows it
+#   sh orc.sh take-over  (spare, primary down) restore every project from the newest good copy and start
+#   sh orc.sh start --spare-is-stopped "REASON"   start a primary whose spare does not answer (logged)
 # Settings: edit orc.conf beside this file (created by the first run with the defaults below).
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -42,10 +45,10 @@ OWN_PARTY_RULE=off
 # Web sign-in: minutes without activity before a person is signed out, and the most hours one sign-in lasts.
 SESSION_IDLE_MINUTES=480
 SESSION_HOURS=12
-# Two machines (sh orc.sh ship): the ssh name of the spare machine, and the path of orc.sh on it.
-# Both empty on a machine that does not ship.
-SPARE=
-SPARE_ORC=
+# Two machines: the ssh name of the OTHER machine (on the primary: the spare; on the spare: the primary),
+# and the path of orc.sh on it. Both empty on a single machine.
+PEER=
+PEER_ORC=
 EOF
   echo "Wrote $CONF with the defaults. Read it, change what is wrong, then run the command again."
   exit 0
@@ -61,6 +64,10 @@ KIT=$IR/current/kit
 UNITNAME=${SERVICE_NAME:-orchestra-office}
 UNITDIR=$HOME/.config/systemd/user
 UNIT=$UNITDIR/$UNITNAME.service
+SELF=$HERE/$(basename "$0")
+# Two machines. SPARE and SPARE_ORC are the older names of PEER and PEER_ORC.
+PEER=${PEER:-${SPARE:-}}; PEER_ORC=${PEER_ORC:-${SPARE_ORC:-}}
+ROLEF=$BASE/role
 umask 077
 
 say() { echo "orc: $*"; }
@@ -74,6 +81,42 @@ running() {
   p=$(cat "$PIDF"); [ -r "/proc/$p/stat" ] || return 1
   [ "$(awk '{print $3}' "/proc/$p/stat")" = Z ] && return 1
   tr '\0' ' ' < "/proc/$p/cmdline" | grep -q office_service.py
+}
+# The role marker: one line, ROLE EPOCH UTC. ROLE is primary, spare or fenced (a primary the other machine
+# took over from). The epoch grows by one at every take-over.
+role_read() {
+  ROLE=none; EPOCH=0
+  if [ -f "$ROLEF" ]; then read -r ROLE EPOCH _ < "$ROLEF"; fi
+  case "$ROLE" in primary|spare|fenced|none) ;; *) die "the role marker $ROLEF is damaged" ;; esac
+  case "$EPOCH" in ''|*[!0-9]*) die "the role marker $ROLEF is damaged" ;; esac
+}
+role_write() {
+  mkdir -p "$BASE" "$LOGS" || die "cannot create $BASE"
+  printf '%s %s %s\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$ROLEF.new" && mv "$ROLEF.new" "$ROLEF" || die "could not write $ROLEF"
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $(id -un) role $1 epoch $2: $3" >> "$LOGS/role.log"
+}
+role_log() { mkdir -p "$LOGS"; echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $(id -un) $*" >> "$LOGS/role.log"; }
+# Ask the other machine for its role. Sets PROLE PEPOCH PSVC; fails when it does not answer.
+peer_ask() {
+  PROLE=; PEPOCH=; PSVC=
+  case "$PEER_ORC" in *\'*) die "PEER_ORC in orc.conf must not hold a quote" ;; esac
+  out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$PEER" "sh '$PEER_ORC' role" 2>>"$LOGS/peer.err" < /dev/null) || return 1
+  for w in $out; do
+    case "$w" in role=*) PROLE=${w#role=} ;; epoch=*) PEPOCH=${w#epoch=} ;; service=*) PSVC=${w#service=} ;; esac
+  done
+  case "$PEPOCH" in ''|*[!0-9]*) return 1 ;; esac
+  [ -n "$PROLE" ] && [ -n "$PSVC" ]
+}
+stamp_time() {
+  # 20261222T120000Z -> hh:mm on this machine's clock
+  date -d "$(echo "$1" | sed 's/^\(....\)\(..\)\(..\)T\(..\)\(..\)\(..\)Z$/\1-\2-\3 \4:\5:\6 UTC/')" +%H:%M 2>/dev/null || echo "$1"
+}
+# A copy that still checks out: its folder, SHA256SUMS matches, the file list matches, the run says complete.
+copy_good() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/SHA256SUMS" ] && [ -f "$1/backup-status.json" ] || return 1
+  (cd "$1" && sha256sum -c --quiet --strict SHA256SUMS) > /dev/null 2>&1 || return 1
+  [ "$(cut -c67- "$1/SHA256SUMS" | sort)" = "$(cd "$1" && find . -type f ! -name SHA256SUMS | sort)" ] || return 1
+  "$PY" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status")!="complete")' "$1/backup-copy-run.json" 2>/dev/null
 }
 need_install() { [ -x "$PY" ] || die "not installed yet: run  sh orc.sh setup"; }
 hc() { [ -f "$CFG" ] || die "no settings file yet: run  sh orc.sh setup"; if [ "$MODE" = tunnel ]; then "$@"; else "$@" --config "$CFG"; fi; }
@@ -156,7 +199,18 @@ user)
   fi ;;
 start)
   need_install; running && die "already running"
+  if [ "$2" = --spare-is-stopped ]; then
+    [ -n "$3" ] || die "say why:  sh orc.sh start --spare-is-stopped \"REASON\""
+    printf '%s\n' "$3" > "$BASE/gate.override" || die "could not write $BASE/gate.override"
+    role_log "start --spare-is-stopped: $3"
+  elif [ -n "$2" ]; then die "start takes no word but  --spare-is-stopped \"REASON\""
+  fi
   write_config
+  if managed; then
+    grep -q '^ExecStartPre=.* gate$' "$UNIT" || die "the unit $UNIT predates the role gate: sh orc.sh service off, then service on"
+  else
+    sh "$SELF" gate || die "the role gate refused the start (see the lines above)"
+  fi
   if managed; then
     systemctl --user start "$UNITNAME.service" || die "systemd could not start it; see  systemctl --user status $UNITNAME.service"
   else
@@ -182,6 +236,19 @@ stop)
   say "STOPPED" ;;
 status)
   need_install
+  role_read
+  case "$ROLE" in
+    spare)
+      if [ -f "$BASE/copies/last" ]; then last="last copy $(stamp_time "$(cat "$BASE/copies/last")")"; else last="no copy yet"; fi
+      running && echo "spare: $last, RUNNING (a spare must be stopped)" || echo "spare: $last, stopped"
+      [ -f "$BASE/drill.last" ] && cat "$BASE/drill.last" ;;
+    primary)
+      if [ -f "$BASE/ship.last" ]; then last="last ship $(stamp_time "$(cat "$BASE/ship.last")")"; else last="no ship yet"; fi
+      echo "primary: epoch $EPOCH, $last"
+      [ -f "$BASE/status.line" ] && cat "$BASE/status.line" ;;
+    fenced) echo "fenced: the other machine took over (epoch $EPOCH); this one must stay stopped until a fail-back" ;;
+    none) echo "no role set (sh orc.sh role primary, or spare)" ;;
+  esac
   if managed; then how="systemd user service $UNITNAME"; else how="background process, pid $(cat "$PIDF" 2>/dev/null)"; fi
   running && say "service is running ($how)" || say "service is NOT running"
   hc "$PY" "$KIT/office_service.py" health --root "$RT" --port "$PORT" ;;
@@ -245,6 +312,7 @@ service)
       echo "[Service]"
       echo "Type=simple"
       echo "Environment=PATH=$PATH"
+      echo "ExecStartPre=/bin/sh $SELF gate"
       echo "ExecStart=$PY $KIT/office_service.py run --root $RT --logs $LOGS --config $CFG --port $PORT --stop-seconds 5"
       echo "KillMode=mixed"
       echo "TimeoutStopSec=30"
@@ -270,9 +338,17 @@ service)
   esac ;;
 ship)
   need_install
-  [ -n "${SPARE:-}" ] || die "no spare named: set SPARE in orc.conf to the ssh name of the spare machine: NOT SHIPPED"
-  [ -n "${SPARE_ORC:-}" ] || die "set SPARE_ORC in orc.conf to the path of orc.sh on the spare: NOT SHIPPED"
-  case "$SPARE_ORC" in *\'*) die "SPARE_ORC in orc.conf must not hold a quote: NOT SHIPPED" ;; esac
+  [ -n "$PEER" ] || die "no spare named: set PEER (SPARE in an older orc.conf) to the ssh name of the spare: NOT SHIPPED"
+  [ -n "$PEER_ORC" ] || die "set PEER_ORC (SPARE_ORC in an older orc.conf) to the path of orc.sh on the spare: NOT SHIPPED"
+  case "$PEER_ORC" in *\'*) die "PEER_ORC in orc.conf must not hold a quote: NOT SHIPPED" ;; esac
+  role_read
+  [ "$ROLE" = primary ] || die "this machine is not the primary (role: $ROLE): NOT SHIPPED"
+  peer_ask || die "the spare does not answer over ssh: NOT SHIPPED"
+  if [ "$PROLE" = primary ]; then
+    running && sh "$SELF" stop
+    role_write fenced "$PEPOCH" "ship found the other machine primary (epoch $PEPOCH); stopped and fenced"
+    die "the other machine is the primary now (epoch $PEPOCH): this one is stopped and fenced: NOT SHIPPED"
+  fi
   running || die "the service is not running here, so there is nothing to back up: NOT SHIPPED"
   "$PY" "$KIT/admin.py" --root "$RT" backup --all > "$LOGS/ship-backup.out" 2>&1; brc=$?
   "$PY" "$KIT/admin.py" --root "$RT" backup-status --require-complete > "$LOGS/ship-status.out" 2> "$LOGS/ship-status.err"; src=$?
@@ -299,7 +375,7 @@ print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")!="comp
     rm -rf "$OUT"
     die "could not write the checksums: NOT SHIPPED"
   fi
-  if ! tar -C "$BASE/ship" -cf - "$STAMP" | ssh -o BatchMode=yes -o ConnectTimeout=20 "$SPARE" "sh '$SPARE_ORC' receive $STAMP" > "$LOGS/ship-send.out" 2>&1; then
+  if ! tar -C "$BASE/ship" -cf - "$STAMP" | ssh -o BatchMode=yes -o ConnectTimeout=20 "$PEER" "sh '$PEER_ORC' receive $STAMP" > "$LOGS/ship-send.out" 2>&1; then
     tail -5 "$LOGS/ship-send.out" >&2
     rm -rf "$OUT"
     die "the spare did not take copy $STAMP (see the lines above and $LOGS/ship-send.out): NOT SHIPPED"
@@ -310,6 +386,9 @@ print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")!="comp
   say "SHIPPED $STAMP to the spare" ;;
 receive)
   need_install
+  role_read
+  case "$ROLE" in spare|fenced) ;; *) die "this machine is the $ROLE, not a spare: it takes no copy" ;; esac
+  running && die "the service runs here: a machine that takes copies must be stopped"
   STAMP=$2
   case "$STAMP" in
     [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
@@ -347,6 +426,141 @@ receive)
     done
   fi
   say "RECEIVED $STAMP: $count files, checksums verified; keeping the newest $KEEP copies" ;;
+role)
+  if [ -z "$2" ]; then
+    role_read
+    if running; then svc=running; else svc=stopped; fi
+    echo "role=$ROLE epoch=$EPOCH service=$svc"; exit 0
+  fi
+  case "$2" in primary|spare) ;; *) die "say  sh orc.sh role primary  or  sh orc.sh role spare" ;; esac
+  [ -f "$ROLEF" ] && die "the role is already set ($(cat "$ROLEF")); it changes only through take-over"
+  role_write "$2" 1 "set by hand"
+  say "ROLE $2" ;;
+gate)
+  # Runs before every start: by orc.sh start, and by systemd (ExecStartPre), so a reboot cannot skip it.
+  role_read
+  case "$ROLE" in
+    primary) ;;
+    spare) die "this machine is the spare: its service starts only through  sh orc.sh take-over" ;;
+    fenced) die "this machine was fenced: the other machine took over (epoch $EPOCH). It stays stopped until a fail-back" ;;
+    *) die "no role set: sh orc.sh role primary (or spare)" ;;
+  esac
+  [ -n "$PEER" ] || { say "gate: primary, no other machine named"; exit 0; }
+  if peer_ask; then
+    if [ "$PROLE" = primary ]; then
+      if [ "$PEPOCH" -gt "$EPOCH" ]; then
+        role_write fenced "$PEPOCH" "the gate found the other machine primary at a newer epoch"
+        die "the other machine took over (epoch $PEPOCH, ours $EPOCH): this one is now fenced and stays stopped"
+      fi
+      die "the other machine also says primary (epoch $PEPOCH, ours $EPOCH): both must never run; nothing started"
+    fi
+    [ "$PSVC" = stopped ] || die "the other machine ($PROLE) has its service running: nothing started"
+    rm -f "$BASE/status.line"
+    say "gate: primary (epoch $EPOCH); the other machine is $PROLE and stopped"; exit 0
+  fi
+  if [ -f "$BASE/gate.override" ] && [ -n "$(find "$BASE/gate.override" -mmin -10)" ]; then
+    reason=$(cat "$BASE/gate.override")
+    rm -f "$BASE/gate.override"
+    role_log "gate: the other machine does not answer; started on the typed reason: $reason"
+    rm -f "$BASE/status.line"
+    say "gate: the other machine does not answer; started on the typed reason"; exit 0
+  fi
+  echo 'primary: NOT STARTED, spare unreachable; type: sh orc.sh start --spare-is-stopped "reason"' > "$BASE/status.line"
+  role_log "gate: refused, the other machine does not answer"
+  die 'primary: NOT STARTED, spare unreachable; type: sh orc.sh start --spare-is-stopped "reason"' ;;
+fence)
+  # Run over ssh by the other machine's take-over: this one becomes fenced and stops.
+  E=$2
+  case "$E" in ''|*[!0-9]*) die "fence needs an epoch" ;; esac
+  role_read
+  [ "$E" -gt "$EPOCH" ] || die "fence epoch $E is not newer than ours ($EPOCH)"
+  running && sh "$SELF" stop
+  role_write fenced "$E" "fenced by the other machine's take-over"
+  say "FENCED at epoch $E" ;;
+take-over)
+  need_install
+  OFF=; CRED=keep; shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --primary-is-off) [ -n "$2" ] || die "say why:  sh orc.sh take-over --primary-is-off \"REASON\""; OFF=$2; shift 2 ;;
+      --revoke-credentials) CRED=revoke; shift ;;
+      *) die "take-over takes  --primary-is-off \"REASON\"  and  --revoke-credentials  only" ;;
+    esac
+  done
+  role_read; ROLE0=$ROLE; EPOCH0=$EPOCH
+  case "$ROLE" in
+    spare|fenced) ;;
+    primary) die "this machine is already the primary (epoch $EPOCH): a second take-over is refused; fail back first" ;;
+    *) die "no role set on this machine" ;;
+  esac
+  running && die "the service runs here: stop it first"
+  [ -n "$PEER" ] && [ -n "$PEER_ORC" ] || die "set PEER and PEER_ORC in orc.conf to the other machine"
+  "$PY" "$KIT/admin.py" --root "$RT" restore-new --help 2>/dev/null | grep -q -- '--same-name' \
+    || die "this release cannot restore a project under its own name (restore-new --same-name, kittrial-9oyn): take-over needs a release that can. Nothing was changed."
+  if peer_ask; then
+    [ "$PSVC" = stopped ] || die "the other machine answers and its service is running ($PROLE): take-over refused. Stop it there first."
+    how="the other machine answered: $PROLE, epoch $PEPOCH, stopped"
+  else
+    [ -n "$OFF" ] || die "the other machine does not answer. That alone is not enough. If you know it is off, type:  sh orc.sh take-over --primary-is-off \"REASON\""
+    how="the other machine does not answer; typed --primary-is-off: $OFF"; PEPOCH=0
+  fi
+  [ -n "$OFF" ] && role_log "take-over --primary-is-off: $OFF"
+  role_log "take-over started: $how"
+  COPIES=$BASE/copies; C=
+  for c in $(ls "$COPIES" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z$' | sort -r); do
+    if copy_good "$COPIES/$c"; then C=$c; break; fi
+    say "copy $c does not check out; passing over it"
+  done
+  [ -n "$C" ] || die "no copy here checks out: nothing to take over from. Nothing was changed."
+  say "using copy $C ($(stamp_time "$C"))"
+  NEW=$EPOCH; [ "$PEPOCH" -gt "$NEW" ] && NEW=$PEPOCH; NEW=$((NEW+1))
+  if ssh -o BatchMode=yes -o ConnectTimeout=10 "$PEER" "sh '$PEER_ORC' fence $NEW" >> "$LOGS/take-over.out" 2>&1 < /dev/null; then
+    role_log "take-over: the other machine is fenced at epoch $NEW"
+  else
+    role_log "take-over: could not fence the other machine (its own gate refuses it at start)"
+  fi
+  NOW=$(date -u +%Y%m%dT%H%M%SZ); NEXT=$BASE/runtime.next
+  [ -e "$NEXT" ] && die "$NEXT is left from an earlier take-over: look at it and move it aside. Nothing was changed."
+  failed() {
+    [ -e "$NEXT" ] && mv "$NEXT" "$BASE/runtime.next.failed-$NOW"
+    role_write "$ROLE0" "$EPOCH0" "take-over failed: $1"
+    die "TAKE-OVER FAILED: $1. This machine is $ROLE0 again and its service is stopped."
+  }
+  "$PY" "$KIT/office_service.py" prepare --root "$NEXT" --db-port "$DBPORT" >> "$LOGS/take-over.out" 2>&1 || failed "could not prepare $NEXT"
+  mkdir -p "$NEXT/backups" && cp -pR "$COPIES/$C/." "$NEXT/backups/" || failed "could not copy $C into $NEXT"
+  rm -f "$NEXT/backups/SHA256SUMS"
+  names=$("$PY" -c 'import json,sys
+r=json.load(open(sys.argv[1]))
+print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")=="complete"))' "$NEXT/backups/backup-status.json" 2>/dev/null)
+  [ -n "$names" ] || failed "copy $C lists no complete project"
+  last=; for n in $names; do last=$n; done
+  : > "$LOGS/take-over-restore.out"
+  for n in $names; do
+    if [ "$n" = "$last" ] && [ -f "$NEXT/backups/http-state.json" ]; then
+      "$PY" "$KIT/admin.py" --root "$NEXT" restore-new "$n" "$n" --same-name --restore-http-state --credentials "$CRED" > "$LOGS/take-over-http.out" 2>&1 \
+        || { cat "$LOGS/take-over-http.out" >> "$LOGS/take-over-restore.out"; failed "the restore of $n (with the web state) failed; see $LOGS/take-over-restore.out"; }
+      cat "$LOGS/take-over-http.out" >> "$LOGS/take-over-restore.out"
+    else
+      "$PY" "$KIT/admin.py" --root "$NEXT" restore-new "$n" "$n" --same-name >> "$LOGS/take-over-restore.out" 2>&1 \
+        || failed "the restore of $n failed; see $LOGS/take-over-restore.out"
+    fi
+  done
+  if [ -e "$RT" ]; then mv "$RT" "$BASE/runtime.spare-$NOW" || failed "could not set $RT aside"; fi
+  mv "$NEXT" "$RT" || { mv "$BASE/runtime.spare-$NOW" "$RT"; failed "could not move $NEXT into place"; }
+  role_write primary "$NEW" "take-over from copy $C ($how)"
+  [ -n "$OFF" ] && printf '%s\n' "take-over: $OFF" > "$BASE/gate.override"
+  if ! sh "$SELF" start; then
+    sh "$SELF" stop
+    rm -f "$BASE/gate.override"
+    mv "$RT" "$BASE/runtime.next.failed-$NOW"
+    [ -e "$BASE/runtime.spare-$NOW" ] && mv "$BASE/runtime.spare-$NOW" "$RT"
+    role_write "$ROLE0" "$EPOCH0" "take-over failed at start"
+    die "TAKE-OVER FAILED: the service did not start. This machine is $ROLE0 again and its service is stopped; the restored runtime is kept as runtime.next.failed-$NOW."
+  fi
+  rm -f "$BASE/gate.override"
+  echo "What the web-state restore says came back (revoke these again by hand if they should stay off):"
+  cat "$LOGS/take-over-http.out" 2>/dev/null
+  say "TAKE-OVER DONE: this machine is the primary (epoch $NEW), from copy $C. The old runtime is kept as runtime.spare-$NOW. Point each agent's Bridge here." ;;
 *)
-  sed -n '2,21p' "$0" ;;
+  sed -n '2,24p' "$0" ;;
 esac
