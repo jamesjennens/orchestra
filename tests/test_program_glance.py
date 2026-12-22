@@ -16,7 +16,7 @@ sys.path.insert(0, str(KIT / 'tests'))
 import lanes
 import program_view
 import waits
-from program_glance_rows import Rows, expected_entry_rows
+from program_glance_rows import Rows, expected_entry_rows, expected_history_rows
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 OPERATOR = 'ops-james'
@@ -172,6 +172,24 @@ class ExpectedAreaTests(unittest.TestCase):
         self.assertEqual({'state': 'none', 'areas': []}, read([], [OPERATOR]))
         # an acceptance by someone who is no operator is inert: nothing is expected
         self.assertEqual('none', read(expected_entry_rows('Expected areas: north'), [])['state'])
+
+    def test_the_live_accepted_revision_counts_under_a_newer_draft_or_inert_acceptance(self):
+        # r2 (A-06, agy F5): the catalog keeps the live accepted record when a newer revision is a draft or carries
+        # only inert acceptance evidence; that record is the expected list. A draft alone still counts for nothing.
+        import reference_records
+        read = needed('expected_areas')
+        for newer in ('draft', 'inert'):
+            rows = expected_history_rows('Expected areas: north, south', 'Expected areas: west', newer)
+            entry = next(e for e in reference_records.catalog(rows, [OPERATOR])[0]
+                         if e.get('key') == 'dashboard.expected-areas')
+            self.assertEqual(('accepted', newer == 'inert'), (entry['state'], bool(entry.get('acceptance_inert'))),
+                             newer)
+            self.assertEqual({'state': 'ok', 'areas': ['north', 'south']}, read(rows, [OPERATOR]), newer)
+        # with the second operator listed too, revision 2 is live and is the list
+        rows = expected_history_rows('Expected areas: north, south', 'Expected areas: west', 'inert')
+        self.assertEqual({'state': 'ok', 'areas': ['west']}, read(rows, [OPERATOR, 'ops-gone']))
+        # neither revision live: nothing is expected
+        self.assertEqual({'state': 'none', 'areas': []}, read(rows, []))
 
     def test_a_line_that_does_not_read_exactly_is_unreadable_never_guessed(self):
         read = needed('expected_areas')

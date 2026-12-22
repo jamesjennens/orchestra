@@ -111,9 +111,27 @@ class MilestoneTests(unittest.TestCase):
     def test_no_milestone_is_an_empty_list_not_an_error(self):
         self.assertEqual({'state': 'ok', 'total': 0, 'items': []}, milestones([row('t', issue_type='task')]))
 
+    def test_an_internal_row_is_no_milestone_and_no_child(self):
+        # r2, A-04: the task routes' ordinary-task rule (no merge slot, no record anchor) before the fold.
+        import reserved_comments
+        anchor = row('m8', 'Target: 2026-12-28')
+        anchor['labels'] = ['reference']
+        anchor['comments'] = [{'id': 'c-m8', 'text': reserved_comments.REFERENCE_ENTRY_PREFIX + '{}'}]
+        self.assertTrue(reserved_comments.is_record_anchor(anchor))
+        slot_child = row('north-merge-slot', issue_type='task', parent='m1')
+        anchor_child = row('c9', issue_type='task', parent='m1')
+        anchor_child['labels'] = ['reference']
+        anchor_child['comments'] = [{'id': 'c-c9', 'text': reserved_comments.REFERENCE_ENTRY_PREFIX + '{}'}]
+        rows = [row('m1', 'Target: 2026-12-30'), row('c1', issue_type='task', parent='m1'), anchor,
+                row('south-merge-slot', 'Target: 2026-12-29'), slot_child, anchor_child]
+        found = milestones(rows)
+        self.assertEqual(['m1'], [item['id'] for item in found['items']])
+        self.assertEqual((1, 1, 1), (found['total'], found['items'][0]['children_total'],
+                                     found['items'][0]['children_open']))
+
     def test_the_block_carries_milestones(self):
-        block = program_view.glance_block({'items': [], 'silent': [], 'stale': []}, {'flags': {}},
-                                          milestones=milestones([row('m1', 'Target: 2026-12-30')]))
+        block = needed('glance_block')({'items': [], 'silent': [], 'stale': []}, {'flags': {}},
+                                       milestones=milestones([row('m1', 'Target: 2026-12-30')]))
         self.assertEqual(['m1'], [item['id'] for item in block['milestones']['items']])
 
 

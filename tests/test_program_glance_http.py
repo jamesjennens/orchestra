@@ -323,8 +323,9 @@ class GlanceAuthorizationTests:
         self.assertNotIn('Ivy quiet task', json.dumps(answer))
 
     def test_a8_an_agent_credential_reads_only_its_grant_list(self):
-        rows = {row['area']: row for row in self.request(
-            'GET', '/v1/projects/prog/program?view=glance', token=self.tokens['wren']).data['areas']['items']}
+        answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.tokens['wren'])
+        self.assertEqual(200, answer.status, answer.data)
+        rows = {row['area']: row for row in answer.data['areas']['items']}
         self.assertEqual(program_view.area_row('north', 'linked'), rows['north'])
         self.assertTrue(self.rows('vera')['north']['visible'])          # its owner reads north
 
@@ -337,7 +338,80 @@ class GlanceAuthorizationTests:
         self.assertEqual(200, same.status, same.data)
         for query in ('?limit=1&cursor=', '?view=full&limit=1&cursor='):
             other = self.request('GET', '/v1/projects/prog/program' + query + cursor, token=self.tokens['nora'])
+            self.assertEqual(409, other.status, (query, other.data))
             self.assertEqual((409, 'conflict'), (other.status, other.data['error']['code']), (query, other.data))
+
+    def read_with(self, who, view, during):
+        """One program read by ``who`` in ``view``; ``during()`` runs once, after the backend's first read."""
+        inner, ran = self.backend.program, []
+
+        def program(*args, **kw):
+            answer = inner(*args, **kw)
+            if not ran:
+                ran.append(1)
+                during()
+            return answer
+        self.backend.program = program
+        try:
+            query = '?view=glance' if view == 'glance' else ''
+            return self.request('GET', '/v1/projects/prog/program' + query, token=self.tokens[who])
+        finally:
+            self.backend.program = inner
+
+    def test_a12_a_coordinator_demoted_during_the_read_keeps_no_area_wide_row(self):
+        # r2, A-02: sam coordinates north, so north is read at "all" by sam's own role (no program widening). sam is
+        # demoted to viewer between the read and the recheck: still a reader, but the area-wide rows were read with
+        # a scope sam no longer has. The area is lost: hidden and read again without it.
+        self.member('north', 'sam', 'coordinator')
+        self.assertIn('Jo overdue wait', json.dumps(self.glance('sam')))           # the fixture: sam reads it whole
+        for view in ('glance', 'full'):
+            self.member('north', 'sam', 'coordinator')
+            answer = self.read_with('sam', view, lambda: self.member('north', 'sam', 'viewer'))
+            self.assertEqual(200, answer.status, (view, answer.data))
+            rows = {row['area']: row for row in answer.data['areas']['items']}
+            self.assertEqual(program_view.area_row('north', 'linked'), rows['north'], view)
+            for title in ('Jo overdue wait', 'Ivy quiet task'):
+                self.assertNotIn(title, json.dumps(answer.data), view)
+
+    def test_a13_program_membership_lost_after_the_read_is_the_one_404(self):
+        # r2, A-03: nora reads prog (viewer) and owns north. Losing prog after the read, with north kept, answers
+        # the program gate's own 404, with nothing of the program.
+        missing = self.request('GET', '/v1/projects/nosuch/program?view=glance', token=self.tokens['nora'])
+        self.assertEqual(404, missing.status)
+        for view in ('glance', 'full'):
+            self.member('prog', 'nora', 'viewer')
+            answer = self.read_with('nora', view, lambda: self.unmember('prog', 'nora'))
+            error = answer.data.get('error') or {}
+            self.assertEqual((404, missing.data['error']['code'], missing.data['error']['message']),
+                             (answer.status, error.get('code'), error.get('message')), view)
+            for name in ('areas', 'program', 'expected', 'requirements', 'coverage'):
+                self.assertNotIn(name, answer.data, view)
+
+    def test_a13_a_401_from_an_area_recheck_is_the_pages_401(self):
+        # r2, A-03: a 401 met while rechecking an area is the page's 401, never a lost area (with a re-read
+        # that then answers 200).
+        real = self.service.coordinators_of
+        failed = []
+
+        def coordinators_of(principal, project_id):
+            if project_id == 'north' and not failed:
+                failed.append(project_id)
+                raise http_service.HttpError(401, 'unauthenticated', 'Session expired')
+            return real(principal, project_id)
+        with patch.object(self.service, 'coordinators_of', coordinators_of):
+            answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.tokens['nora'])
+        self.assertEqual(['north'], failed)
+        self.assertEqual(401, answer.status, answer.data)
+        self.assertNotIn('areas', answer.data)
+
+    def test_a13_a_session_ended_during_the_read_is_the_pages_401(self):
+        # r2, A-03: the caller's session ends between the read and the rechecks (logged out elsewhere).
+        token = self.login('nora', 'nora-password-1')[0]
+        self.tokens['nora-2'] = token
+        answer = self.read_with('nora-2', 'glance', lambda: self.request('DELETE', '/v1/sessions/current',
+                                                                         token=token))
+        self.assertEqual(401, answer.status, answer.data)
+        self.assertNotIn('areas', answer.data)
 
     def test_rows_name_their_lanes_and_never_show_an_actor_id(self):
         north = self.rows('nora')['north']['glance']
@@ -697,19 +771,34 @@ class GlanceTodoTests:
 
     def test_a10_owner_todos_are_attached_only_after_the_last_check(self):
         inner = self.backend.program
+        events = []                     # r2 (agy F2): every backend read and every to-do read, in order
 
         def program(*args, **kw):
             answer = inner(*args, **kw)
+            events.append(('read', None))
             if not getattr(self, 'removed', False):
                 self.removed = True
                 self.unmember('north', 'stu')
             return answer
         self.backend.program = program
-        answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.tokens['stu'])
+        real_list = owner_todos.OwnerTodos.list_todos
+
+        def list_todos(todos, principal, project_id, query):
+            events.append(('todos', project_id))
+            return real_list(todos, principal, project_id, query)
+        with patch.object(owner_todos.OwnerTodos, 'list_todos', list_todos):
+            answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.tokens['stu'])
         self.assertEqual(200, answer.status, answer.data)
         rows = {row['area']: row for row in answer.data['areas']['items']}
         self.assertEqual(program_view.area_row('north', 'linked'), rows['north'])      # G11
         self.assertNotIn('North todo for Ivy', json.dumps(answer.data))
+        # The lost area's ledger is never read, and every to-do read comes after the last backend read (AM5).
+        self.assertNotIn(('todos', 'north'), events, events)
+        reads = [index for index, (kind, _) in enumerate(events) if kind == 'read']
+        todos = [index for index, (kind, _) in enumerate(events) if kind == 'todos']
+        self.assertEqual(2, len(reads), events)
+        self.assertTrue(todos and min(todos) > max(reads), events)
+        self.assertEqual([('todos', 'south')], [events[index] for index in todos], events)
 
     def test_c4_one_ledger_read_per_readable_area_and_none_without_a_ledger(self):
         opened = []
@@ -735,6 +824,28 @@ class GlanceTodoTests:
                 if row.get('glance'):
                     self.assertEqual(EMPTY_TODOS, row['glance'].get('owner_todos'))
 
+    def test_t7_a_todo_row_that_does_not_decode_gives_the_unavailable_block_and_the_page_whole(self):
+        # r2, A-05: a stored horizon out of range (the schema allows any integer) made list_todos raise IndexError
+        # and the page answer 500. It is that area's block marked unavailable; the other area is untouched.
+        with closing(sqlite3.connect(self.store.records.path)) as db, db:
+            db.execute("UPDATE owner_todos SET horizon=7 WHERE title='North todo for Ivy'")
+        answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.tokens['ivy'])
+        self.assertEqual(200, answer.status, answer.data)
+        rows = {row['area']: row for row in answer.data['areas']['items']}
+        self.assertEqual({'state': 'unavailable', 'open': 0, 'open_more': False, 'overdue': 0, 'items': []},
+                         rows['north']['glance']['owner_todos'])
+        self.assertEqual(['South todo for Ivy'], self.titles(rows['south']['glance']['owner_todos']))
+        self.assertIn('waits', rows['north']['glance'])
+
+    def test_t8_a_401_from_the_todo_read_is_the_pages_401(self):
+        # r2 (agy F1): a lost session met by the to-do read is the page's own 401, never an empty block (AM10).
+        def list_todos(todos, principal, project_id, query):
+            raise http_service.HttpError(401, 'unauthenticated', 'Session expired')
+        with patch.object(owner_todos.OwnerTodos, 'list_todos', list_todos):
+            answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.tokens['ivy'])
+        self.assertEqual(401, answer.status, answer.data)
+        self.assertNotIn('areas', answer.data)
+
     def test_no_todo_of_an_unreadable_area_is_anywhere_in_the_answer(self):
         for who in ('vera', 'cleo', 'nora'):
             text = json.dumps(self.glance(who))
@@ -749,3 +860,78 @@ class InProcessGlanceTodoTests(GlanceTodoTests, GlanceCase):
 @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 class EndpointGlanceTodoTests(GlanceTodoTests, GlanceCase):
     mode = 'endpoint'
+
+
+# -- r2 (unit A review rc-6505A, item A-01): the host path's own scope for a bound or project-only key -------------
+import inspect  # noqa: E402
+import shutil  # noqa: E402
+
+
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class HostScopeTests(GlanceCase):
+    """A-01: the endpoint's program read on the HOST path (no web service), in both views. A project-only key and a
+    key bound to a non-operator principal read each area's lanes, waits and stalls at ``own``, the scope the
+    ordinary Lanes and Waiting reads give them (``endpoint.lanes_scope_for``); the host route with no key, and a key
+    bound to an operator, read ``all``. Driven through ``endpoint.execute``, the host's own entry, with the
+    authority state at the host's path and the registry giving the actor to the key's principal."""
+
+    mode = 'endpoint'
+    ACTOR = 'kim-host'
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp_path / 'endpoint-root'
+        shutil.copyfile(str(self.store.path), str(self.root / 'http-state.json'))
+
+    def host(self, view, key_projects=None, key_principal=None, owner=None):
+        endpoint = fixture.endpoint
+        owners = {self.ACTOR: owner or key_principal, OPERATOR: 'p-ops'}
+        request = {'action': 'program', 'project': 'prog', 'actor': self.ACTOR,
+                   'args': ['--view', view] if view == 'glance' else []}
+        with patch('sessions.owners', lambda path: dict(owners)):
+            done = endpoint.execute(self.root, request, key_projects=key_projects, key_principal=key_principal)
+        self.assertEqual(0, done.get('returncode'), done)
+        return json.loads(done['stdout'])
+
+    @staticmethod
+    def north(answer):
+        return next(row for row in answer['areas']['items'] if row['area'] == 'north')
+
+    def assert_own(self, answer, view, who):
+        north = self.north(answer)
+        self.assertTrue(north.get('visible'), (who, view))
+        text = json.dumps(answer)
+        for title in ('Jo overdue wait', 'Ivy quiet task'):
+            self.assertNotIn(title, text, (who, view))
+        if view == 'glance':
+            self.assertEqual(('own', 'own', 0, 0),
+                             (north['glance']['waits']['scope'], north['glance']['stalls']['scope'],
+                              north['glance']['waits']['total'], north['glance']['stalls']['total']), (who, view))
+        else:
+            self.assertEqual([], north.get('lanes_rows'), (who, view))
+
+    def assert_all(self, answer, view, who):
+        north = self.north(answer)
+        self.assertTrue(north.get('visible'), (who, view))
+        if view == 'glance':
+            self.assertEqual(('all', 2), (north['glance']['stalls']['scope'], north['glance']['stalls']['total']),
+                             (who, view))
+            self.assertIn('Jo overdue wait', json.dumps(answer), (who, view))
+        else:
+            self.assertEqual(2, len(north.get('lanes_rows') or []), (who, view))
+
+    def test_a01_a_project_only_key_reads_its_own_lane_in_both_views(self):
+        for view in ('glance', 'full'):
+            self.assert_own(self.host(view, key_projects=['prog', 'north', 'south']), view, 'project-only key')
+
+    def test_a01_a_key_bound_to_a_non_operator_reads_its_own_lane_in_both_views(self):
+        if 'key_principal' not in inspect.signature(fixture.endpoint.program_answer).parameters:
+            raise AssertionError('program_answer is not given the key principal: a bound key reads at "all"')
+        for view in ('glance', 'full'):
+            self.assert_own(self.host(view, key_projects=['prog', 'north', 'south'], key_principal='p-kim'), view,
+                            'bound key')
+
+    def test_a01_the_host_route_and_an_operator_key_still_read_every_lane(self):
+        for view in ('glance', 'full'):
+            self.assert_all(self.host(view), view, 'host route')
+            self.assert_all(self.host(view, key_principal='p-ops'), view, 'operator key')

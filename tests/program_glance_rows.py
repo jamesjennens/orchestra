@@ -93,3 +93,40 @@ def expected_entry_rows(statement, accepted=True, operator='ops-james'):
             native.actor = 'alice'
             rr.apply_native(payload, 'alice', native, Path(journal), operators=[operator])
     return native.rows
+
+
+def expected_history_rows(first, second, newer, operator='ops-james', old_operator='ops-gone'):
+    """r2 (A-06, agy F5): the rows of a ``dashboard.expected-areas`` entry with TWO revisions, written by the
+    reference catalog's own code. Revision 1 (``first``) is accepted by ``operator``; revision 2 (``second``) is a
+    contributor's revision on top of it, left a draft (``newer='draft'``), or accepted by ``old_operator``, who is
+    on no operator list when the entry is read (``newer='inert'``: that acceptance is inert)."""
+    import tempfile
+    from pathlib import Path
+    import reference_records as rr
+    from test_reference_records import RefNative, acceptance
+    key = 'dashboard.expected-areas'
+    native = RefNative()
+    native.seed('decision-42', issue_type='decision')
+    native.actor = operator
+    payload = {'schema_version': 1, 'operation': 'draft', 'operation_id': 'expected-areas-1', 'key': key,
+               'title': 'Expected areas', 'statement': first, 'authority': {'type': 'decision', 'id': 'decision-42'},
+               'owner': 'person:example', 'review_by': (datetime.date.today() + timedelta(days=90)).isoformat(),
+               'tags': [], 'decisions': [], 'acceptance_state': 'accepted', 'acceptance': acceptance()}
+    with tempfile.TemporaryDirectory() as journal:
+        rr.apply_native(payload, operator, native, Path(journal), operator=True, operators=[operator])
+        row, _ = rr.anchor_for(rr.read_key_rows(native, key), key)
+        digest = rr.existing_revisions(row)[1]['sha256']
+        native.actor = 'alice'
+        revised = {name: value for name, value in payload.items() if name not in ('acceptance_state', 'acceptance')}
+        revised.update(operation='revise', operation_id='expected-areas-2', revision=2, expected_sha256=digest,
+                       statement=second)
+        rr.apply_native(revised, 'alice', native, Path(journal), operators=[operator])
+        if newer == 'inert':
+            row, _ = rr.anchor_for(rr.read_key_rows(native, key), key)
+            digest = rr.existing_revisions(row)[2]['sha256']
+            native.actor = old_operator
+            rr.apply_native({'schema_version': 1, 'operation_id': 'expected-areas-accept-2', 'operation': 'accept',
+                             'key': key, 'revision': 2, 'record_sha256': digest, 'acceptance_state': 'accepted',
+                             'acceptance': acceptance()}, old_operator, native, Path(journal), operator=True,
+                            operators=[old_operator])
+    return native.rows

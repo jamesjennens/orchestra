@@ -128,6 +128,30 @@ class ReleaseTests(unittest.TestCase):
                              set(row))
             self.assertNotIn(ACTOR, str(row))
 
+    def test_an_internal_row_counts_toward_no_release(self):
+        # r2, A-04: the task lifecycle route reads ordinary tasks only (web_lifecycle.task_state: no merge slot, no
+        # record anchor); the fold now uses the same rule, so an internal row with otherwise qualifying facts adds
+        # no task to a release.
+        import reserved_comments
+        s = Scenario()
+        s.run('R1')
+        before = releases(s.store.rows)['items'][0]['tasks']
+        tasks = [entry['id'] for entry in lifecycle.scoped_evidence(s.store.rows, ('deployed',))
+                 if any((sc.get('deployed') or {}).get('value') == 'passed' for sc in entry['scopes'])]
+        self.assertGreaterEqual(len(tasks), 2)
+        for task, internal in zip(tasks, ('merge-slot', 'record-anchor')):
+            rows = copy.deepcopy(s.store.rows)
+            row = next(r for r in rows if r.get('id') == task)
+            if internal == 'merge-slot':
+                row['issue_type'] = 'merge-slot'
+            else:
+                row['labels'] = list(row.get('labels') or []) + ['reference']
+                row['comments'] = list(row.get('comments') or []) + [
+                    {'id': 'anchor-%s' % task, 'text': reserved_comments.REFERENCE_ENTRY_PREFIX + '{}'}]
+                self.assertTrue(reserved_comments.is_record_anchor(row))
+            after = releases(rows)['items']
+            self.assertEqual(before - 1, after[0]['tasks'] if after else 0, internal)
+
 
 class ArgumentTests(unittest.TestCase):
 
