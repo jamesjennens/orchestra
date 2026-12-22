@@ -13,7 +13,19 @@ from pathlib import Path
 from unittest.mock import patch
 
 import client
+import record_json
 import review_workflow as rw
+
+# r2 (S1-02): the tests that assume a POSIX host branch on this flag, not on os.name directly,
+# so a gate run can set it False and exercise the branch a Windows runner takes.
+POSIX = os.name == 'posix'
+
+
+def nested(levels):
+    value = 'leaf'
+    for _ in range(levels):
+        value = [value]
+    return value
 
 
 class Carry(unittest.TestCase):
@@ -288,7 +300,12 @@ class Carry(unittest.TestCase):
         self.git('bundle', 'create', str(other), 'second')
         real_run = subprocess.run
         def swap(argv, **kwargs):
-            other.replace(self.path)
+            if POSIX:
+                other.replace(self.path)
+            else:
+                # Windows refuses a rename over a file the observer still holds open (WinError 5).
+                # It allows a rewrite in place, which changes PATH's bytes just the same.
+                self.path.write_bytes(other.read_bytes())
             return real_run(argv, **kwargs)
         with patch.object(subprocess, 'run', side_effect=swap):
             code, _, err = self.carry()
@@ -307,7 +324,8 @@ class Carry(unittest.TestCase):
             copy = Path(argv[-1])
             copies.append(copy)
             self.assertNotEqual(self.path, copy)
-            self.assertEqual(0o700, stat.S_IMODE(copy.parent.stat().st_mode))
+            if POSIX:  # r2 (S1-02): Windows reports no POSIX permission bits.
+                self.assertEqual(0o700, stat.S_IMODE(copy.parent.stat().st_mode))
             self.assertEqual(self.path.read_bytes(), copy.read_bytes())
             self.assertIn('--no-optional-locks', argv[:i])
             env = kwargs['env']
@@ -324,6 +342,8 @@ class Carry(unittest.TestCase):
         self.assertFalse(copies[0].parent.exists())
 
     def test_fifo_refused_within_five_seconds(self):
+        if not hasattr(os, 'mkfifo'):  # r2 (S1-02): no FIFOs on Windows.
+            self.skipTest('this platform has no FIFOs (os.mkfifo)')
         self.path.unlink()
         os.mkfifo(self.path)
         program = ('import client, sys\n'
@@ -375,3 +395,130 @@ class Carry(unittest.TestCase):
             with self.assertRaises((OSError, ValueError)):
                 client.observe_bundle_private(self.path, lambda argv: '')
             self.assertEqual([], os.listdir(scratch), 'copy failure must remove the partial private copy and directory')
+
+    # --- r2 (kittrial-5bb.750 slice 1). S1-01: server output that can carry record or comment text is parsed through the guard.
+
+    def test_inlined_guard_agrees_with_record_json(self):
+        guard = getattr(client, 'guarded_json_loads', None)
+        self.assertIsNotNone(guard, 'client nesting guard (kittrial-5bb.750 r2)')
+        n = record_json.NESTING_MAX
+        texts = ['{"a": [1, {"b": null}]}', '[' * n + ']' * n, '[' * (n + 1) + ']' * (n + 1),
+                 '{"a":' * (n + 1) + '1' + '}' * (n + 1), '"' + '[' * 200 + '"',
+                 '["\\"' + '[' * 200 + '"]', '["\\\\", ' + '[' * (n + 1) + ']' * (n + 1) + ']',
+                 '[' * (n + 1), 'not json', '', json.dumps(nested(n)), json.dumps(nested(n + 1))]
+        def outcome(parse, text):
+            try:
+                return 'value', parse(text)
+            except ValueError as ex:
+                return 'refused', str(ex) if isinstance(ex, record_json.NestingError) or 'nested' in str(ex) else ''
+        for text in texts:
+            with self.subTest(text=text[:40]):
+                self.assertEqual(outcome(record_json.loads, text), outcome(guard, text),
+                                 'the inlined guard must answer as record_json.loads does')
+        with patch.object(json, 'loads', side_effect=RecursionError('deep')):
+            with self.assertRaisesRegex(ValueError, 'nested too deeply',
+                                        msg='a RecursionError from the parser must be the same refusal'):
+                guard('[]')
+
+    def test_review_read_is_parsed_through_the_guard(self):
+        self.state['note'] = nested(record_json.NESTING_MAX + 1)
+        code, _, err = self.carry()
+        self.assertNotEqual(0, code, 'a review read nested past the guard must be refused')
+        self.assertIn('nested too deeply', err)
+        self.assertEqual(1, len(self.reads))
+        self.assertEqual([], self.writes)
+
+    def test_receipt_is_parsed_through_the_guard(self):
+        receipt = json.dumps({'comment_id': 'written-1', 'note': nested(record_json.NESTING_MAX + 1)})
+        self.write_effect = lambda payload: dict(returncode=0, stdout=receipt, stderr='')
+        code, out, err = self.carry()
+        self.assertNotEqual(0, code, 'a receipt nested past the guard must not be taken as success')
+        self.assertNotIn('written-1', out)
+        self.assertIn('no comment id', err)
+        # A receipt that does not parse is an uncertain outcome: one replay, same payload.
+        self.assertEqual(2, len(self.writes))
+        self.assertEqual(self.writes[0], self.writes[1])
+
+    # --- S1-03: each safety check is pinned by an assertion (agy F1).
+
+    def symlink_or_skip(self, link, target):
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError, AttributeError) as ex:
+            self.skipTest('cannot create a symlink here: %s' % ex)
+
+    def test_symlinked_bundle_is_refused(self):
+        link = self.root / 'link.bundle'
+        self.symlink_or_skip(link, self.path)
+        code, _, err = self.carry(path=link)
+        self.assertNotEqual(0, code, 'a symlinked bundle path must be refused')
+        self.assertIn('must not be a symlink', err)
+        self.assertEqual([], self.reads)
+        self.assertEqual([], self.writes)
+
+    def test_link_that_appears_after_the_check_is_not_followed(self):
+        if not getattr(os, 'O_NOFOLLOW', 0):
+            self.skipTest('this platform has no O_NOFOLLOW')
+        link = self.root / 'link.bundle'
+        self.symlink_or_skip(link, self.path)
+        listed = []
+        # The race: PATH was not a link when checked, and is one when opened.
+        with patch.object(os.path, 'islink', return_value=False):
+            with self.assertRaisesRegex(ValueError, 'not a readable file',
+                                        msg='O_NOFOLLOW must refuse a link that appears after the check'):
+                client.observe_bundle_private(str(link), lambda argv: listed.append(argv) or '')
+        self.assertEqual([], listed, 'a link target must never be copied or listed')
+
+    def test_list_heads_argv_and_environment_are_hardened(self):
+        run = subprocess.run
+        calls = []
+        def record(argv, **kwargs):
+            # Only the GIT_* part of the environment, so a failure names no unrelated host setting.
+            calls.append((list(argv), {k: v for k, v in (kwargs.get('env') or {}).items() if k.startswith('GIT_')}))
+            return run(argv, **kwargs)
+        hostile = dict(GIT_CONFIG_PARAMETERS="'core.hookspath'='hooks'", GIT_TERMINAL_PROMPT='1',
+                       GIT_CEILING_DIRECTORIES='', GIT_PROTOCOL_FROM_USER='1')
+        with patch.dict(os.environ, hostile), patch.object(subprocess, 'run', side_effect=record):
+            code, _, err = self.carry()
+        self.assertEqual(0, code, err)
+        self.assertEqual(1, len(calls))
+        argv, env = calls[0]
+        self.assertIn('bundle', argv)
+        options = argv[:argv.index('bundle')]
+        self.assertIn('--literal-pathspecs', options, 'list-heads must run with --literal-pathspecs')
+        for setting in ('core.fsmonitor=false', 'core.hooksPath=' + os.devnull, 'protocol.allow=never',
+                        'diff.external='):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, options, 'list-heads must run with -c %s' % setting)
+                self.assertEqual('-c', options[options.index(setting) - 1], 'list-heads must run with -c %s' % setting)
+        private = Path(argv[-1]).parent
+        for key, expected in (('GIT_TERMINAL_PROMPT', '0'), ('GIT_PROTOCOL_FROM_USER', '0'),
+                              ('GIT_CEILING_DIRECTORIES', str(private.parent))):
+            with self.subTest(key=key):
+                self.assertIn(key, env, 'list-heads must run with %s set' % key)
+                self.assertEqual(expected, env[key], 'list-heads must run with %s=%s' % (key, expected))
+        self.assertNotIn('GIT_CONFIG_PARAMETERS', env, 'inherited git configuration must be scrubbed')
+
+    def test_copy_whose_size_differs_from_the_count_is_refused(self):
+        real_fsync = os.fsync
+        def lose_the_copy(fd):
+            os.ftruncate(fd, 0)
+            real_fsync(fd)
+        listed = []
+        with patch.object(os, 'fsync', side_effect=lose_the_copy):
+            with self.assertRaisesRegex(ValueError, 'differs from the byte count',
+                                        msg='a copy whose size differs from the count must be refused'):
+                client.observe_bundle_private(self.path, lambda argv: listed.append(argv) or '')
+        self.assertEqual([], listed, 'git must not list a copy whose size differs from the count')
+
+    def test_oversize_file_is_refused_before_any_copy(self):
+        made = []
+        real = tempfile.TemporaryDirectory
+        def counted(*args, **kwargs):
+            made.append(args)
+            return real(*args, **kwargs)
+        with patch.object(client, 'BUNDLE_MAX_BYTES', self.path.stat().st_size - 1), \
+                patch.object(tempfile, 'TemporaryDirectory', side_effect=counted):
+            with self.assertRaisesRegex(ValueError, 'limit'):
+                client.observe_bundle_private(self.path, lambda argv: '')
+        self.assertEqual(0, len(made), 'an oversize file must be refused before a private directory is made')

@@ -198,7 +198,7 @@ class NoUnguardedParseTests(unittest.TestCase):
         'claiming.py': (2, 'the project\'s own .claiming.json, with damaged or unreadable files failing closed'),
         # kittrial-5bb.592 r5: the Agents page index, the kit's own file (read_index answers no index on any failure).
         'agent_page_direct.py': (2, "the kit's own Agents page index file, and dolt's answer whose nesting is the query's own (the JSON-typed columns are read as text and parsed one by one with the guard)"),
-        'client.py': (18, "the endpoint's own answer and client-local configuration, state, attachment and trace answer records"),
+        'client.py': (20, "the endpoint's own answer and client-local configuration, state, attachment and trace answer records; kittrial-5bb.750 r2: review carry's local config, and the inlined nesting guard (client.py ships standalone) that review carry's read and receipt use"),
         'coordination.py': (7, 'bd output'),
         'endpoint.py': (6, 'bd output, host tracker metadata, and the fail-closed dependency guard'),
         'export_requirements.py': (3, 'offline native export rows use bounded parsing before duplicate-field refusal'),
