@@ -101,3 +101,7 @@ if not result.wasSuccessful() or result.testsRun == 0 or len(result.skipped) != 
 '''
         run = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
         self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+
+    def test_fixture_module_does_not_expose_inherited_tests(self):
+        suite = unittest.defaultTestLoader.loadTestsFromName('fixture_owed_665')
+        self.assertEqual(0, suite.countTestCases())
