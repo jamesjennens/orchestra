@@ -2,12 +2,15 @@
 import importlib.util
 import os
 import tempfile
+import unittest
 from pathlib import Path
 from fixture_owed_665 import OwedFixtureMixin
+from fixture_posix_665 import LINUX_WATCH
 from test_http_web import TeamHarness
 import wake_delivery
 
 
+@unittest.skipUnless(LINUX_WATCH, 'private inbox watcher requires Linux and POSIX file locking')
 class InboxEndToEnd(OwedFixtureMixin, TeamHarness):
     def test_carrier_append_wakes_watcher_and_clears_owed_marker(self):
         self.assertIsNotNone(importlib.util.find_spec('overdue_inbox'))

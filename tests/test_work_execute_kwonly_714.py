@@ -63,6 +63,7 @@ EXPECTED_KWONLY = (
     ('known_names', None),
     ('wake_status_root', None),
     ('wake_context', None),
+    ('owed_actor', None),
 )
 
 

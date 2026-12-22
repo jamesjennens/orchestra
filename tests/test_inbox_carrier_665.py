@@ -1,6 +1,8 @@
 """The existing carrier passes only an authorized task and age to the inbox."""
+import os
 import unittest
 import wake_delivery
+from fixture_posix_665 import POSIX_INBOX
 
 
 class InboxCarrierContracts(unittest.TestCase):
@@ -62,6 +64,7 @@ class InboxCarrierContracts(unittest.TestCase):
             self.fail('the carrier did not pass the inbox offer to its adapter')
         self.assertEqual(['busy'], outcomes)
 
+@unittest.skipUnless(POSIX_INBOX, 'private inbox requires POSIX uid and file locking')
 class InboxAdapterContracts(unittest.TestCase):
     def test_two_actors_cannot_share_a_unix_user(self):
         import os
@@ -105,6 +108,7 @@ class InboxAdapterContracts(unittest.TestCase):
             self.assertEqual('unknown', result)
 
 
+@unittest.skipUnless(POSIX_INBOX, 'private inbox requires POSIX uid and file locking')
 class InboxBindingJsonContracts(unittest.TestCase):
     def test_deep_binding_is_refused_by_bounded_parser(self):
         import os

@@ -1,6 +1,8 @@
 """Fail-first contracts for the coordinator's 13:30Z reconciliation ruling."""
 from fixture_owed_665 import OwedFixtureMixin
 from test_http_web import TeamHarness
+import unittest
+from fixture_posix_665 import POSIX_INBOX
 import wake_delivery
 
 
@@ -73,6 +75,7 @@ class ReconcileDeliveryStatus(OwedFixtureMixin, TeamHarness):
         q.result(offer['id'], 'carrier', lease, 'accepted')
         self.assertIsNot(True, self.row().get('inactive'))
 
+    @unittest.skipUnless(POSIX_INBOX, 'private inbox requires POSIX uid and file locking')
     def test_real_inbox_append_clears_existing_undelivered(self):
         import os
         self.assertEqual('no-live-carrier', self.row().get('undelivered'))
@@ -145,6 +148,7 @@ class ReconcileDeliveryStatus(OwedFixtureMixin, TeamHarness):
                 self.assertEqual(200, first.result().status)
                 self.assertEqual(200, second.result().status)
 
+    @unittest.skipUnless(POSIX_INBOX, 'private inbox requires POSIX uid and file locking')
     def test_unattempted_request_survives_end_and_reenrollment_without_new_identity(self):
         import os
         self.row()

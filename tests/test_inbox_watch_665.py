@@ -4,8 +4,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from fixture_posix_665 import LINUX_WATCH
 
 
+@unittest.skipUnless(LINUX_WATCH, 'private inbox watcher requires Linux and POSIX filesystem support')
 class WatchContract(unittest.TestCase):
     def test_watch_wakes_on_a_completed_append(self):
         spec = importlib.util.find_spec('inbox_watch')

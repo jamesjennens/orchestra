@@ -6,6 +6,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from fixture_posix_665 import POSIX_INBOX
 
 
 def implementation(test):
@@ -19,12 +20,12 @@ class OverdueInboxContracts(unittest.TestCase):
         mod = implementation(self)
         state = {}
         item = {'task': 'p-1', 'source': 'episode-1', 'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
-        first = mod.crossings(state, 'p', 'a', [item], 45, complete=True)
+        first = mod.crossings(state, 'p', 'a', [item], 45, complete=True, now=1800000000)
         self.assertEqual(1, len(first))
-        self.assertEqual(first, mod.crossings(state, 'p', 'a', [item], 60, complete=True))
+        self.assertEqual(first, mod.crossings(state, 'p', 'a', [item], 60, complete=True, now=1800000000))
         self.assertEqual(1, len(state))
         second = dict(item, source='episode-2')
-        self.assertNotEqual(first[0]['source'], mod.crossings(state, 'p', 'a', [second], 45, complete=True)[0]['source'])
+        self.assertNotEqual(first[0]['source'], mod.crossings(state, 'p', 'a', [second], 45, complete=True, now=1800000000)[0]['source'])
 
     def test_ledger_never_reoffers_a_crossed_episode_after_receipt(self):
         import wake_delivery
@@ -32,14 +33,14 @@ class OverdueInboxContracts(unittest.TestCase):
         state = {}
         ledger = {}
         row = {'task': 'p-1', 'source': 's', 'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
-        moves = mod.crossings(state, 'p', 'a', [row], 45, complete=True)
+        moves = mod.crossings(state, 'p', 'a', [row], 45, complete=True, now=1800000000)
         queue = wake_delivery.Queue(ledger, 100)
         [offer] = queue.observe('p', {'a'}, moves)
         lease = queue.claim(offer['id'], 'carrier')
         self.assertTrue(queue.begin(offer['id'], 'carrier', lease))
         self.assertTrue(queue.result(offer['id'], 'carrier', lease, 'appended'))
         later = wake_delivery.Queue(ledger, 200)
-        moves = mod.crossings(state, 'p', 'a', [row], 45, complete=True)
+        moves = mod.crossings(state, 'p', 'a', [row], 45, complete=True, now=1800000000)
         self.assertEqual([], later.observe('p', {'a'}, moves))
         self.assertEqual(1, len(later.rows))
 
@@ -47,9 +48,9 @@ class OverdueInboxContracts(unittest.TestCase):
         mod = implementation(self)
         state = {}
         row = {'task': 'p-1', 'source': 's', 'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
-        first = mod.crossings(state, 'p', 'a', [row], 45, complete=True)[0]['source']
-        mod.crossings(state, 'p', 'a', [], 45, complete=True)
-        second = mod.crossings(state, 'p', 'a', [row], 45, complete=True)[0]['source']
+        first = mod.crossings(state, 'p', 'a', [row], 45, complete=True, now=1800000000)[0]['source']
+        mod.crossings(state, 'p', 'a', [], 45, complete=True, now=1800000000)
+        second = mod.crossings(state, 'p', 'a', [row], 45, complete=True, now=1800000000)[0]['source']
         self.assertNotEqual(first, second)
 
     def test_finished_crossing_history_is_pruned_only_after_receipt_is_gone(self):
@@ -69,26 +70,27 @@ class OverdueInboxContracts(unittest.TestCase):
         mod = implementation(self)
         state = {}
         row = {'task': 'p-1', 'source': 's', 'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
-        first = mod.crossings(state, 'p', 'a', [row], 45, complete=True)[0]['source']
+        first = mod.crossings(state, 'p', 'a', [row], 45, complete=True, now=1800000000)[0]['source']
         changed = dict(row, since='2026-01-01T00:01:00Z')
-        second = mod.crossings(state, 'p', 'a', [changed], 45, complete=True)[0]['source']
+        second = mod.crossings(state, 'p', 'a', [changed], 45, complete=True, now=1800000000)[0]['source']
         self.assertEqual(first, second)
 
     def test_unknown_and_partial_do_not_invent_or_forget_crossings(self):
         mod = implementation(self)
         state = {}
         row = {'task': 'p-1', 'source': 's', 'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
-        mod.crossings(state, 'p', 'a', [row], 45, complete=True)
+        mod.crossings(state, 'p', 'a', [row], 45, complete=True, now=1800000000)
         mod.crossings(state, 'p', 'a', [], 45, complete=False)
         self.assertEqual(1, len(state))
-        self.assertEqual([], mod.crossings({}, 'p', 'a', [dict(row, age_seconds=None)], 45, complete=True))
-        mod.crossings(state, 'p', 'a', [], 45, complete=True)
+        self.assertEqual([], mod.crossings({}, 'p', 'a', [dict(row, age_seconds=None)], 45, complete=True, now=1800000000))
+        mod.crossings(state, 'p', 'a', [], 45, complete=True, now=1800000000)
         self.assertFalse(any(row['active'] for row in state.values()))
 
     def test_inbox_is_off_by_default(self):
         mod = implementation(self)
         self.assertFalse(mod.inbox_enabled({}))
 
+    @unittest.skipUnless(POSIX_INBOX, 'private inbox requires POSIX uid and file locking')
     def test_only_task_id_and_age_are_appended_at_0600(self):
         mod = implementation(self)
         with tempfile.TemporaryDirectory() as temp:
@@ -99,12 +101,14 @@ class OverdueInboxContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.append_inbox(root, 'p-1\nINJECTED NOTE', 2700, enabled=True, max_bytes=128)
 
+    @unittest.skipUnless(POSIX_INBOX, 'private inbox requires POSIX uid and file locking')
     def test_inbox_size_cap_cannot_be_disabled_by_configuration(self):
         mod = implementation(self)
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaises(ValueError):
                 mod.append_inbox(Path(temp), 'p-1', 2700, enabled=True, max_bytes=10**12)
 
+    @unittest.skipUnless(POSIX_INBOX, 'private inbox requires POSIX uid and file locking')
     def test_bounded_rotation(self):
         mod = implementation(self)
         with tempfile.TemporaryDirectory() as temp:
@@ -144,14 +148,23 @@ class UnboundRetentionContracts(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 
-@unittest.skipUnless(os.name == 'posix', 'POSIX inbox protections')
-class InboxSafetyR2(unittest.TestCase):
+class CrossingClockContracts(unittest.TestCase):
     def test_crossings_require_a_supplied_observation_clock(self):
         mod = implementation(self)
         row = {'task': 'p-1', 'source': 's', 'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
         with self.assertRaisesRegex(ValueError, 'observation time'):
             mod.crossings({}, 'p', 'a', [row], 45, complete=True)
 
+    def test_crossing_never_occurs_in_future(self):
+        mod = implementation(self)
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc).timestamp()
+        item = dict(task='p-1', source='s', since='2026-12-22T12:30:00Z', age_seconds=3600)
+        self.assertEqual([], mod.crossings({}, 'p', 'a', [item], 45, complete=True, now=now))
+
+
+@unittest.skipUnless(POSIX_INBOX, 'private inbox requires POSIX uid and file locking')
+class InboxSafetyR2(unittest.TestCase):
     def test_fifo_paths_are_refused_without_blocking(self):
         import subprocess
         import sys
@@ -262,13 +275,6 @@ sys.exit(1)
             (root / 'inbox').chmod(0o600)
             mod.append_inbox(root, 'p-1', 1, enabled=True, max_bytes=16)
             self.assertLessEqual(sum(p.stat().st_size for p in root.iterdir()), 32)
-
-    def test_crossing_never_occurs_in_future(self):
-        mod = implementation(self)
-        from datetime import datetime, timezone
-        now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc).timestamp()
-        item = dict(task='p-1', source='s', since='2026-12-22T12:30:00Z', age_seconds=3600)
-        self.assertEqual([], mod.crossings({}, 'p', 'a', [item], 45, complete=True, now=now))
 
     def test_string_root_returns_path(self):
         mod = implementation(self)

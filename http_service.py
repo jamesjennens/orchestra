@@ -22401,6 +22401,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
             owed_complete = True
             owed_gaps = []
+            preserve_owed_for = set()
             for actor in live:
                 view = owed_views.get(actor, {})
                 complete = view.get('complete') is True and isinstance(view.get('items'), list)
@@ -22412,7 +22413,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         if actor_gaps:
                             # An unknown age cannot prove the episode disappeared;
                             # retain its queue and retirement records until a good read.
-                            owed_complete = False
+                            preserve_owed_for.add(actor)
                     candidates.extend(crossings(state['wake_owed_crossings'], project, actor,
                                                 view.get('items', []) if complete else [],
                                                 threshold, complete=complete, now=queue.now,
@@ -22450,7 +22451,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     queue.withdraw_unbound(bound)
             try:
                 offers = queue.observe(project, set(bindings), candidates, allowed=live,
-                                       complete=snapshot.get('complete') is True and owed_complete)
+                                       complete=snapshot.get('complete') is True and owed_complete,
+                                       preserve_owed_for=preserve_owed_for)
             except ValueError:
                 raise HttpError(503, 'unavailable', 'Wake receipt store is unavailable') from None
             if key:
@@ -22459,7 +22461,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     raise not_found('Wake request not found')
                 if key not in queue.active:
                     self._save_wake_queue(state, queue)
-                    if (not snapshot.get('complete') or not owed_complete) and row['state'] != 'withdrawn':
+                    if (not snapshot.get('complete') or not owed_complete
+                            or (row.get('reason') == 'owed-threshold' and row['recipient'] in preserve_owed_for)) and row['state'] != 'withdrawn':
                         raise HttpError(503, 'unavailable', 'Wake request coverage is incomplete')
                     raise conflict('Wake request is no longer current')
                 carrier = ctx.principal.credential_id
@@ -23027,6 +23030,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if project_unreadable:
                         unavailable.append({'project': pid, 'reason': 'unreadable_tasks',
                                             'tasks': project_unreadable})
+                    entries = list(entries)
                     self._reconcile_owed_snapshot(pid, actor, entries,
                                                   not project_truncated and not project_unreadable,
                                                   observed_at=self.service._now())

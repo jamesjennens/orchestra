@@ -24,6 +24,9 @@ _EVENT = struct.Struct('iIII')
 
 class Watch:
     def __init__(self, directory):
+        if (not sys.platform.startswith('linux') or os.name != 'posix'
+                or any(not hasattr(os, name) for name in ('getuid', 'O_DIRECTORY', 'O_NOFOLLOW'))):
+            raise ValueError('The inbox watcher requires Linux and POSIX filesystem support')
         self.directory = Path(directory)
         dfd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:

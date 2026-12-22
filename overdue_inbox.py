@@ -35,6 +35,9 @@ def crossings(state, project, actor, items, threshold, *, complete, now=None, re
     import json
     from datetime import datetime, timedelta, timezone
     observed = observed_at if observed_at is not None else now
+    if observed is None:
+        raise ValueError('An observation time is required')
+    observed_time = datetime.fromtimestamp(observed, timezone.utc)
     from waits import _parse_moment
     prefix = json.dumps([project, actor], separators=(',', ':')) + ':'
     if now is not None and retained is not None:
@@ -58,22 +61,19 @@ def crossings(state, project, actor, items, threshold, *, complete, now=None, re
         current.add(key)
         if type(age) is not int or age < 0:
             continue
-        observed_time = datetime.fromtimestamp(observed, timezone.utc) if observed is not None else datetime.now(timezone.utc)
         eligible = age >= threshold * 60 and since_time + timedelta(minutes=threshold) <= observed_time
         if key not in state and eligible:
             state[key] = {'project': project, 'recipient': actor, 'task': task, 'source': source,
                           'since': since, 'active': True, 'generation': 1,
                           'crossed_at': (since_time + timedelta(minutes=threshold)).astimezone(timezone.utc)
                           .isoformat().replace('+00:00', 'Z'),
-                          'observed_at': datetime.fromtimestamp(observed, timezone.utc).isoformat().replace('+00:00', 'Z')
-                          if observed is not None else datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')}
+                          'observed_at': observed_time.isoformat().replace('+00:00', 'Z')}
         elif key in state and not state[key].get('active') and eligible:
             state[key]['active'] = True
             state[key]['generation'] += 1
             state[key]['crossed_at'] = (since_time + timedelta(minutes=threshold)).astimezone(timezone.utc)\
                 .isoformat().replace('+00:00', 'Z')
-            state[key]['observed_at'] = (datetime.fromtimestamp(observed, timezone.utc) if observed is not None
-                                          else datetime.now(timezone.utc)).isoformat().replace('+00:00', 'Z')
+            state[key]['observed_at'] = observed_time.isoformat().replace('+00:00', 'Z')
             state[key].pop('ended_at', None)
             state[key].pop('appended', None)
             state[key].pop('delivered', None)
@@ -232,6 +232,7 @@ class Inbox:
     @staticmethod
     def _bind_user(actor, registry_dir):
         import json
+        import record_json
         try:
             import fcntl
         except ImportError:
@@ -252,7 +253,7 @@ class Inbox:
                         info = _safe_info(fd)
                         if info.st_size > 1024:
                             raise ValueError('Inbox user binding is damaged')
-                        data = json.loads(os.read(fd, 1025).decode('utf-8'))
+                        data = record_json.loads(os.read(fd, 1025).decode('utf-8'))
                         if data != {'actor': actor}:
                             raise ValueError('This Unix user already belongs to another inbox actor')
                     finally:
