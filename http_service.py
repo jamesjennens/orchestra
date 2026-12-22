@@ -2661,9 +2661,11 @@ class InProcessBackend:
                     decisions = program_view.glance_decisions(decided, project_id, area, list(area_rows or []),
                                                               glance_state, glance_operators,
                                                               getattr(self, 'journals', None))
+                    milestones = program_view.glance_milestones(
+                        list(area_rows or []), datetime.fromtimestamp(self.service._now(), tz=timezone.utc))
                     areas.append(program_view.glance_area_row(
                         area, state, [], lane_page,
-                        program_view.glance_block(waiting, lane_page, releases, decisions)))
+                        program_view.glance_block(waiting, lane_page, releases, decisions, milestones)))
                     continue
                 areas.append(program_view.area_row(
                     area, state, program_view.area_details([], lane_page['flags'], lane_page)))

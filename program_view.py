@@ -489,12 +489,14 @@ def glance_signals(waiting, lanes_page):
             'items': _oldest_first(items)[:GLANCE_ROWS_MAX]}
 
 
-def glance_block(waiting, lanes_page, releases=None, decisions=None):
+def glance_block(waiting, lanes_page, releases=None, decisions=None, milestones=None):
     """The ``glance`` key of one readable area (PLAN-6505 section 4.3 as the ruling changed it). Built from the
     reads the caller made at the area's own scope; it reads nothing and no clock itself. ``releases`` and
-    ``decisions`` are slice S2's folds, given by the caller."""
+    ``decisions`` are slice S2's folds and ``milestones`` slice S3's, given by the caller."""
     block = {'source': 'live', 'waits': glance_waits(waiting), 'stalls': glance_stalls(waiting),
              'signals': glance_signals(waiting, lanes_page)}
+    if milestones is not None:
+        block['milestones'] = milestones
     if releases is not None:
         block['releases'] = releases
     if decisions is not None:
@@ -682,3 +684,75 @@ def glance_decisions(decided, program, area, area_rows, state, operators, journa
         if found.get('state') != 'adopted':
             count += 1
     return {'not_adopted': count}
+
+
+# -- slice S3: milestones (kittrial-5bb.650.5; ruling B2, option A) -------------------------------------------------
+#: A milestone is an open epic whose description carries this one whole line (PLAN-6505 section 3.1).
+TARGET_LABEL = 'Target:'
+TARGET_LINE = re.compile(r'Target: ([0-9]{4}-[0-9]{2}-[0-9]{2})\Z')
+TITLE_MAX = 200
+
+
+def target_line(row):
+    """(state, date) of a row's ``Target:`` line, read as ``program_decisions.lines`` reads the decision lines: a
+    whole line anywhere in the description, at most once. ``('none', None)`` when there is no such line;
+    ``('unreadable', None)`` when a line starts with the label but does not read exactly as a real calendar date,
+    or when there are two. A date is never guessed."""
+    from datetime import date
+    description = row.get('description') if isinstance(row, dict) else None
+    if not isinstance(description, str):
+        return 'none', None
+    found, problem = None, False
+    for line in description.split('\n'):
+        line = line.rstrip('\r')
+        if not line.startswith(TARGET_LABEL):
+            continue
+        match = TARGET_LINE.fullmatch(line)
+        if match is None or found is not None:
+            problem = True
+            continue
+        try:
+            date.fromisoformat(match.group(1))
+        except ValueError:
+            problem = True
+            continue
+        found = match.group(1)
+    if problem:
+        return 'unreadable', None
+    return ('ok', found) if found is not None else ('none', None)
+
+
+def glance_milestones(rows, now):
+    """The ``milestones`` list of one readable area: each open epic with a ``Target:`` line, nearest target first
+    and an unreadable line last, at most GLANCE_ROWS_MAX rows, ``total`` whole. ``children_open`` and
+    ``children_total`` count the rows that name the epic as their parent (``parent-child``), work rows only (no
+    event or gate). ``overdue`` is a readable target before ``now``'s UTC day. A row shows its id, title (cut),
+    target, the state of its line and its ``updated_at``; nothing else of it, so not who wrote the date."""
+    from decision_attest import NOT_WORK_TYPES
+    rows = [row for row in rows or [] if isinstance(row, dict) and isinstance(row.get('id'), str)]
+    children = {}
+    for row in rows:
+        if row.get('issue_type') in NOT_WORK_TYPES:
+            continue
+        for dep in row.get('dependencies') or []:
+            if isinstance(dep, dict) and dep.get('type') == 'parent-child' and isinstance(dep.get('depends_on_id'), str):
+                counts = children.setdefault(dep['depends_on_id'], [0, 0])
+                counts[1] += 1
+                if row.get('status') != 'closed':
+                    counts[0] += 1
+    from datetime import timezone
+    today = now.astimezone(timezone.utc).date().isoformat()
+    items = []
+    for row in rows:
+        if row.get('issue_type') != 'epic' or row.get('status') == 'closed':
+            continue
+        state, target = target_line(row)
+        if state == 'none':
+            continue
+        open_children, all_children = children.get(row['id'], (0, 0))
+        title = row.get('title') if isinstance(row.get('title'), str) else ''
+        items.append({'id': row['id'], 'title': title[:TITLE_MAX], 'target': target, 'target_state': state,
+                      'updated_at': row.get('updated_at'), 'children_open': open_children,
+                      'children_total': all_children, 'overdue': target is not None and target < today})
+    items.sort(key=lambda item: (item['target'] is None, item['target'] or '', item['id']))
+    return {'state': 'ok', 'total': len(items), 'items': items[:GLANCE_ROWS_MAX]}

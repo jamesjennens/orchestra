@@ -1559,8 +1559,10 @@ def _glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service
     releases=program_view.glance_releases(snapshot,when,options['releases_days'])
     decisions=program_view.glance_decisions(decided,program,area,area_rows,state,operators,
                                             {program:program_path,area:area_path})
+    # Slice S3: the area's milestones, open epics with a Target: line, from the same rows (task rows: CAP_READ).
+    milestones=program_view.glance_milestones(area_rows,when)
     return program_view.glance_area_row(area,link,area_rows,page,
-                                        program_view.glance_block(waiting,page,releases,decisions))
+                                        program_view.glance_block(waiting,page,releases,decisions,milestones))
 
 
 def program_answer(root,path,name,args,actor,authority_config=None,key_projects=None,by_service=False,project_path=None,

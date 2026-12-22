@@ -496,6 +496,24 @@ line, "not visible to you", with no number; with a key bound to some projects, a
 `not-checked` and is not read at all. 50 areas a page (`--offset`, `--limit`); the coverage block says what was read.
 On the web it is the Program page, in the menu of a program project.
 
+**Two record conventions the program dashboard reads** (kittrial-5bb.650.5; the glance view, `view=glance`):
+
+- **A milestone** is an open epic whose description has one whole line `Target: YYYY-MM-DD`, for example
+  `Target: 2027-01-15`. The line may stand anywhere in the description, at most once; it is read as the
+  decision lines below are. A line that starts with `Target:` but does not read exactly (another date form, a
+  date that does not exist, a word after it, a second line) reads `unreadable`, with no date: a date
+  is never guessed from prose. An epic with no such line is not a milestone. The epic's children (rows whose
+  parent it is) are counted, open and in all, and a child epic may carry its own `Target:` line. The view shows
+  the epic's `updated_at` beside the date and does not say who wrote it: anyone who may edit the epic may edit
+  the line. Set or move it on the task page (the description is one of the fields the web's task change takes).
+- **The expected areas** are one reference entry of the program project, key `dashboard.expected-areas`, whose
+  statement is exactly one line: `Expected areas: im2, jjbp, conn` (project names, separated by a comma and a
+  space, at most 50, none twice). It is proposed and accepted as every reference entry is, and only its newest
+  accepted revision counts. The glance view puts its cards in that order and adds a line "Not linked:" naming each
+  listed area whose link does not read `linked`. A statement that does not read exactly gives no "Not linked:"
+  line and says the entry is unreadable; nothing is guessed. An area on another installation cannot be linked,
+  so leave it off the list.
+
 ### Decisions across levels and suggestions
 
 For program and area owners and coordinators (kittrial-5bb.454; docs/design/PROGRAM_DESIGN.md §6).
