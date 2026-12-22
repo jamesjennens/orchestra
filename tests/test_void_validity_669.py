@@ -334,7 +334,8 @@ class CompromiseListingTests(unittest.TestCase):
         compromised = dict(dead[0], compromised_at=iso(T0))
         state = {'credentials': {record['id']: record for record in dead}, 'credential_tokens': {}}
         state['credentials'][compromised['id']] = compromised
-        service.store = types.SimpleNamespace(state=state)
+        service.store = types.SimpleNamespace(state=state, now=lambda: NOW.timestamp())
+        self.assertGreater(service.store.now(), max(record['issued_raw'] for record in dead))
         with mock.patch.object(service, '_credential_live', return_value=False):
             service._prune_agent_credentials({'id': AGENT}, moment=1.0e12)
         # The newest few dead keys are kept, and the compromised oldest one with them.
