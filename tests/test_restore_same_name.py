@@ -28,6 +28,18 @@ import project_creation  # noqa: E402
 import web_lifecycle_marks as marks  # noqa: E402
 from test_lifecycle_voids import rows as native_rows  # noqa: E402
 
+# CI addendum W-02: restore-new takes POSIX flock locks (the office lock, the backup and restore locks, the
+# interface-mutation lock) and the web-state fixtures lock through http_authority. Where fcntl is missing or has
+# no non-blocking flock (Windows), those tests cannot run and are skipped with this reason; the clean refusal
+# that a host without POSIX locking gets is tested below on every platform (NoPosixLocking).
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+POSIX_LOCKS = (os.name == 'posix' and _fcntl is not None and hasattr(_fcntl, 'flock')
+               and hasattr(_fcntl, 'LOCK_NB'))
+POSIX_LOCKS_REASON = 'restore-new --same-name needs POSIX flock (fcntl with LOCK_NB); this host has none'
+
 NAME = 'alpha'
 SERVER_DATABASES = 'Database\ninformation_schema\nmysql\n'
 # kittrial-9oyn r2 SN2: a refusal under the locks names the lock files restore-new has written by then.
@@ -40,6 +52,7 @@ LOCKS_ALL = (r'Nothing was restored and no project was created; the only files r
              r'empty lock files office-service\.lock, backups/alpha\.lock and backups/alpha\.restore\.lock\.')
 
 
+@unittest.skipUnless(POSIX_LOCKS, POSIX_LOCKS_REASON)
 class SameNameBase(unittest.TestCase):
     """A runtime holding only the backup family of ``alpha`` (the shape a take-over runtime has)."""
 
@@ -444,6 +457,7 @@ class ArchivedNameUnderTheLockR2(SameNameBase):
         self.created.assert_called_once()
 
 
+@unittest.skipUnless(POSIX_LOCKS, POSIX_LOCKS_REASON)
 class Marks(unittest.TestCase):
     """T4: web integration marks under --same-name."""
 
@@ -542,6 +556,35 @@ class MarkNotice(SameNameBase):
             out, err, _ = self.run_restore(destination='beta')
         self.assertIn('DO NOT confer marked integration eligibility', out + err)
         self.assertNotIn('keep their binding', out + err)
+
+
+
+class NoPosixLocking(unittest.TestCase):
+    """CI addendum W-02: on a host without POSIX locking the office lock restore-new --same-name takes refuses
+    cleanly (a ValueError naming the need, "Nothing was changed."), before it creates the lock file. Runs on
+    every platform: fcntl is stood in for."""
+
+    def refuse(self, stand_in):
+        with tempfile.TemporaryDirectory() as top, patch.dict(sys.modules, {'fcntl': stand_in}):
+            with self.assertRaisesRegex(ValueError, r'^restore-new --same-name needs the POSIX runtime lock\. '
+                                                    r'Nothing was changed\.$'):
+                try:
+                    admin.office_service_lock(Path(top), command='restore-new --same-name',
+                                              again='run restore-new again')
+                except (AttributeError, TypeError) as error:
+                    self.fail('no clean refusal: %s: %s' % (type(error).__name__, error))
+            self.assertEqual(os.listdir(top), [])
+
+    def test_no_fcntl_refuses_before_the_lock_file(self):
+        self.refuse(None)
+
+    def test_an_fcntl_without_non_blocking_flock_refuses_before_the_lock_file(self):
+        class Partial:
+            LOCK_EX = 2
+            LOCK_UN = 8
+            def flock(self, fd, op):
+                raise AssertionError('a lock without LOCK_NB would wait; it must refuse instead')
+        self.refuse(Partial())
 
 
 if __name__ == '__main__':
