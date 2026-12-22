@@ -637,6 +637,8 @@ reconciles the caller's owed set. `owed` can show `undelivered` as
 carrier receipt on that same task and recipient. These are recipient-scoped
 status, not proof that a process was started. The inbox transport is OFF by
 default and the runbook describes its explicit enrollment, limits and watcher.
+The configured inbox directory path must not pass through a symlinked ancestor;
+the writer checks the final directory component and its files without following symlinks.
 Host owed and attention reads show marks already reconciled by the HTTP service;
 they do not trigger reconciliation, so a project with no web service running
 reconciles nothing.

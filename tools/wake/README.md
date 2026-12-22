@@ -398,3 +398,6 @@ polling process; any periodic reader belongs to the host supervisor.
 Host owed and attention reads show marks already reconciled by the HTTP service;
 they do not trigger reconciliation, so a project with no web service running
 reconciles nothing.
+
+The configured inbox directory path must not pass through a symlinked ancestor.
+The writer checks the final directory component and its files without following symlinks.

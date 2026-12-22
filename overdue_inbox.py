@@ -3,9 +3,19 @@
 All state changes must be made under the service store lock and persisted together
 with the wake queue. A partial snapshot must never retire a crossing.
 """
+import sys
+if sys.version_info < (3, 10):
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
+    sys.stderr.write('overdue_inbox.py needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
+                     'Nothing was carried out. Run it with Python 3.10 or newer.\n'
+                     % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+    sys.exit(2)
+
 import os
 import re
 import stat
+from pathlib import Path
 
 _TASK = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\Z')
 DEFAULT_THRESHOLD_MINUTES = 45
@@ -48,14 +58,16 @@ def crossings(state, project, actor, items, threshold, *, complete, now=None, re
         current.add(key)
         if type(age) is not int or age < 0:
             continue
-        if key not in state and age >= threshold * 60:
+        observed_time = datetime.fromtimestamp(observed, timezone.utc) if observed is not None else datetime.now(timezone.utc)
+        eligible = age >= threshold * 60 and since_time + timedelta(minutes=threshold) <= observed_time
+        if key not in state and eligible:
             state[key] = {'project': project, 'recipient': actor, 'task': task, 'source': source,
                           'since': since, 'active': True, 'generation': 1,
                           'crossed_at': (since_time + timedelta(minutes=threshold)).astimezone(timezone.utc)
                           .isoformat().replace('+00:00', 'Z'),
                           'observed_at': datetime.fromtimestamp(observed, timezone.utc).isoformat().replace('+00:00', 'Z')
                           if observed is not None else datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')}
-        elif key in state and not state[key].get('active') and age >= threshold * 60:
+        elif key in state and not state[key].get('active') and eligible:
             state[key]['active'] = True
             state[key]['generation'] += 1
             state[key]['crossed_at'] = (since_time + timedelta(minutes=threshold)).astimezone(timezone.utc)\
@@ -123,21 +135,21 @@ def append_inbox(root, task, age, *, enabled=False, max_bytes=65536):
     line = ('%s %d\n' % (task, age)).encode('ascii')
     if len(line) > max_bytes:
         raise ValueError('Inbox record exceeds size cap')
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
     dfd = os.open(root, flags)
     try:
         _safe_info(dfd, directory=True)
-        lock = os.open('.inbox.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        lock = os.open('.inbox.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), 0o600, dir_fd=dfd)
         try:
             _safe_info(lock)
             fcntl.flock(lock, fcntl.LOCK_EX)
-            fd = os.open('inbox', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+            fd = os.open('inbox', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), 0o600, dir_fd=dfd)
             try:
                 info = _safe_info(fd)
                 if info.st_size + len(line) > max_bytes:
                     # Refuse unsafe previous rotation targets rather than replace them.
                     try:
-                        old = os.open('inbox.1', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                        old = os.open('inbox.1', os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=dfd)
                     except FileNotFoundError:
                         pass
                     else:
@@ -148,8 +160,11 @@ def append_inbox(root, task, age, *, enabled=False, max_bytes=65536):
                         os.unlink('inbox.1', dir_fd=dfd)
                     os.close(fd)
                     fd = -1
-                    os.rename('inbox', 'inbox.1', src_dir_fd=dfd, dst_dir_fd=dfd)
-                    fd = os.open('inbox', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    if info.st_size > max_bytes:
+                        os.unlink('inbox', dir_fd=dfd)
+                    else:
+                        os.rename('inbox', 'inbox.1', src_dir_fd=dfd, dst_dir_fd=dfd)
+                    fd = os.open('inbox', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0),
                                  0o600, dir_fd=dfd)
                     _safe_info(fd)
                 if os.write(fd, line) != len(line):
@@ -162,7 +177,7 @@ def append_inbox(root, task, age, *, enabled=False, max_bytes=65536):
             os.close(lock)
     finally:
         os.close(dfd)
-    return root / 'inbox'
+    return Path(root) / 'inbox'
 
 
 def delivery_result(state, project, actor, task, result):
@@ -221,18 +236,18 @@ class Inbox:
             import fcntl
         except ImportError:
             raise ValueError('The inbox writer requires POSIX file locking') from None
-        dfd = os.open(registry_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        dfd = os.open(registry_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0))
         try:
             _safe_info(dfd, directory=True)
-            lock = os.open('.inbox-binding.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+            lock = os.open('.inbox-binding.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), 0o600, dir_fd=dfd)
             try:
                 _safe_info(lock)
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
-                    fd = os.open('inbox-binding.json', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    fd = os.open('inbox-binding.json', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0),
                                  0o600, dir_fd=dfd)
                 except FileExistsError:
-                    fd = os.open('inbox-binding.json', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                    fd = os.open('inbox-binding.json', os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=dfd)
                     try:
                         info = _safe_info(fd)
                         if info.st_size > 1024:
@@ -271,3 +286,8 @@ class Inbox:
             # Do not retry an outcome whose effect is unknown.
             return 'unknown'
         return 'appended'
+
+
+if __name__ == '__main__':
+    import argparse
+    argparse.ArgumentParser(description='Private inbox and overdue crossing support module').parse_args()

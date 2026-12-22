@@ -57,12 +57,12 @@ class OverdueInboxContracts(unittest.TestCase):
         mod = implementation(self)
         self.assertIn('now', inspect.signature(mod.crossings).parameters)
         state = {}
-        row = {'task': 'p-1', 'source': 's', 'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
-        mod.crossings(state, 'p', 'a', [row], 45, complete=True, now=100)
-        mod.crossings(state, 'p', 'a', [], 45, complete=True, now=101)
-        mod.crossings(state, 'p', 'a', [], 45, complete=True, now=90000, retained=lambda *args: True)
+        row = {'task': 'p-1', 'source': 's', 'since': '1970-01-01T00:00:00Z', 'age_seconds': 2700}
+        mod.crossings(state, 'p', 'a', [row], 45, complete=True, now=2700)
+        mod.crossings(state, 'p', 'a', [], 45, complete=True, now=2701)
+        mod.crossings(state, 'p', 'a', [], 45, complete=True, now=92700, retained=lambda *args: True)
         self.assertEqual(1, len(state))
-        mod.crossings(state, 'p', 'a', [], 45, complete=True, now=90000, retained=lambda *args: False)
+        mod.crossings(state, 'p', 'a', [], 45, complete=True, now=92700, retained=lambda *args: False)
         self.assertEqual({}, state)
 
     def test_same_source_is_same_episode_if_since_is_corrected(self):
