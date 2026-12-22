@@ -21,6 +21,8 @@
 #   sh orc.sh role primary|spare   set this machine's role, once; sh orc.sh role  shows it
 #   sh orc.sh take-over  (spare, primary down) restore every project from the newest good copy and start
 #   sh orc.sh start --spare-is-stopped "REASON"   start a primary whose spare does not answer (logged)
+#   sh orc.sh timer on|off   user timer: ship hourly 07:00-19:00 and 19:30 (primary), the drill weekly (spare)
+#   sh orc.sh drill      (spare) restore the newest copy into a scratch folder, check it, delete the scratch
 # Settings: edit orc.conf beside this file (created by the first run with the defaults below).
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -49,6 +51,9 @@ SESSION_HOURS=12
 # and the path of orc.sh on it. Both empty on a single machine.
 PEER=
 PEER_ORC=
+# The weekly drill's scratch service, on this machine only: its web port and database port.
+DRILL_PORT=7453
+DRILL_DBPORT=13317
 EOF
   echo "Wrote $CONF with the defaults. Read it, change what is wrong, then run the command again."
   exit 0
@@ -561,6 +566,128 @@ print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")=="comp
   echo "What the web-state restore says came back (revoke these again by hand if they should stay off):"
   cat "$LOGS/take-over-http.out" 2>/dev/null
   say "TAKE-OVER DONE: this machine is the primary (epoch $NEW), from copy $C. The old runtime is kept as runtime.spare-$NOW. Point each agent's Bridge here." ;;
+timer)
+  [ "$(id -u)" = 0 ] && die "never as root: the timer is a systemd user timer of the account that runs Orchestra"
+  need_install; role_read
+  case "$ROLE" in
+    primary) TNAME=$UNITNAME-ship; TWHAT=ship; TCAL='OnCalendar=*-*-* 07..19:00:00 America/Toronto
+OnCalendar=*-*-* 19:30:00 America/Toronto' ;;
+    spare) TNAME=$UNITNAME-drill; TWHAT=drill; TCAL='OnCalendar=Sun *-*-* 03:00:00 America/Toronto' ;;
+    *) die "the timer is for a primary (ship) or a spare (drill); this machine is $ROLE" ;;
+  esac
+  case "$2" in
+  on)
+    systemctl --user show-environment >/dev/null 2>&1 || die "systemd user services are not available in this session"
+    mkdir -p "$UNITDIR" || die "cannot create $UNITDIR"
+    {
+      echo "# Written by orc.sh timer on. Orchestra office $TWHAT for $BASE"
+      echo "[Unit]"
+      echo "Description=Orchestra office $TWHAT ($BASE)"
+      echo
+      echo "[Service]"
+      echo "Type=oneshot"
+      echo "Environment=PATH=$PATH"
+      echo "ExecStart=/bin/sh $SELF $TWHAT"
+    } > "$UNITDIR/$TNAME.service"
+    {
+      echo "# Written by orc.sh timer on. Times are Toronto time, whatever this machine's clock zone."
+      echo "[Unit]"
+      echo "Description=Orchestra office $TWHAT timer ($BASE)"
+      echo
+      echo "[Timer]"
+      echo "$TCAL"
+      echo "Persistent=false"
+      echo
+      echo "[Install]"
+      echo "WantedBy=timers.target"
+    } > "$UNITDIR/$TNAME.timer"
+    systemctl --user daemon-reload || die "systemd did not accept $UNITDIR/$TNAME.timer"
+    systemctl --user enable --now "$TNAME.timer" || die "could not enable $TNAME.timer"
+    if [ "$TWHAT" = ship ]; then
+      # The kit does not read  sh orc.sh ship  as a backup schedule; record it, so project setup reads done.
+      OP=$("$PY" "$KIT/admin.py" --root "$RT" operators list 2>/dev/null | "$PY" -c 'import sys,json; o=json.load(sys.stdin).get("operators") or []; print(o[0] if o else "")' 2>/dev/null)
+      if [ -n "$OP" ]; then
+        "$PY" "$KIT/admin.py" --root "$RT" backup-schedule --note "orc.sh ship: backup --all hourly 07:00-19:00 and 19:30 Toronto, copied to the spare" --actor "$OP" > /dev/null 2>&1 \
+          || say "WARNING: could not record the schedule note (admin.py backup-schedule); the timer still runs"
+      else
+        say "no operator yet: once there is one, run  sh orc.sh timer on  again to record the schedule note"
+      fi
+    fi
+    say "TIMER ON: $TNAME.timer" ;;
+  off)
+    [ -f "$UNITDIR/$TNAME.timer" ] || die "no $TNAME.timer here"
+    systemctl --user disable --now "$TNAME.timer" >/dev/null 2>&1
+    mv "$UNITDIR/$TNAME.timer" "$UNITDIR/$TNAME.timer.off" || die "could not rename $TNAME.timer"
+    systemctl --user daemon-reload
+    say "TIMER OFF. The unit is kept as $TNAME.timer.off" ;;
+  *) die "say  sh orc.sh timer on  or  sh orc.sh timer off" ;;
+  esac ;;
+drill)
+  need_install; role_read
+  case "$ROLE" in spare|fenced) ;; *) die "the drill runs on a spare; this machine is $ROLE" ;; esac
+  running && die "the service runs here: a spare is stopped"
+  DS=$BASE/drill-scratch
+  [ -L "$DS" ] && die "$DS is a symbolic link: refused, nothing done"
+  [ -e "$DS" ] && [ ! -d "$DS" ] && die "$DS is not a folder: refused, nothing done"
+  COPIES=$BASE/copies; C=
+  for c in $(ls "$COPIES" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z$' | sort -r); do
+    if copy_good "$COPIES/$c"; then C=$c; break; fi
+    say "copy $c does not check out; passing over it"
+  done
+  WHEN=$(date -u +'%Y-%m-%d %H:%MZ')
+  if [ -z "$C" ]; then echo "drill $WHEN: FAILED, no copy checks out" > "$BASE/drill.last"; die "no copy checks out"; fi
+  STAMP=$(date -u +%Y%m%dT%H%M%SZ); SCR=$DS/$STAMP
+  mkdir -p "$DS" && mkdir "$SCR" || die "cannot create $SCR"
+  scratch_delete() {
+    # Only the exact scratch path this run made: $BASE/drill-scratch/<stamp>, a real folder.
+    case "$STAMP" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;; *) say "scratch name damaged: NOT deleted"; return 1 ;; esac
+    if [ -z "$SCR" ] || [ "$SCR" != "$BASE/drill-scratch/$STAMP" ] || [ -L "$SCR" ] || [ ! -d "$SCR" ] || [ -L "$BASE/drill-scratch" ]; then
+      say "the scratch path is not exactly $BASE/drill-scratch/$STAMP as a real folder: NOT deleted"; return 1
+    fi
+    rm -rf "$SCR"
+  }
+  RUN=$SCR/runtime; DPID=
+  drill_end() {
+    [ -n "$DPID" ] && kill -TERM "$DPID" 2>/dev/null && wait "$DPID" 2>/dev/null
+    scratch_delete || true
+    echo "drill $WHEN: copy $C, $1" > "$BASE/drill.last"
+    cat "$BASE/drill.last"
+  }
+  "$PY" "$KIT/office_service.py" prepare --root "$RUN" --db-port "$DRILL_DBPORT" > "$LOGS/drill.out" 2>&1 \
+    || { drill_end "FAILED: could not prepare the scratch runtime"; exit 1; }
+  mkdir -p "$RUN/backups" && cp -pR "$COPIES/$C/." "$RUN/backups/" || { drill_end "FAILED: could not copy it"; exit 1; }
+  rm -f "$RUN/backups/SHA256SUMS"
+  names=$("$PY" -c 'import json,sys
+r=json.load(open(sys.argv[1]))
+print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")=="complete"))' "$RUN/backups/backup-status.json" 2>/dev/null)
+  [ -n "$names" ] || { drill_end "FAILED: the copy lists no complete project"; exit 1; }
+  if "$PY" "$KIT/admin.py" --root "$RUN" restore-new --help 2>/dev/null | grep -q -- '--same-name'; then same=yes; else same=no; fi
+  last=; for n in $names; do last=$n; done
+  count=0; bad=
+  for n in $names; do
+    if [ "$same" = yes ]; then dst=$n; flag=--same-name; else dst=$n-drill; flag=; fi
+    extra=
+    # The web state comes back too, with every credential revoked: a scratch copy must not be usable.
+    [ "$n" = "$last" ] && [ -f "$RUN/backups/http-state.json" ] && extra="--restore-http-state --credentials revoke"
+    if "$PY" "$KIT/admin.py" --root "$RUN" restore-new "$n" "$dst" $flag $extra >> "$LOGS/drill.out" 2>&1; then count=$((count+1)); else bad="$bad $n"; fi
+  done
+  [ -z "$bad" ] || { drill_end "FAILED: restore failed for$bad (see $LOGS/drill.out)"; exit 1; }
+  printf '{"schema_version":1,"http_host":"127.0.0.1","http_state":"%s/http-state.json","trusted_proxies":["127.0.0.1"],"public_url":"http://localhost:%s"}\n' "$RUN" "$DRILL_PORT" > "$SCR/drill.json"
+  mkdir -p "$SCR/logs"
+  nohup "$PY" "$KIT/office_service.py" run --root "$RUN" --logs "$SCR/logs" --config "$SCR/drill.json" --port "$DRILL_PORT" --stop-seconds 5 > "$SCR/logs/run.out" 2>&1 &
+  DPID=$!
+  up=no; i=0; while [ $i -lt 30 ]; do
+    sleep 2; i=$((i+1))
+    kill -0 "$DPID" 2>/dev/null || break
+    out=$("$PY" "$KIT/office_service.py" health --root "$RUN" --port "$DRILL_PORT" 2>&1)
+    case "$out" in *db=up*web=up*) up=yes; break ;; esac
+  done
+  [ "$up" = yes ] || { drill_end "$count projects restored, check FAILED: the scratch service did not come up"; exit 1; }
+  if "$PY" "$KIT/tools/office_verify.py" --install-root "$IR" --root "$RUN" --port "$DRILL_PORT" >> "$LOGS/drill.out" 2>&1; then
+    drill_end "$count projects restored, check PASSED"
+  else
+    drill_end "$count projects restored, check FAILED (see $LOGS/drill.out)"; exit 1
+  fi ;;
 *)
-  sed -n '2,24p' "$0" ;;
+  sed -n '2,26p' "$0" ;;
 esac

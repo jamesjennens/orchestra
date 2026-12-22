@@ -25,6 +25,23 @@ The first run of `sh orc.sh` writes `orc.conf` beside it, with defaults, and sto
 
 Every copy holds the web-state pair, which holds password and credential hashes. Copies are kept mode 0700 and 0600, under the spare user's own folder.
 
+## Timers (never root)
+
+`sh orc.sh timer on` writes a systemd **user** timer for the account that runs Orchestra. It refuses as root.
+- **On the primary,** it runs `sh orc.sh ship` every hour from 07:00 to 19:00, plus once at 19:30, Toronto time. It also records that schedule with the kit (`admin.py backup-schedule --note`).
+- **On the spare,** it runs the weekly drill on Sundays at 03:00, Toronto time.
+
+`sh orc.sh timer off` stops the timer and keeps the unit file, renamed `.off`.
+
+## The weekly restore drill (spare)
+
+`sh orc.sh drill` does the following:
+1. It restores the newest copy that checks out into `drill-scratch/<time>`. The web state is restored with every credential revoked.
+2. It starts a scratch service on its own ports (`DRILL_PORT`, `DRILL_DBPORT`), local only, and runs the kit's `office_verify` against it.
+3. It stops the scratch service, and deletes the scratch folder by its exact path. It refuses if the path is not exactly that folder, or is a link.
+
+The result line, for example `drill 2026-12-27 08:00Z: copy 20261226T233000Z, 4 projects restored, check PASSED`, is the second line of `sh orc.sh status` on the spare.
+
 ## The role of each machine
 
 Each machine carries a role marker, `orchestra-office/role`: `primary`, `spare` or `fenced`, with an epoch that grows by one at every take-over. Set it once on each machine: `sh orc.sh role primary` on the primary, and `sh orc.sh role spare` on the spare. After that, only take-over changes it. `sh orc.sh role` shows it.
