@@ -883,5 +883,152 @@ class TakeOver(TwoMachines):
         self.assertEqual(len(kept), 1, 'the old primary\'s runtime is set aside, never merged or deleted')
 
 
+# ---------------------------------------------------------------------------------------------------
+# Slice 5: the user timer for ship (primary) and for the drill (spare)
+# ---------------------------------------------------------------------------------------------------
+
+SHIP_CALENDAR = ['OnCalendar=*-*-* 07..19:00:00 America/Toronto', 'OnCalendar=*-*-* 19:30:00 America/Toronto']
+DRILL_CALENDAR = ['OnCalendar=Sun *-*-* 03:00:00 America/Toronto']
+
+
+class Timer(TwoMachines):
+    def unit(self, machine, name):
+        return machine.home / '.config' / 'systemd' / 'user' / name
+
+    def test_ship_timer_on_the_primary(self):
+        (self.rig.fake / 'operators').write_text('coord\n')
+        result = self.p.run('timer', 'on')
+        self.assertEqual(result.returncode, 0, text(result))
+        timer = self.unit(self.p, 'orchestra-office-ship.timer').read_text().splitlines()
+        self.assertEqual([line for line in timer if line.startswith('OnCalendar=')], SHIP_CALENDAR)
+        service = self.unit(self.p, 'orchestra-office-ship.service').read_text().splitlines()
+        self.assertIn('Type=oneshot', service)
+        self.assertTrue(any(re.fullmatch(r'ExecStart=/bin/sh \S+/orc\.sh ship', line) for line in service), service)
+        calls = self.rig.calls()
+        self.assertIn('systemctl --user enable --now orchestra-office-ship.timer', calls)
+        self.assertTrue(any(' backup-schedule --note ' in line for line in calls), calls)
+
+    def test_every_systemctl_call_is_a_user_call(self):
+        self.p.run('timer', 'on')
+        self.s.run('timer', 'on')
+        for line in self.rig.calls():
+            if line.startswith('systemctl '):
+                self.assertTrue(line.startswith('systemctl --user '), line)
+
+    @unittest.skipUnless(shutil.which('systemd-analyze'), 'no systemd-analyze here')
+    def test_the_calendar_lines_are_valid_for_systemd(self):
+        for line in SHIP_CALENDAR + DRILL_CALENDAR:
+            done = subprocess.run(['systemd-analyze', 'calendar', line.split('=', 1)[1]],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_drill_timer_on_the_spare(self):
+        result = self.s.run('timer', 'on')
+        self.assertEqual(result.returncode, 0, text(result))
+        timer = self.unit(self.s, 'orchestra-office-drill.timer').read_text().splitlines()
+        self.assertEqual([line for line in timer if line.startswith('OnCalendar=')], DRILL_CALENDAR)
+        service = self.unit(self.s, 'orchestra-office-drill.service').read_text().splitlines()
+        self.assertTrue(any(re.fullmatch(r'ExecStart=/bin/sh \S+/orc\.sh drill', line) for line in service), service)
+        self.assertFalse(self.unit(self.s, 'orchestra-office-ship.timer').exists())
+
+    def test_never_as_root(self):
+        (self.rig.fake / 'root').write_text('')
+        result = self.p.run('timer', 'on')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('root', result.stderr.decode())
+        self.assertFalse(self.unit(self.p, 'orchestra-office-ship.timer').exists())
+
+    def test_timer_off_keeps_the_files_renamed(self):
+        self.assertEqual(self.p.run('timer', 'on').returncode, 0)
+        result = self.p.run('timer', 'off')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertFalse(self.unit(self.p, 'orchestra-office-ship.timer').exists())
+        self.assertTrue(self.unit(self.p, 'orchestra-office-ship.timer.off').exists())
+        self.assertIn('systemctl --user disable --now orchestra-office-ship.timer', self.rig.calls())
+
+
+# ---------------------------------------------------------------------------------------------------
+# Slice 6: the weekly restore drill on the spare
+# ---------------------------------------------------------------------------------------------------
+
+class Drill(TwoMachines):
+    def setUp(self):
+        super().setUp()
+        self.p.service_running()
+        result = self.p.run('ship')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.stamp = (self.s.base / 'copies' / 'last').read_text().strip()
+
+    def scratch(self):
+        folder = self.s.base / 'drill-scratch'
+        return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+    def test_a_good_drill(self):
+        self.rig.same_name(True)
+        result = self.s.run('drill')
+        self.assertEqual(result.returncode, 0, text(result))
+        line = (self.s.base / 'drill.last').read_text().strip()
+        self.assertRegex(line, r'^drill \d{4}-\d\d-\d\d \d\d:\d\dZ: copy %s, 2 projects restored, check PASSED$' % self.stamp)
+        self.assertEqual(self.scratch(), [], 'the scratch folder must be deleted')
+        restores = [c for c in self.rig.calls() if ' restore-new ' in c and '--help' not in c]
+        self.assertEqual(len(restores), 2)
+        self.assertTrue(all('drill-scratch' in c for c in restores), restores)
+        self.assertTrue(all('--restore-http-state' not in c or '--credentials revoke' in c for c in restores), restores)
+        self.assertTrue(any(c.startswith('office_service ') and ' --install-root ' in c for c in self.rig.calls())
+                        or any('office_verify' in c for c in self.rig.calls()))
+        status = self.s.run('status').stdout.decode().splitlines()
+        self.assertEqual(status[1], line)
+        self.assertFalse(self.s.is_running())
+
+    def test_the_drill_works_on_a_kit_without_same_name(self):
+        self.rig.same_name(False)
+        result = self.s.run('drill')
+        self.assertEqual(result.returncode, 0, text(result))
+        restores = [c for c in self.rig.calls() if ' restore-new ' in c and '--help' not in c]
+        self.assertEqual(len(restores), 2, restores)
+        self.assertTrue(all(re.search(r'restore-new (\w+) \1-drill', c) for c in restores), restores)
+
+    def test_a_failed_check_is_reported_and_the_scratch_is_still_deleted(self):
+        self.rig.same_name(True)
+        (self.rig.fake / 'verify-fail').write_text('')
+        result = self.s.run('drill')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('check FAILED', (self.s.base / 'drill.last').read_text())
+        self.assertEqual(self.scratch(), [])
+
+    def test_a_failed_restore_is_reported(self):
+        self.rig.same_name(True)
+        (self.rig.fake / 'restore-fail').write_text('alpha\n')
+        result = self.s.run('drill')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FAILED', (self.s.base / 'drill.last').read_text())
+        self.assertIn('alpha', (self.s.base / 'drill.last').read_text())
+        self.assertEqual(self.scratch(), [])
+
+    def test_a_symlinked_scratch_folder_is_refused_and_nothing_is_deleted(self):
+        outside = self.rig.top / 'outside'
+        outside.mkdir()
+        (outside / 'bystander').write_text('keep')
+        os.symlink(str(outside), str(self.s.base / 'drill-scratch'))
+        result = self.s.run('drill')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['bystander'])
+
+    def test_the_delete_refuses_a_scratch_path_that_became_a_link(self):
+        self.rig.same_name(True)
+        outside = self.rig.top / 'outside'
+        outside.mkdir()
+        (self.rig.fake / 'swap-scratch').write_text(str(outside))
+        result = self.s.run('drill')
+        self.assertIn('NOT deleted', text(result))
+        links = [p for p in (self.s.base / 'drill-scratch').iterdir() if p.is_symlink()]
+        self.assertEqual(len(links), 1, 'the guarded delete must leave the link alone')
+
+    def test_not_on_the_primary(self):
+        result = self.p.run('drill')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(' restore-new ' in c and '--help' not in c for c in self.rig.calls()))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -80,6 +80,27 @@ MUTANTS = {
                                    'if [ -e "$RT" ]; then rm -rf "$RT"; fi')]),
     'takeover-http-state-missing': ('slice 3: the web state is not restored with the last project',
                                     [('--same-name --restore-http-state --credentials "$CRED"', '--same-name')]),
+    # slices 5-6 (the timer; the weekly drill)
+    'timer-as-root': ('slice 5: the timer is set up as root',
+                      [('  [ "$(id -u)" = 0 ] && die "never as root', '  false && die "never as root')]),
+    'timer-no-1930': ('slice 5: the 19:30 ship is missing',
+                      [("\nOnCalendar=*-*-* 19:30:00 America/Toronto'", "'")]),
+    'timer-hours-wrong': ('slice 5: the hourly range starts at 08:00',
+                          [('OnCalendar=*-*-* 07..19:00:00 America/Toronto', 'OnCalendar=*-*-* 08..19:00:00 America/Toronto')]),
+    'timer-system-systemctl': ('slice 5: the timer is enabled with system (not user) systemctl',
+                               [('systemctl --user enable --now "$TNAME.timer"', 'systemctl enable --now "$TNAME.timer"')]),
+    'drill-symlink-precheck-removed': ('slice 6: a symlinked scratch folder is used',
+                                       [('  [ -L "$DS" ] && die "$DS is a symbolic link: refused, nothing done"\n', '')]),
+    'drill-delete-path-check-removed': ('slice 6: the scratch delete runs without its path check',
+                                        [('    if [ -z "$SCR" ] || [ "$SCR" != "$BASE/drill-scratch/$STAMP" ] || [ -L "$SCR" ] || [ ! -d "$SCR" ] || [ -L "$BASE/drill-scratch" ]; then',
+                                          '    if false; then')]),
+    'drill-scratch-kept': ('slice 6: the scratch folder is not deleted',
+                           [('    rm -rf "$SCR"\n', '')]),
+    'drill-check-ignored': ('slice 6: a failed check is reported as passed',
+                            [('--root "$RUN" --port "$DRILL_PORT" >> "$LOGS/drill.out" 2>&1; then',
+                              '--root "$RUN" --port "$DRILL_PORT" >> "$LOGS/drill.out" 2>&1 || true; then')]),
+    'drill-credentials-kept': ('slice 6: the scratch web state keeps live credentials',
+                               [('extra="--restore-http-state --credentials revoke"', 'extra="--restore-http-state --credentials keep"')]),
 }
 
 
