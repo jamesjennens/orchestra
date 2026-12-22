@@ -3,12 +3,16 @@ import copy
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
-import endpoint
+try:
+    import endpoint
+except ImportError:
+    endpoint = None
 import http_auth
 import work
 from test_owed_r2_664 import EndpointOwedActionTests, append_wait, make_open_task
 
 
+@unittest.skipUnless(endpoint is not None, 'endpoint imports fcntl (POSIX-only)')
 class HostReconciliationBoundary(EndpointOwedActionTests):
     def test_host_owed_and_attention_do_not_write_an_unreconciled_mark(self):
         now = datetime.now(timezone.utc)
