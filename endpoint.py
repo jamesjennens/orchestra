@@ -1530,6 +1530,32 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset,ori
         views,usage,complete,lambda record:interface_records.flags(record,usage,complete),offset)
 
 
+def _glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service,options,operators,when,
+                 authority_config,state):
+    """One readable area's glance row (kittrial-5bb.650.5): the lanes read the full view makes, and the waiting
+    read the area's own Waiting page makes, at the same scope and actor, over the same rows."""
+    import lanes
+    import program_view
+    import waits
+    from lifecycle import host_snapshot
+    from sessions import read_registry
+    scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service)
+    registry=read_registry(area_path)
+    page=lanes.read(area_rows,lanes_actor,registry,
+                    ['--idle-minutes',str(options['idle_minutes']),'--limit',str(program_view.LANE_ROWS_MAX)],
+                    now=when,operators=operators,journal=area_path,scope=scope,
+                    comment_authority=comment_contact_authority(root,area_path,operators,authority_config))
+    try:
+        names=assignee_display_names(root,area_path,authority_config,state=state)
+    except Exception:                       # display names only: a failure leaves the ids for the service to name
+        names=None
+    snapshot=host_snapshot(area_rows,project=area_path)
+    waiting=waits.read(snapshot,lanes_actor,registry,
+                       list(program_view.GLANCE_WAITS_ARGS),now=when,operators=operators,journal=area_path,
+                       scope=scope,project=area,authority_state=state,identity_names=names)
+    return program_view.glance_area_row(area,link,area_rows,page,program_view.glance_block(waiting,page))
+
+
 def program_answer(root,path,name,args,actor,authority_config=None,key_projects=None,by_service=False,project_path=None,
                    now=None):
     """(answer, warnings) of one page of the program view (kittrial-5bb.453; PROGRAM_DESIGN.md section 5).
@@ -1594,6 +1620,13 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             area_governance=trace_read.read_governance(area_rows,area_path,area)
         return area_path,area_rows,area_governance
     areas,cited,pins,read_rows,journals=[],{},[],{},{name:path}
+    expected=None
+    if view=='glance':
+        # kittrial-5bb.650.5 (ruling, conditions 2 and 3): the program's accepted expected-areas entry, from the
+        # rows read above; this page's cards follow its order. Paging is the full view's.
+        expected=program_view.expected_areas(rows,operators)
+        page=program_view.order_by_expected(page,expected)
+    link_states={}
     for area,own_item in page:
         # Review of .453, B1: the program's own side first, from its records alone. A side that is not in (proposed,
         # left, not accepted by an owner) reads nothing of the area, so a proposed entry tells nothing about whether
@@ -1611,12 +1644,20 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             member=next((item for item in reference_records.links(loaded[1],operators).get('items') or []
                          if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
         link=program_view.link_state(name,area,own_item,member,memberships,users)
+        link_states[area]=link
         if loaded is None or (readable is not None and area not in readable):
             areas.append(program_view.area_row(area,link))
             continue
         area_path,area_rows,area_governance=loaded
         import lanes
         from sessions import read_registry
+        if view=='glance':
+            # kittrial-5bb.650.5: the glance block, built inside the one branch that already reads an area's numbers
+            # (no second gate). The waits are read at the area's own Lanes scope, the one the lane rows use, widened
+            # only as they are (Q13); nothing of the area is kept once its row is built, and no trace snapshot.
+            areas.append(_glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service,options,
+                                      operators,when,authority_config,state))
+            continue
         # Section 5: the lanes are read with the scope the caller's own Lanes page for this area has (the service
         # names it per area; an area it did not name is read as the program's own lane only), widened to the whole
         # area only for a program coordinator over a link live on both sides. Counts and rows come from the one read.
@@ -1633,6 +1674,14 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         found,pinned=program_view.citations_to(snap,name,area)
         for key,where in found.items():cited.setdefault(key,[]).extend(where)
         pins.extend(pinned)
+    if view=='glance':
+        missing=program_view.not_linked(expected,sides,link_states)
+        result=program_view.glance_answer(name,areas,len(entries),options['offset'],options['limit'],expected,missing)
+        result['is_program']=program_view.accepted_area(reference_records.links(rows,operators).get('items'),name,
+                                                  memberships,users)
+        if not by_service:
+            result['coordinators']=program_view.COORDINATORS_ON_THE_WEB
+        return result,''.join(run_warnings)
     requirements=program_view.requirements_section(ContextPointers(rows,name,operators,governance=governance),
                                                    cited,pins,options['requirements_offset'])
     # kittrial-5bb.467: the register, through the same context the `interface` read uses, gated by this read's

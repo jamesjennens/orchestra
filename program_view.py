@@ -11,6 +11,7 @@ set is read beyond the one fact the program-links read already shows every reade
 whether the area's own side counts). A link grants nothing (section 2.3). Nothing here reads state or a clock.
 """
 import argparse
+import re
 
 #: At most this many areas a read, as My work (section 5), and rows a page.
 AREAS_MAX = 50
@@ -386,3 +387,187 @@ def answer(program, areas, total_areas, offset, limit, requirements, decisions=N
             'decisions': dict(decisions or empty_section(), scope=DECISIONS_SCOPE),
             'suggestions': dict(suggestions or empty_section()),
             'coverage': coverage(areas, total_areas, offset, requirements)}
+
+
+# -- the glance view (kittrial-5bb.650.5; PLAN-6505 section 4 with the coordinator's ruling of 2026-12-13) --------
+#: At most this many rows a list, an area; every total and count stays whole.
+GLANCE_ROWS_MAX = 5
+#: Exactly two things are called a stall on this view (ruling B3): a silent lane and an overdue wait. Every other
+#: signal keeps its own name and carries no stall label.
+STALL = 'stall'
+STALL_KINDS = ('silent-lane', 'overdue-wait')
+SIGNAL_KINDS = ('idle-move', 'long-wait', 'stale-wait', 'lane-fault')
+#: The waits read the glance view makes of an area: whole pages of the waiting read's three groups, so the stall
+#: counts are whole (the waiting read's own maximum page, waits.WAITING_LIMIT_MAX).
+GLANCE_WAITS_ARGS = ('--limit', '200', '--silent-limit', '200')
+NOT_READ = {'state': 'not-read'}
+#: Condition 2 of the ruling: the areas the program's coordinator expects, one accepted reference entry in the
+#: program project. Not a ``program.`` key: those are kept for the two link keys (program_links.write_problem).
+EXPECTED_KEY = 'dashboard.expected-areas'
+EXPECTED_LINE = re.compile(r'Expected areas: (%s(?:, %s)*)\Z' % (r'[a-z][a-z0-9]{1,23}', r'[a-z][a-z0-9]{1,23}'))
+NOT_LINKED = 'Not linked:'
+
+
+def _wait_item(wait):
+    return {'task': wait.get('task'), 'title': wait.get('title'), 'lane': wait.get('lane'), 'actor': wait.get('actor'),
+            'waiting_on': wait.get('waiting_on'), 'waiting_on_name': wait.get('waiting_on_name'),
+            'since': wait.get('started_at'), 'age_seconds': wait.get('age_seconds'),
+            'expect_by': wait.get('expect_by'), 'overdue': bool(wait.get('overdue'))}
+
+
+def _oldest_first(items):
+    return sorted(items, key=lambda item: (item.get('since') is not None, item.get('since') or '',
+                                           str(item.get('task') or ''), str(item.get('kind') or '')))
+
+
+def glance_waits(waiting):
+    """The area's open waits, from one ``waits.read`` page: who waits on whom, since when, oldest first (the waiting
+    read's own order), at most GLANCE_ROWS_MAX rows; ``total`` and ``overdue_count`` are the read's own."""
+    waiting = waiting or {}
+    return {'scope': waiting.get('scope'), 'total': int(waiting.get('total') or 0),
+            'overdue_count': int(waiting.get('overdue_count') or 0),
+            'items': [_wait_item(w) for w in (waiting.get('items') or [])[:GLANCE_ROWS_MAX]]}
+
+
+def glance_stalls(waiting):
+    """The two stalls of ruling B3 and nothing else: silent lanes (the kit's own test, waits.py, unchanged) and
+    overdue waits (an open wait past its own due time, whether the waiting read files it as fresh or as stale).
+    Each row carries ``label: 'stall'``."""
+    waiting = waiting or {}
+    silent = [dict(kind='silent-lane', label=STALL, task=s.get('task'), title=s.get('title'), lane=s.get('lane'),
+                   actor=s.get('actor'), since=s.get('started_at'), age_seconds=s.get('age_seconds'))
+              for s in waiting.get('silent') or []]
+    stale = waiting.get('stale') or []
+    overdue = [dict(_wait_item(w), kind='overdue-wait', label=STALL)
+               for w in list(waiting.get('items') or []) + list(stale) if w.get('overdue')]
+    for row in overdue:
+        row.pop('overdue', None)
+    silent_lanes = int(waiting.get('silent_count') or 0)
+    overdue_waits = int(waiting.get('overdue_count') or 0) + sum(1 for w in stale if w.get('overdue'))
+    # overdue_count and silent_count are whole; the stale group is counted from its page, so the count is whole
+    # while that page held every stale wait (200, the waiting read's own maximum).
+    complete = int(waiting.get('stale_count') or 0) <= len(stale)
+    return {'scope': waiting.get('scope'), 'silent_lanes': silent_lanes, 'overdue_waits': overdue_waits,
+            'total': silent_lanes + overdue_waits, 'complete': bool(complete),
+            'items': _oldest_first(silent + overdue)[:GLANCE_ROWS_MAX]}
+
+
+def glance_signals(waiting, lanes_page):
+    """The other signals, each under its own name and never called a stall: lanes idle on their own move, long
+    waits and lane faults (the lanes read's own counts) and stale waits (the waiting read's stale group)."""
+    waiting, lanes_page = waiting or {}, lanes_page or {}
+    flags = lanes_page.get('flags') or {}
+    items = []
+    for lane in lanes_page.get('items') or []:
+        if not isinstance(lane, dict):
+            continue
+        base = {'lane': lane.get('lane'), 'actor': lane.get('actor')}
+        fault = lane.get('needs_investigation')
+        if fault:
+            items.append(dict(base, kind='lane-fault', task=fault.get('task') if isinstance(fault, dict) else None,
+                              title=None, since=fault.get('since') if isinstance(fault, dict) else None,
+                              age_seconds=fault.get('age_seconds') if isinstance(fault, dict) else None))
+        for held in lane.get('held') or []:
+            if not isinstance(held, dict):
+                continue
+            held_flags = held.get('flags') or []
+            if 'your_move_idle' in held_flags:
+                items.append(dict(base, kind='idle-move', task=held.get('task'), title=held.get('title'),
+                                  since=held.get('holder_last_write_at'),
+                                  age_seconds=held.get('holder_last_write_seconds')))
+            if 'waiting_too_long' in held_flags:
+                items.append(dict(base, kind='long-wait', task=held.get('task'), title=held.get('title'),
+                                  since=held.get('state_since'), age_seconds=held.get('state_age_seconds')))
+    for wait in waiting.get('stale') or []:
+        items.append({'kind': 'stale-wait', 'lane': wait.get('lane'), 'actor': wait.get('actor'),
+                      'task': wait.get('task'), 'title': wait.get('title'), 'since': wait.get('started_at'),
+                      'age_seconds': wait.get('age_seconds')})
+    return {'scope': lanes_page.get('scope'), 'idle_moves': int(flags.get('your_move_idle') or 0),
+            'long_waits': int(flags.get('waiting_too_long') or 0),
+            'stale_waits': int(waiting.get('stale_count') or 0),
+            'lane_faults': int(flags.get('needs_investigation') or 0),
+            'items': _oldest_first(items)[:GLANCE_ROWS_MAX]}
+
+
+def glance_block(waiting, lanes_page, releases=None, decisions=None):
+    """The ``glance`` key of one readable area (PLAN-6505 section 4.3 as the ruling changed it). Built from the
+    reads the caller made at the area's own scope; it reads nothing and no clock itself. ``releases`` and
+    ``decisions`` are slice S2's folds, given by the caller."""
+    block = {'source': 'live', 'waits': glance_waits(waiting), 'stalls': glance_stalls(waiting),
+             'signals': glance_signals(waiting, lanes_page)}
+    if releases is not None:
+        block['releases'] = releases
+    if decisions is not None:
+        block['decisions'] = decisions
+    return block
+
+
+def glance_area_row(area, state, rows, lanes_page, block):
+    """A readable area's row in the glance view: the full view's counts with no lane rows (``lanes_total`` still
+    says how many lanes there are), and the glance block."""
+    lanes_page = lanes_page or {}
+    details = area_details(rows, lanes_page.get('flags'), None)
+    details['lanes_total'] = int(lanes_page.get('total') or 0)
+    details['lanes_more'] = None
+    row = area_row(area, state, details)
+    row['glance'] = block
+    return row
+
+
+def expected_areas(rows, operators):
+    """Condition 2: ``{'state', 'areas'}`` from the program's accepted ``dashboard.expected-areas`` reference entry.
+    ``none`` without an accepted entry (a draft counts for nothing); ``unreadable`` when its statement is not
+    exactly the one line ``Expected areas: a, b, ...`` (host project names, at most AREAS_MAX, none twice): never
+    guessed."""
+    import reference_records
+    entries, _incomplete = reference_records.catalog(rows or [], operators)
+    found = [entry for entry in entries if isinstance(entry, dict) and entry.get('key') == EXPECTED_KEY]
+    accepted = [entry for entry in found if entry.get('state') == 'accepted' and isinstance(entry.get('record'), dict)
+                and not entry.get('acceptance_inert')]
+    if not accepted:
+        return {'state': 'none', 'areas': []}
+    statement = accepted[0]['record'].get('statement')
+    match = EXPECTED_LINE.fullmatch(statement) if isinstance(statement, str) else None
+    areas = match.group(1).split(', ') if match else []
+    if match is None or len(areas) != len(set(areas)) or len(areas) > AREAS_MAX:
+        return {'state': 'unreadable', 'areas': []}
+    return {'state': 'ok', 'areas': areas}
+
+
+def order_by_expected(page, expected):
+    """The cards of one page in the expected line's order first, then the rest by name (condition 3: the program's
+    entry order is by name, so it cannot carry the PM's order; the line can). Paging itself is unchanged."""
+    wanted = list((expected or {}).get('areas') or [])
+    rank = {area: index for index, area in enumerate(wanted)}
+    return sorted(page, key=lambda entry: (0, rank[entry[0]]) if entry[0] in rank else (1, entry[0]))
+
+
+def not_linked(expected, sides, states):
+    """The "Not linked:" names: each expected area whose link on this read is not ``linked``. ``sides`` is the
+    program's own side of every entry ({area: 'in', 'left', None}); ``states`` the link state of each area read on
+    this page. An area with no entry, or whose program side is not in, is named from the program's records alone;
+    one read on this page by its state; one that reads ``not-checked`` (nothing known of it) is not named."""
+    if (expected or {}).get('state') != 'ok':
+        return []
+    named = []
+    for area in expected['areas']:
+        if area in states:
+            if states[area] not in ('linked', 'not-checked'):
+                named.append(area)
+        elif sides.get(area) != 'in':
+            named.append(area)
+    return named
+
+
+def glance_answer(program, areas, total_areas, offset, limit, expected, missing):
+    """The whole glance answer (no I/O): the areas, the expected areas and the "Not linked:" names, and the full
+    view's other sections as ``not-read``."""
+    following = offset + limit
+    requirements = {'state': 'not-read', 'items': [], 'total': 0, 'next_offset': None}
+    return {'schema': 'program-view-v1', 'view': 'glance', 'program': program,
+            'areas': {'items': areas, 'total': total_areas,
+                      'next_offset': following if following < total_areas else None},
+            'expected': {'state': (expected or {}).get('state', 'none'), 'areas': list((expected or {}).get('areas') or []),
+                         'label': NOT_LINKED, 'not_linked': list(missing or [])},
+            'interfaces': dict(NOT_READ), 'requirements': requirements, 'decisions': dict(NOT_READ),
+            'suggestions': dict(NOT_READ), 'coverage': coverage(areas, total_areas, offset, requirements)}

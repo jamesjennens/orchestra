@@ -2589,6 +2589,17 @@ class InProcessBackend:
         return {'schema_version': 1, 'items': [],
                 'coverage': 'the in-process backend holds no native reference records'}
 
+    def _glance_waiting(self, area, actor, scope, area_rows):
+        """kittrial-5bb.650.5: the waiting read of one area for the glance view, over the rows the area's lanes
+        were read from, at the same scope and actor, as ``waiting_read`` reads it."""
+        from datetime import datetime, timezone
+        import program_view
+        import waits as waits_mod
+        rows, registry, operators, pdir = self._memory_wait_inputs(area, project_rows=area_rows)
+        return waits_mod.read(rows, actor, registry, list(program_view.GLANCE_WAITS_ARGS),
+                              now=datetime.fromtimestamp(self.service._now(), tz=timezone.utc), operators=operators,
+                              journal=pdir, scope=scope, project=area, authority_state=self.service.state)
+
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
                 decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full'):
         """kittrial-5bb.453: the program view from this backend's own link reads. It holds no native rows (a test may
@@ -2604,6 +2615,12 @@ class InProcessBackend:
         page = entries[offset:offset + limit]
         memberships, users = self.service.program_link_people({project_id} | {area for area, _ in page})
         areas = []
+        expected, link_states = None, {}
+        if view == 'glance':
+            # kittrial-5bb.650.5: as the endpoint, from the program's own rows (here only what a test gives).
+            expected = program_view.expected_areas(native.get(project_id) or [],
+                                                   list(getattr(self, 'operators', ()) or ()))
+            page = program_view.order_by_expected(page, expected)
         for area, own in page:
             side = program_view.program_side(project_id, area, own, memberships, users)
             if side != 'in':
@@ -2618,6 +2635,7 @@ class InProcessBackend:
             with self.service.store.lock:
                 exists = area in self.service.state['projects']
             state = program_view.link_state(project_id, area, own, member, memberships, users)
+            link_states[area] = state
             if not exists or area not in set(readable or ()):
                 areas.append(program_view.area_row(area, state))
             else:
@@ -2627,8 +2645,20 @@ class InProcessBackend:
                 lane_page = self.lanes_read(
                     area, None, ['--idle-minutes', str(idle_minutes), '--limit', str(program_view.LANE_ROWS_MAX)],
                     lane_actor, scope=scope, project_rows=area_rows)
+                if view == 'glance':
+                    waiting = self._glance_waiting(area, lane_actor, scope, area_rows)
+                    areas.append(program_view.glance_area_row(
+                        area, state, [], lane_page, program_view.glance_block(waiting, lane_page)))
+                    continue
                 areas.append(program_view.area_row(
                     area, state, program_view.area_details([], lane_page['flags'], lane_page)))
+        if view == 'glance':
+            sides = {area: program_view.program_side(project_id, area, own, memberships, users)
+                     for area, own in entries}
+            result = program_view.glance_answer(project_id, areas, len(entries), offset, limit, expected,
+                                                program_view.not_linked(expected, sides, link_states))
+            result['is_program'] = program_view.accepted_area(items, project_id, memberships, users)
+            return result
         requirements = {'items': [], 'total': 0, 'next_offset': None, 'scope': program_view.REQUIREMENTS_SCOPE}
         import copy
         import program_decisions
@@ -3669,12 +3699,12 @@ class InProcessBackend:
                           project=project_id, authority_state=self.service.state,
                           extra_live_sessions=extra_live_sessions, comment_caller=comment_caller)
 
-    def _memory_wait_inputs(self, project_id):
+    def _memory_wait_inputs(self, project_id, project_rows=None):
         from sessions import read_registry
         rows = [dict(task, issue_type=task.get('issue_type') or 'task',
                      labels=task.get('labels') or [], dependencies=task.get('dependencies') or [],
                      comments=list(task.get('comments') or []))
-                for task in self._project_rows(project_id)]
+                for task in (self._project_rows(project_id) if project_rows is None else project_rows)]
         registry = getattr(self, 'session_registry', None)
         pdir = None
         root = getattr(self, 'root', None)
@@ -19182,6 +19212,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # The lane rows name their holders as the Lanes page does; the id the endpoint read them by is
                 # dropped, so an id is never shown.
                 self._lane_display_names(row.get('lanes_rows') or [], row['area'])
+                if isinstance(row.get('glance'), dict):
+                    self._glance_display_names(row['glance'], row['area'])
                 for lane in row.get('lanes_rows') or []:
                     lane.pop('actor', None)
                     lane['lane'] = lane.get('display_name', lane.get('lane'))
@@ -22711,6 +22743,27 @@ class ApiHandler(BaseHTTPRequestHandler):
                     entry['waiting_on_name'] = names.get(waited, waited)
                 else:
                     entry['waiting_on_name'] = None
+
+    def _glance_display_names(self, block, project_id):
+        """kittrial-5bb.650.5: the glance block's rows name their lanes and whom they wait on as the Lanes page
+        does (``_lane_display_names``), in place; the actor id each row was read by is dropped, never shown."""
+        rows = [item for section in ('waits', 'stalls', 'signals')
+                for item in ((block.get(section) or {}).get('items') or []) if isinstance(item, dict)]
+        try:
+            wanted = [item['actor'] for item in rows if isinstance(item.get('actor'), str)]
+            wanted += [item['waiting_on'] for item in rows
+                       if isinstance(item.get('waiting_on'), str) and item['waiting_on'] not in ('', 'you')]
+            names = self._actor_names(wanted, project_id)
+        except Exception:
+            names = {}
+        for item in rows:
+            actor = item.pop('actor', None)
+            if isinstance(actor, str) and actor in names:
+                item['lane'] = names[actor]
+            waited = item.get('waiting_on')
+            named = item.pop('waiting_on_name', None)
+            if isinstance(waited, str) and waited and waited != 'you':
+                item['waiting_on'] = names.get(waited, named if isinstance(named, str) and named else waited)
 
     @staticmethod
     def _lanes_actor(principal):
