@@ -85,6 +85,36 @@ if cmd[:1] == ['backup-copy']:
     for n in sorted(skip):
         print('backup-copy skipped %s: not complete' % n, file=sys.stderr)
     sys.exit('backup-copy copied %d project(s) and skipped %d' % (len(copied), len(skip)) if skip else 0)
+if cmd[:2] == ['operators', 'list']:
+    print(json.dumps({'operators': names('operators')}))
+    sys.exit(0)
+if cmd[:1] == ['backup-schedule']:
+    sys.exit(0)
+if cmd[:1] == ['restore-new']:
+    if '--help' in cmd:
+        print('usage: admin.py restore-new project destination [--restore-http-state] [--credentials {keep,revoke}]'
+              + (' [--same-name]' if (fake / 'same-name').is_file() else ''))
+        sys.exit(0)
+    if '--same-name' in cmd and not (fake / 'same-name').is_file():
+        print('admin.py: error: unrecognized arguments: --same-name', file=sys.stderr); sys.exit(2)
+    src, dst = cmd[1], cmd[2]
+    if not (backups / src).is_dir():
+        sys.exit('Source backup missing')
+    if src in names('restore-fail'):
+        sys.exit('restore of %s failed (fixture)' % src)
+    swap = fake / 'swap-scratch'
+    if swap.is_file() and 'drill-scratch' in str(root):
+        # The drill's scratch folder is swapped for a symbolic link while the drill runs.
+        scratch = root.parent
+        os.rename(str(scratch), str(scratch) + '.moved')
+        os.symlink(swap.read_text().strip(), str(scratch))
+        swap.unlink()
+    (root / 'projects' / dst).mkdir(parents=True)
+    (root / 'projects' / dst / 'restored-from').write_text(str(backups / src))
+    if '--restore-http-state' in cmd:
+        print('HTTP state restored; came back enabled since the copy: agent fixture-agent (fixture)')
+    print('restored %s into %s' % (src, dst))
+    sys.exit(0)
 print('fake admin.py: unexpected command %r' % cmd, file=sys.stderr)
 sys.exit(2)
 '''
@@ -96,6 +126,16 @@ with open(Path(os.environ['FAKE_DIR']) / 'calls.log', 'a') as log:
     log.write('office_service ' + ' '.join(sys.argv[1:]) + '\n')
 if sys.argv[1:2] == ['health']:
     print('version=fixture db=up web=up')
+if sys.argv[1:2] == ['run']:
+    import time
+    time.sleep(120)
+if Path(sys.argv[0]).name == 'office_verify.py':
+    print('{"fixture": "verify"}')
+    sys.exit(1 if (Path(os.environ['FAKE_DIR']) / 'verify-fail').is_file() else 0)
+if sys.argv[1:2] == ['prepare']:
+    root = Path(sys.argv[sys.argv.index('--root') + 1])
+    root.mkdir(parents=True)
+    (root / 'deployment.private.json').write_text('{"unit": "office-foreground", "fixture": true}')
 '''
 
 # ssh [options] HOST COMMAND: runs COMMAND with sh in FAKE_SSH_HOSTS/HOST (HOME there too), stdin passed
@@ -121,7 +161,14 @@ echo "systemctl $*" >> "$FAKE_DIR/calls.log"
 state=$HOME/.fake-systemd-active
 case "$1" in
   is-active) [ -f "$state" ] ;;
-  start) : > "$state" ;;
+  start)
+    unit=$HOME/.config/systemd/user/$2
+    if [ -f "$unit" ]; then
+      grep '^ExecStartPre=' "$unit" | sed 's/^ExecStartPre=//' > "$HOME/.fake-pre"
+      while read -r pre; do sh -c "$pre" < /dev/null || exit 1; done < "$HOME/.fake-pre"
+    fi
+    [ -f "$FAKE_DIR/start-fail" ] && exit 1
+    : > "$state" ;;
   stop) rm -f "$state" ;;
   *) exit 0 ;;
 esac
@@ -163,6 +210,16 @@ class Machine:
         lines += ['%s=%s' % item for item in extra.items()]
         (self.here / 'orc.conf').write_text('\n'.join(lines) + '\n')
 
+    def role(self, line):
+        (self.base / 'role').write_text(line + '\n')
+
+    def role_now(self):
+        path = self.base / 'role'
+        return path.read_text().split()[:2] if path.is_file() else None
+
+    def is_running(self):
+        return (self.home / '.fake-systemd-active').is_file()
+
     def service_running(self):
         unit = self.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service'
         unit.parent.mkdir(parents=True, exist_ok=True)
@@ -172,7 +229,7 @@ class Machine:
     def run(self, *args, stdin=None):
         env = {'PATH': '%s:/usr/bin:/bin' % self.rig.bin, 'HOME': str(self.home), 'LANG': 'C',
                'FAKE_DIR': str(self.rig.fake), 'FAKE_SSH_HOSTS': str(self.rig.hosts),
-               'TMPDIR': str(self.rig.tmp)}
+               'TMPDIR': str(self.rig.tmp), 'TZ': 'America/Toronto'}
         return subprocess.run([SH, str(self.here / 'orc.sh')] + list(args), cwd=str(self.here), env=env,
                               input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
 
@@ -189,9 +246,20 @@ class Rig:
         write_exec(self.bin / 'ssh', FAKE_SSH)
         write_exec(self.bin / 'systemctl', FAKE_SYSTEMCTL)
         write_exec(self.bin / 'loginctl', FAKE_LOGINCTL)
+        write_exec(self.bin / 'id', '#!/bin/sh\nif [ -f "$FAKE_DIR/root" ] && [ "$1" = -u ]; then echo 0; exit 0; fi\n'
+                                    'exec /usr/bin/id "$@"\n')
         self.primary = Machine(self.top, 'primary', self)
         # The spare's folder is the fake ssh host "spare".
         self.spare = Machine(self.hosts, 'spare', self)
+        os.symlink(str(self.primary.dir), str(self.hosts / 'primary'))
+
+    def same_name(self, supported):
+        """Whether the fake kit has restore-new --same-name (kittrial-9oyn)."""
+        flag = self.fake / 'same-name'
+        if supported:
+            flag.write_text('')
+        elif flag.exists():
+            flag.unlink()
 
     def projects(self, *names, incomplete=(), skip=()):
         (self.fake / 'projects').write_text('\n'.join(names) + '\n')
@@ -277,6 +345,8 @@ class ShipRig(unittest.TestCase):
         self.p.conf(SPARE='spare', SPARE_ORC=str(self.s.here / 'orc.sh'))
         self.s.conf()
         self.p.service_running()
+        self.p.role('primary 1 2026-12-22T00:00:00Z')
+        self.s.role('spare 1 2026-12-22T00:00:00Z')
         self.rig.projects('alpha', 'beta')
 
     def tearDown(self):
@@ -337,7 +407,7 @@ class Ship(ShipRig):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('beta', result.stderr.decode())
         self.assertIn('NOT SHIPPED', text(result))
-        self.assertFalse(any(line.startswith('ssh ') for line in self.rig.calls()), self.rig.calls())
+        self.assertFalse(any(line.startswith('ssh ') and ' receive ' in line for line in self.rig.calls()), self.rig.calls())
         self.assertFalse(any(' backup-copy ' in line for line in self.rig.calls()), self.rig.calls())
         self.assertEqual(self.copies(), [])
 
@@ -347,7 +417,7 @@ class Ship(ShipRig):
         result = self.ship()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('alpha', result.stderr.decode())
-        self.assertFalse(any(line.startswith('ssh ') for line in self.rig.calls()), self.rig.calls())
+        self.assertFalse(any(line.startswith('ssh ') and ' receive ' in line for line in self.rig.calls()), self.rig.calls())
         self.assertEqual(self.copies(), [])
 
     def test_refuses_without_a_spare_named(self):
@@ -475,6 +545,342 @@ class Receive(ShipRig):
         result = self.s.run('receive', stamp, stdin=self.bundle(stamp))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.s.base / 'copies' / stamp / 'SHA256SUMS').read_bytes(), before)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Slice 4: the role marker and the gate (S0 point 1, fencing)
+# ---------------------------------------------------------------------------------------------------
+
+# Whether THIS kit's admin.py has restore-new --same-name (kittrial-9oyn). Until it does, the end-to-end
+# take-over test is an expected failure: orc.sh refuses take-over on a kit without it.
+KIT_HAS_SAME_NAME = bool(re.search(r"add_argument\(\s*'--same-name'", (KIT / 'admin.py').read_text()))
+UNREACHABLE_LINE = 'primary: NOT STARTED, spare unreachable; type: sh orc.sh start --spare-is-stopped "reason"'
+
+
+class TwoMachines(unittest.TestCase):
+    """The primary (peer: host "spare") and the spare (peer: host "primary"), each with a role."""
+
+    def setUp(self):
+        self.rig = Rig()
+        self.p, self.s = self.rig.primary, self.rig.spare
+        self.p.conf(PEER='spare', PEER_ORC=str(self.s.here / 'orc.sh'))
+        self.s.conf(PEER='primary', PEER_ORC=str(self.p.here / 'orc.sh'))
+        self.p.role('primary 1 2026-12-22T00:00:00Z')
+        self.s.role('spare 1 2026-12-22T00:00:00Z')
+        self.rig.projects('alpha', 'beta')
+
+    def tearDown(self):
+        self.rig.close()
+
+    def unreachable(self, machine):
+        """Cut the fake network to one machine (the ssh host folder goes away)."""
+        os.unlink(str(self.rig.hosts / 'primary')) if machine is self.p else \
+            os.rename(str(self.rig.hosts / 'spare'), str(self.rig.top / 'spare-cut'))
+
+    def service_on(self, machine):
+        unit = machine.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service'
+        if unit.is_file() and 'ExecStartPre' not in unit.read_text():
+            unit.unlink()          # the bare fixture unit from service_running(); a real service on replaces it
+        result = machine.run('service', 'on')
+        self.assertEqual(result.returncode, 0, text(result))
+        return machine.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service'
+
+    def boot(self, machine):
+        """What systemd does at boot with linger: start the unit, without orc.sh start."""
+        env = {'PATH': '%s:/usr/bin:/bin' % self.rig.bin, 'HOME': str(machine.home), 'FAKE_DIR': str(self.rig.fake),
+               'FAKE_SSH_HOSTS': str(self.rig.hosts), 'TMPDIR': str(self.rig.tmp)}
+        return subprocess.run(['systemctl', '--user', 'start', 'orchestra-office.service'], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+class Gate(TwoMachines):
+    def test_service_on_puts_the_gate_in_front_of_every_start(self):
+        unit = self.service_on(self.s)
+        pre = [line for line in unit.read_text().splitlines() if line.startswith('ExecStartPre=')]
+        self.assertEqual(len(pre), 1, unit.read_text())
+        self.assertRegex(pre[0], r'orc\.sh gate$')
+
+    def test_a_spare_refuses_start(self):
+        result = self.s.run('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('take-over', result.stderr.decode())
+        self.assertFalse(self.s.is_running())
+
+    def test_a_spare_does_not_start_at_boot(self):
+        self.service_on(self.s)
+        self.boot(self.s)
+        self.assertFalse(self.s.is_running(), 'systemd started a spare without the gate')
+
+    def test_a_fenced_old_primary_does_not_start_at_boot(self):
+        self.service_on(self.p)
+        self.p.role('fenced 2 2026-12-22T00:00:00Z')
+        self.boot(self.p)
+        self.assertFalse(self.p.is_running())
+
+    def test_a_primary_starts_when_the_spare_answers_stopped(self):
+        self.service_on(self.p)
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(self.p.is_running())
+
+    def test_an_unreachable_spare_refuses_the_primary_start_and_says_what_to_type(self):
+        self.service_on(self.p)
+        self.unreachable(self.s)
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.p.is_running())
+        self.assertEqual((self.p.base / 'status.line').read_text().strip(), UNREACHABLE_LINE)
+        status = self.p.run('status')
+        self.assertIn(UNREACHABLE_LINE, text(status))
+        self.boot(self.p)
+        self.assertFalse(self.p.is_running(), 'an unreachable spare was taken as stopped at boot')
+
+    def test_the_typed_override_starts_it_and_is_logged(self):
+        self.service_on(self.p)
+        self.unreachable(self.s)
+        result = self.p.run('start', '--spare-is-stopped', 'spare powered off for disk work')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(self.p.is_running())
+        self.assertIn('spare powered off for disk work', (self.p.base / 'logs' / 'role.log').read_text())
+        self.assertFalse((self.p.base / 'status.line').exists())
+
+    def test_the_override_needs_a_reason(self):
+        self.unreachable(self.s)
+        result = self.p.run('start', '--spare-is-stopped', '')
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_a_primary_fences_itself_when_the_peer_is_primary_at_a_newer_epoch(self):
+        self.service_on(self.p)
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        self.boot(self.p)
+        self.assertFalse(self.p.is_running())
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+
+    def test_an_older_epoch_peer_does_not_fence_this_primary_but_still_refuses(self):
+        self.p.role('primary 3 2026-12-22T00:00:00Z')
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.p.role_now(), ['primary', '3'])
+
+    def test_no_role_refuses(self):
+        (self.p.base / 'role').unlink()
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('role', result.stderr.decode())
+
+    def test_role_is_set_once_by_hand(self):
+        (self.p.base / 'role').unlink()
+        self.assertEqual(self.p.run('role', 'primary').returncode, 0)
+        self.assertEqual(self.p.role_now(), ['primary', '1'])
+        self.assertNotEqual(self.p.run('role', 'spare').returncode, 0)
+        self.assertEqual(self.p.role_now(), ['primary', '1'])
+
+    def test_role_query_answers_one_line(self):
+        out = self.s.run('role').stdout.decode().strip().splitlines()
+        self.assertEqual(out[-1], 'role=spare epoch=1 service=stopped')
+
+    def test_ship_fences_a_running_old_primary_when_the_peer_is_primary(self):
+        self.p.service_running()
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        result = self.p.run('ship')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('NOT SHIPPED', text(result))
+        self.assertFalse(self.p.is_running(), 'the old primary kept running')
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+        self.assertFalse(any(line.startswith('admin ') for line in self.rig.calls()), self.rig.calls())
+
+    def test_receive_refuses_while_this_machine_is_primary(self):
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        result = self.s.run('receive', '20261222T120000Z', stdin=b'')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('primary', result.stderr.decode())
+        self.assertFalse((self.s.base / 'copies' / 'incoming' / '20261222T120000Z.partial').exists())
+
+    def test_ship_refuses_on_a_machine_that_is_not_primary(self):
+        self.s.service_running()
+        result = self.s.run('ship')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(line.startswith('admin ') for line in self.rig.calls()))
+
+    def test_the_spare_status_line(self):
+        self.p.service_running()
+        self.assertEqual(self.p.run('ship').returncode, 0)
+        stamp = (self.s.base / 'copies' / 'last').read_text().strip()
+        lines = self.s.run('status').stdout.decode().splitlines()
+        import datetime, zoneinfo
+        moment = datetime.datetime.strptime(stamp, '%Y%m%dT%H%M%SZ').replace(tzinfo=datetime.timezone.utc)
+        local = moment.astimezone(zoneinfo.ZoneInfo('America/Toronto')).strftime('%H:%M')
+        self.assertEqual(lines[0], 'spare: last copy %s, stopped' % local)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Slice 3: sh orc.sh take-over (on the spare)
+# ---------------------------------------------------------------------------------------------------
+
+class TakeOver(TwoMachines):
+    def setUp(self):
+        super().setUp()
+        self.rig.same_name(True)
+        self.p.service_running()
+        result = self.p.run('ship')
+        self.assertEqual(result.returncode, 0, text(result))
+        (self.p.home / '.fake-systemd-active').unlink()      # the primary goes down
+        self.service_on(self.s)
+        self.original_runtime = sorted(p.name for p in (self.s.base / 'runtime').iterdir())
+
+    def restores(self):
+        return [line for line in self.rig.calls() if ' restore-new ' in line and '--help' not in line]
+
+    def assert_left_as_spare(self):
+        self.assertEqual(self.s.role_now(), ['spare', '1'])
+        self.assertFalse(self.s.is_running())
+        self.assertEqual(sorted(p.name for p in (self.s.base / 'runtime').iterdir()), self.original_runtime)
+        self.assertFalse((self.s.base / 'runtime.next').exists())
+
+    def take_over_works(self, *args):
+        result = self.s.run('take-over', *args)
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.s.role_now(), ['primary', '2'])
+        self.assertTrue(self.s.is_running())
+        for name in ('alpha', 'beta'):
+            self.assertTrue((self.s.base / 'runtime' / 'projects' / name / 'restored-from').is_file(), name)
+        kept = [p.name for p in self.s.base.iterdir() if p.name.startswith('runtime.spare-')]
+        self.assertEqual(len(kept), 1, 'the spare\'s old runtime must be kept, renamed')
+        restores = self.restores()
+        self.assertEqual(len(restores), 2, restores)
+        for line in restores:
+            self.assertIn('--same-name', line)
+        self.assertNotIn('--restore-http-state', restores[0])
+        self.assertIn('--restore-http-state', restores[-1])
+        self.assertIn('came back enabled', result.stdout.decode())
+        return result, restores
+
+    def test_take_over_end_to_end_on_this_kit(self):
+        """The fake kit answers --same-name exactly as THIS kit's admin.py does. xfail reason: kittrial-9oyn
+        (an expected failure until restore-new --same-name is in this kit; the refusal itself is checked by
+        test_a_kit_without_same_name_is_refused_before_anything)."""
+        self.rig.same_name(KIT_HAS_SAME_NAME)
+        self.take_over_works()
+
+    if not KIT_HAS_SAME_NAME:
+        test_take_over_end_to_end_on_this_kit = unittest.expectedFailure(test_take_over_end_to_end_on_this_kit)
+
+    def test_take_over_with_the_primary_answering_stopped(self):
+        _, restores = self.take_over_works()
+        self.assertIn('--credentials keep', restores[-1])
+        self.assertEqual(self.p.role_now(), ['fenced', '2'], 'take-over did not fence the old primary')
+
+    def test_revoke_credentials_is_a_typed_flag(self):
+        _, restores = self.take_over_works('--revoke-credentials')
+        self.assertIn('--credentials revoke', restores[-1])
+
+    def test_the_old_primary_then_refuses_to_start(self):
+        self.take_over_works()
+        self.service_on(self.p)
+        self.boot(self.p)
+        self.assertFalse(self.p.is_running())
+
+    def test_refused_while_the_primary_answers_running(self):
+        self.p.service_running()
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.restores(), [])
+        self.assert_left_as_spare()
+
+    def test_unreachable_alone_is_not_enough(self):
+        self.unreachable(self.p)
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--primary-is-off', result.stderr.decode())
+        self.assertEqual(self.restores(), [])
+        self.assert_left_as_spare()
+
+    def test_unreachable_with_the_typed_confirmation_takes_over_and_logs_it(self):
+        self.unreachable(self.p)
+        self.take_over_works('--primary-is-off', 'desktop dead, power supply')
+        log = (self.s.base / 'logs' / 'role.log').read_text()
+        self.assertIn('desktop dead, power supply', log)
+
+    def test_the_confirmation_needs_a_reason(self):
+        self.unreachable(self.p)
+        result = self.s.run('take-over', '--primary-is-off', '')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_left_as_spare()
+
+    def test_a_failed_restore_leaves_the_spare_as_spare_and_stopped(self):
+        (self.rig.fake / 'restore-fail').write_text('beta\n')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('beta', text(result))
+        self.assert_left_as_spare()
+        self.assertEqual(len([p for p in self.s.base.iterdir() if p.name.startswith('runtime.next.failed-')]), 1)
+
+    def test_a_failed_start_leaves_the_spare_as_spare_and_stopped(self):
+        (self.rig.fake / 'start-fail').write_text('')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_left_as_spare()
+
+    def test_a_second_take_over_is_refused(self):
+        self.take_over_works()
+        calls = len(self.restores())
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.restores()), calls)
+        self.assertEqual(self.s.role_now(), ['primary', '2'])
+
+    def test_a_second_take_over_is_refused_even_with_the_service_stopped(self):
+        self.take_over_works()
+        self.assertEqual(self.s.run('stop').returncode, 0)
+        calls = len(self.restores())
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('second take-over', result.stderr.decode())
+        self.assertEqual(len(self.restores()), calls)
+        self.assertEqual(self.s.role_now(), ['primary', '2'])
+
+    def test_a_kit_without_same_name_is_refused_before_anything(self):
+        self.rig.same_name(False)
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('kittrial-9oyn', result.stderr.decode())
+        self.assertEqual(self.restores(), [])
+        self.assert_left_as_spare()
+
+    def test_a_damaged_newest_copy_is_passed_over_for_the_newest_good_one(self):
+        copies = self.s.base / 'copies'
+        good = (copies / 'last').read_text().strip()
+        bad = '20991231T235959Z'
+        shutil.copytree(str(copies / good), str(copies / bad))
+        (copies / bad / 'alpha' / 'native.bin').write_bytes(b'damaged')
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIn(good, result.stdout.decode())
+        self.assertIn(bad, text(result))
+
+    def test_no_copy_refuses(self):
+        copies = self.s.base / 'copies'
+        stamp = (copies / 'last').read_text().strip()
+        shutil.rmtree(str(copies / stamp))
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_left_as_spare()
+
+    def test_fail_back_reverse_ship_then_take_over_on_the_old_primary(self):
+        self.take_over_works()
+        # The acting primary ships back to the fenced old primary, is stopped, and the old primary takes over.
+        result = self.s.run('ship')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.s.run('stop').returncode, 0)
+        self.service_on(self.p)
+        result = self.p.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.p.role_now(), ['primary', '3'])
+        self.assertEqual(self.s.role_now(), ['fenced', '3'])
+        self.assertTrue(self.p.is_running())
+        kept = [p.name for p in self.p.base.iterdir() if p.name.startswith('runtime.spare-')]
+        self.assertEqual(len(kept), 1, 'the old primary\'s runtime is set aside, never merged or deleted')
 
 
 if __name__ == '__main__':

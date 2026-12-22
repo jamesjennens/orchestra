@@ -39,20 +39,65 @@ MUTANTS = {
                                'get("status")=="never")\' "$D/backup-copy-run.json"')]),
     'copy-overwritten': ('slice 2: the spare replaces a copy it already holds',
                          [('[ -e "$COPIES/$STAMP" ] && die', '[ -e "$COPIES/$STAMP" ] && false && die')]),
+    # slices 3-4 (S0 point 1, the role marker and fencing; take-over)
+    'gate-not-in-unit': ('slice 4: systemd skips the gate (no ExecStartPre)',
+                         [('      echo "ExecStartPre=/bin/sh $SELF gate"\n', '')]),
+    'spare-marker-ignored': ('slice 4: the gate ignores a spare marker',
+                             [('    spare) die "this machine is the spare: its service starts only through  sh orc.sh take-over" ;;',
+                               '    spare) ;;')]),
+    'gate-unreachable-as-stopped': ('slice 4: the gate takes an unreachable spare as stopped',
+                                    [('  echo \'primary: NOT STARTED, spare unreachable; type: sh orc.sh start --spare-is-stopped "reason"\' > "$BASE/status.line"',
+                                      '  exit 0')]),
+    'epoch-reversed': ('slice 4: the epoch comparison is reversed',
+                       [('if [ "$PEPOCH" -gt "$EPOCH" ]; then', 'if [ "$PEPOCH" -lt "$EPOCH" ]; then')]),
+    'ship-continues-peer-primary': ('slice 4: ship carries on when the other machine is primary',
+                                    [('  if [ "$PROLE" = primary ]; then\n    running && sh "$SELF" stop',
+                                      '  if false; then\n    running && sh "$SELF" stop')]),
+    'receive-on-primary': ('slice 4: receive is accepted while the local marker is primary',
+                           [('spare|fenced) ;; *) die "this machine is the $ROLE, not a spare: it takes no copy" ;;',
+                             '*) ;;')]),
+    'takeover-unreachable-alone': ('slice 3: take-over accepts an unreachable primary alone',
+                                   [('[ -n "$OFF" ] || die "the other machine does not answer.', 'true || die "the other machine does not answer.')]),
+    'takeover-running-peer': ('slice 3: take-over ignores a primary that answers running',
+                              [('[ "$PSVC" = stopped ] || die "the other machine answers and its service is running',
+                                'true || die "the other machine answers and its service is running')]),
+    'takeover-failed-start-keeps-primary': ('slice 3: a failed take-over leaves the marker as primary',
+                                            [('role_write "$ROLE0" "$EPOCH0" "take-over failed at start"', ':')]),
+    'takeover-failed-restore-keeps-primary': ('slice 3: a failed restore flips the marker anyway',
+                                              [('role_write "$ROLE0" "$EPOCH0" "take-over failed: $1"',
+                                                'role_write primary "$((EPOCH0+1))" "take-over failed: $1"')]),
+    'takeover-second-allowed': ('slice 3: a second take-over is allowed while primary',
+                                [('    primary) die "this machine is already the primary (epoch $EPOCH): a second take-over is refused; fail back first" ;;',
+                                  '    primary) ;;')]),
+    'takeover-no-fence': ('slice 3: take-over does not fence the old primary',
+                          [('"sh \'$PEER_ORC\' fence $NEW"', '"true"')]),
+    'takeover-copy-unchecked': ('slice 3: take-over uses the newest copy without checking it',
+                                [('if copy_good "$COPIES/$c"; then', 'if true; then')]),
+    'takeover-no-stub': ('slice 3: take-over runs on a kit without --same-name',
+                         [('restore-new --help 2>/dev/null | grep -q -- \'--same-name\'', 'restore-new --help 2>/dev/null | true')]),
+    'takeover-runtime-dropped': ('slice 3: the old runtime is deleted, not kept',
+                                 [('if [ -e "$RT" ]; then mv "$RT" "$BASE/runtime.spare-$NOW" || failed "could not set $RT aside"; fi',
+                                   'if [ -e "$RT" ]; then rm -rf "$RT"; fi')]),
+    'takeover-http-state-missing': ('slice 3: the web state is not restored with the last project',
+                                    [('--same-name --restore-http-state --credentials "$CRED"', '--same-name')]),
 }
 
 
 def run_tests(script):
+    """(exit code, the tests that failed) for the test module run against ``script``."""
     env = dict(os.environ, ORC_SH_UNDER_TEST=str(script))
-    return subprocess.run([sys.executable, '-m', 'unittest', 'tests.test_office_orc_sh'], cwd=str(KIT), env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT).returncode
+    done = subprocess.run([sys.executable, '-m', 'unittest', 'tests.test_office_orc_sh'], cwd=str(KIT), env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    failed = [line.split()[1] for line in done.stdout.decode(errors='replace').splitlines()
+              if line.startswith(('FAIL: ', 'ERROR: ', 'UNEXPECTED SUCCESS: '))]
+    return done.returncode, failed
 
 
 def main(names):
     original = ORC.read_text()
     status = 0
-    base = run_tests(ORC)
-    print('baseline (unmutated orc.sh): %s' % ('PASS' if base == 0 else 'FAIL'))
+    base, failed = run_tests(ORC)
+    print('baseline (unmutated orc.sh): %s %s' % ('PASS' if base == 0 else 'FAIL', ' '.join(failed)))
     if base != 0:
         status = 1
     with tempfile.TemporaryDirectory(prefix='orc-mutant-') as top:
@@ -61,7 +106,7 @@ def main(names):
             text = original
             missing = [old for old, _ in changes if text.count(old) != 1]
             if missing:
-                print('%-26s NOT APPLIED (text not found exactly once: %r)  %s' % (name, missing[0], prop))
+                print('%-38s NOT APPLIED (text not found exactly once: %r)  %s' % (name, missing[0], prop))
                 status = 1
                 continue
             for old, new in changes:
@@ -69,8 +114,11 @@ def main(names):
             path = Path(top) / name / 'orc.sh'
             path.parent.mkdir()
             path.write_text(text)
-            killed = run_tests(path) != 0
-            print('%-26s %s  %s' % (name, 'KILLED (tests FAIL)' if killed else 'SURVIVED (tests pass)', prop))
+            code, failed = run_tests(path)
+            killed = code != 0
+            print('%-38s %s  %s' % (name, 'KILLED (tests FAIL)' if killed else 'SURVIVED (tests pass)', prop))
+            if failed:
+                print('    failed: %s' % ', '.join(failed))
             if not killed:
                 status = 1
     return status
