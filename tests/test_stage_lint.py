@@ -181,7 +181,7 @@ def set_field(fields, key, value):
 
 
 def brief_text(fields, undefined=UNDEFINED, extra='', fence='```'):
-    block = ''.join('%s: %s\n' % pair for pair in fields)
+    block = ''.join(('%s: %s\n' % (key, value)) if value is not None else key + '\n' for key, value in fields)
     head = '# Build: kittrial-5bb.1, a fixture. Builder: fixture (Claude).\n\nFrom the Kittrial coordinator.\n\n'
     if undefined is not None:
         head += undefined + '\n\n'
@@ -983,6 +983,265 @@ class OfflineTests(StageCase):
         for seen in during:
             self.assertEqual(seen, before, 'P13: the stage folder changed during the run')
         self.assertEqual(listing(), before, 'P13: the stage folder changed')
+
+
+def review_fields(fix, halves=('gemini (agy): tests and mutants; sockets: yes',)):
+    fields = set_field(default_fields(fix), 'kind', 'review')
+    fields = set_field(fields, 'property', None)
+    for half in halves:
+        fields.append(('vendor-halves', half))
+    return fields
+
+
+class BriefFieldTests(StageCase):
+    """S4: L2, the brief-v2 field sweep, one finding each (P11, P12, P24, P25)."""
+
+    def refused_l2(self, reason, msg, fields=None, **kwargs):
+        if fields is not None:
+            self.fields = fields
+        self.refresh(**kwargs)
+        return self.assert_refused('L2', 'TASK-k1.md', reason, msg=msg)
+
+    def test_p11_each_always_required_field_removed(self):
+        for key in ('task', 'kind', 'base-sha', 'base-bundle', 'builder-vendor', 'security', 'needs-loopback',
+                    'runs-from', 'binding-inputs'):
+            with self.subTest(key=key):
+                self.refused_l2('%s is missing' % key, 'P11: %s is required' % key,
+                                fields=set_field(default_fields(self.fix), key, None))
+
+    def test_p12_l2_findings_alone_set_exit_1(self):
+        self.fields = set_field(self.fields, 'runs-from', None)
+        self.refresh()
+        code, report, _ = self.lint()
+        self.assertEqual({f[0] for f in self.findings(report)}, {'L2'})
+        self.assertEqual(code, 1, 'P12: findings set the exit code, L2 alone included')
+
+    def test_p11_an_unknown_key_and_a_repeated_key(self):
+        self.refused_l2('unknown key', 'P11: unknown keys are refused',
+                        fields=default_fields(self.fix) + [('colour', 'blue')])
+        self.refused_l2('more than once', 'P11: a single key appears at most once',
+                        fields=default_fields(self.fix) + [('task', 'kittrial-5bb.2')])
+        self.refused_l2('empty value', 'an empty value', fields=set_field(default_fields(self.fix), 'runs-from', ''))
+        self.refused_l2('not a key: value line', 'a line with no key',
+                        fields=default_fields(self.fix) + [('just some words', None)])
+
+    def test_p11_a_kind_outside_the_five(self):
+        self.refused_l2('kind', 'P11: kind is one of five', fields=set_field(default_fields(self.fix), 'kind', 'hotfix'))
+
+    def test_p11_head_fields_on_the_head_kinds_only(self):
+        for kind in ('build', 'review', 'delta-review'):
+            for key in ('head-sha', 'head-bundle', 'branch', 'commits-on-base'):
+                with self.subTest(kind=kind, key=key):
+                    fields = set_field(review_fields(self.fix), 'kind', kind)
+                    if kind != 'review':
+                        fields.append(('property', 'P1: a property; mutant: M1'))
+                    self.refused_l2('%s is missing' % key, 'P11: head fields for %s' % kind,
+                                    fields=set_field(fields, key, None))
+        for kind in ('plan', 'answer'):
+            with self.subTest(kind=kind):
+                fields = set_field(default_fields(self.fix), 'kind', kind)
+                for key in ('head-sha', 'head-bundle', 'branch', 'commits-on-base', 'property'):
+                    fields = set_field(fields, key, None)
+                self.fields = fields
+                self.refresh()
+                self.assert_clean(msg='no head fields on %s' % kind)
+
+    def test_p11_sha_and_count_syntax(self):
+        self.refused_l2('base-sha', 'P11: a 39-hex sha', fields=set_field(default_fields(self.fix), 'base-sha',
+                                                                           self.fix.B[:39]))
+        self.refused_l2('head-sha', 'P11: an upper-case sha', fields=set_field(default_fields(self.fix), 'head-sha',
+                                                                                self.fix.D.upper()))
+        self.refused_l2('commits-on-base', 'P11: a whole number',
+                        fields=set_field(default_fields(self.fix), 'commits-on-base', 'two'))
+        self.refused_l2('.bundle', 'P11: base-bundle names a .bundle',
+                        fields=set_field(default_fields(self.fix), 'base-bundle', 'NOTES.md'))
+
+    def test_p11_builder_vendor_and_security_values(self):
+        self.refused_l2('builder-vendor', 'P11: a vendor token',
+                        fields=set_field(default_fields(self.fix), 'builder-vendor', 'acme'))
+        self.refused_l2('security', 'P11: yes or no', fields=set_field(default_fields(self.fix), 'security', 'maybe'))
+        self.fields = set_field(default_fields(self.fix), 'builder-vendor', 'Claude')
+        self.refresh()
+        self.assert_clean(msg='vendor tokens are compared case-blind')
+
+    def test_p24_a_half_of_the_builders_vendor(self):
+        self.refused_l2('builder', 'P24: no half may be the builder\'s vendor',
+                        fields=review_fields(self.fix, ('Claude (opusrev): the code; sockets: no',)))
+
+    def test_p24_security_needs_two_vendors(self):
+        fields = set_field(review_fields(self.fix, ('gemini (agy): tests; sockets: yes',
+                                                    'gemini (agy2): code; sockets: yes')), 'security', 'yes')
+        self.refused_l2('two vendors', 'P24: security: yes needs two distinct vendors', fields=fields)
+        fields = set_field(review_fields(self.fix, ('gemini (agy): tests; sockets: yes',
+                                                    'codex (codexrev): code; sockets: no')), 'security', 'yes')
+        self.fields = fields
+        self.refresh()
+        self.assert_clean(msg='gemini and codex: two vendors')
+
+    def test_vendor_halves_on_the_review_kinds(self):
+        self.refused_l2('vendor-halves is missing', 'a review needs at least one half',
+                        fields=set_field(review_fields(self.fix), 'vendor-halves', None))
+        self.refused_l2('vendor-halves', 'a half in the wrong shape',
+                        fields=review_fields(self.fix, ('gemini agy tests sockets yes',)))
+        self.fields = review_fields(self.fix)
+        self.refresh()
+        self.assert_clean(msg='one half is enough without security')
+
+    def test_p11_needs_loopback_names_modules(self):
+        for value in ('yes', 'yes:', 'maybe'):
+            with self.subTest(value=value):
+                self.refused_l2('needs-loopback', 'P11: needs-loopback: yes names modules',
+                                fields=set_field(review_fields(self.fix), 'needs-loopback', value))
+        self.fields = set_field(review_fields(self.fix), 'needs-loopback', 'yes: tests.test_http_service')
+        self.refresh()
+        self.assert_clean(msg='yes with modules, and a half with sockets')
+
+    def test_p11_loopback_needs_a_half_with_sockets(self):
+        fields = set_field(review_fields(self.fix, ('gemini (agy): tests; sockets: no',)), 'needs-loopback',
+                           'yes: tests.test_http_service')
+        self.refused_l2('sockets: yes', 'P11: needs-loopback on a review needs a half with sockets', fields=fields)
+
+    def test_a_codex_half_cannot_open_sockets(self):
+        fields = review_fields(self.fix, ('codex (codexrev): the code; sockets: yes',))
+        self.refused_l2('codex', 'row 2026-12-18T23:49:57Z: codex opens no socket', fields=fields)
+        fields = set_field(review_fields(self.fix, ('codex (codexrev): the code; sockets: no',)), 'needs-loopback',
+                           'yes: tests.test_http_service')
+        self.refused_l2('sockets: yes', 'a codex-only review with loopback', fields=fields)
+
+    def test_p11_runs_from_present(self):
+        self.refused_l2('runs-from is missing', 'P11: runs-from is required',
+                        fields=set_field(default_fields(self.fix), 'runs-from', None))
+
+    def test_p25_binding_inputs_absent_unlisted_or_escaping(self):
+        self.refused_l2('binding input', 'P25: every binding input is present',
+                        fields=set_field(default_fields(self.fix), 'binding-inputs', 'GONE.md'))
+        self.put('LATE.md', b'not listed\n')
+        self.fields = set_field(default_fields(self.fix), 'binding-inputs', 'LATE.md')
+        self.write_brief()
+        self.write_sums(skip=('LATE.md',))
+        self.assert_refused('L2', 'TASK-k1.md', 'binding input', msg='P25: an unlisted binding input')
+        (self.stage / 'LATE.md').unlink()
+        self.refused_l2('leaves the folder', 'P15: binding-inputs stay inside the folder',
+                        fields=set_field(default_fields(self.fix), 'binding-inputs', '../NOTES.md'))
+        self.refused_l2('binding input', 'P25: a bare folder name is not a staged file',
+                        fields=set_field(default_fields(self.fix), 'binding-inputs', 'sub'))
+        self.fields = default_fields(self.fix) + [('binding-inputs', 'sub/data.txt'),
+                                                  ('binding-inputs', './main.bundle')]
+        self.refresh()
+        self.assert_clean(msg='several binding inputs, one with ./')
+
+    def test_p11_property_on_build_and_delta_review(self):
+        for kind in ('build', 'delta-review'):
+            with self.subTest(kind=kind):
+                fields = set_field(review_fields(self.fix), 'kind', kind)
+                self.refused_l2('property', 'P11: %s needs a property line' % kind, fields=fields)
+        self.fields = review_fields(self.fix)
+        self.refresh()
+        self.assert_clean(msg='a review needs no property line')
+
+    def test_p11_one_mutant_per_property(self):
+        for value, reason in (('P1: holds', 'mutant'), ('P1: holds; mutant: M1; mutant: M2', 'mutant'),
+                              ('holds; mutant: M1', 'P<n>')):
+            with self.subTest(value=value):
+                self.refused_l2(reason, 'P11: exactly one mutant per property',
+                                fields=set_field(default_fields(self.fix), 'property', value))
+        fields = default_fields(self.fix) + [('property', 'P1: again; mutant: M2')]
+        self.refused_l2('P1', 'P11: a unique P<n>', fields=fields)
+
+    def test_p11_the_undefined_term_line(self):
+        self.refused_l2('Undefined term rule', 'P11: the undefined-term line is required', undefined=None)
+        for line in ('Undefined term rule: if a term is unclear to you, write it as a QUESTION. Never guess.',
+                     '**Undefined term rule:** if a term is unclear to you, write it as a QUESTION. Never guess.',
+                     '- **Undefined term rule:** if a term is unclear to you, write it as a QUESTION. Never guess.',
+                     'Undefined term rule: if a term is unclear to you, write it as a QUESTION in your BLOCKED file. '
+                     'Never guess.'):
+            with self.subTest(line=line):
+                self.refresh(undefined=line)
+                self.assert_clean(msg='the canonical line, as written: %r' % line)
+        self.refresh(undefined=None, extra='```\n' + UNDEFINED + '\n```\n')
+        self.assert_refused('L2', 'TASK-k1.md', 'Undefined term rule', msg='P11: a line inside a fence does not count')
+
+    def test_no_block_or_two_blocks(self):
+        self.put('TASK-k1.md', '# Build\n\n%s\n\nNo block.\n' % UNDEFINED)
+        self.write_sums()
+        self.assert_refused('L2', 'TASK-k1.md', 'no brief-v2 block')
+        self.refresh(extra='~~~brief-v2\ntask: again\n~~~\n')
+        self.assert_refused('L2', 'TASK-k1.md', 'more than one brief-v2 block')
+
+    def test_a_tilde_block_and_comments_in_it(self):
+        self.fields = default_fields(self.fix) + [('# a comment line', None)]
+        self.refresh(fence='~~~')
+        self.assert_clean(msg='a ~~~ block with a comment line')
+
+
+class WalkFixtureTests(StageCase):
+    """S4: the three walks of plan section 3.3, over stand-in bundles of the same shape; each gives exit 0."""
+
+    def fresh(self, files, bundle_name, refname):
+        for path in sorted(self.stage.rglob('*'), reverse=True):
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink()
+        for name in files:
+            self.put(name, ('stand-in for %s\n' % name).encode())
+        self.put(bundle_name, self.fix.with_header('full_D', '# v2 git bundle\n%s refs/heads/%s' % (self.fix.D, refname)))
+
+    def test_the_examples_walk_two_security_review_briefs(self):
+        """3.3.1: one complete-history bundle advertising the head; the base is an ancestor, not advertised."""
+        common = ['PLAN-6505.md', 'RULING-kitco-k6505plan.md', '6505-build-start.md', '6505-form-verified.md',
+                  'REPORT-650.5-A.md', 'S0-REPORT-comment.md', 'code-A.diff', 'tests-A.diff']
+        agy_only = ['failfirst-650.5-A.log', 'mods-650.5-A.log', 's0-runs-650.5-A.log', 'mutants-650.5-A.tar.gz']
+        self.fresh(common + agy_only, 'kittrial-5bb.650.5-A.bundle', 'kittrial-5bb.650.5-A')
+        base = [('task', 'kittrial-5bb.650.5'), ('kind', 'review'), ('base-sha', self.fix.B),
+                ('base-bundle', 'kittrial-5bb.650.5-A.bundle'), ('head-sha', self.fix.D),
+                ('head-bundle', 'kittrial-5bb.650.5-A.bundle'), ('branch', 'kittrial-5bb.650.5-A'),
+                ('commits-on-base', '2'), ('builder-vendor', 'claude'), ('security', 'yes'),
+                ('vendor-halves', 'gemini (agy): tests and mutants; sockets: yes'),
+                ('vendor-halves', 'codex (codexrev): code reading and the named tests; sockets: no'),
+                ('needs-loopback', 'no'), ('runs-from', 'user=the reviewer\'s lane user; cwd=its own task folder; '
+                                                         'readable=yes')]
+        line = ('Undefined term rule: if a term is unclear to you, write it as a QUESTION in your BLOCKED file. '
+                'Never guess.')
+        self.put('TASK-review-k6505A-agy.md', brief_text(base + [('binding-inputs', n) for n in common + agy_only],
+                                                         undefined=line))
+        self.put('TASK-review-k6505A-codexrev.md', brief_text(base + [('binding-inputs', n) for n in common],
+                                                              undefined=line))
+        self.write_sums()
+        for brief in ('TASK-review-k6505A-agy.md', 'TASK-review-k6505A-codexrev.md'):
+            with self.subTest(brief=brief):
+                self.assert_clean('--brief', brief, msg='P18: the examples\' walk passes')
+
+    def test_the_plan_stage_walk(self):
+        """3.3.2: a plan stage; two TASK files, so --brief."""
+        inputs = ['PLAN-k749.md', 'TASK-plan-k749.md', '749-plan-verified.md', '749-plan-rc.md', 'rev-749plan-agy.md',
+                  'triage-F-rows.md', 'examples/TASK-review-k6505A-agy.md', 'examples/TASK-review-k6505A-codexrev.md']
+        self.fresh(inputs, 'main-2bf223b48.bundle', 'rsibase1222')
+        fields = [('task', 'kittrial-5bb.749'), ('kind', 'plan'), ('base-sha', self.fix.D),
+                  ('base-bundle', 'main-2bf223b48.bundle'), ('builder-vendor', 'claude'), ('security', 'no'),
+                  ('needs-loopback', 'no'), ('runs-from', 'user=the plan author\'s lane user; cwd=its task folder; '
+                                                          'readable=yes')]
+        fields += [('binding-inputs', n) for n in inputs + ['main-2bf223b48.bundle']]
+        self.put('TASK-plan-k749-r2.md', brief_text(fields))
+        self.write_sums(name='SHA256SUMS.stage', prefix='./')
+        self.assert_refused('L1', '.', '--brief', msg='two TASK files without --brief')
+        self.assert_clean('--brief', 'TASK-plan-k749-r2.md', msg='the plan stage walk passes')
+
+    def test_the_plan_review_walk(self):
+        """3.3.3: agy's plan review folder; a plan review is kind: review with head = base, 0 commits (Q13, N3)."""
+        inputs = ['PLAN-k749.md', '749-plan-verified.md', 'TASK-plan-k749.md', 'triage-F-rows.md',
+                  'examples/TASK-review-k6505A-agy.md', 'examples/TASK-review-k6505A-codexrev.md']
+        self.fresh(inputs, 'main-2bf223b48.bundle', 'rsibase1222')
+        fields = [('task', 'kittrial-5bb.749'), ('kind', 'review'), ('base-sha', self.fix.D),
+                  ('base-bundle', 'main-2bf223b48.bundle'), ('head-sha', self.fix.D),
+                  ('head-bundle', 'main-2bf223b48.bundle'), ('branch', 'rsibase1222'), ('commits-on-base', '0'),
+                  ('builder-vendor', 'claude'), ('security', 'no'),
+                  ('vendor-halves', 'gemini (agy): the whole plan review; sockets: yes'), ('needs-loopback', 'no'),
+                  ('runs-from', 'user=the reviewer\'s lane user; cwd=its task folder; readable=yes')]
+        fields += [('binding-inputs', n) for n in inputs + ['main-2bf223b48.bundle']]
+        self.put('TASK-review-k749plan-agy.md', brief_text(fields))
+        self.write_sums(name='SHA256SUMS.stage', prefix='./')
+        self.assert_clean('--brief', 'TASK-review-k749plan-agy.md', msg='the plan review walk passes')
 
 if __name__ == '__main__':
     unittest.main()
