@@ -77,6 +77,10 @@ MUTANTS = {
                                [("                problem='its projects are not a map'", "                return {}")]),
     'r2-locks-unnamed': ('SN2: a refusal under the locks still says "Nothing was changed."',
                          [("    if len(locks)==1:\n", "    return 'Nothing was changed.'\n    if len(locks)==1:\n")]),
+    # CI addendum W-02
+    'w02-partial-fcntl-taken-as-posix': ('W-02: an fcntl without LOCK_NB is used as a POSIX lock (AttributeError)',
+                                         [("        if not (hasattr(fcntl,'flock') and hasattr(fcntl,'LOCK_EX') and hasattr(fcntl,'LOCK_NB')):\n",
+                                           "        if False:\n")]),
 }
 
 
