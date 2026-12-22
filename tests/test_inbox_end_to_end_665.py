@@ -3,11 +3,12 @@ import importlib.util
 import os
 import tempfile
 from pathlib import Path
-from test_owed_664 import OwedHttp
+from fixture_owed_665 import OwedFixtureMixin
+from test_http_web import TeamHarness
 import wake_delivery
 
 
-class InboxEndToEnd(OwedHttp):
+class InboxEndToEnd(OwedFixtureMixin, TeamHarness):
     def test_carrier_append_wakes_watcher_and_clears_owed_marker(self):
         self.assertIsNotNone(importlib.util.find_spec('overdue_inbox'))
         self.assertIsNotNone(importlib.util.find_spec('inbox_watch'))

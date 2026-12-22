@@ -132,11 +132,143 @@ class UnboundRetentionContracts(unittest.TestCase):
         first = wake_delivery.Queue(ledger, 100)
         [offer] = first.observe('p', {'a'}, [move])
         later = wake_delivery.Queue(ledger, 100 + wake_delivery.RECEIPT_RETENTION_SECONDS)
-        later.withdraw_unbound(set())
+        withdraw = getattr(later, 'withdraw_unbound', None)
+        self.assertIsNotNone(withdraw, 'withdraw_unbound is missing')
+        withdraw(set())
         self.assertEqual('withdrawn', later.rows[offer['id']]['state'])
         resumed = wake_delivery.Queue(ledger, later.now + 1)
-        [again] = resumed.observe('p', {'a'}, [move])
-        self.assertEqual(offer['id'], again['id'])
+        again = resumed.observe('p', {'a'}, [move])
+        self.assertEqual(1, len(again))
+        self.assertEqual(offer['id'], again[0]['id'])
 
 if __name__ == '__main__':
     unittest.main()
+
+@unittest.skipUnless(os.name == 'posix', 'POSIX inbox protections')
+class InboxSafetyR2(unittest.TestCase):
+    def test_fifo_paths_are_refused_without_blocking(self):
+        import subprocess
+        import sys
+        source = '''
+import os, sys
+from pathlib import Path
+import overdue_inbox as m
+root, name = sys.argv[1:]
+os.mkfifo(os.path.join(root, name), 0o600)
+try:
+    if name == 'inbox-binding.json':
+        m.Inbox({'a': {'uid': os.getuid(), 'path': root}}, registry_dir=root)
+    else:
+        if name == 'inbox.1':
+            Path(root, 'inbox').write_text('x' * 30)
+            Path(root, 'inbox').chmod(0o600)
+        m.append_inbox(Path(root), 'p-1', 1, enabled=True, max_bytes=16)
+except (OSError, ValueError):
+    sys.exit(0)
+sys.exit(1)
+'''
+        for name in ('inbox', 'inbox.1', 'inbox-binding.json'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                try:
+                    run = subprocess.run([sys.executable, '-c', source, root, name], timeout=3,
+                                         capture_output=True, text=True)
+                except subprocess.TimeoutExpired:
+                    self.fail('%s FIFO blocked' % name)
+                self.assertEqual(0, run.returncode, name + ': ' + run.stderr)
+
+    def _symlink(self, name):
+        mod = implementation(self)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'root'
+            root.mkdir(mode=0o700)
+            target = Path(temp) / 'target'
+            target.write_text('original')
+            target.chmod(0o600)
+            if name == 'root':
+                link = Path(temp) / 'link'
+                link.symlink_to(root, target_is_directory=True)
+                root = link
+            else:
+                (root / name).symlink_to(target)
+                if name == 'inbox.1':
+                    (root / 'inbox').write_text('x' * 30)
+                    (root / 'inbox').chmod(0o600)
+            with self.assertRaises((OSError, ValueError)):
+                mod.append_inbox(root, 'p-1', 1, enabled=True, max_bytes=16)
+            self.assertEqual('original', target.read_text())
+
+    def test_symlink_inbox_refused(self): self._symlink('inbox')
+    def test_symlink_lock_refused(self): self._symlink('.inbox.lock')
+    def test_symlink_rotation_refused(self): self._symlink('inbox.1')
+    def test_symlink_root_refused(self): self._symlink('root')
+
+    def test_wrong_owner_refused(self):
+        from unittest import mock
+        mod = implementation(self)
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(mod.os, 'getuid', return_value=os.getuid() + 1):
+            with self.assertRaises(ValueError):
+                mod.append_inbox(Path(root), 'p-1', 1, enabled=True)
+
+    def test_wrong_file_owner_refused(self):
+        from unittest import mock
+        from types import SimpleNamespace
+        mod = implementation(self)
+        real_fstat = os.fstat
+        def wrong_file(fd):
+            info = real_fstat(fd)
+            if stat.S_ISREG(info.st_mode):
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1, st_size=info.st_size)
+            return info
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(mod.os, 'fstat', side_effect=wrong_file):
+            with self.assertRaises(ValueError):
+                mod.append_inbox(Path(root), 'p-1', 1, enabled=True)
+
+    def test_acl_refused(self):
+        from unittest import mock
+        mod = implementation(self)
+        if not hasattr(os, 'listxattr'):
+            self.skipTest('xattrs unavailable')
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(mod.os, 'listxattr', return_value=['system.posix_acl_access']):
+            with self.assertRaises(ValueError):
+                mod.append_inbox(Path(root), 'p-1', 1, enabled=True)
+
+    def _mode(self, mode, directory):
+        mod = implementation(self)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root if directory else root / 'inbox'
+            if not directory:
+                target.write_text('')
+            target.chmod(mode)
+            with self.assertRaises(ValueError):
+                mod.append_inbox(root, 'p-1', 1, enabled=True)
+
+    def test_folder_group_write_refused(self): self._mode(0o720, True)
+    def test_folder_world_write_refused(self): self._mode(0o702, True)
+    def test_file_group_write_refused(self): self._mode(0o620, False)
+    def test_file_world_write_refused(self): self._mode(0o602, False)
+
+    def test_oversized_old_inbox_is_bounded(self):
+        mod = implementation(self)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'inbox').write_text('x' * 100)
+            (root / 'inbox').chmod(0o600)
+            mod.append_inbox(root, 'p-1', 1, enabled=True, max_bytes=16)
+            self.assertLessEqual(sum(p.stat().st_size for p in root.iterdir()), 32)
+
+    def test_crossing_never_occurs_in_future(self):
+        mod = implementation(self)
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 22, 12, tzinfo=timezone.utc).timestamp()
+        item = dict(task='p-1', source='s', since='2026-12-22T12:30:00Z', age_seconds=3600)
+        self.assertEqual([], mod.crossings({}, 'p', 'a', [item], 45, complete=True, now=now))
+
+    def test_string_root_returns_path(self):
+        mod = implementation(self)
+        with tempfile.TemporaryDirectory() as root:
+            try:
+                path = mod.append_inbox(root, 'p-1', 1, enabled=True)
+            except TypeError as exc:
+                self.fail('string root must be accepted: %s' % exc)
+            self.assertEqual(Path(root) / 'inbox', path)

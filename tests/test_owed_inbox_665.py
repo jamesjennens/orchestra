@@ -1,9 +1,10 @@
 """An undelivered mark is scoped to the recipient in the actual owed route."""
 import json
-from test_owed_664 import OwedHttp
+from fixture_owed_665 import OwedFixtureMixin
+from test_http_web import TeamHarness
 
 
-class OwedInboxContracts(OwedHttp):
+class OwedInboxContracts(OwedFixtureMixin, TeamHarness):
     def test_undelivered_is_visible_only_on_the_recipients_owed_row(self):
         self.wait('coordinator', waiting_on_actor=self.ids['olive'])
         key = json.dumps([self.project, self.ids['olive'], self.task], separators=(',', ':'))

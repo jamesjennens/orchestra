@@ -38,6 +38,9 @@ assert overdue_inbox.undelivered({}, "p", "a", "t") is None
         self.assertEqual(0, run.returncode, run.stderr)
 
     def test_unrecognized_mark_never_claims_inactive(self):
-        import overdue_inbox
+        try:
+            import overdue_inbox
+        except ImportError:
+            self.fail("overdue inbox implementation is missing")
         key = json.dumps(['alpha', 'worker-a', 'alpha-1'], separators=(',', ':'))
         self.assertIsNone(overdue_inbox.undelivered({key: 'inactive'}, 'alpha', 'worker-a', 'alpha-1'))

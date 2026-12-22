@@ -1,11 +1,16 @@
 """The coordinator's lazy reconciliation and threshold-time contract (.665)."""
 from datetime import datetime, timedelta, timezone
-from test_owed_664 import OwedHttp
-import overdue_inbox
+from fixture_owed_665 import OwedFixtureMixin
+from test_http_web import TeamHarness
+try:
+    import overdue_inbox
+except ImportError:
+    overdue_inbox = None
 
 
-class ThresholdTimeContracts(OwedHttp):
+class ThresholdTimeContracts(OwedFixtureMixin, TeamHarness):
     def setUp(self):
+        self.assertIsNotNone(overdue_inbox, 'overdue inbox implementation is missing')
         super().setUp()
         self.wait('coordinator', waiting_on_actor=self.ids['olive'])
 

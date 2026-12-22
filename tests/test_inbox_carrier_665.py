@@ -56,13 +56,19 @@ class InboxCarrierContracts(unittest.TestCase):
         class Adapter:
             def deliver_offer(self, offer):
                 raise AssertionError('stale binding reached inbox')
-        wake_delivery.Carrier(request, 'p', {'inbox': Adapter()}).pass_once()
+        try:
+            wake_delivery.Carrier(request, 'p', {'inbox': Adapter()}).pass_once()
+        except AttributeError:
+            self.fail('the carrier did not pass the inbox offer to its adapter')
         self.assertEqual(['busy'], outcomes)
 
 class InboxAdapterContracts(unittest.TestCase):
     def test_two_actors_cannot_share_a_unix_user(self):
         import os
-        import overdue_inbox
+        try:
+            import overdue_inbox
+        except ImportError:
+            self.fail("overdue inbox implementation is missing")
         self.assertTrue(hasattr(overdue_inbox, 'Inbox'), 'Inbox adapter is missing')
         with self.assertRaises(ValueError):
             overdue_inbox.Inbox({'a': {'uid': os.getuid(), 'path': '/x'},
@@ -72,7 +78,10 @@ class InboxAdapterContracts(unittest.TestCase):
         import inspect
         import os
         import tempfile
-        import overdue_inbox
+        try:
+            import overdue_inbox
+        except ImportError:
+            self.fail("overdue inbox implementation is missing")
         self.assertIn('registry_dir', inspect.signature(overdue_inbox.Inbox).parameters,
                       'adapter must enforce the user binding across carrier processes')
         with tempfile.TemporaryDirectory() as root:
@@ -84,7 +93,10 @@ class InboxAdapterContracts(unittest.TestCase):
         import os
         import tempfile
         from unittest import mock
-        import overdue_inbox
+        try:
+            import overdue_inbox
+        except ImportError:
+            self.fail("overdue inbox implementation is missing")
         with tempfile.TemporaryDirectory() as root:
             adapter = overdue_inbox.Inbox({'a': {'uid': os.getuid(), 'path': root}}, registry_dir=root)
             with mock.patch.object(overdue_inbox, 'append_inbox', side_effect=OSError('possibly after write')):

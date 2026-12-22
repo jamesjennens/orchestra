@@ -1,8 +1,9 @@
 """A complete owed observation clears stale marks even with a live enrollment."""
-from test_owed_664 import OwedHttp
+from fixture_owed_665 import OwedFixtureMixin
+from test_http_web import TeamHarness
 
 
-class OwedLiveClear(OwedHttp):
+class OwedLiveClear(OwedFixtureMixin, TeamHarness):
     def test_complete_empty_owed_clears_mark_without_carrier_poll(self):
         self.wait('coordinator', waiting_on_actor=self.ids['olive'])
         row = self.rows_for(self.owed(self.olive))[0]

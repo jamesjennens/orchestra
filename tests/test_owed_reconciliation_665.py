@@ -1,9 +1,10 @@
 """Fail-first contracts for the coordinator's 13:30Z reconciliation ruling."""
-from test_owed_664 import OwedHttp
+from fixture_owed_665 import OwedFixtureMixin
+from test_http_web import TeamHarness
 import wake_delivery
 
 
-class ReconcileDeliveryStatus(OwedHttp):
+class ReconcileDeliveryStatus(OwedFixtureMixin, TeamHarness):
     def setUp(self):
         super().setUp()
         self.service.inbox_wakes_enabled = True
