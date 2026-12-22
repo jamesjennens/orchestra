@@ -1243,5 +1243,136 @@ class WalkFixtureTests(StageCase):
         self.write_sums(name='SHA256SUMS.stage', prefix='./')
         self.assert_clean('--brief', 'TASK-review-k749plan-agy.md', msg='the plan review walk passes')
 
+
+BODIES = ('echo $HOME', 'echo `sudo su - im2c0`', 'echo $(date -u)')
+FENCES = (('```', '```'), ('```sh', '```'), ('```bash', '```'), ('~~~', '~~~'), ('~~~SH', '~~~'), ('````Bash', '````'))
+
+
+class HeredocTests(StageCase):
+    """S5: L6, unquoted heredocs whose body expands, in the brief's shell fences and in *.sh files (P14, P23, P30)."""
+
+    def in_sh(self, text, name='run.sh'):
+        self.put(name, text)
+        self.write_sums()
+        return name
+
+    def in_brief(self, text, fence=FENCES[0]):
+        self.refresh(extra='\n%s\n%s\n%s\n' % (fence[0], text, fence[1]))
+        return 'TASK-k1.md'
+
+    def refused(self, path, word, msg):
+        return self.assert_refused('L6', path, 'delimiter %s (' % word, msg=msg)
+
+    def clean(self, msg):
+        code, report, err = self.lint()
+        self.assertEqual((code, [f for f in self.findings(report) if f[0] == 'L6']), (0, []), '%s %s' % (msg, err))
+
+    def reset(self):
+        for name in ('run.sh', 'sub/run.sh'):
+            if (self.stage / name).exists():
+                (self.stage / name).unlink()
+        self.refresh()
+
+    def test_p14_p23_unquoted_heredocs_are_refused_in_sh_files_and_every_shell_fence(self):
+        for opener, close, prop in (('<<EOF', 'EOF', 'P23'), ('<< EOF', 'EOF', 'P23: a blank after <<'),
+                                    ('<<-EOF', '\tEOF', 'P14: <<- is a heredoc'),
+                                    ('<<- EOF', '\tEOF', 'P14: <<- is a heredoc')):
+            for body in BODIES:
+                text = 'cat %s\n%s\n%s\necho after' % (opener, body, close)
+                with self.subTest(where='sh', opener=opener, body=body):
+                    self.reset()
+                    self.refused(self.in_sh(text), 'EOF', prop)
+                for fence in FENCES:
+                    with self.subTest(where=fence[0], opener=opener, body=body):
+                        self.reset()
+                        self.refused(self.in_brief(text, fence), 'EOF', '%s, P23: the %s fence is read' % (prop, fence[0]))
+
+    def test_p23_quoted_delimiters_pass(self):
+        for opener in ("<<'EOF'", '<<"EOF"', '<<\\EOF', '<<E"OF"', "<<-'EOF'", "<< 'EOF'"):
+            for body in BODIES:
+                text = 'cat %s\n%s\nEOF\n' % (opener, body)
+                with self.subTest(opener=opener, body=body):
+                    self.reset()
+                    self.in_sh(text)
+                    self.clean('P23: a quoted delimiter is never a finding')
+                    self.reset()
+                    self.in_brief(text)
+                    self.clean('P23: a quoted delimiter is never a finding')
+
+    def test_here_strings_arithmetic_and_plain_bodies_pass(self):
+        for text in ('cat <<< "$HOME"', 'echo $((1 << 2))', 'x=$(( y <<2 ))', 'cat <<EOF\nplain text\nEOF\n',
+                     'cat <<EOF\nno dollar, no backtick\nEOF\necho $HOME'):
+            with self.subTest(text=text):
+                self.reset()
+                self.in_sh(text)
+                self.clean('nothing to refuse')
+
+    def test_two_heredocs_on_one_line_take_their_bodies_in_order(self):
+        self.reset()
+        self.refused(self.in_sh("cat <<A <<'B'\necho $X\nA\necho $Y\nB\n"), 'A', 'the first body is A\'s')
+        self.reset()
+        found = self.refused(self.in_sh("cat <<'A' <<B\necho $X\nA\necho $Y\nB\n"), 'B', 'the second body is B\'s')
+        self.assertFalse([f for f in found if 'delimiter A (' in f[2]], found)
+
+    def test_p30_a_quoted_body_cannot_hide_a_later_unquoted_heredoc(self):
+        for opener in ("<<'EOF'", '<<"EOF"', '<<\\EOF', '<<E"OF"'):
+            text = 'cat %s\necho $SAFE\nEOF\ncat <<BAD\necho $X\nBAD\n' % opener
+            with self.subTest(opener=opener):
+                self.reset()
+                self.refused(self.in_sh(text), 'BAD', 'P30: the closing line is the unquoted word (N2 b)')
+
+    def test_p30_comments_are_not_scanned(self):
+        for text in ('# cat <<EOF\necho $HOME\n', 'echo hi # cat <<EOF\necho $HOME\n', '  #<<EOF\necho `date`\n',
+                     'echo hi;# cat <<EOF\necho $HOME\n'):
+            with self.subTest(text=text):
+                self.reset()
+                self.in_sh(text)
+                self.clean('P30: text after an unquoted # that starts a word is a comment (N2 a)')
+        self.reset()
+        self.refused(self.in_sh('echo a#b <<EOF\necho $X\nEOF\n'), 'EOF', 'a # inside a word starts no comment')
+        self.reset()
+        self.refused(self.in_sh("echo '# not a comment' <<EOF\necho $X\nEOF\n"), 'EOF', 'a quoted # starts no comment')
+
+    def test_the_word_ends_at_a_shell_metacharacter(self):
+        for opener in ('<<EOF;', '<<EOF|wc -l', '<<EOF>out.txt', '<<EOF&', '<<EOF)', '<<EOF<in.txt'):
+            text = 'cat %s\necho $X\nEOF\n' % opener
+            with self.subTest(opener=opener):
+                self.reset()
+                self.refused(self.in_sh(text), 'EOF', 'N2 c: the word ends at ; | & > < ( )')
+
+    def test_an_unclosed_fence_runs_to_the_end_of_the_brief(self):
+        self.reset()
+        self.refresh(extra='\n```sh\ncat <<EOF\necho $X\n')
+        self.refused('TASK-k1.md', 'EOF', 'P23: an unclosed fence is still read')
+
+    def test_what_is_not_scanned(self):
+        self.reset()
+        self.refresh(extra='\nText with ```sh cat <<EOF in the middle of a line.\necho $X\nEOF\n')
+        self.clean('a ``` in the middle of a line opens nothing')
+        self.reset()
+        self.refresh(extra='\n```python\ncat <<EOF\necho $X\nEOF\n```\n')
+        self.clean('a python fence is not shell')
+        self.reset()
+        self.put('PLAN.md', '```sh\ncat <<EOF\necho $X\nEOF\n```\n')
+        self.put('examples/run.sh', 'cat <<EOF\necho $X\nEOF\n')
+        self.put('examples/TASK-old.md', '```sh\ncat <<EOF\necho $X\nEOF\n```\n')
+        self.put('script', '#!/bin/sh\ncat <<EOF\necho $X\nEOF\n')
+        self.write_sums()
+        self.clean('other .md files, examples/ and shebang scripts without .sh are not scanned')
+        (self.stage / 'PLAN.md').unlink()
+        for name in ('examples/run.sh', 'examples/TASK-old.md', 'script'):
+            (self.stage / name).unlink()
+
+    def test_a_sh_file_in_a_subfolder_and_the_line_number(self):
+        self.reset()
+        found = self.refused(self.in_sh('echo start\n\ncat <<EOF\necho $X\nEOF\n', name='sub/run.sh'), 'EOF', 'P23')
+        self.assertTrue([f for f in found if f[1] == 'sub/run.sh' and '(line 3)' in f[2]], found)
+
+    def test_a_sh_file_refused_by_l1_is_not_read(self):
+        self.reset()
+        self.put('run.sh', 'cat <<EOF\necho $X\nEOF\n')       # unlisted
+        found = self.assert_refused('L1', 'run.sh', 'not listed')
+        self.assertFalse([f for f in found if f[0] == 'L6'], found)
+
 if __name__ == '__main__':
     unittest.main()
