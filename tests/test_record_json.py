@@ -901,7 +901,7 @@ class BdRowTests(unittest.TestCase):
                 return bad_task
             if cmd == ['export', '--all']:
                 # kittrial-jszp: one exact, readable t-bad row (no hold); bd show's row is the malformed one.
-                return '{"id": "t-bad", "title": "Bad"}\n'   # the stored-hold read finds nothing
+                return '{"id": "t-bad", "title": "Bad"}\n'   # no hold is stored: the stored-hold read finds no hold
             return '{"available": true}'
 
         p = {'operation': 'merge-acquire', 'task': 't-bad', 'target': 'origin/main'}

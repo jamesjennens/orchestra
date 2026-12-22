@@ -162,6 +162,44 @@ class ExactTaskTests(unittest.TestCase):
         self.assertEqual(context, dict(holder='alice', task=TASK, target='main'))
         self.assertEqual(result['context'], context)
 
+    # -- J-02: the refusal names the caller's id, bounded --------------------
+    def test_refusal_echoes_a_bounded_id(self):
+        self.native.rows = [review_fixture.row(TASK)]
+        for task in ('x' * 5000, ['y' * 5000]):
+            with self.subTest(length=len(str(task))):
+                self.writes.clear()
+                self.native.calls.clear()
+                with self.assertRaises(review_workflow.CoordinatorRuleRefusal) as refusal:
+                    self.acquire(task)
+                message = str(refusal.exception)
+                self.assertIn('must be exact', message)
+                self.assertLess(len(message), 500)
+                self.assertNotIn('x' * 200, message)
+                self.assertNotIn('y' * 200, message)
+                self.assertEqual(self.native.slot_calls(), [])
+                self.assert_nothing_written()
+
+    # -- J-03: near misses of the exact id are refused with zero writes -------
+    def test_near_miss_ids_are_refused_before_the_slot(self):
+        self.native.rows = [review_fixture.row(TASK)]
+        for near in ('Sample-Task', ' sample-task', 'sample-task ', 'sample-task\n', 'sаmple-task'):
+            with self.subTest(task=near):
+                self.writes.clear()
+                self.native.calls.clear()
+                with self.assertRaises(review_workflow.CoordinatorRuleRefusal) as refusal:
+                    self.acquire(near)
+                self.assertIn('must be exact', str(refusal.exception))
+                self.assertEqual(self.native.slot_calls(), [])
+                self.assert_nothing_written()
+
+    # -- J-04: each acquire reads the export once, however many blocks judge it --
+    def test_independent_approval_reads_the_export_once(self):
+        issue, _ = review_fixture.chain(TASK, hold=False)
+        self.native.rows = [issue]
+        result = self.acquire(TASK, independent_approval=True, operators=[review_fixture.OPERATOR])
+        self.assertTrue(result['acquired'])
+        self.assertEqual(self.native.calls.count(['export', '--all']), 1)
+
     # -- brief item 3: the web route ------------------------------------------
     def web(self):
         # The HTTP harness of NativeWebSlotTests.web (tests/test_web_merge_slot.py), with the
@@ -199,6 +237,7 @@ class ExactTaskTests(unittest.TestCase):
         self.assertEqual(registered.status, 201, registered.data)
         return harness, owner
 
+    @unittest.skipIf(endpoint_fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
     def test_web_route_refuses_substring_of_held_task(self):
         issue, _ = review_fixture.chain(TASK)
         self.native.rows = [issue]
@@ -212,6 +251,7 @@ class ExactTaskTests(unittest.TestCase):
         self.assertEqual(self.native.slot_calls(), [])
         self.assert_nothing_written()
 
+    @unittest.skipIf(endpoint_fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
     def test_web_route_exact_task_acquires(self):
         harness, owner = self.web()
         reply = harness.request('POST', '/v1/projects/pp/merge-slot/acquire',
@@ -220,6 +260,7 @@ class ExactTaskTests(unittest.TestCase):
         self.assertEqual(self.writes, ['.merge-context.json'])
         self.assertIsNotNone(self.native.holder)
 
+    @unittest.skipIf(endpoint_fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
     def test_web_receipt_and_replay_paths_require_one_exact_row(self):
         harness, owner = self.web()
 
