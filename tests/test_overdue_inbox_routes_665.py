@@ -69,6 +69,35 @@ class InboxRouteContracts(CarrierCase):
         self.assertEqual([], feed.data['items'])
         self.assertEqual([item['task']], [gap['task'] for gap in feed.data.get('owed_gaps', [])])
 
+    def test_unknown_owed_age_preserves_owed_but_reconciles_ordinary_moves(self):
+        secret, carrier = self.carrier()
+        path = '/v1/projects/%s/wake-requests' % self.project
+        actor = self.ids['carl']
+        enrolled = self.request('PUT', path + '/enrollment',
+                                {'recipient': actor, 'carrier': carrier, 'kind': 'parked'},
+                                token=self.tokens['carl'])
+        self.assertEqual(200, enrolled.status, enrolled.data)
+        ordinary = {'project': self.project, 'recipient': actor, 'task': self.project + '-normal',
+                    'source': 'assignment-episode', 'reason': 'assignment', 'role': 'member'}
+        owed = {'task': self.project + '-owed', 'source': 'owed-episode',
+                'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
+        with mock.patch.object(self.backend, 'wake_snapshot', return_value={'items': [ordinary], 'complete': True}), \
+             mock.patch.object(self.backend, 'owed_for_wake', return_value={'items': [owed], 'complete': True}):
+            first = self.request('GET', path, token=secret)
+        self.assertEqual(200, first.status, first.data)
+        ids = {row['reason']: row['id'] for row in first.data['items']}
+        self.assertEqual({'assignment', 'owed-threshold'}, set(ids))
+        uncertain = dict(owed, age_seconds=None)
+        with mock.patch.object(self.backend, 'wake_snapshot', return_value={'items': [], 'complete': True}), \
+             mock.patch.object(self.backend, 'owed_for_wake', return_value={'items': [uncertain], 'complete': True}):
+            second = self.request('GET', path, token=secret)
+        self.assertEqual(200, second.status, second.data)
+        self.assertTrue(second.data['complete'], second.data)
+        self.assertEqual([owed['task']], [row['task'] for row in second.data['owed_gaps']])
+        rows = self.service.state['wake_requests']
+        self.assertEqual('withdrawn', rows[ids['assignment']]['state'])
+        self.assertEqual('pending', rows[ids['owed-threshold']]['state'])
+
     def test_overlapping_carrier_scans_for_one_project_are_serialized(self):
         secret, carrier = self.carrier()
         path = '/v1/projects/%s/wake-requests' % self.project
