@@ -1123,6 +1123,11 @@ class HostScopeTests(GlanceCase):
             for key in ('p-kim', 'p-ops'):
                 registries = {'prog': {self.ACTOR: key, **ops}, 'north': dict(ops)}
                 self.assert_nothing_of_north(self.host_registries(view, key, registries), view, 'no binding, ' + key)
+            # Operator standing is the AREA's too (agy AM-A01): north gives the actor to p-ops but does not bind the
+            # listed operator name to p-ops, so the ordinary read of north is "own"; prog's registry, which does, is
+            # not north's.
+            registries = {'prog': {self.ACTOR: 'p-ops', **ops}, 'north': {self.ACTOR: 'p-ops'}}
+            self.assert_own(self.host_registries(view, 'p-ops', registries), view, 'operator standing in prog only')
 
 
 class PortableScopeTests(unittest.TestCase):
