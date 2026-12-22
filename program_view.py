@@ -194,8 +194,9 @@ def lanes_scope_for_area(given, area, link, program_actor, by_service, key_princ
     ``all`` for a program coordinator only when the link is ``linked`` (live, owner-accepted on both sides): the
     owner accepting the link is the consent."""
     if not by_service:
-        # kittrial-5bb.650.5 r2 (review A-01): never 'all' for every host caller; the ordinary endpoint rule.
-        from endpoint import lanes_scope_for
+        # kittrial-5bb.650.5 r2 (review A-01): never 'all' for every host caller; the ordinary endpoint rule. r3
+        # (r3-04): from review_workflow, never from endpoint, which imports fcntl; this path runs in-process too.
+        from review_workflow import lanes_scope_for
         return lanes_scope_for(program_actor, operators, key_principal, owners, key_projects=key_projects), \
             program_actor
     if given is None or area not in given:

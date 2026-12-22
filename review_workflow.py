@@ -1000,6 +1000,37 @@ def listed_operator_actor(actor, operators=None, owners=None):
     return any(mapping.get(name) == principal for name in authority)
 
 
+def lanes_scope_for(actor, operators, key_principal, owners=None, key_projects=None):
+    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
+
+    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
+    and a key bound to an operator may see every lane; a project-only key (``key_projects``
+    set without ``key_principal``) and any other bound key are contributor routes and see
+    only their own lane's row. What counts as an operator is the kit's ONE definition,
+    ``review_workflow.listed_operator_actor``: an actor on the installation's operator
+    allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
+    review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
+    map, or a callable returning it; a plain listed name is decided without reading it, and
+    ``owners=None`` is judged on the allowlist alone. A read must not fail on a damaged
+    session registry, so a loader failure falls back to the plain name. A member of another
+    project is refused earlier, by ``key_project_refusal``, before any read at all. One
+    function, so the scope cannot be computed one way for one caller and another way for
+    the next.
+
+    It lives here, beside ``listed_operator_actor``, and not in ``endpoint`` (which imports
+    ``fcntl``), so the portable in-process program read can ask it on a platform with no
+    ``fcntl`` (kittrial-5bb.650.5 r3, rc-6505A-r2 item r3-04); ``endpoint.lanes_scope_for``
+    is this same function.
+    """
+    if key_principal is None:
+        return 'own' if key_projects is not None else 'all'
+    try:
+        allowed = listed_operator_actor(actor, operators, owners)
+    except (ValueError, OSError):
+        allowed = actor in set(operators or ())
+    return 'all' if allowed else 'own'
+
+
 def operator_owners(project):
     """Lazy registry input for operator eligibility, independent of writer-rule flags."""
     def load():

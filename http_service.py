@@ -19139,7 +19139,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         return True
 
     def _program_lanes_as(self, principal, program, readable, offset, limit):
-        """``({area: [scope, elevated, actor]}, {area: elevated})`` for the areas on this page that the caller reads.
+        """``({area: [scope, elevated, actor]}, {area: elevated}, {area: basis})`` for the areas on this page that the
+        caller reads. ``basis`` is :meth:`_lanes_scope`'s (``operator`` when the host's operator list gave ``all``), kept
+        for the recheck (kittrial-5bb.650.5 r3, r3-02). A 401 met deciding a scope is the caller's 401 (r3-03).
 
         Each readable area is read with the scope the caller's OWN Lanes page for it has (``_lanes_scope``), so the
         program never shows more of an area than that area's Lanes page does, with ONE exception (PROGRAM_DESIGN.md
@@ -19154,14 +19156,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         on_page = [area for area, _ in program_view.area_keys(items)[offset:offset + limit]]
         coordinates = self._program_coordinates(principal, program)
         actor = self._lanes_actor(principal)
-        found, wide = {}, {}
+        found, wide, bases = {}, {}, {}
         for area in on_page:
             if area not in readable:
                 continue
-            scope, _basis, _role = self._lanes_scope(principal, area)
+            scope, basis, _role = self._lanes_scope(principal, area, raise_401=True)
             found[area] = [scope, coordinates and scope == 'own', actor]
             wide[area] = coordinates and scope == 'own'
-        return found, wide
+            bases[area] = basis
+        return found, wide, bases
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/program')
     def program_view_read(self, ctx):
@@ -19220,7 +19223,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         pid = ctx.params['pid']
         readable = list(self._readable_projects(ctx.principal))
         for attempt in range(self.PROGRAM_READS_MAX):
-            lanes_as, wide = self._program_lanes_as(ctx.principal, pid, readable, state['o'], limit)
+            lanes_as, wide, bases = self._program_lanes_as(ctx.principal, pid, readable, state['o'], limit)
             result = dict(reader(pid, state['o'], limit, idle_minutes, int(raw), readable=readable,
                                  decisions_offset=offsets['decisions_offset'],
                                  suggestions_offset=offsets['suggestions_offset'],
@@ -19235,10 +19238,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                         # The program role that widened this area's lanes is gone since the read.
                         raise forbidden('no longer coordinating the program')
                     if (lanes_as.get(row['area']) or ['own'])[0] == 'all' \
-                            and self._lanes_scope(ctx.principal, row['area'])[0] != 'all':
+                            and self._lanes_scope(ctx.principal, row['area'],
+                                                  fresh=bases.get(row['area']) == 'operator',
+                                                  raise_401=True)[0] != 'all':
                         # kittrial-5bb.650.5 r2 (review A-02): the area's own role gave the read "all" and is gone
                         # since (a coordinator demoted to viewer, say): the rows read area-wide are not this
-                        # caller's any more. The area is lost, as a lost read right is.
+                        # caller's any more. The area is lost, as a lost read right is. r3 (r3-02): an "all" the
+                        # host's operator list gave is asked of the host again NOW (``fresh``), never of the answer
+                        # the backend keeps for HOST_NAMES_SECONDS, so an operator withdrawn during the read is
+                        # seen. r3 (r3-03): a 401 anywhere in this check is the page's 401 (below).
                         raise forbidden('no longer reading the area whole')
                 except HttpError as error:
                     if error.status == 401:
@@ -22855,7 +22863,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         return principal.actor or principal.user_id
 
-    def _lanes_scope(self, principal, project_id, fresh=False, host_only=False, deadline=None):
+    def _lanes_scope(self, principal, project_id, fresh=False, host_only=False, deadline=None, raise_401=False):
         """The lanes panel's own isolation of the read: ``(scope, basis, role)``.
 
         This service calls the endpoint WITHOUT a bound key, so the endpoint's own
@@ -22900,6 +22908,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         carries the host's decision to that lock this way and asks
         :meth:`_service_lanes_scope` there, so a role change between the question and the lock
         cannot keep the earlier scope (Slice 1 r3 review, item 1).
+
+        ``raise_401`` (the program read, kittrial-5bb.650.5 r3, r3-03): a 401 from the host's answer or from the
+        live check is raised, as the caller's lost session, and never read as the narrower scope. Every other
+        refusal still narrows.
         """
         from review_workflow import listed_operator_actor
         actor = self._lanes_actor(principal)
@@ -22913,7 +22925,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                         document = read(project_id, fresh=True, timeout=remaining) or {}
                 else:
                     document = (read(project_id, fresh=True) if fresh else read(project_id)) or {}
-            except HttpError:
+            except HttpError as error:
+                if raise_401 and error.status == 401:
+                    raise
                 document = {}
         operators = [name for name in (document.get('operators') or []) if isinstance(name, str)]
         owners = {item.get('actor'): item.get('principal')
@@ -22927,9 +22941,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             return 'all', 'operator', None
         if host_only:
             return None
-        return self._service_lanes_scope(principal, project_id)
+        return self._service_lanes_scope(principal, project_id, raise_401=raise_401)
 
-    def _service_lanes_scope(self, principal, project_id, moment=None):
+    def _service_lanes_scope(self, principal, project_id, moment=None, raise_401=False):
         """The service-based cases of :meth:`_lanes_scope` (``project-role``, ``superuser``,
         ``coordinator-grant``), or ``('own', 'own', None)``.
 
@@ -22937,11 +22951,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         caller's own moment, under the ``store.lock`` the caller holds (the lock an answer's
         scope is fixed in), never at a moment of its own: a demotion, a revoked grant or an
         expired credential narrows the scope decided there (Slice 1 r3 review, item 1).
+        With ``raise_401`` a 401 is raised, never read as ``own`` (kittrial-5bb.650.5 r3, r3-03).
         """
         try:
             _project, role = self.service.check_authority(principal, project_id, CAP_COORDINATE,
                                                           moment=moment)
-        except HttpError:
+        except HttpError as error:
+            if raise_401 and error.status == 401:
+                raise
             return 'own', 'own', None
         if principal.via == 'credential':
             return 'all', 'coordinator-grant', None

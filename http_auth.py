@@ -5678,7 +5678,9 @@ class Service:
             try:
                 self.check_authority(principal, project_id, CAP_PROJECT_ADMIN)
                 admin = True
-            except HttpError:
+            except HttpError as error:
+                if error.status == 401:
+                    raise               # a lost session is the caller's 401, never "not an admin" (kittrial-5bb.650.5 r3)
                 admin = False
             people = []
             for user_id, role in sorted(self.state['memberships'].get(project_id, {}).items()):

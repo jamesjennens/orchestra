@@ -1145,31 +1145,9 @@ def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
     return actor, key_principal
 
 
-def lanes_scope_for(actor,operators,key_principal,owners=None,key_projects=None):
-    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
-
-    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
-    and a key bound to an operator may see every lane; a project-only key (``key_projects``
-    set without ``key_principal``) and any other bound key are contributor routes and see
-    only their own lane's row. What counts as an operator is the kit's ONE definition,
-    ``review_workflow.listed_operator_actor``: an actor on the installation's operator
-    allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
-    review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
-    map, or a callable returning it; a plain listed name is decided without reading it, and
-    ``owners=None`` is judged on the allowlist alone. A read must not fail on a damaged
-    session registry, so a loader failure falls back to the plain name. A member of another
-    project is refused earlier, by ``key_project_refusal``, before any read at all. One
-    function, so the scope cannot be computed one way for one caller and another way for
-    the next.
-    """
-    if key_principal is None:
-        return 'own' if key_projects is not None else 'all'
-    from review_workflow import listed_operator_actor
-    try:
-        allowed=listed_operator_actor(actor,operators,owners)
-    except (ValueError,OSError):
-        allowed=actor in set(operators or ())
-    return 'all' if allowed else 'own'
+# kittrial-5bb.650.5 r3 (rc-6505A-r2, r3-04): the rule lives in review_workflow, a module the portable
+# in-process path may import (this one imports fcntl); every caller here keeps the name endpoint.lanes_scope_for.
+from review_workflow import lanes_scope_for  # noqa: E402
 
 def lanes_scope_requested(scope,requested):
     """``scope``, narrowed to ``'own'`` when the request asks for it (kittrial-5bb.263).
@@ -1538,6 +1516,20 @@ def _area_owners(area_path):
     return load
 
 
+def _area_identity_refused(area_path,actor,key_principal):
+    """Whether a key bound to ``key_principal`` may NOT act as ``actor`` in this AREA (kittrial-5bb.650.5 r3,
+    rc-6505A-r2 r3-01): ``key_principal_refusal``'s rule, the gate of every ordinary read, asked against the area's
+    own registry. Registries are per project, so the program's registry giving ``actor`` to this principal says
+    nothing about the area's. A registry that cannot be read refuses too: an area identity that is not verified
+    reads nothing, never "own" under a name the area may give to someone else. No bound key, nothing to check."""
+    if key_principal is None:return False
+    try:
+        key_principal_refusal({'actor':actor},area_path,key_principal)
+    except Exception:
+        return True
+    return False
+
+
 def _glance_area(root,area,area_path,area_rows,link,lanes_given,actor,by_service,options,operators,when,
                  authority_config,state,program,program_path,decided,key_principal=None,key_projects=None):
     """One readable area's glance row (kittrial-5bb.650.5): the lanes read the full view makes, and the waiting
@@ -1668,6 +1660,11 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
                          if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
         link=program_view.link_state(name,area,own_item,member,memberships,users)
         link_states[area]=link
+        if loaded is not None and _area_identity_refused(loaded[0],actor,key_principal):
+            # r3 (r3-01): the key's principal does not hold this actor in the area, so its ordinary read of the area
+            # would be refused; the area is the row of one this caller cannot read, in both views.
+            areas.append(program_view.area_row(area,link))
+            continue
         if loaded is None or (readable is not None and area not in readable):
             areas.append(program_view.area_row(area,link))
             continue
@@ -1716,7 +1713,8 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         if other==name:return rows
         if other in read_rows:return read_rows[other]
         loaded=read_area(other)
-        return None if loaded is None else loaded[1]
+        # r3 (r3-01): an area whose identity the bound key does not hold reads None, as one outside the readable set.
+        return None if loaded is None or _area_identity_refused(loaded[0],actor,key_principal) else loaded[1]
     interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'],
                                  _interface_origin(root,path,name,operators))
     import program_decisions
