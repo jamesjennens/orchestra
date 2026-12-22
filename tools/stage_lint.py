@@ -9,8 +9,13 @@ FOLDER is a stage: the files a worker or reviewer gets, a sums file, and the bri
       or the brief relative and inside the folder. The brief is --brief PATH, or else the one TASK-*.md at the top.
   L3  a full base bundle: base-bundle has no prerequisite, and base-sha is a commit reachable from one of its heads
       (it need not be advertised).
-  L4  every *.bundle: an anchored v2/v3 signature, a terminated header under its caps, accepted ref names, at least
-      one head.
+  L4  every *.bundle (examples/ apart), named by the brief or not: an anchored v2/v3 signature, a terminated header
+      under its caps, accepted ref names, at least one head; loaded by passes, each bundle tried only once its
+      prerequisites are commits, so a thin bundle is allowed when the stage resolves it and refused, naming each
+      missing prerequisite, when it does not; a thin bundle whose heads add no commit is prerequisite-only.
+  L5  the chain checks out: git fsck --connectivity-only over every advertised head of every bundle; for kind build,
+      review and delta-review, head-bundle advertises head-sha under refs/heads/<branch>, base-sha is an ancestor of
+      head-sha, and commits-on-base is the count of base..head.
 
 Each bundle is copied into the scratch folder from the descriptor that was hashed, and git is only ever given those
 copies. git runs offline in a scratch bare repository: an allow-list of read-only subcommands, a scrubbed environment
@@ -21,8 +26,9 @@ O_NONBLOCK, and every opened descriptor is judged by fstat: a path can never lea
 blocks. A top-level examples/ folder is still checked by L1.
 
 Exit codes: 0 clean; 1 refused, with every finding listed (rule, path, reason): every failure that comes from the
-stage's content is a finding; 2 usage or tool error only: bad arguments, FOLDER cannot be opened as a directory, the
-scratch folder cannot be made, Python older than 3.10.
+stage's content is a finding, a git call that runs out its time included; 2 usage or tool error only: bad arguments,
+no git or git older than 2.20, FOLDER cannot be opened as a directory, the scratch folder cannot be made, Python
+older than 3.10.
 
 Nothing outside $TMPDIR is written; the scratch folder is removed at exit. Python >= 3.10, standard library only.
 """
@@ -81,6 +87,10 @@ GIT_TIMEOUT = 60
 #: The only git subcommands the runner builds. No fetch, clone, ls-remote or remote; no ref is written.
 ALLOWED_GIT = frozenset(['--version', 'init', 'bundle', 'cat-file', 'merge-base', 'rev-list', 'fsck'])
 GitResult = namedtuple('GitResult', 'code out err timed_out')
+MIN_GIT = (2, 20)
+GIT_VERSION_RE = re.compile(r'^git version (\d+)\.(\d+)')
+#: The kinds whose brief carries a head (head-sha, head-bundle, branch, commits-on-base).
+HEAD_KINDS = ('build', 'review', 'delta-review')
 
 
 class ToolError(Exception):
@@ -697,6 +707,20 @@ class Git:
         return self.run(['merge-base', '--is-ancestor', older, newer], rule, path).code == 0
 
 
+def check_version(git):
+    """The git version line, or ToolError (exit 2) for no git or one older than 2.20. Runs before any bundle is read
+    by git."""
+    result = git.run(['--version'])
+    match = GIT_VERSION_RE.match(result.out.decode('utf-8', 'replace')) if result.code == 0 else None
+    if not match:
+        raise ToolError('stage_lint.py needs git %d.%d or newer, and no usable git was found; nothing was checked'
+                        % MIN_GIT)
+    if (int(match.group(1)), int(match.group(2))) < MIN_GIT:
+        raise ToolError('stage_lint.py needs git %d.%d or newer; found %s; nothing was checked'
+                        % (MIN_GIT[0], MIN_GIT[1], _first_line(result.out)))
+    return _first_line(result.out)
+
+
 def _first_line(data):
     text = data.decode('utf-8', 'replace').strip()
     return shown(text.splitlines()[0][:300]) if text else '(no message)'
@@ -714,11 +738,38 @@ def unbundle(stage, git, bundle):
 
 
 def load_bundles(stage, git):
-    """Load every full bundle into the scratch repository."""
+    """L4: load every stage bundle, by passes in path order. A bundle is tried only when each of its prerequisites is
+    already a commit in the scratch repository, so a full bundle is always tried first and git never sees a bundle the
+    stage cannot resolve; passes repeat until one adds nothing. What is left is refused, naming each missing
+    prerequisite. Then a thin bundle whose heads add no commit beyond its prerequisites is prerequisite-only."""
+    report = stage.report
+    pending = [stage.bundles[rel] for rel in sorted(stage.bundles)]
+    while pending:
+        progress = False
+        for bundle in list(pending):
+            if all(git.is_commit(sha, 'L4', bundle.rel) for sha in bundle.prereqs):
+                pending.remove(bundle)
+                unbundle(stage, git, bundle)
+                progress = True
+        if not progress:
+            break
+    for bundle in pending:
+        for sha in bundle.prereqs:
+            if not git.is_commit(sha, 'L4', bundle.rel):
+                report.find('L4', bundle.rel, 'prerequisite %s is not in any bundle of this stage' % sha)
     for rel in sorted(stage.bundles):
         bundle = stage.bundles[rel]
-        if not bundle.prereqs:
-            unbundle(stage, git, bundle)
+        if not bundle.loaded or not bundle.prereqs:
+            continue
+        result = git.run(['rev-list', '--count'] + [sha for sha, _ in bundle.heads] + ['--not'] + bundle.prereqs,
+                         'L4', rel)
+        if result.timed_out:
+            continue
+        count = result.out.decode('ascii', 'replace').strip()
+        if result.code != 0 or not count.isdigit():
+            report.find('L4', rel, 'git rev-list over its heads failed: %s' % _first_line(result.err))
+        elif int(count) == 0:
+            report.find('L4', rel, 'prerequisite-only: its heads add no commit beyond its prerequisites')
 
 
 def bundle_named(stage, fields, key, rule):
@@ -761,16 +812,62 @@ def check_base(stage, git, fields):
         report.find('L3', bundle.rel, 'base-sha %s is not reachable from any head that base-bundle advertises' % sha)
 
 
-def check_bundles(stage, fields):
+def check_chain(stage, git, fields):
+    """L5. (e) fsck --connectivity-only over every advertised head of every loaded bundle, for every kind: unbundle
+    writes no ref, so fsck with no object argument would check nothing. (a)-(d) for the kinds with a head."""
+    report = stage.report
+    heads = []
+    for rel in sorted(stage.bundles):
+        bundle = stage.bundles[rel]
+        if bundle.loaded:
+            for sha, _ in bundle.heads:
+                if sha not in heads:
+                    heads.append(sha)
+    if heads:
+        result = git.run(['fsck', '--connectivity-only', '--no-dangling'] + heads, 'L5', '.')
+        if not result.timed_out and result.code != 0:
+            report.find('L5', '.', 'git fsck --connectivity-only failed: the objects do not check out: %s'
+                        % _first_line(result.err or result.out))
+    if fields is None or fields.get('kind') not in HEAD_KINDS:
+        return
+    bundle = bundle_named(stage, fields, 'head-bundle', 'L5')
+    base, head, branch = fields.get('base-sha'), fields.get('head-sha'), fields.get('branch')
+    if bundle is None or not bundle.loaded:
+        return
+    if not all(isinstance(sha, str) and HEX_SHA.match(sha) for sha in (base, head)) or not isinstance(branch, str):
+        return
+    rel = bundle.rel
+    for key, sha in (('base-sha', base), ('head-sha', head)):
+        if not git.is_commit(sha, 'L5', rel):
+            report.find('L5', rel, '%s %s is not a commit in the stage\'s bundles' % (key, sha))
+            return
+    ref = branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch
+    if (head, ref) not in bundle.heads:
+        report.find('L5', rel, 'head-bundle does not advertise head-sha %s under %s' % (head, shown(ref)))
+    if not git.is_ancestor(base, head, 'L5', rel):
+        report.find('L5', rel, 'base-sha %s is not an ancestor of head-sha %s' % (base, head))
+        return
+    result = git.run(['rev-list', '--count', '%s..%s' % (base, head)], 'L5', rel)
+    count = result.out.decode('ascii', 'replace').strip()
+    commits = fields.get('commits-on-base')
+    if result.timed_out:
+        return
+    if result.code != 0 or not count.isdigit():
+        report.find('L5', rel, 'git rev-list --count failed: %s' % _first_line(result.err))
+    elif isinstance(commits, str) and commits.isdigit() and int(count) != int(commits):
+        report.find('L5', rel, '%s commits on base from %s to %s; commits-on-base says %s' % (count, base, head, commits))
+
+
+def check_bundles(stage, git, fields):
     if not stage.bundles:
         if fields is not None:
             bundle_named(stage, fields, 'base-bundle', 'L3')
         return
-    git = Git(stage.scratch, stage.report)
     git.init()
     load_bundles(stage, git)
     if fields is not None:
         check_base(stage, git, fields)
+    check_chain(stage, git, fields)
 
 
 def _clear_and_retry(function, path, _info):
@@ -798,12 +895,14 @@ def lint(folder, brief=None):
             report = Report()
             stage = Stage(root_fd, scratch, report)
             os.mkdir(os.path.join(scratch, 'copies'), 0o700)
+            git = Git(scratch, report)
+            check_version(git)
             stage.walk = walk(root_fd, report)
             read_sums(stage)
             check_entries(stage)
             choose_brief(stage, brief)
             fields = block_fields(stage.brief_text) if stage.brief_text is not None else None
-            check_bundles(stage, fields)
+            check_bundles(stage, git, fields)
             return report
         finally:
             shutil.rmtree(scratch, onerror=_clear_and_retry)
