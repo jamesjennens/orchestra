@@ -142,6 +142,9 @@ class SameNameRealBdTests(rb.RealBdLabelAliasTests):
         # A second same-name restore is refused now that the runtime holds the project (R3).
         code, out, err = self.admin_main(self.fresh, 'restore-new', NAME, NAME, '--same-name')
         self.assertNotEqual(code, 0)
+        # kittrial-9oyn r2 T3: the refusal sentence itself, not only a nonzero status.
+        self.assertIn('restore-new --same-name: project %s already exists in this runtime. A same-name restore is '
+                      'only for a runtime that does not hold it. Nothing was changed.' % NAME, out + err)
 
 
 if __name__ == '__main__':
