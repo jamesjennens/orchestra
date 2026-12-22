@@ -604,5 +604,178 @@ class BriefChoiceTests(StageCase):
         self.assert_refused('L1', 'examples/TASK-old.md', 'not listed in the sums file')
 
 
+
+class GitSpy:
+    """Wraps the tool's one git executor: records every command line, its environment and its timeout, and the digest
+    of every bundle file handed to unbundle (read when git is called)."""
+
+    def __init__(self, real):
+        self.real = real
+        self.calls = []
+        self.unbundled = []
+
+    def __call__(self, command, env, cwd, timeout):
+        self.calls.append((list(command), dict(env), timeout))
+        if 'unbundle' in command:
+            path = command[-1]
+            try:
+                with open(path, 'rb') as handle:
+                    self.unbundled.append((path, sha256(handle.read())))
+            except OSError:
+                self.unbundled.append((path, None))
+        return self.real(command, env, cwd, timeout)
+
+    def subcommands(self):
+        found = []
+        for command, _, _ in self.calls:
+            rest = [part for part in command[1:] if not part.startswith('-') and part not in
+                    ('protocol.allow=never', 'core.hooksPath=/dev/null')]
+            found.append(rest[0] if rest else command[-1])
+        return found
+
+
+def spy_git():
+    """patch TOOL._execute with a GitSpy (create=True, so an older tool simply records nothing)."""
+    spy = GitSpy(getattr(TOOL, '_execute', None))
+    return spy, patch.object(TOOL, '_execute', spy, create=True)
+
+
+class HeaderTests(StageCase):
+    """S2: the bundle header sweep (P21, P27, P29) and the anchored signature."""
+
+    def extra(self, data, name='x.bundle'):
+        self.put(name, data)
+        self.write_sums()
+
+    def test_a_v3_header_passes(self):
+        data = self.fix.bundles['full_D']
+        self.put('main.bundle', b'# v3 git bundle\n@object-format=sha1\n' + data[len(b'# v2 git bundle\n'):])
+        self.write_sums()
+        self.assert_clean(msg='a v3 header with @object-format=sha1')
+
+    def test_one_and_several_prerequisites_parse(self):
+        self.put('thin.bundle', self.fix.bundles['thin_DB'])
+        self.put('two.bundle', self.fix.bundles['two'])
+        self.put('lone.bundle', self.fix.bundles['full_L'])
+        self.write_sums()
+        self.assert_clean(msg='bundles with 1 and 2 prerequisite lines')
+
+    def test_the_signature_is_anchored(self):
+        data = self.fix.bundles['full_D']
+        self.extra(b'# v2 git bundleJUNK\n' + data[len(b'# v2 git bundle\n'):])
+        self.assert_refused('L4', 'x.bundle', 'not a git bundle', msg='the signature is the whole first line')
+
+    def test_a_file_named_bundle_that_is_not_one(self):
+        self.extra(b'just some text\n')
+        self.assert_refused('L4', 'x.bundle', 'not a git bundle')
+
+    def test_a_partial_bundle_is_refused(self):
+        data = self.fix.bundles['full_D']
+        self.extra(b'# v3 git bundle\n@object-format=sha1\n@filter=blob:none\n' + data[len(b'# v2 git bundle\n'):])
+        self.assert_refused('L4', 'x.bundle', '@filter')
+
+    def test_p21_a_header_with_no_blank_line(self):
+        self.extra(('# v2 git bundle\n%s refs/heads/feat\n' % self.fix.D).encode())
+        self.assert_refused('L4', 'x.bundle', 'header not terminated', msg='P21: a header with no end is a finding')
+
+    def test_p21_a_header_line_over_4_kib(self):
+        self.extra(self.fix.with_header('full_D', '# v2 git bundle\n%s refs/heads/%s' % (self.fix.D, 'a' * 5120)))
+        self.assert_refused('L4', 'x.bundle', 'header line is longer than', msg='P21: the header line cap')
+
+    def test_p21_a_header_over_a_lowered_header_cap(self):
+        with patch.object(TOOL, 'HEADER_MAX_BYTES', 40, create=True):
+            self.assert_refused('L4', 'main.bundle', 'header not terminated', msg='P21: the header cap holds')
+
+    def test_p21_a_bundle_over_a_lowered_byte_cap(self):
+        with patch.object(TOOL, 'BUNDLE_MAX_BYTES', 100, create=True):
+            found = self.assert_refused('L4', 'main.bundle', 'larger than', msg='P21: the byte cap holds')
+        self.assertNotIn('digest does not match', json.dumps(found))
+
+    def test_p27_each_refused_ref_name_shape(self):
+        for ref in ('refs/remotes/origin/feat', 'refs/heads/a..b', 'refs/heads/.hidden', 'refs/heads/x.lock',
+                    'refs/heads/x/', 'refs/heads/x.', 'refs/heads/a//b', 'refs/heads/a b', 'refs/heads/a:b',
+                    'refs/heads/a~1', 'feat', 'refs/heads/'):
+            with self.subTest(ref=ref):
+                self.extra(self.fix.with_header('full_D', '# v2 git bundle\n%s %s' % (self.fix.D, ref)))
+                self.assert_refused('L4', 'x.bundle', 'ref name', msg='P27: advertised ref names are checked')
+
+    def test_accepted_ref_names(self):
+        for ref in ('HEAD', 'refs/tags/v1.0', 'refs/heads/kittrial-5bb.650.5-A', 'refs/heads/a/b_c'):
+            with self.subTest(ref=ref):
+                self.extra(self.fix.with_header('full_D', '# v2 git bundle\n%s %s' % (self.fix.D, ref)))
+                self.assert_clean(msg='%s is an accepted name' % ref)
+
+    def test_a_header_sha_of_the_wrong_length(self):
+        self.extra(self.fix.with_header('full_D', '# v2 git bundle\n%s refs/heads/feat' % self.fix.D[:39]))
+        self.assert_refused('L4', 'x.bundle', 'sha')
+
+    def test_p29_a_bundle_that_advertises_no_head(self):
+        self.extra(self.fix.bundles['zero'])
+        self.assert_refused('L4', 'x.bundle', 'advertises no head', msg='P29: a bundle with 0 heads is refused')
+
+
+class CopyTests(StageCase):
+    """S2: git reads only the scratch copy, made from the descriptor that was hashed (P16b)."""
+
+    def test_p16_no_stage_path_reaches_git(self):
+        spy, patcher = spy_git()
+        with patcher:
+            self.assert_clean()
+        self.assertTrue(spy.unbundled, 'P16: no bundle was unbundled')
+        stage = str(self.stage)
+        for command, _, _ in spy.calls:
+            for part in command:
+                self.assertNotIn(stage, part, 'P16: a stage path reached git: %r' % command)
+        self.assertEqual([digest for _, digest in spy.unbundled], [sha256(self.fix.bundles['full_D'])],
+                         'P16: git read other bytes than the ones hashed')
+
+    def test_an_unlisted_or_changed_bundle_is_never_given_to_git(self):
+        self.put('x.bundle', self.fix.bundles['full_L'])          # unlisted
+        spy, patcher = spy_git()
+        with patcher:
+            self.assert_refused('L1', 'x.bundle', 'not listed in the sums file')
+        self.assertEqual(len(spy.unbundled), 1, 'only main.bundle is loaded: %r' % spy.unbundled)
+
+
+class BaseTests(StageCase):
+    """S2: L3, a full base bundle from whose heads base-sha is reachable (P4, P18)."""
+
+    def test_p18_the_base_need_not_be_advertised(self):
+        self.assertNotIn(self.fix.B.encode(), self.fix.bundles['full_D'].partition(b'\n\n')[0])
+        spy, patcher = spy_git()
+        with patcher:
+            self.assert_clean(msg='P18: the base need not be advertised (the examples\' shape)')
+        self.assertIn('merge-base', spy.subcommands(), 'L3 checks reachability with merge-base --is-ancestor')
+
+    def test_a_base_bundle_that_is_not_in_the_stage(self):
+        self.fields = set_field(self.fields, 'base-bundle', 'absent.bundle')
+        self.refresh()
+        self.assert_refused('L3', 'absent.bundle', 'not a bundle of this stage')
+
+    def test_p04_a_thin_base_bundle_is_refused(self):
+        self.put('main.bundle', self.fix.bundles['thin_DB'])
+        self.put('z-base.bundle', self.fix.bundles['full_B'])
+        self.write_sums()
+        self.assert_refused('L3', 'main.bundle', 'has prerequisites', msg='P4: the base bundle must be full')
+
+    def test_a_base_not_reachable_from_any_head_of_the_base_bundle(self):
+        self.put('lone.bundle', self.fix.bundles['full_L'])
+        self.fields = set_field(self.fields, 'base-sha', self.fix.L)
+        self.refresh()
+        self.assert_refused('L3', 'main.bundle', 'not reachable from any head')
+
+    def test_a_base_that_is_not_a_commit(self):
+        self.fields = set_field(self.fields, 'base-sha', 'f' * 40)
+        self.refresh()
+        self.assert_refused('L3', 'main.bundle', 'not a commit')
+
+    def test_a_base_bundle_refused_by_l1_is_noted_not_checked(self):
+        (self.stage / 'main.bundle').write_bytes(self.fix.bundles['full_B'])     # digest mismatch
+        code, report, _ = self.lint()
+        self.assertEqual(code, 1)
+        self.assertTrue([f for f in self.findings(report) if f[:2] == ('L1', 'main.bundle')
+                         and f[2].startswith('digest does not match')], self.findings(report))
+        self.assertIn({'path': 'main.bundle', 'note': 'not checked: refused by L1'}, report['notes'])
+
 if __name__ == '__main__':
     unittest.main()
