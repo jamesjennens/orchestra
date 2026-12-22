@@ -892,7 +892,10 @@ class HostScopeTests(GlanceCase):
         request = {'action': 'program', 'project': 'prog', 'actor': self.ACTOR,
                    'args': ['--view', view] if view == 'glance' else []}
         with patch('sessions.owners', lambda path: dict(owners)):
-            done = endpoint.execute(self.root, request, key_projects=key_projects, key_principal=key_principal)
+            try:
+                done = endpoint.execute(self.root, request, key_projects=key_projects, key_principal=key_principal)
+            except Exception as error:      # an endpoint that cannot answer this read fails the test, never errors
+                raise AssertionError('the host read was refused: %r' % error) from None
         self.assertEqual(0, done.get('returncode'), done)
         return json.loads(done['stdout'])
 
