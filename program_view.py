@@ -120,6 +120,42 @@ def open_task(row):
     return not requirement_record(row.get('labels'))
 
 
+VIEW_ARG = '--view'
+#: The views of the program read (kittrial-5bb.650.5): ``full``, today's answer, and ``glance``, the phone view of
+#: PLAN-6505 section 4. Without ``--view`` the read is the full view, byte for byte.
+VIEWS = ('full', 'glance')
+#: The full view's own sections; the glance view does not read them, so a page offset into one is refused.
+FULL_ONLY_OFFSETS = ('requirements_offset', 'decisions_offset', 'suggestions_offset', 'interfaces_offset')
+
+
+def split_view(args):
+    """``(the other arguments, view)``. ``--view full|glance`` at most once; any other value, or a second
+    ``--view``, is refused. Kept apart from :func:`parse_args` so the full view's arguments stay what they were."""
+    rest, view, index = [], None, 0
+    args = list(args)
+    while index < len(args):
+        if args[index] != VIEW_ARG:
+            rest.append(args[index])
+            index += 1
+            continue
+        value = args[index + 1] if index + 1 < len(args) else None
+        if view is not None or value not in VIEWS:
+            raise ValueError('Invalid program read: %s takes one of %s, once' % (VIEW_ARG, ', '.join(VIEWS)))
+        view = value
+        index += 2
+    return rest, view or 'full'
+
+
+def check_view(view, options):
+    """Refuse a glance read that names a page of a section the glance view does not read."""
+    if view == 'glance':
+        named = [name for name in FULL_ONLY_OFFSETS if options.get(name)]
+        if named:
+            raise ValueError('Invalid program read: the glance view reads no %s; leave out %s'
+                             % (', '.join(name.replace('_offset', '') for name in named),
+                                ', '.join('--' + name.replace('_', '-') for name in named)))
+
+
 LANES_ARG = '--lanes-as'
 #: At most this many lane rows an area, and held tasks a lane (section 5): the rest is counted, not listed.
 LANE_ROWS_MAX = 50

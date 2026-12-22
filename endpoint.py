@@ -1553,7 +1553,9 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     if lanes_given is not None and not by_service:raise ValueError(trace_read.READABLE_REFUSED)
     readable=frozenset(given or ()) if by_service else key_projects
     facts=None if (by_service or key_projects is None) else key_projects
+    args,view=program_view.split_view(args)               # kittrial-5bb.650.5: full (the default) or glance
     options=program_view.parse_args(args)
+    program_view.check_view(view,options)
     operators=configured_operators(root)
     when=trace_read.snapshot_now(now)
     run_warnings=[]

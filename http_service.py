@@ -2590,7 +2590,7 @@ class InProcessBackend:
                 'coverage': 'the in-process backend holds no native reference records'}
 
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
-                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None):
+                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full'):
         """kittrial-5bb.453: the program view from this backend's own link reads. It holds no native rows (a test may
         give some in ``native_rows``, {project: rows}), so a readable area has no open task and the program no
         requirement; the rules are the endpoint's (program_view, program_decisions), over the same link facts and
@@ -6272,7 +6272,7 @@ class EndpointBackend:
         return payload
 
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
-                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None):
+                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full'):
         """kittrial-5bb.453: one page of the program view through the endpoint's read-only `program` action, with the
         caller's readable projects as the service's own --readable arguments (the .449 rule). ``lanes_as`` is
         {area: [scope, elevated, actor]}, the Lanes scope of the caller for each area (kittrial-5bb.507); an area it
@@ -6284,6 +6284,9 @@ class EndpointBackend:
             if readable else ['--readable']
         for area, (scope, elevated, lane_actor) in sorted((lanes_as or {}).items()):
             args += ['--lanes-as', '%s|%s|%d|%s' % (area, scope, 1 if elevated else 0, lane_actor)]
+        if view != 'full':
+            # kittrial-5bb.650.5: the full view's arguments stay exactly what they were.
+            args += ['--view', caller_arg(view, 'view')]
         reply = self._endpoint('program', project_id, self.actor_namespace + '/read', args)
         payload = self._checked(reply, 'program', reading=True)
         if not isinstance(payload, dict):
@@ -19070,7 +19073,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                    coordinator=True, key_param=True, status=200)
 
     PROGRAM_QUERY = ('cursor', 'limit', 'idle_minutes', 'requirements_offset', 'decisions_offset', 'suggestions_offset',
-                     'interfaces_offset')
+                     'interfaces_offset', 'view')
     #: Reads of one page when rights change under it (review of .453, B2): each re-read leaves out the areas lost.
     PROGRAM_READS_MAX = 3
 
@@ -19142,6 +19145,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not isinstance(value, str) or not value.isdigit() or len(value) > 6:
                 raise invalid('%s must be a whole number from 0 to 999999' % name)
             offsets[name] = int(value)
+        # kittrial-5bb.650.5: view=full (the default, today's answer) or view=glance. The cursor below is bound to
+        # the whole query, so a cursor of one view is refused for the other.
+        view = ctx.query.get('view', 'full')
+        if view not in program_view.VIEWS:
+            raise invalid('view must be one of %s' % ', '.join(program_view.VIEWS))
+        try:
+            program_view.check_view(view, {name: value for name, value in offsets.items() if name in ctx.query})
+        except ValueError as error:
+            raise invalid(str(error).replace('Invalid program read: ', '')) from None
+        viewed = {} if view == 'full' else {'view': view}
         raw = str(offsets['requirements_offset'])
         pid = ctx.params['pid']
         readable = list(self._readable_projects(ctx.principal))
@@ -19150,7 +19163,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             result = dict(reader(pid, state['o'], limit, idle_minutes, int(raw), readable=readable,
                                  decisions_offset=offsets['decisions_offset'],
                                  suggestions_offset=offsets['suggestions_offset'],
-                                 interfaces_offset=offsets['interfaces_offset'], lanes_as=lanes_as))
+                                 interfaces_offset=offsets['interfaces_offset'], lanes_as=lanes_as, **viewed))
             lost = []
             for row in (result.get('areas') or {}).get('items') or []:
                 if not isinstance(row, dict) or not row.get('visible'):
