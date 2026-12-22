@@ -547,9 +547,11 @@ TODO_FIELDS = {'id', 'title', 'horizon', 'due_at', 'overdue', 'raised_by'}
 
 
 class GlanceTodoTests:
-    """nora owns north and sam owns south; stu is nora's steward in north and coordinates north and south; rae
-    coordinates north and south and raised one to-do in each: "North todo for Nora" and "South todo for Sam".
-    nora, sam, stu and rae read prog. Nora's agent Nix is granted prog and north."""
+    """ivy contributes to north and south and is the subject of three to-dos raised by rae: "North todo for Ivy",
+    "South todo for Ivy" and, for sam (south's owner), "South todo for Sam". stu is ivy's steward in north only and
+    rae in south only; both coordinate north and south and read prog, as sam does. Ivy's agent Nix is granted prog
+    and north. A subject who does not coordinate (ivy) and a steward grant in one area only (stu) are what make the
+    audience mutants G16 and G10 visible."""
 
     def setUp(self):
         super().setUp()
@@ -559,23 +561,23 @@ class GlanceTodoTests:
             for pid, role in places.items():
                 self.member(pid, name, role)
             self.tokens[name] = self.login(name, name + '-password-1')[0]
-        for name in ('nora', 'sam'):
-            self.member('prog', name, 'viewer')
+        self.member('prog', 'sam', 'viewer')
+        self.member('south', 'ivy', 'contributor')
         self.area_rows['south'].busy(self.ids['sam'], 'South busy task')
-        done = self.request('PUT', '/v1/admin/owner-stewards', {'project_id': 'north', 'subject_id': self.ids['nora'],
-                                                                'steward_id': self.ids['stu'], 'enabled': True},
-                            token=self.admin)
-        self.assertEqual(200, done.status, done.data)
-        self.todo_ids = {}
-        for area, subject, title in (('north', 'nora', 'North todo for Nora'), ('south', 'sam', 'South todo for Sam')):
+        for area, steward in (('north', 'stu'), ('south', 'rae')):
+            done = self.request('PUT', '/v1/admin/owner-stewards',
+                                {'project_id': area, 'subject_id': self.ids['ivy'], 'steward_id': self.ids[steward],
+                                 'enabled': True}, token=self.admin)
+            self.assertEqual(200, done.status, done.data)
+        for area, subject, title in (('north', 'ivy', 'North todo for Ivy'), ('south', 'ivy', 'South todo for Ivy'),
+                                     ('south', 'sam', 'South todo for Sam')):
             made = self.request('POST', '/v1/projects/%s/owner-todos' % area,
                                 {'subject_id': self.ids[subject], 'horizon': 'now', 'title': title,
                                  'reason': 'The fixture needs an answer.', 'default_text': 'Keep it as it is.'},
-                                token=self.tokens['rae'], key='glance-todo-' + area)
+                                token=self.tokens['rae'], key='glance-todo-%s-%s' % (area, subject))
             self.assertEqual(201, made.status, made.data)
-            self.todo_ids[area] = made.data['id']
         nix = self.request('POST', '/v1/agents', {'name': 'Nix', 'working_directory': '/home/x/nix',
-                                                  'projects': ['prog', 'north']}, token=self.tokens['nora'])
+                                                  'projects': ['prog', 'north']}, token=self.tokens['ivy'])
         self.assertEqual(201, nix.status, nix.data)
         self.tokens['nix'] = nix.data['credential']['secret']
 
@@ -593,13 +595,11 @@ class GlanceTodoTests:
         return answer.data['items'] if answer.status == 200 else []
 
     def titles(self, block):
-        return [item['title'] for item in block['items']]
+        return sorted(item['title'] for item in block['items'])
 
     def test_todo_rows_are_list_todos_rows(self):
-        for who in ('nora', 'stu', 'rae'):
+        for who in ('ivy', 'stu', 'rae'):
             for area in ('north', 'south'):
-                if area == 'south' and who == 'nora':
-                    continue
                 block = self.todos(who, area)
                 expected = self.listed(who, area)
                 self.assertEqual([(t['id'], t['title'], t['horizon'], t['due_at'], t['overdue'], t['raiser']['name'])
@@ -612,37 +612,43 @@ class GlanceTodoTests:
                     self.assertEqual(TODO_FIELDS, set(item))
 
     def test_t1_the_person_a_todo_is_for_sees_it_under_its_area(self):
-        self.assertEqual(['North todo for Nora'], self.titles(self.todos('nora')))
+        # ivy is only a contributor in both areas: being the subject is enough (G16).
+        self.assertEqual(['North todo for Ivy'], self.titles(self.todos('ivy')))
+        self.assertEqual(['South todo for Ivy'], self.titles(self.todos('ivy', 'south')))
 
     def test_t2_a_steward_session_sees_the_subjects_todos_only_where_granted(self):
-        self.assertEqual(['North todo for Nora'], self.titles(self.todos('stu')))
-        self.assertEqual(EMPTY_TODOS, self.todos('stu', 'south'))      # coordinates south, no grant there
+        self.assertEqual(['North todo for Ivy'], self.titles(self.todos('stu')))
+        self.assertEqual(EMPTY_TODOS, self.todos('stu', 'south'))      # coordinates south, no grant there (G10)
 
     def test_t3_a_raiser_sees_what_it_raised_while_it_coordinates_and_not_after(self):
-        self.assertEqual(['North todo for Nora'], self.titles(self.todos('rae')))
-        self.assertEqual(['South todo for Sam'], self.titles(self.todos('rae', 'south')))
+        self.assertEqual(['North todo for Ivy'], self.titles(self.todos('rae')))
+        self.assertEqual(['South todo for Ivy', 'South todo for Sam'], self.titles(self.todos('rae', 'south')))
         self.member('north', 'rae', 'viewer')
         self.assertEqual(EMPTY_TODOS, self.todos('rae'))
-        self.assertEqual(['South todo for Sam'], self.titles(self.todos('rae', 'south')))
+        self.assertEqual(['South todo for Ivy', 'South todo for Sam'], self.titles(self.todos('rae', 'south')))
+
+    def test_t3_the_raiser_alone_sees_a_todo_it_is_no_steward_of(self):
+        self.assertIn('South todo for Sam', self.titles(self.todos('rae', 'south')))     # G17
+        self.assertNotIn('South todo for Sam', json.dumps(self.glance('stu')))
 
     def test_t4_a_program_coordinator_who_is_no_party_sees_no_todo_and_no_count(self):
-        self.assertEqual(EMPTY_TODOS, self.todos('cleo'))              # Q13 widens lanes, never to-dos
-        self.assertNotIn('North todo for Nora', json.dumps(self.glance('cleo')))
+        self.assertEqual(EMPTY_TODOS, self.todos('cleo'))              # Q13 widens lanes, never to-dos (G8)
+        self.assertNotIn('North todo for Ivy', json.dumps(self.glance('cleo')))
 
     def test_t5_the_subjects_own_agent_sees_none(self):
-        self.assertEqual(EMPTY_TODOS, self.todos('nix', token=self.tokens['nix']))
+        self.assertEqual(EMPTY_TODOS, self.todos('nix', token=self.tokens['nix']))     # G9
 
     def test_t6_a_refused_or_failed_todo_read_leaves_the_block_empty_and_the_page_whole(self):
-        before = self.rows('nora')
+        before = self.rows('ivy')
         admin = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.admin)
-        self.assertEqual(200, admin.status, admin.data)
+        self.assertEqual(200, admin.status, admin.data)                 # a superuser, a member of no area (G19)
         for row in admin.data['areas']['items']:
             if row.get('glance'):
                 self.assertEqual(EMPTY_TODOS, row['glance'].get('owner_todos'), row['area'])
                 self.assertIn('waits', row['glance'])
         with closing(sqlite3.connect(self.store.records.path)) as db, db:
             db.execute('DROP TABLE owner_todos')
-        damaged = self.rows('nora')
+        damaged = self.rows('ivy')
         block = damaged['north']['glance']
         self.assertIn('owner_todos', block)
         self.assertEqual({'state': 'unavailable', 'open': 0, 'open_more': False, 'overdue': 0, 'items': []},
@@ -668,8 +674,8 @@ class GlanceTodoTests:
         answer = self.request('GET', '/v1/projects/prog/program?view=glance', token=self.tokens['stu'])
         self.assertEqual(200, answer.status, answer.data)
         rows = {row['area']: row for row in answer.data['areas']['items']}
-        self.assertEqual(program_view.area_row('north', 'linked'), rows['north'])
-        self.assertNotIn('North todo for Nora', json.dumps(answer.data))
+        self.assertEqual(program_view.area_row('north', 'linked'), rows['north'])      # G11
+        self.assertNotIn('North todo for Ivy', json.dumps(answer.data))
 
     def test_c4_one_ledger_read_per_readable_area_and_none_without_a_ledger(self):
         opened = []
@@ -683,9 +689,9 @@ class GlanceTodoTests:
             visible = [row['area'] for row in rows.values() if row.get('glance')]
             for area in visible:
                 self.assertIn('owner_todos', rows[area]['glance'], area)
-            self.assertEqual(['North todo for Nora', 'South todo for Sam'],
+            self.assertEqual(['North todo for Ivy', 'South todo for Ivy', 'South todo for Sam'],
                              sorted(t for area in visible for t in self.titles(rows[area]['glance']['owner_todos'])))
-            self.assertEqual(len(visible), len(opened), visible)
+            self.assertEqual(len(visible), len(opened), visible)                       # K5
             del opened[:]
             with self.store.lock:
                 self.store.state.pop(owner_todos.EXPECTED, None)       # an installation with no to-do ledger
@@ -696,8 +702,10 @@ class GlanceTodoTests:
                     self.assertEqual(EMPTY_TODOS, row['glance'].get('owner_todos'))
 
     def test_no_todo_of_an_unreadable_area_is_anywhere_in_the_answer(self):
-        for who in ('vera', 'cleo', 'ivy', 'nora'):
-            self.assertNotIn('South todo for Sam', json.dumps(self.glance(who)), who)
+        for who in ('vera', 'cleo', 'nora'):
+            text = json.dumps(self.glance(who))
+            for title in ('South todo for Sam', 'South todo for Ivy'):
+                self.assertNotIn(title, text, who)
 
 
 class InProcessGlanceTodoTests(GlanceTodoTests, GlanceCase):

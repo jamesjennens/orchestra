@@ -27,6 +27,15 @@ PURE = 'test_program_glance.'
 IN = 'test_program_glance_http.InProcessGlanceTests.'
 EN = 'test_program_glance_http.EndpointGlanceTests.'
 LANES = 'test_program_lanes.'
+REL = 'test_program_glance_releases.'
+MIL = 'test_program_glance_milestones.MilestoneTests.'
+OT = 'owner_todos.py'
+IN4 = 'test_program_glance_http.InProcessGlanceTodoTests.'
+EN4 = 'test_program_glance_http.EndpointGlanceTodoTests.'
+
+
+def both4(name):
+    return (IN4 + name, EN4 + name)
 
 
 def both(name):
@@ -85,8 +94,9 @@ MUTANTS = {
         "    readable_linked = len(linked)",
         both('test_a4_counts_and_coverage_cover_readable_areas_only')),
     'G12-grant-list-ignored': (
-        'http_auth.py', "            if project_id not in principal.projects:",
-        "            if False:",
+        'http_authority.py', "            if project_id not in (agent.get('projects') or []):\n"
+                             "                raise deny(404, 'not_found', 'Project not found')\n        elif credential",
+        "            if False:\n                raise deny(404, 'not_found', 'Project not found')\n        elif credential",
         both('test_a8_an_agent_credential_reads_only_its_grant_list')),
     'G13-scope-taken-from-the-caller': (
         EP, "    args,lanes_given=program_view.split_lanes_as(args)\n"
@@ -112,8 +122,8 @@ MUTANTS = {
         both('test_a6_a_program_coordinator_reads_a_linked_areas_waits_and_stalls_whole_and_no_other')),
     # one per ruling change (START item 4)
     'R1-stall-label-on-a-third-kind': (
-        PV, "            items.append({'kind': 'stale-wait', 'lane': wait.get('lane'), 'actor': wait.get('actor'),",
-        "            items.append({'kind': 'stale-wait', 'label': STALL, 'lane': wait.get('lane'), "
+        PV, "        items.append({'kind': 'stale-wait', 'lane': wait.get('lane'), 'actor': wait.get('actor'),",
+        "        items.append({'kind': 'stale-wait', 'label': STALL, 'lane': wait.get('lane'), "
         "'actor': wait.get('actor'),",
         (PURE + 'StallTests.test_exactly_two_kinds_carry_the_stall_label',)),
     'R1b-stale-overdue-dropped': (
@@ -136,6 +146,69 @@ MUTANTS = {
         PV, "    if scope == 'own' and elevated and link == 'linked':",
         "    if scope == 'own' and elevated and link in ('linked', 'one-sided'):",
         both('test_a6_a_program_coordinator_reads_a_linked_areas_waits_and_stalls_whole_and_no_other')),
+    # slice S2 (ruling B4): the release window and the cap of 10
+    'R2-release-cap-five': (
+        PV, "            'window_days': days, 'total': len(items), 'older': older, 'items': items[:RELEASE_ROWS_MAX]}",
+        "            'window_days': days, 'total': len(items), 'older': older, 'items': items[:GLANCE_ROWS_MAX]}",
+        (REL + 'ReleaseTests.test_at_most_ten_rows_and_the_total_is_whole',)),
+    'R2b-release-window-ignored': (
+        PV, "    floor = (now - timedelta(days=days)).astimezone(now.tzinfo)",
+        "    floor = (now - timedelta(days=36500)).astimezone(now.tzinfo)",
+        (REL + 'ReleaseTests.test_releases_outside_the_window_are_counted_not_listed',)),
+    # slice S3 (ruling B2): a target line is never guessed
+    'M1-target-guessed': (
+        PV, "    if problem:\n        return 'unreadable', None",
+        "    if problem and found is None:\n        return 'unreadable', None",
+        (MIL + 'test_a_target_line_that_does_not_read_is_flagged_never_guessed',)),
+    # slice S4: owner to-dos keep their own audience (PLAN-6505 section 9.2, G8-G11, G16, G17, G19; ruling Q5)
+    'G8-todos-by-project-read': (
+        OT, "                    audience = ('t.project=? AND (t.subject=? OR todo_steward(t.subject)=1'",
+        "                    audience = ('t.project=? AND (1 OR t.subject=? OR todo_steward(t.subject)=1'",
+        both4('test_t4_a_program_coordinator_who_is_no_party_sees_no_todo_and_no_count')),
+    'G9-subject-by-account-alone': (
+        OT, "                    own = principal.user_id if principal.via == 'session' else ''",
+        "                    own = principal.user_id",
+        both4('test_t5_the_subjects_own_agent_sees_none')),
+    'G10-steward-anywhere': (
+        OT, "WHERE project=? AND steward=?'\n"
+            "                                         ' ORDER BY subject', (project, own))",
+        "WHERE steward=?'\n"
+        "                                         ' ORDER BY subject', (own,))",
+        both4('test_t2_a_steward_session_sees_the_subjects_todos_only_where_granted')),
+    'G11-todos-before-the-recheck': (
+        HS, "                if isinstance(row, dict) and row.get('visible') and isinstance(row.get('glance'), dict):\n"
+            "                    row['glance']['owner_todos'] = self._glance_owner_todos(ctx.principal, row['area'])",
+        "                if isinstance(row, dict) and row.get('area'):\n"
+        "                    row.setdefault('glance', {})['owner_todos'] = self._glance_owner_todos(ctx.principal, "
+        "row['area'])",
+        both4('test_a10_owner_todos_are_attached_only_after_the_last_check')),
+    'G16-subject-loses-own-todos': (
+        OT, "                    args = (project, own, int(coordinated), *party(principal))",
+        "                    args = (project, own if coordinated else '', int(coordinated), *party(principal))",
+        both4('test_t1_the_person_a_todo_is_for_sees_it_under_its_area')),
+    'G17-raiser-dropped': (
+        OT, "                                ' OR (? AND t.raiser_kind=? AND t.raiser_id=?))')",
+        "                                ' OR (0 AND ? AND t.raiser_kind=? AND t.raiser_id=?))')",
+        both4('test_t3_the_raiser_alone_sees_a_todo_it_is_no_steward_of')),
+    'G19-todo-refusal-fails-the-page': (
+        HS, "        except HttpError as error:\n            if error.status == 401:\n                raise\n"
+            "            return program_view.glance_owner_todos(None, unavailable=error.status == 503)",
+        "        except HttpError as error:\n            if error.status != 503:\n                raise\n"
+        "            return program_view.glance_owner_todos(None, unavailable=error.status == 503)",
+        both4('test_t6_a_refused_or_failed_todo_read_leaves_the_block_empty_and_the_page_whole')),
+    # cost (C1, C4): a second endpoint call, a ledger read per to-do
+    'K1-second-endpoint-call': (
+        HS, "        reply = self._endpoint('program', project_id, self.actor_namespace + '/read', args)",
+        "        self._endpoint('program', project_id, self.actor_namespace + '/read', args)\n"
+        "        reply = self._endpoint('program', project_id, self.actor_namespace + '/read', args)",
+        ('test_program_glance_cost.EndpointCallCountTests.test_c1_one_program_call_a_page_for_two_areas',)),
+    'K5-ledger-read-per-todo': (
+        HS, "        return program_view.glance_owner_todos(page)",
+        "        for _ in page.get('items') or []:\n"
+        "            owner_todos.OwnerTodos(self.service).list_todos(\n"
+        "                principal, project_id, {'status': 'open', 'limit': str(program_view.TODO_READ_LIMIT)})\n"
+        "        return program_view.glance_owner_todos(page)",
+        both4('test_c4_one_ledger_read_per_readable_area_and_none_without_a_ledger')),
     # cost (C3): a trace snapshot in the glance view
     'K2-trace-snapshot-in-glance': (
         EP, "        if view=='glance':\n            # kittrial-5bb.650.5: the glance block, built inside",
