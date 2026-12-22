@@ -123,6 +123,11 @@ INTENT_KINDS = ('item-intent', 'item-intent-attempt', 'item-intent-cancel')
 RECORD_FIELDS = {'kind', 'id', 'revision', 'sha256', 'decision_id', 'evidence'}
 RECORD_KINDS = ('requirement', 'proposal', 'decision')
 EVIDENCE = re.compile(r'orchestra:room/(r-[0-9a-f]{12})#([0-9]{1,12})\Z')
+#: An item made from a guest interview points at the summary the guest confirmed (design 1.8 [S8]),
+#: and the record it becomes opens with the fixed ``Source:`` line (kittrial-5bb.673).
+INTERVIEW_EVIDENCE = re.compile(r'orchestra:interview/(iv-[0-9a-f]{12})#([1-9][0-9]{0,11})\Z')
+GUEST_INTERVIEW_SOURCE = re.compile(
+    r'Source: guest interview \((orchestra:interview/iv-[0-9a-f]{12}#[1-9][0-9]{0,11})\)\Z')
 TITLE_LIMIT = 200
 
 
@@ -292,14 +297,37 @@ def check_item_kind(value):
     return value
 
 
-def check_evidence(value):
-    if not isinstance(value, str) or not EVIDENCE.fullmatch(value):
-        raise Refusal(422, 'invalid', 'Invalid room evidence pointer')
+def check_evidence(value, pattern=EVIDENCE):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise Refusal(422, 'invalid', 'Invalid room evidence pointer' if pattern is EVIDENCE
+                      else 'Invalid interview evidence pointer')
     return value
 
 
-def check_record(record):
-    """The pointer an accepted item stores: an existing record's identity, never a new shape."""
+def interview_evidence(interview_id, summary_sequence):
+    """The pointer of every item made from one confirmed interview summary."""
+    if type(summary_sequence) is not int or summary_sequence < 1:
+        raise Refusal(422, 'invalid', 'Invalid interview summary sequence')
+    return check_evidence('orchestra:interview/%s#%d' % (interview_id, summary_sequence),
+                          INTERVIEW_EVIDENCE)
+
+
+def guest_interview_source_line(evidence):
+    """The fixed first line of a record made from a guest interview (design 1.8)."""
+    return 'Source: guest interview (%s)' % check_evidence(evidence, INTERVIEW_EVIDENCE)
+
+
+def parse_guest_interview_source(text):
+    """The interview pointer when ``text`` opens with the fixed ``Source:`` line, else None."""
+    if not isinstance(text, str) or not text:
+        return None
+    matched = GUEST_INTERVIEW_SOURCE.fullmatch(text.split('\n', 1)[0].rstrip('\r'))
+    return matched.group(1) if matched else None
+
+
+def check_record(record, evidence=EVIDENCE):
+    """The pointer an accepted item stores: an existing record's identity, never a new shape.
+    ``evidence`` is the pointer form: a room item's, or an interview item's (kittrial-5bb.673)."""
     if record is None:
         return None
     if not isinstance(record, dict) or set(record) != RECORD_FIELDS:
@@ -315,7 +343,7 @@ def check_record(record):
     if record['sha256'] is not None and (not isinstance(record['sha256'], str)
                                           or not re.fullmatch(r'[0-9a-f]{64}', record['sha256'])):
         raise Refusal(422, 'invalid', 'Invalid accepted record pointer')
-    check_evidence(record['evidence'])
+    check_evidence(record['evidence'], evidence)
     return dict(record)
 
 
