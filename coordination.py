@@ -484,6 +484,31 @@ def repair_merge_slot(run,slot):
     return fixed,wanted
 
 
+def merge_task_row(rows, task):
+    """The ONE native row merge-acquire is judged on (kittrial-jszp), from the export.
+
+    bd resolves any unique substring of an id (see create-child above), so a task that
+    is missing from the export, duplicated in it or malformed is refused here, before
+    the slot is read or reserved, instead of falling through to a bd read that would
+    resolve the substring to another task and skip that task's approval and hold
+    checks. CoordinatorRuleRefusal, the type the other pre-slot merge-acquire refusals
+    raise: this is a rule about which task the request names, not a hold.
+    """
+    from briefing import task_row
+    from review_workflow import CoordinatorRuleRefusal
+    try:
+        return task_row(rows,task)
+    except ValueError as error:
+        if 'is malformed' in str(error):
+            # kittrial-5bb.297 review item 4c: a chain this row carries cannot be read.
+            raise CoordinatorRuleRefusal('merge-acquire refused for %s: %s. The merge slot is '
+                                         'not taken until an operator repairs the row.'
+                                         %(task,str(error)[:200])) from error
+        raise CoordinatorRuleRefusal('merge-acquire refused for %s: %s. The task id must be exact: it must '
+                                     'name exactly one native task row, so the merge slot is not taken.'
+                                     %(task,str(error)[:200])) from error
+
+
 def require_unheld_merge_task(issue, task, operators=None, project=None):
     """Shared native hold refusal for acquisition, including web receipt replay.
 
@@ -621,16 +646,13 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
         if independent_approval:
             # Part (b): the slot may only be taken for a contribution another party
             # approved. The task's review chain is read from the same export every
-            # reader uses; an unknown task falls through to the native refusal below.
+            # reader uses; a task without exactly one exact row is refused (kittrial-jszp).
             from lifecycle import read_event_rows
-            from briefing import task_row
             from review_workflow import require_independent_approval
             rows=read_event_rows(run)
-            try: issue=task_row(rows,p['task'])
-            except ValueError: issue=None
-            if issue is not None:
-                require_independent_approval(issue,'merge-acquire',p['task'],
-                                             operators=operators,owners=owners,journal=project)
+            issue=merge_task_row(rows,p['task'])
+            require_independent_approval(issue,'merge-acquire',p['task'],
+                                         operators=operators,owners=owners,journal=project)
     if op=='merge-acquire':
         # A contribution held from integration is not integration-ready (kittrial-5bb.10
         # item 4): taking the merge slot for it is refused here, BEFORE the slot is read
@@ -640,20 +662,11 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
         # (attest/hold/release-hold), never whether a stored hold is honoured. With nothing
         # stored the export yields no hold and the operation behaves exactly as on main.
         from lifecycle import read_event_rows
-        from briefing import task_row
-        from review_workflow import project as review_project, integration_hold_sentence, CoordinatorRuleRefusal
         rows=read_event_rows(run)
-        try: issue=task_row(rows,p['task'])
-        except ValueError as error:
-            # kittrial-5bb.297 review item 4c: a malformed row used to give issue=None
-            # and the hold gate passed - a chain this row carries cannot be read, so
-            # the acquisition is refused until an operator repairs the row. A row
-            # that is merely missing or duplicated keeps its later handling.
-            if 'is malformed' in str(error):
-                raise CoordinatorRuleRefusal('merge-acquire refused for %s: %s. The merge slot is '
-                                             'not taken until an operator repairs the row.'
-                                             %(p['task'],str(error)[:200])) from error
-            issue=None
+        # kittrial-5bb.297 review item 4c refused a malformed row here. kittrial-jszp: a
+        # missing or duplicated row is refused too; it used to give issue=None, and the bd
+        # read below resolves a substring of an id, so no hold was checked.
+        issue=merge_task_row(rows,p['task'])
         require_unheld_merge_task(issue, p['task'], operators, project)
     context_path=project/'.merge-context.json'
     if op=='merge-create':
@@ -692,6 +705,13 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
     task_rows=record_json.loads_array_rows(task_raw)
     if task_rows and task_rows[0].get('malformed'):
         raise ValueError('Task %s is malformed: %s' % (p['task'], task_rows[0].get('error') or 'cannot parse row'))
+    if len(task_rows)!=1 or not isinstance(task_rows[0],dict) or task_rows[0].get('id')!=p['task']:
+        # kittrial-jszp: bd resolves a substring of an id, so the row bd shows must BE
+        # the task the checks above judged. Refused before the context or slot is written.
+        from review_workflow import CoordinatorRuleRefusal
+        raise CoordinatorRuleRefusal('merge-acquire refused for %s: the native read of the task did not '
+                                     'return exactly that id. The task id must be exact, so the merge '
+                                     'slot is not taken.'%p['task'])
     atomic(context_path,desired)
     result=json.loads(run(['merge-slot','acquire','--holder',actor,'--json']))
     result['context']=desired if result.get('acquired') else None
