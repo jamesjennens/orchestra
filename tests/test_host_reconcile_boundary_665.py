@@ -1,6 +1,7 @@
 """Host reads display existing status and never mutate the service wake ledger."""
 import copy
 import json
+import unittest
 from datetime import datetime, timedelta, timezone
 import endpoint
 import http_auth
@@ -79,3 +80,20 @@ class HostReconciliationBoundary(EndpointOwedActionTests):
             self.assertEqual(0, result['returncode'], result)
             self.assertIn('no-live-carrier', result['stdout'])
             self.assertEqual(before, state_path.read_bytes())
+
+
+class EndpointAvailabilityContracts(unittest.TestCase):
+    def test_host_boundary_loads_and_skips_when_endpoint_unavailable(self):
+        import subprocess
+        import sys
+        code = '''
+import sys, unittest
+sys.modules['endpoint'] = None
+suite = unittest.defaultTestLoader.loadTestsFromName(
+    'test_host_reconcile_boundary_665.HostReconciliationBoundary')
+result = unittest.TextTestRunner().run(suite)
+if not result.wasSuccessful() or result.testsRun == 0 or len(result.skipped) != result.testsRun:
+    sys.exit(1)
+'''
+        run = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
