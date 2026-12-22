@@ -2083,8 +2083,16 @@ def contributor_command_help(command):
     listed_usage, description = next(item for item in CONTRIBUTOR_COMMANDS
                                      if item[0].split()[0] == command)
     usage = _COMMAND_HELP_USAGE.get(command, listed_usage)
-    return ('usage: %s\n\n%s\n\noptions:\n  -h, --help  show this help message and exit\n'
-            % (usage, description))
+    return ('usage: %s\n\n%s\n%s\noptions:\n  -h, --help  show this help message and exit\n'
+            % (usage, description, _COMMAND_HELP_MORE.get(command, '')))
+
+
+# Further forms a command's help names after its description (kittrial-5bb.750 r3, OR-14).
+_COMMAND_HELP_MORE = {
+    'review': ('\nreview carry TASK --bundle ABSOLUTE-PATH --base COMMIT --summary TEXT [--lane LANE]\n'
+               '             [--head COMMIT] [--repository URL] [--supersede-approved]\n'
+               '  record a delivered Git bundle as a contribution (docs REVIEWS, structured contribution delivery)\n'),
+}
 
 
 # -- task files over SSH (kittrial-5bb.384, docs/TASK_FILES_DESIGN.md 3b option B) ------------------------
@@ -2363,6 +2371,7 @@ BUNDLE_BLOCK_BYTES = 1024 * 1024
 BUNDLE_GIT_TIMEOUT = 60
 BUNDLE_SIGNATURE = re.compile(rb'# v[23] git bundle')
 CARRY_COMMIT = re.compile(r'(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})')
+CARRY_REFS_SHOWN = 10
 
 
 # Copy of record_json.nesting, check and loads (kittrial-5bb.108); client.py ships standalone.
@@ -2473,6 +2482,39 @@ def observe_bundle_private(path, git=None):
         os.close(fd)
 
 
+class CarrySignal(BaseException):
+    """SIGTERM or SIGHUP during the bundle observation (kittrial-5bb.750 r3, OR-6).
+
+    A BaseException, so the private directory's ``with`` and subprocess.run's kill-on-exception
+    both run, as they do for KeyboardInterrupt."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _observe_with_signals(path):
+    """observe_bundle_private, with SIGTERM and SIGHUP raised as CarrySignal while it runs.
+
+    Only a signal left at its default action is mapped: one the caller ignores (nohup) stays ignored.
+    Each handler is restored afterwards."""
+    import signal
+    import threading
+    installed = {}
+    def interrupt(signum, frame):
+        raise CarrySignal(signum)
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ('SIGTERM', 'SIGHUP'):
+                signum = getattr(signal, name, None)
+                if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
+                    installed[signum] = signal.signal(signum, interrupt)
+        return observe_bundle_private(path)
+    finally:
+        for signum, previous in installed.items():
+            signal.signal(signum, previous)
+
+
 def _carry_commit(value):
     if not CARRY_COMMIT.fullmatch(value):
         raise argparse.ArgumentTypeError('expected a full 40- or 64-character hexadecimal commit')
@@ -2486,15 +2528,23 @@ def _carry_head(observation, explicit):
     candidates = {head['commit'] for head in heads
                   if head['ref'] == 'HEAD' or head['ref'].startswith('refs/heads/')}
     if not candidates:
-        refs = ', '.join(head['ref'] for head in heads) or '(none)'
+        refs = _carry_listed([head['ref'] for head in heads]) or '(none)'
         raise ValueError('Bundle advertises no branch head or HEAD. Advertised refs: ' + refs)
     if explicit is not None:
         if explicit not in candidates:
             raise ValueError('The requested head %s is not an advertised branch head or HEAD' % explicit)
         return explicit
     if len(candidates) != 1:
-        raise ValueError('Supply --head to choose among ' + ', '.join(sorted(candidates)))
+        raise ValueError('Supply --head to choose among ' + _carry_listed(sorted(candidates)))
     return next(iter(candidates))
+
+
+def _carry_listed(names):
+    """The first CARRY_REFS_SHOWN names and the count: a crafted bundle may advertise any number of refs."""
+    text = ', '.join(name[:200] for name in names[:CARRY_REFS_SHOWN])
+    if len(names) > CARRY_REFS_SHOWN:
+        text += ' and %d more (%d in all)' % (len(names) - CARRY_REFS_SHOWN, len(names))
+    return text
 
 
 def _carry_record(options, observation, head, state):
@@ -2547,14 +2597,10 @@ def _carry_post(config, wire, task):
                 receipt = None
             if not isinstance(receipt, dict) or not isinstance(receipt.get('comment_id'), str) or not receipt['comment_id']:
                 raise UncertainResponse('Review write returned no comment id. Inspect review %s.' % task)
-            return receipt['comment_id']
+            return receipt
         except UncertainResponse:
             if attempt:
                 raise
-        except ValueError as exc:
-            if getattr(exc, 'code', None) == 'stale-previous':
-                raise ValueError('%s\n%s' % (exc, advice)) from exc
-            raise
 
 
 def review_carry(args, cli):
@@ -2570,9 +2616,13 @@ def review_carry(args, cli):
     options = parser.parse_args(args)
     if not cli.config or not cli.project:
         parser.error('--config and --project are required')
+    if not isinstance(cli.actor, str) or not ACTOR.fullmatch(cli.actor):
+        # The rule _wire applies, checked before a copy of up to BUNDLE_MAX_BYTES is made (OR-13).
+        print('Supply a short contributor/session actor', file=sys.stderr)
+        return 1
     try:
         config = json.loads(Path(cli.config).read_text())
-        observation = observe_bundle_private(options.bundle)
+        observation = _observe_with_signals(options.bundle)
         head = _carry_head(observation, options.head)
         read = request(config, cli.project, cli.actor, [options.task], 'review')
         if not isinstance(read, dict) or type(read.get('returncode')) is not int:
@@ -2581,11 +2631,19 @@ def review_carry(args, cli):
             raise ValueError(read['stderr'] or 'Review read failed')
         payload = _carry_record(options, observation, head, guarded_json_loads(read['stdout']))
         wire = _wire(cli.project, cli.actor, [options.task], 'review', None, review_payload=payload)
-        comment_id = _carry_post(config, wire, options.task)
+        receipt = _carry_post(config, wire, options.task)
+    except CarrySignal as exc:
+        print('review carry stopped by signal %d; its private bundle copy was removed' % exc.signum, file=sys.stderr)
+        return 128 + exc.signum
     except (ValueError, RuntimeError, OSError) as exc:
         print(server_text(str(exc)), file=sys.stderr)
         return 1
-    output = '%s %s\n' % (server_text(comment_id), head)
+    # The receipt's warnings, such as open review items, on stderr; stdout stays `id head` (QB).
+    warnings = receipt.get('warnings')
+    for warning in warnings if isinstance(warnings, list) else ():
+        if isinstance(warning, str):
+            print(server_text('warning: ' + warning), file=sys.stderr)
+    output = '%s %s\n' % (server_text(receipt['comment_id']), head)
     if cli.out:
         Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
     else:
