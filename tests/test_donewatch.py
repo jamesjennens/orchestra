@@ -12,6 +12,8 @@ Watcher's ``runner`` argument, which the CLI never sets. No real sudo and no lan
 import ast
 import builtins
 import contextlib
+import copy
+import errno
 import functools
 import inspect
 import io
@@ -237,11 +239,46 @@ class PrivilegeTests(unittest.TestCase):
         watcher = rig.watcher()
         watcher.add('lane1', rig.folder('lane1', 'a'), 'DONE-a')
         [first] = watcher.plan_calls(watcher.watches())
-        extra = donewatch.Call('lane2', [SUDO, '-n', '-u', 'lane2'] + first.argv[4:], first.roots, True)
-        with mock.patch.object(watcher, 'plan_calls', return_value=[first, extra]):
+        with mock.patch.object(watcher, 'plan_calls', return_value=[first, self.call_for('lane2', first)]):
             watcher.run_pass()
         self.assertEqual(['call lane1'], rig.sudo_calls())
         self.assertIn(' ABORTED calls-guard ', last_pass(rig.lines))
+
+    @staticmethod
+    def call_for(user, call):
+        other = copy.copy(call)
+        other.user, other.argv = user, [SUDO, '-n', '-u', user] + call.argv[4:]
+        return other
+
+    def test_t1c_the_calls_guard_refuses_an_unwatched_user_below_the_total(self):
+        rig = Rig(self, users=['lane1', 'lane2', 'lane3'])
+        watcher = rig.watcher()
+        for user in ('lane1', 'lane2'):
+            watcher.add(user, rig.folder(user, 'a'), 'DONE-a')
+        first = watcher.plan_calls(watcher.watches())[0]
+        with mock.patch.object(watcher, 'plan_calls', return_value=[first, self.call_for('lane3', first)]):
+            watcher.run_pass()
+        self.assertEqual(['call lane1'], rig.sudo_calls())
+        self.assertRegex(last_pass(rig.lines), r' ABORTED calls-guard .* user=lane3$')
+        self.assertEqual(2, len(watcher.watches()))
+
+    def test_t1c_a_watch_of_the_own_user_makes_no_room_in_the_calls_guard(self):
+        for foreign in (False, True):
+            with self.subTest(foreign=foreign):
+                rig = Rig(self, users=['lane1', 'lane2', 'lane3'])
+                watcher = rig.watcher(own_user='lane2')
+                for user in ('lane1', 'lane2'):
+                    watcher.add(user, rig.folder(user, 'a'), 'DONE-a')
+                first = watcher.plan_calls(watcher.watches())[0]
+                for user in ('lane2', 'lane3'):
+                    del rig.lines[:]
+                    rig.calls.unlink(missing_ok=True)
+                    with mock.patch.object(watcher, 'plan_calls', return_value=[first, self.call_for(user, first)]), \
+                            of_another_user(*([rig.roots['lane2']] if foreign else [])):
+                        watcher.run_pass()
+                    self.assertEqual(['call lane1'], rig.sudo_calls(), user)
+                    self.assertRegex(last_pass(rig.lines), r' ABORTED calls-guard .* user=%s$' % user)
+                self.assertEqual(2, len(watcher.watches()))
 
     def test_the_call_is_an_argument_list_with_sudo_n_u_and_stat_without_follow(self):
         rig = Rig(self)
@@ -256,18 +293,17 @@ class PrivilegeTests(unittest.TestCase):
         self.assertNotIn('--dereference', call.argv)
         self.assertEqual(rig.roots['lane1'], call.argv[8])
         self.assertIn(os.path.join(folder, 'DONE-a'), call.argv)
-        self.assertTrue(call.privileged)
 
-    def test_the_programs_own_user_is_statted_without_sudo(self):
+    def test_the_programs_own_user_is_looked_at_without_any_call(self):
         rig = Rig(self)
         watcher = rig.watcher(own_user='lane1')
         folder = rig.folder('lane1', 'a', 'out')
         watcher.add('lane1', folder, 'DONE-a')
         rig.touch(os.path.join(folder, 'DONE-a'))
         watcher.run_pass()
-        self.assertEqual([], rig.sudo_calls())
-        line = last_pass(rig.lines)
-        self.assertEqual(('1', '0', '1'), (field(line, 'calls'), field(line, 'sudo'), field(line, 'fired')))
+        self.assertEqual([], rig.ran)
+        self.assertEqual(('1', '0', '0', '0', '1', '0'), tuple(
+            field(last_pass(rig.lines), n) for n in ('users', 'calls', 'launched', 'sudo', 'fired', 'errors')))
 
 
 @NEEDS_POSIX
@@ -935,7 +971,7 @@ class EvidenceTests(unittest.TestCase):
         self.rig.write_config({'users': {'lane1': [self.root, other]}})
         watcher = self.rig.watcher()
         watcher.add('lane1', self.folder, 'DONE-k1')
-        wid = watcher.add('lane1', other + '/k2/out', 'DONE-k2')
+        wid = accepted(self, lambda: watcher.add('lane1', other + '/k2/out', 'DONE-k2'))
         self.rig.touch(self.marker)
         return watcher, other, wid
 
@@ -1047,7 +1083,7 @@ class RunnerTests(unittest.TestCase):
         rig.sudo.unlink()
         watcher.run_pass()
         line = last_pass(rig.lines)
-        self.assertEqual(('2', '1', '0', '1'), tuple(field(line, n) for n in ('calls', 'launched', 'sudo', 'errors')))
+        self.assertEqual(('1', '0', '0', '1'), tuple(field(line, n) for n in ('calls', 'launched', 'sudo', 'errors')))
 
 
 def accepted(test, action):
@@ -1058,21 +1094,48 @@ def accepted(test, action):
         test.fail('refused: %s' % error)
 
 
-def of_another_user(*paths):
-    """``os.lstat`` as if another account owned these paths: a test cannot chown."""
-    real, paths = os.lstat, {str(path) for path in paths}
+def inode(info):
+    return info.st_dev, info.st_ino
 
-    def lstat(path, **more):
-        info = real(path, **more)
-        if str(path) not in paths:
+
+def of_another_user(*paths):
+    """``os.lstat`` and ``os.fstat`` as if another account owned these paths: a test cannot chown."""
+    owned = {inode(os.lstat(path)) for path in paths}
+
+    def as_foreign(real):
+        def look(target, **more):
+            info = real(target, **more)
+            if inode(info) not in owned:
+                return info
+            fields, named = info.__reduce__()[1]
+            return os.stat_result(fields[:4] + (info.st_uid + 1,) + fields[5:], named)
+        return look
+    return mock.patch.multiple(os, lstat=as_foreign(os.lstat), fstat=as_foreign(os.fstat))
+
+
+@contextlib.contextmanager
+def recorded_looks():
+    """The inodes this process opens or looks at by name meanwhile."""
+    found, real_open = set(), os.open
+
+    def opened(*args, **more):
+        fd = real_open(*args, **more)
+        found.add(inode(os.fstat(fd)))
+        return fd
+
+    def looked(real):
+        def look(*args, **more):
+            info = real(*args, **more)
+            found.add(inode(info))
             return info
-        return os.stat_result(info[:4] + (info.st_uid + 1,) + info[5:10])
-    return mock.patch.object(os, 'lstat', lstat)
+        return look
+    with mock.patch.multiple(os, open=opened, stat=looked(os.stat), lstat=looked(os.lstat)):
+        yield found
 
 
 @NEEDS_POSIX
 class OwnUserTests(unittest.TestCase):
-    """C-R754-20: stat runs as the PM only below a root the PM owns; another account's tree needs its lane user."""
+    """C-R754-20 and -30: the PM's own lookup stays in a tree the PM is shown to own, at the moment it looks."""
 
     def setUp(self):
         needs_program(self)
@@ -1082,28 +1145,85 @@ class OwnUserTests(unittest.TestCase):
         self.folder = self.rig.folder('lane1', 'a')
         self.rig.touch(os.path.join(self.folder, 'DONE-a'))
 
+    def use_root(self, root):
+        self.rig.write_config({'users': {'lane1': [str(root)]}})
+        self.watcher = self.rig.watcher(own_user='lane1')
+
+    def elsewhere(self):
+        """A tree outside the root, with a marker where a link to it would lead; and all its inodes."""
+        base = self.rig.base / 'elsewhere'
+        for folder in (base, base / 'a', base / 'out'):
+            folder.mkdir(exist_ok=True)
+            self.rig.touch(folder / 'DONE-a')
+        return base, {inode(os.lstat(path)) for path in [base, *base.rglob('*')]}
+
     def check_add_refused(self, folder):
         with self.assertRaisesRegex(donewatch.Refused, 'register the lane user'):
             self.watcher.add('lane1', folder, 'DONE-a')
         self.assertEqual([], self.watcher.watches())
 
+    def check_pass(self, verdicts, errors=0, left=0):
+        """One pass: its verdict lines (without time and id), its errors, the watches left; no process, no leak."""
+        del self.rig.lines[:]
+        before = len(os.listdir('/dev/fd'))
+        self.watcher.run_pass()
+        self.assertEqual(before, len(os.listdir('/dev/fd')), 'descriptors left open')
+        self.assertEqual(verdicts, [' '.join(l.split()[2:6]) for l in self.rig.lines if ' donewatch pass ' not in l])
+        self.assertEqual(('0', str(errors)), tuple(field(last_pass(self.rig.lines), n) for n in ('calls', 'errors')))
+        self.assertEqual(left, len(self.watcher.watches()))
+        self.assertEqual([], self.rig.ran)
+
     def test_an_own_user_watch_on_a_root_of_another_uid_is_refused(self):
         with of_another_user(self.root):
             self.check_add_refused(self.folder)
-            # The same root is no reason to refuse a lane user: sudo makes the lookup as that user.
-            accepted(self, lambda: self.watcher.add('lane2', self.rig.folder('lane2', 'a'), 'DONE-a'))
+
+    def test_a_root_of_another_uid_is_no_reason_to_refuse_a_lane_user(self):
+        # The SAME root for both users: sudo makes lane2's lookup as lane2, whoever owns the root.
+        self.rig.write_config({'users': {'lane1': [self.root], 'lane2': [self.root]}})
+        self.watcher = self.rig.watcher(own_user='lane1')
+        with of_another_user(self.root):
+            self.check_add_refused(self.folder)
+            accepted(self, lambda: self.watcher.add('lane2', self.folder, 'DONE-a'))
+            self.watcher.run_pass()
+        self.assertEqual(['call lane2'], self.rig.sudo_calls())
+        self.assertEqual(('1', '0'), tuple(field(last_pass(self.rig.lines), n) for n in ('fired', 'refused')))
 
     def test_a_real_folder_of_another_uid_is_refused(self):
         if os.lstat('/usr').st_uid == os.getuid():
             self.skipTest('this account owns /usr')
-        self.rig.write_config({'users': {'lane1': ['/usr']}})
-        self.watcher = self.rig.watcher(own_user='lane1')
+        self.use_root('/usr')
         self.check_add_refused('/usr/lib')
 
     def test_an_own_user_watch_on_a_root_that_is_not_there_is_refused(self):
-        self.rig.write_config({'users': {'lane1': [str(self.rig.base / 'gone')]}})
-        self.watcher = self.rig.watcher(own_user='lane1')
+        self.use_root(self.rig.base / 'gone')
         self.check_add_refused(str(self.rig.base / 'gone' / 'a'))
+
+    def test_an_own_user_root_that_is_no_real_folder_is_refused_at_add(self):
+        target, inodes = self.elsewhere()
+        os.symlink(target, self.rig.base / 'link')  # the link itself belongs to this program's user, and so do these
+        (self.rig.base / 'file').touch()
+        for name in ('link', 'file'):
+            with self.subTest(name=name):
+                (self.rig.home / 'donewatch.state.json').unlink(missing_ok=True)
+                self.use_root(self.rig.base / name)
+                with recorded_looks() as looks:
+                    self.check_add_refused(str(self.rig.base / name / 'a'))
+                self.assertEqual(set(), looks & inodes)
+
+    def test_a_stored_own_user_watch_on_a_root_that_is_no_real_folder_is_refused(self):
+        for name, make in (('link', lambda path: os.symlink(target, path)), ('file', lambda path: path.touch())):
+            with self.subTest(name=name):
+                self.setUp()
+                target, inodes = self.elsewhere()
+                root = self.rig.base / name
+                self.use_root(root)
+                (root / 'a').mkdir(parents=True)
+                accepted(self, lambda: self.watcher.add('lane1', str(root / 'a'), 'DONE-a'))
+                shutil.rmtree(root)
+                make(root)
+                with recorded_looks() as looks:
+                    self.check_pass(['REFUSED refused-not-directory lane1 %s/a' % root])
+                self.assertEqual(set(), looks & inodes)
 
     def test_a_stored_own_user_watch_on_a_root_of_another_uid_is_refused_without_a_call(self):
         wid = self.watcher.add('lane1', self.folder, 'DONE-a')
@@ -1116,6 +1236,112 @@ class OwnUserTests(unittest.TestCase):
         line = last_pass(self.rig.lines)
         self.assertEqual(('0', '1', '0'), tuple(field(line, n) for n in ('calls', 'refused', 'errors')))
         self.assertEqual([], self.watcher.watches())
+        self.watcher.add('lane1', self.folder, 'DONE-a')
+        with of_another_user(self.root):  # once more, for its descriptors
+            self.check_pass(['REFUSED refused-root-not-own lane1 %s' % self.folder])
+
+    def test_a_stored_own_user_watch_on_a_root_that_cannot_be_seen_is_refused(self):
+        real = os.open
+
+        def denied(path, *args, **more):
+            if str(path) == self.root:
+                raise PermissionError(errno.EACCES, 'Permission denied')
+            return real(path, *args, **more)
+        for name in ('denied', 'gone'):
+            with self.subTest(name=name):
+                self.setUp()
+                self.watcher.add('lane1', self.folder, 'DONE-a')
+                if name == 'gone':
+                    os.rename(self.root, self.root + '.moved')
+                with mock.patch.object(os, 'open', denied if name == 'denied' else real):
+                    self.check_pass(['REFUSED refused-root-not-own lane1 %s' % self.folder])
+
+    def test_a_link_on_the_way_is_refused_and_what_it_leads_to_is_never_looked_at(self):
+        for segments in (['link'], ['link', 'out'], ['b', 'link'], ['b', 'link', 'out']):
+            with self.subTest(segments=segments):
+                self.setUp()
+                target, inodes = self.elsewhere()
+                link = Path(self.root, *segments[:segments.index('link') + 1])
+                link.parent.mkdir(exist_ok=True)
+                os.symlink(target, link)
+                folder = str(Path(self.root, *segments))
+                self.watcher.add('lane1', folder, 'DONE-a')
+                with recorded_looks() as looks:
+                    self.check_pass(['REFUSED refused-not-directory lane1 %s' % folder])
+                self.assertEqual(set(), looks & inodes)
+
+    def test_a_folder_swapped_for_a_link_during_the_look_leads_nowhere(self):
+        real = os.open
+        for swapped in ('b', 'out'):
+            with self.subTest(swapped=swapped):
+                self.setUp()
+                target, inodes = self.elsewhere()
+                folder = Path(self.rig.folder('lane1', 'b', 'out'))
+                victim = folder if swapped == 'out' else folder.parent
+                self.watcher.add('lane1', str(folder), 'DONE-a')
+                done = []
+
+                def swap(path, *args, **more):
+                    fd = real(path, *args, **more)
+                    if os.path.basename(str(path)) == swapped and not done:
+                        done.append(path)
+                        os.rename(victim, self.rig.base / ('moved-' + swapped))
+                        os.symlink(target, victim)
+                    return fd
+                with mock.patch.object(os, 'open', swap), recorded_looks() as looks:
+                    self.watcher.run_pass()
+                self.assertEqual(1, len(done))
+                self.assertEqual([], [l for l in self.rig.lines if ' FIRED ' in l])
+                self.assertEqual(set(), looks & inodes)
+
+    def test_the_own_users_markers_are_judged_as_a_lanes_are(self):
+        makes = {'missing': lambda path: None, 'file': lambda path: Path(path).touch(), 'folder': os.mkdir,
+                 'fifo': os.mkfifo, 'link': lambda path: os.symlink(os.path.join(self.folder, 'DONE-a'), path)}
+        for name, make in makes.items():
+            with self.subTest(name=name):
+                self.setUp()
+                folder = self.rig.folder('lane1', 'b', 'c', 'd')
+                marker = os.path.join(folder, 'BLOCKED-b')
+                make(marker)
+                self.watcher.add('lane1', folder, 'DONE-b', ['BLOCKED-b'])
+                self.check_pass({'missing': [], 'file': ['FIRED blocked lane1 %s' % marker]}.get(
+                    name, ['REFUSED refused-not-regular lane1 %s' % folder]), left=1 if name == 'missing' else 0)
+
+    def test_the_own_users_mtime_is_in_the_line(self):
+        os.utime(os.path.join(self.folder, 'DONE-a'), (1_700_000_000, 1_700_000_000))
+        self.watcher.add('lane1', self.folder, 'DONE-a')
+        self.check_pass(['FIRED done lane1 %s/DONE-a' % self.folder])
+        self.assertTrue(self.rig.lines[0].endswith(' mtime=1700000000'), self.rig.lines[0])
+
+    def test_a_folder_that_is_not_there_yet_is_no_evidence_until_the_ttl(self):
+        folder = os.path.join(self.root, 'later', 'out')
+        self.watcher.add('lane1', folder, 'DONE-a', ttl_hours=1)
+        self.check_pass([], left=1)
+        self.rig.now[0] += HOUR
+        self.check_pass(['STALE lane1 %s' % folder + ' ' + self.watcher.watches()[0]['id']])
+
+    def test_an_own_lookup_that_fails_is_no_evidence(self):
+        self.watcher.add('lane1', self.folder, 'DONE-a')
+        for name, last in (('open', 'a'), ('stat', 'DONE-a')):
+            for number, errors in ((errno.EACCES, 0), (errno.EIO, 1), (errno.EMFILE, 1)):
+                with self.subTest(name=name, number=errno.errorcode[number]):
+                    real = getattr(os, name)
+
+                    def failing(path, *args, **more):
+                        if os.path.basename(str(path)) == last:
+                            raise OSError(number, os.strerror(number))
+                        return real(path, *args, **more)
+                    with mock.patch.object(os, name, failing):
+                        self.check_pass([], errors=errors, left=1)
+        self.check_pass(['FIRED done lane1 %s/DONE-a' % self.folder])
+
+    def test_an_mtime_before_1970_voids_only_its_own_watch(self):
+        other = self.rig.folder('lane1', 'b')
+        self.rig.touch(os.path.join(other, 'DONE-b'))
+        os.utime(os.path.join(self.folder, 'DONE-a'), (-5, -5))
+        self.watcher.add('lane1', self.folder, 'DONE-a')
+        self.watcher.add('lane1', other, 'DONE-b')
+        self.check_pass(['FIRED done lane1 %s/DONE-b' % other], errors=1, left=1)
 
 
 @NEEDS_POSIX
@@ -1140,9 +1366,9 @@ class TrustTests(unittest.TestCase):
         for user in ('lane1', 'lane2'):
             watcher.add(user, rig.folder(user, 'a'), 'DONE-a')
         with mock.patch.dict(watcher.config, stat='/usr/bin/env', sudo='/usr/bin/env'):
-            first, second = watcher.plan_calls(watcher.watches())
-        self.assertEqual([SUDO, '-n', '-u', 'lane1', '--', STAT], first.argv[:6])
-        self.assertEqual(STAT, second.argv[0])
+            calls = watcher.plan_calls(watcher.watches())
+        # The own user (lane2) has no call at all: its lookup starts no program.
+        self.assertEqual([[SUDO, '-n', '-u', 'lane1', '--', STAT]], [call.argv[:6] for call in calls])
 
     def test_the_cli_never_sets_the_runner(self):
         self.assertIn('runner', inspect.signature(donewatch.Watcher.__init__).parameters)
@@ -1216,6 +1442,23 @@ class TrustTests(unittest.TestCase):
         watcher.run_pass()
         self.assertEqual({'deep', 'donewatch.json'}, set(os.listdir(other)))
         self.assertTrue((rig.home / 'donewatch.state.json').exists())
+
+    def test_a_config_path_the_system_cannot_follow_is_refused(self):
+        rig = Rig(self)
+        for step in ('missing', 'missing/deeper', 'donewatch.json'):
+            with self.subTest(step=step):
+                back = '/'.join(['..'] * len(step.split('/')))
+                rig.config_path = '%s/%s/%s/donewatch.json' % (rig.home, step, back)  # its text leads to the config
+                code, shown = rig.main('list')
+                self.assertEqual((2, 1), (code, len(shown.splitlines())), shown)
+                self.assertIn('refused to start', shown)
+                self.assertEqual(['donewatch.json'], os.listdir(rig.home))
+        os.mkdir(rig.home / 'there')
+        rig.config_path = '%s/there/../donewatch.json' % rig.home
+        self.assertEqual((0, ''), rig.main('list'))
+        os.symlink('loop', rig.home / 'loop')
+        rig.config_path = rig.home / 'loop' / 'donewatch.json'
+        self.assertEqual(2, rig.main('list')[0])
 
     def test_the_checked_folder_must_be_a_real_folder(self):
         rig = Rig(self)
