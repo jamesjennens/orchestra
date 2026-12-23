@@ -31,6 +31,16 @@ POLL_FLOOR = 30
 #: A lane that was typed to this recently is not typed to again (the outcome is ``coalesced``).
 COALESCE_SECONDS = 5 * 60
 RESTART_WAIT = 60
+#: The only tmux targets accepted (kittrial-5bb.755): ``=SESSION:``, ``=SESSION:W.P`` (window and pane by number)
+#: or a ``%N`` pane id. A bare name is matched by PREFIX (``-t a`` reaches ``a2`` when ``a`` is gone), so it is refused.
+EXACT_TARGET = re.compile(r'%[0-9]+|=[^:.\x00-\x1f]+:(?:[0-9]+\.[0-9]+)?')
+TARGET_RULE = ('the target must be exact: =SESSION: or =SESSION:W.P or a %N pane id '
+               '(a bare name matches another session by prefix)')
+PANE_ID = re.compile(r'%[0-9]+')
+
+
+def exact_target(target):
+    return isinstance(target, str) and EXACT_TARGET.fullmatch(target) is not None
 
 
 class Refused(Exception):
@@ -73,6 +83,9 @@ class TmuxTerminal(Terminal):
     BLOCKED_FORMAT = '#{||:#{pane_in_mode},#{pane_dead}}'
 
     def __init__(self, target, tmux='tmux'):
+        if not exact_target(target):
+            # The sentence never repeats the target: it is the operator's text, not ours.
+            raise ValueError(TARGET_RULE)
         self.target, self.tmux = target, tmux
 
     def _run(self, *args):
@@ -81,8 +94,10 @@ class TmuxTerminal(Terminal):
         return done.returncode, done.stdout.decode('utf-8', 'replace')
 
     def exists(self):
+        # tmux 3.2a answers an exact target that is gone with rc 0 and no output: only a printed pane id counts.
         try:
-            return self._run('display-message', '-p', '-t', self.target, '#{pane_id}')[0] == 0
+            code, out = self._run('display-message', '-p', '-t', self.target, '#{pane_id}')
+            return code == 0 and PANE_ID.fullmatch(out.strip()) is not None
         except (OSError, subprocess.SubprocessError):
             return False
 
@@ -160,6 +175,8 @@ def load_config(path):
         if not isinstance(setting, dict) or not isinstance(setting.get('target'), str) \
                 or not isinstance(setting.get('harness'), str) or not isinstance(setting.get('prompt'), str):
             raise Refused('lane %s needs target, harness and prompt' % lane)
+        if not exact_target(setting['target']):
+            raise Refused('lane %s: %s' % (lane, TARGET_RULE))
         if not setting['prompt'].strip():
             raise Refused('lane %s needs a prompt pattern that is not empty' % lane)
         re.compile(setting['prompt'])

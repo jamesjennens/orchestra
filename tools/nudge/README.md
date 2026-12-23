@@ -28,6 +28,22 @@ requests (`GET /v1/me/nudges`), and for each request for a lane in its config it
 The text typed is always from `nudge_messages.py` of this kit, never from the server. It never reads a
 task, a comment or the board: it calls those four routes and no others.
 
+## The target must be exact
+
+tmux matches a bare session name by **prefix**: with only `orc-x2` running, `-t orc-x` reaches `orc-x2`, so a
+nudge for one lane could be typed into another. Each lane's `target` must therefore name one pane exactly, in one
+of three forms:
+
+- `=SESSION:` (the session's active pane; the `=` asks tmux for the exact name, the `:` names its window, which
+  `capture-pane` needs);
+- `=SESSION:W.P` (window and pane by number; a window name is matched by prefix too, so only numbers);
+- `%N` (a pane id, as `tmux display-message -p '#{pane_id}'` prints it).
+
+Anything else (`orc-x`, `=orc-x` without the colon, `orc-x:0`) is **refused at start** with a sentence that names
+the three forms; the program never rewrites a target. The supervisor also counts a terminal as present only when
+tmux prints a pane id for it: tmux answers an exact target that is gone with no error and no output.
+(kittrial-5bb.755)
+
 ## The config holds the credential
 
 `nudge.json` (see `nudge.json.example`) holds the `nudges` credential's token. The program **refuses to
@@ -40,6 +56,6 @@ Get the credential from the account that owns the lane: make an agent for that a
 
 ## Limits of this reference
 
-It is tested with a fake terminal; the tmux adapter is a thin one (`display-message`, `capture-pane`,
-`if-shell` with `send-keys`, `respawn-pane`). Check your harness's prompt pattern by hand before you trust it, as the wake
+It is tested with a fake terminal and on a private tmux server; the tmux adapter is a thin one (`display-message`, `capture-pane`,
+`if-shell` with `send-keys`, `respawn-pane`), always with the exact target from the config. Check your harness's prompt pattern by hand before you trust it, as the wake
 README says of its own command. One instance per lane set: it keeps no lock file.
