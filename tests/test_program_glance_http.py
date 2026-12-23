@@ -1871,3 +1871,110 @@ class GlanceWorkingSetTests(unittest.TestCase):
         self.assertEqual(list(self.AREAS), [row['area'] for row in rows], 'control: six areas on the page')
         self.assertTrue(all(row.get('visible') for row in rows), ('control: every area is read', rows))
         self.assertEqual([0, 1, 1, 1, 1, 1], alive, 'earlier areas\' exports alive at each area\'s export')
+
+
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class GlanceReleaseTests(unittest.TestCase):
+    """r7-01 (rc-6505A-r6, Codex C-R6-01; PLAN-6505 sections 4.2 and 7.3): the glance view releases each area's
+    export as soon as that area's block is built, and on every other way it leaves an area, so no two areas' exports
+    are ever alive at once and none is alive while the answer is built. The web service's program read in glance,
+    over a page of seven linked areas, read in this order (the glance page is in name order when the program has no
+    expected-areas entry): a1, b-refused (the gate refuses: its registry gives the actor to another principal), c2,
+    d-outside (outside the readable set), e-scope (the gate admits it, the scope rule then refuses it), f3 and g4 (the
+    last, admitted). Each area's export is a weak-referenceable list. (a) At each area export after the first,
+    after ``gc.collect()``, no earlier area's export is alive. (b) Inside ``glance_answer``, after ``gc.collect()``, no
+    area's export is alive. The r6 count (GlanceWorkingSetTests) stays as it is."""
+
+    ACTOR = 'kim-host'
+    AREAS = ('a1', 'b-refused', 'c2', 'd-outside', 'e-scope', 'f3', 'g4')
+
+    def setUp(self):
+        import tempfile
+        temp = tempfile.TemporaryDirectory(prefix='glance-release-')
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for project in ('prog',) + self.AREAS:
+            (self.root / project / '.beads').mkdir(parents=True)
+            (self.root / project / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+
+    def read(self):
+        """``(exported, alive, at_answer, answer)``: the areas exported in turn, the count of earlier areas' exports
+        alive at each area export, the count alive inside each ``glance_answer`` call, and the answer."""
+        import gc
+        import weakref
+        endpoint = fixture.endpoint
+
+        class AreaRows(list):
+            pass
+        refs, exported, alive, at_answer = [], [], [], []
+
+        def live():
+            gc.collect()
+            return sum(1 for ref in refs if ref() is not None)
+
+        def export(root_, path, run, name=None):
+            name = name or Path(path).name
+            if name == 'prog':
+                return []
+            alive.append(live())
+            exported.append(name)
+            rows = AreaRows()
+            refs.append(weakref.ref(rows))
+            return rows
+
+        def links(rows, operators):
+            return {'items': [{'key': pl.MEMBER_OF}] if isinstance(rows, AreaRows) else []}
+        scope_rule = program_view.lanes_scope_for_area
+
+        def scope_for_area(given, area, *args, **kwargs):
+            if area == 'e-scope':
+                raise ValueError('r7-01: the scope rule refuses e-scope')
+            return scope_rule(given, area, *args, **kwargs)
+        build = program_view.glance_answer
+
+        def glance_answer(*args, **kwargs):
+            at_answer.append(live())
+            return build(*args, **kwargs)
+        member = {'key': pl.MEMBER_OF}
+        source = RegistrySource({'b-refused': {self.ACTOR: 'p-other', OPERATOR: 'p-ops'}},
+                                default={self.ACTOR: 'p-kim', OPERATOR: 'p-ops'})
+        args = ['--view', 'glance']
+        for project in ('prog',) + tuple(area for area in self.AREAS if area != 'd-outside'):
+            args += ['--readable', project]
+        with patch('read_cache.cached_export_rows', export), patch('reference_records.links', links), \
+                patch('sessions.read_registry', source), \
+                patch.object(program_view, 'area_keys', lambda items: [(area, member) for area in self.AREAS]), \
+                patch.object(program_view, 'program_side', lambda *args: 'in'), \
+                patch.object(program_view, 'link_state', lambda *args: 'linked'), \
+                patch.object(program_view, 'lanes_scope_for_area', scope_for_area), \
+                patch.object(program_view, 'glance_answer', glance_answer), \
+                patch.object(endpoint, '_area_member_item', lambda *args: dict(member)), \
+                patch.object(endpoint, 'configured_operators', lambda root_: [OPERATOR]), \
+                patch.object(endpoint, 'environment', lambda root_: {}):
+            answer, _warnings = endpoint.program_answer(self.root, self.root / 'prog', 'prog', args, self.ACTOR,
+                                                        by_service=True, key_principal='p-kim',
+                                                        project_path=lambda other: self.root / other)
+        return exported, alive, at_answer, answer
+
+    def assert_page(self, exported, answer):
+        rows = {row['area']: row for row in answer['areas']['items']}
+        self.assertEqual(sorted(self.AREAS), sorted(row['area'] for row in answer['areas']['items']),
+                         'control: seven areas on the page (the loop reads them in page order: see exported)')
+        self.assertEqual(['a1', 'c2', 'e-scope', 'f3', 'g4'], exported,
+                         'control: the gate admits a1, c2, e-scope, f3 and g4, in page order; b-refused and d-outside '
+                         'are never exported')
+        self.assertEqual({'a1': True, 'b-refused': False, 'c2': True, 'd-outside': False, 'e-scope': False, 'f3': True,
+                          'g4': True},
+                         {area: bool(row.get('visible')) for area, row in rows.items()},
+                         ('control: four admitted areas shown; the refused, outside and scope-refused hidden', rows))
+
+    def test_r7_01_a_no_earlier_areas_export_is_alive_at_the_next_export(self):
+        exported, alive, _at_answer, answer = self.read()
+        self.assert_page(exported, answer)
+        self.assertEqual([0, 0, 0, 0], alive[1:],
+                         'earlier areas\' exports alive at each area export after the first (c2, e-scope, f3, g4)')
+
+    def test_r7_01_b_no_areas_export_is_alive_while_the_answer_is_built(self):
+        exported, _alive, at_answer, answer = self.read()
+        self.assert_page(exported, answer)
+        self.assertEqual([0], at_answer, 'areas\' exports alive inside glance_answer')
