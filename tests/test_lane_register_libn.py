@@ -266,6 +266,17 @@ class PlaceTests(Tree):
                 self.assertIsNone(found.rows[0].launcher)
         self.assertEqual(before, sorted(str(path) for path in Path(self.base).rglob('*')))
 
+    def test_a_script_root_that_is_empty_or_the_root_folder_holds_nothing(self):
+        """A-LIBN-S12-03. Such a root would let a row name any file of the host."""
+        path = self.file('elsewhere/run.sh', 'x')
+        good = self.file('scripts/run.sh', 'x')
+        for root in ('', '/', '//', 'rel/dir', self.scripts + '/../elsewhere', self.scripts + '//'):
+            with self.subTest(root=root):
+                found = self.load('lane1 orc-lane1 run=%s\n' % path, script_roots=(root,))
+                self.assertEqual(([(1, 'outside-folder')], None), (self.words(found), found.rows[0].run))
+                found = self.load('lane1 orc-lane1 run=%s\n' % good, script_roots=(root, self.scripts))
+                self.assertEqual(([], good), (found.problems, found.rows[0].run))
+
     def test_a_run_or_role_beside_a_script_root_is_refused(self):
         self.file('scripts-old/run.sh', 'x')
         self.file('scripts/deep/er/run.sh', 'x')
