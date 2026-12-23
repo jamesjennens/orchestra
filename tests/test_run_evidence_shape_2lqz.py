@@ -584,7 +584,9 @@ class RawComments(ServiceBase):
         run (it imports fcntl). The strict endpoint's dispatcher is another one, and has no such guard."""
         try:
             import endpoint
-        except ImportError:
+        except ModuleNotFoundError as error:
+            if error.name != 'fcntl':
+                raise
             return None
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

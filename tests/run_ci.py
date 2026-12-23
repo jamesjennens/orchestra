@@ -55,11 +55,11 @@ class Recorder(unittest.TextTestResult):
         self.planned=[]
         self.groups={}
         for test in cases(suite):
-            if unloaded(test) is None:
-                kind=type(test)
-                groups=(kind.__module__,'%s.%s'%(kind.__module__,kind.__qualname__))
-                self.planned.append((test.id(),groups))
-                for group in groups:self.groups.setdefault(group,set()).add(test.id())
+            kind=type(test)
+            # A loader's stand-in belongs to no group, but it has its place: a class after it is set up again.
+            groups=() if unloaded(test) is not None else (kind.__module__,'%s.%s'%(kind.__module__,kind.__qualname__))
+            self.planned.append((test.id(),groups))
+            for group in groups:self.groups.setdefault(group,set()).add(test.id())
         self.waiting=dict.fromkeys(range(len(self.planned)))
         return self
 
@@ -70,8 +70,11 @@ class Recorder(unittest.TextTestResult):
             self.waiting.pop(next((n for n in self.waiting if self.planned[n][0]==test.id()),None),None)
 
     def set_up_failed(self,group):
-        """The tests a class or module fixture was being set up for will not run: the next ones of that group in a row."""
-        n=next((n for n in self.waiting if group in self.planned[n][1]),None)
+        """The tests a class or module fixture was being set up for will not run: those of the group next in line, in a row.
+
+        Only those next in line: a set-up can be reported more than once (its clean-up failed too), and by the
+        second report they are gone from the line. A later place of the same group is another set-up's."""
+        n=next(iter(self.waiting),None)
         while n in self.waiting and group in self.planned[n][1]:
             del self.waiting[n]
             n+=1
@@ -92,7 +95,8 @@ class Recorder(unittest.TextTestResult):
     def document(self):
         # A planned occurrence that never started, or never ended, counts whatever another one of the
         # same id did (R2, R7); so does an id that ended with nothing heard of it.
-        for n,(name,_) in enumerate(self.planned):
+        for n,(name,groups) in enumerate(self.planned):
+            if not groups:continue
             if n in self.waiting or name not in self.outcomes.tests:self.outcomes.test(name,'not-run')
         return self.outcomes
 
