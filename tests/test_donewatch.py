@@ -20,6 +20,7 @@ import inspect
 import io
 import json
 import os
+import selectors
 import shutil
 import signal
 import stat
@@ -1105,6 +1106,60 @@ class RunnerTests(unittest.TestCase):
         mask = int(output.split(b':')[1].split()[0], 16)
         self.assertEqual([], [name for name in INTERRUPTS if mask >> (getattr(signal, name) - 1) & 1])
 
+    @in_fresh_interpreter
+    def test_an_interrupted_call_puts_the_ignored_sigchld_back(self):
+        argv, me, mask = ['/bin/true', '--'], os.getpid(), blocked()
+
+        def state():
+            return signal.getsignal(signal.SIGCHLD), blocked()
+        with self.subTest(name='the mask fails in the cleanup'):
+            collect = staticmethod(mock.Mock(side_effect=KeyboardInterrupt))
+            with ignored_sigchld(), mock.patch.object(donewatch.Runner, 'collect', collect), \
+                    mask_calls(only_the_first):
+                stopped = raised(lambda: self.runner()(argv, 5))
+                self.assertEqual((KeyboardInterrupt, (signal.SIG_IGN, mask)), (stopped, state()))
+        with self.subTest(name='an interrupt keeps the mask off'):
+            notes = []
+            with ignored_sigchld(), stopping(signal.SIGINT), \
+                    signal_after(signal, 'signal', swap(signal.SIG_IGN), signal.SIGINT, notes), \
+                    mask_calls(lambda count: os.kill(me, signal.SIGINT) if count == 2 else None):
+                stopped = raised(lambda: self.runner()(argv, 5))
+                self.assertEqual((Stopped, (signal.SIG_IGN, mask)), (stopped, state()))
+            self.assertEqual([True], notes, 'the cleanup was not masked')
+
+        def outside(frame):  # what an interrupt inside the call leaves of a new program is not at issue
+            return frame.f_code.co_name not in ('__call__', 'collect')
+        sweep = Sweep(donewatch.guarded.__code__.co_filename)
+        while True:
+            runner = self.runner()
+            with ignored_sigchld(), stopping(signal.SIGINT):
+                stopped = raised(lambda: sweep.run(lambda: runner(argv, 5), outside))
+                found = state()
+            if not sweep.at:
+                break
+            self.assertEqual((Stopped, (signal.SIG_IGN, mask)), (stopped, found), sweep.at)
+        self.assertGreater(len(sweep.places), 20)
+
+    @in_fresh_interpreter
+    def test_an_interrupt_at_any_line_of_the_wait_for_a_call_leaves_no_descriptor(self):
+        gc.disable()  # it must not take a collection
+        self.addCleanup(gc.enable)
+        sweep = Sweep(donewatch.guarded.__code__.co_filename, selectors.__file__)
+
+        def waits(frame):
+            return any(name == 'collect' for name, _ in sweep.stack(frame))
+        while True:
+            runner, before = self.runner(), open_fds()
+            with stopping(signal.SIGINT):
+                stopped = raised(lambda: sweep.run(lambda: runner(['/bin/echo', 'x', '--'], 5), waits))
+            left = sorted(open_fds() - before)
+            for fd in left:
+                os.close(fd)
+            if not sweep.at:
+                break
+            self.assertEqual((Stopped, []), (stopped, left), sweep.at)
+        self.assertGreater(len(sweep.places), 20)
+
     def test_a_flood_is_cut_off_while_it_is_still_being_written(self):
         rig = Rig(self)
         finished = rig.base / 'finished'
@@ -1336,6 +1391,77 @@ def signal_after(owner, name, when, number, notes):
         yield
 
 
+@contextlib.contextmanager
+def ctrl_c():
+    """SIGINT raises KeyboardInterrupt, as in a program that was started in a terminal."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+def mask_calls(then):
+    """``then(n)`` runs before the n-th time that this process blocks signals; it may raise in place of that."""
+    real, me, taken = signal.pthread_sigmask, os.getpid(), []
+
+    def masking(how, signals):
+        if how == signal.SIG_BLOCK and signals and os.getpid() == me:
+            taken.append(1)
+            then(len(taken))
+        return real(how, signals)
+    return mock.patch.object(signal, 'pthread_sigmask', masking)
+
+
+def only_the_first(count):
+    """For mask_calls(): the mask can be set once, for the start, and never again."""
+    if count > 1:
+        raise ValueError
+
+
+class Sweep:
+    """Sends SIGINT once in each run, at the first line that had none yet, until every line of ``sources`` had one.
+
+    A place is a line with the lines it was called from, and in guarded() which time it is. It is not a count of lines:
+    how often a wait goes round depends on the machine, and a run with fewer rounds would end the sweep too early.
+    """
+
+    def __init__(self, *sources):
+        self.sources, self.me, self.places, self.names, self.at = sources, os.getpid(), set(), set(), None
+
+    def run(self, action, when=lambda frame: True):
+        """What ``action`` returns. ``at`` is then where the signal was sent, or None: there was no new place."""
+        usual, times, self.at = sys.gettrace(), {}, None
+
+        def trace(frame, event, _):
+            if frame.f_code.co_filename not in self.sources:
+                return None
+            if event == 'line' and self.at is None and os.getpid() == self.me and when(frame):
+                place, name = self.stack(frame), frame.f_code.co_name
+                if name == 'guarded':
+                    times[place] = times.get(place, 0) + 1
+                    place += (times[place],)
+                if place not in self.places:
+                    self.places.add(place)
+                    self.names.add(name)
+                    self.at = '%s:%d' % (name, frame.f_lineno)
+                    os.kill(self.me, signal.SIGINT)
+            return trace
+        sys.settrace(trace)
+        try:
+            return action()
+        finally:
+            sys.settrace(usual)
+
+    def stack(self, frame):
+        found = ()
+        while frame:
+            if frame.f_code.co_filename in self.sources:
+                found += ((frame.f_code.co_name, frame.f_lineno),)
+            frame = frame.f_back
+        return found
+
+
 def swap(to):
     return lambda number, handler: number == signal.SIGCHLD and handler == to
 
@@ -1354,6 +1480,15 @@ def is_child(pid):
         return os.waitpid(pid, os.WNOHANG)[0] == 0
     except ChildProcessError:
         return False
+
+
+def is_reaped(pid):
+    """Whether ``pid`` is no child of this process any more: not a running one, and not one that waits to be reaped."""
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return True
+    return False
 
 
 @NEEDS_POSIX
@@ -1778,9 +1913,11 @@ class OwnLookTests(unittest.TestCase):
 
         def collect(error):
             return mock.patch.object(donewatch.Runner, 'collect', staticmethod(mock.Mock(side_effect=error)))
-        selector = 'DefaultSelector'
-        return {'no selector': mock.patch.object(donewatch.selectors, selector, side_effect=OSError(errno.EMFILE, '')),
-                'a selector that breaks': mock.patch.object(donewatch.selectors, selector, side_effect=ValueError),
+
+        def selector(error):
+            names = ('DefaultSelector', 'PollSelector')  # whichever the program takes
+            return mock.patch.multiple(donewatch.selectors, **{n: mock.Mock(side_effect=error) for n in names})
+        return {'no selector': selector(OSError(errno.EMFILE, '')), 'a selector that breaks': selector(ValueError),
                 'fdopen': mock.patch.object(os, 'fdopen', fdopen), 'close': mock.patch.object(os, 'close', close),
                 'collect': collect(OSError(errno.EIO, 'read')),
                 'collect breaks': collect(RuntimeError('collect'))}
@@ -1872,36 +2009,21 @@ class OwnLookTests(unittest.TestCase):
 
     @in_fresh_interpreter
     def test_an_interrupt_at_any_line_of_the_look_leaves_nothing(self):
-        source, me, at, mask = donewatch.Child.__call__.__code__.co_filename, os.getpid(), 0, blocked()
+        sweep, mask = Sweep(donewatch.Child.__call__.__code__.co_filename, selectors.__file__), blocked()
+        gc.disable()  # what is left open must not be closed by a collection that happens to come in time
+        self.addCleanup(gc.enable)
         while True:
-            at, seen, before = at + 1, [], open_fds()
-
-            def trace(frame, event, _):
-                if frame.f_code.co_filename != source:
-                    return None
-                if event == 'line' and os.getpid() == me:
-                    seen.append(frame.f_lineno)
-                    if len(seen) == at:
-                        os.kill(me, signal.SIGINT)
-                return trace
-
-            def look():
-                usual = sys.gettrace()
-                sys.settrace(trace)
-                try:
-                    return donewatch.Child()(lambda: b'x\n', 5)
-                finally:
-                    sys.settrace(usual)
+            before = open_fds()
             with ignored_sigchld(), stopping(signal.SIGINT), recorded_forks() as pids:
-                stopped = raised(look)
+                stopped = raised(lambda: sweep.run(lambda: donewatch.Child()(lambda: b'x\n', 5)))
                 disposition = signal.getsignal(signal.SIGCHLD)
                 orphans = self.ended(pids)
             left = self.closed(open_fds() - before)
-            if len(seen) < at:
+            if not sweep.at:
                 break
             self.assertEqual((Stopped, signal.SIG_IGN, [], [], mask),
-                             (stopped, disposition, orphans, left, blocked()), 'at line %d' % seen[at - 1])
-        self.assertGreater(at, 30)
+                             (stopped, disposition, orphans, left, blocked()), 'at ' + sweep.at)
+        self.assertGreater(len(sweep.places), 30)
 
     @in_fresh_interpreter
     def test_an_interrupt_that_keeps_the_mask_off_does_not_leave_the_cleanup_without_it(self):
@@ -1919,6 +2041,124 @@ class OwnLookTests(unittest.TestCase):
         orphans, left = self.ended(pids), self.closed(open_fds() - before)
         self.assertEqual((Stopped, [], [], mask), (stopped, orphans, left, blocked()))
         self.assertEqual([True], notes, 'the cleanup was not masked')
+
+    @in_fresh_interpreter
+    def test_one_more_interrupt_at_any_line_waits_until_the_cleanup_is_done(self):
+        """C-R754-70: an interrupt at each line from the wait of the look to the end, after one that came before it.
+
+        That one comes while the look waits; or it comes when the look has failed, just before the mask would be set
+        for the cleanup, and so keeps it off: then nothing but a mask that was never lifted helps against the next.
+        """
+        real, me, mask = donewatch.Runner.collect, os.getpid(), blocked()
+
+        def silent():  # its end of the pipe is closed, and it does not end
+            os.closerange(3, 64)
+            time.sleep(self.HANG * 3)
+
+        def check(work, fails):
+            sweep = Sweep(donewatch.guarded.__code__.co_filename)
+            while True:
+                first, ends, before, child = [], [], open_fds(), donewatch.Child()
+
+                def collect(*args):
+                    frame = sys._getframe()
+                    while frame.f_code.co_name != 'launch':
+                        frame = frame.f_back
+                    ends.append(frame.f_locals['ends'])  # the look's own list of what it still has to close
+                    output = real(*args) if work is silent else None
+                    first.append(1)
+                    if fails:
+                        raise OSError(errno.EIO, 'read')
+                    os.kill(me, signal.SIGINT)
+                    return output if work is silent else real(*args)
+
+                def keep_off(_):
+                    if fails and len(first) == 1:
+                        first.append(1)
+                        os.kill(me, signal.SIGINT)
+                with ignored_sigchld(), ctrl_c(), recorded_forks() as pids:
+                    with mock.patch.object(donewatch.Runner, 'collect', staticmethod(collect)), mask_calls(keep_off):
+                        started = time.monotonic()
+                        stopped = raised(lambda: sweep.run(lambda: child(work, self.HANG * 2), lambda _: first))
+                        prompt = time.monotonic() - started < self.HANG
+                    disposition, tracked = signal.getsignal(signal.SIGCHLD), [child.left] + ends[0]
+                    unreaped = [pid for pid in pids if not is_reaped(pid)]
+                    self.ended(pids)
+                left = self.closed(open_fds() - before)
+                if not sweep.at:
+                    break
+                where = 'the next interrupt at ' + sweep.at
+                self.assertEqual((KeyboardInterrupt, [], [], [None], signal.SIG_IGN, mask, 1),
+                                 (stopped, unreaped, left, tracked, disposition, blocked(), len(pids)), where)
+                self.assertTrue(prompt, 'the first interrupt did not end the wait')
+            self.assertGreater(len(sweep.places), 30)
+            self.assertLessEqual({'guarded', 'unblock', 'kill', 'bury', 'close', 'close_all'}, sweep.names)
+
+        def hang():
+            time.sleep(self.HANG * 3)
+        for name, work, fails in (('while it waits for the answer', hang, False),
+                                  ('while it waits for the end of the child', silent, False),
+                                  ('before the mask, after a look that failed', hang, True)):
+            with self.subTest(first=name):
+                check(work, fails)
+
+    @in_fresh_interpreter
+    def test_a_mask_that_fails_in_the_cleanup_is_one_error_and_loses_no_interrupt(self):
+        real, me, mask, notes = donewatch.Runner.collect, os.getpid(), blocked(), []
+        with self.subTest(name='no interrupt'):
+            self.add()
+            self.watcher.call_timeout, before = 2, open_fds()
+            with mask_calls(only_the_first):
+                [pid] = self.check_no_evidence()
+            self.assertEqual((True, None, [], mask),
+                             (is_reaped(pid), self.watcher.child.left, self.closed(open_fds() - before), blocked()))
+
+        def collect(*args):
+            os.kill(me, signal.SIGINT)
+            return real(*args)
+        with self.subTest(name='Ctrl-C'):
+            child, before = donewatch.Child(), open_fds()
+            with ctrl_c(), recorded_forks() as pids, mask_calls(only_the_first), \
+                    mock.patch.object(donewatch.Runner, 'collect', staticmethod(collect)), \
+                    signal_after(os, 'close', pipe_end(os.O_RDONLY), signal.SIGINT, notes):  # and a second one
+                stopped = raised(lambda: child(lambda: time.sleep(self.HANG), 2))
+            unreaped = [pid for pid in pids if not is_reaped(pid)]
+            self.ended(pids)
+            self.assertEqual((KeyboardInterrupt, [], None, [], mask),
+                             (stopped, unreaped, child.left, self.closed(open_fds() - before), blocked()))
+            self.assertEqual([True], notes, 'the cleanup was not masked')
+
+    @in_fresh_interpreter
+    def test_a_look_waits_masked_and_ends_only_for_a_signal_that_would_be_delivered(self):
+        real, me = donewatch.Runner.collect, os.getpid()
+        for name in INTERRUPTS:
+            for how in ('delivered', 'ignored', 'blocked by the caller'):
+                with self.subTest(name=name, how=how), contextlib.ExitStack() as stack:
+                    number, masks, answers, stops = getattr(signal, name), [], [], how == 'delivered'
+                    stack.enter_context(stopping(number))
+                    if how == 'ignored':  # as under nohup; blocked, it is pending all the same
+                        signal.signal(number, signal.SIG_IGN)
+                    elif not stops:
+                        signal.pthread_sigmask(signal.SIG_BLOCK, [number])
+                        stack.callback(signal.pthread_sigmask, signal.SIG_UNBLOCK, [number])
+                        stack.callback(lambda: number in signal.sigpending() and signal.sigwait([number]))
+
+                    def collect(*args):
+                        masks.append([n for n in INTERRUPTS if getattr(signal, n) in blocked()])
+                        return real(*args)
+
+                    def work():
+                        os.kill(me, number)  # while the other side waits for the answer
+                        time.sleep(self.HANG * 3 if stops else 0.4)
+                        return b'x\n'
+                    started = time.monotonic()
+                    with mock.patch.object(donewatch.Runner, 'collect', staticmethod(collect)):
+                        stopped = raised(lambda: answers.append(donewatch.Child()(work, self.HANG * 2)))
+                    took = time.monotonic() - started
+                    self.assertEqual((Stopped, []) if stops else (None, [b'x\n']), (stopped, answers))
+                    self.assertLess(took, self.HANG, 'the signal did not end the wait')
+                    self.assertEqual([list(INTERRUPTS)], masks, 'an interrupt could come between any two steps')
+                    self.assertEqual(how == 'blocked by the caller', number in signal.sigpending())
 
     @in_fresh_interpreter
     def test_a_signal_is_never_delivered_in_the_child(self):
