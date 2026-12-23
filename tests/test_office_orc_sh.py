@@ -2877,5 +2877,23 @@ class RetainedPartialR3(ShipRig):
         self.assertEqual(self.copies(), [])
 
 
+
+class AdmissionRecordR3(TwoMachines):
+    """Item 1, the gate approach chosen in r3: start makes the admission under the lock and leaves the gate a
+    one-use record (gate.admit). Guards for that record; r2 had no such record, so these cannot fail there."""
+
+    def test_a_left_over_admission_record_never_authorises_a_later_boot(self):
+        self.service_on(self.p)
+        self.unreachable(self.s)
+        (self.p.base / 'gate.admit').write_text('%d 1\n' % os.getpid())
+        self.boot(self.p)
+        self.assertFalse(self.p.is_running(), 'a left-over admission record authorised an unattended boot')
+
+    def test_the_admission_record_is_used_up_by_the_start(self):
+        self.service_on(self.p)
+        result = self.p.run('start', '--spare-is-stopped', 'spare off for a disk swap')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(sorted(n for n in os.listdir(str(self.p.base)) if n.startswith('gate.admit')), [])
+
 if __name__ == '__main__':
     unittest.main()

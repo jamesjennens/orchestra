@@ -85,32 +85,357 @@ DRILL_PORT=${DRILL_PORT:-7453}; DRILL_DBPORT=${DRILL_DBPORT:-13317}
 ROLEF=$BASE/role
 JOURNAL=$BASE/take-over.journal
 TIMERS=$BASE/timers
+LOCKF=$BASE/orc.lock
+# The Python of the release, or the system one before the release is installed (the role commands).
+HPY=$PY; [ -x "$HPY" ] || HPY=$INSTPY
 
-say() { echo "orc: $*"; }
-die() { echo "orc: STOPPED: $*" >&2; exit 1; }
+say() { printf 'orc: %s\n' "$*"; }
+die() { printf 'orc: STOPPED: %s\n' "$*" >&2; exit 1; }
 # One line of text for a log: every control character (a newline too) becomes a space (KMZX-05).
 one_line() { printf '%s' "$1" | tr '[:cntrl:]' ' '; }
+# kittrial-kmzx r3 SHOULD 9: a log line through a fixed printf format (no echo reads a backslash in it). $1 text, $2 log.
+logline() { printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(id -un)" "$(one_line "$1")" >> "$2"; }
+# kittrial-kmzx r3: the steps a shell cannot do in one system call or without following a link, in one helper.
+#   role-read PATH                      the marker's one line, read in the same open that refuses a link (exit 3: no
+#                                       marker; 4: a link or not a regular file; 5: it cannot be read)
+#   write PATH MODE [EXPECT]            stdin into PATH durably (temporary file, fsync, rename, fsync of the folder).
+#                                       MODE create: PATH must not exist (never replaced); replace: it may. EXPECT
+#                                       ROLE:EPOCH: the marker must still say that (none:0 for no marker), else exit 6
+#   move SRC DST                        rename SRC to DST, which must not exist (never replaced, never nested)
+#   id PATH                             device:inode of PATH, not following a link
+#   journal PATH BASE                   the take-over journal parsed and checked as data; prints KEY=VALUE lines
+#   tar-check TAR STAMP                 every member a regular file or a folder under STAMP/, no link of any kind, no
+#                                       absolute path, no .., no name twice
+#   unit-check SELF PY KIT RT LOGS CFG PORT   reads systemctl show output on stdin: exactly one ExecStartPre that is
+#                                       /bin/sh SELF gate and exactly one ExecStart that is the office service, both
+#                                       with failures not ignored
+#   argv PID WORD...                    the process PID runs exactly WORD... (its argv after the program)
+#   serves PID RT RTID                  PID holds RT/office-service.lock open and RT is the folder RTID
+#   web-snapshot BACKUPS                the sha256 and size of backup-status.json and the web-state pair, as JSON
+#   ship-record SNAPSHOT                orc-ship.json from a snapshot
+HELPER_PY='
+import ctypes, errno, hashlib, json, os, re, stat, sys
+def out(text):
+    sys.stdout.write(text)
+def fail(code, why=None):
+    if why:
+        sys.stderr.write("orc: " + why + "\n")
+    sys.exit(code)
+def fsync_dir(path):
+    fd = os.open(path or ".", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+def read_nofollow(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except FileNotFoundError:
+        return 3, None
+    except OSError as error:
+        return (4 if error.errno in (errno.ELOOP, errno.EMLINK) else 5), None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return 4, None
+        data = os.read(fd, 65536)
+    except OSError:
+        return 5, None
+    finally:
+        os.close(fd)
+    return 0, data
+def move(src, dst):
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, "renameat2", None)
+    if fn is not None:
+        if fn(-100, os.fsencode(src), -100, os.fsencode(dst), 1) == 0:
+            return
+        code = ctypes.get_errno()
+        if code not in (errno.ENOSYS, errno.EINVAL):
+            raise OSError(code, os.strerror(code), dst)
+    # No renameat2 here: a placeholder made exclusively takes the name, and rename may replace only that empty
+    # placeholder (a folder), or a hard link takes it (a file).
+    if os.path.isdir(src) and not os.path.islink(src):
+        os.mkdir(dst, 0o700)
+        os.rename(src, dst)
+    else:
+        os.link(src, dst, follow_symlinks=False)
+        os.unlink(src)
+def ident(path):
+    st = os.lstat(path)
+    return "%d:%d" % (st.st_dev, st.st_ino)
+def sha_file(path):
+    code, data = read_nofollow(path)
+    if code:
+        fail(1, "%s is missing or not a regular file" % path)
+    return hashlib.sha256(data).hexdigest(), len(data)
+STAMP = r"[0-9]{8}T[0-9]{6}Z"
+STEPS = ("begin", "restoring", "fencing", "switching", "started")
+KEYS = ("J_PID", "J_STEP", "J_ROLE0", "J_EPOCH0", "J_NEW", "J_HIGH", "J_NOW", "J_COPY", "J_ASIDE", "J_ASIDE_ID",
+        "J_RTID")
+cmd, args = sys.argv[1], sys.argv[2:]
+if cmd == "role-read":
+    code, data = read_nofollow(args[0])
+    if code:
+        fail(code)
+    out(data.decode("utf-8", "replace").split("\n")[0] + "\n")
+elif cmd == "write":
+    path, mode = args[0], args[1]
+    folder = os.path.dirname(path) or "."
+    data = sys.stdin.buffer.read()
+    if len(args) > 2:
+        want_role, want_epoch = args[2].split(":")
+        code, now = read_nofollow(path)
+        if code == 3:
+            have = ("none", "0")
+        elif code:
+            fail(6, "the role marker %s cannot be read again before it is written" % path)
+        else:
+            words = now.decode("utf-8", "replace").split()
+            have = (words[0], words[1]) if len(words) >= 2 else ("?", "?")
+        if have != (want_role, want_epoch):
+            fail(6, "the role marker changed while this command ran (it says %s %s, this command read %s %s)"
+                 % (have[0], have[1], want_role, want_epoch))
+    temp = "%s.tmp-%d" % (path, os.getpid())
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        if mode == "create":
+            os.link(temp, path, follow_symlinks=False)
+            os.unlink(temp)
+        else:
+            os.rename(temp, path)
+    except OSError as error:
+        os.unlink(temp)
+        fail(1, "could not write %s (%s)" % (path, error.strerror))
+    fsync_dir(folder)
+elif cmd == "move":
+    try:
+        move(args[0], args[1])
+        fsync_dir(os.path.dirname(args[1]))
+        fsync_dir(os.path.dirname(args[0]))
+    except OSError as error:
+        fail(1, "could not move %s to %s (%s)" % (args[0], args[1], error.strerror))
+elif cmd == "id":
+    try:
+        out(ident(args[0]) + "\n")
+    except OSError:
+        fail(1)
+elif cmd == "journal":
+    path, base = args
+    code, data = read_nofollow(path)
+    if code:
+        fail(1, "%s is not a regular file that can be read" % path)
+    try:
+        lines = data.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        fail(1, "%s is not text" % path)
+    if lines[-1] != "":
+        fail(1, "%s is not complete (no line end)" % path)
+    found = {}
+    for line in lines[:-1]:
+        key, sep, value = line.partition("=")
+        if not sep or key not in KEYS or key in found:
+            fail(1, "%s has a line that is not one of its fields: %r" % (path, line[:60]))
+        found[key] = value
+    if set(found) != set(KEYS):
+        fail(1, "%s is not complete (missing: %s)" % (path, " ".join(sorted(set(KEYS) - set(found)))))
+    j = found
+    number = lambda key: re.fullmatch(r"0|[1-9][0-9]{0,17}", j[key]) is not None
+    ident_ok = lambda value: re.fullmatch(r"[0-9]+:[0-9]+", value) is not None
+    checks = [
+        ("J_PID", number("J_PID")), ("J_STEP", j["J_STEP"] in STEPS),
+        ("J_ROLE0", j["J_ROLE0"] in ("spare", "fenced")),
+        ("J_EPOCH0", number("J_EPOCH0")), ("J_NEW", number("J_NEW")), ("J_HIGH", number("J_HIGH")),
+        ("J_NOW", re.fullmatch(STAMP, j["J_NOW"]) is not None), ("J_COPY", re.fullmatch(STAMP, j["J_COPY"]) is not None),
+        ("J_RTID", j["J_RTID"] == "" or ident_ok(j["J_RTID"])),
+    ]
+    for key, ok in checks:
+        if not ok:
+            fail(1, "%s is damaged (%s=%r)" % (path, key, j[key][:60]))
+    if not int(j["J_EPOCH0"]) < int(j["J_NEW"]) or not int(j["J_EPOCH0"]) <= int(j["J_HIGH"]) <= int(j["J_NEW"]):
+        fail(1, "%s is damaged (its epochs do not fit together)" % path)
+    aside = j["J_ASIDE"]
+    if aside:
+        # Confinement: only the name this take-over gives the runtime it sets aside, inside this installation.
+        if not re.fullmatch(re.escape(os.path.join(base, "runtime.spare-" + j["J_NOW"])) + r"(-([2-9]|[1-9][0-9]))?",
+                            aside):
+            fail(1, "%s names an archive that is not the runtime this take-over set aside: %r" % (path, aside[:80]))
+        if not ident_ok(j["J_ASIDE_ID"]):
+            fail(1, "%s is damaged (J_ASIDE_ID)" % path)
+    elif j["J_ASIDE_ID"]:
+        fail(1, "%s is damaged (J_ASIDE_ID without J_ASIDE)" % path)
+    for key in KEYS:
+        out("%s=%s\n" % (key, j[key]))
+elif cmd == "tar-check":
+    import tarfile
+    path, stamp = args
+    seen = set()
+    try:
+        with tarfile.open(path, "r:") as archive:
+            for member in archive:
+                name = member.name
+                if name.startswith("/"):
+                    fail(1, "it holds an absolute path: %r" % name[:80])
+                parts = name.rstrip("/").split("/")
+                if any(part in ("", ".", "..") for part in parts):
+                    fail(1, "it holds a path that is not plain: %r" % name[:80])
+                if parts[0] != stamp:
+                    fail(1, "it holds something outside the folder %s: %r" % (stamp, name[:80]))
+                if not (member.isreg() or member.isdir()) or member.islnk() or member.issym():
+                    fail(1, "it holds %r, which is not a regular file or a folder (a link, a device or a fifo)"
+                         % name[:80])
+                key = "/".join(parts)
+                if key in seen:
+                    fail(1, "it holds %r twice" % name[:80])
+                seen.add(key)
+    except (tarfile.TarError, OSError, EOFError) as error:
+        fail(1, "it is not a whole tar archive (%s)" % str(error)[:80])
+    if stamp not in seen:
+        fail(1, "it does not hold the folder %s" % stamp)
+elif cmd == "unit-check":
+    import shlex
+    self_, py, kit, rt, logs, cfg, port = args
+    want = {"ExecStartPre": ["/bin/sh", self_, "gate"],
+            "ExecStart": [py, os.path.join(kit, "office_service.py"), "run", "--root", rt, "--logs", logs,
+                          "--config", cfg, "--port", port, "--stop-seconds", "5"]}
+    got = {"ExecStartPre": [], "ExecStart": []}
+    for line in sys.stdin.read().split("\n"):
+        prop, sep, value = line.partition("=")
+        if sep and prop in got and value.startswith("{") and value.endswith("}"):
+            fields = {}
+            for field in value[1:-1].strip().split(" ; "):
+                key, _, item = field.partition("=")
+                fields.setdefault(key.strip(), item)
+            got[prop].append(fields)
+    for prop, words in want.items():
+        entries = got[prop]
+        if len(entries) != 1:
+            fail(1, "systemd runs %d %s commands for this unit, not exactly one" % (len(entries), prop))
+        entry = entries[0]
+        argv = entry.get("argv[]", "")
+        plain = not any(set(word) & set(" \t\"\x27\\\\") for word in words)
+        # systemd shows argv[] joined by spaces; a word with a space or a quote may come back quoted or not.
+        same = argv == " ".join(words)
+        if not same and not plain:
+            try:
+                same = shlex.split(argv) == words
+            except ValueError:
+                same = False
+        if entry.get("path") != words[0] or not same:
+            fail(1, "the %s systemd runs is %r, not %r" % (prop, argv[:160], " ".join(words)[:160]))
+        if entry.get("ignore_errors") != "no":
+            fail(1, "systemd ignores a failure of the %s (ignore_errors=%s)" % (prop, entry.get("ignore_errors")))
+elif cmd == "argv":
+    pid, words = args[0], args[1:]
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as handle:
+            argv = handle.read().split(b"\0")[:-1]
+    except OSError:
+        fail(2)
+    sys.exit(0 if [os.fsdecode(word) for word in argv[1:]] == words else 1)
+elif cmd == "serves":
+    pid, rt, rtid = args
+    try:
+        if ident(rt) != rtid:
+            fail(1, "the runtime folder %s is not the folder this take-over restored" % rt)
+        want = os.stat(os.path.join(rt, "office-service.lock"))
+        for fd in os.listdir("/proc/%s/fd" % pid):
+            try:
+                st = os.stat("/proc/%s/fd/%s" % (pid, fd))
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
+                sys.exit(0)
+    except OSError as error:
+        fail(1, "the running service could not be bound to %s (%s)" % (rt, error.strerror))
+    fail(1, "the running service (pid %s) does not hold %s/office-service.lock" % (pid, rt))
+elif cmd == "web-snapshot":
+    folder = args[0]
+    snap = {}
+    for name in ("backup-status.json", "http-state.json", "http-state.json.records.sqlite3"):
+        code, data = read_nofollow(os.path.join(folder, name))
+        # a missing file is recorded as missing (null); the check of the copy then names it
+        snap[name] = None if code else {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    out(json.dumps(snap, sort_keys=True) + "\n")
+elif cmd == "ship-record":
+    snap = json.loads(open(args[0]).read())
+    if any(snap.get(name) is None for name in ("backup-status.json", "http-state.json", "http-state.json.records.sqlite3")):
+        fail(1, "the completeness record or the web state of the backup is missing")
+    record = {"schema_version": 1, "backup_status_sha256": snap["backup-status.json"]["sha256"],
+              "web_state": {name: snap[name] for name in ("http-state.json", "http-state.json.records.sqlite3")}}
+    out(json.dumps(record, sort_keys=True) + "\n")
+else:
+    fail(2, "helper: unknown step %r" % cmd)
+'
+helper() { "$HPY" -I -c "$HELPER_PY" "$@"; }
+# A rename that never replaces and never nests: the destination must not exist (kittrial-kmzx r3 item 2).
+mvnr() { helper move "$1" "$2"; }
+# Remove one tree by its exact path: refused unless it is an absolute path at least two folders deep (never empty).
+rm_tree() {
+  case "$1" in /*/*) ;; *) say "refused to remove the path $1: not an exact path inside a folder"; return 1 ;; esac
+  rm -rf -- "$1"
+}
+# kittrial-kmzx r3 item 1: ONE lock. Every command that reads and then changes local state holds an exclusive flock
+# on $BASE/orc.lock from its first state read to its last state write. A command run by the one holding it (take-over
+# runs  orc.sh start) inherits the open lock (descriptor 9) and the variable that names it; nothing else does: the
+# service and the warm-up are started with descriptor 9 closed, and systemd never passes it on. $1: seconds to wait.
+lock_take() {
+  if [ "${ORC_LOCK_HELD:-}" = "$LOCKF" ] && [ -e "/proc/$$/fd/9" ] && [ "/proc/$$/fd/9" -ef "$LOCKF" ]; then return 0; fi
+  command -v flock > /dev/null 2>&1 || die "flock (util-linux) is needed for $LOCKF; install util-linux"
+  [ -L "$BASE" ] && die "$BASE is a symbolic link: refused"
+  mkdir -p "$BASE" || die "cannot create $BASE"
+  [ -L "$LOCKF" ] && die "$LOCKF is a symbolic link: refused (it is never followed)"
+  exec 9>>"$LOCKF" || die "cannot open $LOCKF"
+  flock -w "${1:-600}" 9 || die "another orc.sh command holds $LOCKF (waited ${1:-600} seconds): run this again when it has finished"
+  ORC_LOCK_HELD=$LOCKF; export ORC_LOCK_HELD
+}
+lock_release() { exec 9>&-; ORC_LOCK_HELD=; }
+# Another process holds the lock now.
+lock_busy() { [ -f "$LOCKF" ] && ! flock -n "$LOCKF" true 2>/dev/null 9>&-; }
 managed() { [ -f "$UNIT" ]; }
-# kittrial-kmzx r2 O8: running, stopped, or unknown when that cannot be told. Never "stopped" for "could not ask".
+# kittrial-kmzx r3 item 4: the background service's pid, printed only when it is a valid positive pid of a live
+# process (not one awaiting collection) whose argv is exactly this office service's.
+svc_pid() {
+  [ -f "$PIDF" ] && [ ! -L "$PIDF" ] || return 1
+  sp=$(head -c 32 "$PIDF" 2>/dev/null | tr -d '\n')
+  case "$sp" in ''|0*|*[!0-9]*) return 1 ;; esac
+  [ "$sp" -gt 1 ] 2>/dev/null || return 1
+  [ -r "/proc/$sp/stat" ] || return 1
+  [ "$(sed 's/.*) //' "/proc/$sp/stat" 2>/dev/null | cut -d' ' -f1)" != Z ] || return 1
+  helper argv "$sp" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port "$PORT" --stop-seconds 5 || return 1
+  printf '%s\n' "$sp"
+}
+# The kit's runtime lock, $RT/office-service.lock, which the office service holds for its whole life: free (no service
+# serves $RT: positive evidence it is stopped), held, or unknown (it cannot be tried). No runtime folder at all: free.
+rt_lock() {
+  if [ ! -e "$RT" ] && [ ! -L "$RT" ]; then echo free; return 0; fi
+  [ -d "$RT" ] && [ ! -L "$RT" ] || { echo unknown; return 0; }
+  rl=$RT/office-service.lock
+  if [ ! -e "$rl" ] && [ ! -L "$rl" ]; then echo free; return 0; fi
+  [ -f "$rl" ] && [ ! -L "$rl" ] || { echo unknown; return 0; }
+  flock -n -E 75 "$rl" true 2>/dev/null 9>&-
+  case $? in 0) echo free ;; 75) echo held ;; *) echo unknown ;; esac
+}
+# kittrial-kmzx r2 O8, r3 item 4: running, stopped, or unknown. "stopped" needs positive evidence: systemd says inactive
+# (or no unit and no process of this service), AND the runtime lock is free. Missing or unreadable information is
+# unknown, never stopped.
 svc_state() {
+  rlk=$(rt_lock)
   if managed; then
     sst=$(systemctl --user is-active "$UNITNAME.service" 2>/dev/null)
     case "$sst" in
-      active|activating|deactivating|reloading|refreshing) echo running ;;
-      inactive|failed) echo stopped ;;
-      *) echo unknown ;;
+      active|activating|deactivating|reloading|refreshing) echo running; return 0 ;;
+      inactive|failed) ;;
+      *) echo unknown; return 0 ;;
     esac
-    return 0
+  elif svc_pid > /dev/null; then
+    echo running; return 0
   fi
-  # A background process: the recorded pid is alive, is the office service, and is not a finished process
-  # awaiting collection. No pid file: it was never started here.
-  [ -f "$PIDF" ] || { echo stopped; return 0; }
-  sp=$(cat "$PIDF" 2>/dev/null)
-  case "$sp" in ''|*[!0-9]*) echo unknown; return 0 ;; esac
-  [ -d /proc/self ] || { echo unknown; return 0; }
-  [ -r "/proc/$sp/stat" ] || { echo stopped; return 0; }
-  [ "$(awk '{print $3}' "/proc/$sp/stat")" = Z ] && { echo stopped; return 0; }
-  if tr '\0' ' ' < "/proc/$sp/cmdline" | grep -q office_service.py; then echo running; else echo stopped; fi
+  case "$rlk" in free) echo stopped ;; held) echo running ;; *) echo unknown ;; esac
 }
 running() { [ "$(svc_state)" = running ]; }
 must_be_stopped() {
@@ -119,41 +444,55 @@ must_be_stopped() {
   [ "$ms" = running ] && die "$1"
   die "cannot tell whether the service runs here (systemd did not answer): $1"
 }
-# Stop the service; 0 only when it is then CONFIRMED stopped (O8).
+# Stop the service; 0 only when it is then CONFIRMED stopped (O8). Without systemd, only a pid that svc_pid confirms is
+# this service is ever signalled (r3 item 4); a service this script cannot name is not stopped here.
 stop_service() {
   if managed; then systemctl --user stop "$UNITNAME.service" || return 1
-  else kill -TERM "$(cat "$PIDF")" 2>/dev/null; fi
+  elif sp=$(svc_pid); then kill -TERM "$sp" 2>/dev/null
+  else [ "$(svc_state)" = stopped ]; return
+  fi
   si=0; while [ "$(svc_state)" = running ] && [ $si -lt 30 ]; do sleep 1; si=$((si+1)); done
   [ "$(svc_state)" = stopped ]
 }
 # The role marker: one line, ROLE EPOCH UTC. ROLE is primary, spare or fenced (a primary the other machine
 # took over from). The epoch grows by one at every take-over. KMZX-01: never read through a link, and a marker
 # that is there but cannot be read is an error, never "no role".
-role_read() {
-  ROLE=none; EPOCH=0
-  [ -L "$ROLEF" ] && die "the role marker $ROLEF is a symbolic link: refused (it is never followed)"
-  if [ -e "$ROLEF" ]; then
-    [ -f "$ROLEF" ] && [ -r "$ROLEF" ] || die "the role marker $ROLEF is not a readable file"
-    ROLE=; EPOCH=
-    { read -r ROLE EPOCH _ < "$ROLEF"; } 2>/dev/null
-    [ -n "$ROLE" ] || die "the role marker $ROLEF is damaged or unreadable"
-  fi
-  case "$ROLE" in primary|spare|fenced|none) ;; *) die "the role marker $ROLEF is damaged" ;; esac
-  case "$EPOCH" in ''|*[!0-9]*) die "the role marker $ROLEF is damaged" ;; esac
+# kittrial-kmzx r3 item 1: read in the same open that refuses a link (O_NOFOLLOW), a regular file only.
+# role_get: 0 with ROLE and EPOCH set, 1 with RGWHY saying why not.
+role_get() {
+  ROLE=none; EPOCH=0; RGWHY=
+  rline=$(helper role-read "$ROLEF"); rrc=$?
+  case $rrc in
+    0) ;;
+    3) return 0 ;;
+    4) RGWHY="the role marker $ROLEF is a symbolic link or not a regular file: refused (it is never followed)"; return 1 ;;
+    *) RGWHY="the role marker $ROLEF is not a readable file"; return 1 ;;
+  esac
+  set -f; set -- $rline; set +f
+  ROLE=${1:-}; EPOCH=${2:-}
+  case "$ROLE" in primary|spare|fenced|none) ;; *) RGWHY="the role marker $ROLEF is damaged"; return 1 ;; esac
+  case "$EPOCH" in ''|*[!0-9]*) RGWHY="the role marker $ROLEF is damaged"; return 1 ;; esac
+  return 0
 }
+role_read() { role_get || die "$RGWHY"; }
+# $1 role, $2 epoch, $3 why. Only under the lock, and only while the marker still says what this command read under
+# it (ROLE and EPOCH); written durably. 1 when it was not written (the caller decides: die, or roll back).
 role_write() {
-  mkdir -p "$BASE" "$LOGS" || die "cannot create $BASE"
-  rm -f "$ROLEF.new"
-  printf '%s %s %s\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$ROLEF.new" && mv "$ROLEF.new" "$ROLEF" || die "could not write $ROLEF"
-  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $(id -un) role $1 epoch $2: $(one_line "$3")" >> "$LOGS/role.log"
+  [ "${ORC_LOCK_HELD:-}" = "$LOCKF" ] || { say "the role marker is written only under $LOCKF"; return 1; }
+  mkdir -p "$BASE" "$LOGS" || return 1
+  printf '%s %s %s\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | helper write "$ROLEF" replace "$ROLE:$EPOCH" || return 1
+  ROLE=$1; EPOCH=$2
+  logline "role $1 epoch $2: $3" "$LOGS/role.log"
 }
-role_log() { mkdir -p "$LOGS"; echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $(id -un) $(one_line "$*")" >> "$LOGS/role.log"; }
+role_log() { mkdir -p "$LOGS"; logline "$*" "$LOGS/role.log"; }
 # KMZX-03: the other machine's ssh name can never be read as an ssh option, and the remote path holds no quote.
 peer_check() {
   case "$PEER" in
     -*|*[!A-Za-z0-9._@:-]*) say "PEER in orc.conf must be an ssh host name (letters, digits, dots, dashes, @ and colons, not beginning with a dash)"; return 1 ;;
   esac
   case "$PEER_ORC" in *\'*) say "PEER_ORC in orc.conf must not hold a quote"; return 1 ;; esac
+  # kittrial-kmzx r3 SHOULD 9: an absolute path, so the remote shell never reads it as an option.
+  case "$PEER_ORC" in /*) ;; *) say "PEER_ORC in orc.conf must be the absolute path of orc.sh on the other machine (beginning with /)"; return 1 ;; esac
   [ "$(printf '%s' "$PEER_ORC" | tr -d '[:cntrl:]')" = "$PEER_ORC" ] || { say "PEER_ORC in orc.conf must not hold a control character"; return 1; }
 }
 # Ask the other machine for its role. Sets PROLE PEPOCH PSVC. 0: a valid answer; 1: no answer (ssh could not
@@ -161,7 +500,7 @@ peer_check() {
 peer_ask() {
   PROLE=; PEPOCH=; PSVC=
   peer_check || die "the other machine is not named safely in orc.conf"
-  pout=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$PEER" "sh '$PEER_ORC' role" 2>>"$LOGS/peer.err" < /dev/null)
+  pout=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$PEER" "sh '$PEER_ORC' role" 2>>"$LOGS/peer.err" < /dev/null 9>&-)
   prc=$?
   [ $prc -eq 255 ] && return 1
   [ $prc -eq 0 ] || return 2
@@ -174,13 +513,12 @@ peer_ask() {
   case "$3" in service=running|service=stopped|service=unknown) PSVC=${3#service=} ;; *) return 2 ;; esac
   return 0
 }
-# Fence the other machine at epoch $1. 0 only when it says it is fenced at that epoch with its service
-# confirmed stopped (O8).
+# Fence the other machine at epoch $1. 0 only when its whole answer is exactly the one line
+# "FENCED at epoch $1; service stopped (confirmed)" (O8; r3 item 4: no substring, no other line).
 peer_fence() {
-  fout=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$PEER" "sh '$PEER_ORC' fence $1" 2>>"$LOGS/peer.err" < /dev/null) || { printf '%s\n' "$fout" >> "$LOGS/peer.err"; return 1; }
+  fout=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$PEER" "sh '$PEER_ORC' fence $1" 2>>"$LOGS/peer.err" < /dev/null 9>&-) || { printf '%s\n' "$fout" >> "$LOGS/peer.err"; return 1; }
   printf '%s\n' "$fout" >> "$LOGS/peer.err"
-  case "$fout" in *"FENCED at epoch $1; service stopped (confirmed)"*) return 0 ;; esac
-  return 1
+  [ "$fout" = "FENCED at epoch $1; service stopped (confirmed)" ]
 }
 stamp_time() {
   # 20261222T120000Z -> hh:mm on this machine's clock
@@ -192,21 +530,26 @@ free_name() {
   while [ -e "$fnc" ] || [ -L "$fnc" ]; do fnn=$((fnn+1)); [ $fnn -gt 99 ] && return 1; fnc=$1-$fnn; done
   printf '%s\n' "$fnc"
 }
-# A folder of ours (O12): created 0700 when missing; refused when it is a link, not a folder, or not ours.
+# A folder of ours (O12): created 0700 when missing; refused when it is a link, not a folder, or not ours. r3 SHOULD 10:
+# the chain from $BASE down is checked too ($BASE a real folder of this account; callers check each level in turn).
 private_dir() {
+  [ -d "$BASE" ] && [ ! -L "$BASE" ] && [ -O "$BASE" ] || return 1
   [ -L "$1" ] && return 1
   if [ ! -e "$1" ]; then mkdir "$1" || return 1; fi
-  [ -d "$1" ] && [ -O "$1" ] && chmod 700 "$1"
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && chmod 700 "$1"
 }
 
 # kittrial-kmzx r2 items 8 and 10 (KMZX-02, O10, O11, O14): what a copy must be before anything reads it.
 #   manifest  every line of the ROOT SHA256SUMS is "<sha256>  ./<plain relative path>"; the folder holds only files
-#             and folders; the files listed are exactly the regular files present, less the root SHA256SUMS
-#   subset    the same lines, and each listed path a regular file reached without a link (other files may be there)
+#             and folders; the files listed are exactly the regular files present, less the root SHA256SUMS; and the
+#             folders present are exactly the folders of the listed files plus those SHA256SUMS.dirs lists (r3 item 6:
+#             an empty extra folder too)
 #   records   backup-status.json and backup-copy-run.json pass the kit's own validators, both say complete for the
 #             same projects, the run names this status record by its sha256, each sidecar is the one the run wrote,
-#             and the current web-state pair is there, as the backup recorded it. Prints the project names.
-# Only after "manifest" or "subset" does sha256sum -c read the listed paths.
+#             the current web-state pair is there, as the backup recorded it, and (r3 item 7) each web-state file and
+#             the status record have the sha256 ship recorded in orc-ship.json. Prints the project names.
+# Only after "manifest" does sha256sum -c read the listed paths. r3 item 6: there is no partial ("subset") check: a
+# copy is used only after it was copied into a private folder and checked there in full.
 CHECK_PY='
 import hashlib, json, os, re, stat, sys
 kit, top = sys.argv[1], sys.argv[2]
@@ -232,8 +575,25 @@ try:
         no("%s is not a folder" % top)
 except OSError:
     no("%s is missing" % top)
-if "manifest" in modes or "subset" in modes:
-    present, odd = set(), []
+def plain_lines(rel_name, pattern):
+    try:
+        text = regular(rel_name).decode("utf-8")
+    except UnicodeDecodeError:
+        no("%s is not text" % rel_name)
+    if not text.endswith("\n"):
+        no("%s does not end with a line end" % rel_name)
+    found = []
+    for line in text[:-1].split("\n"):
+        match = re.fullmatch(pattern, line)
+        if not match:
+            no("%s has a line that is not the checksum of a plain path: %r" % (rel_name, line[:80]))
+        rel = match.group(match.lastindex)
+        if any(part in ("", ".", "..") for part in rel[2:].split("/")):
+            no("%s lists a path that is not a plain path inside the copy: %r" % (rel_name, rel[:80]))
+        found.append(match.groups())
+    return found
+if "manifest" in modes:
+    present, folders, odd = set(), set(), []
     for folder, dirs, files in os.walk(top):
         for name in dirs + files:
             path = os.path.join(folder, name)
@@ -241,36 +601,31 @@ if "manifest" in modes or "subset" in modes:
             rel = "./" + os.path.relpath(path, top)
             if stat.S_ISREG(mode):
                 present.add(rel)
-            elif not stat.S_ISDIR(mode):
+            elif stat.S_ISDIR(mode):
+                folders.add(rel)
+            else:
                 odd.append(rel)
-    if odd and "manifest" in modes:
+    if odd:
         no("it holds something that is not a file or a folder: %r" % odd[0][:80])
-    try:
-        text = regular("SHA256SUMS").decode("utf-8")
-    except UnicodeDecodeError:
-        no("SHA256SUMS is not text")
-    if not text.endswith("\n"):
-        no("SHA256SUMS does not end with a line end")
     listed = {}
-    for line in text[:-1].split("\n"):
-        found = re.fullmatch(r"([0-9a-f]{64})  (\./[^\x00-\x1f\x7f\\]+)", line)
-        if not found:
-            no("SHA256SUMS has a line that is not the checksum of a plain path: %r" % line[:80])
-        rel = found.group(2)
-        if any(part in ("", ".", "..") for part in rel[2:].split("/")):
-            no("SHA256SUMS lists a path that is not a plain path inside the copy: %r" % rel[:80])
+    for digest, rel in plain_lines("SHA256SUMS", r"([0-9a-f]{64})  (\./[^\x00-\x1f\x7f\\]+)"):
         if rel in listed:
             no("SHA256SUMS lists %r twice" % rel[:80])
-        listed[rel] = found.group(1)
-    if "manifest" in modes:
-        want = present - {"./SHA256SUMS"}
-        if set(listed) != want:
-            no("the files present are not the files SHA256SUMS lists (present, not listed: %s; listed, not present: %s)"
-               % (sorted(want - set(listed))[:3], sorted(set(listed) - want)[:3]))
-    else:
-        for rel in sorted(listed):
-            if rel not in present:
-                no("%r is listed in SHA256SUMS but is not a regular file reached without a link" % rel[:80])
+        listed[rel] = digest
+    want = present - {"./SHA256SUMS"}
+    if set(listed) != want:
+        no("the files present are not the files SHA256SUMS lists (present, not listed: %s; listed, not present: %s)"
+           % (sorted(want - set(listed))[:3], sorted(set(listed) - want)[:3]))
+    expected = set()
+    for rel in listed:
+        parts = rel[2:].split("/")
+        for end in range(1, len(parts)):
+            expected.add("./" + "/".join(parts[:end]))
+    if "./SHA256SUMS.dirs" in listed:
+        expected |= {found[0] for found in plain_lines("SHA256SUMS.dirs", r"(\./[^\x00-\x1f\x7f\\]+)")}
+    if folders != expected:
+        no("the folders present are not the folders the copy lists (present, not listed: %s; listed, not present: %s)"
+           % (sorted(folders - expected)[:3], sorted(expected - folders)[:3]))
 if "records" in modes:
     sys.path.insert(0, kit)
     import admin
@@ -326,6 +681,22 @@ if "records" in modes:
     for name in PAIR:
         if len(regular(name)) != recorded[name]:
             no("%s is not the file this backup wrote (its size differs)" % name)
+    # kittrial-kmzx r3 item 7: ship measured the pair and the status record right after its own backup and found them
+    # unchanged after the copy; the copy must hold exactly those bytes.
+    try:
+        shipped = json.loads(regular("orc-ship.json").decode("utf-8"))
+    except ValueError:
+        no("orc-ship.json is not the record ship writes")
+    web = shipped.get("web_state") if isinstance(shipped, dict) else None
+    if not isinstance(web, dict) or set(web) != set(PAIR) or shipped.get("schema_version") != 1:
+        no("orc-ship.json is not the record ship writes")
+    for name in PAIR:
+        data = regular(name)
+        entry = web[name]
+        if not isinstance(entry, dict) or entry.get("sha256") != sha(data) or entry.get("bytes") != len(data):
+            no("%s is not the file ship recorded for this backup (its sha256 differs)" % name)
+    if shipped.get("backup_status_sha256") != sha(status_raw):
+        no("orc-ship.json names another completeness record than this backup-status.json")
     print("\n".join(names))
 '
 check_copy() { "$PY" -I -c "$CHECK_PY" "$KIT" "$@"; }
@@ -361,20 +732,38 @@ number() { case "$2" in ''|*[!0-9]*) die "$1 in orc.conf must be a whole number"
 # A freshly prepared runtime: start its service once, wait until it answers, stop it. restore-new refuses a
 # runtime whose database was never started ("Start the office service once, stop it"). $1 root, $2 port,
 # $3 config file (written here, local only, removed after), $4 log folder.
+# kittrial-kmzx r3 item 3: the warm-up child (WPID) and its settings file (WCFG) belong to every cleanup handler, so an
+# interrupt at any point stops the child and removes the file (warm_end).
 warm_up() {
   number PORT "$2"
+  WCFG=$3
   "$PY" -I -c "$CONFIG_PY" tunnel "" "$2" "$1" "$BASE" off "" "" > "$3" || return 1
-  mkdir -p "$4" || { rm -f "$3"; return 1; }
-  nohup "$PY" "$KIT/office_service.py" run --root "$1" --logs "$4" --config "$3" --port "$2" --stop-seconds 5 > "$4/warm-up.out" 2>&1 &
-  wpid=$!; wok=no; wi=0
+  mkdir -p "$4" || return 1
+  nohup "$PY" "$KIT/office_service.py" run --root "$1" --logs "$4" --config "$3" --port "$2" --stop-seconds 5 > "$4/warm-up.out" 2>&1 9>&- &
+  WPID=$!; wok=no; wi=0
   while [ $wi -lt 30 ]; do
     sleep 2; wi=$((wi+1))
-    kill -0 "$wpid" 2>/dev/null || break
+    kill -0 "$WPID" 2>/dev/null || break
     case "$("$PY" "$KIT/office_service.py" health --root "$1" --port "$2" 2>&1)" in *db=up*web=up*) wok=yes; break ;; esac
   done
-  kill -TERM "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
-  rm -f "$3"
+  warm_end || return 1
   [ "$wok" = yes ]
+}
+# Stop the warm-up child and remove its settings file; 1 (said) when the child is still there or the file stays.
+warm_end() {
+  wer=0
+  if [ -n "${WPID:-}" ]; then
+    kill -TERM "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null
+    if kill -0 "$WPID" 2>/dev/null; then kill -KILL "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null; fi
+    if kill -0 "$WPID" 2>/dev/null; then say "WARNING: the warm-up service (pid $WPID) did not stop"; wer=1; fi
+    WPID=
+  fi
+  if [ -n "${WCFG:-}" ]; then
+    rm -f "$WCFG"
+    if [ -e "$WCFG" ]; then say "WARNING: could not remove $WCFG"; wer=1; fi
+    WCFG=
+  fi
+  return $wer
 }
 need_install() { [ -x "$PY" ] || die "not installed yet: run  sh orc.sh setup"; }
 hc() { [ -f "$CFG" ] || die "no settings file yet: run  sh orc.sh setup"; if [ "$MODE" = tunnel ]; then "$@"; else "$@" --config "$CFG"; fi; }
@@ -468,10 +857,14 @@ unit_write() {
     echo "WantedBy=default.target"
   } > "$UNIT.new" && mv "$UNIT.new" "$UNIT"
 }
-# What systemd LOADED runs the gate first, and nothing changed on disk since (O6).
+# What systemd LOADED runs (O6; r3 item 5): exactly one ExecStartPre, exactly  /bin/sh SELF gate, and exactly one
+# ExecStart, exactly the office service of this installation, neither with its failure ignored; and nothing changed
+# on disk since (the unit and its drop-ins).
 unit_loaded_ok() {
-  ulv=$(systemctl --user show -p ExecStartPre --value "$UNITNAME.service" 2>/dev/null) || return 1
-  case "$ulv" in *"$SELF gate"*) ;; *) return 1 ;; esac
+  ulp=$(systemctl --user show -p ExecStartPre --value "$UNITNAME.service" 2>/dev/null) || return 1
+  uls=$(systemctl --user show -p ExecStart --value "$UNITNAME.service" 2>/dev/null) || return 1
+  { printf '%s\n' "$ulp" | sed 's/^/ExecStartPre=/'; printf '%s\n' "$uls" | sed 's/^/ExecStart=/'; } \
+    | helper unit-check "$SELF" "$PY" "$KIT" "$RT" "$LOGS" "$CFG" "$PORT" || return 1
   [ "$(systemctl --user show -p NeedDaemonReload --value "$UNITNAME.service" 2>/dev/null)" = no ]
 }
 # kittrial-kmzx r2 item 3 (O6): an installed unit that predates the role gate (or differs from it) is rewritten,
@@ -504,10 +897,12 @@ OnCalendar=*-*-* 19:30:00 America/Toronto' ;;
     drill) TNAME=$UNITNAME-drill; TCAL='OnCalendar=Sun *-*-* 03:00:00 America/Toronto' ;;
   esac
 }
+# kittrial-kmzx r3 item 3: 1 (said) on any failure, never an exit: a timer failure after a role change is reported
+# and does not undo the role change.
 timer_enable() {
   timer_names "$1"; TWHAT=$1
-  tself=$(sdq "$SELF") && tpath=$(sdq "PATH=$PATH") || die "a path here cannot be written into a systemd unit"
-  mkdir -p "$UNITDIR" || die "cannot create $UNITDIR"
+  tself=$(sdq "$SELF") && tpath=$(sdq "PATH=$PATH") || { say "a path here cannot be written into a systemd unit"; return 1; }
+  mkdir -p "$UNITDIR" || { say "cannot create $UNITDIR"; return 1; }
   {
     echo "# Written by orc.sh timer on. Orchestra office $TWHAT for $(sdtext "$BASE")"
     echo "[Unit]"
@@ -531,8 +926,8 @@ timer_enable() {
     echo "WantedBy=timers.target"
   } > "$UNITDIR/$TNAME.timer"
   rm -f "$UNITDIR/$TNAME.timer.off"
-  systemctl --user daemon-reload || die "systemd did not accept $UNITDIR/$TNAME.timer"
-  systemctl --user enable --now "$TNAME.timer" || die "could not enable $TNAME.timer"
+  systemctl --user daemon-reload || { say "systemd did not accept $UNITDIR/$TNAME.timer"; return 1; }
+  systemctl --user enable --now "$TNAME.timer" || { say "could not enable $TNAME.timer"; return 1; }
   if [ "$TWHAT" = ship ]; then
     # The kit does not read  sh orc.sh ship  as a backup schedule; record it, so project setup reads done.
     OP=$("$PY" "$KIT/admin.py" --root "$RT" operators list 2>/dev/null | "$PY" -c 'import sys,json; o=json.load(sys.stdin).get("operators") or []; print(o[0] if o else "")' 2>/dev/null)
@@ -547,18 +942,43 @@ timer_enable() {
 }
 timer_disable() {
   timer_names "$1"
-  [ -f "$UNITDIR/$TNAME.timer" ] || return 0
+  if [ ! -f "$UNITDIR/$TNAME.timer" ]; then
+    # r3 item 3: no unit file of ours, but systemd may still have the timer enabled (a crash between the steps).
+    if [ "$(systemctl --user is-enabled "$TNAME.timer" 2>/dev/null)" = enabled ]; then
+      systemctl --user disable --now "$TNAME.timer" >/dev/null 2>&1 || { say "systemd could not disable $TNAME.timer"; return 1; }
+    fi
+    return 0
+  fi
   systemctl --user disable --now "$TNAME.timer" >/dev/null 2>&1 || say "WARNING: systemd could not disable $TNAME.timer"
-  mv "$UNITDIR/$TNAME.timer" "$UNITDIR/$TNAME.timer.off" || die "could not rename $TNAME.timer"
+  mv "$UNITDIR/$TNAME.timer" "$UNITDIR/$TNAME.timer.off" || { say "could not rename $TNAME.timer"; return 1; }
   systemctl --user daemon-reload
   say "TIMER OFF: $TNAME.timer (kept as $TNAME.timer.off)"
 }
+# Whether this machine uses the timers: $TIMERS says on or off; without it (r3 item 3: an installation from before
+# timer on  recorded itself), an enabled timer file of ours says on.
+timers_on() {
+  case "$(cat "$TIMERS" 2>/dev/null)" in on) return 0 ;; off) return 1 ;; esac
+  [ -f "$UNITDIR/$UNITNAME-ship.timer" ] || [ -f "$UNITDIR/$UNITNAME-drill.timer" ]
+}
 timers_set() {
-  [ "$(cat "$TIMERS" 2>/dev/null)" = on ] || return 0
+  timers_on || return 0
   case "$1" in
-    primary) timer_disable drill; timer_enable ship ;;
-    spare|fenced) timer_disable ship; timer_enable drill ;;
+    primary) timer_disable drill && timer_enable ship ;;
+    spare|fenced) timer_disable ship && timer_enable drill ;;
   esac
+}
+TIMERS_WARN="WARNING: the timers could not be set for the new role (see the line above); the role change stands. Once systemd takes them:  sh orc.sh timer on"
+# kittrial-kmzx r3 item 3: this machine fences itself at epoch $1 ($2: why). The marker first (no start passes the
+# gate from here on), then the writer stopped and CONFIRMED stopped, and only then the timers. 0 when the stop is
+# confirmed; 1 when the service may still run.
+self_fence() {
+  role_write fenced "$1" "$2" || die "could not write the role marker $ROLEF (it still says $ROLE $EPOCH): stop the service by hand"
+  # Run by systemd as the unit's ExecStartPre: the service command has not run, and this gate's refusal keeps it so.
+  if [ -n "${INVOCATION_ID:-}" ] && managed && [ "$(systemctl --user is-active "$UNITNAME.service" 2>/dev/null)" = activating ]; then :
+  elif [ "$(svc_state)" != stopped ]; then stop_service || return 1
+  fi
+  timers_set fenced >&2 || say "$TIMERS_WARN" >&2
+  return 0
 }
 # kittrial-kmzx r2 item 2 (O2): a take-over keeps a record (the journal) from its first change to its end. While
 # it is there and that take-over is not running, nothing starts here until  sh orc.sh recover  put things back.
@@ -569,43 +989,79 @@ journal_blocks() {
   [ -r "/proc/$jp/cmdline" ] && tr '\0' ' ' < "/proc/$jp/cmdline" | grep -q -- "$ME take-over" && return 1
   return 0
 }
-journal_write() {
-  {
-    printf 'J_PID=%s\n' "$$"
-    printf 'J_STEP=%s\n' "$1"
-    printf 'J_ROLE0=%s\nJ_EPOCH0=%s\nJ_NEW=%s\nJ_NOW=%s\nJ_COPY=%s\n' "$ROLE0" "$EPOCH0" "$NEW" "$NOW" "$C"
-    printf 'J_ASIDE=%s\n' "$(shq "$ASIDE")"
-  } > "$JOURNAL.new" && mv "$JOURNAL.new" "$JOURNAL"
+# kittrial-kmzx r3 item 2: the journal is one complete record, written durably (temporary file, fsync, rename, fsync of
+# the folder) before the first path change, and read back by recover as data, never as shell. Its fields: this pid, the
+# step (begin, restoring, fencing, switching, started), the role and epoch before, the new epoch, the highest epoch this
+# take-over may have reached (the new one from the moment it tries the fence), its time stamp, the copy, the name and
+# identity (device:inode) of the runtime set aside, and the identity of the runtime it prepared.
+journal_text() {
+  printf 'J_PID=%s\nJ_STEP=%s\nJ_ROLE0=%s\nJ_EPOCH0=%s\nJ_NEW=%s\nJ_HIGH=%s\nJ_NOW=%s\nJ_COPY=%s\nJ_ASIDE=%s\nJ_ASIDE_ID=%s\nJ_RTID=%s\n' \
+    "$$" "$1" "$ROLE0" "$EPOCH0" "$NEW" "$HIGH" "$NOW" "$C" "$ASIDE" "$ASIDE_ID" "$RTID"
 }
+journal_create() { journal_text "$1" | helper write "$JOURNAL" create; }
+journal_write() { journal_text "$1" | helper write "$JOURNAL" replace; }
 # Put the spare back as it was: the service stopped and CONFIRMED stopped, the restored runtime set aside under a
-# free name, the spare's own runtime back, the marker as it was. Used by take-over and by recover.
+# free name, the spare's own runtime back (r3: only the folder with the identity the journal recorded, by renames that
+# replace and nest nothing). Used by take-over and by recover.
 put_back() {
-  pb_ok=yes; KEPT=
-  pbs=$(svc_state)
-  if [ "$pbs" != stopped ]; then stop_service || pb_ok=no; fi
-  [ "$(svc_state)" = stopped ] || pb_ok=no
-  if [ "$pb_ok" = yes ] && { [ -e "$RT" ] || [ -L "$RT" ]; } && { [ -z "$ASIDE" ] || [ -d "$ASIDE" ]; }; then
-    KEPT=$(free_name "$BASE/runtime.next.failed-$NOW") && mv "$RT" "$KEPT" && [ ! -e "$RT" ] || pb_ok=no
+  KEPT=
+  if [ "$(svc_state)" != stopped ]; then stop_service || return 1; fi
+  [ "$(svc_state)" = stopped ] || return 1
+  if [ -n "$ASIDE" ]; then
+    if [ -e "$ASIDE" ] || [ -L "$ASIDE" ]; then
+      if [ "$(helper id "$ASIDE")" != "$ASIDE_ID" ]; then
+        say "$ASIDE is not the runtime this take-over set aside (another folder has its name): nothing was moved"; return 1
+      fi
+      if [ -e "$RT" ] || [ -L "$RT" ]; then
+        KEPT=$(free_name "$BASE/runtime.next.failed-$NOW") && mvnr "$RT" "$KEPT" || return 1
+      fi
+      mvnr "$ASIDE" "$RT" || return 1
+    elif [ "$(helper id "$RT" 2>/dev/null)" != "$ASIDE_ID" ]; then
+      say "neither $ASIDE nor $RT is the runtime this take-over set aside: nothing was moved"; return 1
+    fi
+  elif [ -e "$RT" ] || [ -L "$RT" ]; then
+    KEPT=$(free_name "$BASE/runtime.next.failed-$NOW") && mvnr "$RT" "$KEPT" || return 1
   fi
-  if [ "$pb_ok" = yes ] && [ -n "$ASIDE" ] && [ -d "$ASIDE" ]; then
-    mv "$ASIDE" "$RT" && [ -d "$RT" ] && [ ! -e "$ASIDE" ] || pb_ok=no
-  fi
-  [ "$pb_ok" = yes ]
+  return 0
+}
+# The epoch a rollback writes: never lower than any epoch this take-over may have reached, or the marker says now.
+rollback_epoch() {
+  RBE=$EPOCH0
+  [ "$HIGH" -gt "$RBE" ] && RBE=$HIGH
+  [ "$EPOCH" -gt "$RBE" ] && RBE=$EPOCH
+  return 0
 }
 failed() {
   trap - INT TERM HUP
+  warm_end
+  if [ -n "${UC:-}" ] && [ -e "$UC" ]; then
+    rm_tree "$UC"
+    if [ -e "$UC" ]; then say "WARNING: could not remove the private copy $UC (it is kept)"; fi
+  fi
   put_back; fok=$?
-  role_write "$ROLE0" "$EPOCH0" "take-over failed: $1"
-  if [ $fok -eq 0 ]; then
+  # r3 item 2: the role marker goes back through this rollback, at the highest epoch reached, never by an exit.
+  rok=1
+  if role_get; then rollback_epoch; role_write "$ROLE0" "$RBE" "take-over failed: $1" && rok=0; fi
+  if [ $fok -eq 0 ] && [ $rok -eq 0 ]; then
+    timers_set "$ROLE0" >&2 || say "$TIMERS_WARN" >&2
     rm -f "$JOURNAL" "$BASE/take-over.names"
     if [ -n "$KEPT" ]; then kept="the restored runtime is kept as $(basename "$KEPT")"; else kept="no restored runtime was left"; fi
-    die "TAKE-OVER FAILED: $1. This machine is $ROLE0 again, its service is stopped (confirmed) and its own runtime is back in place; $kept."
+    die "TAKE-OVER FAILED: $1. This machine is $ROLE0 again (epoch $RBE), its service is stopped (confirmed) and its own runtime is back in place; $kept."
+  fi
+  if [ $fok -eq 0 ]; then
+    die "TAKE-OVER FAILED: $1. The service is stopped (confirmed) and this machine's own runtime is back in place, but the role marker $ROLEF could not be set back to $ROLE0 (${RGWHY:-see the line above}). The record is $JOURNAL: once the marker is fixed, run  sh orc.sh recover"
   fi
   die "TAKE-OVER FAILED: $1. Putting things back did NOT finish (the service could not be confirmed stopped, or a folder could not be moved). The record is $JOURNAL: once the cause is fixed, run  sh orc.sh recover"
 }
-# The runtime that now runs is the one this take-over restored: its database paths name it, and it holds every
-# restored project (O1, O2).
+# The runtime that now runs is the one this take-over restored (O1, O2; r3 item 5): the running process (systemd's
+# MainPID, or the confirmed background pid) runs exactly the office service of $RT, holds $RT/office-service.lock open,
+# $RT is the folder this take-over prepared (RTID), its database paths name it, and it holds every restored project.
 runtime_ok() {
+  if managed; then rpid=$(systemctl --user show -p MainPID --value "$UNITNAME.service" 2>/dev/null); else rpid=$(svc_pid); fi
+  case "$rpid" in ''|0|*[!0-9]*) say "the running service has no process id to check"; return 1 ;; esac
+  helper argv "$rpid" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port "$PORT" --stop-seconds 5 \
+    || { say "the running process (pid $rpid) is not the office service of $RT"; return 1; }
+  helper serves "$rpid" "$RT" "$RTID" || return 1
   "$PY" -I -c 'import json, os, sys
 rt, names = sys.argv[1], sys.argv[2]
 server = json.load(open(os.path.join(rt, "server.json")))
@@ -613,6 +1069,94 @@ ok = server.get("data_dir") == os.path.join(rt, "data") \
     and (server.get("listener") or {}).get("socket") == os.path.join(rt, "mysql.sock")
 ok = ok and all(os.path.isdir(os.path.join(rt, "projects", n)) for n in open(names).read().split())
 sys.exit(0 if ok else 1)' "$RT" "$BASE/take-over.names" 2>/dev/null
+}
+# kittrial-kmzx r3 item 6: copy the copy $1 into the new private folder $2, check it there in full (manifest and
+# records, then every checksum), and only then move its files into the backups folder $3 by renames that replace
+# nothing. The project names go to $4, the check's messages to $5.
+use_copy() {
+  mkdir -m 700 "$2" || return 1
+  cp -pR "$1/." "$2/" || return 1
+  check_copy "$2" manifest records > "$4" 2> "$5" || return 1
+  (cd "$2" && sha256sum -c --quiet --strict SHA256SUMS) >> "$5" 2>&1 || return 1
+  for e in "$2"/* "$2"/.[!.]* "$2"/..?*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    case "${e##*/}" in SHA256SUMS|SHA256SUMS.dirs|orc-ship.json) continue ;; esac
+    mvnr "$e" "$3/${e##*/}" || return 1
+  done
+  rm_tree "$2"
+}
+# kittrial-kmzx r3 item 1: the gate run by systemd (ExecStartPre) while an  orc.sh start  holds the lock. That start
+# made the admission itself, under the lock, and left this one-use record of it (its pid and epoch): it is taken by
+# one rename (a second gate finds nothing), and counts only while the lock is held, the pid is that start, running,
+# and the marker still says primary at that epoch.
+admit_take() {
+  ga=$BASE/gate.admit
+  [ -f "$ga" ] && [ ! -L "$ga" ] || return 1
+  gu=$BASE/gate.admit.used-$$
+  mvnr "$ga" "$gu" 2>/dev/null || return 1
+  apid=; aepoch=
+  { read -r apid aepoch _ < "$gu"; } 2>/dev/null
+  rm -f "$gu"
+  case "$apid" in ''|0*|*[!0-9]*) return 1 ;; esac
+  lock_busy || { role_log "gate: an admission record was there, but no start holds the lock: ignored"; return 1; }
+  [ -r "/proc/$apid/cmdline" ] || return 1
+  a1=$(tr '\0' '\n' < "/proc/$apid/cmdline" | sed -n 2p); a2=$(tr '\0' '\n' < "/proc/$apid/cmdline" | sed -n 3p)
+  [ "$a2" = start ] || return 1
+  case "$a1" in /*) ap=$a1 ;; *) ap=$(readlink "/proc/$apid/cwd")/$a1 ;; esac
+  [ "$ap" -ef "$SELF" ] || return 1
+  role_get || return 1
+  [ "$ROLE" = primary ] && [ "$aepoch" = "$EPOCH" ] || return 1
+  say "gate: admitted by  orc.sh start  (pid $apid), which holds $LOCKF, at epoch $EPOCH"
+}
+# The admission (the gate's rules), made under the lock: by start before it starts the service, and by the gate
+# itself when systemd starts the unit without  orc.sh start  (a boot, a restart). $1: the typed reason of
+# start --spare-is-stopped (only start has one). Returns 0 to admit; refuses with die.
+gate_check() {
+  journal_blocks && die "a take-over did not finish here (its record is $JOURNAL): run  sh orc.sh recover  first"
+  role_read
+  case "$ROLE" in
+    primary) ;;
+    spare) die "this machine is the spare: its service starts only through  sh orc.sh take-over" ;;
+    fenced) die "this machine was fenced: the other machine took over (epoch $EPOCH). It stays stopped until a fail-back" ;;
+    *) die "no role set: sh orc.sh role primary (or spare)" ;;
+  esac
+  # O7: an empty PEER passes only on a machine that says it is alone.
+  if [ -z "$PEER" ]; then
+    [ "$SINGLE_MACHINE" = yes ] || die "no other machine is named (PEER is empty in orc.conf), and SINGLE_MACHINE is not yes: set PEER and PEER_ORC, or SINGLE_MACHINE=yes on a one-machine installation"
+    say "gate: primary, a one-machine installation (SINGLE_MACHINE=yes)"; return 0
+  fi
+  [ "$SINGLE_MACHINE" = yes ] && die "SINGLE_MACHINE=yes, but PEER names another machine in orc.conf: say which"
+  peer_ask; prc=$?
+  if [ $prc -eq 0 ]; then
+    if [ "$PROLE" = primary ]; then
+      if [ "$PEPOCH" -gt "$EPOCH" ]; then
+        gep=$EPOCH
+        self_fence "$PEPOCH" "the gate found the other machine primary at a newer epoch" \
+          || die "the other machine took over (epoch $PEPOCH, ours $gep): this one is now fenced, but its service could not be confirmed stopped: stop it by hand"
+        die "the other machine took over (epoch $PEPOCH, ours $gep): this one is now fenced and stays stopped"
+      fi
+      die "the other machine also says primary (epoch $PEPOCH, ours $EPOCH): both must never run; nothing started"
+    fi
+    [ "$PSVC" = stopped ] || die "the other machine ($PROLE) has its service running, or cannot say it is stopped ($PSVC): nothing started"
+    rm -f "$BASE/status.line"
+    say "gate: primary (epoch $EPOCH); the other machine is $PROLE and stopped"; return 0
+  fi
+  [ $prc -eq 1 ] || die "the other machine answered something that is not a role line: nothing started"
+  # O7: the typed reason counts for this start only: it is an argument of this start, never a file a later boot finds.
+  if [ -n "${1:-}" ]; then
+    role_log "gate: the other machine does not answer; started on the typed reason: $1"
+    rm -f "$BASE/status.line"
+    say "gate: the other machine does not answer; started on the typed reason"; return 0
+  fi
+  echo 'primary: NOT STARTED, spare unreachable; type: sh orc.sh start --spare-is-stopped "reason"' > "$BASE/status.line"
+  role_log "gate: refused, the other machine does not answer"
+  die 'primary: NOT STARTED, spare unreachable; type: sh orc.sh start --spare-is-stopped "reason"'
+}
+# kittrial-kmzx r3 SHOULD 9: a project name, checked before it names a log file.
+project_name() {
+  case "$1" in [a-z][a-z0-9]*) ;; *) die "$1 is not a project name (a lowercase letter, then 1 to 23 lowercase letters or digits)" ;; esac
+  case "$1" in *[!a-z0-9]*) die "$1 is not a project name (a lowercase letter, then 1 to 23 lowercase letters or digits)" ;; esac
+  [ ${#1} -ge 2 ] && [ ${#1} -le 24 ] || die "$1 is not a project name (a lowercase letter, then 1 to 23 lowercase letters or digits)"
 }
 
 case "$1" in
@@ -632,6 +1176,7 @@ setup)
   say "SETUP DONE. Next:  sh orc.sh role primary  (or spare; a one-machine installation sets SINGLE_MACHINE=yes in orc.conf and says primary), then  sh orc.sh user NAME, then  sh orc.sh start" ;;
 user)
   need_install; [ -n "$2" ] || die "give a user name:  sh orc.sh user NAME"
+  lock_take
   must_be_stopped "stop the service first (sh orc.sh stop): a user made while it runs is lost"
   # Newer kits want the runtime folder named as well, so that they can refuse while a service holds it.
   if grep -q -- '--bootstrap-user needs --root' "$KIT/http_service.py" 2>/dev/null; then
@@ -641,34 +1186,34 @@ user)
   fi ;;
 start)
   need_install
+  # kittrial-kmzx r3 item 1: under the lock from the first read to the registration of the service. start makes the
+  # admission itself (gate_check); systemd's ExecStartPre gate then takes the one-use record start leaves (admit_take).
+  lock_take
   journal_blocks && die "a take-over did not finish here (its record is $JOURNAL): run  sh orc.sh recover  first"
   sst0=$(svc_state)
   [ "$sst0" = running ] && die "already running"
-  [ "$sst0" = stopped ] || die "cannot tell whether the service already runs (systemd did not answer)"
+  [ "$sst0" = stopped ] || die "cannot tell whether the service already runs (systemd did not answer, or the runtime lock cannot be tried)"
+  OVR=
   if [ "$2" = --spare-is-stopped ]; then
-    reason=$(one_line "$3")
     [ -n "$3" ] || die "say why:  sh orc.sh start --spare-is-stopped \"REASON\""
-    role_read
-    # kittrial-kmzx r2 O7: bound to THIS start attempt (its pid, which the gate checks is this start, running)
-    # and to the current epoch; removed when this start ends, whatever happens.
-    trap 'rm -f "$BASE/gate.override"' EXIT
-    trap 'exit 1' INT TERM HUP
-    printf '%s %s %s\n' "$$" "$EPOCH" "$reason" > "$BASE/gate.override" || die "could not write $BASE/gate.override"
-    role_log "start --spare-is-stopped: $reason"
+    OVR=$(one_line "$3")
+    role_log "start --spare-is-stopped: $OVR"
   elif [ -n "$2" ]; then die "start takes no word but  --spare-is-stopped \"REASON\""
   fi
   write_config
+  managed && unit_ensure
+  gate_check "$OVR"
   if managed; then
-    unit_ensure
-  else
-    sh "$SELF" gate || die "the role gate refused the start (see the lines above)"
-  fi
-  if managed; then
+    trap 'rm -f "$BASE/gate.admit"' EXIT
+    trap 'exit 1' INT TERM HUP
+    printf '%s %s\n' "$$" "$EPOCH" | helper write "$BASE/gate.admit" replace || die "could not write $BASE/gate.admit"
     systemctl --user start "$UNITNAME.service" || die "systemd could not start it; see  systemctl --user status $UNITNAME.service"
+    rm -f "$BASE/gate.admit"
   else
-    nohup "$PY" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port "$PORT" --stop-seconds 5 > "$LOGS/run.out" 2>&1 &
+    nohup "$PY" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port "$PORT" --stop-seconds 5 > "$LOGS/run.out" 2>&1 9>&- &
     echo $! > "$PIDF"
   fi
+  lock_release
   i=0; while [ $i -lt 30 ]; do
     sleep 2; i=$((i+1))
     if ! running; then
@@ -680,6 +1225,7 @@ start)
   done
   die "not up after 60 seconds: $out  (see $LOGS)" ;;
 stop)
+  lock_take
   sst=$(svc_state)
   [ "$sst" = stopped ] && { say "not running"; exit 0; }
   [ "$sst" = unknown ] && die "cannot tell whether the service runs (systemd did not answer): nothing was stopped"
@@ -720,6 +1266,7 @@ check)
   need_install; hc "$PY" "$KIT/tools/office_verify.py" --install-root "$IR" --root "$RT" --port "$PORT" ;;
 project)
   need_install; [ -n "$2" ] || die "give a project name:  sh orc.sh project NAME"
+  project_name "$2"
   running || die "start the service first:  sh orc.sh start"
   command -v git >/dev/null || die "no git found; set GITDIR in orc.conf"
   "$PY" "$KIT/admin.py" --root "$RT" add-project "$2" > "$LOGS/add-project-$2.out" 2>&1 || { tail -5 "$LOGS/add-project-$2.out"; die "project not created; see $LOGS/add-project-$2.out"; }
@@ -729,12 +1276,14 @@ stuck)
   "$PY" "$KIT/admin.py" --root "$RT" project-creations --attention || die "this release cannot list unfinished creations" ;;
 finish)
   need_install; [ -n "$2" ] || die "give the project name:  sh orc.sh finish NAME"
+  project_name "$2"
   running || die "start the service first:  sh orc.sh start"
   command -v git >/dev/null || die "no git found; set GITDIR in orc.conf"
   "$PY" "$KIT/admin.py" --root "$RT" finish-project "$2" > "$LOGS/finish-project-$2.out" 2>&1 || { tail -5 "$LOGS/finish-project-$2.out"; die "not finished; see $LOGS/finish-project-$2.out  (if it says the project was not initialized:  sh orc.sh unstick $2 )"; }
   tail -2 "$LOGS/finish-project-$2.out"; say "PROJECT $2 FINISHED (details in $LOGS/finish-project-$2.out)" ;;
 unstick)
   need_install; [ -n "$2" ] || die "give the project name:  sh orc.sh unstick NAME"
+  project_name "$2"
   running || die "start the service first:  sh orc.sh start"
   # The kit wants a listed operator's name on this command; the coordinator made by coord.sh is one.
   OP=$("$PY" "$KIT/admin.py" --root "$RT" operators list 2>/dev/null | "$PY" -c 'import sys,json; o=json.load(sys.stdin).get("operators") or []; print(o[0] if o else "")' 2>/dev/null)
@@ -742,24 +1291,28 @@ unstick)
   "$PY" "$KIT/admin.py" --root "$RT" remove-creation "$2" --actor "$OP" --reason "set aside with orc.sh unstick by $(id -un)" > "$LOGS/remove-creation-$2.out" 2>&1 || { tail -5 "$LOGS/remove-creation-$2.out"; die "not set aside; see $LOGS/remove-creation-$2.out"; }
   tail -2 "$LOGS/remove-creation-$2.out"; say "CREATION OF $2 SET ASIDE (nothing deleted; the name $2 cannot be used again; details in $LOGS/remove-creation-$2.out)" ;;
 backup)
-  need_install; running || die "start the service first"
+  need_install
+  # kittrial-kmzx r3 item 7: every backup orc.sh runs is under the lock, so none runs inside a ship.
+  lock_take
+  running || die "start the service first"
   "$PY" "$KIT/admin.py" --root "$RT" backup --all > "$LOGS/backup.out" 2>&1 || { tail -5 "$LOGS/backup.out"; die "backup failed; see $LOGS/backup.out"; }
   say "BACKUP DONE"; hc "$PY" "$KIT/office_service.py" health --root "$RT" --port "$PORT" ;;
 upgrade)
-  need_install; must_be_stopped "stop the service first:  sh orc.sh stop"
+  need_install; lock_take; must_be_stopped "stop the service first:  sh orc.sh stop"
   release_file
   "$INSTPY" "$HERE/office_release.py" install --archive "$REL" --sha256 "$SHA" --install-root "$IR" || die "install failed; the old release is still in place"
   "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed; run  sh orc.sh back"
   unit_ensure
   say "UPGRADED. Now:  sh orc.sh start" ;;
 back)
-  need_install; must_be_stopped "stop the service first:  sh orc.sh stop"
+  need_install; lock_take; must_be_stopped "stop the service first:  sh orc.sh stop"
   "$INSTPY" "$HERE/office_release.py" rollback --install-root "$IR" || die "could not go back"
   "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed after going back"
   unit_ensure
   say "BACK ON THE PREVIOUS RELEASE. Now:  sh orc.sh start" ;;
 service)
   need_install
+  lock_take
   case "$2" in
   on)
     must_be_stopped "stop the service first:  sh orc.sh stop"
@@ -785,6 +1338,7 @@ ship)
   [ -n "$PEER" ] || die "no spare named: set PEER (SPARE in an older orc.conf) to the ssh name of the spare: NOT SHIPPED"
   [ -n "$PEER_ORC" ] || die "set PEER_ORC (SPARE_ORC in an older orc.conf) to the path of orc.sh on the spare: NOT SHIPPED"
   peer_check || die "the spare is not named safely in orc.conf: NOT SHIPPED"
+  lock_take
   role_read
   [ "$ROLE" = primary ] || die "this machine is not the primary (role: $ROLE): NOT SHIPPED"
   unit_ensure
@@ -794,9 +1348,8 @@ ship)
   if [ "$PROLE" = primary ]; then
     # kittrial-kmzx r2 O9: compare epochs; only a NEWER primary fences this one.
     if [ "$EPOCH" -lt "$PEPOCH" ]; then
-      role_write fenced "$PEPOCH" "ship found the other machine primary (epoch $PEPOCH)"
-      timers_set fenced
-      if [ "$(svc_state)" = stopped ] || stop_service; then
+      # r3 item 3: the marker, the stop CONFIRMED, and only then the timers (self_fence).
+      if self_fence "$PEPOCH" "ship found the other machine primary (epoch $PEPOCH)"; then
         die "the other machine is the primary now (epoch $PEPOCH): this one is stopped and fenced: NOT SHIPPED"
       fi
       die "the other machine is the primary now (epoch $PEPOCH): this one is marked fenced, but its service is still running (the stop failed or cannot be confirmed): stop it by hand: NOT SHIPPED"
@@ -820,8 +1373,11 @@ print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")!="comp
   private_dir "$BASE/ship" || die "$BASE/ship is not a private folder of this account (a link?): NOT SHIPPED"
   STAMP=$(date -u +%Y%m%dT%H%M%SZ); P=$BASE/ship/$STAMP.$$; OUT=$P/$STAMP
   mkdir "$P" || die "$P already exists (two ships at once?): NOT SHIPPED"
-  trap 'rm -rf "$P"; exit 1' INT TERM HUP
-  unship() { trap - INT TERM HUP; rm -rf "$P" || say "WARNING: could not remove the staging folder $P"; die "$1: NOT SHIPPED"; }
+  trap 'rm_tree "$P"; exit 1' INT TERM HUP
+  unship() { trap - INT TERM HUP; rm_tree "$P" || say "WARNING: could not remove the staging folder $P"; die "$1: NOT SHIPPED"; }
+  # kittrial-kmzx r3 item 7: the web-state pair and the completeness record, measured right after this ship's backup
+  # (before), again after the copy (after) and in the copy: all three the same, or a backup ran in between.
+  helper web-snapshot "$RT/backups" > "$P/web.before" || unship "the backup's web state could not be read"
   if ! "$PY" "$KIT/admin.py" --root "$RT" backup-copy "$OUT" > "$LOGS/ship-copy.out" 2>&1; then
     grep '^backup-copy skipped' "$LOGS/ship-copy.out" >&2
     unship "backup-copy did not copy every project (see the lines above and $LOGS/ship-copy.out)"
@@ -829,8 +1385,17 @@ print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")!="comp
   if ! "$PY" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status")!="complete")' "$OUT/backup-copy-run.json" 2>/dev/null; then
     unship "the copy run did not record itself complete (see $LOGS/ship-copy.out)"
   fi
+  helper web-snapshot "$RT/backups" > "$P/web.after" && helper web-snapshot "$OUT" > "$P/web.copy" \
+    || unship "the copy's web state could not be read"
+  cmp -s "$P/web.before" "$P/web.after" && cmp -s "$P/web.before" "$P/web.copy" \
+    || unship "the web state or the completeness record changed while this ship copied it (another backup ran): the copy is not one generation"
+  helper ship-record "$P/web.before" > "$OUT/orc-ship.json" 2>/dev/null || {
+    rm -f "$OUT/orc-ship.json"; check_copy "$OUT" records > /dev/null
+    unship "the copy is not a complete copy with the current web state (see the line above)"; }
   # O10: both records, the same projects, and the current web-state pair, before anything is published.
   check_copy "$OUT" records > /dev/null || unship "the copy is not a complete copy with the current web state (see the line above)"
+  # r3 item 6: every folder of the copy is listed too (SHA256SUMS.dirs), so the spare can tell an extra one.
+  (cd "$OUT" && find . -mindepth 1 -type d | LC_ALL=C sort > SHA256SUMS.dirs) || unship "could not list the folders"
   # O11/O14: every file but the root SHA256SUMS; a file that cannot be hashed stops the ship.
   (cd "$OUT" && find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + > "$P/sums.unsorted") || unship "could not write the checksums (a file could not be read)"
   sort -k2 "$P/sums.unsorted" > "$OUT/SHA256SUMS" || unship "could not write the checksums"
@@ -839,62 +1404,76 @@ print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")!="comp
   # O13: the POSIX tar format keeps the nanosecond modification times the kit's generation evidence reads.
   # O14: the status of tar is kept as well as that of ssh.
   ( tar --format=posix -C "$P" -cf - "$STAMP"; echo $? > "$P/tar.rc" ) \
-    | ssh -o BatchMode=yes -o ConnectTimeout=20 -- "$PEER" "sh '$PEER_ORC' receive $STAMP" > "$LOGS/ship-send.out" 2>&1; xrc=$?
+    | ssh -o BatchMode=yes -o ConnectTimeout=20 -- "$PEER" "sh '$PEER_ORC' receive $STAMP" > "$LOGS/ship-send.out" 2>&1 9>&-; xrc=$?
   if [ "$(cat "$P/tar.rc" 2>/dev/null)" != 0 ] || [ $xrc -ne 0 ]; then
     tail -5 "$LOGS/ship-send.out" >&2
     unship "the spare did not take copy $STAMP (see the lines above and $LOGS/ship-send.out)"
   fi
   trap - INT TERM HUP
-  rm -rf "$P" || say "WARNING: could not remove the staging folder $P"
+  rm_tree "$P" || say "WARNING: could not remove the staging folder $P"
   echo "$STAMP" > "$BASE/ship.last"
   tail -1 "$LOGS/ship-send.out"
   say "SHIPPED $STAMP to the spare" ;;
 receive)
   need_install
-  role_read
-  case "$ROLE" in spare|fenced) ;; *) die "this machine is the $ROLE, not a spare: it takes no copy" ;; esac
-  unit_ensure
-  must_be_stopped "the service runs here: a machine that takes copies must be stopped"
   STAMP=$2
   case "$STAMP" in
     [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
     *) die "receive needs a copy name like 20261222T120000Z" ;;
   esac
+  # kittrial-kmzx r3 item 1: the lock from the first check through the publication.
+  lock_take 300
+  role_read
+  case "$ROLE" in spare|fenced) ;; *) die "this machine is the $ROLE, not a spare: it takes no copy" ;; esac
+  unit_ensure
+  must_be_stopped "the service runs here: a machine that takes copies must be stopped"
   COPIES=$BASE/copies; PART=$BASE/copies/incoming/$STAMP.partial
   private_dir "$COPIES" && private_dir "$COPIES/incoming" || die "$COPIES is not a private folder of this account (a link?)"
-  [ -e "$COPIES/$STAMP" ] && die "copy $STAMP is already here; it is not replaced"
+  { [ -e "$COPIES/$STAMP" ] || [ -L "$COPIES/$STAMP" ]; } && die "copy $STAMP is already here; it is not replaced"
   mkdir "$PART" || die "cannot create $PART"
-  # KMZX-06: an interrupted receive leaves nothing behind.
-  trap 'rm -rf "$PART" "$PART.check"; exit 1' INT TERM HUP
+  # KMZX-06: an interrupted receive leaves nothing behind; r3 SHOULD 10: and says so when it cannot.
+  part_gone() {
+    rm_tree "$PART" 2>/dev/null
+    if [ -e "$PART" ]; then printf '%s' " The partial copy could not be removed: it is kept at $PART (remove it by hand)."; fi
+  }
+  trap 'kept=$(part_gone); [ -n "$kept" ] && printf "orc: %s\n" "$kept" >&2; exit 1' INT TERM HUP
   refuse() {
     trap - INT TERM HUP
-    rm -rf "$PART" "$PART.check"
-    die "copy $STAMP REFUSED: $1"
+    die "copy $STAMP REFUSED: $1.$(part_gone)"
   }
-  tar -xf - -C "$PART" --no-same-owner || refuse "it did not arrive whole"
-  [ "$(ls -A "$PART")" = "$STAMP" ] || refuse "it holds something other than the folder $STAMP"
-  [ -z "$(find "$PART" ! -type f ! -type d)" ] || refuse "it holds something that is not a file or a folder"
-  D=$PART/$STAMP
+  # r3 item 6: every member is checked BEFORE anything is extracted: a regular file or a folder under $STAMP/, no
+  # link of any kind, no absolute path, no "..".
+  cat > "$PART/stream.tar" || refuse "it did not arrive whole"
+  tchk=$(helper tar-check "$PART/stream.tar" "$STAMP" 2>&1) || refuse "$(printf '%s' "$tchk" | sed -n '1s/^orc: //p')"
+  mkdir "$PART/x" && tar -xf "$PART/stream.tar" -C "$PART/x" --no-same-owner || refuse "it did not arrive whole"
+  rm -f "$PART/stream.tar"
+  [ "$(ls -A "$PART/x")" = "$STAMP" ] || refuse "it holds something other than the folder $STAMP"
+  [ -z "$(find "$PART/x" ! -type f ! -type d)" ] || refuse "it holds something that is not a file or a folder"
+  [ -z "$(find "$PART/x" -type f -links +1)" ] || refuse "it holds a hard link"
+  D=$PART/x/$STAMP
   [ -f "$D/SHA256SUMS" ] || refuse "it has no SHA256SUMS"
   # O15: exactly 0700 folders and 0600 files, owned by this account, across the whole copy.
   find "$D" -type d -exec chmod 700 {} + && find "$D" -type f -exec chmod 600 {} + || refuse "its modes could not be set"
   [ -z "$(find "$D" \( -type d ! -perm 700 \) -o \( -type f ! -perm 600 \) -o ! -user "$(id -u)")" ] || refuse "its modes or owner are not 0700/0600 and this account"
   # KMZX-02/O11/O10: the manifest and the records BEFORE sha256sum reads any listed path.
-  check_copy "$D" manifest records > /dev/null 2> "$PART.check" || { cat "$PART.check" >&2; refuse "its file list or its records do not check out"; }
-  (cd "$D" && sha256sum -c --quiet --strict SHA256SUMS) > "$PART.check" 2>&1 || { cat "$PART.check" >&2; refuse "the checksums do not match"; }
-  rm -f "$PART.check"
+  check_copy "$D" manifest records > /dev/null 2> "$PART/check" || { cat "$PART/check" >&2; refuse "its file list or its records do not check out"; }
+  (cd "$D" && sha256sum -c --quiet --strict SHA256SUMS) > "$PART/check" 2>&1 || { cat "$PART/check" >&2; refuse "the checksums do not match"; }
+  rm -f "$PART/check"
   "$PY" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status")!="complete")' "$D/backup-copy-run.json" 2>/dev/null \
     || refuse "its backup-copy-run.json is missing or does not say complete"
   count=$(grep -c '' "$D/SHA256SUMS")
-  mv "$D" "$COPIES/$STAMP" || refuse "could not move it into $COPIES"
+  # r3 item 1: the role again, just before the copy is published, and a rename into a name that must not exist.
+  role_get || refuse "$RGWHY"
+  case "$ROLE" in spare|fenced) ;; *) refuse "this machine became the $ROLE while the copy arrived: it is not published" ;; esac
+  mvnr "$D" "$COPIES/$STAMP" || refuse "it could not be published as $COPIES/$STAMP (something is there now)"
   trap - INT TERM HUP
-  rmdir "$PART" || say "WARNING: could not remove $PART"
+  kept=$(part_gone); [ -n "$kept" ] && say "WARNING:$kept"
   echo "$STAMP" > "$COPIES/last.new" && mv "$COPIES/last.new" "$COPIES/last" || die "copy $STAMP is kept, but $COPIES/last could not be written"
   KEEP=48; notgone=
   n=$(ls "$COPIES" | grep -c -E '^[0-9]{8}T[0-9]{6}Z$')
   if [ "$n" -gt "$KEEP" ]; then
     for old in $(ls "$COPIES" | grep -E '^[0-9]{8}T[0-9]{6}Z$' | sort | head -n $((n-KEEP))); do
-      rm -rf "$COPIES/$old" 2>/dev/null
+      rm_tree "$COPIES/$old" 2>/dev/null
       [ -e "$COPIES/$old" ] && notgone="$notgone $old"
     done
   fi
@@ -910,75 +1489,40 @@ role)
     echo "role=$ROLE epoch=$EPOCH service=$(svc_state)"; exit 0
   fi
   case "$2" in primary|spare) ;; *) die "say  sh orc.sh role primary  or  sh orc.sh role spare" ;; esac
-  { [ -e "$ROLEF" ] || [ -L "$ROLEF" ]; } && die "the role is already set ($(cat "$ROLEF" 2>/dev/null)); it changes only through take-over"
+  lock_take
+  role_read
+  [ "$ROLE" = none ] || die "the role is already set ($ROLE, epoch $EPOCH); it changes only through take-over"
   # O6: a unit that predates the gate is migrated and verified before this machine joins the pair.
   unit_ensure
-  role_write "$2" 1 "set by hand"
+  role_write "$2" 1 "set by hand" || die "could not write the role marker $ROLEF"
   say "ROLE $2" ;;
 gate)
-  # Runs before every start: by orc.sh start, and by systemd (ExecStartPre), so a reboot cannot skip it.
-  journal_blocks && die "a take-over did not finish here (its record is $JOURNAL): run  sh orc.sh recover  first"
-  role_read
-  case "$ROLE" in
-    primary) ;;
-    spare) die "this machine is the spare: its service starts only through  sh orc.sh take-over" ;;
-    fenced) die "this machine was fenced: the other machine took over (epoch $EPOCH). It stays stopped until a fail-back" ;;
-    *) die "no role set: sh orc.sh role primary (or spare)" ;;
-  esac
-  # O7: an empty PEER passes only on a machine that says it is alone.
-  if [ -z "$PEER" ]; then
-    [ "$SINGLE_MACHINE" = yes ] || die "no other machine is named (PEER is empty in orc.conf), and SINGLE_MACHINE is not yes: set PEER and PEER_ORC, or SINGLE_MACHINE=yes on a one-machine installation"
-    say "gate: primary, a one-machine installation (SINGLE_MACHINE=yes)"; exit 0
-  fi
-  [ "$SINGLE_MACHINE" = yes ] && die "SINGLE_MACHINE=yes, but PEER names another machine in orc.conf: say which"
-  peer_ask; prc=$?
-  if [ $prc -eq 0 ]; then
-    if [ "$PROLE" = primary ]; then
-      if [ "$PEPOCH" -gt "$EPOCH" ]; then
-        role_write fenced "$PEPOCH" "the gate found the other machine primary at a newer epoch"
-        die "the other machine took over (epoch $PEPOCH, ours $EPOCH): this one is now fenced and stays stopped"
-      fi
-      die "the other machine also says primary (epoch $PEPOCH, ours $EPOCH): both must never run; nothing started"
-    fi
-    [ "$PSVC" = stopped ] || die "the other machine ($PROLE) has its service running, or cannot say it is stopped ($PSVC): nothing started"
-    rm -f "$BASE/status.line"
-    say "gate: primary (epoch $EPOCH); the other machine is $PROLE and stopped"; exit 0
-  fi
-  [ $prc -eq 1 ] || die "the other machine answered something that is not a role line: nothing started"
-  # O7: an override counts only for the start that wrote it, while that start runs, at this epoch; it is used up.
-  if [ -f "$BASE/gate.override" ] && [ ! -L "$BASE/gate.override" ]; then
-    opid=; oepoch=; oreason=
-    { read -r opid oepoch oreason < "$BASE/gate.override"; } 2>/dev/null
-    rm -f "$BASE/gate.override"
-    ocmd=
-    case "$opid" in ''|*[!0-9]*) ;; *) [ -r "/proc/$opid/cmdline" ] && ocmd=$(tr '\0' ' ' < "/proc/$opid/cmdline") ;; esac
-    case "$ocmd" in
-      *"$ME start --spare-is-stopped "*)
-        if [ "$oepoch" = "$EPOCH" ]; then
-          role_log "gate: the other machine does not answer; started on the typed reason: $oreason"
-          rm -f "$BASE/status.line"
-          say "gate: the other machine does not answer; started on the typed reason"; exit 0
-        fi ;;
-    esac
-    role_log "gate: an override was there, but not from a start running now at epoch $EPOCH: ignored"
-  fi
-  echo 'primary: NOT STARTED, spare unreachable; type: sh orc.sh start --spare-is-stopped "reason"' > "$BASE/status.line"
-  role_log "gate: refused, the other machine does not answer"
-  die 'primary: NOT STARTED, spare unreachable; type: sh orc.sh start --spare-is-stopped "reason"' ;;
+  # Runs before every start of the unit, by systemd (ExecStartPre), so a reboot cannot skip it. kittrial-kmzx r3 item 1:
+  # while  orc.sh start  holds the lock it has made the admission itself and left a one-use record (admit_take);
+  # without one (a boot, a restart by systemd) the gate takes the lock and makes the admission here.
+  admit_take && exit 0
+  lock_take 60
+  gate_check ""
+  exit 0 ;;
 fence)
   # Run over ssh by the other machine's take-over (or by a newer primary's ship): this one becomes fenced and stops.
+  # Its standard output is exactly one line, the acknowledgement; everything else goes to standard error (r3 item 4).
   E=$2
   case "$E" in ''|*[!0-9]*) die "fence needs an epoch" ;; esac
+  lock_take 120
   role_read
   [ "$E" -gt "$EPOCH" ] || die "fence epoch $E is not newer than ours ($EPOCH)"
-  # The marker first, so no start passes the gate from here on; then the stop, CONFIRMED (O8).
-  role_write fenced "$E" "fenced by the other machine at epoch $E"
-  unit_ensure
-  timers_set fenced
-  if [ "$(svc_state)" != stopped ]; then
-    stop_service || die "FENCE INCOMPLETE: marked fenced at epoch $E, but the service is still running (the stop failed or cannot be confirmed)"
-  fi
-  say "FENCED at epoch $E; service stopped (confirmed)" ;;
+  {
+    # The marker first, so no start passes the gate from here on; then the stop, CONFIRMED (O8); only then the unit
+    # and the timers (r3 item 3), whose failure is reported and does not undo the fence.
+    role_write fenced "$E" "fenced by the other machine at epoch $E" || die "could not write the role marker $ROLEF: NOT fenced"
+    if [ "$(svc_state)" != stopped ]; then
+      stop_service || die "FENCE INCOMPLETE: marked fenced at epoch $E, but the service is still running (the stop failed or cannot be confirmed)"
+    fi
+    ( unit_ensure ) || say "WARNING: the unit could not be checked or rewritten (see the line above); the service is stopped and the marker says fenced"
+    timers_set fenced || say "$TIMERS_WARN"
+  } >&2
+  printf 'FENCED at epoch %s; service stopped (confirmed)\n' "$E" ;;
 take-over)
   need_install
   OFF=; CRED=keep; shift
@@ -989,8 +1533,10 @@ take-over)
       *) die "take-over takes  --primary-is-off \"REASON\"  and  --revoke-credentials  only" ;;
     esac
   done
+  # kittrial-kmzx r3 item 1: one lock from the first read to the end; the nested  orc.sh start  inherits it.
+  lock_take
   journal_blocks && die "a take-over did not finish here (its record is $JOURNAL): run  sh orc.sh recover  first"
-  [ -e "$JOURNAL" ] && die "a take-over is running here now"
+  { [ -e "$JOURNAL" ] || [ -L "$JOURNAL" ]; } && die "a take-over is running here now"
   role_read; ROLE0=$ROLE; EPOCH0=$EPOCH
   case "$ROLE" in
     spare|fenced) ;;
@@ -1023,29 +1569,34 @@ take-over)
   [ -n "$C" ] || die "no copy here checks out: nothing to take over from. Nothing was changed."
   say "using copy $C ($(stamp_time "$C"))"
   NEW=$EPOCH; [ "$PEPOCH" -gt "$NEW" ] && NEW=$PEPOCH; NEW=$((NEW+1))
-  NOW=$(date -u +%Y%m%dT%H%M%SZ); ASIDE=
+  # r3 item 2: HIGH is the highest epoch this take-over may have reached; it becomes NEW when the fence is tried.
+  HIGH=$EPOCH0
+  NOW=$(date -u +%Y%m%dT%H%M%SZ); ASIDE=; ASIDE_ID=; RTID=; UC=
   # O1: the projects are restored at the runtime's final location, $RT, so every absolute path the kit persists
   # (server.json, each project's backup target) is already right; the spare's own runtime is set aside first,
-  # under a name that replaces nothing (O2).
-  if [ -e "$RT" ] || [ -L "$RT" ]; then ASIDE=$(free_name "$BASE/runtime.spare-$NOW") || die "no free name for runtime.spare-$NOW. Nothing was changed."; fi
-  ( set -C; : > "$JOURNAL" ) 2>/dev/null || die "a take-over is running here now"
-  journal_write begin || { rm -f "$JOURNAL"; die "could not write $JOURNAL. Nothing was changed."; }
+  # under a name that replaces nothing (O2), and recorded with its identity (r3 item 2).
+  if [ -e "$RT" ] || [ -L "$RT" ]; then
+    ASIDE=$(free_name "$BASE/runtime.spare-$NOW") || die "no free name for runtime.spare-$NOW. Nothing was changed."
+    ASIDE_ID=$(helper id "$RT") || die "the identity of $RT cannot be read. Nothing was changed."
+  fi
+  journal_create begin || die "could not write $JOURNAL. Nothing was changed."
   trap 'failed "interrupted"' INT TERM HUP
   if [ -n "$ASIDE" ]; then
-    mv "$RT" "$ASIDE" && [ -d "$ASIDE" ] && [ ! -e "$RT" ] || failed "could not set $RT aside as $(basename "$ASIDE")"
+    mvnr "$RT" "$ASIDE" || failed "could not set $RT aside as $(basename "$ASIDE")"
   fi
   journal_write restoring || failed "could not write $JOURNAL"
   : > "$LOGS/take-over-http.out"
   "$PY" "$KIT/office_service.py" prepare --root "$RT" --db-port "$DBPORT" >> "$LOGS/take-over.out" 2>&1 || failed "could not prepare $RT"
-  RTID=$(ls -di "$RT" | awk '{print $1}')
+  RTID=$(helper id "$RT") || failed "the identity of the new $RT cannot be read"
+  journal_write restoring || failed "could not write $JOURNAL"
   warm_up "$RT" "$PORT" "$BASE/runtime.next.json" "$LOGS/take-over-warm-up" || failed "the new runtime did not start once (see $LOGS/take-over-warm-up)"
-  mkdir -p "$RT/backups" && cp -pR "$COPIES/$C/." "$RT/backups/" || failed "could not copy $C into $RT"
-  # Just before use: the copy as it now lies in the runtime (KMZX-02/O10/O14).
-  check_copy "$RT/backups" subset records > "$BASE/take-over.names" 2> "$LOGS/take-over-check.err" \
-    || failed "copy $C does not check out where it was copied (see $LOGS/take-over-check.err)"
-  (cd "$RT/backups" && sha256sum -c --quiet --strict SHA256SUMS) >> "$LOGS/take-over-check.err" 2>&1 \
-    || failed "copy $C does not check out where it was copied (see $LOGS/take-over-check.err)"
-  rm -f "$RT/backups/SHA256SUMS"
+  # r3 item 6: the chosen copy is copied into a private folder and checked THERE in full, just before use; only then
+  # are its files moved into the runtime.
+  UC=$(free_name "$BASE/take-over-copy-$NOW") || failed "no free name for the private copy take-over-copy-$NOW"
+  mkdir -p "$RT/backups" || failed "could not create $RT/backups"
+  use_copy "$COPIES/$C" "$UC" "$RT/backups" "$BASE/take-over.names" "$LOGS/take-over-check.err" \
+    || failed "copy $C does not check out where it was copied, a private copy made just before use (see $LOGS/take-over-check.err)"
+  UC=
   last=$(tail -n 1 "$BASE/take-over.names")
   [ -n "$last" ] || failed "copy $C lists no complete project"
   : > "$LOGS/take-over-restore.out"
@@ -1059,6 +1610,9 @@ take-over)
         || failed "the restore of $n failed; see $LOGS/take-over-restore.out"
     fi
   done < "$BASE/take-over.names"
+  # r3 item 2: from the moment the fence is tried, the other machine may be at epoch NEW: so may this one's rollback.
+  HIGH=$NEW
+  journal_write fencing || failed "could not write $JOURNAL"
   # The other machine is fenced now, just before the switch; when it answered, a failed fence stops everything (O8).
   if peer_fence "$NEW"; then
     role_log "take-over: the other machine is fenced at epoch $NEW, its service confirmed stopped"
@@ -1068,7 +1622,7 @@ take-over)
     role_log "take-over: could not fence the other machine (it does not answer; its own gate refuses it at start)"
   fi
   journal_write switching || failed "could not write $JOURNAL"
-  role_write primary "$NEW" "take-over from copy $C ($how)"
+  role_write primary "$NEW" "take-over from copy $C ($how)" || failed "the role marker $ROLEF could not be written"
   # O3: the promoted machine runs under systemd with the gate, like the primary it replaces.
   if ! managed; then
     if service_install; then say "this machine had no service unit: installed, enabled and verified ($UNIT)"
@@ -1076,9 +1630,11 @@ take-over)
   fi
   if [ -n "$OFF" ]; then sh "$SELF" start --spare-is-stopped "take-over: $OFF"; else sh "$SELF" start; fi || failed "the service did not start"
   [ "$(svc_state)" = running ] || failed "the service is not running after its start"
-  [ "$(ls -di "$RT" | awk '{print $1}')" = "$RTID" ] && runtime_ok || failed "the runtime that runs is not the one this take-over restored"
-  timers_set primary
+  [ "$(helper id "$RT" 2>/dev/null)" = "$RTID" ] && runtime_ok || failed "the runtime that runs is not the one this take-over restored"
+  journal_write started || say "WARNING: could not write $JOURNAL (step started)"
   trap - INT TERM HUP
+  # r3 item 3: the timers come after the promotion; their failure is reported and does not undo it.
+  timers_set primary || say "$TIMERS_WARN"
   rm -f "$JOURNAL" "$BASE/take-over.names"
   # O5: this run's evidence only, and what it cannot show.
   echo "What the web-state restore says came back enabled or live since copy $C (revoke these again by hand if they should stay off):"
@@ -1087,22 +1643,53 @@ take-over)
   say "TAKE-OVER DONE: this machine is the primary (epoch $NEW), from copy $C. The old runtime is kept as $(basename "${ASIDE:-none}"). Point each agent's Bridge here." ;;
 recover)
   # Put things back after a take-over that was cut off (power loss, kill): its record is take-over.journal.
+  lock_take
   [ -e "$JOURNAL" ] || [ -L "$JOURNAL" ] || { say "nothing to recover: no unfinished take-over here"; exit 0; }
   journal_blocks || die "a take-over is running here now: wait for it"
-  [ -f "$JOURNAL" ] && [ ! -L "$JOURNAL" ] || die "$JOURNAL is not a regular file: look at it by hand"
-  J_ROLE0=; J_EPOCH0=; J_NOW=; J_ASIDE=
-  . "$JOURNAL"
-  ROLE0=$J_ROLE0; EPOCH0=$J_EPOCH0; NOW=$J_NOW; ASIDE=$J_ASIDE
-  case "$ROLE0" in spare|fenced) ;; *) die "$JOURNAL is damaged (role $ROLE0): look at it by hand" ;; esac
-  case "$EPOCH0" in ''|*[!0-9]*) die "$JOURNAL is damaged (epoch $EPOCH0): look at it by hand" ;; esac
-  case "$NOW" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;; *) die "$JOURNAL is damaged: look at it by hand" ;; esac
+  # r3 item 2: the record is parsed as data (the helper checks every field, the confinement of the runtime set aside,
+  # and that the epochs fit), never run as shell.
+  jtext=$(helper journal "$JOURNAL" "$BASE") || die "$JOURNAL cannot be used (see the line above): nothing was changed; look at it by hand"
+  JSTEP=; ROLE0=; EPOCH0=; NEW=; HIGH=; NOW=; C=; ASIDE=; ASIDE_ID=; RTID=
+  while IFS= read -r jl; do
+    jv=${jl#*=}
+    case "${jl%%=*}" in
+      J_STEP) JSTEP=$jv ;; J_ROLE0) ROLE0=$jv ;; J_EPOCH0) EPOCH0=$jv ;; J_NEW) NEW=$jv ;; J_HIGH) HIGH=$jv ;;
+      J_NOW) NOW=$jv ;; J_COPY) C=$jv ;; J_ASIDE) ASIDE=$jv ;; J_ASIDE_ID) ASIDE_ID=$jv ;; J_RTID) RTID=$jv ;;
+    esac
+  done <<JEOF
+$jtext
+JEOF
+  role_read
+  if [ "$JSTEP" = started ]; then
+    # Everything but the timers and the removal of the record was done.
+    [ "$ROLE" = primary ] && [ "$EPOCH" = "$NEW" ] \
+      || die "$JOURNAL says the take-over had finished, but the role marker says $ROLE at epoch $EPOCH (not primary at $NEW): nothing was changed; look at it by hand"
+    timers_set primary || say "$TIMERS_WARN"
+    rm -f "$JOURNAL" "$BASE/take-over.names"
+    say "RECOVERED: the take-over had finished (this machine is the primary, epoch $NEW); its record is removed and the timers follow the role."
+    exit 0
+  fi
+  if [ "$JSTEP" = switching ] && [ "$(svc_state)" != stopped ]; then
+    die "the take-over had reached its switch and the service runs here (or cannot be confirmed stopped): recover does not stop what may be the only primary. Nothing was changed; $JOURNAL is kept: look at it by hand"
+  fi
   put_back || die "could not put things back (the service could not be confirmed stopped, or a folder could not be moved); $JOURNAL is kept"
-  role_write "$ROLE0" "$EPOCH0" "recovered after an unfinished take-over"
+  role_get || die "$RGWHY; $JOURNAL is kept"
+  rollback_epoch
+  role_write "$ROLE0" "$RBE" "recovered after an unfinished take-over" || die "the role marker $ROLEF could not be written; $JOURNAL is kept"
+  timers_set "$ROLE0" || say "$TIMERS_WARN"
+  # SHOULD 10: what the cut-off take-over left is removed, and named.
+  removed=
+  for f in "$BASE/runtime.next.json" "$BASE/take-over-copy-$NOW" "$BASE/take-over-copy-$NOW"-*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    rm_tree "$f"
+    if [ -e "$f" ] || [ -L "$f" ]; then say "WARNING: could not remove $f, which the take-over left (it is kept)"
+    else removed="$removed $(basename "$f")"; fi
+  done
   rm -f "$JOURNAL" "$BASE/take-over.names"
-  say "RECOVERED: this machine is $ROLE0 again, its service is stopped (confirmed) and its own runtime is back${KEPT:+; the restored runtime is kept as $(basename "$KEPT")}. The other machine may have been fenced by the take-over: fail back with  sh orc.sh take-over  there." ;;
+  say "RECOVERED: this machine is $ROLE0 again (epoch $RBE), its service is stopped (confirmed) and its own runtime is back${KEPT:+; the restored runtime is kept as $(basename "$KEPT")}${removed:+; removed what the take-over left:$removed}. The other machine may have been fenced by the take-over: fail back with  sh orc.sh take-over  there." ;;
 timer)
   [ "$(id -u)" = 0 ] && die "never as root: the timer is a systemd user timer of the account that runs Orchestra"
-  need_install; role_read
+  need_install; lock_take; role_read
   case "$ROLE" in
     primary) TWHAT=ship ;;
     spare|fenced) TWHAT=drill ;;
@@ -1112,7 +1699,7 @@ timer)
   on)
     systemctl --user show-environment >/dev/null 2>&1 || die "systemd user services are not available in this session"
     echo on > "$TIMERS" || die "could not write $TIMERS"
-    timers_set "$ROLE" ;;
+    timers_set "$ROLE" || die "the timers could not be set (see the line above)" ;;
   off)
     timer_names "$TWHAT"
     [ -f "$UNITDIR/$TNAME.timer" ] || die "no $TNAME.timer here"
@@ -1122,7 +1709,7 @@ timer)
   *) die "say  sh orc.sh timer on  or  sh orc.sh timer off" ;;
   esac ;;
 drill)
-  need_install; role_read
+  need_install; lock_take; role_read
   case "$ROLE" in spare|fenced) ;; *) die "the drill runs on a spare; this machine is $ROLE" ;; esac
   unit_ensure
   must_be_stopped "the service runs here: a spare is stopped"
@@ -1136,7 +1723,7 @@ drill)
     say "copy $c does not check out; passing over it"
   done
   WHEN=$(date -u +'%Y-%m-%d %H:%MZ')
-  if [ -z "$C" ]; then echo "drill $WHEN: FAILED, no copy checks out" > "$BASE/drill.last"; die "no copy checks out"; fi
+  if [ -z "$C" ]; then printf 'drill %s: FAILED, no copy checks out\n' "$WHEN" > "$BASE/drill.last"; die "no copy checks out"; fi
   STAMP=$(date -u +%Y%m%dT%H%M%SZ); SCR=$DS/$STAMP
   mkdir -p "$DS" && mkdir "$SCR" || die "cannot create $SCR"
   scratch_delete() {
@@ -1145,21 +1732,30 @@ drill)
     if [ -z "$SCR" ] || [ "$SCR" != "$BASE/drill-scratch/$STAMP" ] || [ -L "$SCR" ] || [ ! -d "$SCR" ] || [ -L "$BASE/drill-scratch" ]; then
       say "the scratch path is not exactly $BASE/drill-scratch/$STAMP as a real folder: NOT deleted"; return 1
     fi
-    rm -rf "$SCR"
+    rm_tree "$SCR"
     [ ! -e "$SCR" ] && [ ! -L "$SCR" ]
   }
   RUN=$SCR/runtime; DPID=
   # O4: a drill whose scratch is not deleted is a FAILED drill, and the line says where the scratch is.
   drill_end() {
     trap - INT TERM HUP
-    [ -n "$DPID" ] && kill -TERM "$DPID" 2>/dev/null && wait "$DPID" 2>/dev/null
+    # r3 item 3: the warm-up and the scratch service are stopped, and seen stopped, before the scratch goes.
+    warm_end || { printf 'drill %s: copy %s, %s; FAILED: the warm-up service did not stop, the scratch is kept at %s\n' "$WHEN" "$C" "$1" "$SCR" > "$BASE/drill.last"; cat "$BASE/drill.last"; return 1; }
+    if [ -n "$DPID" ]; then
+      kill -TERM "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null
+      if kill -0 "$DPID" 2>/dev/null; then kill -KILL "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; fi
+      if kill -0 "$DPID" 2>/dev/null; then
+        printf 'drill %s: copy %s, %s; FAILED: the scratch service (pid %s) did not stop, the scratch is kept at %s\n' "$WHEN" "$C" "$1" "$DPID" "$SCR" > "$BASE/drill.last"
+        cat "$BASE/drill.last"; return 1
+      fi
+    fi
     if scratch_delete; then
-      echo "drill $WHEN: copy $C, $1" > "$BASE/drill.last"
+      printf 'drill %s: copy %s, %s\n' "$WHEN" "$C" "$1" > "$BASE/drill.last"
       cat "$BASE/drill.last"
       case "$1" in *"check PASSED") return 0 ;; esac
       return 1
     fi
-    echo "drill $WHEN: copy $C, $1; FAILED: the scratch folder was NOT deleted, it is kept at $SCR" > "$BASE/drill.last"
+    printf 'drill %s: copy %s, %s; FAILED: the scratch folder was NOT deleted, it is kept at %s\n' "$WHEN" "$C" "$1" "$SCR" > "$BASE/drill.last"
     cat "$BASE/drill.last"
     return 1
   }
@@ -1167,11 +1763,11 @@ drill)
   "$PY" "$KIT/office_service.py" prepare --root "$RUN" --db-port "$DRILL_DBPORT" > "$LOGS/drill.out" 2>&1 \
     || { drill_end "FAILED: could not prepare the scratch runtime"; exit 1; }
   warm_up "$RUN" "$DRILL_PORT" "$SCR/drill.json" "$SCR/logs" || { drill_end "FAILED: the scratch runtime did not start once"; exit 1; }
-  mkdir -p "$RUN/backups" && cp -pR "$COPIES/$C/." "$RUN/backups/" || { drill_end "FAILED: could not copy it"; exit 1; }
-  check_copy "$RUN/backups" subset records > "$SCR/names" 2>> "$LOGS/drill.out" \
-    && (cd "$RUN/backups" && sha256sum -c --quiet --strict SHA256SUMS) >> "$LOGS/drill.out" 2>&1 \
-    || { drill_end "FAILED: the copy does not check out where it was copied (see $LOGS/drill.out)"; exit 1; }
-  rm -f "$RUN/backups/SHA256SUMS"
+  # r3 item 6: a private copy, checked there in full, then moved into the scratch runtime.
+  mkdir -p "$RUN/backups" || { drill_end "FAILED: could not create the scratch backups folder"; exit 1; }
+  use_copy "$COPIES/$C" "$SCR/copy" "$RUN/backups" "$SCR/names" "$SCR/check.err"; uc=$?
+  cat "$SCR/check.err" >> "$LOGS/drill.out" 2>/dev/null
+  [ $uc -eq 0 ] || { drill_end "FAILED: the copy does not check out in the private copy made of it (see $LOGS/drill.out)"; exit 1; }
   last=$(tail -n 1 "$SCR/names")
   [ -n "$last" ] || { drill_end "FAILED: the copy lists no complete project"; exit 1; }
   if "$PY" "$KIT/admin.py" --root "$RUN" restore-new --help 2>/dev/null | grep -q -- '--same-name'; then same=yes; else same=no; fi
@@ -1186,7 +1782,7 @@ drill)
     if "$PY" "$KIT/admin.py" --root "$RUN" "$@" >> "$LOGS/drill.out" 2>&1 < /dev/null; then count=$((count+1)); else bad="$bad $n"; fi
   done < "$SCR/names"
   [ -z "$bad" ] || { drill_end "FAILED: restore failed for$bad (see $LOGS/drill.out)"; exit 1; }
-  nohup "$PY" "$KIT/office_service.py" run --root "$RUN" --logs "$SCR/logs" --config "$SCR/drill.json" --port "$DRILL_PORT" --stop-seconds 5 > "$SCR/logs/run.out" 2>&1 &
+  nohup "$PY" "$KIT/office_service.py" run --root "$RUN" --logs "$SCR/logs" --config "$SCR/drill.json" --port "$DRILL_PORT" --stop-seconds 5 > "$SCR/logs/run.out" 2>&1 9>&- &
   DPID=$!
   up=no; i=0; while [ $i -lt 30 ]; do
     sleep 2; i=$((i+1))
