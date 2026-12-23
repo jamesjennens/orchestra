@@ -73,7 +73,10 @@ class ConfigTargetTests(unittest.TestCase):
     def start(self):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = supervisor.main(['--config', str(self.path), '--once'])
+            try:
+                code = supervisor.main(['--config', str(self.path), '--once'])
+            except Exception as error:
+                self.fail('main raised %s, it did not refuse' % type(error).__name__)
         return code, out.getvalue() + err.getvalue()
 
     def refusal(self):
