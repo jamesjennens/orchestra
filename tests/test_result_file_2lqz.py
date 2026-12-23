@@ -109,6 +109,37 @@ class Case(unittest.TestCase):
     def test_c_never_starts(self): pass
 '''}
 
+#: One id planned more than once. ``STOP`` ends the run where a later occurrence was still to come.
+REPEATS = """
+import unittest
+from pathlib import Path
+class Case(unittest.TestCase):
+    runs = 0
+    def run(self, result=None):
+        super().run(result)
+        if '%(stop)s' == 'after-first': result.stop()
+    def test_it(self):
+        type(self).runs += 1
+        if self.runs == 2 and '%(stop)s' == 'in-second': raise KeyboardInterrupt
+class Subtests(unittest.TestCase):
+    runs = 0
+    def test_it(self):
+        type(self).runs += 1
+        with self.subTest(n=1): self.skipTest('no sample')
+        if self.runs == 2 and '%(stop)s' == 'in-second': raise KeyboardInterrupt
+class Fixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): raise unittest.SkipTest('no engine')
+    def test_it(self): pass
+class Between(unittest.TestCase):
+    def test_it(self): pass
+    def run(self, result=None):
+        super().run(result)
+        if '%(stop)s' == 'between': result.stop()
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite([%(order)s])
+"""
+
 
 def git(folder, *arguments):
     environment = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
@@ -271,6 +302,34 @@ class RunnerFileTests(RunnerBase):
         self.assertEqual({name.rpartition('.')[2]: entry['outcome'] for name, entry in document['tests'].items()},
                          {'test_a_runs': 'passed', 'test_b_interrupts': 'not-run', 'test_c_never_starts': 'not-run'})
 
+    def repeats(self, stop, *classes):
+        document, _, _ = self.answered({'test_repeats.py': REPEATS % {
+            'stop': stop, 'order': ', '.join("%s('test_it')" % name for name in classes)}})
+        return {name.split('.')[1]: entry for name, entry in document['tests'].items()}
+
+    def test_r7_a_repeat_that_never_ran_is_not_hidden_by_an_earlier_outcome(self):
+        """One id planned twice, of which one passed: the file must not say that the id passed (R2, R7)."""
+        self.assertEqual(self.repeats('never', 'Case', 'Case'), {'Case': {'outcome': 'passed'}})
+        for stop in ('after-first', 'in-second'):
+            with self.subTest(stop=stop):
+                self.assertEqual(self.repeats(stop, 'Case', 'Case'), {'Case': {'outcome': 'not-run'}})
+        # Some subtests of the second were heard of, but it never ended.
+        with self.subTest(stop='in-second', of='subtests'):
+            self.assertEqual(self.repeats('in-second', 'Subtests', 'Subtests')['Subtests'], {'outcome': 'not-run'})
+
+    def test_r7_a_skipped_class_answers_only_for_the_tests_it_was_set_up_for(self):
+        """The class is planned in two places; its fixture skipped the first, and the run stopped before the second."""
+        skipped = {'outcome': 'skipped', 'reason': 'no engine'}
+        order = ('Fixture', 'Fixture', 'Between', 'Fixture')
+        self.assertEqual(self.repeats('never', *order), {'Fixture': skipped, 'Between': {'outcome': 'passed'}})
+        self.assertEqual(self.repeats('between', *order), {'Fixture': {'outcome': 'not-run'}, 'Between': {'outcome': 'passed'}})
+
+    def test_a_ci_run_number_the_reader_refuses_is_not_written(self):
+        """The reader takes at most 2^63-1; a file with a larger number could never be named by an approval."""
+        for number, expected in ((2 ** 63 - 1, 'ci:9223372036854775807'), (2 ** 63, None)):
+            with self.subTest(number=number):
+                self.assertEqual(self.answered(PASSING, GITHUB_RUN_ID=str(number))[0]['run_id'], expected)
+
     def test_the_file_names_the_commit_and_the_ci_run(self):
         """``tested_sha`` is what git says is checked out, never what the environment says."""
         document, done, head = self.answered(PASSING, GITHUB_RUN_ID='4711', GITHUB_SHA=OTHER_SHA)
@@ -394,6 +453,18 @@ class JunitTests(Base):
                          {'m.t': {'outcome': 'passed'}})
         self.assertIn('line 3', self.refused('<testcase classname="m" name="t" status="purple"/>'))
 
+    def test_the_reason_of_a_skip_is_the_elements_not_the_status(self):
+        """A report may say a skip twice, in the status and in an element; only the element knows why."""
+        for element, reason in (('<skipped message="no engine"/>', 'no engine'), ('<skipped>in the body</skipped>', 'in the body'),
+                                ('<skipped/>', NO_REASON), ('<skipped message=" "/>', NO_REASON)):
+            for status in ('skipped', 'disabled'):
+                with self.subTest(element=element, status=status):
+                    self.assertEqual(self.outcomes('<testcase classname="m" name="t" status="%s">%s</testcase>' % (status, element)),
+                                     {'m.t': {'outcome': 'skipped', 'reason': reason}})
+        # The worst still wins, whichever of the two says it.
+        self.assertEqual(self.outcomes('<testcase classname="m" name="t" status="notrun"><skipped message="s"/></testcase>'),
+                         {'m.t': {'outcome': 'not-run', 'reason': 'status="notrun"'}})
+
     def test_r4_parameters_are_kept_and_folded_under_the_plain_id(self):
         self.assertEqual(self.outcomes('<testcase classname="Pkg.M" name="t[a-1]"/>'
                                     '<testcase classname="Pkg.M" name="t[b[0]]"><skipped message="no b"/></testcase>'
@@ -441,6 +512,18 @@ class JunitTests(Base):
         for wrong in ('9', 'ci:', 'ci:0', 'ci:x', 'log:' + 'a' * 64):
             with self.subTest(run_id=wrong):
                 self.assertIn('ci:', self.refused(case, run_id=wrong))
+
+    def test_the_run_id_has_the_readers_limit(self):
+        import run_evidence
+        case = '<testcase classname="m" name="t"/>'
+        code, document, said, _ = self.convert(case, run_id='ci:%d' % (2 ** 63 - 1))
+        self.assertEqual(code, 0, said)
+        self.assertEqual(document['run_id'], 'ci:9223372036854775807')
+        for number in (2 ** 63, 10 ** 19 - 1):
+            with self.subTest(number=number):
+                self.assertIn('ci:', self.refused(case, run_id='ci:%d' % number))
+        # Two files hold the limit; they must hold the same one.
+        self.assertEqual(getattr(self.converter(), 'CI_RUN_MAX', None), run_evidence.CI_RUN_MAX)
 
     def test_the_head_of_the_file(self):
         document = self.convert('<testcase classname="m" name="t"/>')[1]

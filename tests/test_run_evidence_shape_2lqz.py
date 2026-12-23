@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -435,6 +436,190 @@ class LifecycleRecords(Base):
                     return json.dumps({'id': TASK, 'issue_type': 'task', 'labels': [], 'assignee': WORKER}) + '\n'
                 self.refused(lifecycle.apply_native, fact(**extra), WORKER, run, words=[next(iter(extra))])
                 self.assertFalse([argv for argv in calls if argv[0] == 'set-state'])
+
+
+class ServiceBase(Base):
+    """The web service as it runs, and a caller inside its own process."""
+
+    def service(self, canonical=False):
+        """A running web service over the in-process backend, or over the strict endpoint; kept for this test."""
+        sys.path.insert(0, str(ROOT / 'tests'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'tests'))
+        import test_http_review_fixes as fixes
+        class Running(fixes.EndpointCase if canonical else fixes.Harness):
+            def runTest(self):
+                pass
+        running = Running()
+        self.addCleanup(running.doCleanups)
+        running.setUp()
+        running.token = running.admin_token()
+        running.project = running.create_project(running.token, 'Alpha')
+        running.task = running.create_task(running.token, running.project, 'Evidence').data['id']
+        path = '/v1/projects/%s/tasks/%s' % (running.project, running.task)
+        running.review = lambda body: running.request('POST', path + '/reviews', body, token=running.token)
+        claimed = running.request('POST', path + '/claim', {}, token=running.token)
+        self.assertEqual(claimed.status, 200, claimed.data)
+        def stored():
+            rows = running.canonical_rows() if canonical else running.service.state['canonical']
+            return json.dumps(rows, sort_keys=True, default=repr)
+        running.stored = stored
+        return running
+
+    def direct(self, running, route, payload, key):
+        """A caller in the service's own process: no HTTP handler stands before the backend."""
+        from http_auth import HttpError
+        try:
+            running.backend.invoke(route, running.service.authenticate(running.token), running.project, payload, key)
+        except HttpError as error:
+            return error.status, str(error.message)
+        return 201, ''
+
+    def refused_direct(self, running, route, payload, key, *words):
+        task = running.backend.state['tasks'][running.task]
+        before, version = running.stored(), task['version']
+        status, said = self.direct(running, route, payload, key)
+        self.assertEqual((status, task['version']), (422, version), said)
+        for word in words:
+            self.assertIn(word, said)
+        self.assertEqual(running.stored(), before)
+
+
+class HttpWriters(ServiceBase):
+    """The web service's own writers. A field they do not know they used to drop, and write the rest.
+
+    ``SENT`` are requests that stay refused when the later slices check evidence: null, a malformed
+    value, or a good value on an operation that does not take the field. The stamp, always.
+    """
+    STAMP = {'schema_version': 1, 'accepted_sha': COMMIT}
+    SENT = (('contribute', {'accepted_tests': None}), ('contribute', {'accepted_tests': []}),
+            ('approve', {'accepted_tests': ['m.C.t']}), ('approve', {'accepted_tests': None}),
+            ('approve', {'run_evidence': None}), ('approve', {'run_evidence': {}}),
+            ('contribute', {'run_evidence': EVIDENCE}), ('contribute', {'run_evidence': None}),
+            ('approve', {'run_evidence_override': None}), ('approve', {'run_evidence_override': {}}),
+            ('contribute', {'run_evidence_override': OVERRIDE}), ('contribute', {'run_evidence_override': None}),
+            ('approve', {'acceptance_stamp': None}), ('approve', {'acceptance_stamp': STAMP}),
+            ('contribute', {'acceptance_stamp': None}), ('contribute', {'acceptance_stamp': STAMP}))
+    #: Optional fields the released clients send as null; those nulls stay absent (kittrial-5bb.110).
+    LEGACY_NULLS = {'contribute': {'follows': None, 'declared_tool': None, 'checks': None},
+                    'approve': {'ci': None, 'checks': None, 'declared_model': None, 'follows': None}}
+
+    def body(self, operation, contribution, number, **extra):
+        body = {'schema_version': 1, 'operation': operation, 'operation_id': 'op-%d' % number, 'previous': contribution}
+        if operation == 'approve':
+            body.update(contribution=contribution, summary='Fine.')
+        else:
+            body.update(repository='https://example.invalid/r.git', commit=COMMIT, base_commit=BASE, summary='Delivered.',
+                        supersedes=contribution, delivery={'kind': 'bundle', 'path': 'host:/x.bundle', 'sha256': DIGEST})
+        return dict(body, **extra)
+
+    def test_the_http_route_refuses_each_field_that_is_present(self):
+        """W3, on both backends: null is present, and nothing of the request is written."""
+        for canonical in (False, True):
+            running = self.service(canonical)
+            made = running.review(self.body('contribute', None, 0, **self.LEGACY_NULLS['contribute']))
+            self.assertEqual(made.status, 201, made.data)
+            contribution = self.contribution_of(running, canonical)
+            for number, (operation, extra) in enumerate(self.SENT, 1):
+                with self.subTest(canonical=canonical, operation=operation, extra=extra):
+                    before = running.stored()
+                    answer = running.review(self.body(operation, contribution, number, **extra))
+                    self.assertEqual(answer.status, 422, answer.data)
+                    self.assertIn(next(iter(extra)), answer.data['error']['message'])
+                    self.assertEqual(running.stored(), before)
+            # The same request with only the nulls it always could carry is written.
+            legacy = running.review(self.body('approve', contribution, 90, **self.LEGACY_NULLS['approve']))
+            with self.subTest(canonical=canonical, legacy=True):
+                self.assertEqual(legacy.status, 201, legacy.data)
+
+    def contribution_of(self, running, canonical):
+        if not canonical:
+            return running.backend.state['contributions'][running.task][-1]['id']
+        row = next(row for row in running.canonical_rows() if row['id'] == running.task)
+        return row['comments'][-1]['id']
+
+    def test_the_in_process_review_writer_refuses_each_field_that_is_present(self):
+        """W5: it dropped the field and advanced the task."""
+        running = self.service()
+        first = dict(self.body('contribute', None, 0), task_id=running.task)
+        self.assertEqual(self.direct(running, 'reviews.add', first, 'key-0'), (201, ''))
+        contribution = self.contribution_of(running, False)
+        for number, (operation, extra) in enumerate(self.SENT, 1):
+            with self.subTest(operation=operation, extra=extra):
+                payload = dict(self.body(operation, contribution, number, **extra), task_id=running.task)
+                self.refused_direct(running, 'reviews.add', payload, 'key-%d' % number, next(iter(extra)))
+        last = dict(self.body('approve', contribution, 90, **self.LEGACY_NULLS['approve']), task_id=running.task)
+        with self.subTest(legacy=True):
+            self.assertEqual(self.direct(running, 'reviews.add', last, 'key-90'), (201, ''))
+
+    def test_the_in_process_lifecycle_writer_refuses_each_field_that_is_present(self):
+        running = self.service()
+        scope = {'source_commit': COMMIT, 'integration_commit': '', 'release_id': '', 'environment': ''}
+        common = dict(scope=scope, evidence=['log'], provenance='performed', task_id=running.task, actor=running.admin_user['id'])
+        def sent(operation, **extra):
+            if operation == 'scope':
+                return dict(common, expected_scope_token=None, **extra)
+            return dict(common, dimension='tested', value=operation, **extra)
+        self.assertEqual(self.direct(running, 'lifecycle.scope', sent('scope'), 'key-scope'), (201, ''))
+        cases = [(operation, {name: None}) for name in NEW_FIELDS for operation in ('scope', 'passed', 'failed')]
+        cases += [('passed', {'run_evidence': {}}), ('passed', {'run_evidence_override': {}}),
+                  ('failed', {'run_evidence': EVIDENCE}), ('failed', {'run_evidence_override': OVERRIDE}),
+                  ('scope', {'run_evidence': EVIDENCE}), ('passed', {'accepted_tests': ['m.C.t']}),
+                  ('passed', {'acceptance_stamp': self.STAMP})]
+        for number, (operation, extra) in enumerate(cases):
+            with self.subTest(operation=operation, extra=extra):
+                self.refused_direct(running, 'lifecycle.scope' if operation == 'scope' else 'lifecycle.fact',
+                                    sent(operation, **extra), 'key-%d' % number, next(iter(extra)))
+        with self.subTest(plain=True):
+            self.assertEqual(self.direct(running, 'lifecycle.fact', sent('passed'), 'key-plain'), (201, ''))
+
+
+class RawComments(ServiceBase):
+    """W6 and W8: a review record typed as a plain comment reaches no reader of review records."""
+    MARKERS = ('Kind: contribution-review-v1\n{"operation": "contribute", "accep', 'Kind: contribution-review-v9\n{}',
+               '\ufeffKind: contribution-review-v1\r\n{}', rw.PREFIX + canonical_bytes(contribute(accepted_tests=['a'])).decode(),
+               lifecycle.PREFIX + '{"dimension": "tested"')
+
+    def production_endpoint(self, args, attachments):
+        """The refusal of endpoint.py's own ``bd`` path, before its first native command; None where it cannot
+        run (it imports fcntl). The strict endpoint's dispatcher is another one, and has no such guard."""
+        try:
+            import endpoint
+        except ImportError:
+            return None
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'projects' / 'pp' / '.beads').mkdir(parents=True)
+            (root / 'projects' / 'pp' / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            (root / 'deployment.private.json').write_text('{"password": "x"}', encoding='utf-8')
+            with mock.patch.object(endpoint.subprocess, 'run', side_effect=AssertionError('a native command ran')) as native:
+                said = self.refused(endpoint.execute, root, {'project': 'pp', 'actor': WORKER, 'action': 'bd', 'args': args,
+                                                             'attachments': attachments})
+                native.assert_not_called()
+            return said
+
+    def test_a_reserved_marker_is_refused_as_a_comment_on_every_path(self):
+        import agent_scores
+        from http_service import EndpointBackend
+        from reserved_comments import check_raw_request
+        running = self.service()
+        for number, text in enumerate(self.MARKERS):
+            kind = 'lifecycle evidence record' if text.startswith(lifecycle.PREFIX) else 'contribution/review record'
+            _, _, args, attachments = object.__new__(EndpointBackend)._command(
+                'tasks.comment', None, 'pp', {'task_id': TASK, 'text': text}, None)
+            with self.subTest(text=text[:40], path='W6'):
+                self.refused(check_raw_request, args, attachments, actor=WORKER, task=TASK, words=['Refusing raw', kind])
+                said = self.production_endpoint(args, attachments)
+                if said is not None:
+                    self.assertIn(kind, said)
+            with self.subTest(text=text[:40], path='W8'):
+                self.refused_direct(running, 'tasks.comment', {'task_id': running.task, 'text': text}, 'key-%d' % number,
+                                    'Refusing raw', kind)
+        said = 'Kind words: contribution-review-v1 is a record.'
+        self.assertEqual(self.direct(running, 'tasks.comment', {'task_id': running.task, 'text': said}, 'key-prose'), (201, ''))
+        rows = running.backend._score_rows(running.project)
+        texts = [each['text'] for row in rows for each in row.get('comments') or ()]
+        self.assertEqual(texts, [said])
+        self.assertEqual([agent_scores._classify(text) for text in texts], [(None, None)])
 
 
 class AnnotateShow(Base):
