@@ -1022,6 +1022,20 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(hasattr(donewatch, 'Runner'), 'the program has no bounded runner')
         return donewatch.Runner()
 
+    def test_an_ignored_sigchld_does_not_hide_a_bad_exit_status(self):
+        rig = Rig(self)
+        folder = rig.folder('lane1', 'a')
+        rig.touch(os.path.join(folder, 'DONE-a'))
+        rig.sudo.write_text('#!/bin/sh\nshift 4\n"$@"\nexit 7\n', encoding='utf-8')  # a whole answer, then a bad end
+        watcher = rig.watcher()
+        watcher.add('lane1', folder, 'DONE-a')
+        with ignored_sigchld():
+            watcher.run_pass()
+            self.assertIs(signal.SIG_IGN, signal.getsignal(signal.SIGCHLD))
+        self.assertEqual([], [l for l in rig.lines if ' FIRED ' in l])
+        self.assertEqual('1', field(last_pass(rig.lines), 'errors'))
+        self.assertEqual(1, len(watcher.watches()))
+
     def test_a_flood_is_cut_off_while_it_is_still_being_written(self):
         rig = Rig(self)
         finished = rig.base / 'finished'
@@ -1189,6 +1203,16 @@ def recorded_forks():
         return pid
     with mock.patch.object(os, 'fork', fork):
         yield pids
+
+
+@contextlib.contextmanager
+def ignored_sigchld():
+    """As if whoever started this program had SIGCHLD ignored: the system then reaps children and tells nobody."""
+    before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGCHLD, before)
 
 
 def is_child(pid):
@@ -1571,6 +1595,129 @@ class OwnLookTests(unittest.TestCase):
         with mock.patch.object(os, '_exit', lambda _: real_exit(7)):  # a whole answer, and then a bad end
             self.check_no_evidence()
 
+    def test_an_exit_status_that_is_not_confirmed_is_no_evidence(self):
+        real_exit, real_wait = os._exit, os.waitpid
+        bad_end = mock.patch.object(os, '_exit', lambda _: real_exit(7))
+
+        def lost(pid, options):  # it is reaped, and its status is gone
+            if real_wait(pid, options)[0]:
+                raise ChildProcessError(errno.ECHILD, 'No child processes')
+            return 0, 0
+        cases = {'ignored': (ignored_sigchld(), bad_end), 'lost': (mock.patch.object(os, 'waitpid', lost),),
+                 'cannot be reset': (ignored_sigchld(), mock.patch.object(signal, 'signal', side_effect=ValueError))}
+        for name, changes in cases.items():
+            with self.subTest(name=name), contextlib.ExitStack() as stack:
+                self.setUp()
+                self.add()
+                self.watcher.call_timeout = 2
+                for change in changes:
+                    stack.enter_context(change)
+                # Where the signal cannot be reset, no child is made: its status could not be confirmed.
+                self.check_no_evidence(children=0 if name == 'cannot be reset' else 1)
+
+    def test_an_ignored_sigchld_changes_nothing_for_a_good_look(self):
+        with ignored_sigchld():
+            self.add()
+            self.watcher.call_timeout = 15
+            self.run_pass()
+            self.assertIs(signal.SIG_IGN, signal.getsignal(signal.SIGCHLD))
+        self.assertEqual(('1', '0'), tuple(field(last_pass(self.rig.lines), n) for n in ('fired', 'errors')))
+
+    def broken_pipe_ends(self):
+        """The ways in which this process's side of the pipe can fail, by name."""
+        me, real_fdopen, real_close = os.getpid(), os.fdopen, os.close
+        fcntl = __import__('fcntl')
+
+        def is_end(fd, access):
+            return os.getpid() == me and stat.S_ISFIFO(os.fstat(fd).st_mode) and \
+                fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == access
+
+        def fdopen(fd, *args, **more):
+            if is_end(fd, os.O_RDONLY):
+                raise OSError(errno.ENOMEM, 'fdopen')
+            return real_fdopen(fd, *args, **more)
+
+        def failing_close(really):
+            failed = []
+
+            def close(fd):
+                if not failed and is_end(fd, os.O_WRONLY):
+                    failed.append(fd)
+                    if really:
+                        real_close(fd)
+                    raise OSError(errno.EIO, 'close')
+                real_close(fd)
+            return mock.patch.object(os, 'close', close)
+
+        def collect(error):
+            return mock.patch.object(donewatch.Runner, 'collect', staticmethod(mock.Mock(side_effect=error)))
+        selector = 'DefaultSelector'
+        return {'no selector': mock.patch.object(donewatch.selectors, selector, side_effect=OSError(errno.EMFILE, '')),
+                'a selector that breaks': mock.patch.object(donewatch.selectors, selector, side_effect=ValueError),
+                'fdopen': mock.patch.object(os, 'fdopen', fdopen), 'close': failing_close(True),
+                'close, and it stays open': failing_close(False), 'collect': collect(OSError(errno.EIO, 'read')),
+                'collect breaks': collect(RuntimeError('collect'))}
+
+    def test_a_pipe_that_fails_in_this_process_is_no_evidence_and_the_pass_goes_on(self):
+        for name in self.broken_pipe_ends():
+            with self.subTest(name=name):
+                self.setUp()
+                self.add()
+                other = self.rig.folder('lane2', 'b')
+                self.add(other, 'DONE-b', 'lane2')
+                self.watcher.call_timeout = 2
+                lane = ('41ed 1700000000 %s\n41ed 1700000000 %s\n81a4 1700000000 %s/DONE-b\n'
+                        % (self.rig.roots['lane2'], other, other)).encode('ascii')
+                self.watcher.runner = lambda argv, timeout: (0, lane)
+                before = open_fds()
+                try:
+                    with self.broken_pipe_ends()[name]:
+                        [pid] = self.check_no_evidence()
+                finally:
+                    left = sorted(open_fds() - before)
+                    for fd in left:
+                        os.close(fd)
+                self.assertEqual([], left)
+                self.assertRaises(ChildProcessError, os.waitpid, pid, os.WNOHANG)
+                self.assertEqual(1, len([l for l in self.rig.lines if ' FIRED done lane2 ' in l]))
+                self.assertEqual(['lane1'], [w['user'] for w in self.watcher.watches()])
+
+    def test_a_pipe_that_fails_leaves_nothing_open(self):
+        for name in self.broken_pipe_ends():
+            with self.subTest(name=name):
+                before, answer = open_fds(), None
+                with self.broken_pipe_ends()[name], recorded_forks() as pids:
+                    try:
+                        answer = donewatch.Child()(lambda: b'x\n', 5)
+                    except Exception as error:
+                        answer = error
+                left = sorted(open_fds() - before)
+                for fd in left:
+                    os.close(fd)
+                self.assertEqual(([], None), (left, answer))
+                self.assertEqual([False], [is_child(pid) for pid in pids])
+
+    def test_an_interrupt_still_stops_the_program_and_leaves_nothing(self):
+        before = open_fds()
+        with mock.patch.object(donewatch.Runner, 'collect', staticmethod(mock.Mock(side_effect=KeyboardInterrupt))), \
+                recorded_forks() as pids:
+            with self.assertRaises(KeyboardInterrupt):
+                donewatch.Child()(lambda: time.sleep(self.HANG), 5)
+        self.assertEqual(before, open_fds())
+        self.assertRaises(ChildProcessError, os.waitpid, pids[0], os.WNOHANG)
+
+    def test_a_child_that_is_interrupted_at_its_start_never_acts_as_the_parent(self):
+        me, mark, answer = os.getpid(), self.rig.base / 'mark', None
+        with mock.patch.object(donewatch.Child, 'run', side_effect=KeyboardInterrupt):
+            try:
+                answer = donewatch.Child()(lambda: b'x\n', 5)
+            finally:
+                if os.getpid() != me:  # the child came back into its parent's code: it must not run on in here
+                    mark.touch()
+                    os._exit(0)
+        self.assertFalse(mark.exists())
+        self.assertIsNone(answer)
+
     def test_the_size_of_an_answer_is_bounded(self):
         self.assertTrue(hasattr(donewatch, 'Child'), 'Child is absent')
         limit = donewatch.OUTPUT_LIMIT
@@ -1598,22 +1745,87 @@ class OwnLookTests(unittest.TestCase):
         if not os.path.islink('/dev/fd/0'):
             self.skipTest('this system does not name what a descriptor leads to')
 
-        def closerange(low, high):  # as documented; the system call that some builds use reads -1 as "all"
-            for fd in range(low, min(high, 65536)):
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-        for limit in (os.sysconf('SC_OPEN_MAX'), -1):  # -1: the system names no limit
-            with self.subTest(limit=limit):
+        import resource  # not at module level: it is POSIX-only
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        for lowered in (False, True):
+            with self.subTest(lowered=lowered):
                 notes.unlink(missing_ok=True)
-                with self.watcher.run_lock(), mock.patch.object(self.watcher, 'look', look), \
-                        mock.patch.multiple(os, sysconf=lambda _: limit, closerange=closerange):
-                    self.run_pass()
+                with self.watcher.run_lock(), mock.patch.object(self.watcher, 'look', look):
+                    high = -1
+                    if lowered:  # a copy of the lock, far above the limit that holds when the child is made
+                        if hard != resource.RLIM_INFINITY and hard < 8192:
+                            self.skipTest('the hard limit on descriptors is too low for this')
+                        high = 66000 if hard == resource.RLIM_INFINITY else min(66000, hard - 1)
+                        resource.setrlimit(resource.RLIMIT_NOFILE, (high + 1, hard))
+                    try:
+                        if lowered:
+                            with open(self.rig.home / 'donewatch.run.lock', 'rb') as lock:
+                                os.dup2(lock.fileno(), high)
+                            resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
+                        self.run_pass()
+                    finally:
+                        if high in open_fds():
+                            os.close(high)
+                        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
                 self.add()
                 self.assertTrue(notes.exists(), 'no child looked')
                 held = json.loads(notes.read_text(encoding='utf-8'))
                 self.assertEqual([], [name for name in held if name.startswith(str(self.rig.home))])
                 self.assertEqual([os.devnull] * 3, sorted(held)[:3])
                 self.assertEqual(1, len([name for name in held if name.startswith('pipe:')]), held)
+
+    def test_a_child_that_stalls_in_its_setup_keeps_no_lock(self):
+        real_open, me = os.open, os.getpid()
+
+        def stalled(path, *args, **more):
+            if path == os.devnull and os.getpid() != me:
+                time.sleep(self.HANG)
+            return real_open(path, *args, **more)
+        for place in ('at 3', 'above 3'):
+            with self.subTest(place=place):
+                self.setUp()
+                self.add()
+                spare = os.dup(3) if 3 in open_fds() else None  # what the test runner may have there
+                if place == 'at 3' and spare is not None:
+                    os.close(3)
+                elif place == 'above 3' and spare is None:
+                    os.dup2(0, 3)
+                try:
+                    with mock.patch.object(os, 'open', stalled), mock.patch.object(os, 'kill'):
+                        with self.watcher.run_lock():
+                            lock = os.stat(self.rig.home / 'donewatch.run.lock')
+                            self.assertEqual(place == 'at 3', inode(os.fstat(3)) == inode(lock))
+                            [pid] = self.check_no_evidence()
+                        self.assertTrue(is_child(pid), 'it did not stall')
+
+                        def again():
+                            with self.watcher.run_lock():
+                                pass
+                        try:
+                            accepted(self, again)
+                        finally:
+                            stuck = is_child(pid)
+                    self.assertTrue(stuck)
+                finally:
+                    if spare is not None:
+                        os.dup2(spare, 3)
+                        os.close(spare)
+                    elif place == 'above 3':
+                        os.close(3)
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+
+    def test_a_child_that_cannot_list_its_descriptors_does_not_look(self):
+        self.add()
+        self.watcher.call_timeout = 2
+        real, me = os.listdir, os.getpid()
+
+        def listdir(path='.'):
+            if os.getpid() != me:
+                raise FileNotFoundError(errno.ENOENT, 'no /proc')
+            return real(path)
+        with mock.patch.object(os, 'listdir', listdir):
+            self.check_no_evidence()
 
     def test_the_child_cannot_be_made_to_run_a_program(self):
         self.add()
@@ -1655,6 +1867,21 @@ class OwnLookTests(unittest.TestCase):
                 self.watcher.add('lane1', self.folder, 'DONE-a')
         self.assertLess(time.monotonic() - started, self.HANG - 1)
         self.assertEqual([], self.watcher.watches())
+
+    def test_add_refuses_when_the_close_of_the_root_fails(self):
+        real, me = os.close, os.getpid()
+        root = inode(os.lstat(self.root))
+
+        def close(fd):
+            mine = os.getpid() != me and inode(os.fstat(fd)) == root
+            real(fd)
+            if mine:
+                raise OSError(errno.EIO, 'close')
+        with mock.patch.object(os, 'close', close):
+            with self.assertRaisesRegex(donewatch.Refused, 'could not be looked at'):
+                self.watcher.add('lane1', self.folder, 'DONE-a')
+        self.assertEqual([], self.watcher.watches())
+        self.assertEqual(b'', self.rig.state_bytes())
 
     # The next ones call look() here, in this process, so that what it leaves open can be counted.
 
