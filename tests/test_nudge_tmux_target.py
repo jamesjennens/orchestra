@@ -29,7 +29,8 @@ import supervisor
 
 TOKEN = 'tok-secret-7f3a9c1e5b'
 LANE = 'usr_0123456789abcdef'
-RESOLVE = '#{session_name} #{pane_id}'
+#: The lookup: session, pane, and which server answered (R755-13). The fakes answer as server pid 100, started at 200.
+RESOLVE = '#{session_name} #{pane_id} #{pid} #{start_time}'
 GOOD = ('=a:', '=orc-x_2:', '=-:', '=0:', '=' + 'A' * 64 + ':', '%0', '%12')
 BAD = ('a', 'a2', '=a', 'a:', '=a:1', '=a:x.y', '=a:0.', '%', '%1x', '', ' =a:', '=a:\n', '=:', TOKEN,
        # S1: a window and pane by number is no longer a form.
@@ -171,13 +172,17 @@ class AdapterTargetTests(unittest.TestCase):
 
     def test_u4_a_terminal_exists_only_when_tmux_answers_with_the_target_itself(self):
         for target, answer, exists in (
-                ('=a:', (0, 'a %3\n'), True), ('=a:', (1, 'a %3\n'), False), ('=a:', (0, ''), False),
-                ('=a:', (0, ' \n'), False), ('=a:', (0, '%3\n'), False), ('=a:', (0, 'a2 %3\n'), False),
-                ('=a:', (0, 'A %3\n'), False), ('=a:', (0, 'a \n'), False), ('=a:', (0, 'a 3\n'), False),
-                ('=a:', (0, 'a %3 %4\n'), False), ('=a:', (0, 'a %3\na %4\n'), False), ('=a:', (0, ' a %3\n'), False),
-                ('%3', (0, 'any name %3\n'), True), ('%3', (1, 'a %3\n'), False), ('%3', (0, 'a %4\n'), False),
-                ('%3', (0, 'a %33\n'), False), ('%3', (0, 'x %3 %4\n'), False), ('%3', (0, ' \n'), False),
-                ('%3', (0, ''), False)):
+                ('=a:', (0, 'a %3 100 200\n'), True), ('=a:', (1, 'a %3 100 200\n'), False), ('=a:', (0, ''), False),
+                ('=a:', (0, ' \n'), False), ('=a:', (0, '%3 100 200\n'), False), ('=a:', (0, 'a2 %3 100 200\n'), False),
+                ('=a:', (0, 'A %3 100 200\n'), False), ('=a:', (0, 'a  100 200\n'), False), ('=a:', (0, 'a 3 100 200\n'), False),
+                ('=a:', (0, 'a %3 %4 100 200\n'), False), ('=a:', (0, 'a %3 100 200\na %4 100 200\n'), False),
+                ('=a:', (0, ' a %3 100 200\n'), False),
+                ('%3', (0, 'any name %3 100 200\n'), True), ('%3', (1, 'a %3 100 200\n'), False),
+                ('%3', (0, 'a %4 100 200\n'), False), ('%3', (0, 'a %33 100 200\n'), False),
+                ('%3', (0, 'x %3 %4 100 200\n'), False), ('%3', (0, ' \n'), False), ('%3', (0, ''), False),
+                # R755-13: an answer that does not say which server it came from is no answer.
+                ('=a:', (0, 'a %3\n'), False), ('%3', (0, 'a %3\n'), False), ('%3', (0, 'a %3 100\n'), False),
+                ('%3', (0, 'a %3 x 200\n'), False)):
             with self.subTest(target=target, answer=answer):
                 terminal = supervisor.TmuxTerminal(target)
                 terminal._run = lambda *args, answer=answer: answer
@@ -190,7 +195,7 @@ class AdapterTargetTests(unittest.TestCase):
         for name, args, _ in self.CALLS:
             with self.subTest(call=name):
                 terminal, calls = supervisor.TmuxTerminal('=a:'), []
-                terminal._run = lambda *sent: calls.append(sent) or (0, 'a %3\n')
+                terminal._run = lambda *sent: calls.append(sent) or (0, 'a %3 100 200\n')
                 getattr(terminal, name)(*args)
                 self.assertEqual(('display-message', '-p', '-t', '=a:', RESOLVE), calls[0])
                 self.assertEqual(2, len(calls))
@@ -198,7 +203,8 @@ class AdapterTargetTests(unittest.TestCase):
                 self.assertNotIn('=a:', ' '.join(calls[1]))
 
     def test_u8_an_answer_that_is_not_the_target_acts_on_nothing(self):
-        for target, answer in (('=a:', (0, ' \n')), ('=a:', (0, 'a2 %3\n')), ('=a:', (1, '')), ('%3', (0, 'a %4\n'))):
+        for target, answer in (('=a:', (0, ' \n')), ('=a:', (0, 'a2 %3 100 200\n')), ('=a:', (1, '')),
+                               ('%3', (0, 'a %4 100 200\n'))):
             for name, args, nothing in self.CALLS:
                 with self.subTest(target=target, answer=answer, call=name):
                     terminal, calls = supervisor.TmuxTerminal(target), []
@@ -289,6 +295,34 @@ class OutcomeTests(unittest.TestCase):
                                 ('before the typing', self.Fake([True, False], typed=False))):
             with self.subTest(label=label):
                 self.assertEqual([('failed', 'no-session')], carried(terminal, 'resume'))
+
+
+    def test_c3_the_five_minutes_count_from_the_typing_not_from_the_request(self):
+        # R755-17: the restart waits three seconds of the fake clock (20 s each) before its prompt appears.
+        class Slow(self.Fake):
+            def __init__(self):
+                super().__init__([True], restarts=True)
+                self.screens = ['', '', '', '> ']
+
+            def screen(self):
+                return self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
+        now, terminal = [1000.0], Slow()
+        api = FakeApi('restart')
+        one = {'server': 'https://x.invalid', 'token': TOKEN, 'lanes': {LANE: setting('=a:')}}
+
+        def sleep(seconds):
+            now[0] += 20
+        carrier = supervisor.Supervisor(api, one, {LANE: terminal}, clock=lambda: now[0], sleep=sleep,
+                                        log=lambda line: None)
+        carrier.poll()
+        self.assertEqual([('restarted', None)], api.answers)
+        self.assertEqual({LANE: 1060.0}, carrier.typed)
+        # 359 s after the request came, 299 s after the typing: still within the five minutes.
+        now[0] = 1060.0 + 299
+        api.message, api.answers = 'resume', []
+        carrier.poll()
+        self.assertEqual([('coalesced', None)], api.answers)
+        self.assertEqual(1, terminal.restarted)
 
 
 def private_tmux(path, base, executable):
@@ -516,7 +550,8 @@ class PrivateServerTests(unittest.TestCase):
             with self.subTest(by_name=by_name):
                 keep, pane = self.fresh('a2'), self.fresh('a')
                 before = self.shown(keep)
-                terminal, sent = self.hooked('=a:' if by_name else pane, 'respawn-pane',
+                # The respawn is the branch of the if-shell that checks the server (R755-13).
+                terminal, sent = self.hooked('=a:' if by_name else pane, 'if-shell',
                                              lambda: self.must('kill-pane', '-t', pane), before=True)
                 self.assertEqual(([('failed', 'no-session')], [], 0), request(terminal, 'restart', **self.CAT))
                 self.assertEqual(before, self.shown(keep))
@@ -528,7 +563,8 @@ class PrivateServerTests(unittest.TestCase):
         before, pid = self.shown(pane), self.pid(pane)
         terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
         run = terminal._run
-        terminal._run = lambda *args: (1, '') if args[0] == 'respawn-pane' else run(*args)
+        # The respawn is the branch of an if-shell on the server check (R755-13): tmux answers that command rc 1.
+        terminal._run = lambda *args: (1, '') if 'respawn-pane' in ' '.join(args) else run(*args)
         self.assertEqual(([('failed', 'start-failed')], [], 0), request(terminal, 'restart', **self.CAT))
         time.sleep(0.2)
         self.assertEqual((before, pid), (self.shown(pane), self.pid(pane)))
@@ -595,6 +631,82 @@ class PrivateServerTests(unittest.TestCase):
         self.assertIn('if-shell', [args[0] for args in sent])  # it was the typing command that refused
         time.sleep(0.2)
         self.assertEqual(before, (self.shown(pane), self.shown(other)))
+
+    def server(self):
+        return tuple(self.must('display-message', '-p', '-t', '=a:', '#{pid} #{start_time}').split())
+
+    def replace_server(self, found):
+        """Stop the server and start another one on the same socket with a session ``a`` whose pane is %0 again."""
+        old = self.server()
+        self.must('kill-server')
+        self.assertTrue(wait_for(lambda: self.tmux('has-session')[0] != 0), 'the old server is still there')
+        pane = self.session('a')
+        self.mark(pane, 'MARK-NEW')
+        self.assertEqual('%0', pane)
+        self.assertNotEqual(old[0], self.server()[0])
+        found.append((pane, self.shown(pane), self.pid(pane)))
+
+    def test_r10_a_pane_held_on_one_server_is_not_typed_to_or_respawned_on_its_replacement(self):
+        # R755-13: two lives of the server on the same -L socket, each with its %0. The replacement comes just
+        # before the one command that acts, after every earlier check passed on the first server.
+        for message in ('resume', 'restart'):
+            with self.subTest(message=message):
+                first = self.session('a')
+                self.assertEqual('%0', first)
+                self.mark(first, 'MARK-OLD')
+                found = []
+                terminal, sent = self.hooked('=a:', 'if-shell', lambda: self.replace_server(found), before=True)
+                result = request(terminal, message, **self.CAT)
+                time.sleep(0.2)
+                pane, before, pid = found[0]
+                self.assertEqual((before, pid), (self.shown(pane), self.pid(pane)))
+                self.assertEqual(([('failed', 'no-session')], [], 0), result)
+                acting = [args for args in sent if args[0] == 'if-shell']
+                self.assertEqual(1, len(acting))
+                self.assertIn('respawn-pane' if message == 'restart' else 'send-keys', ' '.join(acting[0]))
+                self.tmux('kill-server')
+
+    def test_r10_a_held_pane_on_a_replaced_server_is_gone_for_every_look(self):
+        # R755-13: the answers of display-message and capture-pane name their server; another one counts as gone.
+        self.assertEqual('%0', self.session('a'))
+        held, found = supervisor.TmuxTerminal('=a:', tmux=self.wrapper).held(), []
+        self.replace_server(found)
+        pane, before, pid = found[0]
+        self.assertEqual((False, None, '', True, False, False),
+                         (held.exists(), held.foreground(), held.screen(), held.blocked(), held.type_line('direct'),
+                          held.restart(['cat'])))
+        time.sleep(0.2)
+        self.assertEqual((before, pid), (self.shown(pane), self.pid(pane)))
+        for look, nothing in (('screen', ''), ('foreground', None)):
+            with self.subTest(look=look):
+                # The replacement after the lookup, just before the command that reads the pane.
+                terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
+                run, again = terminal._run, []
+
+                def hook(*args):
+                    if not again and ('capture-pane' in args or '#{pane_current_command}' in args[-1]):
+                        self.replace_server(again)
+                    return run(*args)
+                terminal._run = hook
+                self.assertEqual(nothing, getattr(terminal, look)())
+                self.assertTrue(again, 'the hook never ran')
+
+    def test_r11_a_text_that_starts_with_a_dash_is_typed_as_it_is(self):
+        # Addendum 2: "--" ends send-keys' options, so "-n x" and "--" are text, not options.
+        pane = self.session('a')
+        terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
+        for text in ('-n x', '--'):
+            with self.subTest(text=text):
+                self.assertTrue(terminal.type_line(text))
+                self.assertTrue(wait_for(lambda: self.shown(pane).splitlines().count(text) == 2), self.shown(pane))
+
+    def test_r10_a_restart_command_reaches_the_shell_as_its_own_words(self):
+        # The respawn now goes through tmux's command language inside the if-shell: nothing in it may be read.
+        pane = self.session('a')
+        tricky = 'it\'s a;b#c~$d\\e "q" {x}'
+        terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
+        self.assertTrue(terminal.restart(['sh', '-c', 'printf "<%s>\\n" "$1"; exec cat', 'sh', tricky]))
+        self.assertTrue(wait_for(lambda: '<%s>' % tricky in self.shown(pane)), self.shown(pane))
 
     def test_r5_the_private_wrapper_works_under_a_directory_with_a_space(self):
         # R755-07: the socket directory and the executable both hold a space and a quote.
