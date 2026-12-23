@@ -152,6 +152,37 @@ class ConfigTargetTests(unittest.TestCase):
             with self.subTest(command=ascii(command)):
                 self.refused_command(command)
 
+    def test_u10_a_start_command_word_that_is_not_strict_utf8_is_refused_at_load(self):
+        # C-R755-21: os.fsencode accepts a surrogate-escaped byte on Linux, but such a word reaches tmux's command
+        # language as text that is not UTF-8, and tmux 3.2a then stopped answering. It is refused at load instead.
+        marker = 'zq-operator-51d0'
+        for command in (['copilot', os.fsdecode(b'ab\xff')], [os.fsdecode(b'ab\xff')],
+                        ['copilot', '--resume', marker + os.fsdecode(b'\xff')], ['copilot', marker + '\udc80'],
+                        [marker + '\udcfe', 'x']):
+            with self.subTest(command=ascii(command)):
+                self.refused_command(command)
+                code, shown = self.start()
+                self.assertNotIn(marker, shown)
+
+    def test_u10_a_start_command_whose_program_starts_with_a_dash_is_refused_at_load(self):
+        # C-R755-20: respawn-pane would read the program as one of its own options.
+        for command in (['-x'], ['--resume'], ['-'], ['-zq-operator-text', 'a'], ['--', 'copilot']):
+            with self.subTest(command=command):
+                lanes = {'key-1': setting('=a:'), 'key-2': setting('=a:', start_command=command)}
+                self.write({'server': 'https://x.invalid', 'token': TOKEN, 'lanes': lanes})
+                sentence = self.refusal()
+                self.assertIn('give the program as a path', sentence)
+                self.assertEqual('lane 2: ' + supervisor.PROGRAM_RULE, sentence)
+                self.assertNotIn('zq-operator', sentence)
+                self.assertEqual((2, 'nudge supervisor: refused to start: %s\n' % sentence), self.start())
+
+    def test_u10_a_dash_after_the_program_or_a_program_given_as_a_path_loads(self):
+        for command in (['./-x'], ['/usr/local/bin/-x', '-y'], ['copilot', '-x', '--', '-']):
+            with self.subTest(command=command):
+                lanes = {'key-1': setting('=a:', start_command=command)}
+                self.write({'server': 'https://x.invalid', 'token': TOKEN, 'lanes': lanes})
+                self.assertEqual(lanes, supervisor.load_config(str(self.path))['lanes'])
+
     def test_u9_a_lane_with_a_list_of_strings_or_with_no_start_command_loads(self):
         lanes = {'key-1': setting('=a:', start_command=['copilot', '--resume', "it's \xe9", '']), 'key-2': setting('=a:')}
         del lanes['key-2']['start_command']
