@@ -36,6 +36,7 @@ EN4 = 'test_program_glance_http.EndpointGlanceTodoTests.'
 HOST = 'test_program_glance_http.HostScopeTests.'
 IGT = 'test_program_glance_http.InterfaceGuardTests.'
 PVN = 'test_program_view.NativeProgramTests.'
+REL7 = 'test_program_glance_http.GlanceReleaseTests.'
 
 
 def both4(name):
@@ -450,7 +451,9 @@ MUTANTS = {
             "        except ValueError:\n"
             "            # r6 (r6-03): a snapshot the scope rule refuses is the area's decision, refused, for the whole request.\n"
             "            decided_areas[area]=None\n"
-            "            areas.append(program_view.area_row(area,link))\n            continue\n",
+            "            areas.append(program_view.area_row(area,link))\n"
+            "            # r7 (r7-01): the refused area's snapshot and every alias of it are released with its row.\n"
+            "            snapshot=registry=owners=area_rows=area_governance=member=None\n            continue\n",
         "        scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
         "                                                            key_projects,operators,owners)\n",
         (HOST + 'test_r5_05_a_scope_the_rule_refuses_after_the_gate_hides_the_area',)),
@@ -506,6 +509,23 @@ MUTANTS = {
         "",
         ('test_program_glance_http.InterfaceGuardTests.'
          'test_r6_03_an_area_the_scope_rule_refuses_stays_refused_for_the_interfaces',)),
+    # unit A r7 (rc-6505A-r6, r7-01): the reverse mutants of the glance release.
+    'R7-01a-no-release-after-the-glance-block': (
+        EP, '            # answer is built (PLAN-6505 sections 4.2 and 7.3).\n            snapshot=registry=owners=area_rows=area_governance=member=None\n            continue\n',
+        "            # answer is built (PLAN-6505 sections 4.2 and 7.3).\n            continue\n",
+        (REL7 + 'test_r7_01_a_no_earlier_areas_export_is_alive_at_the_next_export',
+         REL7 + 'test_r7_01_b_no_areas_export_is_alive_while_the_answer_is_built')),
+    'R7-01b-no-release-for-the-last-area': (
+        EP, '            # answer is built (PLAN-6505 sections 4.2 and 7.3).\n            snapshot=registry=owners=area_rows=area_governance=member=None\n            continue\n',
+        "            # answer is built (PLAN-6505 sections 4.2 and 7.3).\n"
+        "            if area!=page[-1][0]:snapshot=registry=owners=area_rows=area_governance=member=None\n"
+        "            continue\n",
+        (REL7 + 'test_r7_01_b_no_areas_export_is_alive_while_the_answer_is_built',)),
+    'R7-01c-no-release-on-the-scope-refusal': (
+        EP, "            # r7 (r7-01): the refused area's snapshot and every alias of it are released with its row.\n            snapshot=registry=owners=area_rows=area_governance=member=None\n            continue\n",
+        "            # r7 (r7-01): the refused area's snapshot and every alias of it are released with its row.\n"
+        "            continue\n",
+        (REL7 + 'test_r7_01_a_no_earlier_areas_export_is_alive_at_the_next_export',)),
 }
 
 
