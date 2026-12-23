@@ -3,7 +3,8 @@
 The supervisor accepts two targets, ``=SESSION:`` (SESSION is 1 to 64 of ``A-Z a-z 0-9 _ -``) and a ``%N`` pane
 id, and refuses any other at config load and at construction with a fixed sentence that holds no operator text.
 Every adapter call first asks tmux whose pane the target is, checks the answer against the target, and then acts
-by that pane id only. On tmux 3.2a a lookup that misses can still answer rc 0 with nothing, or with another pane.
+by that pane id only. One request finds its pane once and keeps it: a target that names a session is not looked up
+again, so another pane that becomes the active one is never typed to (R755-08). On tmux 3.2a a lookup that misses can still answer rc 0 with nothing, or with another pane.
 """
 import contextlib
 import io
@@ -131,6 +132,32 @@ class ConfigTargetTests(unittest.TestCase):
                         self.assertNotIn(text, self.refusal())
 
 
+    def refused_command(self, command):
+        lanes = {'key-1': setting('=a:'), 'key-2': setting('=a:', start_command=command)}
+        self.write({'server': 'https://x.invalid', 'token': TOKEN, 'lanes': lanes})
+        sentence = self.refusal()
+        self.assertEqual('lane 2: ' + supervisor.COMMAND_RULE, sentence)
+        self.assertEqual((2, 'nudge supervisor: refused to start: %s\n' % sentence), self.start())
+
+    def test_u9_a_start_command_that_is_not_a_list_of_strings_is_refused_at_load(self):
+        # R755-11: such a command raised in the middle of a claimed request, which was then never answered.
+        for command in (42, 0, True, False, None, '', 'copilot --resume', {}, {'copilot': 1}, [], [42], [None],
+                        ['copilot', 7], [['copilot']], ['zq-operator-text', {}]):
+            with self.subTest(command=command):
+                self.refused_command(command)
+
+    def test_u9_a_start_command_no_process_can_be_given_is_refused_at_load(self):
+        for command in (['copilot', 'a\0b'], ['\ud800']):
+            with self.subTest(command=ascii(command)):
+                self.refused_command(command)
+
+    def test_u9_a_lane_with_a_list_of_strings_or_with_no_start_command_loads(self):
+        lanes = {'key-1': setting('=a:', start_command=['copilot', '--resume', "it's \xe9", '']), 'key-2': setting('=a:')}
+        del lanes['key-2']['start_command']
+        self.write({'server': 'https://x.invalid', 'token': TOKEN, 'lanes': lanes})
+        self.assertEqual(lanes, supervisor.load_config(str(self.path))['lanes'])
+
+
 class AdapterTargetTests(unittest.TestCase):
     def test_u3_the_adapter_refuses_a_target_that_is_not_exact(self):
         for target in BAD:
@@ -198,13 +225,22 @@ class FakeApi:
         self.answers.append((outcome, detail))
 
 
-def carried(terminal, message, **lane):
-    """The outcome of one request through the real Supervisor, on a clock that does not wait."""
-    now = [1000.0]
+def request(terminal, message, **lane):
+    """One request through the real Supervisor, on a clock that does not wait: the outcomes, the lanes that count
+    as typed to (the coalescing stamps), and how many times it waited."""
+    now, waits = [1000.0], []
     api, one = FakeApi(message), {'server': 'https://x.invalid', 'token': TOKEN, 'lanes': {LANE: setting('=a:', **lane)}}
-    supervisor.Supervisor(api, one, {LANE: terminal}, clock=lambda: now[0],
-                          sleep=lambda seconds: now.__setitem__(0, now[0] + 20), log=lambda line: None).poll()
-    return api.answers
+
+    def sleep(seconds):
+        waits.append(seconds)
+        now[0] += 20
+    carrier = supervisor.Supervisor(api, one, {LANE: terminal}, clock=lambda: now[0], sleep=sleep, log=lambda line: None)
+    carrier.poll()
+    return api.answers, sorted(carrier.typed), len(waits)
+
+
+def carried(terminal, message, **lane):
+    return request(terminal, message, **lane)[0]
 
 
 class OutcomeTests(unittest.TestCase):
@@ -237,7 +273,16 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(0, terminal.restarted)
 
     def test_c1_a_restart_that_found_no_session_when_it_acted_is_no_session(self):
-        self.assertEqual([('failed', 'no-session')], carried(self.Fake([True], restarts=False), 'restart'))
+        self.assertEqual([('failed', 'no-session')], carried(self.Fake([True, False], restarts=False), 'restart'))
+
+    def test_c2_a_restart_the_terminal_declined_while_it_is_still_there_is_start_failed_at_once(self):
+        # R755-09: nothing was started, so there is no prompt to wait for and nothing to type to.
+        self.assertEqual(([('failed', 'start-failed')], [], 0), request(self.Fake([True], restarts=False), 'restart'))
+
+    def test_c2_a_session_that_goes_away_while_a_restart_waits_for_the_prompt_is_no_session(self):
+        # R755-08: gone at any step is no-session. Still there without its prompt stays start-failed.
+        self.assertEqual([('failed', 'no-session')], carried(self.Fake([True, True, False], screen=''), 'restart'))
+        self.assertEqual([('failed', 'start-failed')], carried(self.Fake([True], screen=''), 'restart'))
 
     def test_c1_a_session_that_goes_away_after_the_first_look_is_no_session(self):
         for label, terminal in (('before the prompt check', self.Fake([True, False], screen='')),
@@ -369,6 +414,155 @@ class PrivateServerTests(unittest.TestCase):
         self.assertFalse(terminal.type_line('for-the-old-one'))
         time.sleep(0.2)
         self.assertNotIn('for-the-old-one', self.shown(fresh[0]))
+
+    CAT = {'harness': 'cat', 'prompt': '.*', 'start_command': ['sh', '-c', 'echo ready; exec cat']}
+
+    def hooked(self, target, command, action, before=False):
+        """An adapter on ``target`` that runs ``action`` once, next to the first tmux ``command`` it sends."""
+        terminal, sent, done = supervisor.TmuxTerminal(target, tmux=self.wrapper), [], []
+        run = terminal._run
+
+        def hook(*args):
+            sent.append(args)
+            now = args[0] == command and not done
+            if now:
+                done.append(True)
+                if before:
+                    action()
+            answer = run(*args)
+            if now and not before:
+                action()
+            return answer
+        terminal._run = hook
+        self.addCleanup(lambda: self.assertTrue(done, 'the hook never ran'))
+        return terminal, sent
+
+    def pid(self, pane):
+        return self.must('display-message', '-p', '-t', pane, '#{pane_pid}')
+
+    def fresh(self, name):
+        """A new session ``name``, whatever an earlier case left; session ``keep`` holds the server up."""
+        if self.tmux('has-session', '-t', '=keep')[0] != 0:
+            self.session('keep')
+        self.tmux('kill-session', '-t', '=' + name)
+        return self.session(name)
+
+    def two_panes(self, where):
+        """Session ``a`` with its checked pane active and marked, and another marked pane in ``where``."""
+        checked = self.fresh('a')
+        other = self.start(where, '-d', '-t', checked if where == 'split-window' else '=a:')
+        self.mark(checked, 'MARK-CHECKED')
+        self.mark(other, 'MARK-OTHER')
+        return checked, other
+
+    def activate(self, pane):
+        self.must('select-window', '-t', pane)
+        self.must('select-pane', '-t', pane)
+        self.assertEqual(pane, self.must('display-message', '-p', '-t', '=a:', '#{pane_id}'))
+
+    def test_r6_another_pane_made_active_after_the_prompt_check_is_not_typed_to(self):
+        # R755-08. The pane that passed the check is still there at its prompt, so it is the one that gets the text.
+        for where in ('new-window', 'split-window'):
+            with self.subTest(where=where):
+                checked, other = self.two_panes(where)
+                before = self.shown(other)
+                terminal, sent = self.hooked('=a:', 'capture-pane', lambda: self.activate(other))
+                answers = carried(terminal, 'resume', **self.CAT)
+                text = nudge_messages.TEXTS['resume']
+                # Each pane is joined to one line: the text is longer than the pane is wide.
+                self.assertTrue(wait_for(lambda: any(text in self.shown(pane).replace('\n', '') for pane in (checked, other))))
+                time.sleep(0.2)
+                self.assertEqual(before, self.shown(other))
+                self.assertIn(text, self.shown(checked).replace('\n', ''))
+                self.assertEqual([('delivered', None)], answers)
+
+    def test_r6_when_the_checked_pane_goes_away_the_pane_that_becomes_active_is_not_typed_to(self):
+        for where in ('new-window', 'split-window'):
+            for message, command in (('resume', 'capture-pane'), ('resume', 'if-shell'), ('restart', 'capture-pane')):
+                with self.subTest(where=where, message=message, command=command):
+                    checked, other = self.two_panes(where)
+                    before, pid = self.shown(other), self.pid(other)
+                    terminal, sent = self.hooked('=a:', command, lambda: self.must('kill-pane', '-t', checked),
+                                                 before=command == 'if-shell')
+                    result = request(terminal, message, **self.CAT)
+                    time.sleep(0.2)
+                    self.assertEqual(other, self.must('display-message', '-p', '-t', '=a:', '#{pane_id}'))
+                    self.assertEqual((before, pid), (self.shown(other), self.pid(other)))
+                    self.assertEqual(([('failed', 'no-session')], []), result[:2])
+
+    def test_r6_a_restart_respawns_waits_for_and_types_to_the_pane_it_found_first(self):
+        checked, other = self.two_panes('new-window')
+        before, pid, old = self.shown(other), self.pid(other), self.pid(checked)
+        terminal, sent = self.hooked('=a:', 'display-message', lambda: self.activate(other))
+        answers = carried(terminal, 'restart', **self.CAT)
+        time.sleep(0.2)
+        self.assertEqual((before, pid), (self.shown(other), self.pid(other)))
+        self.assertNotEqual(old, self.pid(checked))
+        self.assertEqual([('restarted', None)], answers)
+
+    def test_r6_one_request_looks_its_target_up_once(self):
+        pane = self.session('a')
+        self.mark(pane, 'MARK')
+        for message in ('resume', 'restart'):
+            with self.subTest(message=message):
+                terminal, sent = self.hooked('=a:', 'display-message', lambda: None)
+                carried(terminal, message, **self.CAT)
+                targets = [args[args.index('-t') + 1] for args in sent]
+                self.assertEqual(['=a:'] + [pane] * (len(targets) - 1), targets)
+
+    def test_r7_a_pane_removed_just_before_the_respawn_is_no_session(self):
+        # R755-09: tmux refuses the respawn, nothing was started, so nothing is waited for.
+        for by_name in (True, False):
+            with self.subTest(by_name=by_name):
+                keep, pane = self.fresh('a2'), self.fresh('a')
+                before = self.shown(keep)
+                terminal, sent = self.hooked('=a:' if by_name else pane, 'respawn-pane',
+                                             lambda: self.must('kill-pane', '-t', pane), before=True)
+                self.assertEqual(([('failed', 'no-session')], [], 0), request(terminal, 'restart', **self.CAT))
+                self.assertEqual(before, self.shown(keep))
+
+    def test_r7_a_respawn_tmux_refuses_on_a_pane_that_is_there_is_start_failed(self):
+        # The harness that was there is still at its prompt: it must not be taken for a restarted one.
+        pane = self.session('a')
+        self.mark(pane, 'MARK')
+        before, pid = self.shown(pane), self.pid(pane)
+        terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
+        run = terminal._run
+        terminal._run = lambda *args: (1, '') if args[0] == 'respawn-pane' else run(*args)
+        self.assertEqual(([('failed', 'start-failed')], [], 0), request(terminal, 'restart', **self.CAT))
+        time.sleep(0.2)
+        self.assertEqual((before, pid), (self.shown(pane), self.pid(pane)))
+
+    def input_off(self, pane):
+        self.must('select-pane', '-d', '-t', pane)
+        self.assertEqual('1 0 0', self.must('display-message', '-p', '-t', pane,
+                                            '#{pane_input_off} #{pane_in_mode} #{pane_dead}'))
+
+    def test_r8_a_pane_with_its_input_off_is_blocked_and_nothing_counts_as_typed(self):
+        # R755-10: tmux drops the keys of such a pane and still answers rc 0.
+        pane = self.session('a')
+        self.mark(pane, 'MARK')
+        before = self.shown(pane)
+        terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
+        self.assertFalse(terminal.blocked())
+        self.input_off(pane)
+        self.assertTrue(terminal.blocked())
+        self.assertFalse(terminal.type_line('direct'))
+        self.assertEqual(([('failed', 'not-at-prompt')], []), request(terminal, 'resume', **self.CAT)[:2])
+        time.sleep(0.2)
+        self.assertEqual(before, self.shown(pane))
+        self.must('select-pane', '-e', '-t', pane)
+        self.assertEqual(([('delivered', None)], [LANE]), request(terminal, 'resume', **self.CAT)[:2])
+
+    def test_r8_input_turned_off_after_the_prompt_check_is_not_delivered(self):
+        # Only the condition of the typing command itself can see this one.
+        pane = self.session('a')
+        self.mark(pane, 'MARK')
+        before = self.shown(pane)
+        terminal, sent = self.hooked('=a:', 'capture-pane', lambda: self.input_off(pane))
+        self.assertEqual(([('failed', 'not-at-prompt')], []), request(terminal, 'resume', **self.CAT)[:2])
+        time.sleep(0.2)
+        self.assertEqual(before, self.shown(pane))
 
     def test_r5_the_private_wrapper_works_under_a_directory_with_a_space(self):
         # R755-07: the socket directory and the executable both hold a space and a quote.
