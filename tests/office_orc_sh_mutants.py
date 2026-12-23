@@ -202,6 +202,24 @@ MUTANTS = {
                                    [("  trap 'drill_end \"FAILED: interrupted\"; exit 1' INT TERM HUP\n", '')]),
     'r2-O4-no-drill-port-default': ('item 11 (O4): an older orc.conf has no drill ports',
                                     [('DRILL_PORT=${DRILL_PORT:-7453}; DRILL_DBPORT=${DRILL_DBPORT:-13317}', ':')]),
+    # kittrial-kmzx r2, after the full mutant run: four single mutants above survive because another check
+    # stands behind them for the same property (a layered check, so the single mutant is equivalent). Each of
+    # these drops every layer of that property, and must be KILLED.
+    'r2-OWN-SUMS-2-all': ('KMZX-04/item 8: a malformed SHA256SUMS line passes (no --strict, and the manifest check skips it)',
+                          [('(cd "$D" && sha256sum -c --quiet --strict SHA256SUMS) > "$PART.check"',
+                            '(cd "$D" && sha256sum -c --quiet SHA256SUMS) > "$PART.check"'),
+                           ('        if not found:\n            no(', '        if not found:\n            continue\n            no(')]),
+    'r2-KMZX02-dotdot-path-all': ('item 8 (KMZX-02): a path outside the copy is read (no .. check, no listed==present check)',
+                                  [('        if any(part in ("", ".", "..") for part in rel[2:].split("/")):', '        if False:'),
+                                   ('        if set(listed) != want:\n', '        if False:\n')]),
+    'r2-O2-put-back-unconfirmed-all': ('item 2 (O2/O8): putting back never confirms the service is stopped',
+                                       [('  if [ "$pbs" != stopped ]; then stop_service || pb_ok=no; fi\n',
+                                         '  if [ "$pbs" != stopped ]; then stop_service || true; fi\n'),
+                                        ('  [ "$(svc_state)" = stopped ] || pb_ok=no\n', '')]),
+    'r2-KMZX03-name-unchecked-all': ('item 9 (KMZX-03): a project name is never checked (orc.sh and the kit validators)',
+                                     [('        if not re.fullmatch(r"[a-z][a-z0-9]{1,23}", name):', '        if False:'),
+                                      ('        admin.validate_backup_status(status)\n', '        pass\n'),
+                                      ('        admin.validate_backup_copy_run(run)\n', '        pass\n')]),
 }
 
 

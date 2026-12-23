@@ -121,6 +121,9 @@ def main():
             (backups / PAIR[1]).write_bytes(b'fixture records')
             http = {'status': 'complete', 'path': str(root / PAIR[0]), 'origin': 'default',
                     'files': [{'name': f, 'bytes': (backups / f).stat().st_size} for f in PAIR]}
+            if flag('http-degraded'):        # both files there, but the backup says the web state is degraded
+                http['status'] = 'degraded'
+                http['reason'] = 'the records file changed while it was copied (fixture)'
         bad = [e for e in entries if e['status'] != 'complete']
         record = {'schema_version': 1, 'scope': 'all', 'generated_at': now(),
                   'status': 'incomplete' if bad else 'complete', 'projects': entries, 'http_state': http}
@@ -233,8 +236,21 @@ if sys.argv[1:2] == ['health']:
     print('version=fixture db=%s web=up' % db)
 if sys.argv[1:2] == ['run']:
     import time
+    alter = Path(os.environ['FAKE_DIR']) / 'run-alters-file'
+    if alter.is_file():
+        # A stored copy changes after take-over selected it, while the warm-up runs (O11: checked again in place).
+        with open(alter.read_text().strip(), 'ab') as handle:
+            handle.write(b'changed after it was selected')
+        alter.unlink()
     time.sleep(120)
 if Path(sys.argv[0]).name == 'office_verify.py':
+    swap = Path(os.environ['FAKE_DIR']) / 'swap-scratch-at-verify'
+    if swap.is_file():
+        # The drill's scratch folder is swapped for a symbolic link after its check passed (O4).
+        scratch = Path(sys.argv[sys.argv.index('--root') + 1]).parent
+        os.rename(str(scratch), str(scratch) + '.moved')
+        os.symlink(swap.read_text().strip(), str(scratch))
+        swap.unlink()
     print('{"fixture": "verify"}')
     sys.exit(1 if (Path(os.environ['FAKE_DIR']) / 'verify-fail').is_file() else 0)
 if sys.argv[1:2] == ['prepare']:
@@ -286,6 +302,7 @@ case "$1" in
     [ "$2" = --quiet ] || echo inactive; exit 3 ;;
   daemon-reload)
     [ -f "$HOME/.fake-systemd-reload-fail" ] && exit 1
+    [ -f "$HOME/.fake-systemd-reload-stale" ] && exit 0    # says it reloaded, loads nothing new
     mkdir -p "$loaded"
     for f in "$loaded"/*; do [ -f "$f" ] && rm -f "${f:?}"; done
     [ -d "$units" ] && for f in "$units"/*; do [ -f "$f" ] && cp "$f" "$loaded/"; done
@@ -304,6 +321,11 @@ case "$1" in
       while read -r pre; do sh -c "$pre" < /dev/null || exit 1; done < "$HOME/.fake-pre"
     fi
     [ -f "$FAKE_DIR/start-fail" ] && exit 1
+    if [ -f "$FAKE_DIR/start-fail-unknown" ]; then : > "$HOME/.fake-systemd-unknown"; exit 1; fi
+    if [ -f "$FAKE_DIR/start-replaces" ]; then
+      r=$(cat "$FAKE_DIR/start-replaces"); rm -f "$FAKE_DIR/start-replaces"
+      mv "$r" "$r.replaced-at-start" && mkdir "$r"
+    fi
     : > "$state" ;;
   stop)
     [ -f "$HOME/.fake-systemd-stop-fail" ] && exit 1
@@ -1441,6 +1463,27 @@ class RecoverableTransitionR2(TakeOverBase):
         self.assertIn(failed[0], result.stderr.decode())
         self.assertIn('service is stopped (confirmed)', result.stderr.decode())
 
+    # kittrial-kmzx r2, added after the mutant run: r2-O1-runtime-not-checked survived. The service starts, but on
+    # a runtime folder that is not the one this take-over restored.
+    def test_a_runtime_replaced_at_the_start_is_not_taken_as_the_restored_one(self):
+        (self.rig.fake / 'start-replaces').write_text(str(self.s.base / 'runtime'))
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('is not the one this take-over restored', result.stderr.decode())
+        self.assertEqual(self.s.role_now(), ['spare', '1'])
+        self.assertFalse(self.s.is_running())
+
+    # kittrial-kmzx r2, added after the mutant run: r2-O2-stop-unconfirmed survived (stop_service confirms too).
+    # Here systemd cannot say after the failed start: putting back must not claim a confirmed stop.
+    def test_a_put_back_that_cannot_confirm_the_stop_says_so_and_keeps_the_record(self):
+        (self.rig.fake / 'start-fail-unknown').write_text('')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        err = result.stderr.decode()
+        self.assertNotIn('stopped (confirmed)', err)
+        self.assertIn('did NOT finish', err)
+        self.assertTrue((self.s.base / 'take-over.journal').exists())
+
 
 class TimersFollowRolesR2(TakeOverBase):
     """Item 6 (O3): timers and service management follow the role change; role setup comes before the first start."""
@@ -1546,6 +1589,19 @@ class DrillCleanupR2(TwoMachines):
         self.assertIn('FAILED', read(self.s.base / 'drill.last'))
         self.assertIn('interrupted', read(self.s.base / 'drill.last'))
 
+    # kittrial-kmzx r2, added after the mutant run: r2-O4-cleanup-failure-passes survived (the scratch was swapped
+    # during a restore, so the check failed first). Here the check PASSES and only the delete fails.
+    def test_a_drill_that_passes_but_cannot_delete_its_scratch_fails(self):
+        outside = self.rig.top / 'outside'
+        outside.mkdir()
+        (self.rig.fake / 'swap-scratch-at-verify').write_text(str(outside))
+        result = self.s.run('drill')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        line = read(self.s.base / 'drill.last')
+        self.assertIn('check PASSED', line)
+        self.assertIn('NOT deleted', line)
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), [], 'the delete followed the link')
+
 
 class CredentialReportR2(TakeOverBase):
     """Item 13 (O5): only this run's evidence, and what James must reconcile from another record."""
@@ -1614,6 +1670,17 @@ class LegacyUnitR2(TwoMachines):
         systemd_flag(self.s, 'reload-fail')
         result = self.s.run('role', 'spare')
         self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(self.s.role_now())
+
+    # kittrial-kmzx r2, added after the mutant run: r2-O6-loaded-not-verified survived (a reload that FAILS was the
+    # only case). Here the reload says it worked but systemd still runs the old unit.
+    def test_a_reload_that_leaves_the_old_unit_loaded_refuses(self):
+        (self.s.base / 'role').unlink()
+        self.legacy_unit(self.s)
+        systemd_flag(self.s, 'reload-stale')
+        result = self.s.run('role', 'spare')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('after a reload', result.stderr.decode())
         self.assertIsNone(self.s.role_now())
 
 
@@ -1702,6 +1769,18 @@ class ConfirmedStopR2(TakeOverBase):
         result = self.p.run('fence', '5')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('still running', text(result))
+
+    # kittrial-kmzx r2, added after the mutant run: r2-O8-fence-unconfirmed survived (the failed fence exited 1).
+    # Here the other machine answers 0 but never says its service is confirmed stopped.
+    def test_a_fence_answer_without_the_confirmed_stop_stops_the_take_over(self):
+        wrapper = self.rig.top / 'fence-unconfirmed.sh'
+        wrapper.write_text('case "$1" in fence) echo "fenced, I think"; exit 0 ;; esac\n'
+                           'exec sh %s "$@"\n' % (self.p.here / 'orc.sh'))
+        self.s.conf(PEER='primary', PEER_ORC=str(wrapper))
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('could not be fenced', result.stderr.decode())
+        self.assert_left_as_spare()
 
 
 class EpochsR2(TwoMachines):
@@ -1879,6 +1958,48 @@ class ManifestR2(ShipRig):
         self.assertFalse([c for c in restores if 'orc.conf' in c or ' * ' in c or 'orc.sh' in c], restores)
         self.assertEqual(restores, [])
 
+    # kittrial-kmzx r2, added after the mutant run: r2-O10-records-unvalidated, r2-O10-no-web-state-ok,
+    # r2-KMZX02-takeover-unchecked-in-place and r2-KMZX03-name-unchecked survived: each check had another layer
+    # behind it for every fixture case. These cases reach exactly that check.
+    def test_receive_refuses_a_run_record_the_kit_rejects(self):
+        stamp = '20991231T000000Z'
+
+        def not_a_run(work):
+            run = json.loads((work / 'backup-copy-run.json').read_text())
+            run['kind'] = 'something-else'
+            (work / 'backup-copy-run.json').write_text(json.dumps(run))
+            resum(work)
+        result = self.s.run('receive', stamp, stdin=self.bundle(stamp, not_a_run))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not a valid copy-run record', result.stderr.decode())
+        self.assertNotIn(stamp, self.copies())
+
+    def test_ship_refuses_a_degraded_web_state(self):
+        (self.rig.fake / 'http-degraded').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('web state', result.stderr.decode())
+        self.assertEqual(self.copies(), [])
+
+    def test_ship_refuses_a_backup_that_names_a_project_that_is_not_a_name(self):
+        self.rig.projects('alpha', 'Beta')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('NOT SHIPPED', text(result))
+        self.assertEqual(self.copies(), [])
+
+    def test_take_over_refuses_a_copy_that_changed_after_it_was_selected(self):
+        self.assertEqual(self.ship().returncode, 0)
+        copy = self.copy_dir()
+        (self.rig.fake / 'run-alters-file').write_text(str(copy / 'alpha' / 'native.bin'))
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.rig.same_name(True)
+        result = self.s.run('take-over', '--primary-is-off', 'fixture')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.rig.fake / 'run-alters-file').exists(), 'the warm-up never ran')
+        self.assertIn('does not check out where it was copied', result.stderr.decode())
+        self.assertEqual([c for c in self.rig.calls() if ' restore-new ' in c and '--help' not in c], [])
+
 
 class QuotingR2(ShipRig):
     """Item 9 (KMZX-03, O14) and 17 (KMZX-05): ssh options end before the host; names, statuses and units are safe."""
@@ -1962,6 +2083,21 @@ class QuotingR2(ShipRig):
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=lambda: os.umask(0o022))
         self.assertTrue(conf.is_file())
         self.assertEqual(conf.stat().st_mode & 0o077, 0)
+
+    # kittrial-kmzx r2, added after the mutant run: r2-KMZX03-tar-status-lost survived. tar on the shipping side
+    # fails AFTER writing a whole stream, so the spare takes it and ssh says 0: only tar's own status tells.
+    def test_a_failed_tar_on_the_shipping_side_stops_the_ship(self):
+        real = shutil.which('tar', path='/usr/bin:/bin')
+        wrapper = self.rig.bin / 'tar'
+        write_exec(wrapper, '#!/bin/sh\n%s "$@"; rc=$?\n'
+                            'case " $* " in *" -cf "*) [ -f "$FAKE_DIR/tar-fails" ] && exit 2 ;; esac\n'
+                            'exit $rc\n' % real)
+        self.addCleanup(lambda: wrapper.unlink() if wrapper.exists() else None)
+        (self.rig.fake / 'tar-fails').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('NOT SHIPPED', text(result))
+        self.assertFalse((self.p.base / 'ship.last').exists())
 
 
 class StagingAndTransferR2(ShipRig):
