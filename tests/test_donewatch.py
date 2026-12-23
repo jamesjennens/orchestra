@@ -37,6 +37,8 @@ except ImportError:  # the unchanged base has no program: every test then FAILS 
 
 POSIX_ONLY = {'fcntl', 'pwd', 'grp', 'termios', 'tty', 'pty', 'resource', 'curses', 'readline', 'posix', 'syslog'}
 SUDO, STAT = '/usr/bin/sudo', '/usr/bin/stat'
+#: For a class whose tests build a Rig and run the program in it. What must hold on every system is in PlatformTests.
+NEEDS_POSIX = unittest.skipUnless(os.name == 'posix', 'needs POSIX: sh, stat, getuid, fcntl, modes, links')
 HOUR = 3600
 T0 = 1_800_000_000.0
 
@@ -157,6 +159,7 @@ def field(line, name):
     raise AssertionError('no %s= in %r' % (name, line))
 
 
+@NEEDS_POSIX
 class PrivilegeTests(unittest.TestCase):
     def setUp(self):
         needs_program(self)
@@ -267,6 +270,7 @@ class PrivilegeTests(unittest.TestCase):
         self.assertEqual(('1', '0', '1'), (field(line, 'calls'), field(line, 'sudo'), field(line, 'fired')))
 
 
+@NEEDS_POSIX
 class PruningTests(unittest.TestCase):
     def setUp(self):
         needs_program(self)
@@ -351,6 +355,7 @@ class PruningTests(unittest.TestCase):
         self.assertEqual([], [l for l in self.rig.lines if ' STALE ' in l])
 
 
+@NEEDS_POSIX
 class FailedCallTests(unittest.TestCase):
     """T3b: a call that failed is not evidence: nothing fires and nothing is refused on it."""
 
@@ -398,6 +403,7 @@ class FailedCallTests(unittest.TestCase):
         self.assertEqual(1, len([l for l in rig.lines if ' STALE ' in l]))
 
 
+@NEEDS_POSIX
 class CapTests(unittest.TestCase):
     """T4: each cap refuses with a sentence; nothing is truncated or dropped."""
 
@@ -486,19 +492,8 @@ class CapTests(unittest.TestCase):
         self.assertIn('3 watches', shown)
         self.assertEqual(before, rig.state_bytes())
 
-    def test_the_interval_has_a_floor(self):
-        self.assertEqual(60, donewatch.INTERVAL_FLOOR)
-        self.assertEqual(60, donewatch.effective_interval(1))
-        self.assertEqual(60, donewatch.effective_interval(0))
-        self.assertEqual(300, donewatch.effective_interval(300))
-        self.assertEqual(300, donewatch.DEFAULT_INTERVAL)
 
-    def test_the_defaults(self):
-        self.assertEqual({'watches': 100, 'markers': 400, 'users': 8, 'arg_bytes': 32768}, donewatch.DEFAULTS)
-        self.assertEqual({'watches': 250, 'markers': 1000, 'users': 16, 'arg_bytes': 32768}, donewatch.CEILINGS)
-        self.assertEqual(24, donewatch.TTL_DEFAULT_HOURS)
-
-
+@NEEDS_POSIX
 class OutputTests(unittest.TestCase):
     """T5: one pass line per pass, one line per fired marker, a bounded log, nothing from stat's stderr."""
 
@@ -551,6 +546,7 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(1, len(pass_lines(rig.lines)))
 
 
+@NEEDS_POSIX
 class SafetyTests(unittest.TestCase):
     def setUp(self):
         needs_program(self)
@@ -592,22 +588,6 @@ class SafetyTests(unittest.TestCase):
         self.assertIn(document['watches'][0]['id'], shown)
         self.assertNotIn('PWNED', shown)
         self.assertEqual([], rig.sudo_calls())
-
-    def test_t6_no_shell_is_ever_built(self):
-        source = PROGRAM.read_text(encoding='utf-8')
-        tree = ast.parse(source)
-        for needle in ('shell=True', 'os.system', 'os.popen', 'sh -c', "'-c'", 'os.exec', 'os.spawn'):
-            self.assertNotIn(needle, source)
-        runs = 0
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
-                    isinstance(node.func.value, ast.Name) and node.func.value.id == 'subprocess':
-                self.assertEqual('Popen', node.func.attr)  # the one that can bound the output while it is read
-                runs += 1
-                for keyword in node.keywords:
-                    self.assertNotEqual('shell', keyword.arg)
-                self.assertFalse(isinstance(node.args[0], (ast.Constant, ast.JoinedStr, ast.BinOp)))
-        self.assertEqual(1, runs)
 
     def test_t6_the_subprocess_gets_a_list_and_a_minimal_environment(self):
         rig = Rig(self)
@@ -695,8 +675,47 @@ class SafetyTests(unittest.TestCase):
 
 
 class PlatformTests(unittest.TestCase):
+    """These run on EVERY system: a test here needs no POSIX facility, or carries its own skip."""
+
     def setUp(self):
         needs_program(self)
+
+    def test_the_interval_has_a_floor(self):
+        self.assertEqual(60, donewatch.INTERVAL_FLOOR)
+        self.assertEqual(60, donewatch.effective_interval(1))
+        self.assertEqual(60, donewatch.effective_interval(0))
+        self.assertEqual(300, donewatch.effective_interval(300))
+        self.assertEqual(300, donewatch.DEFAULT_INTERVAL)
+
+    def test_the_defaults(self):
+        self.assertEqual({'watches': 100, 'markers': 400, 'users': 8, 'arg_bytes': 32768}, donewatch.DEFAULTS)
+        self.assertEqual({'watches': 250, 'markers': 1000, 'users': 16, 'arg_bytes': 32768}, donewatch.CEILINGS)
+        self.assertEqual(24, donewatch.TTL_DEFAULT_HOURS)
+
+    def test_t6_no_shell_is_ever_built(self):
+        source = PROGRAM.read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        for needle in ('shell=True', 'os.system', 'os.popen', 'sh -c', "'-c'", 'os.exec', 'os.spawn'):
+            self.assertNotIn(needle, source)
+        runs = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
+                    isinstance(node.func.value, ast.Name) and node.func.value.id == 'subprocess':
+                self.assertEqual('Popen', node.func.attr)  # the one that can bound the output while it is read
+                runs += 1
+                for keyword in node.keywords:
+                    self.assertNotEqual('shell', keyword.arg)
+                self.assertFalse(isinstance(node.args[0], (ast.Constant, ast.JoinedStr, ast.BinOp)))
+        self.assertEqual(1, runs)
+
+    def test_a_system_that_is_not_posix_is_refused_before_anything_is_opened(self):
+        rig = Rig(self)
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(os, 'open') as opened:
+            code, shown = rig.main('list')
+        self.assertEqual(2, code)
+        self.assertIn('cannot be checked on this system', shown)
+        self.assertEqual(1, len(shown.splitlines()))
+        self.assertEqual(0, opened.call_count)
 
     def test_t9_no_module_level_import_is_posix_only(self):
         for path in (PROGRAM, Path(__file__)):
@@ -711,8 +730,9 @@ class PlatformTests(unittest.TestCase):
                     self.assertFalse({m.split('.')[0] for m in modules} & POSIX_ONLY, (path.name, modules))
 
     def test_t9_it_imports_with_fcntl_and_pwd_blocked(self):
+        # Written as bytes: on Windows print() would end the line with CR LF.
         code = ('import sys; sys.modules["fcntl"] = None; sys.modules["pwd"] = None; '
-                'sys.path.insert(0, %r); import donewatch; print("imported")' % str(PROGRAM.parent))
+                'sys.path.insert(0, %r); import donewatch; sys.stdout.buffer.write(b"imported\\n")' % str(PROGRAM.parent))
         done = subprocess.run([sys.executable, '-I', '-c', code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=60)
         self.assertEqual((0, b'imported\n'), (done.returncode, done.stdout), done.stderr)
@@ -737,16 +757,8 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(2, code)
                 self.assertIn('unknown field', shown)
 
-    def test_a_second_run_is_refused_while_one_holds_the_run_lock(self):
-        rig = Rig(self)
-        first = rig.watcher()
-        with first.run_lock():
-            code, shown = rig.main('run', '--once')
-        self.assertEqual(2, code)
-        self.assertIn('already running', shown)
-        self.assertEqual(0, rig.main('run', '--once')[0])
 
-
+@NEEDS_POSIX
 class CommandTests(unittest.TestCase):
     def setUp(self):
         needs_program(self)
@@ -780,12 +792,22 @@ class CommandTests(unittest.TestCase):
         self.assertIn(' FIRED done lane1 ', shown)
         self.assertEqual(1, len(pass_lines(shown.splitlines())))
 
+    def test_a_second_run_is_refused_while_one_holds_the_run_lock(self):
+        rig = Rig(self)
+        first = rig.watcher()
+        with first.run_lock():
+            code, shown = rig.main('run', '--once')
+        self.assertEqual(2, code)
+        self.assertIn('already running', shown)
+        self.assertEqual(0, rig.main('run', '--once')[0])
+
 
 def record(path, mode='81a4', mtime=1_700_000_000):
     """One line as ``stat --printf='%f %Y %n\\n'`` prints it; 81a4 is a regular file, 41ed a directory."""
     return '%s %s %s' % (mode, mtime, path)
 
 
+@NEEDS_POSIX
 class EvidenceTests(unittest.TestCase):
     """Round 2: a watch is judged only on whole, consistent evidence (RC 1 and 2, M5, C-R754-09)."""
 
@@ -939,6 +961,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(2, len(watcher.watches()))
 
 
+@NEEDS_POSIX
 class RunnerTests(unittest.TestCase):
     """M6: stdout is bounded WHILE it is read; stderr is never collected; a call that will not die is not repeated."""
 
@@ -1047,6 +1070,7 @@ def of_another_user(*paths):
     return mock.patch.object(os, 'lstat', lstat)
 
 
+@NEEDS_POSIX
 class OwnUserTests(unittest.TestCase):
     """C-R754-20: stat runs as the PM only below a root the PM owns; another account's tree needs its lane user."""
 
@@ -1094,6 +1118,7 @@ class OwnUserTests(unittest.TestCase):
         self.assertEqual([], self.watcher.watches())
 
 
+@NEEDS_POSIX
 class TrustTests(unittest.TestCase):
     """M4 and C-R754-08/10: the programs are fixed, the config folder is private, a name is shown safely."""
 
@@ -1208,16 +1233,8 @@ class TrustTests(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertIn('config folder belongs to another user', shown)
 
-    def test_a_system_that_is_not_posix_is_refused_before_anything_is_opened(self):
-        rig = Rig(self)
-        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(os, 'open') as opened:
-            code, shown = rig.main('list')
-        self.assertEqual(2, code)
-        self.assertIn('cannot be checked on this system', shown)
-        self.assertEqual(1, len(shown.splitlines()))
-        self.assertEqual(0, opened.call_count)
 
-
+@NEEDS_POSIX
 class StateTests(unittest.TestCase):
     """M7, RC 5-7, C-R754-06: a damaged state refuses in one line and is left byte-identical."""
 
@@ -1353,6 +1370,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(4, code)
 
 
+@NEEDS_POSIX
 class LogTests(unittest.TestCase):
     """RC 4 with C-R754-07: a log is checked before it is promoted; a .1 that is not ours is left alone."""
 
