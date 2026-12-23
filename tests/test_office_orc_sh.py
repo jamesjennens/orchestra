@@ -116,6 +116,12 @@ def main():
                             'pair': {'native': 'backups/' + n, 'coordination': 'backups/' + n + '.coordination.json'}})
         if flag('no-http'):
             http = {'status': 'absent'}
+        elif flag('http-absent-with-files'):
+            # kittrial-kmzx r3 item 11 (A-R2-02): the pair is there and listed, but the record says absent.
+            (backups / PAIR[0]).write_text('{"schema_version":1,"fixture":true}')
+            (backups / PAIR[1]).write_bytes(b'fixture records')
+            http = {'status': 'absent', 'path': str(root / PAIR[0]),
+                    'files': [{'name': f, 'bytes': (backups / f).stat().st_size} for f in PAIR]}
         else:
             (backups / PAIR[0]).write_text('{"schema_version":1,"fixture":true}')
             (backups / PAIR[1]).write_bytes(b'fixture records')
@@ -151,6 +157,11 @@ def main():
                 copied.append({'name': n, 'generation': {'completed_at': now(),
                                                          'coordination_sha256': sha(dest / (n + '.coordination.json'))}})
         http = []
+        if flag('backup-during-copy'):
+            # kittrial-kmzx r3 item 7: another backup replaces one half of the web-state pair (same size, other
+            # bytes) after this ship's backup finished and before its copy reads it.
+            records = backups / PAIR[1]
+            records.write_bytes(bytes(reversed(records.read_bytes())))
         for f in PAIR:
             if (backups / f).is_file():      # whichever are present, as the kit does: a leftover too
                 shutil.copy2(str(backups / f), str(dest / f))
@@ -236,13 +247,33 @@ if sys.argv[1:2] == ['health']:
     print('version=fixture db=%s web=up' % db)
 if sys.argv[1:2] == ['run']:
     import time
+    # kittrial-kmzx r3 items 4/5: as office_service.py run does, the supervisor holds <root>/office-service.lock
+    # (flock, exclusive, not waiting) for its whole life; its pid and root are logged for the tests.
+    import fcntl
+    run_root = Path(sys.argv[sys.argv.index('--root') + 1])
+    lock_fd = os.open(str(run_root / 'office-service.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit('Office service is already running for this runtime')
+    with open(Path(os.environ['FAKE_DIR']) / 'run-pids', 'a') as pids:
+        pids.write('%d %s\n' % (os.getpid(), run_root))
+    add = Path(os.environ['FAKE_DIR']) / 'run-adds-file'
+    if add.is_file():
+        # kittrial-kmzx r3 item 6: an unlisted file appears in a stored copy after take-over or the drill chose it.
+        (Path(add.read_text().strip()) / 'added-after-selection.bin').write_bytes(b'not in SHA256SUMS')
+        add.unlink()
     alter = Path(os.environ['FAKE_DIR']) / 'run-alters-file'
     if alter.is_file():
         # A stored copy changes after take-over selected it, while the warm-up runs (O11: checked again in place).
         with open(alter.read_text().strip(), 'ab') as handle:
             handle.write(b'changed after it was selected')
         alter.unlink()
-    time.sleep(120)
+    # Up to 120 s, and not past the end of the test rig (a process of a finished test does not linger).
+    for _ in range(480):
+        if not Path(os.environ['FAKE_DIR']).is_dir():
+            break
+        time.sleep(0.25)
 if Path(sys.argv[0]).name == 'office_verify.py':
     swap = Path(os.environ['FAKE_DIR']) / 'swap-scratch-at-verify'
     if swap.is_file():
@@ -281,6 +312,12 @@ while [ $# -gt 0 ]; do
 done
 host=$1; shift
 echo "ssh $host $*" >> "$FAKE_DIR/calls.log"
+# kittrial-kmzx r3 item 1: with the FIFO $FAKE_DIR/ssh-hold there, the next role query says it is held and waits.
+case "$*" in *" role")
+  if [ -p "$FAKE_DIR/ssh-hold" ]; then
+    mv "$FAKE_DIR/ssh-hold" "$FAKE_DIR/ssh-hold.$$" 2>/dev/null && { : > "$FAKE_DIR/ssh-held"; cat "$FAKE_DIR/ssh-hold.$$" > /dev/null; rm -f "$FAKE_DIR/ssh-hold.$$"; }
+  fi ;;
+esac
 dir=$FAKE_SSH_HOSTS/$host
 [ -d "$dir" ] || { echo "ssh: connect to host $host port 22: No route to host" >&2; exit 255; }
 cd "$dir" && HOME=$dir/home exec sh -c "$*"
@@ -295,6 +332,11 @@ state=$HOME/.fake-systemd-active
 units=$HOME/.config/systemd/user
 loaded=$HOME/.fake-systemd-loaded
 enabled=$HOME/.fake-systemd-enabled
+mainpid=$HOME/.fake-systemd-mainpid
+# kittrial-kmzx r3 item 5: what systemd loads is the unit file and then its drop-ins (UNIT.d/*.conf), in order.
+merged() { cat "$units/$1"; for d in "$units/$1.d"/*.conf; do [ -f "$d" ] && cat "$d"; done; }
+# The effective entries of an Exec property in the loaded unit: an empty assignment resets the list (systemd).
+entries() { [ -f "$loaded/$2" ] && awk -v k="$1" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2); if (v == "") n = 0; else e[++n] = v } END { for (i = 1; i <= n; i++) print e[i] }' "$loaded/$2"; }
 case "$1" in
   is-active)
     [ -f "$HOME/.fake-systemd-unknown" ] && exit 4
@@ -305,20 +347,33 @@ case "$1" in
     [ -f "$HOME/.fake-systemd-reload-stale" ] && exit 0    # says it reloaded, loads nothing new
     mkdir -p "$loaded"
     for f in "$loaded"/*; do [ -f "$f" ] && rm -f "${f:?}"; done
-    [ -d "$units" ] && for f in "$units"/*; do [ -f "$f" ] && cp "$f" "$loaded/"; done
+    [ -d "$units" ] && for f in "$units"/*; do [ -f "$f" ] && merged "${f##*/}" > "$loaded/${f##*/}"; done
     exit 0 ;;
   show)
     # show -p PROPERTY --value UNIT
     case "$3" in
-      ExecStartPre) [ -f "$loaded/$5" ] && sed -n 's/^ExecStartPre=\(.*\)$/{ path=\/bin\/sh ; argv[]=\1 ; }/p' "$loaded/$5" | tr -d '"' ;;
-      NeedDaemonReload) if [ -f "$units/$5" ] && ! cmp -s "$units/$5" "$loaded/$5"; then echo yes; else echo no; fi ;;
+      ExecStartPre|ExecStart)
+        # As systemd 239 (RHEL 8) prints it: one entry per line, argv words joined by a space, a leading - as
+        # ignore_errors=yes (kittrial-kmzx r3 item 5).
+        entries "$3" "$5" | sed 's/%%/%/g' | tr -d '"' | while IFS= read -r e; do
+          ig=no; case "$e" in -*) ig=yes; e=${e#-} ;; esac
+          printf '{ path=%s ; argv[]=%s ; ignore_errors=%s ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "${e%% *}" "$e" "$ig"
+        done ;;
+      NeedDaemonReload) if [ -f "$units/$5" ] && ! merged "$5" | cmp -s - "$loaded/$5"; then echo yes; else echo no; fi ;;
+      MainPID) mp=$(cat "$mainpid" 2>/dev/null); if [ -f "$state" ] && [ -n "$mp" ] && kill -0 "$mp" 2>/dev/null; then echo "$mp"; else echo 0; fi ;;
     esac
     exit 0 ;;
   start)
     unit=$units/$2; [ -f "$loaded/$2" ] && unit=$loaded/$2
     if [ -f "$unit" ]; then
-      grep '^ExecStartPre=' "$unit" | sed 's/^ExecStartPre=//; s/%%/%/g' > "$HOME/.fake-pre"
-      while read -r pre; do sh -c "$pre" < /dev/null || exit 1; done < "$HOME/.fake-pre"
+      # Run as systemd runs them: the effective entries, a fresh environment, no descriptor of the caller's
+      # (kittrial-kmzx r3 item 1: an ExecStartPre never inherits the lock of the orc.sh start that asked).
+      if [ -f "$loaded/$2" ]; then entries ExecStartPre "$2"; else grep '^ExecStartPre=' "$unit" | sed 's/^ExecStartPre=//'; fi | sed 's/%%/%/g' > "$HOME/.fake-pre"
+      while IFS= read -r pre; do
+        ig=no; case "$pre" in -*) ig=yes; pre=${pre#-} ;; esac
+        env -i HOME="$HOME" PATH="$PATH" LANG=C FAKE_DIR="$FAKE_DIR" FAKE_SSH_HOSTS="$FAKE_SSH_HOSTS" TMPDIR="$TMPDIR" \
+          TZ="$TZ" INVOCATION_ID=fake sh -c "$pre" < /dev/null 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- || [ $ig = yes ] || exit 1
+      done < "$HOME/.fake-pre"
     fi
     [ -f "$FAKE_DIR/start-fail" ] && exit 1
     if [ -f "$FAKE_DIR/start-fail-unknown" ]; then : > "$HOME/.fake-systemd-unknown"; exit 1; fi
@@ -326,13 +381,35 @@ case "$1" in
       r=$(cat "$FAKE_DIR/start-replaces"); rm -f "$FAKE_DIR/start-replaces"
       mv "$r" "$r.replaced-at-start" && mkdir "$r"
     fi
+    # kittrial-kmzx r3 items 4/5: the service command really runs (the effective ExecStart), and its pid is MainPID.
+    if [ -f "$loaded/$2" ]; then
+      cmd=$(entries ExecStart "$2" | tail -n 1 | sed 's/%%/%/g')
+      if [ -n "$cmd" ]; then
+        if [ -f "$FAKE_DIR/start-serves-other-root" ]; then
+          # The process that runs serves another runtime than the one its unit names (item 5).
+          other=$(cat "$FAKE_DIR/start-serves-other-root"); rm -f "$FAKE_DIR/start-serves-other-root"
+          cmd=$(printf '%s\n' "$cmd" | sed "s|--root [^ ]*|--root $other|")
+        fi
+        env -i HOME="$HOME" PATH="$PATH" LANG=C FAKE_DIR="$FAKE_DIR" TMPDIR="$TMPDIR" TZ="$TZ" \
+          sh -c "exec $cmd" < /dev/null > /dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+        echo $! > "$mainpid"
+      fi
+    fi
     : > "$state" ;;
   stop)
     [ -f "$HOME/.fake-systemd-stop-fail" ] && exit 1
+    mp=$(cat "$mainpid" 2>/dev/null)
+    if [ -n "$mp" ]; then
+      kill -TERM "$mp" 2>/dev/null; i=0
+      while kill -0 "$mp" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+      rm -f "$mainpid"
+    fi
     rm -f "${state:?}" ;;
   enable|disable)
     what=$1; shift; [ "$1" = --now ] && shift
     unit=${1:?}
+    # kittrial-kmzx r3 item 3: a systemd that refuses to enable anything.
+    [ "$what" = enable ] && [ -f "$HOME/.fake-systemd-enable-fail" ] && exit 1
     mkdir -p "$enabled"
     if [ "$what" = enable ]; then : > "$enabled/$unit"; else rm -f "${enabled:?}/$unit"; fi ;;
   is-enabled) [ -f "$enabled/$2" ] && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
@@ -665,6 +742,14 @@ class Receive(ShipRig):
         env = dict(os.environ, FAKE_DIR=str(self.rig.fake))
         for cmd in (['backup', '--all'], ['backup-copy', str(src)]):
             subprocess.run(admin + cmd, env=env, check=True, stdout=subprocess.DEVNULL)
+        # kittrial-kmzx r3 item 7: ship records the sha256 of each web-state file and of the completeness record
+        # (orc-ship.json), and receive checks them; the sender's copy has it, as ship writes it.
+        import hashlib
+        digest = lambda name: hashlib.sha256((src / name).read_bytes()).hexdigest()
+        (src / 'orc-ship.json').write_text(json.dumps({
+            'schema_version': 1, 'backup_status_sha256': digest('backup-status.json'),
+            'web_state': {name: {'bytes': (src / name).stat().st_size, 'sha256': digest(name)}
+                          for name in ('http-state.json', 'http-state.json.records.sqlite3')}}))
         subprocess.run('find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
                        shell=True, cwd=str(src), check=True)
         if mutate:
@@ -910,8 +995,10 @@ class TakeOver(TwoMachines):
     def restores(self):
         return [line for line in self.rig.calls() if ' restore-new ' in line and '--help' not in line]
 
-    def assert_left_as_spare(self):
-        self.assertEqual(self.s.role_now(), ['spare', '1'])
+    def assert_left_as_spare(self, epoch='1'):
+        # kittrial-kmzx r3 item 2: once the take-over has tried to fence the other machine at the new epoch, a
+        # rollback keeps that epoch (the epoch never goes down).
+        self.assertEqual(self.s.role_now(), ['spare', epoch])
         self.assertFalse(self.s.is_running())
         self.assertEqual(sorted(p.name for p in (self.s.base / 'runtime').iterdir()), self.original_runtime)
         self.assertFalse((self.s.base / 'runtime.next').exists())
@@ -1023,7 +1110,7 @@ class TakeOver(TwoMachines):
         (self.rig.fake / 'start-fail').write_text('')
         result = self.s.run('take-over')
         self.assertNotEqual(result.returncode, 0)
-        self.assert_left_as_spare()
+        self.assert_left_as_spare(epoch='2')
 
     def test_a_second_take_over_is_refused(self):
         self.take_over_works()
@@ -1356,8 +1443,9 @@ class TakeOverBase(TwoMachines):
     def restores(self):
         return [line for line in self.rig.calls() if ' restore-new ' in line and '--help' not in line]
 
-    def assert_left_as_spare(self):
-        self.assertEqual(self.s.role_now(), ['spare', '1'])
+    def assert_left_as_spare(self, epoch='1'):
+        # kittrial-kmzx r3 item 2: after the fence was tried at the new epoch, the rollback keeps that epoch.
+        self.assertEqual(self.s.role_now(), ['spare', epoch])
         self.assertFalse(self.s.is_running())
         self.assertEqual(tree(self.s.base / 'runtime'), self.original_runtime)
         self.assertFalse((self.s.base / 'runtime.next').exists())
@@ -1457,7 +1545,7 @@ class RecoverableTransitionR2(TakeOverBase):
         (self.rig.fake / 'start-fail').write_text('')
         result = self.s.run('take-over')
         self.assertNotEqual(result.returncode, 0)
-        self.assert_left_as_spare()
+        self.assert_left_as_spare(epoch='2')
         failed = [p.name for p in self.s.base.iterdir() if p.name.startswith('runtime.next.failed-')]
         self.assertEqual(len(failed), 1)
         self.assertIn(failed[0], result.stderr.decode())
@@ -1470,7 +1558,7 @@ class RecoverableTransitionR2(TakeOverBase):
         result = self.s.run('take-over')
         self.assertNotEqual(result.returncode, 0, text(result))
         self.assertIn('is not the one this take-over restored', result.stderr.decode())
-        self.assertEqual(self.s.role_now(), ['spare', '1'])
+        self.assertEqual(self.s.role_now(), ['spare', '2'])
         self.assertFalse(self.s.is_running())
 
     # kittrial-kmzx r2, added after the mutant run: r2-O2-stop-unconfirmed survived (stop_service confirms too).
@@ -1749,7 +1837,7 @@ class ConfirmedStopR2(TakeOverBase):
         self.s.conf(PEER='primary', PEER_ORC=str(wrapper))
         result = self.s.run('take-over')
         self.assertNotEqual(result.returncode, 0)
-        self.assert_left_as_spare()
+        self.assert_left_as_spare(epoch='2')
         self.assertEqual(self.p.role_now(), ['primary', '1'])
 
     def test_a_failed_stop_is_not_reported_as_stopped_by_ship(self):
@@ -1780,7 +1868,7 @@ class ConfirmedStopR2(TakeOverBase):
         result = self.s.run('take-over')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('could not be fenced', result.stderr.decode())
-        self.assert_left_as_spare()
+        self.assert_left_as_spare(epoch='2')
 
 
 class EpochsR2(TwoMachines):
@@ -2148,6 +2236,645 @@ class StagingAndTransferR2(ShipRig):
                 os.killpg(process.pid, signal.SIGKILL)
                 process.communicate()
         self.assertFalse(part.exists(), 'receive left its partial folder after SIGTERM')
+
+
+# ---------------------------------------------------------------------------------------------------
+# kittrial-kmzx r3 (RC office2m r2, scope ruling S-OFF): MUST 1-7, SHOULD 9-11.
+# ---------------------------------------------------------------------------------------------------
+
+ACK = 'FENCED at epoch %s; service stopped (confirmed)'
+
+
+def serving(root):
+    """True when a process holds ``root``/office-service.lock, the kit's runtime lock (a supervisor serves it)."""
+    import fcntl
+    lock = Path(root) / 'office-service.lock'
+    if not lock.is_file():
+        return False
+    fd = os.open(str(lock), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def alive(pid):
+    try:
+        with open('/proc/%d/stat' % pid) as handle:
+            return handle.read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+
+
+def run_pids(rig, root):
+    """The pids of the fake service processes that ran for ``root``."""
+    found = []
+    for line in read(rig.fake / 'run-pids').splitlines():
+        pid, _, where = line.partition(' ')
+        if where == str(root):
+            found.append(int(pid))
+    return found
+
+
+class Hold:
+    """The next ``ssh HOST sh ORC role`` waits (fake ssh) until ``release``: a point inside a start or a gate."""
+
+    def __init__(self, rig):
+        self.fifo = rig.fake / 'ssh-hold'
+        self.held = rig.fake / 'ssh-held'
+        os.mkfifo(str(self.fifo))
+
+    def wait(self):
+        return wait_for(self.held, 30)
+
+    def release(self):
+        for name in os.listdir(str(self.fifo.parent)):
+            if name.startswith('ssh-hold.'):
+                try:
+                    fd = os.open(str(self.fifo.parent / name), os.O_WRONLY | os.O_NONBLOCK)
+                except OSError:
+                    continue
+                os.close(fd)
+
+
+def finish(process, timeout=120):
+    if process.stdin is not None and process.stdin.closed:
+        process.stdin = None                    # the test closed it after feeding the stream
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        out, err = process.communicate()
+    return process.returncode, out.decode(), err.decode()
+
+
+class OneLockR3(TwoMachines):
+    """Item 1 (C-R2-01, C-R2-11): one flock on BASE/orc.lock from the first state read to the last state write."""
+
+    def overlap(self):
+        hold = Hold(self.rig)
+        start = popen(self.p, 'start')
+        try:
+            self.assertTrue(hold.wait(), 'the start never asked the other machine for its role')
+            fence = popen(self.p, 'fence', '2')
+            time.sleep(2)
+            fence_waited = fence.poll() is None
+        finally:
+            hold.release()
+        start_rc, start_out, start_err = finish(start)
+        fence_rc, fence_out, fence_err = finish(fence)
+        return fence_waited, (fence_rc, fence_out, fence_err), (start_rc, start_out + start_err)
+
+    def assert_fenced_and_stopped(self, fence_waited, fence, start):
+        rc, out, err = fence
+        self.assertTrue(fence_waited, 'the fence did not wait for the start that held the lock: %s' % (out + err))
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out.strip().splitlines()[-1:], [ACK % 2], out + err)
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+        self.assertFalse(self.p.is_running(), start)
+        self.assertFalse(serving(self.p.base / 'runtime'), 'a fenced machine serves its runtime: %s' % (start,))
+
+    def test_a_fence_during_a_background_start_waits_and_stops_what_the_start_registered(self):
+        self.assert_fenced_and_stopped(*self.overlap())
+
+    def test_a_fence_during_a_systemd_start_waits_and_stops_what_the_start_registered(self):
+        self.service_on(self.p)
+        self.assert_fenced_and_stopped(*self.overlap())
+
+
+class ReceiveUnderTheLockR3(ShipRig):
+    """Item 1 (C-R2-11): receive holds the lock through publication, re-checks the role, and never nests a copy."""
+
+    bundle = Receive.bundle
+
+    def test_two_receives_of_one_stamp_publish_one_copy_and_never_nest(self):
+        stamp = '20261222T120000Z'
+        data = self.bundle(stamp)
+        first = popen(self.s, 'receive', stamp, stdin=subprocess.PIPE)
+        part = self.s.base / 'copies' / 'incoming' / (stamp + '.partial')
+        try:
+            self.assertTrue(wait_for(part, 30), 'the first receive never reserved its partial folder')
+            feed = self.rig.top / 'second.tar'
+            feed.write_bytes(data)
+            with open(str(feed), 'rb') as stdin:
+                second = popen(self.s, 'receive', stamp, stdin=stdin)
+            time.sleep(2)
+            second_waited = second.poll() is None
+            first.stdin.write(data)
+            first.stdin.close()
+        except BaseException:
+            os.killpg(first.pid, signal.SIGKILL)
+            raise
+        first_rc, first_out, first_err = finish(first)
+        second_rc, second_out, second_err = finish(second)
+        self.assertEqual(first_rc, 0, first_out + first_err)
+        self.assertTrue(second_waited, 'the second receive did not wait for the first: ' + second_out + second_err)
+        self.assertNotEqual(second_rc, 0)
+        self.assertIn('already here', second_err)
+        self.assertEqual(self.copies(), [stamp])
+        self.assertFalse((self.s.base / 'copies' / stamp / stamp).exists(), 'a copy was nested inside the other')
+
+    def test_receive_checks_the_role_again_just_before_it_publishes(self):
+        stamp = '20261222T120000Z'
+        data = self.bundle(stamp)
+        process = popen(self.s, 'receive', stamp, stdin=subprocess.PIPE)
+        part = self.s.base / 'copies' / 'incoming' / (stamp + '.partial')
+        try:
+            self.assertTrue(wait_for(part, 30))
+            # The marker changes while the copy is on its way (not through orc.sh: no lock is asked for it).
+            self.s.role('primary 2 2026-12-22T01:00:00Z')
+            process.stdin.write(data)
+            process.stdin.close()
+        except BaseException:
+            os.killpg(process.pid, signal.SIGKILL)
+            raise
+        rc, out, err = finish(process)
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertEqual(self.copies(), [])
+
+
+class TransitionRecordR3(TakeOverBase):
+    """Item 2 (C-R2-02): a durable journal parsed as data, no-replace moves, and an epoch that never goes down."""
+
+    def killed(self):
+        (self.rig.fake / 'restore-hang').write_text('beta\n')
+        process = popen(self.s, 'take-over')
+        try:
+            self.assertTrue(wait_for(self.rig.fake / 'restore-started'), 'the restore of beta never began')
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        (self.rig.fake / 'restore-hang').unlink()
+        journal = self.s.base / 'take-over.journal'
+        self.assertTrue(journal.is_file())
+        return journal
+
+    def aside(self):
+        found = [p for p in self.s.base.iterdir() if p.name.startswith('runtime.spare-')]
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def set_journal(self, journal, key, value):
+        lines = [line for line in journal.read_text().splitlines() if not line.startswith(key + '=')]
+        journal.write_text('\n'.join(lines + ['%s=%s' % (key, value)]) + '\n')
+
+    def test_recover_reads_the_journal_as_data_and_never_runs_it(self):
+        journal = self.killed()
+        sentinel = self.rig.top / 'ran'
+        self.set_journal(journal, 'J_ASIDE', '$(touch %s)' % sentinel)
+        result = self.s.run('recover')
+        self.assertFalse(sentinel.exists(), 'recover ran text from the journal as shell code')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertTrue(journal.exists())
+
+    def test_recover_refuses_an_archive_outside_this_installation(self):
+        journal = self.killed()
+        outside = self.rig.top / 'outside'
+        (outside / 'data').mkdir(parents=True)
+        (outside / 'data' / 'keep').write_text('not ours')
+        self.set_journal(journal, 'J_ASIDE', str(outside))
+        result = self.s.run('recover')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(read(outside / 'data' / 'keep'), 'not ours')
+        self.assertTrue(journal.exists())
+
+    def test_recover_refuses_an_archive_that_is_not_the_runtime_it_set_aside(self):
+        journal = self.killed()
+        aside = self.aside()
+        aside.rename(aside.with_name('the-real-one'))
+        (aside / 'impostor').mkdir(parents=True)
+        result = self.s.run('recover')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertFalse((self.s.base / 'runtime' / 'impostor').exists(), 'another folder was put back as the runtime')
+        self.assertTrue(journal.exists())
+
+    def test_recover_refuses_a_journal_step_it_does_not_know(self):
+        journal = self.killed()
+        self.set_journal(journal, 'J_STEP', 'sideways')
+        result = self.s.run('recover')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertTrue(journal.exists())
+        self.assertTrue(self.aside().is_dir())
+
+    def test_a_failed_take_over_after_the_fence_keeps_the_new_epoch(self):
+        (self.rig.fake / 'start-fail').write_text('')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+        self.assertEqual(self.s.role_now(), ['spare', '2'], 'the rollback took the epoch back down')
+
+    def test_a_primary_marker_that_cannot_be_written_goes_through_the_rollback(self):
+        wrapper = self.rig.top / 'fence-then-break-the-marker.sh'
+        marker = self.s.base / 'role'
+        wrapper.write_text('sh %s "$@"; rc=$?\ncase "$1" in fence) rm -f %s; mkdir %s %s.new ;; esac\nexit $rc\n'
+                           % (self.p.here / 'orc.sh', marker, marker, marker))
+        self.s.conf(PEER='primary', PEER_ORC=str(wrapper))
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('TAKE-OVER FAILED', result.stderr.decode())
+        self.assertFalse(self.s.is_running())
+        self.assertEqual(tree(self.s.base / 'runtime'), self.original_runtime,
+                         'the spare\'s own runtime was not put back')
+
+
+class SafetyFirstR3(TakeOverBase):
+    """Item 3 (C-R2-03, A-R2-01): stop and confirm the writer before any timer work; timers never undo a role."""
+
+    def setUp(self):
+        super().setUp()
+        (self.rig.fake / 'operators').write_text('coord\n')
+
+    def primary_running_with_timers(self):
+        self.p.role('primary 1 2026-12-22T00:00:00Z')
+        self.service_on(self.p)
+        self.assertEqual(self.p.run('timer', 'on').returncode, 0)
+        self.assertEqual(self.p.run('start').returncode, 0)
+        self.assertTrue(self.p.is_running())
+
+    def test_fence_stops_the_service_even_when_systemd_refuses_the_timers(self):
+        self.primary_running_with_timers()
+        systemd_flag(self.p, 'enable-fail')
+        result = self.p.run('fence', '5')
+        self.assertFalse(self.p.is_running(), 'the timer failure came before the stop: ' + text(result))
+        self.assertEqual(self.p.role_now(), ['fenced', '5'])
+        self.assertEqual(result.stdout.decode().strip().splitlines()[-1:], [ACK % 5], text(result))
+        self.assertIn('WARNING', result.stderr.decode())
+
+    def test_ship_fences_itself_and_stops_before_the_timers(self):
+        self.primary_running_with_timers()
+        systemd_flag(self.p, 'enable-fail')
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        result = self.p.run('ship')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.p.is_running(), 'the timer failure came before the stop: ' + text(result))
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+
+    def test_the_gate_fencing_itself_sets_the_timers_to_fenced(self):
+        self.primary_running_with_timers()
+        self.assertEqual(self.p.run('stop').returncode, 0)
+        self.s.role('primary 2 2026-12-22T01:00:00Z')
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+        self.assertFalse(enabled(self.p, 'orchestra-office-ship.timer'), text(result))
+        self.assertTrue(enabled(self.p, 'orchestra-office-drill.timer'), text(result))
+
+    def test_legacy_enabled_timers_without_the_record_follow_the_role(self):
+        self.primary_running_with_timers()
+        (self.p.base / 'timers').unlink()            # an installation from before  timer on  recorded itself
+        result = self.p.run('fence', '5')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertFalse(enabled(self.p, 'orchestra-office-ship.timer'))
+        self.assertTrue(enabled(self.p, 'orchestra-office-drill.timer'))
+
+    def test_a_timer_failure_after_the_promotion_is_reported_and_the_take_over_stands(self):
+        self.assertEqual(self.s.run('timer', 'on').returncode, 0)
+        systemd_flag(self.s, 'enable-fail')
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIn('WARNING', text(result))
+        self.assertEqual(self.s.role_now(), ['primary', '2'])
+        self.assertTrue(self.s.is_running())
+        self.assertFalse((self.s.base / 'take-over.journal').exists())
+
+    def test_recover_reconciles_the_timers(self):
+        self.assertEqual(self.s.run('timer', 'on').returncode, 0)
+        (self.rig.fake / 'restore-hang').write_text('beta\n')
+        process = popen(self.s, 'take-over')
+        try:
+            self.assertTrue(wait_for(self.rig.fake / 'restore-started'))
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        (self.rig.fake / 'restore-hang').unlink()
+        # As a crash after the timers moved would leave them: the drill off, the ship on.
+        env = machine_env(self.s)
+        for words in (['disable', '--now', 'orchestra-office-drill.timer'],
+                      ['enable', '--now', 'orchestra-office-ship.timer']):
+            subprocess.run(['systemctl', '--user'] + words, env=env, check=True)
+        result = self.s.run('recover')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(enabled(self.s, 'orchestra-office-drill.timer'))
+        self.assertFalse(enabled(self.s, 'orchestra-office-ship.timer'))
+
+    def test_an_interrupted_warm_up_leaves_no_child_running(self):
+        process = popen(self.s, 'take-over')
+        runtime = self.s.base / 'runtime'
+        try:
+            end = time.time() + 60
+            while time.time() < end and not run_pids(self.rig, runtime):
+                time.sleep(0.1)
+            self.assertTrue(run_pids(self.rig, runtime), 'the warm-up never started')
+            os.kill(process.pid, signal.SIGTERM)      # the script only, not its process group
+            finish(process)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        time.sleep(1)
+        self.assertEqual([pid for pid in run_pids(self.rig, runtime) if alive(pid)], [],
+                         'the warm-up service outlived the interrupted take-over')
+        self.assertFalse((self.s.base / 'runtime.next.json').exists())
+
+
+class StopEvidenceR3(TwoMachines):
+    """Item 4 (C-R2-04): stopped only on positive evidence; the stop signals only this service; one exact reply."""
+
+    def holder(self, root):
+        """A process that holds ``root``/office-service.lock, as a supervisor serving that runtime does."""
+        code = ('import fcntl, os, sys, time\nfd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n'
+                'fcntl.flock(fd, fcntl.LOCK_EX)\nprint("held", flush=True)\ntime.sleep(120)\n')
+        process = subprocess.Popen([sys.executable, '-c', code, str(Path(root) / 'office-service.lock')],
+                                   stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (process.kill(), process.wait()))
+        self.assertEqual(process.stdout.readline().strip(), b'held')
+        return process
+
+    def test_a_service_serving_the_runtime_without_a_pid_file_is_never_taken_as_stopped(self):
+        self.holder(self.p.base / 'runtime')
+        result = self.p.run('fence', '5')
+        self.assertNotIn(ACK % 5, result.stdout.decode(), text(result))
+        self.assertNotEqual(result.returncode, 0)
+        answer = self.p.run('role').stdout.decode().strip().splitlines()[-1]
+        self.assertNotIn('service=stopped', answer)
+
+    def test_the_stop_never_signals_a_process_that_is_not_this_service(self):
+        decoy = subprocess.Popen(['sh', '-c', 'sleep 60', 'x', 'office_service.py', 'run'])
+        self.addCleanup(lambda: (decoy.kill(), decoy.wait()))
+        (self.p.base / 'service.pid').write_text('%d\n' % decoy.pid)
+        self.p.run('stop')
+        self.p.run('fence', '5')
+        time.sleep(0.5)
+        self.assertIsNone(decoy.poll(), 'orc.sh signalled a process that is not the office service')
+
+    def fence_reply(self, reply):
+        wrapper = self.rig.top / 'fence-reply.sh'
+        wrapper.write_text('case "$1" in fence) sh %s "$@" > /dev/null 2>&1; printf "%%s\\n" %s; exit 0 ;; esac\n'
+                           'exec sh %s "$@"\n' % (self.p.here / 'orc.sh', shlex_quote(reply), self.p.here / 'orc.sh'))
+        self.s.conf(PEER='primary', PEER_ORC=str(wrapper))
+        self.rig.same_name(True)
+        self.p.service_running()
+        self.assertEqual(self.p.run('ship').returncode, 0)
+        (self.p.home / '.fake-systemd-active').unlink()
+        self.service_on(self.s)
+        return self.s.run('take-over')
+
+    def test_a_fence_reply_with_more_than_the_one_line_is_not_a_fence(self):
+        result = self.fence_reply(ACK % 2 + '\nbut the service is still running')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('could not be fenced', result.stderr.decode())
+
+    def test_a_fence_reply_that_only_contains_the_line_is_not_a_fence(self):
+        result = self.fence_reply('NOT ' + ACK % 2)
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('could not be fenced', result.stderr.decode())
+
+
+def shlex_quote(value):
+    import shlex
+    return shlex.quote(value)
+
+
+class EffectiveUnitR3(TwoMachines):
+    """Item 5 (C-R2-05): the LOADED unit runs exactly the gate and exactly the service; the process serves RT."""
+
+    def drop_in(self, text_):
+        unit = self.service_on(self.p)
+        folder = unit.parent / (unit.name + '.d')
+        folder.mkdir()
+        (folder / 'override.conf').write_text('[Service]\n' + text_)
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], env=machine_env(self.p), check=True)
+        return self.p.run('start')
+
+    def assert_refused(self, result):
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertFalse(self.p.is_running())
+
+    def test_a_drop_in_that_ignores_a_failed_gate_is_refused(self):
+        self.assert_refused(self.drop_in('ExecStartPre=\nExecStartPre=-/bin/sh %s gate\n' % (self.p.here / 'orc.sh')))
+
+    def test_a_drop_in_that_adds_an_argument_to_the_gate_is_refused(self):
+        self.assert_refused(self.drop_in('ExecStartPre=\nExecStartPre=/bin/sh %s gate --x\n' % (self.p.here / 'orc.sh')))
+
+    def test_a_drop_in_that_replaces_the_service_command_is_refused(self):
+        self.assert_refused(self.drop_in('ExecStart=\nExecStart=/bin/sh -c "exec sleep 60"\n'))
+
+
+class RunningRuntimeR3(TakeOverBase):
+    """Item 5 (C-R2-05): after a take-over the running process is bound to the restored runtime."""
+
+    def test_a_service_that_serves_another_runtime_is_not_taken_as_the_restored_one(self):
+        other = self.s.base / 'another-runtime'
+        other.mkdir()
+        (self.rig.fake / 'start-serves-other-root').write_text(str(other))
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('is not the one this take-over restored', result.stderr.decode())
+        self.assertFalse(self.s.is_running())
+
+
+class ExactInventoryR3(ShipRig):
+    """Item 6 (C-R2-06): receive refuses odd archive members before it extracts them."""
+
+    bundle = Receive.bundle
+
+    def rewritten(self, stamp, change):
+        """The bundle for ``stamp`` with its members passed through ``change(TarInfo) -> TarInfo``."""
+        import io
+        data = self.bundle(stamp)
+        out = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(data)) as source, tarfile.open(fileobj=out, mode='w',
+                                                                             format=tarfile.PAX_FORMAT) as target:
+            for member in source.getmembers():
+                body = source.extractfile(member) if member.isfile() else None
+                target.addfile(change(member), body)
+        return out.getvalue()
+
+    def test_an_absolute_member_path_is_refused(self):
+        stamp = '20261222T120000Z'
+
+        def absolute(member):
+            if member.name == stamp + '/backup-status.json':
+                member.name = '/' + member.name
+            return member
+        result = self.s.run('receive', stamp, stdin=self.rewritten(stamp, absolute))
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.copies(), [])
+
+    def test_a_hard_link_member_is_refused(self):
+        stamp = '20261222T120000Z'
+
+        def linked(src):
+            os.link(str(src / 'alpha' / 'native.bin'), str(src / 'alpha' / 'native-again.bin'))
+            subprocess.run('find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
+                           shell=True, cwd=str(src), check=True)
+        result = self.s.run('receive', stamp, stdin=self.bundle(stamp, linked))
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.copies(), [])
+
+
+class PrivateCopyAtUseR3(TakeOverBase):
+    """Item 6 (C-R2-06): take-over and the drill copy the chosen tree into a private folder and check it fully."""
+
+    def test_a_file_added_to_the_copy_after_it_was_chosen_stops_the_take_over(self):
+        (self.rig.fake / 'run-adds-file').write_text(str(self.s.base / 'copies' / self.stamp))
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.restores(), [])
+        self.assert_left_as_spare()
+
+    def test_an_empty_extra_folder_in_a_copy_is_not_used(self):
+        (self.s.base / 'copies' / self.stamp / 'alpha' / 'an-empty-extra-folder').mkdir()
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.restores(), [])
+        self.assert_left_as_spare()
+
+    def test_a_file_added_to_the_copy_after_the_drill_chose_it_fails_the_drill(self):
+        (self.rig.fake / 'run-adds-file').write_text(str(self.s.base / 'copies' / self.stamp))
+        result = self.s.run('drill')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('FAILED', read(self.s.base / 'drill.last'))
+        self.assertEqual(self.restores(), [])
+
+
+class WebStateGenerationR3(ShipRig):
+    """Item 7 (C-R2-07): the web-state pair is bound to the backup generation by its sha256, and receive checks it."""
+
+    def test_ship_records_the_sha256_of_each_web_state_file_and_the_spare_keeps_it(self):
+        import hashlib
+        result = self.ship()
+        self.assertEqual(result.returncode, 0, text(result))
+        copy = self.s.base / 'copies' / self.copies()[-1]
+        self.assertTrue((copy / 'orc-ship.json').is_file(), 'ship recorded no web-state hashes')
+        record = json.loads((copy / 'orc-ship.json').read_text())
+        for name in ('http-state.json', 'http-state.json.records.sqlite3'):
+            self.assertEqual(record['web_state'][name]['sha256'], hashlib.sha256((copy / name).read_bytes()).hexdigest())
+        self.assertEqual(record['backup_status_sha256'],
+                         hashlib.sha256((copy / 'backup-status.json').read_bytes()).hexdigest())
+
+    def test_a_backup_that_replaces_a_web_state_half_during_the_ship_stops_it(self):
+        (self.rig.fake / 'backup-during-copy').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.copies(), [])
+
+    def test_receive_refuses_a_web_state_file_that_is_not_the_one_ship_recorded(self):
+        stamp = '20261222T120000Z'
+
+        def same_size_other_bytes(src):
+            records = src / 'http-state.json.records.sqlite3'
+            records.write_bytes(bytes(reversed(records.read_bytes())))
+            subprocess.run('find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
+                           shell=True, cwd=str(src), check=True)
+        result = self.s.run('receive', stamp, stdin=Receive.bundle(self, stamp, same_size_other_bytes))
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.copies(), [])
+
+
+class WebStateAbsentR3(ShipRig):
+    """SHOULD 11 (A-R2-02): the test that kills r2-O10-no-web-state-ok. It guards behaviour r2 already had, so it
+    passes on r2: a record that says the web state is absent, with the pair listed and present, is not shipped."""
+
+    def test_ship_refuses_a_web_state_recorded_absent_with_its_files(self):
+        (self.rig.fake / 'http-absent-with-files').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('records no current web state', text(result))
+        self.assertEqual(self.copies(), [])
+
+
+class QuotingR3(ShipRig):
+    """SHOULD 9 (C-R2-09, A-R2-05): an absolute PEER_ORC, checked names in log paths, printf for log lines."""
+
+    def test_a_peer_orc_that_is_not_an_absolute_path_is_refused_before_ssh(self):
+        for value in ('orc.sh', '-x/orc.sh', 'relative/orc.sh'):
+            with self.subTest(value=value):
+                self.p.conf(PEER='spare', PEER_ORC=value)
+                result = self.ship()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('absolute', text(result))
+                self.assertFalse((self.rig.fake / 'ssh-argv.log').exists(), text(result))
+
+    def test_a_project_name_is_checked_before_it_names_a_log_file(self):
+        for command in ('project', 'finish', 'unstick'):
+            with self.subTest(command=command):
+                result = self.p.run(command, '../escape')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('is not a project name', text(result))
+                self.assertFalse(any(' ../escape' in line for line in self.rig.calls()))
+
+    def test_a_reason_with_backslash_escapes_stays_one_log_line(self):
+        self.p.service_running()
+        (self.p.home / '.fake-systemd-active').unlink()
+        self.p.run('start', '--spare-is-stopped', r'disk\nswap\c and more')
+        lines = (self.p.base / 'logs' / 'role.log').read_text().splitlines()
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertRegex(line, r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ', lines)
+        self.assertTrue(any(r'disk\nswap\c and more' in line for line in lines), lines)
+
+
+class RetainedFilesR3(TakeOverBase):
+    """SHOULD 10 (C-R2-10): every file a refusal keeps is named; recover handles runtime.next.json."""
+
+    def test_recover_removes_a_left_over_warm_up_config_and_says_so(self):
+        (self.rig.fake / 'restore-hang').write_text('beta\n')
+        process = popen(self.s, 'take-over')
+        try:
+            self.assertTrue(wait_for(self.rig.fake / 'restore-started'))
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        (self.rig.fake / 'restore-hang').unlink()
+        (self.s.base / 'runtime.next.json').write_text('{"left": "by a warm-up that was cut off"}')
+        result = self.s.run('recover')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertFalse((self.s.base / 'runtime.next.json').exists())
+        self.assertIn('runtime.next.json', text(result))
+
+
+class RetainedPartialR3(ShipRig):
+    """SHOULD 10 (C-R2-10): a refused receive that cannot remove its partial copy names it."""
+
+    @unittest.skipIf(os.geteuid() == 0, 'root removes a read-only folder anyway')
+    def test_a_refused_receive_names_a_partial_copy_it_could_not_remove(self):
+        import io
+        stamp = '20261222T120000Z'
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode='w', format=tarfile.PAX_FORMAT) as tar:
+            for name, kind in ((stamp, tarfile.DIRTYPE), (stamp + '/stuck', tarfile.DIRTYPE),
+                               (stamp + '/stuck/file', tarfile.REGTYPE)):
+                info = tarfile.TarInfo(name)
+                info.type = kind
+                info.mode = 0o500 if name.endswith('stuck') else (0o700 if kind == tarfile.DIRTYPE else 0o600)
+                tar.addfile(info, io.BytesIO(b'') if kind == tarfile.REGTYPE else None)
+        part = self.s.base / 'copies' / 'incoming' / (stamp + '.partial')
+
+        def unstick():
+            for folder in part.rglob('*'):
+                if folder.is_dir():
+                    folder.chmod(0o700)
+        self.addCleanup(unstick)
+        result = self.s.run('receive', stamp, stdin=out.getvalue())
+        self.assertNotEqual(result.returncode, 0)
+        if part.exists():
+            self.assertIn(str(part), result.stderr.decode())
+            self.assertIn('kept', result.stderr.decode())
+        self.assertNotIn('Nothing was', result.stderr.decode())
+        self.assertEqual(self.copies(), [])
 
 
 if __name__ == '__main__':
