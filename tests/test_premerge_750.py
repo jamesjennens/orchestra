@@ -362,6 +362,68 @@ class PremergeR2Tests(unittest.TestCase):
                 self.assertEqual(answer['message'], 'the review read failed, so premerge cannot approve')
                 self.assert_clean(out.getvalue(), err.getvalue(), label)
 
+    # -- r3a, RC-750s2-r3 MUST 1 (C-R750S2-30): --out is never written on a nonzero exit -------
+    def out_case(self, how, existing, *, head=COMMIT_1):
+        """``(exit, stdout, stderr, path)`` for one premerge --json --out run; ``existing`` seeds the file."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / 'capture.json'
+        if existing is not None:
+            path.write_bytes(existing)
+        cli = argparse.Namespace(config=str(self.config), project='pp', actor='coordinator/s', out=str(path))
+        with patch.object(client, 'request', **how), patch('sys.stdout', new_callable=io.StringIO) as out, \
+                patch('sys.stderr', new_callable=io.StringIO) as err:
+            code = self.premerge(['pp-task', '--head', head, '--json'], cli)
+        return code, out.getvalue(), err.getvalue(), path
+
+    def test_out_is_not_written_on_a_nonzero_exit(self):
+        """A failed read and a refusal, with --json --out FILE: no file is created or truncated."""
+        def raises(*args, **kwargs):
+            raise RuntimeError('transport down')
+        refusing = {'approved_head': None, 'refusal': {'code': 'not-approved', 'sentence': 'No head is approved.'}}
+        cases = (('transport error', dict(side_effect=raises), 'the review read failed, so premerge cannot approve'),
+                 ('malformed envelope', dict(return_value=['not', 'an', 'envelope']),
+                  'the review read failed, so premerge cannot approve'),
+                 ('returncode not an int', dict(return_value={'returncode': True, 'stdout': '{}'}),
+                  'the review read failed, so premerge cannot approve'),
+                 ('nonzero read status', dict(return_value={'returncode': 1, 'stdout': '', 'stderr': 'no'}),
+                  'the review read failed, so premerge cannot approve'),
+                 ('a refusing block', dict(return_value={'returncode': 0, 'stderr': '',
+                                                         'stdout': json.dumps({'merge_gate': refusing})}),
+                  'No head is approved. (not-approved)'))
+        capture = b'{"earlier": "capture"}\r\n\xef\xbb\xbf kept byte for byte\n'
+        for label, how, message in cases:
+            for existing in (None, capture):
+                with self.subTest(case=label, file='existing' if existing else 'fresh'):
+                    code, out, err, path = self.out_case(how, existing)
+                    self.assertEqual(code, 3)
+                    if existing is None:
+                        self.assertFalse(path.exists(), '--out created a file on exit 3 (%s, C-R750S2-30) %s'
+                                         % (label, MARK))
+                    else:
+                        self.assertEqual(path.read_bytes(), existing, '--out truncated or rewrote an existing '
+                                         'capture on exit 3 (%s, C-R750S2-30) %s' % (label, MARK))
+                    try:
+                        answer = json.loads(out)
+                    except ValueError:
+                        self.fail('the --json answer is not on stdout on exit 3 (%s, C-R750S2-30) %s: %r'
+                                  % (label, MARK, out))
+                    self.assertIs(answer['approved'], False)
+                    self.assertEqual(answer['message'], message)
+                    self.assertTrue(err.strip() or label == 'a refusing block', 'no stderr diagnostic for ' + label)
+
+    def test_out_is_written_on_approval(self):
+        """Control: exit 0 with --json --out writes the answer to FILE (replacing it) and nothing to stdout."""
+        approving = {'approved_head': COMMIT_1, 'refusal': None}
+        how = dict(return_value={'returncode': 0, 'stderr': '', 'stdout': json.dumps({'merge_gate': approving})})
+        for existing in (None, b'old capture'):
+            with self.subTest(file='existing' if existing else 'fresh'):
+                code, out, err, path = self.out_case(how, existing, head=COMMIT_1.upper())
+                self.assertEqual(code, 0)
+                self.assertEqual(out, '')
+                answer = json.loads(path.read_bytes().decode('utf-8'))
+                self.assertEqual((answer['approved'], answer['head']), (True, COMMIT_1))
+
     # -- RC item 6 (C-R750S2-06): the client matrix over every F04 row ---------------------------
     def test_every_f04_row_on_the_client(self):
         import merge_gate
