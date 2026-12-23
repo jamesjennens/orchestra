@@ -133,7 +133,12 @@ class Case(unittest.TestCase):
         self.assertIsNotNone(decision_due, MISSING)
 
     def attention(self, row, now=NOW):
-        return decision_due.attention(row, now)
+        # BR-2 (r2): a ValueError escaping attention() is the property under test (one bad due_at never aborts
+        # a read), so it is reported as a failure, not an error.
+        try:
+            return decision_due.attention(row, now)
+        except ValueError as error:
+            self.fail('one bad row aborted the read: %s: %s' % (type(error).__name__, error))
 
 
 class ReasonContractTests(Case):
@@ -152,7 +157,9 @@ class ReasonContractTests(Case):
                 decision(due_at=FUTURE), decision(text=DATED), decision(text=DATED, assignee='op-a')]
         seen = set()
         for row in rows:
-            seen.update(self.attention(row)['reasons'])
+            found = self.attention(row)
+            self.assertIsNotNone(found, row)
+            seen.update(found['reasons'])
         self.assertEqual(seen, set(EXPECTED_REASONS))
         self.assertLessEqual(seen, set(decision_due.DECISION_DUE_REASONS))
 
@@ -199,6 +206,17 @@ class PatternTableTests(Case):
         for text, expected in cases:
             with self.subTest(text=text):
                 self.assertEqual(decision_due.names_date_or_slot(decision(text=text, created_at=PAST)), expected)
+
+    def test_r1_reads_past_a_refused_date_to_a_later_valid_one(self):
+        # BR-3 (r2): an invalid or pre-creation R1 date is skipped, and a later valid R1 date in the same text
+        # still counts. Only R1 can match each text, so a mutant that stops at the first refused date FAILs.
+        created = '2026-12-22T12:00:00Z'
+        cases = [('Ignore 2027-02-30. Ship 2027-03-01.', True),         # invalid calendar date, then valid
+                 ('Decided on 2026-12-20. Ship on 2026-12-28.', True),  # before creation, then after
+                 ('Ignore 2027-02-30. Decided on 2026-12-20.', False)]  # both refused
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(decision_due.names_date_or_slot(decision(text=text, created_at=created)), expected)
 
     def test_the_patterns_are_compiled_at_import(self):
         patterns = [value for name, value in vars(decision_due).items()
@@ -260,8 +278,10 @@ class BranchTests(Case):
                          item(['decision-due-overdue'], role='assignee', recipient='op-a', due_at=PAST))
 
     def test_2b_due_exactly_now_is_overdue_and_a_microsecond_later_is_not(self):
+        # Whole items, never an index into the result (BR-2): a mutant that returns None FAILs, not ERRORs.
         due = NOW.isoformat()
-        self.assertEqual(self.attention(decision(due_at=due, assignee='op-a'))['reasons'], ['decision-due-overdue'])
+        self.assertEqual(self.attention(decision(due_at=due, assignee='op-a')),
+                         item(['decision-due-overdue'], role='assignee', recipient='op-a', due_at=due))
         later = (NOW + timedelta(microseconds=1)).isoformat()
         self.assertIsNone(self.attention(decision(due_at=later, assignee='op-a')))
 

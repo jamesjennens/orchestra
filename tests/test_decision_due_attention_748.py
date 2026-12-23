@@ -69,9 +69,22 @@ def unreadable():
     return decision('dd-bad', due_at='2026-11-01 00:00:00Z', text=DATED)
 
 
+def aborted(read, *args, **kw):
+    """Run one read; a ValueError escaping it means one bad row aborted the whole read (M14). It is raised as an
+    AssertionError, so unittest reports a failure, not an error (BR-2)."""
+    try:
+        return read(*args, **kw)
+    except ValueError as error:
+        raise AssertionError('one bad row aborted the read: %s: %s' % (type(error).__name__, error)) from error
+
+
+def queue(*args, **kw):
+    return aborted(work.queue, *args, **kw)
+
+
 def deadlines(rows, actor, args=('--attention',), **kw):
     kw.setdefault('operators', [t.COORD])
-    return work.queue(rows, actor, list(args), now=NOW, **kw)['deadline_attention']
+    return queue(rows, actor, list(args), now=NOW, **kw)['deadline_attention']
 
 
 def by_task(block):
@@ -83,6 +96,24 @@ def by_task(block):
 
 def decision_items(items):
     return [entry for entry in items if set(entry['reasons']) & DECISION_REASONS]
+
+
+def coordinator_item(task, reasons, due_at=None):
+    return {'task': task, 'role': 'coordinator', 'recipient': None, 'source': None, 'due_at': due_at,
+            'reasons': list(reasons)}
+
+
+def reasons_of(found, *tasks):
+    """Each task's list of reason lists; a missing task gives [] (BR-2: no index into a missing key)."""
+    return {task: [entry['reasons'] for entry in found.get(task, [])] for task in tasks}
+
+
+def read_or_fail(test, read):
+    """Run one read; a ValueError escaping it means one bad row aborted the whole read (M14, BR-2)."""
+    try:
+        return read()
+    except ValueError as error:
+        test.fail('one bad row aborted the read: %s: %s' % (type(error).__name__, error))
 
 
 class Case(unittest.TestCase):
@@ -105,17 +136,17 @@ class CanonicalTests(Case):
         rows = [owned_overdue(), lint(), unowned_overdue(), unreadable()]
         items = by_task(deadlines(rows, t.COORD))
         self.assertNotIn('dd-own', items)
-        self.assertEqual(items['dd-lint'][0]['reasons'], ['decision-due-missing', 'decision-owner-missing'])
-        self.assertEqual(items['dd-unowned'][0]['reasons'], ['decision-due-overdue', 'decision-owner-missing'])
-        self.assertEqual(items['dd-bad'][0]['reasons'], ['decision-due-unreadable'])
-        for task in ('dd-lint', 'dd-unowned', 'dd-bad'):
-            with self.subTest(task=task):
-                self.assertEqual((items[task][0]['role'], items[task][0]['recipient']), ('coordinator', None))
+        # Whole items per task (BR-2): a wrong role or a missing item FAILs by assertion, never by KeyError.
+        expected = {'dd-lint': [coordinator_item('dd-lint', ['decision-due-missing', 'decision-owner-missing'])],
+                    'dd-unowned': [coordinator_item('dd-unowned', ['decision-due-overdue', 'decision-owner-missing'],
+                                                    PAST)],
+                    'dd-bad': [coordinator_item('dd-bad', ['decision-due-unreadable'])]}
+        self.assertEqual({task: items.get(task) for task in expected}, expected)
 
     def test_a_coordinators_mine_read_lists_the_lint_item_and_never_pads_its_work(self):
         own = t.make_task('pp-own', t.COORD)
-        base = work.queue([own], t.COORD, ['--mine', '--attention'], operators=[t.COORD], now=NOW)
-        with_rows = work.queue([own, lint(), unowned_overdue()], t.COORD, ['--mine', '--attention'],
+        base = queue([own], t.COORD, ['--mine', '--attention'], operators=[t.COORD], now=NOW)
+        with_rows = queue([own, lint(), unowned_overdue()], t.COORD, ['--mine', '--attention'],
                                operators=[t.COORD], now=NOW)
         tasks = by_task(with_rows['deadline_attention'])
         self.assertIn('dd-lint', tasks)
@@ -134,7 +165,7 @@ class EndpointTests(Case):
 
     def test_the_endpoint_read_returns_every_decision_item_past_the_page_limit(self):
         rows = [owned_overdue(), lint(), unreadable()]
-        result = work.queue(rows, t.LANE_B, self.ARGS, operators=[t.COORD], now=NOW, attention_service=True)
+        result = queue(rows, t.LANE_B, self.ARGS, operators=[t.COORD], now=NOW, attention_service=True)
         block = result['deadline_attention']
         self.assertEqual(sorted(entry['task'] for entry in block['items']), ['dd-bad', 'dd-lint', 'dd-own'])
         self.assertEqual((block['total'], block['complete']), (3, True))
@@ -142,7 +173,7 @@ class EndpointTests(Case):
     def test_the_endpoint_backend_passes_the_canonical_block_through(self):
         from http_service import EndpointBackend
         rows = [owned_overdue(), lint(), unreadable()]
-        result = work.queue(rows, t.LANE_B, self.ARGS, operators=[t.COORD], now=NOW, attention_service=True)
+        result = queue(rows, t.LANE_B, self.ARGS, operators=[t.COORD], now=NOW, attention_service=True)
         backend = object.__new__(EndpointBackend)
         backend.service = SimpleNamespace(bind_actor=lambda *args: 'reviewer', _expiry_now=lambda: 7)
         backend._run = Mock(return_value=result)
@@ -159,6 +190,8 @@ class InProcessTests(Case):
                                                    store=SimpleNamespace(lock=threading.RLock())))
         backend._project_rows = Mock(return_value=rows)
         backend._review_view = Mock(return_value={'state': 'none', 'requests': []})
+        snapshot = backend.deadline_snapshot
+        backend.deadline_snapshot = lambda *args, **kw: aborted(snapshot, *args, **kw)
         return backend
 
     def rows(self):
@@ -212,10 +245,78 @@ class OrderAndShapeTests(Case):
 
     def test_one_unreadable_due_date_never_hides_the_other_items(self):
         move = approved(t.make_task('pp-move', t.LANE_B), recipient=t.COORD)
-        items = by_task(deadlines([unreadable(), move, owned_overdue()], t.COORD, attention_service=True))
-        self.assertEqual(items['dd-bad'][0]['reasons'], ['decision-due-unreadable'])
-        self.assertEqual(items['pp-move'][0]['reasons'], ['move-overdue'])
-        self.assertEqual(items['dd-own'][0]['reasons'], ['decision-due-overdue'])
+        rows = [unreadable(), move, owned_overdue()]
+        items = by_task(read_or_fail(self, lambda: deadlines(rows, t.COORD, attention_service=True)))
+        self.assertEqual(reasons_of(items, 'dd-bad', 'pp-move', 'dd-own'),
+                         {'dd-bad': [['decision-due-unreadable']], 'pp-move': [['move-overdue']],
+                          'dd-own': [['decision-due-overdue']]})
+        snapshot = read_or_fail(self, lambda: InProcessTests.backend(self, [unreadable(), owned_overdue()])
+                                .deadline_snapshot('pp', NOW))
+        self.assertEqual(reasons_of(by_task(snapshot), 'dd-bad', 'dd-own'),
+                         {'dd-bad': [['decision-due-unreadable']], 'dd-own': [['decision-due-overdue']]})
+
+
+class ServiceLimitParityTests(Case):
+    """BR-1 (r2): one append order on both backends, checked at the 1,000-item service limit.
+
+    One decision task has an overdue owner due date and an overdue coordinator move due at the same instant, so
+    its two items have the same deadline_order key and keep their append order through the stable sort. 999
+    decisions due an hour earlier fill items 1-999, so only one of the tied task's two items fits the bound.
+    """
+    TIE = t.iso(NOW - timedelta(minutes=5))
+    EARLY = t.iso(NOW - timedelta(hours=1))
+
+    def rows(self, earlier):
+        rows = [decision('dd-e%04d' % index, t.LANE_A, self.EARLY) for index in range(earlier)]
+        return rows + [approved(decision('dd-tie', t.LANE_A, self.TIE), due=self.TIE, recipient=t.COORD)]
+
+    def in_process(self, rows):
+        """The in-process snapshot of the same records: dd-tie's approval names the coordinator and the due."""
+        from http_service import InProcessBackend
+        began = NOW - timedelta(minutes=20)
+        records = {'dd-tie': [{'kind': 'contribution', 'id': 'delivery-dd-tie', 'created_at': t.iso(began)},
+                              {'kind': 'approve', 'id': 'approved-dd-tie',
+                               'created_at': t.iso(began + timedelta(minutes=10)),
+                               'next_actor_id': t.COORD, 'due_at': self.TIE}]}
+        backend = InProcessBackend(SimpleNamespace(
+            state={'canonical': {'contributions': records, 'checkpoints': {}}, 'users': {t.COORD: {}},
+                   'memberships': {'pp': {t.COORD: 'coordinator'}}},
+            store=SimpleNamespace(lock=threading.RLock())))
+        backend._project_rows = Mock(return_value=rows)
+        backend._review_view = Mock(side_effect=lambda row: {
+            'state': 'approved' if row['id'] == 'dd-tie' else 'none', 'requests': []})
+        return backend.deadline_snapshot('pp', NOW)
+
+    def canonical(self, rows):
+        return deadlines(rows, t.LANE_B, attention_service=True)
+
+    def owner_item(self):
+        return {'task': 'dd-tie', 'role': 'assignee', 'recipient': t.LANE_A, 'source': None, 'due_at': self.TIE,
+                'reasons': ['decision-due-overdue']}
+
+    def move_item(self):
+        return {'task': 'dd-tie', 'role': 'coordinator', 'recipient': t.COORD, 'source': 'approved-dd-tie',
+                'due_at': self.TIE, 'reasons': ['move-overdue']}
+
+    def test_the_tied_task_lists_its_two_items_in_one_order_on_both_backends(self):
+        canonical = self.canonical(self.rows(0))
+        snapshot = self.in_process(self.rows(0))
+        self.assertEqual(canonical['items'], [self.owner_item(), self.move_item()])
+        self.assertEqual(snapshot['items'], canonical['items'])
+
+    def test_both_backends_keep_the_same_1000_items_at_the_service_limit(self):
+        canonical = self.canonical(self.rows(999))
+        snapshot = self.in_process(self.rows(999))
+        summary = lambda block: (len(block['items']), block['complete'])
+        self.assertEqual((summary(canonical), summary(snapshot)), ((1000, False), (1000, False)))
+        # The same 1,000 items, in the same order, with the same reasons and recipients.
+        route = lambda block: [(entry['task'], tuple(entry['reasons']), entry['role'], entry['recipient'])
+                               for entry in block['items']]
+        self.assertEqual(route(snapshot), route(canonical))
+        self.assertEqual(snapshot['items'], canonical['items'])
+        # Item 1,000 is the owner's decision on both, so the move is the one past the bound (one order).
+        self.assertEqual((canonical['items'][-1], snapshot['items'][-1]), (self.owner_item(), self.owner_item()))
+        self.assertEqual(canonical['total'], 1001)
 
 
 class GuardTests(unittest.TestCase):
@@ -243,9 +344,9 @@ class GuardTests(unittest.TestCase):
                             (t.COORD, ['--mine', '--attention', '--wake-candidates']),
                             (t.LANE_A, ['--mine', '--attention', '--wake-candidates'])):
             with self.subTest(actor=actor, args=args):
-                quiet = work.queue([decision('dd-own', t.LANE_A), lint()], actor, args, operators=[t.COORD],
+                quiet = queue([decision('dd-own', t.LANE_A), lint()], actor, args, operators=[t.COORD],
                                    now=NOW, attention_service=True)['wake_candidates']
-                due = work.queue([owned_overdue(), lint()], actor, args, operators=[t.COORD],
+                due = queue([owned_overdue(), lint()], actor, args, operators=[t.COORD],
                                  now=NOW, attention_service=True)['wake_candidates']
                 self.assertEqual(due, quiet)
 
