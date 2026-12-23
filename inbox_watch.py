@@ -18,7 +18,11 @@ from overdue_inbox import _safe_info
 
 _IN_CLOSE_WRITE = 0x00000008
 _IN_MOVED_TO = 0x00000080
+_IN_DELETE_SELF = 0x00000400
+_IN_MOVE_SELF = 0x00000800
+_IN_UNMOUNT = 0x00002000
 _IN_Q_OVERFLOW = 0x00004000
+_IN_IGNORED = 0x00008000
 _EVENT = struct.Struct('iIII')
 
 
@@ -36,7 +40,7 @@ class Watch:
             if self.fd < 0:
                 raise OSError(ctypes.get_errno(), 'inotify_init1 failed')
             if libc.inotify_add_watch(self.fd, os.fsencode('/proc/self/fd/%d' % dfd),
-                                      _IN_CLOSE_WRITE | _IN_MOVED_TO) < 0:
+                                      _IN_CLOSE_WRITE | _IN_MOVED_TO | _IN_DELETE_SELF | _IN_MOVE_SELF) < 0:
                 error = ctypes.get_errno()
                 self.close()
                 raise OSError(error, 'inotify_add_watch failed')
@@ -56,6 +60,8 @@ class Watch:
             offset += length
             if mask & _IN_Q_OVERFLOW:
                 raise OSError('Inbox watch overflow; reread owed before watching again')
+            if mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED | _IN_UNMOUNT):
+                raise OSError('Inbox folder went away; reread owed and restart the watch')
             if name == b'inbox' and mask & (_IN_CLOSE_WRITE | _IN_MOVED_TO):
                 return True
         return False

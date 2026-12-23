@@ -152,6 +152,7 @@ class AttentionWithdrawal(CarrierCase):
         self.assertEqual([], result.data.get('wake_issues', []))
 
 
+@unittest.skipUnless(__import__('fixture_posix_665').POSIX_INBOX, 'requires POSIX inbox')
 class OwedScopeConsistency(OwedFixtureMixin, TeamHarness):
     def test_display_reads_do_not_restart_a_carrier_crossing(self):
         self.service.inbox_wakes_enabled = True

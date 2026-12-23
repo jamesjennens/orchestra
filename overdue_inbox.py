@@ -42,6 +42,8 @@ def crossings(state, project, actor, items, threshold, *, complete, now=None, re
     prefix = json.dumps([project, actor], separators=(',', ':')) + ':'
     if now is not None and retained is not None:
         for old_key, old in list(state.items()):
+            if not isinstance(old_key, str) or not isinstance(old, dict):
+                continue
             if (old_key.startswith(prefix) and not old.get('active') and old.get('ended_at') is not None
                     and now - old['ended_at'] >= 86400 and not retained(old_key, old)):
                 del state[old_key]
@@ -59,6 +61,8 @@ def crossings(state, project, actor, items, threshold, *, complete, now=None, re
         episode = ['source', source] if source else ['since', since]
         key = prefix + json.dumps([task, episode], separators=(',', ':'))
         current.add(key)
+        if key in state and not isinstance(state[key], dict):
+            continue
         if type(age) is not int or age < 0:
             continue
         eligible = age >= threshold * 60 and since_time + timedelta(minutes=threshold) <= observed_time
@@ -84,6 +88,8 @@ def crossings(state, project, actor, items, threshold, *, complete, now=None, re
                                crossed_at=state[key]['crossed_at'], observed_at=state[key]['observed_at']))
     if complete:
         for key in list(state):
+            if not isinstance(key, str) or not isinstance(state[key], dict):
+                continue
             if (key.startswith(prefix) and key not in current and state[key].get('active')
                     and state[key].get('task') not in uncertain_tasks):
                 state[key]['active'] = False
@@ -121,7 +127,21 @@ def _safe_info(fd, directory=False):
     return info
 
 
+class InboxUnavailable(ValueError):
+    """The append failed before any write could begin."""
+
+
 def append_inbox(root, task, age, *, enabled=False, max_bytes=65536):
+    started = [False]
+    try:
+        return _append_inbox(root, task, age, enabled=enabled, max_bytes=max_bytes, started=started)
+    except (OSError, ValueError) as error:
+        if started[0]:
+            raise
+        raise InboxUnavailable(str(error)) from error
+
+
+def _append_inbox(root, task, age, *, enabled, max_bytes, started):
     try:
         import fcntl
     except ImportError:
@@ -167,6 +187,7 @@ def append_inbox(root, task, age, *, enabled=False, max_bytes=65536):
                     fd = os.open('inbox', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0),
                                  0o600, dir_fd=dfd)
                     _safe_info(fd)
+                started[0] = True
                 if os.write(fd, line) != len(line):
                     raise OSError('Short inbox append')
                 os.fsync(fd)
@@ -209,6 +230,8 @@ class Inbox:
     """A private carrier adapter; append reports no claim about session liveness."""
 
     def __init__(self, bindings, *, max_bytes=65536, registry_dir=None):
+        if type(max_bytes) is not int or not 1 <= max_bytes <= 1048576:
+            raise ValueError('Invalid inbox size cap')
         if not isinstance(bindings, dict) or not bindings:
             raise ValueError('Inbox bindings are required')
         uids = []
@@ -245,26 +268,37 @@ class Inbox:
                 _safe_info(lock)
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
-                    fd = os.open('inbox-binding.json', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0),
-                                 0o600, dir_fd=dfd)
-                except FileExistsError:
                     fd = os.open('inbox-binding.json', os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=dfd)
+                except FileNotFoundError:
+                    import secrets
+                    temporary = '.inbox-binding-' + secrets.token_hex(16)
+                    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=dfd)
+                    try:
+                        try:
+                            _safe_info(fd)
+                            data = json.dumps({'actor': actor}, separators=(',', ':')).encode('utf-8')
+                            if os.write(fd, data) != len(data):
+                                raise OSError('Short inbox binding write')
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        os.link(temporary, 'inbox-binding.json', src_dir_fd=dfd, dst_dir_fd=dfd,
+                                follow_symlinks=False)
+                    finally:
+                        os.unlink(temporary, dir_fd=dfd)
+                    os.fsync(dfd)
+                else:
                     try:
                         info = _safe_info(fd)
                         if info.st_size > 1024:
                             raise ValueError('Inbox user binding is damaged')
-                        data = record_json.loads(os.read(fd, 1025).decode('utf-8'))
+                        try:
+                            data = record_json.loads(os.read(fd, 1025).decode('utf-8'))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            raise ValueError('Inbox user binding is damaged') from None
                         if data != {'actor': actor}:
                             raise ValueError('This Unix user already belongs to another inbox actor')
-                    finally:
-                        os.close(fd)
-                else:
-                    try:
-                        _safe_info(fd)
-                        data = json.dumps({'actor': actor}, separators=(',', ':')).encode('utf-8')
-                        if os.write(fd, data) != len(data):
-                            raise OSError('Short inbox binding write')
-                        os.fsync(fd)
                     finally:
                         os.close(fd)
             finally:
@@ -282,6 +316,8 @@ class Inbox:
         try:
             append_inbox(Path(entry['path']), offer.get('task'), offer.get('age_seconds'),
                          enabled=True, max_bytes=self.max_bytes)
+        except InboxUnavailable:
+            return 'unavailable'
         except (OSError, ValueError):
             # It may have appended before fsync or acknowledgement failed.
             # Do not retry an outcome whose effect is unknown.

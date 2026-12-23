@@ -113,7 +113,7 @@ class Queue:
             del self.heartbeats[key]
             self.changed = True
 
-    def observe(self, project, recipients, moves, allowed=None, *, complete=True, preserve_owed_for=()):
+    def observe(self, project, recipients, moves, allowed=None, *, complete=True, preserve_owed_for=(), preserve_keys=()):
         """Reconcile a project snapshot and defer new requests for recipients at their limit.
 
         Only a complete snapshot can withdraw an unseen offer for a still-bound recipient.
@@ -143,7 +143,8 @@ class Queue:
             if row['project'] != project or row['recipient'] not in recipients:
                 continue
             uncertain_owed = uncertain(row)
-            if row['recipient'] not in allowed or (complete and key not in incoming and not uncertain_owed):
+            if row['recipient'] not in allowed or (complete and key not in incoming and not uncertain_owed
+                                                   and key not in preserve_keys):
                 unbound = (row['recipient'] not in allowed and row.get('reason') == 'owed-threshold'
                            and row['state'] in ('pending', 'claimed') and row['attempts'] == 0)
                 self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now),
@@ -156,7 +157,7 @@ class Queue:
                 self.changed = True
         for key, marker in list(self.retired.items()):
             if (marker['project'] == project and marker['recipient'] in recipients
-                    and complete and key not in incoming and not uncertain(marker)):
+                    and complete and key not in incoming and not uncertain(marker) and key not in preserve_keys):
                 del self.retired[key]
                 self.changed = True
         self.active = frozenset(incoming)

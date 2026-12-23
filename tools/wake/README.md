@@ -374,8 +374,8 @@ On Linux it watches directory events so it also
 sees a replacement after rotation; it returns after a completed append and the
 actor rereads its own `client.py owed`. This choice does not wake for every
 change to the owed set, only for an inbox notification. It cannot start an
-exited session. A watch overflow is an error; reread owed before watching
-again. Start the watch deliberately, with the required operator approval; the
+exited session. A watch overflow or loss of the watched folder is an error; reread owed and
+restart the watch. Start the watch deliberately, with the required operator approval; the
 kit does not start a standing watcher.
 
 An inactive status comes only from a terminal `inactive` carrier receipt for
@@ -385,7 +385,8 @@ session and never reports inactive. When a complete owed snapshot is
 reconciled and its crossed item has no live enrollment, the service records
 `undelivered` with `no-live-carrier`, or `enrollment-ended` when its owner
 ended the enrollment. A confirmed inbox append clears that mark, as does a
-complete observation that the item left the owed set. A later accepted
+complete observation that the item left the owed set. A no-live-carrier mark
+also clears on reconciliation when an enabled transport has a live enrollment. A later accepted
 carrier receipt clears inactive. Status reads remain restricted to the
 recipient's own owed view.
 

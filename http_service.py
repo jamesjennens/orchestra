@@ -15580,22 +15580,25 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if bindings:
                     state = {field: copy.deepcopy(self.service.state.get(field, {}))
                              for field in wake_delivery.STORE_FIELDS}
-                    queue = wake_delivery.Queue(state, self.service._expiry_now())
-                    if isinstance(wake_view, dict):
-                        candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
-                        try:
-                            queue.observe(pid, set(bindings), candidates, allowed=live,
-                                          complete=wake_view.get('complete') is True,
-                                          preserve_owed_for=set(bindings))
-                            self._save_wake_queue(state, queue)
-                        except ValueError:
-                            body['wake_error'] = 'Wake receipt store is unavailable'
-                        else:
-                            if queue.limited:
-                                body['wake_error'] = 'Wake receipt quota exhausted'
-                    issues = queue.attention(pid, bindings)
-                    body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50,
-                                wake_receipts=queue.receipts(pid, bindings))
+                    try:
+                        queue = wake_delivery.Queue(state, self.service._expiry_now())
+                        if isinstance(wake_view, dict):
+                            candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
+                            try:
+                                queue.observe(pid, set(bindings), candidates, allowed=live,
+                                              complete=wake_view.get('complete') is True,
+                                              preserve_owed_for=set(bindings))
+                                self._save_wake_queue(state, queue)
+                            except ValueError:
+                                body['wake_error'] = 'Wake receipt store is unavailable'
+                            else:
+                                if queue.limited:
+                                    body['wake_error'] = 'Wake receipt quota exhausted'
+                        issues = queue.attention(pid, bindings)
+                        body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50,
+                                    wake_receipts=queue.receipts(pid, bindings))
+                    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+                        body['wake_error'] = 'Wake receipt store is unavailable'
         for project in projects:
             if project_complete.get(project) is True:
                 if not self._reconcile_attention_owed(ctx.principal, project, now):
@@ -22209,7 +22212,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _owned_wake_bindings(self, ctx, project):
         return {entry['recipient']: entry for entry in (self.service.state.get('wake_enrollments') or {}).values()
-                if entry['project'] == project and entry['owner'] == ctx.principal.user_id
+                if isinstance(entry, dict) and entry['project'] == project and entry['owner'] == ctx.principal.user_id
                 and self.service.wake_transport_enabled(entry['kind'])
                 and self.service.wake_recipient_live(entry)
                 and (self.service._is_person_session(ctx.principal)
@@ -22255,7 +22258,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if binding is None:
             with self.service.store.lock:
                 binding = next((b for b in self.service.live_wake_enrollments().values()
-                                if b['project'] == project and b['recipient'] == actor), None)
+                                if b['project'] == project and b['recipient'] == actor
+                                and self.service.wake_transport_enabled(b['kind'])), None)
         if binding is not None:
             return self.backend.owed_for_wake(project, now, actor, binding)
         def read_page(args):
@@ -22289,7 +22293,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self._reconcile_owed_snapshot(project, actor, view['items'], complete,
                                                   observed_at=self.service._now())
                     return complete
-            except (HttpError, ValueError, OSError, TypeError, KeyError):
+            except (HttpError, ValueError, OSError, TypeError, KeyError, AttributeError, IndexError):
                 return False
 
     def _reconcile_owed_snapshot(self, project, actor, entries, complete, *, observed_at=None):
@@ -22301,11 +22305,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         from overdue_inbox import crossing_source, crossings, gaps, DEFAULT_THRESHOLD_MINUTES
         unknown_tasks = {gap['task'] for gap in gaps(entries)}
         bindings = self.service.live_wake_enrollments()
-        has_live = any(b['project'] == project and b['recipient'] == actor for b in bindings.values())
+        has_live = any(b['project'] == project and b['recipient'] == actor
+                       and self.service.wake_transport_enabled(b['kind']) for b in bindings.values())
         state = {field: copy.deepcopy(self.service.state.get(field, {}))
                  for field in wake_delivery.STORE_FIELDS}
         if any(not isinstance(state[field], dict) for field in wake_delivery.STORE_FIELDS):
             raise ValueError('Wake receipt store is unavailable')
+        if any(not isinstance(entry, dict) for field in ('wake_requests', 'wake_retired_requests',
+                                                            'wake_owed_crossings')
+               for entry in state[field].values()):
+            raise ValueError('Wake receipt store is damaged')
         queue = wake_delivery.Queue(state, self.service._expiry_now())
         settings = self.service.state.get('wake_threshold_minutes', {})
         threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
@@ -22335,6 +22344,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             key = json.dumps([project, actor, move['task']], separators=(',', ':'))
             crossing_key, _, _generation = move['source'].rpartition(':')
             crossing = state['wake_owed_crossings'].get(crossing_key, {})
+            if has_live and state['wake_undelivered'].get(key) == 'no-live-carrier':
+                del state['wake_undelivered'][key]
             if (not has_live and crossing and crossing_source(crossing_key, crossing) == move['source']
                     and not crossing.get('appended')):
                 if reason == 'enrollment-ended' or key not in state['wake_undelivered']:
@@ -22462,10 +22473,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                         queue.changed = True
                     bound = {(entry['project'], entry['recipient']) for entry in enrolled.values()}
                     queue.withdraw_unbound(bound)
+            candidates = [move for move in candidates if bindings[move['recipient']]['kind'] != 'inbox'
+                          or move['reason'] == 'owed-threshold']
+            delivered_keys = {wake_delivery.identity(project, marker['recipient'], crossing_source(key, marker),
+                                                    marker['task'], 'owed-threshold')
+                              for key, marker in state['wake_owed_crossings'].items()
+                              if isinstance(marker, dict) and marker.get('project') == project
+                              and marker.get('active') and marker.get('delivered')}
             try:
                 offers = queue.observe(project, set(bindings), candidates, allowed=live,
                                        complete=snapshot.get('complete') is True and owed_complete,
-                                       preserve_owed_for=preserve_owed_for)
+                                       preserve_owed_for=preserve_owed_for, preserve_keys=delivered_keys)
             except ValueError:
                 raise HttpError(503, 'unavailable', 'Wake receipt store is unavailable') from None
             if key:
@@ -23062,7 +23080,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                             else:
                                 self._reconcile_owed_snapshot(pid, actor, reconcile_view['items'], True,
                                                               observed_at=self.service._now())
-                        except (ValueError, TypeError, KeyError):
+                        except (HttpError, ValueError, TypeError, KeyError, AttributeError, IndexError):
                             wake_error = True
                     from overdue_inbox import inactive, undelivered
                     marks = self.service.state.get('wake_undelivered') or {}
