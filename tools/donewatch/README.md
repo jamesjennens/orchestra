@@ -26,7 +26,8 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
 - **Known gap:** a marker written under a name you did not register never fires. The watch's TTL is the
   backstop: when it runs out, the watch is reported `STALE`, and you go and look.
 - **Registering touches nothing.** `add` makes no privileged call and opens no file of the lane. For a watch under
-  the program's own user it looks at who owns the root (see "Whose eyes it looks with").
+  the program's own user it opens the root folder, to check that it is a real folder of that user (see "Whose eyes it
+  looks with").
 
 ### Each pass
 
@@ -38,7 +39,8 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    - The call is an argument list, never a shell.
    - The two programs are fixed: `/usr/bin/sudo` and `/usr/bin/stat`. The config cannot name another.
    - It runs with `PATH=/usr/bin:/bin`, `LC_ALL=C` and a 15-second timeout.
-   - For the program's own user, `stat` runs without sudo, and only below a root which that user owns.
+   - For the program's own user there is no call: the program looks itself, only below a root which that user owns
+     (see "Whose eyes it looks with").
 3. Each watch is then judged:
    - **Fired:** a registered name is a regular file, and every folder from the root down is a real directory. A
      marker that was there before the watch was added fires on the first pass. The pass prints one `FIRED done`
@@ -47,12 +49,14 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
      root or a folder on the way is not a directory (a symbolic link is not one). The pass prints one
      `REFUSED refused-not-regular` or `REFUSED refused-not-directory` line and drops the watch. It never reports it
      as fired. A root that is not a directory refuses only the watches under that root. A stored watch under the
-     program's own user whose root now belongs to another account is `REFUSED refused-root-not-own`, without a look.
-   - **No evidence:** `stat` gave no record for a folder on the way (the lane has not made it yet, or it was moved).
+     program's own user is `REFUSED refused-root-not-own`, with no look below the root, unless the pass can confirm
+     that this user owns the root: it belongs to another account, is gone, or cannot be opened.
+   - **No evidence:** there is no record for a folder on the way (the lane has not made it yet, or it was moved).
      The watch neither fires nor is refused, whatever else was printed; only its TTL can drop it.
    - **Stale:** this program's own clock says the watch is at least its TTL old. The TTL defaults to 24 h and may
      be set from 1 h to 168 h. The pass prints one `STALE` line and drops the watch.
-     - A marker's mtime is never used: a lane user can set it.
+     - The TTL uses the registration age only, never a marker's mtime, which a lane user can set. The mtime is part
+       of the evidence: it must be in range (see 4), and the `FIRED` line reports it.
      - The age is the clock now minus the clock at registration. If the clock goes backwards, a watch expires later
        only by as much as that makes it look younger: one that is still past its TTL is still `STALE`. A marker that
        is there still fires.
@@ -69,14 +73,22 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
      stopped and all of it is discarded (exactly 256 KiB is still accepted);
    - the last line is cut short, a line is not a record, a path is reported twice, or a path nobody asked for is
      reported;
-   - a field is out of range: an mtime that is negative or beyond signed 64-bit seconds, or a mode without a file
-     type that exists. A real link, FIFO, socket or device is in range, and is refused as the wrong type. A lane that
+   - a field is out of range: an mtime that is negative or beyond signed 64-bit seconds, a mode above 16 bits, or a
+     mode without a file type that exists. A real link, FIFO, socket or device is in range, and is refused as the wrong type. A lane that
      dates a marker before 1970 therefore voids its own user's calls until the marker is gone or the TTL runs out;
    - it exited 0 without a record for every path;
    - a root's own record is missing.
 
    sudo refusing exits 1, as a missing path does, which is why the roots are always asked for. A missing marker is
    ordinary and is not an error.
+
+   **Isolation needs separate files.** A call that fails voids only its own user's batch, but a file that several
+   users' batches can see (a shared root, or overlapping watches) can void each of those batches, for example with an
+   mtime before 1970. If one lane must not be able to hold up another's watches, give each lane user roots that no
+   other configured user shares.
+
+   The program's own user has no call that can fail as a whole. A look that fails, or an mtime out of range, leaves
+   only that watch without evidence; the pass line then counts one error for that user.
 
    sudo runs as root, so this program may not be allowed to stop a call that hangs. It then stops waiting, and the
    **same running process** launches no new call for that user (each pass counts an error) until the old one has
@@ -86,13 +98,14 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
      timer and passes keep counting errors, look for `sudo` processes left over before you go on, or use `run`.
 5. The pass writes its lines, saves the pruned watches, then writes **one** pass line:
 
-       2026-12-23T02:40:00Z donewatch pass watches=12 users=3 calls=3 launched=3 sudo=2 fired=1 stale=0 refused=0 errors=0 elapsed=0.21s
+       2026-12-23T02:40:00Z donewatch pass watches=12 users=3 calls=2 launched=2 sudo=2 fired=1 stale=0 refused=0 errors=0 elapsed=0.21s
 
    `calls` counts the calls the pass **attempted**, and `launched` those that really started a process. They differ
    when a user's last call still hangs, or when the program cannot be executed. `sudo` counts the launched calls that
-   went through sudo.
+   went through sudo, which now is all of them. The program's own user counts in `users` but not in `calls`: that
+   look starts no process.
 
-   `errors` counts the lane users whose call failed in this pass. It does not count log or state trouble; those
+   `errors` counts the users whose call or look failed in this pass. It does not count log or state trouble; those
    have lines of their own:
    - **`donewatch pass ABORTED state: ...`:** the state file is damaged. It is left as it is and nothing is pruned.
      If this happens at the end of a pass, the pass line still follows, and the watches just reported are reported
@@ -136,8 +149,8 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
 - An `--interval` below the floor is raised to it; one above 86,400 refuses to start.
 - A state over a cap (a hand edit, or a cap you lowered) makes `run` and `add` refuse (exit 2). Nothing is truncated.
   `list` and `remove` still work, so you can prune it. A config over a cap refuses every command.
-- Before each call, a pass checks that it has made fewer calls than there are lane users with watches, and none yet
-  for this user. If not, it stops with `donewatch pass ABORTED calls-guard` and prunes nothing.
+- Before each call, a pass checks that this is a lane user with watches and that it has made no call for this user
+  yet, so there are never more calls than such users. The program's own user is not one of them. If not, it stops with `donewatch pass ABORTED calls-guard` and prunes nothing.
 
 ## The config
 
@@ -150,7 +163,8 @@ See `donewatch.json.example`.
 - **Its folder:** it must belong to the user who runs the program and must not be writable by its group or others
   (`chmod 700`), or the program refuses to start. Whoever can write there could swap the state or a lock.
   - The folder part of `--config` is resolved once, at the start, as the system resolves it. The config and every
-    file beside it are then opened under that one folder. So a symbolic link in the folder part is allowed, and what
+    file beside it are then opened under that one folder. A folder part that the system could not follow, such as
+    `missing/..`, is refused. So a symbolic link in the folder part is allowed, and what
     it leads to is what is checked and used; the config file itself must not be a link.
   - The folders above it are not checked. Keep the config where only you or root can rename them.
 - **Files beside it:** the state (`donewatch.state.json`), the log (`donewatch.log`, `donewatch.log.1`) and two lock
@@ -182,11 +196,11 @@ The recommended narrowing is a sudoers rule allowing **only `stat`**:
 | The watch names | The lookup runs as | Allowed when |
 | --- | --- | --- |
 | a lane user | that lane user, through sudo | always, below a root configured for that user |
-| the program's own user | the program's own user (the PM), without sudo | the PM owns the root |
+| the program's own user | the program's own user (the PM), inside this program: no sudo, no `stat` | the PM is shown to own the root, at `add` and at every pass |
 
 For a folder of another account, always register that account, even if an ACL lets the PM read it. Looking as the PM
 would let the lane point the look at anything the PM may see. `add` refuses a watch under the program's own user when
-its root belongs to another account or is not there.
+its root belongs to another account, is not there, or is not a real folder (a link to one is not).
 
 ## What it trusts, and what it does not
 
@@ -195,17 +209,22 @@ its root belongs to another account or is not there.
 - **For a lane user's watch, `stat` runs as that lane user,** so it sees only what that user may see. The lane user is
   already trusted to write its own markers: a lane that plants a link gains nothing it could not get by writing DONE
   itself.
-- **For the PM's own watch, `stat` runs as the PM,** and so sees all that the PM may see. That is why the PM must own
-  the root. Only the root's owner is checked: do not register a folder of your own in which you let others write.
-- **You choose the roots.** Pick roots inside the home of the user the watch names. The program checks that a root is
-  a directory and not a symbolic link, but it does not judge whether the root is a good choice, and it does not check
-  the folders above it.
-- **From the root down,** every folder must be reported as a real directory in the same call, or the watch does not
-  fire.
-- **The race that remains:** `stat` looks at the paths one after another. A lane user who swaps a folder for a link
-  between two of those looks can make a marker outside the root count. What that can reveal is whether a file with a
-  registered marker name exists there, and its mtime, and only where the user the lookup runs as may look: the lane
-  user for a lane user's watch.
+- **For the PM's own watch, the program looks as the PM,** who may see much more than a lane. So the look is confined:
+  - It opens the root without following a link, and goes on only if that open folder is a directory the PM owns.
+  - It opens each folder below from the one before it, never through a link, and looks at the markers from the last
+    one. It opens no marker.
+  - So a link in the root's place or below it is refused, and nothing behind it is looked at, even if someone who may
+    write in your folder plants it during the look.
+  - This look has no timeout. Do not register a folder of your own on a network mount, or one in which others may
+    mount a file system: if that hangs, the pass hangs with it.
+- **You choose the roots.** Pick roots inside the home of the user the watch names, where only that user or root can
+  rename the folders above. The program checks that a root is a directory and not a symbolic link, but it does not
+  judge whether the root is a good choice, and it does not check the folders above it.
+- **From the root down,** every folder must be reported as a real directory in the same call (or the same look), or the
+  watch does not fire.
+- **The race that remains, for a lane user's watch:** `stat` looks at the paths one after another. A lane user who
+  swaps a folder for a link between two of those looks can make a marker outside the root count. What that can reveal
+  is whether a file with a registered marker name exists there, and its mtime, and only where that lane user may look.
 
 ## Why polling and not inotify
 

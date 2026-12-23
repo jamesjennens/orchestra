@@ -9,10 +9,12 @@ markers::
     sudo -n -u USER -- /usr/bin/stat --printf='%f %Y %n\\n' -- ROOT DIRS... MARKERS...
 
 ``stat`` without ``-L`` only lstats: it follows no link in the final component, opens no file, runs nothing and
-writes nothing. A watch that fired, went stale (by this program's own clock) or found the wrong kind of file is
-pruned in the same pass. Hard caps refuse a new watch with a sentence; nothing is ever dropped silently. Each pass
-writes one line, plus one per fired or pruned watch, to stdout and to a bounded log beside the config: never to
-syslog or journald.
+writes nothing. For its OWN user it starts no program: it walks down from the root itself, one descriptor at a time and
+through no link, and only from a root shown to be that user's.
+
+A watch that fired, went stale (by this program's own clock) or found the wrong kind of file is pruned in the same
+pass. Hard caps refuse a new watch with a sentence; nothing is ever dropped silently. Each pass writes one line, plus
+one per fired or pruned watch, to stdout and to a bounded log beside the config: never to syslog or journald.
 
 No shell is built: every call is an argument list with ``shell=False``, the two programs are fixed here (the config
 cannot name one), and every path matches a closed pattern under the roots the config names for that user. A call's
@@ -239,8 +241,8 @@ def load_config(path):
 # ---------------------------------------------------------------------------------------------------- calls
 
 class Call:
-    def __init__(self, user, argv, roots, privileged):
-        self.user, self.argv, self.roots, self.privileged = user, argv, roots, privileged
+    def __init__(self, user, argv, roots):
+        self.user, self.argv, self.roots = user, argv, roots
 
 
 class Runner:
@@ -300,6 +302,43 @@ class Runner:
                 chunks.append(chunk)
 
 
+# ------------------------------------------------------------------------------------- the own user's lookup
+
+#: What open_folder() meets where a real folder should be: a link (which error it is depends on the system), or a file.
+NOT_A_FOLDER = {errno.ENOTDIR, errno.ELOOP}
+#: Ordinary: it is not there (yet), or this user may not look. It gets no record, as stat gives none.
+NO_RECORD = {errno.ENOENT, errno.EACCES}
+
+
+def open_folder(name, within=None):
+    """A descriptor of a real directory; ``name`` is one component below the descriptor ``within``, if that is given.
+
+    A link is an error (NOT_A_FOLDER) and is not followed.
+    """
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=within)
+
+
+def open_own_root(root):
+    """``(descriptor, None)`` of a root SHOWN to be a real directory of this program's user, or ``(None, reason)``."""
+    try:
+        fd = open_folder(root)
+    except OSError as error:
+        return None, 'refused-not-directory' if error.errno in NOT_A_FOLDER else 'refused-root-not-own'
+    try:
+        own = os.fstat(fd).st_uid == os.getuid()
+    except OSError:
+        own = False
+    if own:
+        return fd, None
+    os.close(fd)
+    return None, 'refused-root-not-own'
+
+
+def in_domain(mode, mtime):
+    """Whether both fields hold what a file can have; if not, the record is no evidence."""
+    return 0 <= mtime <= MTIME_MAX and mode <= MODE_MAX and stat.S_IFMT(mode) in FILE_TYPES
+
+
 def _own_user():
     try:
         import pwd  # lazily: not a module-level import
@@ -314,7 +353,13 @@ class Watcher:
         # Resolved ONCE, as the kernel would (a link before a '..' counts): the config and every file beside it are
         # opened under this one checked folder, never under the path as it was given.
         folder, name = os.path.split(config_path)
-        self.home = os.path.realpath(folder or os.curdir)
+        try:
+            os.stat(folder or os.curdir)  # realpath alone would take 'missing/..' or 'file/..', which lead nowhere
+            self.home = os.path.realpath(folder or os.curdir, strict=True)
+        except FileNotFoundError:
+            raise
+        except OSError:
+            raise Refused('the config folder cannot be checked')
         check_home(self.home)
         self.config = load_config(self.path(name))
         self.clock, self.monotonic = clock, monotonic
@@ -343,17 +388,6 @@ class Watcher:
                     return root
         raise Refused('the folder must be 1 to %d plain folders below a root configured for %s'
                       % (MAX_SEGMENTS, user))
-
-    def own_root(self, root):
-        """True if the program's own user owns ``root``, False if another does, None if that cannot be seen.
-
-        For its own user the program looks without sudo, so its own rights bound the look and not the lane's. That is
-        right only in a tree of its own.
-        """
-        try:
-            return os.lstat(root).st_uid == os.getuid()
-        except OSError:
-            return None
 
     def check_watch(self, watch):
         """Raise Refused if a watch (from add, or from the state file) is outside the closed model."""
@@ -464,9 +498,12 @@ class Watcher:
                  'registered_at': self.clock(), 'ttl': ttl_hours * 3600}
         self.check_watch(watch)
         root = self.root_of(user, folder)
-        if user == self.own_user and not self.own_root(root):
-            raise Refused('the root %s does not belong to %s, the user this program runs as; register the lane user '
-                          'who owns it instead' % (root, user))
+        if user == self.own_user:
+            fd, reason = open_own_root(root)
+            if reason:
+                raise Refused('the root %s is not shown to be a real folder that belongs to %s, the user this program '
+                              'runs as; register the lane user who owns it instead' % (root, user))
+            os.close(fd)
         with self.state_lock():
             watches = self.load_state()
             limits = self.config['limits']
@@ -500,10 +537,14 @@ class Watcher:
         return found
 
     def plan_calls(self, watches):
-        """ONE call per lane user that has watches: the user's roots (sentinels), the directories, the markers."""
+        """ONE call per lane user that has watches: the user's roots (sentinels), the directories, the markers.
+
+        The program's own user gets none: look() is its lookup.
+        """
         by_user = {}
         for watch in watches:
-            by_user.setdefault(watch['user'], []).append(watch)
+            if watch['user'] != self.own_user:
+                by_user.setdefault(watch['user'], []).append(watch)
         calls = []
         for user in sorted(by_user):
             roots, paths = [], []
@@ -514,9 +555,7 @@ class Watcher:
                 paths.extend(self.chain(root, watch['dir'])[1:])
                 paths.extend(watch['dir'] + '/' + name for name in [watch['done']] + watch['blocked'])
             ordered = list(dict.fromkeys(roots + paths))
-            privileged = user != self.own_user
-            prefix = [SUDO, '-n', '-u', user, '--'] if privileged else []
-            calls.append(Call(user, prefix + [STAT, PRINTF, '--'] + ordered, roots, privileged))
+            calls.append(Call(user, [SUDO, '-n', '-u', user, '--', STAT, PRINTF, '--'] + ordered, roots))
         return calls
 
     def call(self, call):
@@ -544,13 +583,51 @@ class Watcher:
             if not match or path not in asked or path in seen:
                 return None
             mode, mtime = int(match.group(1), 16), int(match.group(2))
-            if mtime > MTIME_MAX or mode > MODE_MAX or stat.S_IFMT(mode) not in FILE_TYPES:
+            if not in_domain(mode, mtime):
                 return None
             seen[path] = (mode, mtime)
         # A refused sudo exits 1 like a missing path does: only the roots' own records prove the call ran.
         if not all(root in seen for root in call.roots) or (code == 0 and len(seen) != len(asked)):
             return None
         return seen
+
+    def look(self, watch):
+        """The own user's lookup for one watch, in this process: ``(reason, seen)``.
+
+        ``reason`` refuses the watch: its root is not shown to be ours, and nothing below it was looked at. ``seen`` is
+        as from call(), for this watch alone. Every step starts at the descriptor of the folder before it, so no link,
+        planted before or meanwhile, can lead the look out of the root.
+        """
+        root = self.root_of(watch['user'], watch['dir'])
+        fd, reason = open_own_root(root)
+        if reason:
+            return reason, None
+        held, seen = [fd], {}
+
+        def record(path, info):
+            seen[path] = (info.st_mode, info.st_mtime_ns // 10 ** 9)
+        try:
+            record(root, os.fstat(fd))
+            for folder in self.chain(root, watch['dir'])[1:]:
+                try:
+                    held.append(open_folder(os.path.basename(folder), held[-1]))
+                except OSError as error:
+                    if error.errno in NOT_A_FOLDER:
+                        return 'refused-not-directory', None
+                    return None, seen if error.errno in NO_RECORD else None
+                record(folder, os.fstat(held[-1]))
+            for name in [watch['done']] + watch['blocked']:
+                try:
+                    record(watch['dir'] + '/' + name, os.stat(name, dir_fd=held[-1], follow_symlinks=False))
+                except OSError as error:
+                    if error.errno not in NO_RECORD:
+                        return None, None
+        except OSError:
+            return None, None
+        finally:
+            for fd in held:
+                os.close(fd)
+        return None, seen if all(in_domain(*fields) for fields in seen.values()) else None
 
     def judge(self, watch, seen, now):
         """``('fired', [(kind, path, mtime)])``, ``('refused', reason)``, ``('stale', None)`` or ``(None, None)``."""
@@ -586,33 +663,33 @@ class Watcher:
         except Refused as error:
             self.say('%s donewatch pass ABORTED state: %s' % (when, error))
             return None
-        # A stored watch of the own user whose root now belongs to another account: refused, and never looked at.
-        foreign = {w['id'] for w in watches if w['user'] == self.own_user
-                   and self.own_root(self.root_of(w['user'], w['dir'])) is False}
-        calls = self.plan_calls([w for w in watches if w['id'] not in foreign])
-        users = len({w['user'] for w in watches})
-        counts = {'watches': len(watches), 'users': users, 'calls': 0, 'launched': 0, 'sudo': 0, 'fired': 0,
+        users = {w['user'] for w in watches}
+        lanes = users - {self.own_user}  # the users a call may be made for
+        counts = {'watches': len(watches), 'users': len(users), 'calls': 0, 'launched': 0, 'sudo': 0, 'fired': 0,
                   'stale': 0, 'refused': 0, 'errors': 0}
         results = {}
-        for call in calls:
-            if counts['calls'] >= users or call.user in results:
+        for call in self.plan_calls(watches):
+            if call.user not in lanes or call.user in results:  # so there are never more calls than lanes
                 self.say('%s donewatch pass ABORTED calls-guard calls=%d users=%d user=%s'
-                         % (when, counts['calls'] + 1, users, call.user))
+                         % (when, counts['calls'] + 1, len(lanes), call.user))
                 return None
             counts['calls'] += 1
             try:
                 seen = self.call(call)
                 counts['launched'] += 1
-                counts['sudo'] += 1 if call.privileged else 0
+                counts['sudo'] += 1
             except NotLaunched:
                 seen = None
             if seen is None:
                 counts['errors'] += 1
             results[call.user] = seen
+        own = {w['id']: self.look(w) for w in watches if w['user'] == self.own_user}
+        if any(reason is None and seen is None for reason, seen in own.values()):
+            counts['errors'] += 1  # one for the user, as for a lane user's call
         pruned, lines = set(), []
         for watch in watches:
-            verdict, detail = ('refused', 'refused-root-not-own') if watch['id'] in foreign else \
-                self.judge(watch, results.get(watch['user']), now)
+            reason, seen = own.get(watch['id']) or (None, results.get(watch['user']))
+            verdict, detail = ('refused', reason) if reason else self.judge(watch, seen, now)
             if verdict == 'fired':
                 for kind, path, mtime in detail:
                     lines.append('%s donewatch FIRED %s %s %s %s mtime=%d' % (when, kind, watch['user'], path,
