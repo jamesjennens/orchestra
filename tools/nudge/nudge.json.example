@@ -1,5 +1,5 @@
 {
-  "comment": "target is =SESSION: (SESSION is 1 to 64 ASCII letters, digits, _ or -) or a %N pane id; anything else is refused at start. When no such session or pane exists at the start of a request, nothing is typed or restarted and the answer is failed no-session (for a lane with no start_command, a restart is failed start-failed instead). A pane that goes away later in the request is also failed no-session and nothing is typed, but a restart may already have been carried out in it. start_command is a list of one or more strings, or is left out.",
+  "comment": "target is =SESSION: (SESSION is 1 to 64 ASCII letters, digits, _ or -) or a %N pane id; anything else is refused at start. When a request goes on to terminal work and no such session or pane exists, nothing is typed or restarted and the answer is failed no-session (an unsupported or coalesced request, and a restart for a lane with no start_command, which is failed start-failed, are answered before the lookup). A pane that goes away later in the request, or whose tmux server was replaced, is also failed no-session and nothing is typed, but a restart may already have been carried out in it. start_command is a list of one or more strings, or is left out.",
   "server": "https://REPLACE.example.invalid",
   "token": "REPLACE_WITH_THE_NUDGES_CREDENTIAL",
   "lanes": {
