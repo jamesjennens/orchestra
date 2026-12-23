@@ -23037,7 +23037,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                             project_error = 'unexpected_shape'
                 reconcile_view = None
                 reconcile_error = False
-                if project_error is None and not project_truncated and not project_unreadable:
+                if project_error is None:
                     try:
                         reconcile_view = self._canonical_owed_for_reconciliation(pid, actor, now, principal)
                     except (HttpError, ValueError, OSError, TypeError, KeyError):
