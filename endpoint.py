@@ -1687,7 +1687,8 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     areas,cited,pins,read_rows,journals=[],{},[],{},{name:path}
     # r5 (rc-6505A-r4, r5-02): each area's first decision holds for the whole request, the refusal included: the
     # snapshot read_area gave (None for a refused area or one whose registry cannot be read), so the interface
-    # inventory never reads an area's registry again or admits an area the page loop hid.
+    # inventory never reads an area's registry again or admits an area the page loop hid. r6 (r6-01): in the glance
+    # view only the decision (True or None), never the snapshot; r6 (r6-03): a scope refusal is recorded as None.
     decided_areas={}
     expected=None
     if view=='glance':
@@ -1714,7 +1715,10 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             member=outside_member(area,area_path)
         elif area_path is not None:
             snapshot,member=read_area(area,area_path)
-            decided_areas[area]=snapshot
+            # r6 (rc-6505A-r5, r6-01): the glance view keeps only the decision, never the area's rows or governance,
+            # so one area's rows are held at a time (PLAN-6505 sections 4.2 and 7.3); the full view's interface
+            # inventory reads the admitted areas' rows from their snapshots.
+            decided_areas[area]=snapshot if view!='glance' else (None if snapshot is None else True)
         if snapshot is not None:
             member=next((item for item in reference_records.links(snapshot[2],operators).get('items') or []
                          if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
@@ -1735,6 +1739,8 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,
                                                                 key_projects,operators,owners)
         except ValueError:
+            # r6 (r6-03): a snapshot the scope rule refuses is the area's decision, refused, for the whole request.
+            decided_areas[area]=None
             areas.append(program_view.area_row(area,link))
             continue
         import lanes
