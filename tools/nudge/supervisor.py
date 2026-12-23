@@ -100,7 +100,7 @@ TYPED, REFUSED = 'orchestra-typed', 'orchestra-refused'
 
 
 class TmuxTerminal(Terminal):
-    BLOCKED_FORMAT = '#{||:#{pane_in_mode},#{||:#{pane_dead},#{pane_input_off}}}'
+    BLOCKED_FORMAT = '#{||:#{pane_in_mode},#{||:#{pane_dead},#{||:#{pane_input_off},#{pane_synchronized}}}}'
 
     def __init__(self, target, tmux='tmux'):
         if not exact_target(target):
@@ -157,12 +157,13 @@ class TmuxTerminal(Terminal):
 
     def blocked(self):
         # In copy or view mode send-keys goes to the mode, not the program; with the pane's input off tmux drops the
-        # keys and still answers rc 0. Anything unclear counts as blocked.
+        # keys and still answers rc 0; with synchronize-panes on, the keys also go to every other pane of the
+        # window (R755-12). Anything unclear counts as blocked.
         pane = self._pane()
         if pane is None:
             return True
-        code, out = self._run('display-message', '-p', '-t', pane, '#{pane_in_mode} #{pane_dead} #{pane_input_off}')
-        return code != 0 or out.split() != ['0', '0', '0']
+        code, out = self._run('display-message', '-p', '-t', pane, '#{pane_in_mode} #{pane_dead} #{pane_input_off} #{pane_synchronized}')
+        return code != 0 or out.split() != ['0', '0', '0', '0']
 
     @staticmethod
     def _quoted(text):

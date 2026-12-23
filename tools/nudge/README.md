@@ -13,7 +13,8 @@ requests (`GET /v1/me/nudges`), and for each request for a lane in its config it
 
 1. `resume`: types the kit's fixed text and Enter, **only if** the terminal's foreground process is the
    lane's configured `harness` and the last non-empty screen line matches its `prompt` **in full** (an empty pattern is refused at start), and
-   the pane is not blocked: not in tmux copy or scroll mode, not dead, and its input not turned off (`select-pane -d`).
+   the pane is not blocked: not in tmux copy or scroll mode, not dead, its input not turned off (`select-pane -d`), and its window
+   without `synchronize-panes` (with it on, the keys would also go to every other pane of the window).
    The pane is found once per request: the pane that is checked is the pane that is typed to, also when another pane
    becomes the active one in between. The last blocked check and the typing are one tmux `if-shell -F` command that
    prints which branch ran; if the pane turned blocked after the earlier look, nothing is typed. Otherwise it types
@@ -23,7 +24,8 @@ requests (`GET /v1/me/nudges`), and for each request for a lane in its config it
    at its prompt, then types the fixed `restart` text (`restarted`), all in the one pane found at the beginning.
    - `failed start-failed`: the lane has no `start_command`; or tmux refused the respawn and the pane is still there
      (nothing was started, nothing is waited for); or the harness was not at its prompt within the minute. A pane whose
-     input is off stays off through a restart, so it is restarted and then ends here.
+     input is off, or whose window has `synchronize-panes` on, stays so through a restart, so it is restarted and then
+     ends here.
    - `failed no-session`: there was no pane, or it went away before the respawn, and nothing was started; or it went away
      after the respawn, for example because the command exited at once.
    - `failed not-at-prompt`: the harness reached its prompt, and left it or was blocked before the typing.
