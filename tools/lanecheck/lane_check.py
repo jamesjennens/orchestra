@@ -44,7 +44,8 @@ NAME_LENGTH = 64
 LINE = re.compile(rb'([0-9]{1,20}) ([0-9]{1,10}) ([01]) (.+)', re.DOTALL)
 NO_SERVER = re.compile(rb'(?:no server running on [^\n]+|error connecting to [^\n]+ \(No such file or directory\))\n?')
 #: ``timeout -s KILL`` ends itself with the same signal: a shell or sudo says 137, a direct parent sees -9.
-KILLED = (137, -9)
+#: One that outlives its command says 124, "timed out". tmux itself ends with 0 or 1.
+KILLED = (137, -9, 124)
 
 INTERPRETER = re.compile(r'(node|bun|python)(?:[0-9]+(?:\.[0-9]+)*)?')
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*', re.DOTALL)
