@@ -125,3 +125,74 @@ class OwedScopeConsistency(OwedFixtureMixin, TeamHarness):
         self.assertIn('all', scopes)
         self.assertTrue(identities, 'fixture must create an overdue crossing')
         self.assertEqual(1, len(set(identities)), identities)
+
+
+class BindingGuardTests(unittest.TestCase):
+    @unittest.skipUnless(__import__('fixture_posix_665').POSIX_INBOX, 'requires POSIX inbox')
+    def test_oversize_binding_is_refused(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from overdue_inbox import Inbox
+        with tempfile.TemporaryDirectory() as temp:
+            binding = Path(temp) / 'inbox-binding.json'
+            binding.write_text('{"actor":"a"}' + ' ' * 1024)
+            os.chmod(binding, 0o600)
+            with self.assertRaises(ValueError):
+                Inbox._bind_user('a', temp)
+
+    @unittest.skipUnless(__import__('fixture_posix_665').POSIX_INBOX, 'requires POSIX inbox')
+    def test_existing_binding_symlink_is_refused(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from overdue_inbox import Inbox
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / 'target'
+            target.write_text('{"actor":"a"}')
+            os.chmod(target, 0o600)
+            (Path(temp) / 'inbox-binding.json').symlink_to(target)
+            with self.assertRaises(OSError):
+                Inbox._bind_user('a', temp)
+
+
+from test_owed_r2_664 import EndpointBackendMeOwedTests, append_wait, make_open_task
+
+
+class EndpointScopeConsistency(EndpointBackendMeOwedTests):
+    def test_display_reads_do_not_restart_a_carrier_crossing(self):
+        import os
+        from datetime import timedelta
+        self.service.inbox_wakes_enabled = True
+        now = datetime.fromtimestamp(self.clock[0], tz=timezone.utc)
+        row = make_open_task('alpha-r4', self.ids['olive'], now - timedelta(hours=2))
+        append_wait(row, self.ids['olive'], self.ids['carl'], now - timedelta(hours=1))
+        self.ep_rows['alpha'] = [row]
+        made = self.request('POST', '/v1/agents', {'name': 'CarrierR4Endpoint',
+                            'working_directory': '/tmp/carrier-r4', 'projects': ['alpha'], 'scopes': ['nudges']},
+                            token=self.carl)
+        self.assertEqual(201, made.status, made.data)
+        carrier, secret = made.data['agent']['id'], made.data['credential']['secret']
+        base = '/v1/projects/alpha/wake-requests'
+        enrolled = self.request('PUT', base + '/enrollment',
+                                {'recipient': self.ids['carl'], 'carrier': carrier, 'kind': 'inbox',
+                                 'unix_uid': os.getuid()}, token=self.carl)
+        self.assertEqual(200, enrolled.status, enrolled.data)
+        original = self.backend.waiting_read
+        def scoped(project, principal, args, actor, scope):
+            result = original(project, principal, args, actor, scope)
+            if scope == 'own':
+                result = dict(result, items=[], total=0, stale=[], stale_count=0,
+                              next_offset=None, stale_next_offset=None)
+            return result
+        seen = []
+        with mock.patch.object(self.backend, 'waiting_read', side_effect=scoped):
+            for _ in range(3):
+                feed = self.request('GET', base, token=secret)
+                self.assertEqual(200, feed.status, feed.data)
+                offers = [x for x in feed.data['items'] if x.get('reason') == 'owed-threshold']
+                seen.extend(x['id'] for x in offers)
+                display = self.owed(self.carl)
+                self.assertEqual(200, display.status, display.data)
+        self.assertTrue(seen)
+        self.assertEqual(1, len(set(seen)), seen)
