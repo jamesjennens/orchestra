@@ -66,7 +66,7 @@ class Process:
 
     @property
     def zombie(self):
-        return self.state in 'ZX'
+        return self.state in ('Z', 'X')
 
 
 class Processes:
