@@ -1,6 +1,4 @@
 {
-  "sudo": "/usr/bin/sudo",
-  "stat": "/usr/bin/stat",
   "users": {
     "replace_lane_user": ["/home/replace_lane_user/work"]
   },

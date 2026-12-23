@@ -14,8 +14,10 @@ pruned in the same pass. Hard caps refuse a new watch with a sentence; nothing i
 writes one line, plus one per fired or pruned watch, to stdout and to a bounded log beside the config: never to
 syslog or journald.
 
-No shell is built: every call is an argument list with ``shell=False``, and every path matches a closed pattern
-under the roots the config names for that user. Nothing here imports a POSIX-only module at module level.
+No shell is built: every call is an argument list with ``shell=False``, the two programs are fixed here (the config
+cannot name one), and every path matches a closed pattern under the roots the config names for that user. A call's
+output is bounded while it is read, and it counts only when it is whole. Nothing here imports a POSIX-only module at
+module level.
 """
 import argparse
 import contextlib
@@ -24,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import selectors
 import stat
 import subprocess
 import sys
@@ -32,6 +35,7 @@ import time
 #: The interval between passes has a floor, as the nudge supervisor's POLL_FLOOR does; each pass costs calls.
 INTERVAL_FLOOR = 60
 DEFAULT_INTERVAL = 300
+INTERVAL_MAX = 86400
 #: What the config may lower; it may never raise one above its ceiling.
 DEFAULTS = {'watches': 100, 'markers': 400, 'users': 8, 'arg_bytes': 32768}
 CEILINGS = {'watches': 250, 'markers': 1000, 'users': 16, 'arg_bytes': 32768}
@@ -39,13 +43,19 @@ MAX_SIBLINGS = 3
 TTL_DEFAULT_HOURS, TTL_MIN_HOURS, TTL_MAX_HOURS = 24, 1, 168
 LOG_MAX_BYTES = 256 * 1024
 CALL_TIMEOUT = 15
+KILL_WAIT = 1
 OUTPUT_LIMIT = 256 * 1024
+STATE_SCHEMA = 1
+#: A registration time is from 2020-01-01T00:00:00Z to a day ahead of the clock.
+REGISTERED_MIN, REGISTERED_AHEAD = 1577836800, 86400
 ROOT_MAX_BYTES = 256
 MAX_SEGMENTS = 3
+#: The only programs this program ever runs. The config cannot name one.
+SUDO, STAT = '/usr/bin/sudo', '/usr/bin/stat'
 PRINTF = '--printf=%f %Y %n\\n'
 ENV = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}
 
-CONFIG_FIELDS = {'sudo', 'stat', 'users', 'limits'}
+CONFIG_FIELDS = {'users', 'limits'}
 STATE_NAME, LOG_NAME, LOCK_NAME, RUN_LOCK_NAME = ('donewatch.state.json', 'donewatch.log', 'donewatch.lock',
                                                  'donewatch.run.lock')
 
@@ -54,6 +64,7 @@ SEGMENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 DONE = re.compile(r'DONE-[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 SIBLING = re.compile(r'(?:BLOCKED|QUESTION|QUESTIONS)-[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 WATCH_ID = re.compile(r'w-[0-9a-f]{12}', re.ASCII)
+RECORD = re.compile(rb'([0-9a-f]{1,8}) (-?[0-9]{1,20}) (/.*)')
 
 
 class Refused(Exception):
@@ -66,10 +77,16 @@ def effective_interval(seconds):
 
 def closed_path(path):
     """True for an absolute path whose every component is a closed segment: no shell, glob, space or ``..``."""
-    if not isinstance(path, str) or not path.startswith('/') or len(path.encode('utf-8')) > ROOT_MAX_BYTES * 2:
+    if not isinstance(path, str) or not path.startswith('/') or len(path) > ROOT_MAX_BYTES * 2:
         return False
     parts = path[1:].split('/')
-    return all(SEGMENT.fullmatch(part) for part in parts)
+    return all(SEGMENT.fullmatch(part) for part in parts)  # so it is ASCII, and its length is its bytes
+
+
+def shown(text, limit=40):
+    """Text this program did not write, safe for one line: printable ASCII only, cut short."""
+    safe = ''.join(c if ' ' <= c <= '~' else '?' for c in text[:limit])
+    return safe + ('...' if len(text) > limit else '')
 
 
 def stamp(now):
@@ -105,16 +122,43 @@ def open_private(path, flags=os.O_RDONLY, what='the config file', create=False):
         raise
 
 
+def check_home(folder):
+    """The folder of the config also holds the locks, the state and the log: only its owner may change its names."""
+    if os.name != 'posix':
+        raise Refused('the permissions of the config folder cannot be checked on this system')
+    try:
+        info = os.stat(folder)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise Refused('the config folder cannot be checked')
+    if info.st_uid != os.getuid():
+        raise Refused('the config folder belongs to another user')
+    if info.st_mode & 0o022:
+        raise Refused('the config folder is writable by its group or others; run chmod 700 on it')
+
+
 def read_json(path, what):
     fd = open_private(path, what=what)
     with os.fdopen(fd, 'rb') as handle:
         raw = handle.read(4 * 1024 * 1024 + 1)
     if len(raw) > 4 * 1024 * 1024:
         raise Refused('%s is too large' % what)
+
+    def members(pairs):
+        found = dict(pairs)
+        if len(found) != len(pairs):  # the default decoder would keep the last one and lose the others
+            raise Refused('%s gives one member twice' % what)
+        return found
+
+    def constant(_):
+        raise Refused('%s holds NaN or Infinity, which are not JSON' % what)
     try:
-        return json.loads(raw.decode('utf-8'))
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=members, parse_constant=constant)
     except ValueError:
         raise Refused('%s is not valid JSON' % what)
+    except RecursionError:
+        raise Refused('%s is nested too deeply' % what)
 
 
 def _fcntl():
@@ -146,10 +190,7 @@ def load_config(path):
         raise Refused('the config must be a JSON object')
     unknown = sorted(set(document) - CONFIG_FIELDS)
     if unknown:
-        raise Refused('the config has an unknown field: %s' % ', '.join(unknown[:3]))
-    for key in ('sudo', 'stat'):
-        if not closed_path(document.get(key)):
-            raise Refused('the config needs %s as an absolute path' % key)
+        raise Refused('the config has an unknown field: %s' % ', '.join(shown(key) for key in unknown[:3]))
     limits = dict(DEFAULTS)
     given = document.get('limits', {})
     if not isinstance(given, dict):
@@ -171,10 +212,10 @@ def load_config(path):
         if not isinstance(roots, list) or not roots:
             raise Refused('lane user %s needs a list of roots' % user)
         for root in roots:
-            if not closed_path(root) or len(root.encode('utf-8')) > ROOT_MAX_BYTES:
+            if not closed_path(root) or len(root) > ROOT_MAX_BYTES:
                 raise Refused('a root of lane user %s is not an absolute plain path of at most %d bytes'
                               % (user, ROOT_MAX_BYTES))
-    return {'sudo': document['sudo'], 'stat': document['stat'], 'users': users, 'limits': limits}
+    return {'users': users, 'limits': limits}
 
 
 # ---------------------------------------------------------------------------------------------------- calls
@@ -182,6 +223,59 @@ def load_config(path):
 class Call:
     def __init__(self, user, argv, roots, privileged):
         self.user, self.argv, self.roots, self.privileged = user, argv, roots, privileged
+
+
+class Runner:
+    """Runs one call: ``(exit code, stdout)``, or None when it ran out of time or printed more than OUTPUT_LIMIT.
+
+    stdout is bounded WHILE it is read; stderr is never collected. sudo runs as root, so the kill may be refused: then
+    the wait ends anyway, the output is discarded, and the same user gets no new call until the old one has gone.
+    """
+
+    def __init__(self):
+        self.left = {}
+
+    def __call__(self, argv, timeout):
+        key = tuple(argv[:argv.index('--')])
+        if key in self.left and self.left[key].poll() is None:
+            return None
+        self.left.pop(key, None)
+        deadline = time.monotonic() + timeout
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, env=dict(ENV))
+        try:
+            output = self.collect(process.stdout, deadline)
+            if output is None:
+                return None
+            return process.wait(max(0, deadline - time.monotonic())), output
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            if process.returncode is None:
+                with contextlib.suppress(OSError):
+                    process.kill()
+            process.stdout.close()
+            try:
+                process.wait(KILL_WAIT)
+            except subprocess.TimeoutExpired:
+                self.left[key] = process
+
+    @staticmethod
+    def collect(stream, deadline):
+        chunks, size = [], 0
+        with selectors.DefaultSelector() as selector:
+            selector.register(stream, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    return None
+                chunk = os.read(stream.fileno(), 65536)
+                if not chunk:
+                    return b''.join(chunks)
+                size += len(chunk)
+                if size > OUTPUT_LIMIT:
+                    return None
+                chunks.append(chunk)
 
 
 def _own_user():
@@ -194,13 +288,15 @@ def _own_user():
 
 class Watcher:
     def __init__(self, config_path, clock=time.time, monotonic=time.monotonic, out=None, own_user=None,
-                 call_timeout=CALL_TIMEOUT):
-        self.config = load_config(config_path)
+                 call_timeout=CALL_TIMEOUT, runner=None):
         self.home = os.path.dirname(os.path.abspath(config_path))
+        check_home(self.home)
+        self.config = load_config(config_path)
         self.clock, self.monotonic = clock, monotonic
         self.out = out or (lambda line: print(line, flush=True))
         self.own_user = own_user if own_user is not None else _own_user()
         self.call_timeout = call_timeout
+        self.runner = runner or Runner()  # only the tests give one; the CLI never does
 
     def path(self, name):
         return os.path.join(self.home, name)
@@ -209,8 +305,10 @@ class Watcher:
 
     def root_of(self, user, folder):
         """The configured root ``folder`` lies 1 to 3 plain segments below, or a refusal."""
+        if not isinstance(user, str) or not USER.fullmatch(user):
+            raise Refused('that is not a configured lane user')
         if user not in self.config['users']:
-            raise Refused('%s is not a configured lane user' % (user if USER.fullmatch(user or '') else 'that'))
+            raise Refused('%s is not a configured lane user' % user)
         if not closed_path(folder):
             raise Refused('the folder is not an absolute plain path (letters, digits, . _ - only; no ..)')
         for root in self.config['users'][user]:
@@ -238,8 +336,11 @@ class Watcher:
         if not isinstance(ttl, int) or isinstance(ttl, bool) or \
                 not TTL_MIN_HOURS * 3600 <= ttl <= TTL_MAX_HOURS * 3600:
             raise Refused('the TTL must be %d to %d hours' % (TTL_MIN_HOURS, TTL_MAX_HOURS))
-        if not isinstance(watch['registered_at'], (int, float)) or isinstance(watch['registered_at'], bool):
+        at = watch['registered_at']
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
             raise Refused('the registration time is not a number')
+        if not REGISTERED_MIN <= at <= self.clock() + REGISTERED_AHEAD:  # NaN fails both comparisons
+            raise Refused("the registration time is before 2020 or more than a day ahead of this host's clock")
 
     def check_caps(self, watches):
         limits = self.config['limits']
@@ -255,13 +356,20 @@ class Watcher:
 
     # -------------------------------------------------------------------------------------------------- state
 
-    def load_state(self):
-        """The watches, each checked against the closed model and the caps; an absent state is no watches."""
+    def load_state(self, caps=True):
+        """The watches, each checked against the closed model and the caps; an absent state is no watches.
+
+        ``list`` and ``remove`` pass ``caps=False``, so a state over a lowered cap can be pruned by hand.
+        """
         try:
             document = read_json(self.path(STATE_NAME), 'the state file')
         except FileNotFoundError:
             return []
-        if not isinstance(document, dict) or not isinstance(document.get('watches'), list):
+        if not isinstance(document, dict):
+            raise Refused('the state file is not a donewatch state')
+        if type(document.get('schema')) is not int or document['schema'] != STATE_SCHEMA:
+            raise Refused('the state file has no schema this program knows (it knows %d)' % STATE_SCHEMA)
+        if set(document) != {'schema', 'watches'} or not isinstance(document['watches'], list):
             raise Refused('the state file is not a donewatch state')
         watches = []
         for number, watch in enumerate(document['watches'], 1):
@@ -277,10 +385,11 @@ class Watcher:
             watches.append(watch)
         if len({w['id'] for w in watches}) != len(watches):
             raise Refused('the state file holds one watch id twice')
-        try:
-            self.check_caps(watches)
-        except Refused as error:
-            raise Refused('the state file is over a cap: %s' % error)
+        if caps:
+            try:
+                self.check_caps(watches)
+            except Refused as error:
+                raise Refused('the state file is over a cap: %s' % error)
         return watches
 
     def save_state(self, watches):
@@ -288,7 +397,7 @@ class Watcher:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump({'schema': 1, 'watches': watches}, handle, indent=1, sort_keys=True)
+                json.dump({'schema': STATE_SCHEMA, 'watches': watches}, handle, indent=1, sort_keys=True)
                 handle.write('\n')
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -304,9 +413,9 @@ class Watcher:
     def run_lock(self):
         return file_lock(self.path(RUN_LOCK_NAME), blocking=False, busy='a donewatch run is already running')
 
-    def watches(self):
+    def watches(self, caps=True):
         with self.state_lock():
-            return self.load_state()
+            return self.load_state(caps)
 
     def add(self, user, folder, done, blocked=(), ttl_hours=TTL_DEFAULT_HOURS):
         if isinstance(ttl_hours, bool) or not isinstance(ttl_hours, int) or \
@@ -333,7 +442,7 @@ class Watcher:
 
     def remove(self, watch_id):
         with self.state_lock():
-            watches = self.load_state()
+            watches = self.load_state(caps=False)
             kept = [w for w in watches if w['id'] != watch_id]
             if len(kept) == len(watches):
                 raise Refused('no watch has that id')
@@ -366,31 +475,36 @@ class Watcher:
                 paths.extend(watch['dir'] + '/' + name for name in [watch['done']] + watch['blocked'])
             ordered = list(dict.fromkeys(roots + paths))
             privileged = user != self.own_user
-            prefix = [self.config['sudo'], '-n', '-u', user, '--'] if privileged else []
-            calls.append(Call(user, prefix + [self.config['stat'], PRINTF, '--'] + ordered, roots, privileged))
+            prefix = [SUDO, '-n', '-u', user, '--'] if privileged else []
+            calls.append(Call(user, prefix + [STAT, PRINTF, '--'] + ordered, roots, privileged))
         return calls
 
     def call(self, call):
-        """``{path: (mode, mtime)}`` from one call, or None when the call is not evidence."""
+        """``{path: (mode, mtime)}`` from one call, or None when the call is not evidence.
+
+        The answer counts only when it is whole: complete lines, each one a record of a path that was asked for, no
+        path twice, every root there, and every path there when the exit code is 0. Exit 1 is ordinary: a marker that
+        does not exist yet has no record. What a missing DIRECTORY record means is judge()'s to say.
+        """
         asked = set(call.argv[call.argv.index(PRINTF) + 2:])
         try:
-            done = subprocess.run(call.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, env=dict(ENV), timeout=self.call_timeout)
+            answer = self.runner(call.argv, self.call_timeout)
         except (OSError, subprocess.SubprocessError):
             return None
-        if done.returncode not in (0, 1) or len(done.stdout) > OUTPUT_LIMIT:
+        if answer is None:
+            return None
+        code, output = answer
+        if code not in (0, 1) or not output.endswith(b'\n'):  # a cut last line could name a shorter sibling
             return None
         seen = {}
-        for line in done.stdout.decode('utf-8', 'replace').splitlines():
-            parts = line.split(' ', 2)
-            if len(parts) != 3 or parts[2] not in asked:
-                continue
-            try:
-                seen[parts[2]] = (int(parts[0], 16), int(parts[1]))
-            except ValueError:
-                continue
-        # A refused sudo exits 1 like a missing path does: only the roots' own lines prove the call ran.
-        if not all(root in seen and stat.S_ISDIR(seen[root][0]) for root in call.roots):
+        for line in output[:-1].split(b'\n'):
+            match = RECORD.fullmatch(line)
+            path = match and match.group(3).decode('utf-8', 'replace')
+            if not match or path not in asked or path in seen:
+                return None
+            seen[path] = (int(match.group(1), 16), int(match.group(2)))
+        # A refused sudo exits 1 like a missing path does: only the roots' own records prove the call ran.
+        if not all(root in seen for root in call.roots) or (code == 0 and len(seen) != len(asked)):
             return None
         return seen
 
@@ -398,13 +512,17 @@ class Watcher:
         """``('fired', [(kind, path, mtime)])``, ``('refused', reason)``, ``('stale', None)`` or ``(None, None)``."""
         if seen is not None:
             root = self.root_of(watch['user'], watch['dir'])
-            for directory in self.chain(root, watch['dir']):
-                if directory in seen and not stat.S_ISDIR(seen[directory][0]):
+            whole = True
+            for directory in self.chain(root, watch['dir']):  # root first
+                if directory not in seen:
+                    whole = False  # not there, or gone meanwhile: no evidence for this watch, whatever follows
+                    break
+                if not stat.S_ISDIR(seen[directory][0]):
                     return 'refused', 'refused-not-directory'
             fired = []
             for kind, name in [('done', watch['done'])] + [('blocked', n) for n in watch['blocked']]:
                 path = watch['dir'] + '/' + name
-                if path in seen:
+                if whole and path in seen:
                     if not stat.S_ISREG(seen[path][0]):
                         return 'refused', 'refused-not-regular'
                     fired.append((kind, path, seen[path][1]))
@@ -415,7 +533,7 @@ class Watcher:
         return None, None
 
     def run_pass(self):
-        """One pass; returns its counts. Lines first, then the pruned state is saved."""
+        """One pass; returns its counts, or None if it was aborted. Lines first, then the pruned state is saved."""
         started, now = self.monotonic(), self.clock()
         when = stamp(now)
         try:
@@ -457,16 +575,21 @@ class Watcher:
                 pruned.add(watch['id'])
         for line in lines:
             self.say(line)
+        aborted = False
         if pruned:
-            with self.state_lock():
-                current = self.load_state()
-                self.save_state([w for w in current if w['id'] not in pruned])
+            try:
+                with self.state_lock():
+                    current = self.load_state()
+                    self.save_state([w for w in current if w['id'] not in pruned])
+            except Refused as error:  # damaged since the pass began: it is left as it is, and nothing is pruned
+                self.say('%s donewatch pass ABORTED state: %s' % (when, error))
+                aborted = True
         counts['elapsed'] = self.monotonic() - started
         self.say('%s donewatch pass watches=%d users=%d calls=%d sudo=%d fired=%d stale=%d refused=%d errors=%d '
                  'elapsed=%.2fs' % (when, counts['watches'], counts['users'], counts['calls'], counts['sudo'],
                                     counts['fired'], counts['stale'], counts['refused'], counts['errors'],
                                     counts['elapsed']))
-        return counts
+        return None if aborted else counts
 
     # ----------------------------------------------------------------------------------------------- output
 
@@ -474,31 +597,44 @@ class Watcher:
         self.out(line)
         try:
             self.append_log(line + '\n')
-        except (Refused, OSError):
-            self.out('%s donewatch LOG-UNWRITABLE %s' % (stamp(self.clock()), self.path(LOG_NAME)))
+        except (Refused, OSError) as error:
+            self.out('%s donewatch LOG-UNWRITABLE %s: %s'
+                     % (stamp(self.clock()), shown(self.path(LOG_NAME), 512),
+                        error if isinstance(error, Refused) else 'it cannot be written'))
 
     def append_log(self, text):
+        """Append to the log; rotate it first if it would pass its bound. Both files are checked before that."""
         data = text.encode('utf-8')
         log = self.path(LOG_NAME)
         with self.state_lock():
+            fd = self.open_log()
             try:
-                size = os.lstat(log).st_size
-            except FileNotFoundError:
-                size = 0
-            if size and size + len(data) > LOG_MAX_BYTES:
-                os.replace(log, log + '.1')  # rename never follows a link; at most two files of the cap each
-            fd = open_private(log, os.O_WRONLY | os.O_APPEND, what='the log file', create=True)
-            try:
-                os.write(fd, data)
+                size = os.fstat(fd).st_size
+                if size > LOG_MAX_BYTES:
+                    raise Refused('the log file is larger than this program ever makes it; move it away')
+                if size and size + len(data) > LOG_MAX_BYTES:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.close(open_private(log + '.1', what='the old log file'))
+                    os.replace(log, log + '.1')  # at most two files of the cap each
+                    os.close(fd)
+                    fd = -1
+                    fd = self.open_log()
+                if os.write(fd, data) != len(data):
+                    raise Refused('the last line was written only in part')
             finally:
-                os.close(fd)
+                if fd >= 0:
+                    os.close(fd)
+
+    def open_log(self):
+        return open_private(self.path(LOG_NAME), os.O_WRONLY | os.O_APPEND, what='the log file', create=True)
 
 
 # ------------------------------------------------------------------------------------------------------- CLI
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Reference DONE watch (a program to copy and run as the PM).')
-    parser.add_argument('--config', required=True, help='a JSON file, mode 600: sudo, stat, users and limits')
+    parser.add_argument('--config', required=True,
+                        help='a JSON file, mode 600, in a folder only you can write: users and limits')
     sub = parser.add_subparsers(dest='command', required=True)
     add = sub.add_parser('add', help='watch one folder for a DONE marker and up to %d siblings' % MAX_SIBLINGS)
     add.add_argument('--user', required=True)
@@ -509,22 +645,25 @@ def main(argv=None):
     sub.add_parser('list', help='one line per watch')
     remove = sub.add_parser('remove')
     remove.add_argument('id')
-    run = sub.add_parser('run', help='one pass every --interval seconds (at least %d)' % INTERVAL_FLOOR)
+    run = sub.add_parser('run', help='one pass every --interval seconds (%d to %d)' % (INTERVAL_FLOOR, INTERVAL_MAX))
     run.add_argument('--once', action='store_true')
     run.add_argument('--interval', type=int, default=DEFAULT_INTERVAL)
     args = parser.parse_args(argv)
     try:
         watcher = Watcher(args.config)
         if args.command == 'run':
+            if args.interval > INTERVAL_MAX:
+                raise Refused('the interval must be at most %d seconds' % INTERVAL_MAX)
             with watcher.run_lock():
                 watcher.watches()  # a state outside the model or over a cap refuses to start
                 interval = effective_interval(args.interval)
                 while True:
-                    watcher.run_pass()
+                    counts = watcher.run_pass()
                     if args.once:
-                        return 0
+                        return 4 if counts is None else 0
                     time.sleep(interval)
-        watcher.watches()
+        caps = args.command == 'add'  # list and remove work on a state over a lowered cap
+        watcher.watches(caps)
     except Refused as error:
         print('donewatch: refused to start: %s' % error, file=sys.stderr)
         return 2
@@ -535,7 +674,7 @@ def main(argv=None):
         if args.command == 'add':
             print('added %s' % watcher.add(args.user, args.dir, args.done, args.blocked, args.ttl_hours))
         elif args.command == 'list':
-            for w in watcher.watches():
+            for w in watcher.watches(caps):
                 print('%s %s %s ttl=%dh %s %s' % (w['id'], w['user'], stamp(w['registered_at']), w['ttl'] // 3600,
                                                   w['dir'], ' '.join([w['done']] + w['blocked'])))
         else:
