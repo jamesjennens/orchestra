@@ -418,7 +418,7 @@ MUTANTS = {
         "        if decided_areas.get(other) is not None:\n",
         (IGT + 'test_r5_02_one_decision_per_area_the_interfaces_never_decide_again',)),
     'R5-02b-page-decision-not-recorded': (
-        EP, "            decided_areas[area]=snapshot\n",
+        EP, "            decided_areas[area]=snapshot if view!='glance' else (None if snapshot is None else True)\n",
         "            pass\n",
         (IGT + 'test_r5_02_one_decision_per_area_the_interfaces_never_decide_again',)),
     'MM1-comment-authority-drops-owners-snapshot': (
@@ -447,7 +447,10 @@ MUTANTS = {
     'MM5-except-valueerror-removed-around-scope': (
         EP, "        try:\n            scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
             "                                                                key_projects,operators,owners)\n"
-            "        except ValueError:\n            areas.append(program_view.area_row(area,link))\n            continue\n",
+            "        except ValueError:\n"
+            "            # r6 (r6-03): a snapshot the scope rule refuses is the area's decision, refused, for the whole request.\n"
+            "            decided_areas[area]=None\n"
+            "            areas.append(program_view.area_row(area,link))\n            continue\n",
         "        scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
         "                                                            key_projects,operators,owners)\n",
         (HOST + 'test_r5_05_a_scope_the_rule_refuses_after_the_gate_hides_the_area',)),
@@ -467,6 +470,42 @@ MUTANTS = {
         "        if (not isinstance(owners, dict)\n",
         ('test_program_glance_http.PortableScopeTests.'
          'test_r4_02_the_scope_rule_compares_the_snapshot_owner_with_the_key_principal',)),
+    # unit A r6 (rc-6505A-r5; ANSWER-k6505Ar6-1): the reverse mutant of each item.
+    'R6-01-glance-keeps-the-full-snapshot': (
+        EP, "            decided_areas[area]=snapshot if view!='glance' else (None if snapshot is None else True)\n",
+        "            decided_areas[area]=snapshot\n",
+        ('test_program_glance_http.GlanceWorkingSetTests.test_r6_01_the_glance_view_keeps_no_earlier_areas_rows',)),
+    'R6-02a-gate-guard-after-the-read': (
+        [(EP, "    if key_principal is not None and (not isinstance(key_principal,str) or not key_principal):\n        return None\n", ""),
+         (EP, "        owners=dict(owner_map(registry))\n    except Exception:\n        return None\n",
+          "        owners=dict(owner_map(registry))\n    except Exception:\n        return None\n"
+          "    if key_principal is not None and (not isinstance(key_principal,str) or not key_principal):\n        return None\n")],
+        None, None, ('test_program_glance_http.HostScopeTests.test_r6_02_a_malformed_principal_reads_no_registry_and_no_owner_in_the_area_gate',)),
+    'R6-02b-scope-rule-looks-up-before-the-guard': (
+        RW, "        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)\n"
+            "                or owners.get(actor) != key_principal):\n",
+        "        if ((isinstance(owners, dict) and owners.get(actor) != key_principal) or not isinstance(key_principal, str)\n"
+        "                or not key_principal or not isinstance(owners, dict)):\n",
+        ('test_program_glance_http.PortableScopeTests.test_r6_02_a_malformed_principal_looks_up_no_owner_in_the_bound_owner_rule',)),
+    'R6-02c-none-reads-the-registry-twice': (
+        EP, "        registry=read_registry(area_path)\n",
+        "        registry=read_registry(area_path)\n        if key_principal is None:registry=read_registry(area_path)\n",
+        ('test_program_glance_http.HostScopeTests.test_r6_02_a_malformed_principal_reads_no_registry_and_no_owner_in_the_area_gate',)),
+    'R6-02d-none-looks-up-an-owner-in-the-gate': (
+        EP, "    if key_principal is not None and (not isinstance(actor,str) or owners.get(actor)!=key_principal):\n",
+        "    if owners.get(actor,'')!=key_principal and key_principal is not None and (not isinstance(actor,str) or owners.get(actor)!=key_principal):\n",
+        ('test_program_glance_http.HostScopeTests.test_r6_02_a_malformed_principal_reads_no_registry_and_no_owner_in_the_area_gate',)),
+    'R6-02e-none-looks-up-an-owner-in-the-scope-rule': (
+        RW, "    if key_principal is None:\n        return 'own' if key_projects is not None else 'all'\n",
+        "    if key_principal is None:\n        owners.get(actor) if isinstance(owners, dict) else None\n"
+        "        return 'own' if key_projects is not None else 'all'\n",
+        ('test_program_glance_http.PortableScopeTests.test_r6_02_a_malformed_principal_looks_up_no_owner_in_the_bound_owner_rule',)),
+    'R6-03-scope-refusal-not-recorded': (
+        EP, "            # r6 (r6-03): a snapshot the scope rule refuses is the area's decision, refused, for the whole request.\n"
+            "            decided_areas[area]=None\n",
+        "",
+        ('test_program_glance_http.InterfaceGuardTests.'
+         'test_r6_03_an_area_the_scope_rule_refuses_stays_refused_for_the_interfaces',)),
 }
 
 
