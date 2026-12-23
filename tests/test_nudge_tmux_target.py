@@ -564,6 +564,38 @@ class PrivateServerTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(before, self.shown(pane))
 
+    def synchronized(self, pane, on):
+        self.must('set-window-option', '-t', pane, 'synchronize-panes', 'on' if on else 'off')
+        self.assertEqual('1' if on else '0', self.must('display-message', '-p', '-t', pane, '#{pane_synchronized}'))
+
+    def test_r9_a_pane_in_a_window_with_synchronize_panes_on_is_blocked_and_no_pane_gets_the_text(self):
+        # R755-12: with the option on, send-keys to the held %N also types into every other pane of the window.
+        pane, other = self.two_panes('split-window')  # one window, two panes
+        before = (self.shown(pane), self.shown(other))
+        terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
+        self.assertFalse(terminal.blocked())
+        self.synchronized(pane, True)
+        self.assertTrue(terminal.blocked())
+        self.assertFalse(terminal.type_line('direct'))
+        self.assertEqual(([('failed', 'not-at-prompt')], []), request(terminal, 'resume', **self.CAT)[:2])
+        time.sleep(0.2)
+        self.assertEqual(before, (self.shown(pane), self.shown(other)))
+        self.synchronized(pane, False)
+        self.assertEqual(([('delivered', None)], [LANE]), request(terminal, 'resume', **self.CAT)[:2])
+        self.assertTrue(wait_for(lambda: self.shown(pane) != before[0]), 'the held pane never got the text')
+        time.sleep(0.2)
+        self.assertEqual(before[1], self.shown(other))
+
+    def test_r9_synchronize_panes_turned_on_after_the_prompt_check_is_not_delivered(self):
+        # Only the condition of the typing command itself can see this one.
+        pane, other = self.two_panes('split-window')  # one window, two panes
+        before = (self.shown(pane), self.shown(other))
+        terminal, sent = self.hooked('=a:', 'capture-pane', lambda: self.synchronized(pane, True))
+        self.assertEqual(([('failed', 'not-at-prompt')], []), request(terminal, 'resume', **self.CAT)[:2])
+        self.assertIn('if-shell', [args[0] for args in sent])  # it was the typing command that refused
+        time.sleep(0.2)
+        self.assertEqual(before, (self.shown(pane), self.shown(other)))
+
     def test_r5_the_private_wrapper_works_under_a_directory_with_a_space(self):
         # R755-07: the socket directory and the executable both hold a space and a quote.
         base = os.path.join(self.base, "it's a dir")

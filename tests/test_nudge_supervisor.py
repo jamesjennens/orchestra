@@ -34,8 +34,9 @@ POSIX_ONLY = {'fcntl', 'pwd', 'grp', 'termios', 'tty', 'pty', 'resource', 'curse
 LANE = 'usr_0123456789abcdef'
 #: What the tmux adapter asks first in every call: whose pane the target is (kittrial-5bb.755 S3).
 RESOLVE = '#{session_name} #{pane_id}'
-#: The one condition of the typing command: copy or scroll mode, a dead pane, or input turned off (R755-10).
-BLOCKED = '#{||:#{pane_in_mode},#{||:#{pane_dead},#{pane_input_off}}}'
+#: The one condition of the typing command: copy or scroll mode, a dead pane, input turned off (R755-10), or a
+#: window with synchronize-panes on (R755-12).
+BLOCKED = '#{||:#{pane_in_mode},#{||:#{pane_dead},#{||:#{pane_input_off},#{pane_synchronized}}}}'
 
 
 class FakeTerminal(supervisor.Terminal):
@@ -182,8 +183,9 @@ class TypingTests(unittest.TestCase):
             self.assertNotIn('blocked text', terminal.screen())
 
     def test_the_tmux_adapter_calls_a_pane_blocked_unless_tmux_says_it_is_in_no_mode_and_alive(self):
-        for answer, blocked in (((0, '0 0 0\n'), False), ((0, '1 0 0\n'), True), ((0, '0 1 0\n'), True),
-                                ((0, '0 0 1\n'), True), ((0, '0 0\n'), True), ((0, ''), True), ((1, ''), True), ((0, 'x'), True)):
+        for answer, blocked in (((0, '0 0 0 0\n'), False), ((0, '1 0 0 0\n'), True), ((0, '0 1 0 0\n'), True),
+                                ((0, '0 0 1 0\n'), True), ((0, '0 0 0 1\n'), True), ((0, '0 0 0\n'), True),
+                                ((0, ''), True), ((1, ''), True), ((0, 'x'), True)):
             with self.subTest(answer=answer):
                 terminal = supervisor.TmuxTerminal('%1')
                 terminal._run = lambda *args, answer=answer: (0, 'a %1\n') if args[-1] == RESOLVE else answer
