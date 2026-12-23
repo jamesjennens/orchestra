@@ -15,6 +15,7 @@ import contextlib
 import copy
 import errno
 import functools
+import gc
 import inspect
 import io
 import json
@@ -27,6 +28,7 @@ import sys
 import tempfile
 import time
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -1036,6 +1038,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual('1', field(last_pass(rig.lines), 'errors'))
         self.assertEqual(1, len(watcher.watches()))
 
+    def test_an_interrupt_at_the_sigchld_swap_waits_and_the_call_itself_is_not_masked(self):
+        for name in INTERRUPTS:
+            for to in (signal.SIG_DFL, signal.SIG_IGN):
+                with self.subTest(name=name, to=to):
+                    number, notes, before = getattr(signal, name), [], blocked()
+                    with ignored_sigchld(), stopping(number):
+                        with signal_after(signal, 'signal', swap(to), number, notes):
+                            stopped = raised(lambda: self.runner()(['/bin/true', '--'], 5))
+                        self.assertIs(signal.SIG_IGN, signal.getsignal(signal.SIGCHLD))
+                    self.assertEqual((Stopped, [True], before), (stopped, notes, blocked()))
+        with ignored_sigchld():  # a program that is started meanwhile must not be born with the signals blocked
+            code, output = self.runner()(['/bin/grep', 'SigBlk', '/proc/self/status', '--'], 5)
+        mask = int(output.split(b':')[1].split()[0], 16)
+        self.assertEqual([], [name for name in INTERRUPTS if mask >> (getattr(signal, name) - 1) & 1])
+
     def test_a_flood_is_cut_off_while_it_is_still_being_written(self):
         rig = Rig(self)
         finished = rig.base / 'finished'
@@ -1213,6 +1230,70 @@ def ignored_sigchld():
         yield
     finally:
         signal.signal(signal.SIGCHLD, before)
+
+
+class Stopped(BaseException):
+    """What a signal raises in these tests, as Ctrl-C raises KeyboardInterrupt."""
+
+
+INTERRUPTS = ('SIGINT', 'SIGTERM', 'SIGHUP')
+
+
+@contextlib.contextmanager
+def stopping(number):
+    """The signal raises Stopped, wherever the program is when it is delivered."""
+    def stop(*_):
+        raise Stopped
+    before = signal.signal(number, stop)
+    try:
+        yield
+    finally:
+        signal.signal(number, before)
+
+
+def blocked():
+    """The signals this process blocks."""
+    return signal.pthread_sigmask(signal.SIG_BLOCK, ())
+
+
+def raised(action):
+    """The type of what ``action`` raises, interrupts too, or None."""
+    try:
+        action()
+    except BaseException as error:
+        return type(error)
+
+
+@contextlib.contextmanager
+def signal_after(owner, name, when, number, notes):
+    """Sends ``number`` as soon as the first real call of ``owner.name`` that ``when`` picks has returned.
+
+    ``notes`` then says whether it was pending inside that window; it stays empty if the signal was delivered there.
+    """
+    real, me, sent = getattr(owner, name), os.getpid(), []
+
+    def call(*args, **more):
+        chosen = not sent and os.getpid() == me and when(*args)
+        result = real(*args, **more)
+        if chosen and os.getpid() == me:  # after a fork, only one of the two sends it
+            sent.append(1)
+            os.kill(me, number)
+            notes.append(number in signal.sigpending())
+        return result
+    with mock.patch.object(owner, name, call):
+        yield
+
+
+def swap(to):
+    return lambda number, handler: number == signal.SIGCHLD and handler == to
+
+
+def pipe_end(access):
+    """Picks the calls whose first argument is an end of a pipe, open for ``access``."""
+    def picks(fd, *_):
+        fcntl = __import__('fcntl')
+        return stat.S_ISFIFO(os.fstat(fd).st_mode) and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == access
+    return picks
 
 
 def is_child(pid):
@@ -1637,26 +1718,26 @@ class OwnLookTests(unittest.TestCase):
                 raise OSError(errno.ENOMEM, 'fdopen')
             return real_fdopen(fd, *args, **more)
 
-        def failing_close(really):
-            failed = []
-
-            def close(fd):
-                if not failed and is_end(fd, os.O_WRONLY):
-                    failed.append(fd)
-                    if really:
-                        real_close(fd)
-                    raise OSError(errno.EIO, 'close')
-                real_close(fd)
-            return mock.patch.object(os, 'close', close)
+        def close(fd):
+            mine = is_end(fd, os.O_WRONLY)
+            real_close(fd)  # as on Linux: the number is free, whatever close() reports
+            if mine:
+                raise OSError(errno.EIO, 'close')
 
         def collect(error):
             return mock.patch.object(donewatch.Runner, 'collect', staticmethod(mock.Mock(side_effect=error)))
         selector = 'DefaultSelector'
         return {'no selector': mock.patch.object(donewatch.selectors, selector, side_effect=OSError(errno.EMFILE, '')),
                 'a selector that breaks': mock.patch.object(donewatch.selectors, selector, side_effect=ValueError),
-                'fdopen': mock.patch.object(os, 'fdopen', fdopen), 'close': failing_close(True),
-                'close, and it stays open': failing_close(False), 'collect': collect(OSError(errno.EIO, 'read')),
+                'fdopen': mock.patch.object(os, 'fdopen', fdopen), 'close': mock.patch.object(os, 'close', close),
+                'collect': collect(OSError(errno.EIO, 'read')),
                 'collect breaks': collect(RuntimeError('collect'))}
+
+    def lane_answer(self, folder):
+        """A runner that starts nothing, so a fault made here cannot hit it; DONE-b is there."""
+        lane = ('41ed 1700000000 %s\n41ed 1700000000 %s\n81a4 1700000000 %s/DONE-b\n'
+                % (self.rig.roots['lane2'], folder, folder)).encode('ascii')
+        return lambda argv, timeout: (0, lane)
 
     def test_a_pipe_that_fails_in_this_process_is_no_evidence_and_the_pass_goes_on(self):
         for name in self.broken_pipe_ends():
@@ -1666,9 +1747,7 @@ class OwnLookTests(unittest.TestCase):
                 other = self.rig.folder('lane2', 'b')
                 self.add(other, 'DONE-b', 'lane2')
                 self.watcher.call_timeout = 2
-                lane = ('41ed 1700000000 %s\n41ed 1700000000 %s\n81a4 1700000000 %s/DONE-b\n'
-                        % (self.rig.roots['lane2'], other, other)).encode('ascii')
-                self.watcher.runner = lambda argv, timeout: (0, lane)
+                self.watcher.runner = self.lane_answer(other)
                 before = open_fds()
                 try:
                     with self.broken_pipe_ends()[name]:
@@ -1717,6 +1796,301 @@ class OwnLookTests(unittest.TestCase):
                     os._exit(0)
         self.assertFalse(mark.exists())
         self.assertIsNone(answer)
+
+    def test_an_interrupt_in_a_transition_waits_until_its_result_has_an_owner(self):
+        windows = {'the swap': (signal, 'signal', swap(signal.SIG_DFL)),
+                   'the swap back': (signal, 'signal', swap(signal.SIG_IGN)),
+                   'the pipe': (os, 'pipe', lambda: True), 'the fork': (os, 'fork', lambda: True),
+                   'the close of the writer': (os, 'close', pipe_end(os.O_WRONLY)),
+                   'the close of the reader': (os, 'close', pipe_end(os.O_RDONLY))}
+        for name in INTERRUPTS:
+            for window, (owner, call, when) in windows.items():
+                with self.subTest(name=name, window=window):
+                    number, notes, before, mask = getattr(signal, name), [], open_fds(), blocked()
+                    with ignored_sigchld(), stopping(number), recorded_forks() as pids:
+                        with signal_after(owner, call, when, number, notes):
+                            stopped = raised(lambda: donewatch.Child()(lambda: b'x\n', 5))
+                        disposition = signal.getsignal(signal.SIGCHLD)
+                        orphans = self.ended(pids)
+                    left = self.closed(open_fds() - before)
+                    self.assertEqual((Stopped, signal.SIG_IGN, [], [], mask),
+                                     (stopped, disposition, orphans, left, blocked()))
+                    self.assertEqual([True], notes, 'the transition was not masked')
+
+    def test_an_interrupt_at_any_line_of_the_look_leaves_nothing(self):
+        source, me, at, mask = donewatch.Child.__call__.__code__.co_filename, os.getpid(), 0, blocked()
+        while True:
+            at, seen, before = at + 1, [], open_fds()
+
+            def trace(frame, event, _):
+                if frame.f_code.co_filename != source:
+                    return None
+                if event == 'line' and os.getpid() == me:
+                    seen.append(frame.f_lineno)
+                    if len(seen) == at:
+                        os.kill(me, signal.SIGINT)
+                return trace
+
+            def look():
+                usual = sys.gettrace()
+                sys.settrace(trace)
+                try:
+                    return donewatch.Child()(lambda: b'x\n', 5)
+                finally:
+                    sys.settrace(usual)
+            with ignored_sigchld(), stopping(signal.SIGINT), recorded_forks() as pids:
+                stopped = raised(look)
+                disposition = signal.getsignal(signal.SIGCHLD)
+                orphans = self.ended(pids)
+            left = self.closed(open_fds() - before)
+            if len(seen) < at:
+                break
+            self.assertEqual((Stopped, signal.SIG_IGN, [], [], mask),
+                             (stopped, disposition, orphans, left, blocked()), 'at line %d' % seen[at - 1])
+        self.assertGreater(at, 30)
+
+    def test_an_interrupt_that_keeps_the_mask_off_does_not_leave_the_cleanup_without_it(self):
+        real, me, taken, notes, before, mask = signal.pthread_sigmask, os.getpid(), [], [], open_fds(), blocked()
+
+        def masking(how, signals):
+            if how == signal.SIG_BLOCK and signals and os.getpid() == me:
+                taken.append(1)
+                if len(taken) == 2:  # the first one was for the start; this one is for the cleanup
+                    os.kill(me, signal.SIGINT)
+            return real(how, signals)
+        with stopping(signal.SIGINT), recorded_forks() as pids, mock.patch.object(signal, 'pthread_sigmask', masking), \
+                signal_after(os, 'close', pipe_end(os.O_RDONLY), signal.SIGINT, notes):  # and a second interrupt
+            stopped = raised(lambda: donewatch.Child()(lambda: b'x\n', 5))
+        orphans, left = self.ended(pids), self.closed(open_fds() - before)
+        self.assertEqual((Stopped, [], [], mask), (stopped, orphans, left, blocked()))
+        self.assertEqual([True], notes, 'the cleanup was not masked')
+
+    def test_a_signal_is_never_delivered_in_the_child(self):
+        me, real_fork, real_exit = os.getpid(), os.fork, os._exit
+        for name in INTERRUPTS:
+            with self.subTest(name=name):
+                number, answer = getattr(signal, name), None
+                escaped, end = self.rig.base / ('escaped-' + name), self.rig.base / ('end-' + name)
+
+                def fork():
+                    pid = real_fork()
+                    if pid == 0:
+                        os.kill(os.getpid(), number)  # before anybody could store what fork() returned
+                    return pid
+
+                def last(code):
+                    end.write_text(' '.join(n for n in INTERRUPTS if getattr(signal, n) in blocked()))
+                    real_exit(code)
+                with stopping(number), mock.patch.multiple(os, fork=fork, _exit=last):
+                    try:
+                        answer = donewatch.Child()(lambda: b'%d' % (number in signal.sigpending()), 5)
+                    except Stopped:
+                        pass
+                    finally:
+                        if os.getpid() != me:  # the child came back into its parent's code
+                            escaped.touch()
+                            real_exit(0)
+                self.assertFalse(escaped.exists(), 'the child ran on as its parent')
+                self.assertEqual(b'1', answer)
+                self.assertEqual(' '.join(INTERRUPTS), end.read_text())
+
+    def test_without_the_mask_there_is_no_look_and_one_error(self):
+        other = self.rig.folder('lane2', 'b')
+        self.rig.touch(os.path.join(other, 'DONE-b'))
+        for name in ('it fails', 'it is missing'):
+            with self.subTest(name=name):
+                self.add()
+                self.add(other, 'DONE-b', 'lane2')
+                self.watcher.call_timeout = 15
+                with mock.patch.dict(signal.__dict__):
+                    if name == 'it fails':
+                        signal.pthread_sigmask = mock.Mock(side_effect=ValueError)
+                    else:
+                        del signal.pthread_sigmask
+                    self.check_no_evidence(children=0)
+                    self.assertEqual(1, len([l for l in self.rig.lines if ' FIRED done lane2 ' in l]))
+                    with self.assertRaisesRegex(donewatch.Refused, 'could not be looked at'):
+                        self.watcher.add('lane1', self.folder, 'DONE-a')
+
+    def test_what_an_interrupted_look_held_is_freed_at_once(self):
+        class Held:
+            pass
+        gone, notes, when = [], [], pipe_end(os.O_WRONLY)
+
+        def collect(*_):
+            held = Held()  # as a selector that was just made
+            weakref.finalize(held, gone.append, 1)
+            raise Stopped
+        gc.disable()  # it must not take a collection
+        self.addCleanup(gc.enable)
+        with mock.patch.object(donewatch.Runner, 'collect', collect), stopping(signal.SIGINT):
+            self.assertIs(Stopped, raised(lambda: donewatch.Child()(lambda: b'x\n', 5)))
+            self.assertEqual([1], gone)
+            with signal_after(os, 'close', when, signal.SIGINT, notes):
+                self.assertIs(Stopped, raised(lambda: donewatch.Child()(lambda: b'x\n', 5)))
+        self.assertEqual([True], notes)
+
+    def ended(self, pids):
+        """Those that were still children of this process; now they are not."""
+        found = [pid for pid in pids if is_child(pid)]
+        for pid in found:
+            with contextlib.suppress(ProcessLookupError, ChildProcessError):  # it may end by itself meanwhile
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        return found
+
+    def closed(self, fds):
+        """The same, sorted; now they are closed."""
+        for fd in fds:
+            os.close(fd)
+        return sorted(fds)
+
+    def test_a_descriptor_is_closed_once_even_if_that_fails_and_its_number_is_reused(self):
+        real, me = os.close, os.getpid()
+        for access, name in ((os.O_WRONLY, 'the writer'), (os.O_RDONLY, 'the reader')):
+            with self.subTest(name=name):
+                before, reused, picks = open_fds(), [], pipe_end(access)
+
+                def close(fd):
+                    mine = not reused and os.getpid() == me and picks(fd)
+                    real(fd)
+                    if mine:  # freed; and before anything else runs, somebody else is given the number
+                        spare = os.open(str(self.rig.config_path), os.O_RDONLY)
+                        if spare != fd:
+                            os.dup2(spare, fd)
+                            real(spare)
+                        reused.append(fd)
+                        raise OSError(errno.EIO, 'close')
+                with mock.patch.object(os, 'close', close), recorded_forks() as pids:
+                    answer = donewatch.Child()(lambda: b'x\n', 5)
+                orphans, left = self.ended(pids), self.closed(open_fds() - before)
+                self.assertEqual((None, []), (answer, orphans))
+                self.assertEqual(1, len(reused))
+                self.assertEqual(reused, left, 'the file that got the number was closed')
+
+    def failing_cleanups(self):
+        """What can break while a look is ended, by name: patches, each with a way for the look itself to fail."""
+        me, real_close, reader = os.getpid(), os.close, pipe_end(os.O_RDONLY)
+        collect = mock.patch.object(donewatch.Runner, 'collect', staticmethod(mock.Mock(side_effect=OSError)))
+
+        def close(fd):
+            mine = os.getpid() == me and reader(fd)
+            real_close(fd)
+            if mine:
+                raise RuntimeError('close')
+        hang, error = mock.patch.object(self.watcher, 'look', self.hang), OSError(errno.EIO, 'wait')
+        return {'the wait': (hang, collect, mock.patch.object(os, 'waitpid', side_effect=error)),
+                'the wait breaks': (hang, collect, mock.patch.object(os, 'waitpid', side_effect=RuntimeError)),
+                'the kill breaks': (hang, collect, mock.patch.object(os, 'kill', side_effect=RuntimeError)),
+                'a close breaks': (hang, self.broken_pipe_ends()['fdopen'], mock.patch.object(os, 'close', close))}
+
+    def test_a_cleanup_that_fails_is_one_error_and_the_rest_of_it_is_still_done(self):
+        for name in self.failing_cleanups():
+            with self.subTest(name=name), contextlib.ExitStack() as stack:
+                self.setUp()
+                other = self.rig.folder('lane2', 'b')
+                self.add()
+                self.add(other, 'DONE-b', 'lane2')
+                self.watcher.runner = self.lane_answer(other)
+                self.watcher.call_timeout, before = 2, open_fds()
+                with contextlib.ExitStack() as faults, recorded_forks() as pids:
+                    stack.callback(lambda: self.closed(open_fds() - before))
+                    stack.callback(self.ended, pids)
+                    for fault in self.failing_cleanups()[name]:
+                        faults.enter_context(fault)
+                    self.check_no_evidence()
+                self.assertEqual(1, len([l for l in self.rig.lines if ' FIRED done lane2 ' in l]))
+                self.assertEqual([], sorted(open_fds() - before))
+                [pid] = pids
+                if name == 'a close breaks':
+                    self.assertFalse(is_child(pid), 'the child was not ended')
+                    continue
+                self.assertEqual(pid, self.watcher.child.left)  # nobody saw its end, so it is not forgotten
+                if name == 'the kill breaks':
+                    self.assertTrue(is_child(pid))
+                    os.kill(pid, signal.SIGKILL)
+                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                with mock.patch.object(os, 'waitpid', side_effect=OSError(errno.EIO, 'wait')):
+                    self.check_no_evidence(children=0)  # the look before the next child fails: one error, no crash
+                self.assertEqual(pid, self.watcher.child.left)
+                self.watcher.call_timeout = 15
+                self.run_pass()
+                self.assertEqual(('1', '0'), tuple(field(last_pass(self.rig.lines), n) for n in ('fired', 'errors')))
+
+        real, reaped = os.waitpid, []
+
+        def once(pid, options):
+            if reaped:
+                raise OSError(errno.EIO, 'wait')
+            found = real(pid, options)
+            reaped.extend(found[:1] if found[0] else ())
+            return found
+        with mock.patch.object(os, 'waitpid', once), mock.patch.object(os, 'kill') as kill:
+            self.assertEqual(b'x\n', donewatch.Child()(lambda: b'x\n', 5))
+        kill.assert_not_called()  # a number that was reaped may be another process's by now
+
+    def test_an_interrupt_is_not_lost_when_the_cleanup_fails_too(self):
+        started, ended, error = time.monotonic(), [], OSError(errno.EIO, 'wait')
+        with mock.patch.object(donewatch.Runner, 'collect', staticmethod(mock.Mock(side_effect=KeyboardInterrupt))), \
+                recorded_forks() as pids:
+            with mock.patch.object(os, 'waitpid', side_effect=error):
+                stopped = raised(lambda: donewatch.Child()(lambda: time.sleep(self.HANG), 5))
+            for pid in pids:
+                ended.append(os.WTERMSIG(os.waitpid(pid, 0)[1]))
+        self.assertIs(KeyboardInterrupt, stopped)
+        self.assertEqual([signal.SIGKILL], ended)
+        self.assertLess(time.monotonic() - started, self.HANG - 1)
+
+    def test_the_pipe_never_takes_the_place_of_a_standard_stream(self):
+        code = '''if True:
+            import json, os, sys
+            sys.path.insert(0, sys.argv[1])
+            import donewatch
+            for fd in json.loads(sys.argv[3]):
+                os.close(fd)
+            def held():
+                names = {}
+                for name in os.listdir('/proc/self/fd'):
+                    try:
+                        names[name] = os.readlink('/proc/self/fd/' + name).split(':')[0]
+                    except OSError:
+                        pass
+                return json.dumps(names).encode()
+            answer = donewatch.Child()(held, 10)
+            with open(sys.argv[2], 'wb') as handle:
+                handle.write(answer or b'{}')
+        '''
+        null = os.devnull
+        for closed in ([0, 1], [0, 2], [1, 2]):  # os.pipe() then gives its writer the second of these numbers
+            with self.subTest(closed=closed):
+                notes = self.rig.base / 'held.json'
+                argv = [sys.executable, '-B', '-c', code, str(PROGRAM.parent), str(notes), json.dumps(closed)]
+                subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=60)
+                self.assertEqual({'0': null, '1': null, '2': null, '3': 'pipe'},
+                                 json.loads(notes.read_text(encoding='utf-8')))
+
+    def test_a_child_that_cannot_close_an_inherited_file_does_not_look(self):
+        self.add()
+        self.watcher.call_timeout = 15
+        real_close, real_open, me, setup = os.close, os.open, os.getpid(), self.rig.base / 'setup'
+
+        def close(fd):
+            real_close(fd)
+            if os.getpid() != me and fd == lock:
+                raise OSError(errno.EIO, 'close')
+
+        def opened(path, *args, **more):
+            if os.getpid() != me and path == os.devnull:
+                setup.touch()
+            return real_open(path, *args, **more)
+        lock = real_open(str(self.rig.config_path), os.O_RDONLY)
+        try:
+            with mock.patch.multiple(os, close=close, open=opened):
+                self.check_no_evidence()
+        finally:
+            real_close(lock)
+        self.assertFalse(setup.exists(), 'it went on to its setup')
 
     def test_the_size_of_an_answer_is_bounded(self):
         self.assertTrue(hasattr(donewatch, 'Child'), 'Child is absent')
