@@ -23040,7 +23040,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if project_error is None:
                     try:
                         reconcile_view = self._canonical_owed_for_reconciliation(pid, actor, now, principal)
-                    except (HttpError, ValueError, OSError, TypeError, KeyError):
+                    except Exception:  # Reconciliation is best-effort; display remains independent.
                         reconcile_error = True
                 with self.service.store.lock:
                     if not self._agent_may_read(principal, pid):
