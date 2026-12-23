@@ -37,13 +37,21 @@ KIND = 'test-results-v1'
 WORST_FIRST = ('failed', 'not-run', 'skipped', 'expected-failure', 'passed')
 NO_REASON = '(no reason given)'
 REASON_MAX = 500
-RUN_ID = re.compile(r'ci:[1-9][0-9]{0,18}')
+RUN_ID = re.compile(r'ci:([1-9][0-9]{0,18})')
+#: The reader's limit (``run_evidence.CI_RUN_MAX``); a test compares the two.
+CI_RUN_MAX = (1 << 63) - 1
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 GIT_TIMEOUT = 60
 
 
 class ReportError(ValueError):
     """The report or an argument cannot be turned into a result file; nothing was written."""
+
+
+def is_ci_run(value):
+    """Whether ``value`` is a run id the reader of the file takes: ``ci:`` and a number of 1 to CI_RUN_MAX."""
+    found = RUN_ID.fullmatch(value)
+    return found is not None and int(found.group(1)) <= CI_RUN_MAX
 
 
 def one_line(text):
@@ -191,9 +199,10 @@ class _Report:
         if status and status not in STATUS_OUTCOMES:
             self.refuse('<testcase name="%s"> has the unknown status "%s"' % (one_line(name), one_line(status)), line)
         found = Outcomes()
-        found.test(name, STATUS_OUTCOMES.get(status, 'passed'), 'status="%s"' % status)
+        # The elements first: of two equal outcomes the first keeps its reason, and only an element gives a real one.
         for outcome, message, body in case['found']:
             found.test(name, outcome, message or body)
+        found.test(name, STATUS_OUTCOMES.get(status, 'passed'), 'status="%s"' % status)
         if not classname.strip():
             if found.tests[name]['outcome'] == 'passed':
                 self.refuse('<testcase name="%s"> has an empty classname, so its id is not known' % one_line(name), line)
@@ -233,8 +242,8 @@ def main(argv=None, say=print):
         sha = given.tested_sha.lower()
         if not COMMIT.fullmatch(sha):
             raise ReportError('--tested-sha must be a full commit id of 40 or 64 hexadecimal characters')
-        if given.run_id is not None and not RUN_ID.fullmatch(given.run_id):
-            raise ReportError('--run-id must be ci:NUMBER; leave it out for a run outside CI')
+        if given.run_id is not None and not is_ci_run(given.run_id):
+            raise ReportError('--run-id must be ci:NUMBER, at most 2^63-1; leave it out for a run outside CI')
         head, clean = checkout_state(given.checkout)
         if head != sha:
             raise ReportError('--tested-sha %s is not the HEAD of the checkout %s (%s)'

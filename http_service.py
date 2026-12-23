@@ -36,6 +36,7 @@ from server_address import ps_quote, sh_quote
 import record_json
 import regular_file
 import re
+import run_evidence
 import secrets
 import socket
 import ssl
@@ -1123,6 +1124,8 @@ class InProcessBackend:
         import web_lifecycle
         from requirements import content_hash
         self.service.check_authority(principal, project_id, CAP_COORDINATE)
+        # The filter below would drop these fields and write the rest.
+        refuse_unchecked_evidence(payload)
         task = self._task(project_id, payload['task_id'])
         operation = route.split('.', 1)[1]
         body = {key: payload[key] for key in web_lifecycle.FIELDS[operation] | web_lifecycle.OPTIONAL[operation]
@@ -1622,6 +1625,13 @@ class InProcessBackend:
 
     def _task_comment(self, principal, project_id, payload):
         task = self._task(project_id, payload['task_id'])
+        # The guard of the HTTP route and of the endpoint: _score_rows hands these comments to the readers of
+        # review records, so a caller in this process may not type one either (kittrial-2lqz).
+        from reserved_comments import check_comment_body
+        try:
+            check_comment_body(payload['text'], 'attachment', actor=principal.actor, task=task['id'])
+        except ValueError as error:
+            raise invalid(str(error)) from None
         # The disposable backend uses the task's existing native-shaped comments.
         record = dict(id='comment_' + secrets.token_hex(8), issue_id=task['id'],
                       author=principal.actor, text=payload['text'],
@@ -1738,6 +1748,8 @@ class InProcessBackend:
     def _review_add(self, principal, project_id, payload, *, prelock_git=None, operation_key=None):
         import agent_scores
         import review_standards
+        # This writer stores the fields it knows; a caller in this process has passed no field check.
+        refuse_unchecked_evidence(payload)
         if any(payload.get(name) is not None for name in ('carried_for', 'reviewer_lane')):
             # kittrial-5bb.668: carried contributions are recorded by the tracker backend only, where the lane list,
             # the vendor rule and independent approval are judged; this store refuses them rather than half-record.
@@ -4562,6 +4574,18 @@ def refuse_ambiguous_query(raw_query, names):
             raise HttpError(400, 'invalid_request', 'Use %s only once' % name)
         if values[0] == '':
             raise HttpError(400, 'invalid_request', '%s must not be blank' % name)
+
+
+def refuse_unchecked_evidence(payload):
+    """Refuse a run-evidence field (kittrial-2lqz) that is PRESENT, null included, before anything is written.
+
+    A null is absent for the fields the released clients send as null (kittrial-5bb.110); no released
+    client sends these, so a null one is a request this kit does not carry out, not an omission.
+    """
+    try:
+        run_evidence.refuse_unchecked(payload)
+    except run_evidence.RunEvidenceRefusal as error:
+        raise invalid(str(error)) from None
 
 
 def refuse_unknown_fields(payload, allowed, where, takes=None):
@@ -20471,6 +20495,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         capability = CAP_APPROVE if payload.get('operation') == 'approve' else CAP_REVIEWS
         self._project(ctx, capability)
         self._refuse_caller_approval_basis(payload)
+        refuse_unchecked_evidence(payload)
         recommending = payload.get('operation') == 'recommend'
         # With the installation's setting on, an approval is judged by whose work it is, which
         # needs the same read a recommendation makes (kittrial-5bb.199). Off: no read, no rule.

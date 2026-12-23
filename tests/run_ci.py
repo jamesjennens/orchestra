@@ -50,15 +50,31 @@ class Recorder(unittest.TextTestResult):
 
     def listed(self,suite):
         self.outcomes=junit_results.Outcomes()
-        self.ids=set()
+        # Every planned occurrence in the order it will run, one id as often as it is planned, and the
+        # places in that order of those that have not ended yet.
+        self.planned=[]
         self.groups={}
         for test in cases(suite):
             if unloaded(test) is None:
-                self.ids.add(test.id())
                 kind=type(test)
-                for group in (kind.__module__,'%s.%s'%(kind.__module__,kind.__qualname__)):
-                    self.groups.setdefault(group,set()).add(test.id())
+                groups=(kind.__module__,'%s.%s'%(kind.__module__,kind.__qualname__))
+                self.planned.append((test.id(),groups))
+                for group in groups:self.groups.setdefault(group,set()).add(test.id())
+        self.waiting=dict.fromkeys(range(len(self.planned)))
         return self
+
+    def stopTest(self,test):
+        super().stopTest(test)
+        # unittest calls this while an interrupt passes through as well; that test did not end.
+        if sys.exc_info()[0] is None:
+            self.waiting.pop(next((n for n in self.waiting if self.planned[n][0]==test.id()),None),None)
+
+    def set_up_failed(self,group):
+        """The tests a class or module fixture was being set up for will not run: the next ones of that group in a row."""
+        n=next((n for n in self.waiting if group in self.planned[n][1]),None)
+        while n in self.waiting and group in self.planned[n][1]:
+            del self.waiting[n]
+            n+=1
 
     def keep(self,test,outcome,reason=''):
         module=unloaded(test)
@@ -67,14 +83,17 @@ class Recorder(unittest.TextTestResult):
             return
         # A subtest speaks for its test (R2).
         name=(test.test_case if isinstance(test,unittest.case._SubTest) else test).id()
-        fixture=re.fullmatch(r'(?:setUp|tearDown)(?:Class|Module) \((.*)\)',name)
+        fixture=re.fullmatch(r'(setUp|tearDown)(?:Class|Module) \((.*)\)',name)
+        if fixture and fixture.group(1)=='setUp':self.set_up_failed(fixture.group(2))
         # A class or module fixture speaks for every test of that class or module (R6).
-        for each in self.groups.get(fixture.group(1),()) if fixture else (name,):
+        for each in self.groups.get(fixture.group(2),()) if fixture else (name,):
             self.outcomes.test(each,outcome,reason)
 
     def document(self):
-        # A listed test that nothing was heard of never started, or never ended (R7).
-        for name in self.ids-set(self.outcomes.tests):self.outcomes.test(name,'not-run')
+        # A planned occurrence that never started, or never ended, counts whatever another one of the
+        # same id did (R2, R7); so does an id that ended with nothing heard of it.
+        for n,(name,_) in enumerate(self.planned):
+            if n in self.waiting or name not in self.outcomes.tests:self.outcomes.test(name,'not-run')
         return self.outcomes
 
     def addSuccess(self,test):
@@ -115,7 +134,7 @@ finally:
         run=os.environ.get('GITHUB_RUN_ID','')
         try:
             junit_results.write(RESULT,junit_results.document(
-                recorders[-1].document(),run_id='ci:'+run if junit_results.RUN_ID.fullmatch('ci:'+run) else None,
+                recorders[-1].document(),run_id='ci:'+run if junit_results.is_ci_run('ci:'+run) else None,
                 tested_sha=tested_sha,tree_clean=tree_clean,platform=platform.platform(),python=platform.python_version(),
                 started_at=started,finished_at=now()))
         except OSError as error:
