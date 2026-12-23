@@ -163,7 +163,7 @@ class TypingTests(unittest.TestCase):
             self.addCleanup(subprocess.call, ['tmux', 'kill-server'], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, env=dict(os.environ))
             subprocess.check_call(['tmux', 'new-session', '-d', '-s', 'a', '-x', '120', '-y', '20', 'cat'])
-            terminal = supervisor.TmuxTerminal('a')
+            terminal = supervisor.TmuxTerminal('=a:')
             time.sleep(0.3)
             self.assertTrue(terminal.type_line('free: it\'s "ok" $X; #{y}'))
             time.sleep(0.3)
