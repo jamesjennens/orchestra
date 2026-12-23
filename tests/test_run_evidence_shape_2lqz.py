@@ -597,6 +597,20 @@ class RawComments(ServiceBase):
                 native.assert_not_called()
             return said
 
+    def test_only_a_host_without_fcntl_leaves_the_endpoint_out(self):
+        """Any other failure to import it is a fault, and must not pass as "this is Windows"."""
+        import types
+        for blocked in ('fcntl', 'record_json'):
+            with self.subTest(blocked=blocked), mock.patch.dict(sys.modules):
+                sys.modules.pop('endpoint', None)
+                sys.modules.setdefault('fcntl', types.ModuleType('fcntl'))
+                sys.modules[blocked] = None                      # importing it now fails, as where it is absent
+                try:
+                    answer = self.production_endpoint([], {})
+                except ImportError as error:
+                    answer = error.name
+                self.assertEqual(answer, None if blocked == 'fcntl' else blocked)
+
     def test_a_reserved_marker_is_refused_as_a_comment_on_every_path(self):
         import agent_scores
         from http_service import EndpointBackend

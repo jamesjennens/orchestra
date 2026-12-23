@@ -140,6 +140,51 @@ def load_tests(loader, tests, pattern):
     return unittest.TestSuite([%(order)s])
 """
 
+#: A class and a module whose set-up skips and whose clean-up skips as well: unittest reports each of
+#: them TWICE under the one fixture name. ``test_driver`` plans them with other tests between.
+NOTIFIED_TWICE = {'fixtures_2lqz.py': """
+import unittest
+def told(): raise unittest.SkipTest('told by the clean-up')
+class Classwide(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.addClassCleanup(told)
+        raise unittest.SkipTest('told by the set-up')
+    def test_it(self): pass
+class Once(unittest.TestCase):
+    setups = 0
+    @classmethod
+    def setUpClass(cls):
+        cls.setups += 1
+        if cls.setups == 2: raise KeyboardInterrupt
+        raise unittest.SkipTest('told by the set-up')
+    def test_it(self): pass
+""", 'module_fixture_2lqz.py': """
+import unittest
+from fixtures_2lqz import told
+def setUpModule():
+    unittest.addModuleCleanup(told)
+    raise unittest.SkipTest('told by the set-up')
+class Modulewide(unittest.TestCase):
+    def test_it(self): pass
+"""}
+DRIVER = """
+import unittest
+from unittest.loader import _make_skipped_test
+import fixtures_2lqz, module_fixture_2lqz
+class Between(unittest.TestCase):
+    def test_it(self): pass
+class Stop(unittest.TestCase):
+    def test_it(self): pass
+    def run(self, result=None):
+        super().run(result)
+        result.stop()
+def load_tests(loader, tests, pattern):
+    Classwide, Once, Modulewide = fixtures_2lqz.Classwide, fixtures_2lqz.Once, module_fixture_2lqz.Modulewide
+    def unloaded(name): return next(iter(_make_skipped_test('gone', unittest.SkipTest('not installed'), unittest.TestSuite)))
+    return unittest.TestSuite([%s])
+"""
+
 
 def git(folder, *arguments):
     environment = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
@@ -323,6 +368,29 @@ class RunnerFileTests(RunnerBase):
         order = ('Fixture', 'Fixture', 'Between', 'Fixture')
         self.assertEqual(self.repeats('never', *order), {'Fixture': skipped, 'Between': {'outcome': 'passed'}})
         self.assertEqual(self.repeats('between', *order), {'Fixture': {'outcome': 'not-run'}, 'Between': {'outcome': 'passed'}})
+
+    def driven(self, *planned):
+        document, done, _ = self.answered(dict(NOTIFIED_TWICE, **{'test_driver.py': DRIVER % ', '.join(
+            "%s('test_it')" % name for name in planned)}))
+        return {name.split('.')[1]: entry for name, entry in document['tests'].items()}, done.stderr
+
+    def test_r7_a_fixture_reported_twice_answers_only_for_the_set_up_that_reported(self):
+        """The second report of the first set-up must not answer for the second place, which never ran."""
+        for name in ('Classwide', 'Modulewide'):
+            with self.subTest(fixture=name):
+                tests, said = self.driven(name, 'Between', 'Stop', name)
+                self.assertEqual((said.count('told by the set-up'), said.count('told by the clean-up')), (1, 1), said)
+                self.assertEqual(tests, {name: {'outcome': 'not-run'}, 'Between': {'outcome': 'passed'},
+                                         'Stop': {'outcome': 'passed'}})
+            with self.subTest(fixture=name, complete=True):
+                tests, _ = self.driven(name, name, 'Between', name)
+                self.assertEqual(tests, {name: {'outcome': 'skipped', 'reason': 'told by the set-up'},
+                                         'Between': {'outcome': 'passed'}})
+
+    def test_r7_a_module_that_never_loaded_also_parts_two_set_ups(self):
+        """unittest sets a class up again after ANY other class, the stand-in of an unloaded module too."""
+        tests, _ = self.driven('Once', 'unloaded', 'Once')
+        self.assertEqual(tests, {'Once': {'outcome': 'not-run'}})
 
     def test_a_ci_run_number_the_reader_refuses_is_not_written(self):
         """The reader takes at most 2^63-1; a file with a larger number could never be named by an approval."""
