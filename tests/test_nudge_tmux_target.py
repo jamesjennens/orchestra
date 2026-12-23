@@ -1,9 +1,9 @@
 """Exact tmux targets in the reference nudge supervisor (kittrial-5bb.755).
 
-tmux matches a bare session name by PREFIX: with only ``a2`` running, ``-t a`` reaches ``a2``. The supervisor
-therefore accepts only an exact target (``=SESSION:``, ``=SESSION:W.P`` or a ``%N`` pane id), refuses any other
-at config load with a sentence that never holds the token, and says a terminal exists only when tmux printed a
-pane id for it (tmux 3.2a answers ``display-message -p -t =gone:`` with rc 0 and no output).
+The supervisor accepts two targets, ``=SESSION:`` (SESSION is 1 to 64 of ``A-Z a-z 0-9 _ -``) and a ``%N`` pane
+id, and refuses any other at config load and at construction with a fixed sentence that holds no operator text.
+Every adapter call first asks tmux whose pane the target is, checks the answer against the target, and then acts
+by that pane id only. On tmux 3.2a a lookup that misses can still answer rc 0 with nothing, or with another pane.
 """
 import contextlib
 import io
@@ -22,22 +22,40 @@ KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(KIT / 'tools' / 'nudge'))
 
+import nudge_messages
 import supervisor
 
 TOKEN = 'tok-secret-7f3a9c1e5b'
 LANE = 'usr_0123456789abcdef'
-GOOD = ('=a:', '=a:0.1', '=orc-x_2:3.0', '%12')
-BAD = ('a', 'a2', '=a', 'a:', '=a:1', '=a:x.y', '=a:0.', '%', '%1x', '', ' =a:', '=a:\n', '=:', TOKEN)
+RESOLVE = '#{session_name} #{pane_id}'
+GOOD = ('=a:', '=orc-x_2:', '=-:', '=0:', '=' + 'A' * 64 + ':', '%0', '%12')
+BAD = ('a', 'a2', '=a', 'a:', '=a:1', '=a:x.y', '=a:0.', '%', '%1x', '', ' =a:', '=a:\n', '=:', TOKEN,
+       # S1: a window and pane by number is no longer a form.
+       '=a:0.1', '=a2:1.0', '=orc-x_2:3.0', '%1.0', '%\u0661',
+       # S2 (R755-02): a name tmux can read as an id, and any sigil.
+       '=$0:', '=@1:', '=%1:', '=a$:', '=a@b:', '=a%:', '$0', '@1',
+       # S2 (R755-04): edge and inner whitespace, DEL, NEL, NBSP, other controls, surrogates; then other text.
+       '= a:', '=a :', '= :', '=a b:', '=\ta:', '=a\n:', '=a\x7f:', '=\x7f:', '=a\x85:', '=\x85a:', '=\xa0a:', '=a\xa0:',
+       '=a\x00:', '=a\x1b:', '=a\x9f:', '=\ud800:', '=a\udfff:', '=\xe9:', '=\u0661:', '=a*:', '=a=:', '=a.b:',
+       '=' + 'A' * 65 + ':')
 
 
-def rule():
-    """The module's exact-target pattern, or None where the module has none (the unchanged base)."""
-    return getattr(supervisor, 'EXACT_TARGET', None)
+def setting(target, **more):
+    return dict({'target': target, 'harness': 'copilot', 'prompt': r'^> $', 'start_command': ['copilot']}, **more)
 
 
-def config(target):
-    return {'server': 'https://x.invalid', 'token': TOKEN,
-            'lanes': {LANE: {'target': target, 'harness': 'copilot', 'prompt': r'^> $', 'start_command': ['copilot']}}}
+def config(*targets):
+    lanes = {LANE if number == 0 else 'lane-key-%d' % number: setting(target) for number, target in enumerate(targets)}
+    return {'server': 'https://x.invalid', 'token': TOKEN, 'lanes': lanes}
+
+
+def wait_for(ready, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not ready():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 @unittest.skipUnless(os.name == 'posix', 'the config is checked on POSIX only')
@@ -47,8 +65,8 @@ class ConfigTargetTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / 'nudge.json'
 
-    def write(self, target):
-        self.path.write_text(json.dumps(config(target)), encoding='utf-8')
+    def write(self, value):
+        self.path.write_text(json.dumps(value), encoding='utf-8')
         os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
 
     def start(self):
@@ -57,103 +75,309 @@ class ConfigTargetTests(unittest.TestCase):
             code = supervisor.main(['--config', str(self.path), '--once'])
         return code, out.getvalue() + err.getvalue()
 
+    def refusal(self):
+        """The sentence load_config refuses with; any other result, or any other exception, is a failure."""
+        try:
+            supervisor.load_config(str(self.path))
+        except supervisor.Refused as refused:
+            return str(refused)
+        except Exception as error:
+            self.fail('load_config raised %s, not Refused' % type(error).__name__)
+        self.fail('load_config accepted the config')
+
     def test_u1_an_exact_target_is_accepted(self):
-        self.assertIsNotNone(rule(), 'the supervisor has no exact-target rule')
         for target in GOOD:
             with self.subTest(target=target):
-                self.assertIsNotNone(rule().fullmatch(target))
-                self.write(target)
+                self.write(config(target))
                 self.assertEqual(target, supervisor.load_config(str(self.path))['lanes'][LANE]['target'])
                 self.assertEqual(target, supervisor.TmuxTerminal(target).target)
 
-    def test_u2_any_other_target_is_refused_at_load_without_the_token_and_main_returns_2(self):
+    def test_u2_any_other_target_is_refused_at_load_with_the_fixed_sentence_and_main_returns_2(self):
         for target in BAD:
-            with self.subTest(target=target):
-                if rule() is not None:
-                    self.assertIsNone(rule().fullmatch(target))
-                self.write(target)
-                with self.assertRaises(supervisor.Refused) as refused:
-                    supervisor.load_config(str(self.path))
-                sentence = str(refused.exception)
-                self.assertIn('exact', sentence)
-                self.assertIn('=SESSION:', sentence)
-                self.assertNotIn(TOKEN, sentence)
-                code, shown = self.start()
-                self.assertEqual(2, code)
-                self.assertIn('refused to start', shown)
-                self.assertIn('exact', shown)
-                self.assertNotIn(TOKEN, shown)
+            with self.subTest(target=ascii(target)):
+                self.write(config(target))
+                sentence = self.refusal()
+                self.assertEqual('lane 1: ' + supervisor.TARGET_RULE, sentence)
+                self.assertEqual((2, 'nudge supervisor: refused to start: %s\n' % sentence), self.start())
+
+    def test_u5_the_rule_sentence_names_the_two_forms_and_no_other(self):
+        self.assertIn('=SESSION:', supervisor.TARGET_RULE)
+        self.assertIn('%N', supervisor.TARGET_RULE)
+        self.assertNotIn('W.P', supervisor.TARGET_RULE)
+
+    def test_u6_a_refusal_names_the_lane_by_position_and_never_repeats_operator_text(self):
+        # One string is the lane key, the target, the harness, the prompt and the token (R755-05).
+        text = 'zq-collision-51d0'
+        for label, broken in (('the target', setting(text)), ('the shape', {'target': text}),
+                              ('no setting', text),
+                              ('an empty prompt', setting('=a:', harness=text, prompt=' ')),
+                              ('a prompt that is no pattern', setting('=a:', prompt='(' + text))):
+            for position in (1, 3):
+                with self.subTest(label=label, position=position):
+                    lanes = {'key-%d' % number: setting('=a:') for number in range(1, position)}
+                    lanes[text] = broken
+                    self.write({'server': 'https://x.invalid', 'token': text, 'lanes': lanes})
+                    code, shown = self.start()
+                    self.assertEqual(2, code)
+                    self.assertIn('refused to start', shown)
+                    self.assertNotIn(text, shown)
+                    self.assertNotIn('key-', shown)
+                    if label != 'a prompt that is no pattern':
+                        self.assertIn('lane %d' % position, self.refusal())
+                        self.assertNotIn(text, self.refusal())
 
 
 class AdapterTargetTests(unittest.TestCase):
     def test_u3_the_adapter_refuses_a_target_that_is_not_exact(self):
         for target in BAD:
-            with self.subTest(target=target):
-                with self.assertRaises(ValueError) as refused:
+            with self.subTest(target=ascii(target)):
+                try:
                     supervisor.TmuxTerminal(target)
-                self.assertNotIn(TOKEN, str(refused.exception))
-                self.assertIn('exact', str(refused.exception))
+                except Exception as error:
+                    self.assertEqual((ValueError, supervisor.TARGET_RULE), (type(error), str(error)))
+                else:
+                    self.fail('the adapter accepted the target')
 
-    def test_u4_a_terminal_exists_only_when_tmux_printed_a_pane_id(self):
-        for answer, exists in (((0, ''), False), ((0, '\n'), False), ((0, '%3\n'), True), ((1, '%3\n'), False),
-                               ((1, ''), False), ((0, 'a2\n'), False), ((0, '%3 %4\n'), False)):
-            with self.subTest(answer=answer):
-                terminal = supervisor.TmuxTerminal('=a:')
+    def test_u4_a_terminal_exists_only_when_tmux_answers_with_the_target_itself(self):
+        for target, answer, exists in (
+                ('=a:', (0, 'a %3\n'), True), ('=a:', (1, 'a %3\n'), False), ('=a:', (0, ''), False),
+                ('=a:', (0, ' \n'), False), ('=a:', (0, '%3\n'), False), ('=a:', (0, 'a2 %3\n'), False),
+                ('=a:', (0, 'A %3\n'), False), ('=a:', (0, 'a \n'), False), ('=a:', (0, 'a 3\n'), False),
+                ('=a:', (0, 'a %3 %4\n'), False), ('=a:', (0, 'a %3\na %4\n'), False), ('=a:', (0, ' a %3\n'), False),
+                ('%3', (0, 'any name %3\n'), True), ('%3', (1, 'a %3\n'), False), ('%3', (0, 'a %4\n'), False),
+                ('%3', (0, 'a %33\n'), False), ('%3', (0, 'x %3 %4\n'), False), ('%3', (0, ' \n'), False),
+                ('%3', (0, ''), False)):
+            with self.subTest(target=target, answer=answer):
+                terminal = supervisor.TmuxTerminal(target)
                 terminal._run = lambda *args, answer=answer: answer
                 self.assertEqual(exists, terminal.exists())
+
+    CALLS = (('foreground', (), None), ('screen', (), ''), ('blocked', (), True), ('type_line', ('hi',), False),
+             ('restart', (['cat'],), False))
+
+    def test_u7_every_call_resolves_first_and_then_acts_by_the_pane_id_only(self):
+        for name, args, _ in self.CALLS:
+            with self.subTest(call=name):
+                terminal, calls = supervisor.TmuxTerminal('=a:'), []
+                terminal._run = lambda *sent: calls.append(sent) or (0, 'a %3\n')
+                getattr(terminal, name)(*args)
+                self.assertEqual(('display-message', '-p', '-t', '=a:', RESOLVE), calls[0])
+                self.assertEqual(2, len(calls))
+                self.assertEqual('%3', calls[1][calls[1].index('-t') + 1])
+                self.assertNotIn('=a:', ' '.join(calls[1]))
+
+    def test_u8_an_answer_that_is_not_the_target_acts_on_nothing(self):
+        for target, answer in (('=a:', (0, ' \n')), ('=a:', (0, 'a2 %3\n')), ('=a:', (1, '')), ('%3', (0, 'a %4\n'))):
+            for name, args, nothing in self.CALLS:
+                with self.subTest(target=target, answer=answer, call=name):
+                    terminal, calls = supervisor.TmuxTerminal(target), []
+                    terminal._run = lambda *sent, answer=answer: calls.append(sent) or answer
+                    self.assertEqual(nothing, getattr(terminal, name)(*args))
+                    self.assertEqual([('display-message', '-p', '-t', target, RESOLVE)], calls)
+
+
+class FakeApi:
+    def __init__(self, message):
+        self.message, self.answers = message, []
+
+    def heartbeat(self, lanes):
+        pass
+
+    def pending(self):
+        return [{'id': 'nudge-' + '0' * 24, 'lane': LANE, 'message': self.message,
+                 'message_set': nudge_messages.MESSAGE_SET}]
+
+    def claim(self, nudge_id):
+        return {'claimed': True}
+
+    def outcome(self, nudge_id, outcome, detail=None):
+        self.answers.append((outcome, detail))
+
+
+def carried(terminal, message, **lane):
+    """The outcome of one request through the real Supervisor, on a clock that does not wait."""
+    now = [1000.0]
+    api, one = FakeApi(message), {'server': 'https://x.invalid', 'token': TOKEN, 'lanes': {LANE: setting('=a:', **lane)}}
+    supervisor.Supervisor(api, one, {LANE: terminal}, clock=lambda: now[0],
+                          sleep=lambda seconds: now.__setitem__(0, now[0] + 20), log=lambda line: None).poll()
+    return api.answers
+
+
+class OutcomeTests(unittest.TestCase):
+    """C1: no session is ``failed no-session`` on both paths, also when it goes away between two looks."""
+
+    class Fake(supervisor.Terminal):
+        def __init__(self, present, screen='> ', typed=True, restarts=None):
+            self.present, self.shown, self.takes, self.restarts = list(present), screen, typed, restarts
+            self.restarted = 0
+
+        def exists(self):
+            return self.present.pop(0) if len(self.present) > 1 else self.present[0]
+
+        def foreground(self):
+            return 'copilot'
+
+        def screen(self):
+            return self.shown
+
+        def type_line(self, text):
+            return self.takes
+
+        def restart(self, command):
+            self.restarted += 1
+            return self.restarts
+
+    def test_c1_a_restart_with_no_session_is_no_session_and_restarts_nothing(self):
+        terminal = self.Fake([False])
+        self.assertEqual([('failed', 'no-session')], carried(terminal, 'restart'))
+        self.assertEqual(0, terminal.restarted)
+
+    def test_c1_a_restart_that_found_no_session_when_it_acted_is_no_session(self):
+        self.assertEqual([('failed', 'no-session')], carried(self.Fake([True], restarts=False), 'restart'))
+
+    def test_c1_a_session_that_goes_away_after_the_first_look_is_no_session(self):
+        for label, terminal in (('before the prompt check', self.Fake([True, False], screen='')),
+                                ('before the typing', self.Fake([True, False], typed=False))):
+            with self.subTest(label=label):
+                self.assertEqual([('failed', 'no-session')], carried(terminal, 'resume'))
+
+
+def private_tmux(path, base, executable):
+    """Write a wrapper that runs ``executable`` on a private server only: the adapter takes one executable."""
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write('#!/bin/sh\nTMUX_TMPDIR=%s; export TMUX_TMPDIR; unset TMUX\nexec %s -f /dev/null -L k755r2 "$@"\n'
+                     % (base, executable))
+    os.chmod(path, 0o700)
 
 
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
 class PrivateServerTests(unittest.TestCase):
-    """R1: a private tmux server (its own -L socket name, TMUX_TMPDIR in a temporary directory)."""
+    """A private tmux server (its own -L socket name, TMUX_TMPDIR in a temporary directory)."""
 
     def setUp(self):
         self.base = tempfile.mkdtemp(prefix='nudge-target-')
         self.addCleanup(shutil.rmtree, self.base, True)
-        self.env = dict(os.environ, TMUX_TMPDIR=self.base)
-        self.env.pop('TMUX', None)
-        # The adapter takes one executable: a wrapper that pins the private server.
         self.wrapper = os.path.join(self.base, 'tmux-private')
-        with open(self.wrapper, 'w', encoding='utf-8') as handle:
-            handle.write('#!/bin/sh\nTMUX_TMPDIR=%s; export TMUX_TMPDIR; unset TMUX\nexec %s -L k755r1 "$@"\n'
-                         % (self.base, shutil.which('tmux')))
-        os.chmod(self.wrapper, 0o700)
+        private_tmux(self.wrapper, self.base, shutil.which('tmux'))
         self.addCleanup(self.tmux, 'kill-server')
 
     def tmux(self, *args):
-        done = subprocess.run([self.wrapper] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=self.env, timeout=15)
+        done = subprocess.run([self.wrapper] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         return done.returncode, done.stdout.decode('utf-8', 'replace')
 
-    def shown(self, session):
-        return self.tmux('capture-pane', '-p', '-t', '=%s:' % session)[1]
+    def must(self, *args):
+        code, out = self.tmux(*args)
+        self.assertEqual(0, code, args)
+        return out.strip()
+
+    def start(self, *command):
+        """Run a tmux command that starts one pane running ``cat``; its pane id, once ``cat`` is in front."""
+        pane = self.must(*command, '-P', '-F', '#{pane_id}', 'cat')
+        self.assertTrue(wait_for(lambda: self.must('display-message', '-p', '-t', pane, '#{pane_current_command}') == 'cat'))
+        return pane
+
+    def session(self, name):
+        return self.start('new-session', '-d', '-s', name, '-x', '120', '-y', '20')
+
+    def mark(self, pane, text):
+        self.must('send-keys', '-t', pane, '-l', text)
+        self.must('send-keys', '-t', pane, 'Enter')
+        self.assertTrue(wait_for(lambda: self.shown(pane).count(text) == 2), 'the pane never showed its marker')
+
+    def shown(self, pane):
+        return self.must('capture-pane', '-p', '-t', pane)
+
+    def terminal(self, target):
+        """An adapter on ``target`` even where both guards refuse it: what is tested here is the lookup itself."""
+        terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
+        terminal.target = target
+        return terminal
+
+    def panes(self):
+        return self.must('list-panes', '-a', '-F', '#{session_name} #{window_index} #{pane_id} #{pane_pid}')
+
+    def assert_no_session(self, target, panes):
+        """Neither request reaches any pane, and each is answered ``failed no-session``."""
+        before = {pane: self.shown(pane) for pane in panes}
+        listed = self.panes()
+        for message in ('resume', 'restart'):
+            with self.subTest(target=target, message=message):
+                answers = carried(self.terminal(target), message, harness='cat', prompt='.*', start_command=['cat'])
+                time.sleep(0.2)
+                self.assertEqual([('failed', 'no-session')], answers)
+                self.assertEqual(before, {pane: self.shown(pane) for pane in panes})
+                self.assertEqual(listed, self.panes())
+        with self.subTest(target=target, call='exists and type_line'):
+            self.assertFalse(self.terminal(target).exists())
+            self.assertFalse(self.terminal(target).type_line('direct'))
+            time.sleep(0.2)
+            self.assertEqual(before, {pane: self.shown(pane) for pane in panes})
 
     def test_r1_an_exact_target_reaches_only_its_session_and_nothing_once_it_is_gone(self):
-        for session in ('a', 'a2'):
-            self.assertEqual(0, self.tmux('new-session', '-d', '-s', session, '-x', '120', '-y', '20', 'cat')[0])
-        time.sleep(0.3)
-        self.tmux('send-keys', '-t', '=a2:', '-l', 'MARK-A2')
-        self.tmux('send-keys', '-t', '=a2:', 'Enter')
-        time.sleep(0.3)
-        before = self.shown('a2')
-        self.assertIn('MARK-A2', before)
+        first, second = self.session('a'), self.session('a2')
+        self.mark(second, 'MARK-A2')
+        before = self.shown(second)
+        for target, text in (('=a:', 'by-name'), (first, 'by-pane')):
+            terminal = supervisor.TmuxTerminal(target, tmux=self.wrapper)
+            self.assertTrue(terminal.exists())
+            self.assertEqual('cat', terminal.foreground())
+            self.assertTrue(terminal.type_line(text))
+            self.assertTrue(wait_for(lambda: text in terminal.screen()))
+            self.assertNotIn('MARK-A2', terminal.screen())
+        self.assertEqual([('restarted', None)], carried(self.terminal('=a:'), 'restart', harness='cat', prompt='.*',
+                                                        start_command=['sh', '-c', 'echo ready; exec cat']))
+        self.assertEqual(before, self.shown(second))
+        self.must('kill-session', '-t', '=a')
+        for target in ('=a:', first):
+            self.assert_no_session(target, [second])
 
-        terminal = supervisor.TmuxTerminal('=a:', tmux=self.wrapper)
-        self.assertTrue(terminal.exists())
-        self.assertTrue(terminal.type_line('hello-a'))
-        time.sleep(0.3)
-        self.assertIn('hello-a', terminal.screen())
-        self.assertNotIn('MARK-A2', terminal.screen())
-        self.assertEqual(before, self.shown('a2'))
+    def test_r2_a_missing_window_or_pane_types_nothing_and_is_no_session(self):
+        # R755-01 and R755-03: with no window 1, "1" finds the window NAMED 123long; a missing one finds the active one.
+        old = self.session('a2')
+        pane = self.start('new-window', '-d', '-t', '=a2:5', '-n', '123long')
+        self.must('kill-pane', '-t', old)
+        self.mark(pane, 'MARK-5')
+        for target in ('=a2:1.0', '=a2:5.9', '=a2:8.0', '%999'):
+            self.assert_no_session(target, [pane])
 
-        self.assertEqual(0, self.tmux('kill-session', '-t', '=a')[0])
-        self.assertEqual(1, self.tmux('has-session', '-t', '=a')[0])
-        self.assertFalse(terminal.exists())
-        self.assertFalse(terminal.type_line('after-kill'))
-        self.assertIsNone(terminal.foreground())
-        time.sleep(0.3)
-        self.assertEqual(before, self.shown('a2'))
-        self.assertEqual(0, self.tmux('has-session', '-t', '=a2')[0])
+    def test_r3_a_session_named_like_an_id_does_not_reach_the_session_with_that_id(self):
+        # R755-02: a2 is the first session, so its id is $0; the second one is literally NAMED $0.
+        first, second = self.session('a2'), self.session('$0')
+        self.assertEqual('$0', self.must('display-message', '-p', '-t', first, '#{session_id}'))
+        self.assertEqual('$0', self.must('display-message', '-p', '-t', second, '#{session_name}'))
+        self.mark(first, 'MARK-A2')
+        self.mark(second, 'MARK-ID')
+        self.assert_no_session('=$0:', [first, second])
+
+    def test_r4_a_session_replaced_after_the_lookup_is_not_typed_to(self):
+        self.session('a')
+        self.session('a2')
+        terminal, run, fresh = supervisor.TmuxTerminal('=a:', tmux=self.wrapper), None, []
+        run = terminal._run
+
+        def swap(*args):
+            answer = run(*args)
+            if not fresh:
+                self.must('kill-session', '-t', '=a')
+                fresh.append(self.session('a'))
+            return answer
+        terminal._run = swap
+        self.assertFalse(terminal.type_line('for-the-old-one'))
+        time.sleep(0.2)
+        self.assertNotIn('for-the-old-one', self.shown(fresh[0]))
+
+    def test_r5_the_private_wrapper_works_under_a_directory_with_a_space(self):
+        # R755-07: the socket directory and the executable both hold a space and a quote.
+        base = os.path.join(self.base, "it's a dir")
+        os.mkdir(base)
+        executable = os.path.join(base, 'my tmux')
+        os.symlink(shutil.which('tmux'), executable)
+        self.wrapper = os.path.join(base, 'tmux-private')
+        private_tmux(self.wrapper, base, executable)
+        self.addCleanup(self.tmux, 'kill-server')
+        self.assertEqual(0, self.tmux('new-session', '-d', '-s', 'a', 'cat')[0])
+        self.assertTrue(supervisor.TmuxTerminal('=a:', tmux=self.wrapper).exists())
+        self.assertTrue(os.path.exists(os.path.join(base, 'tmux-%d' % os.getuid(), 'k755r2')))
 
 
 if __name__ == '__main__':

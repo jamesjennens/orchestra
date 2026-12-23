@@ -32,6 +32,8 @@ import supervisor
 TOKEN = 'tok-secret-7f3a9c1e5b'
 POSIX_ONLY = {'fcntl', 'pwd', 'grp', 'termios', 'tty', 'pty', 'resource', 'curses', 'readline', 'posix', 'syslog'}
 LANE = 'usr_0123456789abcdef'
+#: What the tmux adapter asks first in every call: whose pane the target is (kittrial-5bb.755 S3).
+RESOLVE = '#{session_name} #{pane_id}'
 
 
 class FakeTerminal(supervisor.Terminal):
@@ -147,11 +149,13 @@ class TypingTests(unittest.TestCase):
                               ((0, ''), False), ((1, supervisor.TYPED + '\n'), False)):
             with self.subTest(answer=answer):
                 terminal, calls = supervisor.TmuxTerminal('%1'), []
-                terminal._run = lambda *args, answer=answer: calls.append(args) or answer
+                terminal._run = lambda *args, answer=answer: calls.append(args) or (
+                    (0, 'a %1\n') if args[-1] == RESOLVE else answer)
                 self.assertEqual(typed, terminal.type_line('it\'s "x" $HOME; #{a}'))
-                self.assertEqual(1, len(calls))
-                self.assertEqual(('if-shell', '-F', '-t', '%1', '#{||:#{pane_in_mode},#{pane_dead}}'), calls[0][:5])
-                self.assertIn('-l "it\'s \\"x\\" \\$HOME\\; \\#{a}"', calls[0][6])
+                self.assertEqual(2, len(calls))  # the lookup (kittrial-5bb.755 S3), then the ONE command that types
+                self.assertEqual(('display-message', '-p', '-t', '%1', RESOLVE), calls[0])
+                self.assertEqual(('if-shell', '-F', '-t', '%1', '#{||:#{pane_in_mode},#{pane_dead}}'), calls[1][:5])
+                self.assertIn('-l "it\'s \\"x\\" \\$HOME\\; \\#{a}"', calls[1][6])
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
     def test_on_a_private_tmux_server_the_text_is_typed_when_free_and_nothing_is_typed_in_copy_mode(self):
@@ -180,12 +184,14 @@ class TypingTests(unittest.TestCase):
                                 ((0, ''), True), ((1, ''), True), ((0, 'x'), True)):
             with self.subTest(answer=answer):
                 terminal = supervisor.TmuxTerminal('%1')
-                terminal._run = lambda *args, answer=answer: answer
+                terminal._run = lambda *args, answer=answer: (0, 'a %1\n') if args[-1] == RESOLVE else answer
                 self.assertEqual(blocked, terminal.blocked())
 
     def test_what_a_pane_shows_is_decoded_with_replacement_never_an_error(self):
-        done = subprocess.CompletedProcess(['tmux'], 0, stdout=b'caf\xc3\xa9 \xff\xfe\n> ', stderr=b'')
-        with mock.patch.object(supervisor.subprocess, 'run', return_value=done):
+        def run(args, **_):
+            shown = b'a %1\n' if args[-1] == RESOLVE else b'caf\xc3\xa9 \xff\xfe\n> '
+            return subprocess.CompletedProcess(args, 0, stdout=shown, stderr=b'')
+        with mock.patch.object(supervisor.subprocess, 'run', side_effect=run):
             shown = supervisor.TmuxTerminal('%1').screen()
         self.assertEqual('caf\u00e9 \ufffd\ufffd\n> ', shown)
 
