@@ -2705,11 +2705,14 @@ def premerge(args, cli):
         print(said, file=sys.stderr)
         if options.json:
             emit(json.dumps({'task': options.task, 'head': options.head.lower(), 'approved': False,
-                             'message': PREMERGE_READ_FAILED}, sort_keys=True) + '\n', sys.stdout)
+                             'message': PREMERGE_READ_FAILED}, sort_keys=True) + '\n', sys.stdout, 3)
         return 3
 
-    def emit(output, stream):
-        if cli.out and stream is sys.stdout:
+    def emit(output, stream, code):
+        # r3a (C-R750S2-30): --out FILE is written ONLY on exit 0. On a nonzero exit (a failed
+        # read or a refusal) FILE is neither created nor truncated (CLI contract, --out), and the
+        # --json answer goes to stdout instead.
+        if cli.out and stream is sys.stdout and code == 0:
             Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
         else:
             stream.write(output)
@@ -2742,7 +2745,7 @@ def premerge(args, cli):
         output = server_text(message) + '\n'
     # --json answers on stdout either way; the plain text of a refusal goes to stderr.
     stream = sys.stdout if code == 0 or options.json else sys.stderr
-    emit(output, stream)
+    emit(output, stream, code)
     return code
 
 
