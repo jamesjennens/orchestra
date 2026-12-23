@@ -214,7 +214,7 @@ def _place(key, value, launch_folder, script_roots, owner, start, owner_of):
     folder, _, name = value.rpartition('/')
     if key == 'launcher':
         return None if folder == launch_folder and LAUNCHER.fullmatch(name) else 'outside-folder'
-    if not any(value.startswith(root.rstrip('/') + '/') for root in script_roots):
+    if not any(lane_io.plain_path(root) and value.startswith(root + '/') for root in script_roots):
         return 'outside-folder'
     try:
         lane_io.look(value, owner, start=start, owner_of=owner_of)
