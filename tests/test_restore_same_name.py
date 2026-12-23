@@ -43,13 +43,17 @@ POSIX_LOCKS_REASON = 'restore-new --same-name needs POSIX flock (fcntl with LOCK
 NAME = 'alpha'
 SERVER_DATABASES = 'Database\ninformation_schema\nmysql\n'
 # kittrial-9oyn r2 SN2: a refusal under the locks names the lock files restore-new has written by then.
+# kittrial-9oyn r3 item 10: and the interface lock admin.main takes first, when this run created it.
 LOCK_FILES = ('office-service.lock', 'backups/alpha.lock', 'backups/alpha.restore.lock')
-LOCKS_OFFICE = (r'Nothing was restored and no project was created; the only file restore-new has written is its '
-                r'empty lock file office-service\.lock\.')
+LOCKS_INTERFACE = (r'Nothing was restored and no project was created; the only file restore-new has written is its '
+                   r'empty lock file \.interface-mutations\.lock\.')
+LOCKS_OFFICE = (r'Nothing was restored and no project was created; the only files restore-new has written are its '
+                r'empty lock files \.interface-mutations\.lock and office-service\.lock\.')
 LOCKS_BACKUP = (r'Nothing was restored and no project was created; the only files restore-new has written are its '
-                r'empty lock files office-service\.lock and backups/alpha\.lock\.')
+                r'empty lock files \.interface-mutations\.lock, office-service\.lock and backups/alpha\.lock\.')
 LOCKS_ALL = (r'Nothing was restored and no project was created; the only files restore-new has written are its '
-             r'empty lock files office-service\.lock, backups/alpha\.lock and backups/alpha\.restore\.lock\.')
+             r'empty lock files \.interface-mutations\.lock, office-service\.lock, backups/alpha\.lock and '
+             r'backups/alpha\.restore\.lock\.')
 
 
 @unittest.skipUnless(POSIX_LOCKS, POSIX_LOCKS_REASON)
@@ -135,7 +139,7 @@ class Refusals(SameNameBase):
 
     def test_r1_same_name_with_two_different_names(self):
         self.assert_refused(r'^--same-name restores a backup into the project of the same name: give the name twice '
-                            r'\(restore-new NAME NAME --same-name\)\. Nothing was changed\.$',
+                            r'\(restore-new NAME NAME --same-name\)\. ' + LOCKS_INTERFACE + '$',
                             '--same-name', destination='beta')
 
     def test_r2_same_name_without_the_flag_keeps_todays_sentence_as_its_prefix(self):
@@ -146,7 +150,7 @@ class Refusals(SameNameBase):
         (self.root / 'projects' / NAME).mkdir()
         (self.root / 'projects' / NAME / 'something').write_text('x')
         self.assert_refused(r'^restore-new --same-name: project alpha already exists in this runtime\. A same-name '
-                            r'restore is only for a runtime that does not hold it\. Nothing was changed\.$', '--same-name')
+                            r'restore is only for a runtime that does not hold it\. ' + LOCKS_INTERFACE + '$', '--same-name')
 
     def test_r3_a_creation_record_of_that_name(self):
         project_creation.write_record(self.root, NAME, {'project': NAME, 'by': 'host', 'state': 'started',
@@ -164,7 +168,7 @@ class Refusals(SameNameBase):
         (self.root / 'http-state.json').write_text(json.dumps(
             {'schema_version': 1, 'projects': {'proj_1': {'name': 'Alpha', 'archived': True}}}), encoding='utf-8')
         self.assert_refused(r'^restore-new --same-name: the web state of this runtime lists project alpha as '
-                            r'archived\. Restore into a runtime that does not hold it\. Nothing was changed\.$',
+                            r'archived\. Restore into a runtime that does not hold it\. ' + LOCKS_INTERFACE + '$',
                             '--same-name')
 
     def test_r5_a_live_web_registration_of_that_name_is_not_a_refusal(self):
@@ -428,7 +432,7 @@ class ArchivedNameUnderTheLockR2(SameNameBase):
             {'password': 'x', 'unit': 'none', 'port': '3306', 'http_state': str(self.root / 'gone.json')}),
             encoding='utf-8')
         self.refused_state(r'^restore-new --same-name: the web state .*gone\.json.* cannot be read \(.+\), so an '
-                           r'archived project of that name cannot be ruled out\. Nothing was changed\.$')
+                           r'archived project of that name cannot be ruled out\. ' + LOCKS_INTERFACE + '$')
 
     def write_state(self, document):
         (self.root / 'http-state.json').write_text(json.dumps(document), encoding='utf-8')
@@ -585,6 +589,143 @@ class NoPosixLocking(unittest.TestCase):
             def flock(self, fd, op):
                 raise AssertionError('a lock without LOCK_NB would wait; it must refuse instead')
         self.refuse(Partial())
+
+
+class StrictDiscoveryR3(SameNameBase):
+    """kittrial-9oyn r3 item 8 (C-R2-08, A-R2-03): in strict mode the default web state is absent only when lstat
+    says nothing is there. Anything else at the default path (a FIFO, a folder, a link, dangling or not) is
+    refused as a configured path is, before the lock and again under it; an ``archived`` that is not a JSON
+    boolean is refused."""
+
+    def default(self):
+        return self.root / 'http-state.json'
+
+    def refused(self, pattern=r'^restore-new --same-name: the web state .*http-state\.json.* cannot be read \(.+\), '
+                              r'so an archived project of that name cannot be ruled out\. '):
+        before = self.family_bytes()
+        with self.assertRaisesRegex(ValueError, pattern):
+            self.run_restore('--same-name')
+        self.created.assert_not_called()
+        self.assertEqual(self.family_bytes(), before)
+        self.assertFalse((self.root / 'restore-held').exists())
+
+    def test_strict_discovery_returns_whatever_is_at_the_default_path(self):
+        target = self.root / 'elsewhere.json'
+        makers = {'fifo': lambda path: os.mkfifo(str(path)), 'folder': lambda path: path.mkdir(),
+                  'dangling link': lambda path: path.symlink_to(self.root / 'gone.json'),
+                  'link to a folder': lambda path: (target.mkdir(), path.symlink_to(target))}
+        for what, make in makers.items():
+            with self.subTest(what=what):
+                make(self.default())
+                try:
+                    self.assertEqual(admin.resolve_http_state_path(self.root, strict=True),
+                                     (self.default(), 'default'))
+                finally:
+                    if self.default().is_dir() and not self.default().is_symlink():
+                        self.default().rmdir()
+                    else:
+                        self.default().unlink()
+                    if target.is_dir():
+                        target.rmdir()
+        self.assertEqual(admin.resolve_http_state_path(self.root, strict=True), (None, None))
+
+    def test_a_fifo_at_the_default_path_refuses_without_blocking(self):
+        os.mkfifo(str(self.default()))
+        self.refused()
+
+    def test_a_folder_at_the_default_path_refuses(self):
+        self.default().mkdir()
+        self.refused()
+
+    def test_a_dangling_link_at_the_default_path_refuses(self):
+        self.default().symlink_to(self.root / 'gone.json')
+        self.refused()
+
+    def test_a_default_entry_that_appears_before_the_lock_is_refused_under_it(self):
+        real = admin.office_service_lock
+
+        def lock(root, **options):
+            fd = real(root, **options)
+            # After the check before the lock, while this restore holds it: a dangling link at the default path.
+            (root / 'http-state.json').symlink_to(root / 'gone.json')
+            return fd
+        with patch.object(admin, 'office_service_lock', side_effect=lock):
+            self.refused(r'^restore-new --same-name: the web state .*http-state\.json.* cannot be read \(.+\), so an '
+                         r'archived project of that name cannot be ruled out\. ' + LOCKS_BACKUP + '$')
+
+    def test_an_archived_field_that_is_not_a_json_boolean_refuses(self):
+        for value in ('yes', 'true', 1, 0, None, [], {}, 'MISSING'):
+            with self.subTest(archived=value):
+                project = {'name': NAME} if value == 'MISSING' else {'name': NAME, 'archived': value}
+                self.default().write_text(json.dumps({'schema_version': 1, 'projects': {'proj_1': project}}),
+                                          encoding='utf-8')
+                self.refused()
+
+    def test_an_archived_field_of_another_project_that_is_not_a_boolean_refuses(self):
+        self.default().write_text(json.dumps({'schema_version': 1, 'projects': {
+            'proj_1': {'name': NAME, 'archived': False}, 'proj_2': {'name': 'beta', 'archived': 'no'}}}),
+            encoding='utf-8')
+        self.refused()
+
+
+class FilesNamedR3(SameNameBase):
+    """kittrial-9oyn r3 item 10 (C-R2-10, A-R2-04): a refusal names every file restore-new created or kept, the
+    interface lock taken first included, and tells a lock file that was already there from one it created. It
+    never says "Nothing was changed." when it created a file."""
+
+    def test_same_name_with_the_web_state_flag_names_the_office_lock_it_created(self):
+        self.assertFalse((self.root / 'office-service.lock').exists())
+        with patch.object(admin, 'http_service_processes', return_value=[4242]), \
+                self.assertRaises(ValueError) as raised:
+            self.run_restore('--same-name', '--restore-http-state', '--credentials', 'keep')
+        self.assertTrue((self.root / 'office-service.lock').exists())
+        self.assertNotIn('Nothing was changed', str(raised.exception))
+        self.assertTrue(str(raised.exception).endswith(
+            'Nothing was restored and no project was created; the only files restore-new has written are its '
+            'empty lock files .interface-mutations.lock and office-service.lock.'), str(raised.exception))
+
+    def test_the_web_state_flag_alone_names_the_office_lock_it_created(self):
+        (self.backups / 'beta').mkdir()
+        with patch.object(admin, 'http_service_processes', return_value=[4242]), \
+                self.assertRaises(ValueError) as raised:
+            self.run_restore('--restore-http-state', '--credentials', 'keep', destination='beta')
+        self.assertTrue((self.root / 'office-service.lock').exists())
+        self.assertNotIn('Nothing was changed', str(raised.exception))
+        self.assertIn('office-service.lock', str(raised.exception))
+
+    def test_lock_files_that_were_already_there_are_told_apart(self):
+        for lock in ('.interface-mutations.lock', 'office-service.lock'):
+            (self.root / lock).write_bytes(b'')
+        self.sql.return_value = SERVER_DATABASES + NAME + '\n'
+        with self.assertRaises(ValueError) as raised:
+            self.run_restore('--same-name')
+        self.assertTrue(str(raised.exception).endswith(
+            'Nothing was restored and no project was created; the only files restore-new has written are its empty '
+            'lock files backups/alpha.lock and backups/alpha.restore.lock. The lock files .interface-mutations.lock '
+            'and office-service.lock were already there and were left as they were.'), str(raised.exception))
+        # Every lock file already there and a refusal before the office lock: nothing was created.
+        (self.root / 'projects' / NAME).mkdir()
+        (self.root / 'projects' / NAME / 'something').write_text('x')
+        with self.assertRaisesRegex(ValueError, r'does not hold it\. Nothing was changed\.$'):
+            self.run_restore('--same-name')
+
+    def test_a_held_copy_that_cannot_be_removed_is_named_as_kept(self):
+        import shutil
+        real = shutil.copy2
+
+        def fail_on_the_sidecar(src, dst, *args, **kwargs):
+            if str(src).endswith('alpha.coordination.json'):
+                raise OSError(28, 'No space left on device')
+            return real(src, dst, *args, **kwargs)
+
+        with patch.object(shutil, 'copy2', side_effect=fail_on_the_sidecar), \
+                patch.object(shutil, 'rmtree', return_value=None), frozen_gmtime(), \
+                self.assertRaises(ValueError) as raised:
+            self.run_restore('--same-name')
+        kept = self.root / 'restore-held' / ('alpha-' + STAMP)
+        self.assertTrue(kept.is_dir())
+        self.assertIn('could not remove restore-held/alpha-%s and restore-held, which it made; they are kept.'
+                      % STAMP, str(raised.exception))
 
 
 if __name__ == '__main__':
