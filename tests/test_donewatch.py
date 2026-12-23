@@ -217,6 +217,29 @@ class PrivilegeTests(unittest.TestCase):
         self.assertFalse([l for l in rig.lines if ' FIRED ' in l])
         self.assertEqual(1, len(watcher.watches()))
 
+    def test_t1c_the_calls_guard_refuses_a_second_call_for_one_user_below_the_total(self):
+        rig = Rig(self, users=['lane1', 'lane2'])
+        watcher = rig.watcher()
+        for user in ('lane1', 'lane2'):
+            watcher.add(user, rig.folder(user, 'a'), 'DONE-a')
+        first, _ = watcher.plan_calls(watcher.watches())
+        with mock.patch.object(watcher, 'plan_calls', return_value=[first, first]):
+            watcher.run_pass()
+        self.assertEqual(['call lane1'], rig.sudo_calls())
+        self.assertIn(' ABORTED calls-guard ', last_pass(rig.lines))
+        self.assertEqual(2, len(watcher.watches()))
+
+    def test_t1c_the_calls_guard_refuses_a_call_for_a_user_without_watches(self):
+        rig = Rig(self, users=['lane1', 'lane2'])
+        watcher = rig.watcher()
+        watcher.add('lane1', rig.folder('lane1', 'a'), 'DONE-a')
+        [first] = watcher.plan_calls(watcher.watches())
+        extra = donewatch.Call('lane2', [SUDO, '-n', '-u', 'lane2'] + first.argv[4:], first.roots, True)
+        with mock.patch.object(watcher, 'plan_calls', return_value=[first, extra]):
+            watcher.run_pass()
+        self.assertEqual(['call lane1'], rig.sudo_calls())
+        self.assertIn(' ABORTED calls-guard ', last_pass(rig.lines))
+
     def test_the_call_is_an_argument_list_with_sudo_n_u_and_stat_without_follow(self):
         rig = Rig(self)
         watcher = rig.watcher()
@@ -826,6 +849,48 @@ class EvidenceTests(unittest.TestCase):
                 self.rig.answer(self.chain + [bad, record(self.marker)])
                 self.check_no_evidence('1')
 
+    def test_an_mtime_outside_signed_64_bit_seconds_voids_the_call(self):
+        for mtime in (2 ** 63, 10 ** 19, 10 ** 20 - 1, -1, -5):
+            with self.subTest(mtime=mtime):
+                self.setUp()
+                self.watcher.add('lane1', self.folder, 'DONE-k1')
+                self.rig.answer(self.chain + [record(self.marker, mtime=mtime)])
+                self.check_no_evidence('1')
+        for mtime in (0, 2 ** 63 - 1):
+            with self.subTest(mtime=mtime):
+                self.setUp()
+                self.watcher.add('lane1', self.folder, 'DONE-k1')
+                self.rig.answer(self.chain + [record(self.marker, mtime=mtime)])
+                self.watcher.run_pass()
+                self.assertEqual(1, len([l for l in self.verdicts() if l.endswith(' mtime=%d' % mtime)]))
+
+    def test_a_mode_without_a_known_file_type_voids_the_call(self):
+        # No type bits, two types that do not exist, and a regular file with bits above the 16 of a mode.
+        for mode in ('1a4', '0', '31a4', 'f1a4', '181a4', 'ffff81a4'):
+            for place in ('marker', 'folder'):
+                with self.subTest(mode=mode, place=place):
+                    self.setUp()
+                    self.watcher.add('lane1', self.folder, 'DONE-k1')
+                    self.rig.answer(self.chain + [record(self.marker, mode)] if place == 'marker' else
+                                    self.chain[:2] + [record(self.folder, mode), record(self.marker)])
+                    self.check_no_evidence('1')
+
+    def test_every_real_wrong_type_is_still_refused_as_a_wrong_type(self):
+        for mode in ('a1ff', '11a4', '41ed', 'c1ed', '21b6', '61b0'):  # link, FIFO, folder, socket, char, block
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.watcher.add('lane1', self.folder, 'DONE-k1')
+                self.rig.answer(self.chain + [record(self.marker, mode)])
+                self.watcher.run_pass()
+                self.assertEqual(['refused-not-regular'], [l.split()[3] for l in self.verdicts()])
+                self.assertEqual('0', field(last_pass(self.rig.lines), 'errors'))
+
+    def test_a_real_fifo_is_refused_and_never_opened(self):
+        self.watcher.add('lane1', self.folder, 'DONE-k1')
+        os.mkfifo(self.marker)
+        self.watcher.run_pass()
+        self.assertEqual(['refused-not-regular'], [l.split()[3] for l in self.verdicts()])
+
     def test_a_record_nobody_asked_for_voids_the_call(self):
         self.watcher.add('lane1', self.folder, 'DONE-k1')
         self.rig.answer(self.chain + [record(self.marker), record(self.marker + 'x')])
@@ -942,12 +1007,91 @@ class RunnerTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(1, len(started_processes))
         self.assertEqual(['1', '1'], [field(l, 'errors') for l in pass_lines(rig.lines)])
+        for name, counted in (('calls', ['1', '1']), ('launched', ['1', '0']), ('sudo', ['1', '0'])):
+            self.assertEqual(counted, [field(l, name) for l in pass_lines(rig.lines)], name)
         self.assertEqual(1, len(watcher.watches()))
         end(started_processes[0])
         rig.sudo.write_text('#!/bin/sh\nshift 4\nexec "$@"\n', encoding='utf-8')
         watcher.call_timeout = 10
         watcher.run_pass()
-        self.assertEqual('0', field(last_pass(rig.lines), 'errors'))
+        self.assertEqual(('0', '1', '1'), tuple(field(last_pass(rig.lines), n) for n in ('errors', 'launched', 'sudo')))
+
+    def test_a_program_that_cannot_be_started_is_an_attempt_and_no_launch(self):
+        rig = Rig(self, users=['lane1', 'lane2'])
+        watcher = rig.watcher(own_user='lane2')
+        for user in ('lane1', 'lane2'):
+            watcher.add(user, rig.folder(user, 'a'), 'DONE-a')
+        rig.sudo.unlink()
+        watcher.run_pass()
+        line = last_pass(rig.lines)
+        self.assertEqual(('2', '1', '0', '1'), tuple(field(line, n) for n in ('calls', 'launched', 'sudo', 'errors')))
+
+
+def accepted(test, action):
+    """The result of ``action``; a refusal is an assertion failure, never an error."""
+    try:
+        return action()
+    except donewatch.Refused as error:
+        test.fail('refused: %s' % error)
+
+
+def of_another_user(*paths):
+    """``os.lstat`` as if another account owned these paths: a test cannot chown."""
+    real, paths = os.lstat, {str(path) for path in paths}
+
+    def lstat(path, **more):
+        info = real(path, **more)
+        if str(path) not in paths:
+            return info
+        return os.stat_result(info[:4] + (info.st_uid + 1,) + info[5:10])
+    return mock.patch.object(os, 'lstat', lstat)
+
+
+class OwnUserTests(unittest.TestCase):
+    """C-R754-20: stat runs as the PM only below a root the PM owns; another account's tree needs its lane user."""
+
+    def setUp(self):
+        needs_program(self)
+        self.rig = Rig(self, users=['lane1', 'lane2'])
+        self.root = self.rig.roots['lane1']
+        self.watcher = self.rig.watcher(own_user='lane1')
+        self.folder = self.rig.folder('lane1', 'a')
+        self.rig.touch(os.path.join(self.folder, 'DONE-a'))
+
+    def check_add_refused(self, folder):
+        with self.assertRaisesRegex(donewatch.Refused, 'register the lane user'):
+            self.watcher.add('lane1', folder, 'DONE-a')
+        self.assertEqual([], self.watcher.watches())
+
+    def test_an_own_user_watch_on_a_root_of_another_uid_is_refused(self):
+        with of_another_user(self.root):
+            self.check_add_refused(self.folder)
+            # The same root is no reason to refuse a lane user: sudo makes the lookup as that user.
+            accepted(self, lambda: self.watcher.add('lane2', self.rig.folder('lane2', 'a'), 'DONE-a'))
+
+    def test_a_real_folder_of_another_uid_is_refused(self):
+        if os.lstat('/usr').st_uid == os.getuid():
+            self.skipTest('this account owns /usr')
+        self.rig.write_config({'users': {'lane1': ['/usr']}})
+        self.watcher = self.rig.watcher(own_user='lane1')
+        self.check_add_refused('/usr/lib')
+
+    def test_an_own_user_watch_on_a_root_that_is_not_there_is_refused(self):
+        self.rig.write_config({'users': {'lane1': [str(self.rig.base / 'gone')]}})
+        self.watcher = self.rig.watcher(own_user='lane1')
+        self.check_add_refused(str(self.rig.base / 'gone' / 'a'))
+
+    def test_a_stored_own_user_watch_on_a_root_of_another_uid_is_refused_without_a_call(self):
+        wid = self.watcher.add('lane1', self.folder, 'DONE-a')
+        with of_another_user(self.root):
+            self.watcher.run_pass()
+        self.assertEqual([], [l for l in self.rig.lines if ' FIRED ' in l])
+        self.assertEqual(1, len([l for l in self.rig.lines
+                                 if ' REFUSED refused-root-not-own lane1 %s %s' % (self.folder, wid) in l]))
+        self.assertEqual([], self.rig.ran)
+        line = last_pass(self.rig.lines)
+        self.assertEqual(('0', '1', '0'), tuple(field(line, n) for n in ('calls', 'refused', 'errors')))
+        self.assertEqual([], self.watcher.watches())
 
 
 class TrustTests(unittest.TestCase):
@@ -1007,6 +1151,55 @@ class TrustTests(unittest.TestCase):
                     self.assertEqual(2, code, shown)
                     self.assertIn('config folder', shown)
                 self.assertEqual(['donewatch.json'], os.listdir(rig.home))
+
+    def other_instance(self, rig):
+        """A second config folder, and a link in the first one that leads just below it."""
+        other = rig.base / 'other'
+        (other / 'deep').mkdir(parents=True)
+        os.chmod(other, 0o700)
+        shutil.copy2(rig.config_path, other / 'donewatch.json')
+        os.symlink(other / 'deep', rig.home / 'link')
+        return other
+
+    def test_a_link_and_a_parent_step_cannot_pair_one_config_with_another_folders_state(self):
+        rig = Rig(self)
+        other = self.other_instance(rig)
+        self.assertEqual(0, rig.main('add', '--user', 'lane1', '--dir', rig.folder('lane1', 'a'), '--done', 'DONE-a')[0])
+        before = rig.state_bytes()
+        rig.config_path = rig.home / 'link' / '..' / 'donewatch.json'  # the kernel opens other/donewatch.json
+        self.assertTrue(os.path.samefile(rig.config_path, other / 'donewatch.json'))
+        self.assertEqual((0, ''), rig.main('list'))
+        self.assertEqual(0, rig.main('add', '--user', 'lane1', '--dir', rig.folder('lane1', 'b'), '--done', 'DONE-b')[0])
+        self.assertEqual(0, rig.main('run', '--once')[0])
+        self.assertEqual(before, rig.state_bytes())
+        self.assertFalse((rig.home / 'donewatch.log').exists())
+        self.assertEqual({'deep', 'donewatch.json', 'donewatch.state.json', 'donewatch.log', 'donewatch.lock',
+                          'donewatch.run.lock'}, set(os.listdir(other)))
+
+    def test_the_config_folder_is_resolved_once(self):
+        rig = Rig(self)
+        other = self.other_instance(rig)
+        door = rig.base / 'door'
+        os.symlink(rig.home, door)
+        rig.config_path = door / 'donewatch.json'
+        with mock.patch.object(os, 'open', side_effect=os.open) as opened:
+            watcher = accepted(self, rig.watcher)
+        self.assertEqual([str(rig.home / 'donewatch.json')], [str(call.args[0]) for call in opened.call_args_list])
+        door.unlink()
+        os.symlink(other, door)
+        watcher.add('lane1', rig.folder('lane1', 'a'), 'DONE-a')
+        watcher.run_pass()
+        self.assertEqual({'deep', 'donewatch.json'}, set(os.listdir(other)))
+        self.assertTrue((rig.home / 'donewatch.state.json').exists())
+
+    def test_the_checked_folder_must_be_a_real_folder(self):
+        rig = Rig(self)
+        os.symlink(rig.home, rig.base / 'door')
+        for path in (rig.base / 'door', rig.config_path):
+            with self.subTest(path=path.name):
+                with self.assertRaisesRegex(donewatch.Refused, 'not a folder'):
+                    donewatch.check_home(str(path))
+        donewatch.check_home(str(rig.home))
 
     def test_a_config_folder_of_another_user_is_refused(self):
         rig = Rig(self)
@@ -1185,6 +1378,22 @@ class LogTests(unittest.TestCase):
         self.assertEqual((donewatch.LOG_MAX_BYTES, 0o640),
                          (self.log.stat().st_size, stat.S_IMODE(self.log.stat().st_mode)))
 
+    def test_a_log_whose_mode_is_not_exactly_600_is_left_alone(self):
+        for mode in (0o700, 0o1600):
+            with self.subTest(mode=oct(mode)):
+                self.setUp()
+                self.seed(self.log, 9, mode)
+                self.check_unwritable()
+                self.assertIn('chmod 600', [l for l in self.rig.lines if ' LOG-UNWRITABLE ' in l][0])
+                self.assertEqual((9, mode), (self.log.stat().st_size, stat.S_IMODE(self.log.stat().st_mode)))
+
+    def test_an_old_log_of_exactly_the_bound_is_replaced(self):
+        self.seed(self.log, donewatch.LOG_MAX_BYTES)
+        self.seed(self.old, donewatch.LOG_MAX_BYTES)
+        self.watcher.run_pass()
+        self.assertEqual([], [l for l in self.rig.lines if ' LOG-UNWRITABLE ' in l])
+        self.assertEqual(1, len(self.rig.log_lines()))
+
     def test_an_oversized_log_is_not_promoted(self):
         self.seed(self.log, donewatch.LOG_MAX_BYTES + 1)
         self.check_unwritable()
@@ -1193,6 +1402,9 @@ class LogTests(unittest.TestCase):
 
     def test_an_old_log_that_is_not_ours_is_left_alone(self):
         for name, make in (('group-readable', lambda: self.seed(self.old, 9, 0o640)),
+                           ('owner-executable', lambda: self.seed(self.old, 9, 0o700)),
+                           ('read-only', lambda: self.seed(self.old, 9, 0o400)),
+                           ('oversized', lambda: self.seed(self.old, donewatch.LOG_MAX_BYTES + 1)),
                            ('link', lambda: os.symlink(self.rig.config_path, self.old)),
                            ('folder', lambda: self.old.mkdir())):
             with self.subTest(name=name):
