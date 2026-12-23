@@ -59,6 +59,12 @@ def compact_4096():
 SURROGATE = json.dumps(record(False, set_by='SURROGATE')).replace('SURROGATE', '\\ud800').encode('ascii')
 
 
+#: r2 addendum 1 (MUST 14): ``admin.py`` takes only an absolute Linux root path (``admin.root_path``),
+#: so the host setter, a POSIX host command, cannot run on Windows.
+POSIX_HOST = unittest.skipIf(os.name == 'nt', 'the host setter (admin.py merge-gate) needs an absolute '
+                             'Linux root path (admin.root_path): a POSIX host command')
+
+
 class SettingCase(unittest.TestCase):
     def setUp(self):
         present(self)
@@ -144,6 +150,7 @@ class SetterAfterRestoredRecordTests(SettingCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.splitlines()[-1]), result
 
+    @POSIX_HOST
     def test_host_setter_after_the_m55_record_and_a_second_change(self):
         self.path.write_bytes(compact_4096())
         self.assertEqual(merge_gate.settings(self.project), {'premerge_requires_head': False, 'source': 'record'})
@@ -159,6 +166,7 @@ class SetterAfterRestoredRecordTests(SettingCase):
         self.assertEqual(stored['previous']['set_by'], 'ops')
         self.assertIs(stored['previous']['premerge_requires_head'], True)
 
+    @POSIX_HOST
     def test_host_setter_after_the_surrogate_record(self):
         self.path.write_bytes(SURROGATE)
         self.assertEqual(merge_gate.settings(self.project)['source'], 'record')
@@ -167,6 +175,7 @@ class SetterAfterRestoredRecordTests(SettingCase):
         self.assertEqual(stored['previous']['set_by'], '�', 'the surrogate was not replaced (M68)')
         self.path.read_bytes().decode('utf-8')
 
+    @POSIX_HOST
     def test_host_setter_after_a_long_set_at(self):
         self.path.write_text(json.dumps(record(False, set_at='t' * 3000)))
         answer, _ = self.host_set('on')
@@ -299,6 +308,7 @@ class ActorCheckOrderTests(SettingCase):
 
 
 class HostSetterAuthorityTests(SettingCase):
+    @POSIX_HOST
     def test_listed_operator_succeeds_and_others_are_refused(self):
         result = self.admin('--requires-head', 'on', '--actor', 'ops')
         self.assertEqual(result.returncode, 0, result.stderr)

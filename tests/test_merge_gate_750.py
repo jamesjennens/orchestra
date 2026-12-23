@@ -27,6 +27,8 @@ from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import coordination  # noqa: E402
+import lifecycle  # noqa: E402
+import requirements  # noqa: E402
 import http_authority  # noqa: E402
 import review_workflow  # noqa: E402
 import web_merge_slot  # noqa: E402
@@ -1259,10 +1261,522 @@ class WebFormTests(unittest.TestCase):
         self.assertIs(seen['offRequired'], False)
         self.assertEqual(seen['onSent'], ['A' * 40])
         self.assertEqual(seen['offSent'], [None])
-        self.assertEqual(seen['blankSent'], [None])
+        # r2 (RC item 8, C-R750S2-11): a non-empty whitespace-only head is sent as typed, so the
+        # server refuses it; only a genuinely empty input means "no head".
+        self.assertEqual(seen['blankSent'], ['   '], 'the form dropped a non-empty invalid head (C-R750S2-11) ' + MARK)
         self.assertEqual(seen['bodies'], [{'task_id': 'pp-task', 'target': 'main', 'head': 'a' * 40},
                                           {'task_id': 'pp-task', 'target': 'main'},
                                           {'task_id': 'pp-task', 'target': 'main'}])
+
+
+# ============================================================================ slice 2 r2 (RC-750s2-r1)
+# Every class below is new in r2. Each names the RC item and the Codex or agy finding it answers.
+
+def _endpoint_answering(gate_check_answer):
+    """Patch the in-process endpoint so a ``gate-check`` gets ``gate_check_answer``; all else is real."""
+    real = endpoint.execute
+
+    def execute(root, request, *args, **kwargs):
+        if request.get('action') == 'web-merge-slot':
+            try:
+                body = json.loads(request['args'][0])
+            except (KeyError, IndexError, TypeError, ValueError):
+                body = {}
+            if body.get('operation') == 'gate-check':
+                return gate_check_answer()
+        return real(root, request, *args, **kwargs)
+    return patch.object(endpoint, 'execute', execute)
+
+
+@NEEDS_ENDPOINT
+class ReceiptReplayGuardTests(WebCase):
+    """RC item 1 (C-R750S2-01): a receipt or result replay never returns the old success
+    without an available guard and a well-formed affirmative decision for the requested head."""
+
+    def fresh(self):
+        """A new root, native store and harness for the next sub-case (the slot is free again)."""
+        self.doCleanups()
+        self.setUp()
+
+    def unknown_receipt(self):
+        service = self.harness.service
+        reserve = service.idempotency_reserve
+
+        def reconcile(principal, project, route, key, body_hash, **options):
+            result = reserve(principal, project, route, key, body_hash, **options)
+            if result[0] == 'replay':
+                return 'reconcile', service._idempotency_key(principal, project, route, key), None
+            return result
+        return patch.object(service, 'idempotency_reserve', side_effect=reconcile)
+
+    def test_receipt_replay_without_a_guard_refuses_with_zero_takes(self):
+        """The in-process backend has no merge_acquire_replay_guard: the receipt must not replay."""
+        import http_service
+        first = self.acquire('nog', head=COMMIT_1)
+        self.assertEqual(first.status, 200, first.data)
+        self.reset_counters()
+        service = self.harness.service
+        self.harness.restart(service, http_service.InProcessBackend(service))
+        self.assertFalse(hasattr(self.harness.backend, 'merge_acquire_replay_guard'))
+        replay = self.acquire('nog', head=COMMIT_1)
+        self.assertNotEqual(replay.status, 200, 'a receipt replayed with no gate available (C-R750S2-01) %s %r'
+                            % (MARK, replay.data))
+        self.assertEqual(replay.status, 501, replay.data)
+        self.assertIn('merge gate', replay.data['error']['message'])
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual((self.native.slot_probes(), self.native.takes(), self.spy.opens), (0, 0, []),
+                         'a refused receipt replay read or took the slot ' + MARK)
+
+    def test_guard_reply_must_be_an_affirmative_decision_for_the_head(self):
+        """The decoded gate-check reply is used: anything but allowed=True for this head refuses (503)."""
+        bad = (('allowed false', {'allowed': False, 'head': COMMIT_1, 'approved_head': COMMIT_1}),
+               ('allowed not a bool', {'allowed': 'yes', 'head': COMMIT_1, 'approved_head': COMMIT_1}),
+               ('allowed missing', {'head': COMMIT_1, 'approved_head': COMMIT_1}),
+               ('head missing', {'allowed': True, 'approved_head': COMMIT_1}),
+               ('another head', {'allowed': True, 'head': COMMIT_2, 'approved_head': COMMIT_2}),
+               ('approved head differs', {'allowed': True, 'head': COMMIT_1, 'approved_head': COMMIT_2}),
+               ('headless answer to a headed request', {'allowed': True, 'head': None, 'approved_head': None}),
+               ('not an object', [True]),
+               ('empty object', {}))
+        for path in ('receipt', 'result row'):
+            for label, reply in bad:
+                with self.subTest(path=path, reply=label):
+                    self.fresh()
+                    first = self.acquire('aff', head=COMMIT_1)
+                    self.assertEqual(first.status, 200, first.data)
+                    self.reset_counters()
+
+                    def answer(reply=reply):
+                        return {'returncode': 0, 'stdout': json.dumps(reply) + '\n', 'stderr': ''}
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(_endpoint_answering(answer))
+                        if path == 'result row':
+                            stack.enter_context(self.unknown_receipt())
+                        replay = self.acquire('aff', head=COMMIT_1)
+                    self.assertEqual(replay.status, 503, 'a replay used an incomplete or negative gate decision '
+                                     '(C-R750S2-01) %s %r' % (MARK, replay.data))
+                    self.assertEqual(len(self.events()), 1)
+                    self.assertEqual((self.native.slot_probes(), self.native.takes()), (0, 0))
+
+    def test_affirmative_decisions_still_replay(self):
+        """Controls: a real gate decision replays, headed and headless, on both replay paths."""
+        for path in ('receipt', 'result row'):
+            for headed in (True, False):
+                with self.subTest(path=path, headed=headed):
+                    self.fresh()
+                    body = dict(head=COMMIT_1.upper()) if headed else {}
+                    first = self.acquire('ok', **body)
+                    self.assertEqual(first.status, 200, first.data)
+                    self.reset_counters()
+                    with contextlib.ExitStack() as stack:
+                        if path == 'result row':
+                            stack.enter_context(self.unknown_receipt())
+                        replay = self.acquire('ok', **body)
+                    self.assertEqual(replay.status, 200, replay.data)
+                    self.assertEqual(replay.data, first.data)
+                    self.assertEqual(self.native.takes(), 0)
+
+
+@NEEDS_ENDPOINT
+class JournalLegTests(WebCase):
+    """RC item 6 (C-R750S2-06): the endpoint journal leg, driven past the backend cache.
+
+    tests/test_merge_acquire_exact_id_jszp.py:302 patches ``has_result``, which the r1 acquire
+    path no longer calls, so its "endpoint journal" leg could stop at the backend cache. Here
+    the HTTP receipt is reconciled AND the backend's one row read (``result_record``) answers a
+    miss, so the request reaches the canonical endpoint, whose journal answers. The test
+    asserts which layer answered.
+    """
+
+    def past_the_cache(self, reads):
+        import http_service
+        service = self.harness.service
+        reserve = service.idempotency_reserve
+
+        def reconcile(principal, project, route, key, body_hash, **options):
+            result = reserve(principal, project, route, key, body_hash, **options)
+            if result[0] == 'replay':
+                return 'reconcile', service._idempotency_key(principal, project, route, key), None
+            return result
+
+        def missing(key):
+            reads.append(key)
+            return http_service._RESULT_MISSING
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.object(service, 'idempotency_reserve', side_effect=reconcile))
+        stack.enter_context(patch.object(service, 'result_record', side_effect=missing))
+        return stack
+
+    def test_journal_replays_the_allowed_acquire(self):
+        first = self.acquire('jleg', head=COMMIT_1)
+        self.assertEqual(first.status, 200, first.data)
+        self.reset_counters()
+        self.answers.clear()
+        reads = []
+        with self.past_the_cache(reads):
+            again = self.acquire('jleg', head=COMMIT_1)
+        self.assertEqual(again.status, 200, again.data)
+        self.assertEqual(len(reads), 1, 'the backend cache was not consulted exactly once ' + MARK)
+        request, answer = self.last_endpoint('acquire')
+        self.assertIsNotNone(answer, 'the replay never reached the endpoint journal (C-R750S2-06) ' + MARK)
+        self.assertIs(answer.get('replayed'), True, 'the endpoint answer was not a journal replay ' + MARK)
+        self.assertEqual((self.native.slot_probes(), self.native.takes()), (0, 0))
+        self.assertEqual(len(self.events()), 1)
+
+    def test_journal_leg_refuses_a_non_exact_task_row(self):
+        """jszp's exact-row refusal on the journal leg itself, with no native take."""
+        import test_review_verification_holds as review_fixture
+        first = self.acquire('jrow', head=COMMIT_1)
+        self.assertEqual(first.status, 200, first.data)
+        holder = self.native.holder
+        self.native.rows = [review_fixture.row(TASK), review_fixture.row(TASK)]
+        self.reset_counters()
+        self.answers.clear()
+        reads = []
+        with self.past_the_cache(reads):
+            reply = self.acquire('jrow', head=COMMIT_1)
+        self.assertEqual(reply.status, 409, 'the journal leg replayed a non-exact task row (C-R750S2-06) %s %r'
+                         % (MARK, reply.data))
+        self.assertIn('must be exact', reply.data['error']['message'])
+        self.assertEqual(len(reads), 1)
+        request, answer = self.last_endpoint('acquire')
+        self.assertIsNotNone(answer, 'the refusal did not come from the endpoint journal leg (C-R750S2-06) ' + MARK)
+        self.assertEqual(answer.get('merge_gate_refusal'), 'task-row')
+        self.assertEqual(self.native.takes(), 0)
+        self.assertEqual(self.native.holder, holder)
+
+
+# -- kittrial-5bb.750 slice 2 r2 (RC item 6, C-R750S2-06): the F04 rows, built with the real writers --
+# One builder per row of PLAN-k750-r11 §3.3.2's F04 table, shared by F04PublicReadsTests below and the
+# client matrix in tests/test_premerge_750.py, so the two cannot drift. Each row is
+# ``(label, build, head, approved_head, code)``; ``build(journal)`` returns a ``k750_support.Review``
+# whose rows are the native rows, and ``journal`` is the project directory the host-issued revert
+# journal is written to. The rows Codex listed as missing from r1 (follows, already integrated, an
+# integration revert, a revert-record void) are written the way the kit writes them: lifecycle facts by
+# ``lifecycle.apply_native``, the revert through the operator path (``apply_revert``), the void by
+# recovery's ``void-record`` shape.
+F04_MERGE = '1' * 40
+F04_REVERT_COMMIT = '2' * 40
+
+
+def f04_integrate(review, source_commit, integration_commit, scope_op='scope-1', actor='integrator'):
+    """Record lifecycle-scope and integrated=passed for ``source_commit`` on the review's task.
+
+    The native side is the same ``set-state`` event shape the fake bd of
+    tests/test_follow_on_contributions.py writes, through the real lifecycle writer.
+    """
+    issue, rows = review.issue, review.rows
+
+    def run(args):
+        if args == ['export', '--all']:
+            return ''.join(json.dumps(r) + '\n' for r in rows)
+        assert args[0] == 'set-state', args
+        dim, value = args[2].split('=', 1)
+        old = next((x.split(':', 1)[1] for x in issue['labels'] if x.startswith(dim + ':')), None)
+        issue['labels'] = [x for x in issue['labels'] if not x.startswith(dim + ':')] + [dim + ':' + value]
+        event_id = '%s.%d' % (review.task, len(rows))
+        reason = args[args.index('--reason') + 1]
+        description = (('Set ' if old is None else 'Changed ') + dim
+                       + (' to ' if old is None else ' from ' + old + ' to ') + value + '\n\nReason: ' + reason)
+        rows.append(dict(_type='issue', id=event_id, issue_type='event',
+                         title='State change: ' + dim + ' → ' + value, description=description,
+                         status='closed', created_by=actor, created_at='2026-12-23T02:00:00Z',
+                         dependencies=[dict(issue_id=event_id, depends_on_id=review.task, type='parent-child')]))
+        return json.dumps(dict(changed=True, dimension=dim, event_id=event_id, new_value=value))
+
+    scope = {'source_commit': source_commit, 'integration_commit': integration_commit,
+             'release_id': '', 'environment': ''}
+    base = dict(schema_version=1, task=review.task, scope=scope, evidence=['commit:' + source_commit],
+                provenance='performed', actor=actor)
+    lifecycle.apply_native(dict(base, operation_id=scope_op, dimension='lifecycle-scope',
+                                value=requirements.content_hash(scope)), actor, run)
+    lifecycle.apply_native(dict(base, operation_id=scope_op + '-int', dimension='integrated',
+                                value='passed'), actor, run)
+
+
+def f04_revert(review, contribution, journal, integration_commit=F04_MERGE):
+    """The operator's integration-revert record through the operator write path (``apply_revert``).
+
+    ``journal`` is the project directory the host-issued journal entry goes to, as the host
+    writes it; the reader honours the revert only with that entry.
+    """
+    payload = dict(schema_version=1, operation='revert-record', operation_id='revert-k750-r2',
+                   task=review.task, contribution=contribution, integration_commit=integration_commit,
+                   revert_commit=F04_REVERT_COMMIT, reason='Re-merge dropped the change')
+
+    def run(args):
+        cid = 'revert-%d' % (len(review.issue['comments']) + 1)
+        review.issue['comments'].append(dict(id=cid, text=args[3], author=OPERATOR,
+                                             created_at='2026-12-23T03:00:00Z'))
+        return json.dumps({'id': cid})
+    import os
+    os.environ['ORCHESTRA_OPERATORS'] = OPERATOR
+    try:
+        receipt = review_workflow.apply_revert(review.rows, review.task, OPERATOR, payload, run, operator=True,
+                                 operators=[OPERATOR], journal=Path(journal))
+    finally:
+        os.environ.pop('ORCHESTRA_OPERATORS', None)
+    return receipt['comment_id']
+
+
+def f04_void_revert(review, revert_id):
+    """An operator void of the integration-revert record (recovery's void-record, kind integration-revert)."""
+    import recovery
+    target = next(c for c in review.issue['comments'] if c['id'] == revert_id)
+    review.count += 1
+    payload = dict(schema_version=1, operation='void-record', operation_id='void-revert-%d' % review.count,
+                   task=review.task, target=revert_id, target_kind='integration-revert',
+                   target_sha256=recovery.digest(target['text']), original=target['text'],
+                   reason='The revert record was wrong', disposition='void', operator=OPERATOR)
+    cid = 'void-revert-%d' % review.count
+    review.issue['comments'].append(dict(id=cid, text=recovery.PREFIX + requirements.canonical_bytes(payload).decode(),
+                                         author=OPERATOR, created_at='2026-12-23T04:00:00Z'))
+    return cid
+
+
+def f04_follow(review, prior, commit=COMMIT_2, base=F04_MERGE):
+    """An additive follow-on contribution of ``prior`` (which must be integrated at ``base``)."""
+    import test_review_verification_holds as review_fixture
+    return review.send('contribute', review_fixture.AUTHOR, repository='ssh://git.example/project', commit=commit,
+                       base_commit=base, delivery=dict(kind='bundle', path='reviewer:/deliveries/f.bundle',
+                                                       sha256=review_fixture.SHA_1),
+                       summary='Follow-on', supersedes=None, follows=prior)
+
+
+def f04_approved():
+    review = k.Review()
+    contribution = review.contribute(COMMIT_1)
+    review.approve(contribution)
+    return review, contribution
+
+
+def f04_two_revisions(journal):
+    r, c = f04_approved(); c2 = r.contribute(COMMIT_2, supersedes=c); r.approve(c2); return r
+
+
+def f04_supersedes(journal):
+    r, c = f04_approved(); r.contribute(COMMIT_2, supersedes=c); return r
+
+
+def f04_follows(journal):
+    r, c = f04_approved(); f04_integrate(r, COMMIT_1, F04_MERGE); f04_follow(r, c); return r
+
+
+def f04_review_void(journal):
+    r, c = f04_approved(); r.void_after_approval(c); return r
+
+
+def f04_revert_void(journal):
+    r, c = f04_approved(); f04_integrate(r, COMMIT_1, F04_MERGE); f04_void_revert(r, f04_revert(r, c, journal)); return r
+
+
+def f04_integration_revert(journal):
+    r, c = f04_approved(); f04_integrate(r, COMMIT_1, F04_MERGE); f04_revert(r, c, journal); return r
+
+
+def f04_integrated(journal):
+    r, c = f04_approved(); f04_integrate(r, COMMIT_1, F04_MERGE); return r
+
+
+def f04_closed(journal):
+    r, c = f04_approved(); r.issue['status'] = 'closed'; return r
+
+
+def f04_closed_held(journal):
+    r, c = f04_approved(); r.hold(c); r.issue['status'] = 'closed'; return r
+
+
+def f04_blocking_request(journal):
+    r, c = f04_approved(); r.request_changes(c); return r
+
+
+def f04_invitation(journal):
+    r, c = f04_approved(); r.invite(c); return r
+
+
+def f04_withdrawal(journal):
+    r, c = f04_approved(); r.withdraw(c); return r
+
+
+def f04_hold(journal):
+    r, c = f04_approved(); r.hold(c); return r
+
+
+def f04_failed_verification(journal):
+    r, c = f04_approved(); r.attest_failed(c, COMMIT_1); return r
+
+
+#: ``(label, build, head asked for, approved_head, refusal code)``; F04, PLAN-k750-r11 §3.3.2.
+F04_ROWS = (
+    ('two separately approved revisions', f04_two_revisions, COMMIT_2, COMMIT_2, None),
+    ('two separately approved revisions, the old head', f04_two_revisions, COMMIT_1, COMMIT_2, None),
+    ('supersedes', f04_supersedes, COMMIT_2, None, 'not-approved'),
+    ('follows', f04_follows, COMMIT_2, None, 'not-approved'),
+    ('a review void after the approval', f04_review_void, COMMIT_1, None, 'not-approved'),
+    ('a revert-record void', f04_revert_void, COMMIT_1, COMMIT_1, None),
+    ('an integration revert', f04_integration_revert, COMMIT_1, COMMIT_1, None),
+    ('already integrated', f04_integrated, COMMIT_1, COMMIT_1, None),
+    ('closed, with a standing approval', f04_closed, COMMIT_1, COMMIT_1, 'task-closed'),
+    ('closed and held', f04_closed_held, COMMIT_1, None, 'held'),
+    ('a blocking request', f04_blocking_request, COMMIT_1, None, 'not-approved'),
+    ('an invitation only', f04_invitation, COMMIT_1, COMMIT_1, None),
+    ('withdrawal', f04_withdrawal, COMMIT_1, None, 'not-approved'),
+    ('a hold', f04_hold, COMMIT_1, None, 'held'),
+    ('failed verification', f04_failed_verification, COMMIT_1, None, 'held'),
+)
+
+
+def f04_allowed(approved_head, code, head):
+    """Whether the gate admits ``head`` for a row: no refusal and the approved head is that head."""
+    return code is None and approved_head is not None and approved_head == head.lower()
+
+
+@NEEDS_ENDPOINT
+class F04PublicReadsTests(WebCase):
+    """RC item 6 (C-R750S2-06): every F04 row through ALL THREE public reads, not the helper.
+
+    ``review TASK`` (host), the canonical ``brief`` (host) and ``GET …/tasks/{tid}/brief``
+    (HTTP) must each give the row's expected ``approved_head`` and refusal code, and the host
+    gate must admit the row's head exactly when the table says so. Addendum 1 (MUST 13c): the
+    two briefs carry the block only for a row that approves a head, and no block otherwise. The rows include follows,
+    already integrated, an integration revert and a revert-record void (F04_ROWS above).
+    """
+
+    def reads(self):
+        review = json.loads(k.host_read(self.root, self.native, 'ops', 'review', [TASK])['stdout'])
+        brief = json.loads(k.host_read(self.root, self.native, 'ops', 'brief', [TASK, '--json'])['stdout'])
+        # The service sends this read with no authority descriptor, and its subprocess path then
+        # passes no --require-authority (http_service.py, EndpointBackend._endpoint). The shared
+        # harness (k750_support.web_harness, r1) requires authority on every request, so for
+        # this read only it is given what production gives it.
+        real = endpoint.execute
+
+        def execute(root, request, *args, **kwargs):
+            if request.get('action') == 'brief' and request.get('authority') is None:
+                kwargs['require_authority'] = False
+            return real(root, request, *args, **kwargs)
+        with patch.object(endpoint, 'execute', execute):
+            http = self.harness.request('GET', '/v1/projects/pp/tasks/%s/brief' % TASK, token=self.token)
+        self.assertEqual(http.status, 200, http.data)
+        return {'review TASK': review.get('merge_gate'),
+                'canonical brief': (brief.get('review') or {}).get('merge_gate'),
+                'HTTP brief': (http.data.get('review') or {}).get('merge_gate')}
+
+    def test_every_row_on_every_read(self):
+        for label, build, head, approved, code in F04_ROWS:
+            with self.subTest(row=label):
+                for name in os.listdir(self.project):
+                    if name == '.integration-reverts':
+                        shutil.rmtree(self.project / name)
+                review = build(self.project)
+                self.native.rows = review.rows
+                for read, block in self.reads().items():
+                    # r2 addendum 1 (MUST 13c): the two briefs carry the block only when it
+                    # approves a head; a refusing block is left out of the size-bounded brief.
+                    if read != 'review TASK' and not (code is None and approved is not None):
+                        self.assertIsNone(block, '%s carries a refusing merge_gate block for %r (addendum 1, '
+                                          'MUST 13c) %s' % (read, label, MARK))
+                        self.assertFalse(merge_gate.block_approves(block, head))
+                        continue
+                    self.assertIsInstance(block, dict, '%s has no merge_gate block for %r %s' % (read, label, MARK))
+                    self.assertEqual((block.get('approved_head'), (block.get('refusal') or {}).get('code')),
+                                     (approved, code), '%s disagrees with F04 for %r (C-R750S2-06) %s'
+                                     % (read, label, MARK))
+                    self.assertEqual(merge_gate.block_approves(block, head), f04_allowed(approved, code, head),
+                                     '%s: the block approves wrongly for %r %s' % (read, label, MARK))
+                self.native.holder = None
+                answer = self.host(head=head)
+                self.assertEqual(answer.get('returncode') == 0, f04_allowed(approved, code, head),
+                                 'the host gate disagrees with F04 for %r %s %r' % (label, MARK, answer))
+                self.native.holder = None
+                (self.project / CONTEXT).unlink(missing_ok=True)
+
+
+@NEEDS_ENDPOINT
+class IncompleteHostPayloadTests(GateCase):
+    """Addendum 1, MUST 13a: a host merge-acquire whose field set base dispatched keeps base's path.
+
+    Base sent ``{'operation': 'merge-acquire'}`` (no task, no target) to
+    ``coordination.apply_native`` exactly once, and the real function refused it with base's
+    field sentence (tests/test_endpoint_guard.py:584 pins the dispatch). Slice 2 must not refuse
+    it earlier, and the real path must still refuse it with that sentence, taking nothing.
+    """
+
+    PAYLOADS = (('no task and no target', {'operation': 'merge-acquire'}),
+                ('no target', {'operation': 'merge-acquire', 'task': TASK}),
+                ('an unexpected field', {'operation': 'merge-acquire', 'task': TASK, 'target': 'main',
+                                         'override_reason': 'x'}))
+
+    def test_dispatched_once_as_base_did(self):
+        for label, payload in self.PAYLOADS:
+            with self.subTest(payload=label):
+                calls = []
+
+                def apply(sent, actor, run, path, **kwargs):
+                    calls.append(sent)
+                    return {'reconciled': False}
+                with patch.object(coordination, 'apply_native', apply):
+                    try:
+                        answer = k.host(self.root, self.native, 'ops', payload)
+                    except ValueError as error:
+                        self.fail('the endpoint refused a payload base dispatched (addendum 1, MUST 13a) %s: %s'
+                                  % (MARK, error))
+                self.assertEqual(calls, [payload], 'not dispatched exactly once, as base did (MUST 13a) ' + MARK)
+                self.assertEqual(answer.get('returncode'), 0, answer)
+
+    def test_the_real_path_refuses_with_base_sentence_and_takes_nothing(self):
+        for label, payload in self.PAYLOADS:
+            with self.subTest(payload=label):
+                self.native.calls.clear()
+                with self.assertRaises(ValueError) as caught:
+                    k.host(self.root, self.native, 'ops', payload)
+                self.assertIn('Invalid merge request fields for merge-acquire', str(caught.exception))
+                self.assertEqual((self.native.slot_probes(), self.native.takes()), (0, 0))
+                self.assertIsNone(self.context_bytes())
+
+
+class IncompleteBlockTests(unittest.TestCase):
+    """RC item 2 (C-R750S2-02): the server-side reader needs the refusal member, explicitly null."""
+
+    def test_absent_refusal_never_approves(self):
+        present(self)
+        self.assertFalse(merge_gate.block_approves({'approved_head': COMMIT_1}, COMMIT_1),
+                         'an omitted refusal was read as clearance (C-R750S2-02) ' + MARK)
+        self.assertFalse(merge_gate.block_approves({'approved_head': COMMIT_1, 'contribution': 'c1',
+                                                    'premerge_requires_head': True}, COMMIT_1),
+                         'an omitted refusal was read as clearance (C-R750S2-02) ' + MARK)
+        self.assertTrue(merge_gate.block_approves({'approved_head': COMMIT_1, 'refusal': None}, COMMIT_1))
+
+
+class SettingInReadBlockTests(GateCase):
+    """RC item 9, CAND-A (A-R750S2-03): read_block reports the project's setting, both values."""
+
+    def test_read_block_reads_the_setting(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                k.write_gate(self.project, value)
+                block = merge_gate.read_block(self.review.issue, [OPERATOR], self.project)
+                self.assertIs(block['premerge_requires_head'], value,
+                              'read_block does not read the setting (CAND-A) ' + MARK)
+        (self.project / GATE).unlink()
+        block = merge_gate.read_block(self.review.issue, [OPERATOR], self.project)
+        self.assertIs(block['premerge_requires_head'], False)
+        (self.project / GATE).write_text('{damaged')
+        block = merge_gate.read_block(self.review.issue, [OPERATOR], self.project)
+        self.assertIs(block['premerge_requires_head'], True, 'a damaged setting must read on (CAND-A) ' + MARK)
+
+
+class WhitespaceHeadTests(unittest.TestCase):
+    """RC item 8 (C-R750S2-11): the value the form now sends is refused by every server check."""
+
+    def test_whitespace_head_is_invalid(self):
+        present(self)
+        for value in ('   ', ' ', '\t'):
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(ValueError):
+                    merge_gate.check_head(value)
+                with self.assertRaises(web_merge_slot.SlotError):
+                    web_merge_slot.validate({'operation': 'acquire', 'task': TASK, 'target': 'main', 'head': value})
 
 
 if __name__ == '__main__':

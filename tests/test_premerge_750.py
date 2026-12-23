@@ -179,5 +179,168 @@ class DispatchTests(unittest.TestCase):
         self.assertIn('does not expose its merge-gate answer', err.getvalue())
 
 
+# ============================================================================ slice 2 r2 (RC-750s2-r1)
+CANARY = 'PRIVATE-CANARY-7f3e'
+
+
+class PremergeR2Tests(unittest.TestCase):
+    """RC items 2, 6, 7 and 12: fail-closed reading, the F04 client matrix, and no private echo."""
+
+    def setUp(self):
+        self.premerge = getattr(client, 'premerge', None)
+        self.assertIsNotNone(self.premerge, 'client.premerge is missing ' + MARK)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = Path(directory.name) / 'client.json'
+        self.config.write_text('{}')
+        self.git = []
+
+    def run_reply(self, reply, head=COMMIT_1, *extra):
+        """``(exit, stdout, stderr)`` for one raw review-read reply; a KeyError is a FAIL, not an error."""
+        cli = argparse.Namespace(config=str(self.config), project='pp', actor='coordinator/s', out=None)
+
+        def count(*args, **kwargs):
+            self.git.append(args)
+            raise AssertionError('premerge ran a subprocess: %r' % (args,))
+        with patch.object(client, 'request', return_value=reply), \
+                patch.object(client.subprocess, 'run', count), patch.object(client.subprocess, 'Popen', count), \
+                patch('sys.stdout', new_callable=io.StringIO) as out, patch('sys.stderr', new_callable=io.StringIO) as err:
+            try:
+                code = self.premerge(['pp-task', '--head', head, *extra], cli)
+            except (KeyError, TypeError, AttributeError) as error:
+                self.fail('premerge raised %r instead of refusing with exit 3 %s' % (error, MARK))
+        return code, out.getvalue(), err.getvalue()
+
+    def run_block(self, block, head=COMMIT_1, *extra):
+        return self.run_reply({'returncode': 0, 'stdout': json.dumps({'merge_gate': block}), 'stderr': ''},
+                              head, *extra)
+
+    # -- RC item 2 (C-R750S2-02) -------------------------------------------------------
+    def test_incomplete_block_with_the_head_and_no_refusal_member_exits_3(self):
+        for label, block in (('head only', {'approved_head': COMMIT_1}),
+                             ('every member but refusal', {'approved_head': COMMIT_1, 'contribution': 'c1',
+                                                           'premerge_requires_head': False})):
+            for extra in ((), ('--json',)):
+                with self.subTest(block=label, extra=extra):
+                    code, out, err = self.run_block(block, COMMIT_1, *extra)
+                    self.assertEqual(code, 3, 'an omitted refusal was read as clearance (C-R750S2-02) ' + MARK)
+                    self.assertIn('the server does not expose its merge-gate answer', out + err)
+        code, _out, _err = self.run_block({'approved_head': COMMIT_1, 'refusal': None})
+        self.assertEqual(code, 0, 'the explicit-null control must approve')
+        self.assertEqual(self.git, [])
+
+    # -- RC item 12 -----------------------------------------------------------------
+    def test_success_envelope_without_stdout_exits_3(self):
+        for label, reply in (('no stdout', {'returncode': 0, 'stderr': ''}),
+                             ('null stdout', {'returncode': 0, 'stdout': None, 'stderr': ''}),
+                             ('number stdout', {'returncode': 0, 'stdout': 5, 'stderr': ''})):
+            with self.subTest(reply=label):
+                code, out, err = self.run_reply(reply)
+                self.assertEqual(code, 3, 'a success envelope without stdout did not refuse (RC 12) ' + MARK)
+                self.assertIn('the server does not expose its merge-gate answer', err)
+                self.assertEqual(out, '')
+
+    # -- RC item 7 (C-R750S2-07) -------------------------------------------------------
+    def assert_clean(self, out, err, label):
+        both = out + err
+        self.assertNotIn(CANARY, both, 'premerge echoed private text (%s, C-R750S2-07) %s' % (label, MARK))
+        self.assertNotIn('\x1b', both, 'premerge passed a raw terminal control (%s) %s' % (label, MARK))
+        self.assertNotIn('\u202e', both, 'premerge passed a raw bidi control (%s) %s' % (label, MARK))
+
+    def test_hostile_refusal_dict_is_never_echoed(self):
+        hostile = (
+            ('unknown code and its sentence', {'approved_head': None,
+                                              'refusal': {'code': 'evil-' + CANARY, 'sentence': CANARY + ' sentence'}}),
+            ('code not a string', {'approved_head': None, 'refusal': {'code': [CANARY], 'sentence': CANARY}}),
+            ('known code, extra members', {'approved_head': None,
+                                          'refusal': {'code': 'held', 'sentence': 'held: on hold', 'private': CANARY,
+                                                      'nested': {'x': CANARY}}}),
+            ('known code, sentence not a string', {'approved_head': None,
+                                                  'refusal': {'code': 'held', 'sentence': {'x': CANARY}}}),
+            ('refusal not an object', {'approved_head': None, 'refusal': CANARY}),
+            ('approved head not hex', {'approved_head': CANARY, 'refusal': None}),
+            ('approved head hex but wrong length', {'approved_head': 'a' * 39 + CANARY, 'refusal': None}),
+            ('approved head with a control', {'approved_head': '\x1b[2J' + CANARY, 'refusal': None}),
+        )
+        for label, block in hostile:
+            for extra in ((), ('--json',)):
+                with self.subTest(block=label, extra=extra):
+                    code, out, err = self.run_block(block, COMMIT_1, *extra)
+                    self.assertEqual(code, 3)
+                    self.assert_clean(out, err, label)
+                    if extra:
+                        answer = json.loads(out)
+                        self.assertEqual(set(answer) - {'refusal'}, {'task', 'head', 'approved', 'message'})
+                        if 'refusal' in answer:
+                            self.assertEqual(set(answer['refusal']) - {'sentence'}, {'code'},
+                                             'undocumented refusal members were emitted (C-R750S2-07) ' + MARK)
+                            self.assertIn(answer['refusal']['code'], getattr(client, 'PREMERGE_REFUSAL_CODES', ()))
+        self.assertEqual(self.git, [])
+
+    def test_known_refusal_keeps_its_code_and_sentence(self):
+        sentence = 'merge-acquire refused for pp-task: the task is closed (task-closed).'
+        code, out, _err = self.run_block({'approved_head': COMMIT_1,
+                                          'refusal': {'code': 'task-closed', 'sentence': sentence}}, COMMIT_1, '--json')
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(out)['refusal'], {'code': 'task-closed', 'sentence': sentence})
+        code, _out, err = self.run_block({'approved_head': COMMIT_1,
+                                          'refusal': {'code': 'task-closed', 'sentence': sentence}})
+        self.assertIn(sentence, err)
+        self.assertIn('(task-closed)', err)
+
+    def test_mismatching_hex_head_is_named(self):
+        code, _out, err = self.run_block({'approved_head': COMMIT_2, 'refusal': None})
+        self.assertEqual(code, 3)
+        self.assertIn('approved: ' + COMMIT_2, err)
+
+    def test_hostile_stderr_is_cut_and_escaped(self):
+        stderr = ('Review read failed: not permitted\n' + CANARY + ' second line\n'
+                  + '\x1b]0;' + CANARY + '\x07' + 'x' * 5000 + CANARY)
+        for returncode in (1, 2):
+            with self.subTest(returncode=returncode):
+                code, out, err = self.run_reply({'returncode': returncode, 'stdout': '', 'stderr': stderr})
+                self.assertEqual(code, 3)
+                self.assert_clean(out, err, 'stderr')
+                self.assertIn('Review read failed: not permitted', err)
+                self.assertLessEqual(len(err), 400, 'the forwarded stderr is not cut (C-R750S2-07) ' + MARK)
+        long_line = 'y' * 3000 + CANARY
+        code, out, err = self.run_reply({'returncode': 1, 'stdout': '', 'stderr': long_line})
+        self.assertEqual(code, 3)
+        self.assert_clean(out, err, 'one long line')
+        controls = 'denied \x1b[31m' + '\u202e' + 'tail'
+        code, out, err = self.run_reply({'returncode': 1, 'stdout': '', 'stderr': controls})
+        self.assert_clean(out, err, 'controls in the first line')
+        self.assertIn('denied', err)
+
+    def test_non_string_stderr_prints_the_fixed_message(self):
+        code, out, err = self.run_reply({'returncode': 1, 'stdout': '', 'stderr': {'private': CANARY}})
+        self.assertEqual(code, 3)
+        self.assert_clean(out, err, 'non-string stderr')
+        self.assertIn('review read failed', err.lower())
+
+    # -- RC item 6 (C-R750S2-06): the client matrix over every F04 row ---------------------------
+    def test_every_f04_row_on_the_client(self):
+        import merge_gate
+        import test_merge_gate_750 as gate_tests  # the shared F04 rows (RC item 6)
+        for label, build, head, approved, code in gate_tests.F04_ROWS:
+            with self.subTest(row=label):
+                journal = Path(tempfile.mkdtemp())
+                self.addCleanup(__import__('shutil').rmtree, journal, True)
+                review = build(journal)
+                block = merge_gate.read_block(review.issue, [k.OPERATOR], journal)
+                self.assertEqual((block['approved_head'], (block['refusal'] or {}).get('code')), (approved, code),
+                                 'the F04 row %r reads wrong %s' % (label, MARK))
+                native = k.Native(review.rows)
+                try:
+                    merge_gate.decide(k.acquire_payload(head=head), 'ops', native, journal,
+                                      inputs=merge_gate.GateInputs(False, False, [k.OPERATOR], None))
+                    gate = 0
+                except Exception:  # noqa: BLE001 - any refusal
+                    gate = 3
+                self.assertEqual(gate, 0 if gate_tests.f04_allowed(approved, code, head) else 3, label)
+                self.assertEqual(self.run_block(block, head)[0], gate,
+                                 'premerge disagrees with the host gate on %r (C-R750S2-06) %s' % (label, MARK))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -19,6 +19,7 @@ Fail first: new symbols are read with getattr, and each setUp asserts them with 
 naming kittrial-5bb.750, so the tests-only commit FAILS, never ERRORS.
 """
 import contextlib
+import copy
 import errno
 import hashlib
 import json
@@ -336,11 +337,16 @@ class PortableProbeTests(unittest.TestCase):
         self.assertEqual(row, {'principal': base['principal'], 'request_hash': base['request_hash']})
 
     def test_path_with_query_characters(self):
-        """agy R7-1: the private copy's URI is quoted, so '?', '#' and '%' open the intended copy."""
-        odd = self.dir / 'a?b#c%d'
+        """agy R7-1: the private copy's URI is quoted, so '?', '#' and '%' open the intended copy.
+
+        r2 addendum 1 (MUST 14): Windows forbids '?' in a file name (WinError 123), so there the
+        names keep '#' and '%', which the URI quoting must still handle.
+        """
+        query = '' if os.name == 'nt' else '?'
+        odd = self.dir / ('a%sb#c%%d' % query)
         odd.mkdir()
         make_store(odd, rows=((OP, 'hX', 'actor:ops'),))
-        private = odd / 'tmp?#%'
+        private = odd / ('tmp%s#%%' % query)
         private.mkdir()
         with lock_seam(StandIn()), patch.object(tempfile, 'tempdir', str(private)):
             row = http_authority.OperationJournal(odd / STORE).peek(OP)
@@ -1279,7 +1285,12 @@ class LateCommitTests(ProbeEndpointCase):
             http_authority.OperationJournal(self.store).lookup('op-0')   # base's own import
 
     def run_schedule(self, send, principal, mode, seed, writer_kind, at, gate_open):
-        """One schedule; returns (outcome, gate calls, native takes, events fired)."""
+        """One schedule; returns (outcome, gate calls, native takes, events fired, exact envelope).
+
+        r2 (RC item 5, C-R750S2-05): the envelope is the answer itself, kept whole: the return
+        code, the stderr, the refusal markers and, on the web arm, the HTTP status, code and
+        message the service maps the endpoint answer to (``web_answer``).
+        """
         import merge_gate
         self.fixture(seed, principal)
         if not gate_open:
@@ -1357,7 +1368,31 @@ class LateCommitTests(ProbeEndpointCase):
             except Exception as error:  # noqa: BLE001 - an installation rule raises (Q13)
                 answer = {'returncode': 'raised', 'stderr': str(error)}
         writer.end()
-        return self.classify(answer, gate_calls), len(gate_calls), self.native.takes(), fired
+        return (self.classify(answer, gate_calls), len(gate_calls), self.native.takes(), fired,
+                self.envelope(answer))
+
+    def envelope(self, answer):
+        """The exact answer of one arm: nothing reduced to a category or a substring."""
+        kept = tuple((key, answer.get(key)) for key in ('returncode', 'stderr', 'stdout', 'merge_slot_status',
+                                                         'refused', 'merge_gate_refusal', 'replayed'))
+        if getattr(self, 'arm', 'host') == 'web' and answer.get('returncode') != 'raised':
+            kept += (('web', self.web_answer(answer)),)
+        return kept
+
+    def web_answer(self, answer):
+        """``(status, code, message)`` the HTTP service gives for this endpoint answer, or the payload.
+
+        The service's own mapping (``EndpointBackend._run`` for ``web-merge-slot``), with only its
+        transport replaced by the answer, so the web status is the one a client receives.
+        """
+        import http_auth
+        backend = self.web_harness.backend
+        with patch.object(backend, '_endpoint', return_value=copy.deepcopy(answer)):
+            try:
+                payload = backend._run('web-merge-slot', 'pp', 'actor', ['{}'], operation_id=OP)
+            except http_auth.HttpError as error:
+                return ('error', error.status, error.code, error.message)
+        return ('ok', 200, json.dumps(payload, sort_keys=True))
 
     def classify(self, answer, gate_calls):
         stderr = answer.get('stderr') or ''
@@ -1381,6 +1416,7 @@ class LateCommitTests(ProbeEndpointCase):
         return self.host(head=k.COMMIT_1)
 
     def prepare_host(self):
+        self.arm = 'host'
         request = self.host_request(head=k.COMMIT_1)
         self.request_hash = http_authority.operation_hash(request, False)
         return self.host_send, http_authority.principal_key(request, False)
@@ -1388,6 +1424,7 @@ class LateCommitTests(ProbeEndpointCase):
     def prepare_web(self):
         captured = []
         harness, token = k.web_harness(self, self.root, self.native, capture=captured)
+        self.arm, self.web_harness = 'web', harness
         self.assertEqual(k.web_acquire(harness, token, 'seed', head=k.COMMIT_1).status, 200)
         self.native.holder = None
         request = next(r for r, _a in reversed(captured) if r.get('action') == 'web-merge-slot')
@@ -1401,33 +1438,48 @@ class LateCommitTests(ProbeEndpointCase):
         for path in ('host', 'web'):
             with self.subTest(path=path):
                 send, principal = self.prepare_host() if path == 'host' else self.prepare_web()
-                outcome, gates, takes, fired = self.run_schedule(send, principal, 'helper', 'none',
-                                                                 'same-principal', 'after-gate', True)
+                outcome, gates, takes, fired, envelope = self.run_schedule(
+                    send, principal, 'helper', 'none', 'same-principal', 'after-gate', True)
                 self.assertEqual(fired, ['after-gate'])
                 self.assertEqual(takes, 0, 'a late commit turned into a merge base refuses (W3)')
                 self.assertEqual(outcome, 'base:reused', 'a late commit turned into a merge base refuses (W3)')
                 self.assertEqual(gates, 1, 'one gate call when base\'s later lookup first finds the conflict (B1)')
+                # r2 (RC item 5): the FIXED envelope, written from base's contract, not observed.
+                self.assertEqual(dict(envelope), M75_ENVELOPE[path],
+                                 'the post-gate conflict answer is not base\'s exact envelope (C-R750S2-05) ' + MARK)
 
     def test_named_cases(self):
         """Codex's two named cases, with fixed expectations (B1)."""
         send, principal = self.prepare_host()
         for gate_open, expected in ((True, 'base:reused'), (False, 'gate-refusal')):
-            outcome, gates, takes, fired = self.run_schedule(send, principal, 'helper', 'none', 'same-principal',
-                                                             'split-S1', gate_open)
+            outcome, gates, takes, fired, _envelope = self.run_schedule(send, principal, 'helper', 'none',
+                                                                        'same-principal', 'split-S1', gate_open)
             self.assertEqual(fired, ['S1-between-queries', 'S1'])
             self.assertEqual((outcome, gates, takes), (expected, 1, 0),
                              'a late commit turned into a merge base refuses (W3)')
-        outcome, gates, takes, _ = self.run_schedule(send, principal, 'helper', 'conflict', 'same-principal',
-                                                     'after-final-header', True)
+        outcome, gates, takes, _, _envelope = self.run_schedule(send, principal, 'helper', 'conflict',
+                                                                'same-principal', 'after-final-header', True)
         self.assertEqual((outcome, gates, takes), ('helper-conflict', 0, 0),
                          'zero gate calls when the probe observes the conflict (B1)')
-        outcome, gates, takes, _ = self.run_schedule(send, principal, 'helper', 'none', 'same-principal',
-                                                     'after-final-header', True)
+        outcome, gates, takes, _, _envelope = self.run_schedule(send, principal, 'helper', 'none',
+                                                                'same-principal', 'after-final-header', True)
         self.assertEqual((outcome, gates, takes), ('base:reused', 1, 0))
 
     def test_outcome_set_against_the_helper_disabled_control(self):
-        """W3's outcome set over the schedules, each event asserted fired in both runs (B1)."""
-        send, principal = self.prepare_host()
+        """W3's outcome set over the schedules, each event asserted fired in both runs (B1), host arm."""
+        self.assertEqual(self.matrix(*self.prepare_host()), [])
+
+    def test_outcome_set_on_the_web_arm(self):
+        """r2 (RC item 5, C-R750S2-05): the same schedule/control matrix on the real web endpoint arm."""
+        self.assertEqual(self.matrix(*self.prepare_web()), [])
+
+    def matrix(self, send, principal):
+        """Run every schedule with the helper and with it disabled; fail on any violation.
+
+        Where the probe did not answer, the two runs must give the SAME exact envelope (return
+        code, stderr, markers and, on the web arm, HTTP status, code and message), not only the
+        same category (r2, C-R750S2-05).
+        """
         violations = []
         for seed in ('none', 'conflict', 'stale-tombstone-other', 'stale-tombstone-same'):
             kinds = ('tombstone-drop',) if seed.startswith('stale') else ('same-principal', 'other-principal')
@@ -1438,7 +1490,7 @@ class LateCommitTests(ProbeEndpointCase):
                             continue
                         built = self.run_schedule(send, principal, 'helper', seed, kind, at, gate_open)
                         base = self.run_schedule(send, principal, 'base', seed, kind, at, gate_open)
-                        label = (seed, kind, at, gate_open)
+                        label = (self.arm, seed, kind, at, gate_open)
                         expected_events = ['S1-between-queries', 'S1'] if at == 'split-S1' else [
                             {'after-final-header': 'S1', 'after-gate': 'after-gate', 'lookup-reserve': 'after-lookup',
                              'after-reserve': 'after-reserve'}[at]]
@@ -1457,11 +1509,289 @@ class LateCommitTests(ProbeEndpointCase):
                             violations.append((label, 'gate called after the probe answered', built[1]))
                         if not probe_answered and built[0] != base[0]:
                             violations.append((label, 'outcome differs from base', built[0], base[0]))
+                        if not probe_answered and built[4] != base[4]:
+                            violations.append((label, 'exact envelope differs from base (C-R750S2-05)',
+                                               built[4], base[4]))
+                        if 'gate-refusal' in (built[0], base[0]) and built[0] == base[0]:
+                            if dict(built[4]).get('merge_gate_refusal') != 'not-approved':
+                                violations.append((label, 'the gate refusal is not not-approved', built[4]))
                         if built[0] == 'MERGED' and base[0] != 'MERGED':
                             violations.append((label, 'a late commit turned into a merge base refuses (W3)'))
                         if built[0] != 'MERGED' and built[2] != 0:
                             violations.append((label, 'a refusal took the slot', built[2]))
-        self.assertEqual(violations, [], 'a late commit turned into a merge base refuses (W3): %r' % violations)
+        if violations:
+            self.fail('a late commit turned into a merge base refuses (W3), arm %s: %r' % (self.arm, violations))
+        return violations
+
+
+#: r2 (RC item 5, C-R750S2-05): the FIXED answer to M75's post-gate conflict on each arm.
+#: The host and endpoint fields are base's own envelope for a reused operation identity
+#: (``guarded_write``: rc 2, empty stdout, the sentence on stderr, no merge-gate markers). The
+#: web arm adds what the HTTP service maps that endpoint answer to: base's ``invalid()``
+#: (http_auth.py:394, 422 ``invalid_payload``) raised by the canonical-command mapping
+#: (http_service.py, "Canonical command rejected the request").
+M75_HOST = {'returncode': 2, 'stderr': http_authority.REUSED_SENTENCE + '\n', 'stdout': '',
+            'merge_slot_status': None, 'refused': None, 'merge_gate_refusal': None, 'replayed': None}
+M75_ENVELOPE = {'host': M75_HOST,
+                'web': dict(M75_HOST, web=('error', 422, 'invalid_payload', 'Canonical command rejected the request'))}
+
+
+class LegacyRecordSelectionTests(unittest.TestCase):
+    """RC item 3 (C-R750S2-03): the tombstone or entry is chosen by key presence, then validated."""
+
+    def setUp(self):
+        require(self, 'journal_request_conflict', 'OperationJournalUnknown')
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+
+    def peek(self):
+        return http_authority.OperationJournal(self.dir / STORE).peek(OP)
+
+    def assert_malformed(self, label):
+        try:
+            row = self.peek()
+        except http_authority.OperationJournalUnknown as error:
+            self.assertEqual(error.reason, 'malformed-record', label)
+            self.assertEqual(str(error), unknown_sentence('malformed-record'))
+            return
+        self.fail('an empty legacy tombstone lost its precedence (%s, C-R750S2-03) %s: got %r'
+                  % (label, MARK, row))
+
+    def test_empty_tombstone_alone(self):
+        (self.dir / LEGACY).write_text(json.dumps(legacy_document(tombstones={OP: {}})))
+        self.assert_malformed('alone')
+
+    def test_empty_tombstone_over_an_older_entry(self):
+        (self.dir / LEGACY).write_text(json.dumps(legacy_document(
+            entries={OP: legacy_entry('actor:ops', 'hX')}, tombstones={OP: {}})))
+        self.assert_malformed('over an older entry')
+
+    def test_empty_entry_alone(self):
+        (self.dir / LEGACY).write_text(json.dumps(legacy_document(entries={OP: {}})))
+        self.assert_malformed('entry alone')
+
+    def test_tombstone_still_wins_over_an_entry(self):
+        (self.dir / LEGACY).write_text(json.dumps(legacy_document(
+            entries={OP: legacy_entry('actor:old', 'h1')},
+            tombstones={OP: legacy_entry('actor:ops', 'hX', state='expired')})))
+        self.assertEqual(self.peek(), {'principal': 'actor:ops', 'request_hash': 'hX'})
+
+
+@NEEDS_ENDPOINT
+class LegacyRecordEndpointTests(ProbeEndpointCase):
+    """RC item 3 at the endpoint: the empty tombstone answers UNKNOWN before the gate, zero gate calls."""
+
+    def test_empty_tombstone_is_unknown_before_the_gate(self):
+        _guarded(self)
+        request = self.host_request(head=k.COMMIT_1)
+        principal = http_authority.principal_key(request, False)
+        for label, entries in (('alone', {}), ('over an older entry', {OP: legacy_entry(principal, 'hX')})):
+            with self.subTest(case=label):
+                (self.project / LEGACY).write_text(json.dumps(legacy_document(entries=entries,
+                                                                              tombstones={OP: {}})))
+                self.decides.clear()
+                self.native.calls.clear()
+                answer = self.host(head=k.COMMIT_1)
+                self.assertEqual(answer.get('stderr'), unknown_sentence('malformed-record') + '\n',
+                                 'an empty tombstone did not answer malformed-record UNKNOWN (C-R750S2-03) %s %r'
+                                 % (MARK, answer))
+                self.assertEqual(self.decides, [], 'the gate ran before the malformed-record refusal (C-R750S2-03) '
+                                 + MARK)
+                self.assertEqual(self.native.takes(), 0)
+
+
+class CountingHandle:
+    """Counts every byte a regular-file handle returns (the M4 read spy)."""
+
+    def __init__(self, handle, counts):
+        self._handle, self._counts = handle, counts
+
+    def read(self, *args):
+        data = self._handle.read(*args)
+        self._counts.append(len(data))
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+
+@contextlib.contextmanager
+def counted_reads(counts, fake_size=None):
+    """Spy on regular_file.open_regular; ``fake_size`` makes fstat report a smaller file (a growing file)."""
+    import regular_file
+    real = regular_file.open_regular
+
+    @contextlib.contextmanager
+    def spy(path, *args, **kwargs):
+        if fake_size is not None and 'validate' in kwargs and kwargs['validate'] is not None:
+            check = kwargs['validate']
+
+            def lying(opened):
+                return check(os.stat_result((opened.st_mode, opened.st_ino, opened.st_dev, opened.st_nlink,
+                                             opened.st_uid, opened.st_gid, fake_size, int(opened.st_atime),
+                                             int(opened.st_mtime), int(opened.st_ctime))))
+            kwargs['validate'] = lying
+        with real(path, *args, **kwargs) as handle:
+            yield CountingHandle(handle, counts)
+    with patch.object(regular_file, 'open_regular', spy):
+        yield
+
+
+class ReadBoundTests(unittest.TestCase):
+    """RC item 4 (C-R750S2-04 = A-R750S2-04): one ceiling for every probe read and copy.
+
+    The ceiling is ``http_authority.PROBE_READ_LIMIT`` (64 MiB). Boundaries are tested with a
+    patched ceiling or a SPARSE file: no test allocates a large document.
+    """
+
+    def setUp(self):
+        require(self, 'journal_request_conflict', 'OperationJournalUnknown')
+        self.assertIsNotNone(symbol('PROBE_READ_LIMIT'), 'http_authority.PROBE_READ_LIMIT is missing ' + MARK)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+
+    def peek(self):
+        return http_authority.OperationJournal(self.dir / STORE).peek(OP)
+
+    def reason(self, call):
+        try:
+            call()
+        except http_authority.OperationJournalUnknown as error:
+            return error.reason
+        return None
+
+    def test_the_ceiling_is_64_mib(self):
+        self.assertEqual(http_authority.PROBE_READ_LIMIT, 64 * 1024 * 1024)
+
+    def legacy_of_size(self, size):
+        """A valid legacy document padded with spaces to exactly ``size`` bytes."""
+        text = json.dumps(legacy_document(entries={OP: legacy_entry('actor:ops', 'hX')}))
+        self.assertLessEqual(len(text), size)
+        (self.dir / LEGACY).write_text(text + ' ' * (size - len(text)))
+
+    def test_legacy_at_and_over_a_patched_ceiling(self):
+        with patch.object(http_authority, 'PROBE_READ_LIMIT', 4096):
+            self.legacy_of_size(4096)
+            counts = []
+            with counted_reads(counts):
+                self.assertEqual(self.peek(), {'principal': 'actor:ops', 'request_hash': 'hX'},
+                                 'a document at the ceiling must read (C-R750S2-04)')
+            self.legacy_of_size(4097)
+            counts = []
+            with counted_reads(counts):
+                self.assertEqual(self.reason(self.peek), 'unreadable-legacy',
+                                 'a legacy document over the ceiling was read (C-R750S2-04) ' + MARK)
+            self.assertEqual(sum(counts), 0, 'bytes were read from a file whose size is over the ceiling ' + MARK)
+
+    def test_legacy_growing_while_read_is_cut_at_the_ceiling(self):
+        """The size seen at open is under the ceiling; the read itself must stop at ceiling + 1."""
+        with patch.object(http_authority, 'PROBE_READ_LIMIT', 4096):
+            self.legacy_of_size(9000)
+            counts = []
+            with counted_reads(counts, fake_size=100):
+                self.assertEqual(self.reason(self.peek), 'unreadable-legacy',
+                                 'a growing legacy document was read past the ceiling (C-R750S2-04) ' + MARK)
+            self.assertLessEqual(sum(counts), 4097, 'the read was not bounded while reading ' + MARK)
+
+    def test_sparse_legacy_over_the_real_ceiling(self):
+        path = self.dir / LEGACY
+        with open(path, 'wb') as handle:
+            handle.truncate(64 * 1024 * 1024 + 1)          # sparse: no blocks are allocated
+        counts = []
+        with counted_reads(counts):
+            self.assertEqual(self.reason(self.peek), 'unreadable-legacy', 'C-R750S2-04 ' + MARK)
+        self.assertEqual(sum(counts), 0, 'the probe read a document over 64 MiB (C-R750S2-04) ' + MARK)
+
+    def test_sparse_store_file_over_the_real_ceiling_is_not_read(self):
+        """The store family's ceiling is checked on the OPENED file, before any read (C-R750S2-04).
+
+        A sparse file of 64 MiB + 1 byte: the private copy (``_copy_hashed``) and the S1 re-hash
+        (``_sha256_file``) each answer ``unreadable-store`` and read nothing from it.
+        """
+        source = self.dir / 'sparse-store'
+        with open(source, 'wb') as handle:
+            handle.truncate(64 * 1024 * 1024 + 1)          # sparse: no blocks are allocated
+        calls = (('copied', lambda: http_authority._copy_hashed(str(source), str(self.dir / 'copy-sparse'))),
+                 ('re-hashed', lambda: http_authority._sha256_file(str(source))))
+        for label, call in calls:
+            with self.subTest(call=label):
+                counts = []
+                with counted_reads(counts):
+                    self.assertEqual(self.reason(call), 'unreadable-store',
+                                     'a store file over 64 MiB was %s (C-R750S2-04) %s' % (label, MARK))
+                self.assertEqual(sum(counts), 0, 'bytes were %s from a store file over the ceiling '
+                                 '(C-R750S2-04) %s' % (label, MARK))
+
+    @LIVE_ONLY
+    def test_store_copy_and_rehash_are_capped(self):
+        """``_copy_hashed`` (and the S1 re-hash) get the same ceiling: over it is unreadable-store."""
+        make_store(self.dir, rows=(('op-0', 'h0', 'actor:z'), (OP, 'hX', 'actor:ops')))
+        size = (self.dir / STORE).stat().st_size
+        with patch.object(http_authority, 'PROBE_READ_LIMIT', size):
+            self.assertEqual(self.peek(), {'principal': 'actor:ops', 'request_hash': 'hX'},
+                             'a store at the ceiling must read (C-R750S2-04)')
+        with patch.object(http_authority, 'PROBE_READ_LIMIT', size - 1):
+            counts = []
+            with counted_reads(counts):
+                self.assertEqual(self.reason(self.peek), 'unreadable-store',
+                                 'a store over the ceiling was copied (C-R750S2-04) ' + MARK)
+            self.assertLessEqual(sum(counts), size, 'the copy read past the ceiling ' + MARK)
+        copied = []
+        with patch.object(http_authority, 'PROBE_READ_LIMIT', 1000):
+            source = self.dir / 'big'
+            source.write_bytes(b'x' * 5000)
+            with self.assertRaises(http_authority.OperationJournalUnknown,
+                                   msg='a store file over the ceiling was copied (C-R750S2-04) ' + MARK) as caught:
+                http_authority._copy_hashed(str(source), str(self.dir / 'copy-big'))
+            self.assertEqual(caught.exception.reason, 'unreadable-store')
+            with self.assertRaises(http_authority.OperationJournalUnknown) as caught:
+                http_authority._sha256_file(str(source))
+            self.assertEqual(caught.exception.reason, 'unreadable-store')
+            counts = []
+            with counted_reads(counts, fake_size=10):
+                with self.assertRaises(http_authority.OperationJournalUnknown):
+                    http_authority._copy_hashed(str(source), str(self.dir / 'copy-big-2'))
+            self.assertLessEqual(sum(counts), 1001, 'the copy was not bounded while reading ' + MARK)
+        del copied
+
+
+class StoreFamilyOrderTests(unittest.TestCase):
+    """RC item 9, CAND-C and CAND-D (A-R750S2-03): the rollback journal and a sidecar without a store."""
+
+    def setUp(self):
+        require(self, 'journal_request_conflict', 'OperationJournalUnknown')
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+
+    def reason(self):
+        try:
+            http_authority.OperationJournal(self.dir / STORE).peek(OP)
+        except http_authority.OperationJournalUnknown as error:
+            return error.reason
+        return None
+
+    def test_rollback_journal_is_refused(self):
+        make_store(self.dir)
+        (self.dir / (STORE + '-journal')).write_bytes(b'\0' * 512)
+        with lock_seam(StandIn()):
+            self.assertEqual(self.reason(), 'rollback-journal', 'a rollback journal was not refused (CAND-C) ' + MARK)
+
+    def test_rollback_journal_without_a_store_is_refused(self):
+        (self.dir / (STORE + '-journal')).write_bytes(b'\0' * 512)
+        self.assertEqual(self.reason(), 'rollback-journal', 'a rollback journal was not refused (CAND-C) ' + MARK)
+
+    def test_sidecar_without_a_store_is_refused(self):
+        for names in ((STORE + '-wal',), (STORE + '-shm',), (STORE + '-wal', STORE + '-shm')):
+            with self.subTest(names=names):
+                for name in os.listdir(self.dir):
+                    os.unlink(self.dir / name)
+                for name in names:
+                    (self.dir / name).write_bytes(b'\0' * 64)
+                self.assertEqual(self.reason(), 'sidecar-without-store',
+                                 'a sidecar without its store was not refused (CAND-D) ' + MARK)
 
 
 def load_tests(loader, standard_tests, pattern):
