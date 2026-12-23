@@ -39,6 +39,15 @@ MUTANTS = {
     'partial-run-accepted': ('slice 2: the spare accepts a partial copy run',
                              [('get("status")!="complete")\' "$D/backup-copy-run.json"',
                                'get("status")=="never")\' "$D/backup-copy-run.json"')]),
+    # r2: the records check (CHECK_PY records) also refuses a partial run, as does the kit's own validator
+    # (a run record whose status disagrees with its skipped list), so the r1 check above is now one of three
+    # layers and its mutant alone is equivalent. This one drops all three.
+    'r2-partial-run-accepted-all': ('slice 2 / item 10: the spare accepts a partial copy run (all three checks dropped)',
+                                     [('get("status")!="complete")\' "$D/backup-copy-run.json"',
+                                       'get("status")=="never")\' "$D/backup-copy-run.json"'),
+                                      ('    if run.get("status") != "complete" or run.get("skipped"):',
+                                       '    if False:'),
+                                      ('        admin.validate_backup_copy_run(run)\n', '        pass\n')]),
     'copy-overwritten': ('slice 2: the spare replaces a copy it already holds',
                          [('[ -e "$COPIES/$STAMP" ] && die', '[ -e "$COPIES/$STAMP" ] && false && die')]),
     # slices 3-4 (S0 point 1, the role marker and fencing; take-over)
