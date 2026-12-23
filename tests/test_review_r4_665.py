@@ -54,6 +54,24 @@ class RetiredMarkers(unittest.TestCase):
         self.assertEqual(1, len(offers), 'an unknown owed age must not retain an unrelated ordinary marker')
 
 
+    def test_only_uncertain_task_retains_owed_marker(self):
+        state = {}
+        q = wake_delivery.Queue(state, 0)
+        moves = [dict(project='p', recipient='a', task=task, source=task, reason='owed-threshold')
+                 for task in ('p-unknown', 'p-gone')]
+        for offer in q.observe('p', {'a'}, moves):
+            lease = q.claim(offer['id'], 'carrier')
+            self.assertTrue(q.begin(offer['id'], 'carrier', lease))
+            self.assertTrue(q.result(offer['id'], 'carrier', lease, 'appended'))
+        q = wake_delivery.Queue(state, wake_delivery.RECEIPT_RETENTION_SECONDS + 1)
+        q.withdraw_unbound({('p', 'a')})
+        q.observe('p', {'a'}, [], preserve_owed_for={'a': {'p-unknown'}})
+        unknown = wake_delivery.identity('p', 'a', 'p-unknown', 'p-unknown', 'owed-threshold')
+        gone = wake_delivery.identity('p', 'a', 'p-gone', 'p-gone', 'owed-threshold')
+        self.assertIn(unknown, q.retired)
+        self.assertNotIn(gone, q.retired)
+
+
 class OwedReadRobustness(OwedFixtureMixin, TeamHarness):
     def setUp(self):
         super().setUp()
@@ -160,6 +178,9 @@ class OwedScopeConsistency(OwedFixtureMixin, TeamHarness):
         self.assertTrue(identities, 'fixture must create an overdue crossing')
         self.assertEqual(1, len(set(identities)), identities)
         self.assertEqual(1, len(inbox.read_text().splitlines()))
+        ledger = [row for row in self.service.state['wake_requests'].values()
+                  if row.get('reason') == 'owed-threshold' and row.get('recipient') == self.ids['carl']]
+        self.assertEqual(1, len(ledger))
 
 
 class BindingGuardTests(unittest.TestCase):
@@ -234,3 +255,6 @@ class EndpointScopeConsistency(EndpointBackendMeOwedTests):
         self.assertTrue(seen)
         self.assertEqual(1, len(set(seen)), seen)
         self.assertEqual(1, len(inbox.read_text().splitlines()))
+        ledger = [row for row in self.service.state['wake_requests'].values()
+                  if row.get('reason') == 'owed-threshold' and row.get('recipient') == self.ids['carl']]
+        self.assertEqual(1, len(ledger))
