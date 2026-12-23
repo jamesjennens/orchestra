@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import warnings
@@ -255,6 +256,39 @@ class CallTests(Look):
         self.assertEqual('call-timeout', lane_check.read_answer(killed).reason)
         self.assertEqual(3, lane_io.call(['/usr/bin/timeout', '-s', 'KILL', '8', '/bin/sh', '-c', 'exit 3']).code)
 
+    def test_a_start_that_never_ends_is_ended_by_the_parents_deadline(self):
+        """C-LIBN-S12-02: the deadline covers starting the child. In a child with a limit."""
+        answer = private.in_child('test_lane_check_look_libn', 'blocked_start', 8, 'never')
+        self.assertIsInstance(answer, list, answer)
+        self.assertEqual('call-timeout', answer[0])
+        self.assertLess(answer[1], 3)
+        self.assertEqual(1, answer[2])                         # it is kept, and looked at again
+
+    def test_a_child_that_starts_too_late_is_ended_and_not_forgotten(self):
+        answer = private.in_child('test_lane_check_look_libn', 'blocked_start', 20, 'late')
+        self.assertIsInstance(answer, list, answer)
+        self.assertEqual('call-timeout', answer[0])
+        self.assertEqual([1, -signal.SIGKILL, True, 0], answer[2:])     # kept, killed, its pipes closed, then dropped
+
+    def test_the_start_does_not_stop_the_threads_of_the_check(self):
+        """With vfork the interpreter stands still, and with it the deadline, until the new program runs. A
+        ``user`` makes Python take fork; it is the account the child has anyway."""
+        given, real = [], subprocess.Popen
+
+        def popen(*arguments, **options):
+            given.append(options)
+            return real(*arguments, **options)
+
+        with mock.patch.object(lane_io.subprocess, 'Popen', popen):
+            answer = lane_io.call(['/usr/bin/id', '-u'])
+        self.assertEqual([os.getuid()], [options.get('user') for options in given])
+        self.assertEqual((0, b'%d\n' % os.getuid()), (answer.code, answer.out))
+
+    def test_an_error_of_the_start_that_is_no_oserror_is_not_swallowed(self):
+        with self.assertRaises(ValueError):
+            lane_io.call(['/bin/true', 'nul\0'])
+        self.assertEqual('route-failed', lane_io.call(['/nonexistent/program']).reason)
+
     def test_no_pipe_is_left_open(self):
         before = len(os.listdir('/proc/self/fd'))
         for words in (['/bin/true'], ['/bin/sleep', '30'], ['/nonexistent/program']):
@@ -285,6 +319,31 @@ def hang(how):
         if child.poll() is None:
             os.kill(child.pid, signal.SIGKILL)
     return [answer.reason, taken, asked == [child.pid for child in started], len(asked)]
+
+
+def blocked_start(how):
+    """Run in a child: [reason, seconds, how many are kept], and for ``late`` how the child ended, whether its
+    pipes are closed and how many are kept after the next call."""
+    gate, started, real = threading.Event(), [], subprocess.Popen
+
+    def popen(*arguments, **options):
+        gate.wait()
+        started.append(real(*arguments, **options))
+        return started[-1]
+
+    begun = time.monotonic()
+    with mock.patch.object(lane_io.subprocess, 'Popen', popen):
+        answer = lane_io.call(['/bin/sleep', '25'], deadline=0.5)
+        found = [answer.reason, time.monotonic() - begun, len(lane_io._left)]
+        if how == 'never':
+            return found
+        gate.set()
+        for _ in range(500):
+            if started and started[0].poll() is not None and started[0].stderr.closed:
+                break
+            time.sleep(0.02)
+    lane_io.call(['/bin/true'])
+    return found + [started[0].returncode, started[0].stdout.closed and started[0].stderr.closed, len(lane_io._left)]
 
 
 @unittest.skipUnless(private.LINUX, 'needs /proc and a POSIX shell')
@@ -408,6 +467,25 @@ class PassTests(Look):
         users = [('lane%d' % number, LANE + number) for number in range(1, 6)]
         _, found = self.look(users, self.made_up()[0], call=call, clock=lambda: now[0])
         self.assertEqual([None, None, None, 'pass-deadline', 'pass-deadline'], [look.reason for look in found.values()])
+
+    def test_no_call_starts_when_the_scan_before_it_ends_after_50_seconds(self):
+        """C-LIBN-S12-01: the scan for a leftover call reads all of /proc, and that takes time too."""
+        for taken, reason, count in ((49.0, None, 1), (50.0, None, 1), (50.5, 'pass-deadline', 0)):
+            with self.subTest(taken=taken):
+                now, calls, processes = [100.0], [], self.made_up()[0]
+                scan = processes.left_over
+
+                def left_over(*arguments):
+                    now[0] += taken
+                    return scan(*arguments)
+
+                def call(words):
+                    calls.append(words)
+                    return lane_io.Answer(None, 0, b'', b'')
+
+                with mock.patch.object(processes, 'left_over', left_over):
+                    _, found = self.look([('lane1', LANE)], processes, call=call, clock=lambda: now[0])
+                self.assertEqual((reason, count), (found['lane1'].reason, len(calls)))
 
     def test_the_check_does_not_pass_on_the_tmux_variables(self):
         with mock.patch.dict(os.environ, {'TMUX': '/elsewhere/default,1,0', 'TMUX_TMPDIR': '/elsewhere', 'SECRET_WORD': 'x'}):
