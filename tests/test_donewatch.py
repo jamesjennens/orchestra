@@ -39,9 +39,6 @@ POSIX_ONLY = {'fcntl', 'pwd', 'grp', 'termios', 'tty', 'pty', 'resource', 'curse
 SUDO, STAT = '/usr/bin/sudo', '/usr/bin/stat'
 HOUR = 3600
 T0 = 1_800_000_000.0
-#: r1 (0cd4dfd1) took both programs from the config and no runner: with this, each new test fails there on its own
-#: assertion. Dropped once the fix is in.
-R1 = donewatch is not None and 'runner' not in inspect.signature(donewatch.Watcher.__init__).parameters
 
 
 def needs_program(test):
@@ -90,14 +87,11 @@ class Rig:
         return run
 
     def write_config(self, document):
-        if R1:
-            document = dict(document, sudo=str(self.sudo), stat=STAT)
         self.config_path.write_text(json.dumps(document), encoding='utf-8')
         os.chmod(self.config_path, 0o600)
 
     def watcher(self, own_user='nobody-here', **more):
-        if not R1:
-            more.setdefault('runner', self.runner())
+        more.setdefault('runner', self.runner())
         return donewatch.Watcher(str(self.config_path), clock=lambda: self.now[0], out=self.lines.append,
                                  own_user=own_user, **more)
 
@@ -134,7 +128,7 @@ class Rig:
 
     def main(self, *args):
         out, err = io.StringIO(), io.StringIO()
-        watcher = donewatch.Watcher if R1 else functools.partial(donewatch.Watcher, runner=self.runner())
+        watcher = functools.partial(donewatch.Watcher, runner=self.runner())
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 mock.patch.object(donewatch, 'Watcher', watcher):
             try:
@@ -229,7 +223,7 @@ class PrivilegeTests(unittest.TestCase):
         folder = rig.folder('lane1', 'a', 'out')
         watcher.add('lane1', folder, 'DONE-a', ['BLOCKED-a.md'])
         [call] = watcher.plan_calls(watcher.watches())
-        self.assertEqual([str(rig.sudo) if R1 else SUDO, '-n', '-u', 'lane1', '--', STAT], call.argv[:6])
+        self.assertEqual([SUDO, '-n', '-u', 'lane1', '--', STAT], call.argv[:6])
         self.assertTrue(call.argv[6].startswith('--printf='))
         self.assertEqual('--', call.argv[7])
         self.assertNotIn('-L', call.argv)
