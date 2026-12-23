@@ -15,6 +15,7 @@ import selectors
 import signal
 import stat
 import subprocess
+import threading
 import time
 
 #: The most that is read of any file. A larger one is refused, never judged by its first part.
@@ -161,7 +162,8 @@ ENVIRONMENT = {'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'}
 DEADLINE = 10.0
 OUT_LIMIT = 64 * 1024
 ERR_LIMIT = 4 * 1024
-#: Children that were still there when ``call`` came back. They are looked at again, never waited for.
+#: Children, and starts of a child, that were still there when ``call`` came back. They are looked at again,
+#: never waited for.
 _left = []
 
 
@@ -173,19 +175,74 @@ class Answer:
         self.reason, self.code, self.out, self.err = reason, code, out, err
 
 
+def _end(child, kill):
+    """Kill our own child and close its pipes, without waiting for it."""
+    if child.poll() is None:
+        try:
+            kill(child.pid, signal.SIGKILL)
+        except OSError:
+            pass                                               # it is root's by now; it ends when it ends
+    child.stdout.close()
+    child.stderr.close()
+
+
+class _Start:
+    """The start of one command, in a thread of its own, so that a start that hangs can be left behind.
+
+    A child that comes after ``within`` gave up is ended at once by that thread. ``user`` is the account the
+    child has anyway: it makes Python take fork. With vfork the whole interpreter would stand still until the
+    new program runs, and nobody could keep the deadline."""
+
+    def __init__(self, words, env, kill):
+        self.child = self.error = None
+        self._given_up, self._kill, self._lock = False, kill, threading.Lock()
+        self._thread = threading.Thread(target=self._run, args=(words, env), daemon=True)
+        self._thread.start()
+
+    def _run(self, words, env):
+        child = error = None
+        try:
+            child = subprocess.Popen(words, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     cwd='/', env=env, user=os.getuid())
+        except BaseException as caught:                        # ``call`` raises it again
+            error = caught
+        with self._lock:
+            self.child, self.error, late = child, error, self._given_up
+        if late and child is not None:
+            _end(child, self._kill)
+
+    def within(self, seconds):
+        """Is the start over, well or not, within so many seconds?"""
+        self._thread.join(max(0, seconds))
+        with self._lock:
+            self._given_up = self.child is None and self.error is None
+            return not self._given_up
+
+    def poll(self):
+        """None while the start, or the child that came of it, is still there; as ``Popen.poll``."""
+        if self._thread.is_alive():
+            return None
+        return self.child.poll() if self.child is not None else 0
+
+
 def call(words, env=None, deadline=DEADLINE, out_limit=OUT_LIMIT, err_limit=ERR_LIMIT, kill=os.kill):
-    """Run one ``sudo`` or ``tmux`` command and come back within ``deadline`` seconds, whatever it does.
+    """Run one ``sudo`` or ``tmux`` command and come back within ``deadline`` seconds, its start included and
+    whatever it does.
 
     The output is capped while it is read. Past the deadline or a cap the child is killed and NOT waited
     for: ``sudo`` may run as root by then, the kill is refused, and a wait would have no limit. Only the
     pipes are closed. (``subprocess.run(timeout=)`` kills and then waits.)"""
     _left[:] = [child for child in _left if child.poll() is None]
     end = time.monotonic() + deadline
-    try:
-        child = subprocess.Popen(words, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 cwd='/', env=dict(ENVIRONMENT if env is None else env))
-    except OSError:
+    start = _Start(words, dict(ENVIRONMENT if env is None else env), kill)
+    if not start.within(end - time.monotonic()):
+        _left.append(start)
+        return Answer('call-timeout')
+    if isinstance(start.error, OSError):
         return Answer('route-failed')
+    if start.error is not None:
+        raise start.error
+    child = start.child
     got = {child.stdout: bytearray(), child.stderr: bytearray()}
     limits = {child.stdout: out_limit, child.stderr: err_limit}
     reason = None
@@ -212,13 +269,8 @@ def call(words, env=None, deadline=DEADLINE, out_limit=OUT_LIMIT, err_limit=ERR_
         else:
             time.sleep(0.01)
     if reason is not None and child.poll() is None:
-        try:
-            kill(child.pid, signal.SIGKILL)
-        except OSError:
-            pass                                               # it is root's by now; it ends when it ends
         _left.append(child)
-    child.stdout.close()
-    child.stderr.close()
+    _end(child, kill)
     if reason is not None:
         return Answer(reason)
     return Answer(None, child.returncode, bytes(got[child.stdout]), bytes(got[child.stderr]))
