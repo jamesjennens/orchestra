@@ -145,8 +145,7 @@ class R6NullZeroCountDriftTests(_SiblingOwedR6Harness):
         return first, tasks, first_pages, observed.get('wread')
 
     def test_R6_R5_1_null_zero_count_drift_marks_truncated_with_control(self):
-        # This case deliberately has a live inbox binding, so a display scan
-        # and a separate canonical reconciliation scan are both required.
+        # Owed reads use a display scan and a separate canonical reconciliation scan.
         made = self.request('POST', '/v1/agents', {'name': 'R6WakeCarrier',
                             'working_directory': '/tmp/r6-wake', 'projects': [self.project],
                             'scopes': ['nudges']}, token=self.vera)

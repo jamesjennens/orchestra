@@ -128,9 +128,16 @@ class ThresholdTimeContracts(OwedFixtureMixin, TeamHarness):
 
     def test_failed_store_save_keeps_neither_crossing_nor_undelivered_mark(self):
         from unittest import mock
+        import http_service
+        with mock.patch.object(http_service.ApiHandler, '_reconcile_owed_snapshot', return_value=None):
+            healthy = self.owed(self.olive)
+        self.assertEqual(200, healthy.status, healthy.data)
+        self.assertIn(self.task, [row['task'] for row in healthy.data['items']])
         with mock.patch.object(self.service.store, 'save', side_effect=OSError('fixture save failure')):
             reply = self.owed(self.olive)
-        self.assertEqual(503, reply.status, reply.data)
+        self.assertEqual(200, reply.status, reply.data)
+        self.assertTrue(reply.data.get('wake_error'), reply.data)
+        self.assertEqual(healthy.data['items'], reply.data['items'])
         self.assertEqual({}, self.service.state.get('wake_requests', {}))
         self.assertEqual({}, self.service.state.get('wake_owed_crossings', {}))
         self.assertEqual({}, self.service.state.get('wake_undelivered', {}))

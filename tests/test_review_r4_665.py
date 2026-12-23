@@ -224,10 +224,11 @@ class BindingGuardTests(unittest.TestCase):
                 Inbox._bind_user('a', temp)
 
 
-from test_owed_r2_664 import EndpointBackendMeOwedTests, append_wait, make_open_task
+import test_owed_r2_664 as owed_r2
+from test_owed_r2_664 import append_wait, make_open_task
 
 
-class EndpointScopeConsistency(EndpointBackendMeOwedTests):
+class EndpointScopeConsistency(owed_r2.EndpointBackendMeOwedTests):
     def test_display_reads_do_not_restart_a_carrier_crossing(self):
         import os
         from datetime import timedelta
