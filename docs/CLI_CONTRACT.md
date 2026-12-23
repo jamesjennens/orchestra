@@ -258,11 +258,11 @@ The `work` queue does not carry it. The block is:
 - a block that is not an object;
 - a block with no `refusal` member: an omitted refusal is not a clearance, only an explicit `null` is;
 - a `refusal` that is not null;
-- an `approved_head` that is not the head being merged, compared lowercase.
+- an `approved_head` that is not canonical, lower-case 40 or 64 hex digits, and exactly the head being merged lowercased (the head you give may be in any case; an upper- or mixed-case `approved_head` never approves, in `premerge` and in the server's own reader alike).
 
 Any HTTP consumer, such as a forge CI job, must apply the same rule.
 
-`client.py premerge TASK --head COMMIT [--json]` applies it. It reads `review TASK` and uses only this block. It exits 0 when the block approves exactly `COMMIT`. It exits 3, with no git run, on each case above, and also when the read fails or its answer has no `stdout`. A head that is not 40 or 64 hex characters is a usage error (exit 2), and nothing is read. With `--json`, the answer goes to stdout either way as `{"task", "head", "approved", "message"}`, plus `refusal` when the block carried a recognised one.
+`client.py premerge TASK --head COMMIT [--json]` applies it. It reads `review TASK` and uses only this block. It exits 0 when the block approves exactly `COMMIT`. It exits 3, with no git run, on each case above, and also when the read fails or its answer has no `stdout`. A head that is not 40 or 64 hex characters is a usage error (exit 2), and nothing is read. With `--json`, the answer goes to stdout either way as `{"task", "head", "approved", "message"}`, plus `refusal` when the block carried a recognised one. That includes a failed read (a transport error, a malformed answer or a nonzero read status): `approved` is false and `message` is the fixed sentence, while stderr keeps the one-line diagnostic below.
 
 **What premerge prints (kittrial-5bb.750 r2).** Only documented fields, type-checked. A refusal's `code` is shown only when it is one of the codes above (or `task-row` and `head-required`, the acquire's codes); its `sentence` only for such a code, on one line, at most 600 characters, with terminal controls escaped. `--json`'s `refusal` is `{"code"}` or `{"code", "sentence"}`, nothing else. An unrecognised refusal prints a fixed sentence. `approved_head` is named only when it is 40 or 64 hex digits, otherwise as `none`. A failed read prints a fixed sentence and at most the first line of its error, cut to 200 characters and escaped. `premerge` is dispatched by the client itself; it is not a native command.
 

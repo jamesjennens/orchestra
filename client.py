@@ -2621,6 +2621,10 @@ PREMERGE_REFUSAL_CODES = ('held', 'chain-unreadable', 'task-row', 'task-closed',
 PREMERGE_SENTENCE_MAX = 600
 PREMERGE_STDERR_MAX = 200
 PREMERGE_HEAD = re.compile(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})')
+#: r3 (C-R750S2-20): the only approved_head that can approve, as merge_gate.CANONICAL_HEAD:
+#: lower-case, 40 or 64 hex, compared as the server sent it. PREMERGE_HEAD only decides
+#: whether a value is safe to print.
+PREMERGE_CANONICAL_HEAD = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 PREMERGE_UNKNOWN_REFUSAL = 'the server refused with an answer premerge does not recognise, so premerge cannot approve'
 PREMERGE_READ_FAILED = 'the review read failed, so premerge cannot approve'
 
@@ -2655,7 +2659,8 @@ def premerge_decision(block, head):
 
     Fail closed: a block that is absent, null or not an object, a block WITHOUT a ``refusal``
     member (r2, C-R750S2-02: only an explicit null clears), a refusal that is not null, or an
-    ``approved_head`` that is not exactly ``head.lower()`` never approves (exit 3). The same
+    ``approved_head`` that is not canonical (lower-case 40 or 64 hex, r3) and exactly
+    ``head.lower()`` never approves (exit 3). The same
     rule holds for any HTTP consumer of the brief's ``review.merge_gate``. The message holds
     only documented fields (r2, C-R750S2-07): a known code and its sentence, and an
     ``approved_head`` only when it is 40 or 64 hex digits.
@@ -2668,11 +2673,11 @@ def premerge_decision(block, head):
             return 3, PREMERGE_UNKNOWN_REFUSAL
         return 3, '%s (%s)' % (sentence if sentence is not None else 'refused', code)
     approved = block.get('approved_head')
-    approved = approved.lower() if isinstance(approved, str) and PREMERGE_HEAD.fullmatch(approved) else None
-    if approved is None or approved != head.lower():
-        return 3, ('head %s is not the approved head of this task (approved: %s), so premerge cannot approve'
-                   % (head.lower(), approved if approved is not None else 'none'))
-    return 0, 'head %s is the approved head of this task' % head.lower()
+    if isinstance(approved, str) and PREMERGE_CANONICAL_HEAD.fullmatch(approved) and approved == head.lower():
+        return 0, 'head %s is the approved head of this task' % head.lower()
+    shown = approved if isinstance(approved, str) and PREMERGE_HEAD.fullmatch(approved) else 'none'
+    return 3, ('head %s is not the approved head of this task (approved: %s), so premerge cannot approve'
+               % (head.lower(), shown))
 
 
 def premerge(args, cli):
@@ -2693,20 +2698,32 @@ def premerge(args, cli):
     if not cli.config or not cli.project:
         parser.error('--config and --project are required')
     document = None
+
+    def read_failed(said):
+        # r3 (C-R750S2-22): the stderr line as before; with --json, also the documented object
+        # on stdout (approved false, the fixed sentence), so automation always gets an answer.
+        print(said, file=sys.stderr)
+        if options.json:
+            emit(json.dumps({'task': options.task, 'head': options.head.lower(), 'approved': False,
+                             'message': PREMERGE_READ_FAILED}, sort_keys=True) + '\n', sys.stdout)
+        return 3
+
+    def emit(output, stream):
+        if cli.out and stream is sys.stdout:
+            Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
+        else:
+            stream.write(output)
     try:
         config = _local_config(cli.config)
         read = request(config, cli.project, cli.actor, [options.task], 'review')
     except (ValueError, RuntimeError, OSError) as exc:
-        print(_one_line(str(exc), PREMERGE_STDERR_MAX), file=sys.stderr)
-        return 3
+        return read_failed(_one_line(str(exc), PREMERGE_STDERR_MAX))
     if not isinstance(read, dict) or type(read.get('returncode')) is not int:
-        print(PREMERGE_READ_FAILED, file=sys.stderr)
-        return 3
+        return read_failed(PREMERGE_READ_FAILED)
     if read['returncode']:
         said = read.get('stderr')
         shown = _one_line(said, PREMERGE_STDERR_MAX) if isinstance(said, str) and said.strip() else ''
-        print(PREMERGE_READ_FAILED + (': ' + shown if shown else ''), file=sys.stderr)
-        return 3
+        return read_failed(PREMERGE_READ_FAILED + (': ' + shown if shown else ''))
     stdout = read.get('stdout')
     if isinstance(stdout, str):
         try:
@@ -2725,10 +2742,7 @@ def premerge(args, cli):
         output = server_text(message) + '\n'
     # --json answers on stdout either way; the plain text of a refusal goes to stderr.
     stream = sys.stdout if code == 0 or options.json else sys.stderr
-    if cli.out and stream is sys.stdout:
-        Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
-    else:
-        stream.write(output)
+    emit(output, stream)
     return code
 
 

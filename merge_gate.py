@@ -489,6 +489,10 @@ def read_block(issue, operators, journal, *, independent_approval=False, owners=
             else False}
 
 
+#: r3 (C-R750S2-20): the one form of an approved head a reader accepts: lower-case, 40 or 64 hex.
+CANONICAL_HEAD = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
+
+
 def brief_carries(block):
     """Whether the brief (and so the HTTP brief) carries ``block`` (r2 addendum 1, MUST 13c).
 
@@ -505,9 +509,13 @@ def block_approves(block, head):
 
     A missing or null block, a non-object, a block WITHOUT a ``refusal`` member (r2,
     C-R750S2-02: an omitted refusal is not a clearance), a refusal that is not null, or an
-    ``approved_head`` that does not match: none of these approve.
+    ``approved_head`` that is not canonical (lower-case 40 or 64 hex, r3) or does not match:
+    none of these approve.
     """
     if not isinstance(block, dict) or 'refusal' not in block or block['refusal'] is not None:
         return False
     approved = block.get('approved_head')
-    return isinstance(approved, str) and isinstance(head, str) and approved == head.lower()
+    # r3 (C-R750S2-20): only a CANONICAL approved_head (lower-case 40 or 64 hex, as the producer
+    # writes it) can approve, compared as sent; client.premerge applies the same rule.
+    return (isinstance(approved, str) and CANONICAL_HEAD.fullmatch(approved) is not None
+            and isinstance(head, str) and approved == head.lower())
