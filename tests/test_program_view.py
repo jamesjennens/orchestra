@@ -446,8 +446,6 @@ class EndpointArgumentTests(unittest.TestCase):
         self.assertTrue(fixture.endpoint.READ_ONLY_ACTIONS['program']([], None))
 
 
-@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
-@unittest.skipIf(fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class _KeyRead(list):
     """The rows one real key read (``reference_records.read_key_rows``) returned, with its key and the projects its
     native commands ran in (kittrial-5bb.650.5 r5, ANSWER-k6505Ar5 Q1)."""
@@ -458,6 +456,8 @@ class _KeyRead(list):
         self.projects = frozenset(projects)
 
 
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+@unittest.skipIf(fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class NativeProgramTests(unittest.TestCase):
     """Two real projects on the real endpoint: pp is the program, qq its area; zz is entered but does not exist.
     The link records are injected (their own reads are .446's, tested there); the exports, the lanes, the open

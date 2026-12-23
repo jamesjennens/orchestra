@@ -92,8 +92,6 @@ class EndpointCallCountTests(LinkCase):
         self.check(['north', 'south'] + ['area%02d' % i for i in range(48)])
 
 
-@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
-@unittest.skipIf(fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class _KeyRead(list):
     """The rows one real key read (``reference_records.read_key_rows``) returned, with its key and the projects its
     native commands ran in (kittrial-5bb.650.5 r5, ANSWER-k6505Ar5 Q2)."""
@@ -104,6 +102,8 @@ class _KeyRead(list):
         self.projects = frozenset(projects)
 
 
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+@unittest.skipIf(fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class NativeGlanceCostTests(unittest.TestCase):
     """C2 and C3 on the real endpoint and real bd. pp is the program; qq and rr are real areas, both linked; the
     service's readable set holds qq only. zz is entered but has no project; pq is only proposed and lf has left.
