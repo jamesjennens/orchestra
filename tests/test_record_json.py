@@ -359,6 +359,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             'interface_compatibility.py': 1,
             'jjbp_interface_drafts.py': 2,  # operator-private setting and the signed draft binding
             'handoff.py': 2, 'http_authority.py': 1, 'http_service.py': 5, 'keyed_records.py': 1,
+            'merge_gate.py': 1,  # the project's .merge-gate.json setting: an operator can write it and a backup carries it (kittrial-5bb.750)
             'lane_state.py': 1, 'lifecycle.py': 2, 'project_creation.py': 1, 'proposal_records.py': 1,
             'recovery.py': 1, 'requirements.py': 1, 'requirement_governance.py': 1, 'requirement_records.py': 1,
             'reserved_comments.py': 1,
