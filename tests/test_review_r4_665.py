@@ -9,6 +9,35 @@ from test_lane_nudge_carrier import CarrierCase
 import wake_delivery
 
 
+def append_all(test, base, secret, offers, adapter):
+    for offer in offers:
+        path = base + '/' + offer['id']
+        claim = test.request('POST', path + '/claim', {}, token=secret)
+        test.assertEqual(200, claim.status, claim.data)
+        lease = claim.data['lease']
+        begun = test.request('POST', path + '/begin', {'lease': lease}, token=secret)
+        test.assertEqual(200, begun.status, begun.data)
+        result = adapter.deliver_offer(offer)
+        test.assertEqual('appended', result)
+        outcome = test.request('POST', path + '/outcome', {'lease': lease, 'result': result}, token=secret)
+        test.assertEqual(200, outcome.status, outcome.data)
+
+
+def inbox_for(test, actor):
+    import os
+    import tempfile
+    from pathlib import Path
+    from overdue_inbox import Inbox
+    temp = tempfile.TemporaryDirectory()
+    test.addCleanup(temp.cleanup)
+    root = Path(temp.name)
+    data = root / 'data'
+    registry = root / 'registry'
+    data.mkdir(mode=0o700)
+    registry.mkdir(mode=0o700)
+    return Inbox({actor: {'uid': os.getuid(), 'path': str(data)}}, registry_dir=str(registry)), data / 'inbox'
+
+
 class RetiredMarkers(unittest.TestCase):
     def test_unknown_owed_age_does_not_suppress_returning_ordinary_move(self):
         state = {}
@@ -102,8 +131,11 @@ class OwedScopeConsistency(OwedFixtureMixin, TeamHarness):
         self.assertEqual(201, made.status, made.data)
         carrier, secret = made.data['agent']['id'], made.data['credential']['secret']
         base = '/v1/projects/%s/wake-requests' % self.project
+        import os
         self.assertEqual(200, self.request('PUT', base + '/enrollment',
-                         {'recipient': self.ids['carl'], 'carrier': carrier, 'kind': 'parked'}, token=self.carl).status)
+                         {'recipient': self.ids['carl'], 'carrier': carrier, 'kind': 'inbox',
+                          'unix_uid': os.getuid()}, token=self.carl).status)
+        adapter, inbox = inbox_for(self, self.ids['carl'])
         identities = []
         original = self.backend.waiting_read
         scopes = []
@@ -118,13 +150,16 @@ class OwedScopeConsistency(OwedFixtureMixin, TeamHarness):
             for _ in range(3):
                 feed = self.request('GET', base, token=secret)
                 self.assertEqual(200, feed.status, feed.data)
-                identities.extend(x['id'] for x in feed.data['items'] if x['reason'] == 'owed-threshold')
+                offers = [x for x in feed.data['items'] if x['reason'] == 'owed-threshold']
+                identities.extend(x['id'] for x in offers)
+                append_all(self, base, secret, offers, adapter)
                 display = self.owed(self.carl)
                 self.assertEqual(200, display.status, display.data)
         self.assertIn('own', scopes)
         self.assertIn('all', scopes)
         self.assertTrue(identities, 'fixture must create an overdue crossing')
         self.assertEqual(1, len(set(identities)), identities)
+        self.assertEqual(1, len(inbox.read_text().splitlines()))
 
 
 class BindingGuardTests(unittest.TestCase):
@@ -185,6 +220,7 @@ class EndpointScopeConsistency(EndpointBackendMeOwedTests):
                 result = dict(result, items=[], total=0, stale=[], stale_count=0,
                               next_offset=None, stale_next_offset=None)
             return result
+        adapter, inbox = inbox_for(self, self.ids['carl'])
         seen = []
         with mock.patch.object(self.backend, 'waiting_read', side_effect=scoped):
             for _ in range(3):
@@ -192,7 +228,9 @@ class EndpointScopeConsistency(EndpointBackendMeOwedTests):
                 self.assertEqual(200, feed.status, feed.data)
                 offers = [x for x in feed.data['items'] if x.get('reason') == 'owed-threshold']
                 seen.extend(x['id'] for x in offers)
+                append_all(self, base, secret, offers, adapter)
                 display = self.owed(self.carl)
                 self.assertEqual(200, display.status, display.data)
         self.assertTrue(seen)
         self.assertEqual(1, len(set(seen)), seen)
+        self.assertEqual(1, len(inbox.read_text().splitlines()))
