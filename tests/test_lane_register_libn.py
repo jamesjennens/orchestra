@@ -202,6 +202,19 @@ class RowTests(Tree):
         self.assertEqual([(1, 'system-user')], self.words(self.load(
             'lane1 orc-lane1\n', login_defs=self.file('etc/high.defs', 'UID_MIN 5000\n'))))
 
+    def test_a_login_defs_that_others_can_change_is_as_good_as_none(self):
+        """A-LIBN-S12-01. The file itself is judged, not only the folders above it."""
+        path = self.file('etc/other.defs', 'UID_MIN 500\n')
+
+        def least():
+            return lane_register.uid_min(path, OWNER, start=self.base, owner_of=self.owner_of)
+        for owner, mode, number in ((0, 0o644, 500), (OWNER, 0o644, 500), (0, 0o664, 1000), (0, 0o646, 1000), (0, 0o666, 1000),
+                                    (1501, 0o644, 1000), (OWNER, 0o664, 1000)):
+            with self.subTest(owner=owner, mode=oct(mode)):
+                self.owners[path] = owner
+                os.chmod(path, mode)
+                self.assertEqual(number, least())
+
     def test_a_row_for_another_host_is_named_and_never_acted_on(self):
         found = self.load('nobodyhere orc-x host=other\nlane1 orc-lane1 host=box\nlane1 orc-lane1 host=other\n')
         self.assertEqual([(1, 'other-host'), (3, 'other-host')], self.words(found))
