@@ -25,7 +25,7 @@ MUTANTS = {
     'r3-removed': ('R3: a live project or creation record of the name is not refused',
                    [("    if held or project_creation.read_record(root,name) is not None:", "    if False:")]),
     'r5-removed': ('R5: an archived web project of the name is not refused',
-                   [("                    and project.get('archived') is True:", "                    and False:")]),
+                   [("                    and project['archived'] is True:", "                    and False:")]),
     'r6-removed': ('R6: a database of the name on the server is not refused',
                    [("    if name in names:", "    if False:")]),
     'r7-removed': ('R7: --same-name does not hold the office lock or check for a running web service',
@@ -76,7 +76,27 @@ MUTANTS = {
     'r2-malformed-map-empty': ('SN2: a project map that is not a map counts as empty',
                                [("                problem='its projects are not a map'", "                return {}")]),
     'r2-locks-unnamed': ('SN2: a refusal under the locks still says "Nothing was changed."',
-                         [("    if len(locks)==1:\n", "    return 'Nothing was changed.'\n    if len(locks)==1:\n")]),
+                         [("    created=[lock for lock in locks if RESTORE_NEW_LOCKS.get(lock,True)]\n",
+                           "    return 'Nothing was changed.'\n")]),
+    # kittrial-9oyn r3 item 8 (MUST): strict discovery
+    'r3-default-is-file': ('item 8: in strict mode a default that is not a regular file is taken as absent',
+                           [("        try:\n            os.lstat(str(default))\n        except FileNotFoundError:\n"
+                             "            return None,None\n        return default,'default'\n",
+                             "        if not default.is_file():return None,None\n        return default,'default'\n")]),
+    'r3-archived-not-boolean-ok': ('item 8: an archived field that is not a JSON boolean is accepted',
+                                   [("            elif not all(type(project.get('archived')) is bool for project in projects.values()):",
+                                     "            elif False:")]),
+    # kittrial-9oyn r3 item 10 (SHOULD)
+    'r3-interface-lock-unnamed': ('item 10: the interface lock this run created is not named',
+                                  [("    locks=[INTERFACE_LOCK_NAME] if INTERFACE_LOCK_NAME in RESTORE_NEW_LOCKS else []",
+                                    "    locks=[]")]),
+    'r3-held-kept-unnamed': ('item 10: a held copy that could not be removed is not named',
+                             [("'%s'%(str(error)[:200],same_name_locks_note(name,'restore',kept=kept))",
+                               "'%s'%(str(error)[:200],same_name_locks_note(name,'restore'))")]),
+    'r3-office-lock-unnamed-with-state': ('item 10 (A-R2-04): a --restore-http-state refusal says nothing changed after creating the office lock',
+                                          [("            refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON,\n"
+                                            "                                        tail=same_name_locks_note(args.destination,'office'))",
+                                            "            refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON)")]),
     # CI addendum W-02
     'w02-partial-fcntl-taken-as-posix': ('W-02: an fcntl without LOCK_NB is used as a POSIX lock (AttributeError)',
                                          [("        if not (hasattr(fcntl,'flock') and hasattr(fcntl,'LOCK_EX') and hasattr(fcntl,'LOCK_NB')):\n",
