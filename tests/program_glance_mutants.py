@@ -34,6 +34,7 @@ OT = 'owner_todos.py'
 IN4 = 'test_program_glance_http.InProcessGlanceTodoTests.'
 EN4 = 'test_program_glance_http.EndpointGlanceTodoTests.'
 HOST = 'test_program_glance_http.HostScopeTests.'
+IGT = 'test_program_glance_http.InterfaceGuardTests.'
 
 
 def both4(name):
@@ -287,8 +288,9 @@ MUTANTS = {
     'R3-01-area-identity-unchecked': (
         [(EP, "    if key_principal is not None and (not isinstance(actor,str) or owners.get(actor)!=key_principal):\n",
           "    if False:\n"),
-         (RW, "        if not isinstance(owners, dict) or owners.get(actor) != key_principal:\n",
-          "        if not isinstance(owners, dict):\n")],
+         (RW, "        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)\n"
+             "                or owners.get(actor) != key_principal):\n",
+          "        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)):\n")],
         None, None,
         (HOST + 'test_r3_01_an_actor_another_principal_owns_in_the_area_reads_nothing_of_it',
          HOST + 'test_r3_01_an_actor_with_no_binding_in_the_area_reads_nothing_of_it')),
@@ -363,24 +365,94 @@ MUTANTS = {
         (HOST + 'test_r4_02_a_registry_changed_after_the_identity_read_gives_no_area_wide_row',
          HOST + 'test_r4_02_a_registry_unreadable_after_its_one_read_never_falls_back')),
     'R4-02c-scope-rule-skips-owner-comparison': (
-        RW, "        if not isinstance(owners, dict) or owners.get(actor) != key_principal:\n",
-        "        if not isinstance(owners, dict):\n",
+        RW, "        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)\n"
+            "                or owners.get(actor) != key_principal):\n",
+        "        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)):\n",
         ('test_program_glance_http.PortableScopeTests.'
          'test_r4_02_the_scope_rule_compares_the_snapshot_owner_with_the_key_principal',)),
     'R4-04-damaged-registry-aborts-the-page': (
         EP, "        owners=dict(owner_map(registry))\n    except Exception:\n        return None\n",
         "        owners=dict(owner_map(registry))\n    except KeyboardInterrupt:\n        return None\n",
         (HOST + 'test_r4_04_a_damaged_area_registry_hides_that_area_and_not_the_page',)),
+    # r5: an area the page loop decided is answered from that decision (r5-02), so "unchecked" also skips it.
     'AM-R4-05-interface-rows-unchecked': (
-        EP, "        snapshot,_=read_area(other,area_path,link_fact=False)\n"
-            "        return None if snapshot is None else snapshot[2]\n",
-        "        with held_coordination_lock(area_path,shared=True):\n"
-        "            return cached_export_rows(root,area_path,runner(area_path,other),other)\n",
+        [(EP, "        if other in decided_areas:\n", "        if False:\n"),
+         (EP, "        snapshot,_=read_area(other,area_path,link_fact=False)\n"
+              "        decided_areas[other]=snapshot\n"
+              "        return None if snapshot is None else snapshot[2]\n",
+          "        with held_coordination_lock(area_path,shared=True):\n"
+          "            return cached_export_rows(root,area_path,runner(area_path,other),other)\n")],
+        None, None,
         ('test_program_glance_http.InterfaceGuardTests.test_r4_05_an_interface_naming_a_refused_area_shows_nothing_of_it',)),
     'AM-R4-06-first-read-scope-swallows-401': (
         HS, "            scope, basis, _role = self._lanes_scope(principal, area, raise_401=True)\n",
         "            scope, basis, _role = self._lanes_scope(principal, area)\n",
         both('test_r4_06_a_401_from_the_first_scope_read_is_the_pages_401')),
+    # unit A r5 (rc-6505A-r4): the reverse mutant of each item, and agy's MM1, MM3 and MM5 and Codex R4-C03
+    'R5-01-outside-readable-export-restored': (
+        EP, "            return _area_member_item(root,area_path,area,actor,operators)\n",
+        "            area_rows=cached_export_rows(root,area_path,runner(area_path,area),area)\n"
+        "        return next((item for item in reference_records.links(area_rows,operators).get('items') or []\n"
+        "                     if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)\n",
+        (HOST + 'test_r5_01_an_area_outside_the_readable_set_is_not_read',)),
+    'R5-01b-outside-readable-read-as-readable': (
+        EP, "            member=outside_member(area,area_path)\n",
+        "            snapshot,member=read_area(area,area_path)\n",
+        (HOST + 'test_r5_01_an_area_outside_the_readable_set_is_not_read',)),
+    'R5-02-refusal-not-kept': (
+        EP, "        if other in decided_areas:\n",
+        "        if decided_areas.get(other) is not None:\n",
+        (IGT + 'test_r5_02_one_decision_per_area_the_interfaces_never_decide_again',)),
+    'R5-02b-page-decision-not-recorded': (
+        EP, "            decided_areas[area]=snapshot\n",
+        "            pass\n",
+        (IGT + 'test_r5_02_one_decision_per_area_the_interfaces_never_decide_again',)),
+    'MM1-comment-authority-drops-owners-snapshot': (
+        [(EP, '                    comment_authority=comment_contact_authority(root,area_path,operators,authority_config,\n                                                                owners=owners))\n', '                    comment_authority=comment_contact_authority(root,area_path,operators,authority_config,))\n'), (EP, '                        comment_authority=comment_contact_authority(root,area_path,operators,authority_config,\n                                                                    owners=owners))\n', '                        comment_authority=comment_contact_authority(root,area_path,operators,authority_config,))\n')],
+        None, None,
+        (HOST + 'test_r5_03_the_comment_authority_reuses_the_areas_one_registry_read',)),
+    'MM1a-glance-comment-authority-drops-owners': (
+        EP, '                    comment_authority=comment_contact_authority(root,area_path,operators,authority_config,\n                                                                owners=owners))\n', '                    comment_authority=comment_contact_authority(root,area_path,operators,authority_config,))\n',
+        (HOST + 'test_r5_03_the_comment_authority_reuses_the_areas_one_registry_read',)),
+    'MM1b-full-comment-authority-drops-owners': (
+        EP, '                        comment_authority=comment_contact_authority(root,area_path,operators,authority_config,\n                                                                    owners=owners))\n', '                        comment_authority=comment_contact_authority(root,area_path,operators,authority_config,))\n',
+        (HOST + 'test_r5_03_the_comment_authority_reuses_the_areas_one_registry_read',)),
+    'MM3-interface-rows-reads-member-item-on-refused': (
+        EP, "        snapshot,_=read_area(other,area_path,link_fact=False)\n",
+        "        snapshot,_=read_area(other,area_path,link_fact=True)\n",
+        (IGT + 'test_r5_04b_a_refused_area_off_the_page_runs_no_native_command_for_the_interfaces',)),
+    'R5-04a-draft-discards-accepted-member': (
+        EP, "    return next((item for item in items if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)\n",
+        "    return next((item for item in items if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF\n"
+        "                 and not item.get('proposed_revision')),None)\n",
+        (IGT + 'test_r5_04a_a_later_draft_of_the_member_of_key_keeps_the_accepted_link',)),
+    'R5-04a-b-links-drops-record-under-a-draft': (
+        'reference_records.py', "        proposed = entry.get('proposed') or None\n",
+        "        proposed = entry.get('proposed') or None\n        record = None if proposed is not None else record\n",
+        (IGT + 'test_r5_04a_a_later_draft_of_the_member_of_key_keeps_the_accepted_link',)),
+    'MM5-except-valueerror-removed-around-scope': (
+        EP, "        try:\n            scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
+            "                                                                key_projects,operators,owners)\n"
+            "        except ValueError:\n            areas.append(program_view.area_row(area,link))\n            continue\n",
+        "        scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,\n"
+        "                                                            key_projects,operators,owners)\n",
+        (HOST + 'test_r5_05_a_scope_the_rule_refuses_after_the_gate_hides_the_area',)),
+    'R5-05-empty-principal-accepted': (
+        [(EP, "    if key_principal is not None and (not isinstance(key_principal,str) or not key_principal):\n        return None\n", ""),
+         (RW, "        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)\n",
+          "        if (not isinstance(owners, dict)\n")],
+        None, None,
+        (HOST + 'test_r5_05_an_empty_key_principal_is_refused_in_the_area',
+         'test_program_glance_http.PortableScopeTests.'
+         'test_r4_02_the_scope_rule_compares_the_snapshot_owner_with_the_key_principal')),
+    'R5-05a-gate-accepts-empty-principal': (
+        EP, "    if key_principal is not None and (not isinstance(key_principal,str) or not key_principal):\n        return None\n", "",
+        (HOST + 'test_r5_05_an_empty_key_principal_is_refused_in_the_area',)),
+    'R5-05b-scope-rule-accepts-empty-principal': (
+        RW, "        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)\n",
+        "        if (not isinstance(owners, dict)\n",
+        ('test_program_glance_http.PortableScopeTests.'
+         'test_r4_02_the_scope_rule_compares_the_snapshot_owner_with_the_key_principal',)),
 }
 
 

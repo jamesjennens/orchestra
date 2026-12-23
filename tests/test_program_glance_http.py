@@ -1443,6 +1443,13 @@ class HostScopeTests(GlanceCase):
         # A key bound to the empty principal, over registries that give the actor to the empty owner: never "own"
         # under that empty name; north shows nothing, and the page stays.
         ops = {OPERATOR: 'p-ops'}
+        # The area gate itself refuses it (the scope rule behind it refuses it too, so the page alone would not
+        # show a gate that admits it).
+        for principal in ('', 0):
+            source = RegistrySource({}, default={self.ACTOR: principal, **ops})
+            with patch('sessions.read_registry', source):
+                self.assertIsNone(fixture.endpoint._area_registry(self.root / 'projects' / 'north', self.ACTOR,
+                                                                  principal), repr(principal))
         for view in ('glance', 'full'):
             registries = {'prog': {self.ACTOR: 'p-kim', **ops}, 'north': {self.ACTOR: '', **ops},
                           'south': {self.ACTOR: 'p-kim', **ops}}
