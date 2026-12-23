@@ -9,8 +9,9 @@ markers::
     sudo -n -u USER -- /usr/bin/stat --printf='%f %Y %n\\n' -- ROOT DIRS... MARKERS...
 
 ``stat`` without ``-L`` only lstats: it follows no link in the final component, opens no file, runs nothing and
-writes nothing. For its OWN user it starts no program: it walks down from the root itself, one descriptor at a time and
-through no link, and only from a root shown to be that user's.
+writes nothing. For its OWN user it runs no program: a forked child of this one walks down from the root, one descriptor
+at a time, through no link and onto no other mount, and only from a root shown to be that user's. The child has the same
+time limit as a call.
 
 A watch that fired, went stale (by this program's own clock) or found the wrong kind of file is pruned in the same
 pass. Hard caps refuse a new watch with a sentence; nothing is ever dropped silently. Each pass writes one line, plus
@@ -29,6 +30,7 @@ import os
 import re
 import secrets
 import selectors
+import signal
 import stat
 import subprocess
 import sys
@@ -142,8 +144,6 @@ def check_home(folder):
 
     The caller gives a resolved path, so a link here means that it was swapped after that.
     """
-    if os.name != 'posix':
-        raise Refused('the permissions of the config folder cannot be checked on this system')
     try:
         info = os.lstat(folder)
     except FileNotFoundError:
@@ -308,6 +308,10 @@ class Runner:
 NOT_A_FOLDER = {errno.ENOTDIR, errno.ELOOP}
 #: Ordinary: it is not there (yet), or this user may not look. It gets no record, as stat gives none.
 NO_RECORD = {errno.ENOENT, errno.EACCES}
+#: The child's answer: one line per watch. These words, or SEEN and a field for each path that was asked for.
+REFUSALS = ('refused-not-directory', 'refused-root-not-own')
+VOID, SEEN, OWN, ABSENT = b'void', b'seen', b'own', b'-'
+FIELD = re.compile(rb'([0-9a-f]{1,8}):([0-9]{1,19})')
 
 
 def open_folder(name, within=None):
@@ -324,19 +328,114 @@ def open_own_root(root):
         fd = open_folder(root)
     except OSError as error:
         return None, 'refused-not-directory' if error.errno in NOT_A_FOLDER else 'refused-root-not-own'
+    own = False
     try:
         own = os.fstat(fd).st_uid == os.getuid()
     except OSError:
-        own = False
-    if own:
-        return fd, None
-    os.close(fd)
-    return None, 'refused-root-not-own'
+        pass  # so it is not shown
+    finally:
+        if not own:  # after any exception too
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return (fd, None) if own else (None, 'refused-root-not-own')
+
+
+def close_all(fds):
+    """Close every one, whatever happens to the others; the first OSError, or None."""
+    first = None
+    for fd in fds:
+        try:
+            os.close(fd)
+        except BaseException as error:
+            first = first or error
+    if first is not None and not isinstance(first, OSError):
+        raise first
+    return first
 
 
 def in_domain(mode, mtime):
     """Whether both fields hold what a file can have; if not, the record is no evidence."""
     return 0 <= mtime <= MTIME_MAX and mode <= MODE_MAX and stat.S_IFMT(mode) in FILE_TYPES
+
+
+class Child:
+    """Runs one function in a forked child: the bytes it returns, or None if they did not come whole and in time.
+
+    A look at a hung mount can block in the kernel, so it must not be made in this process. The child is this same
+    program: it executes nothing, so there is no program or argument to choose. It is killed at the limit. If even that
+    does not end it, the wait ends anyway and no second child is made until it has gone (as with Runner).
+    """
+
+    def __init__(self):
+        self.left = None
+
+    def __call__(self, work, timeout):
+        if self.left is not None and self.reap(self.left, 0) is None:
+            return None
+        self.left = None
+        deadline = time.monotonic() + timeout
+        try:
+            reader, writer = os.pipe()
+        except OSError:
+            return None
+        try:
+            pid = os.fork()
+        except OSError:
+            close_all([reader, writer])
+            return None
+        if pid == 0:
+            self.run(work, writer)
+        status = None
+        try:
+            os.close(writer)
+            with os.fdopen(reader, 'rb') as stream:
+                output = Runner.collect(stream, deadline)
+            if output is not None:
+                status = self.reap(pid, deadline - time.monotonic())
+        finally:
+            if status is None and self.reap(pid, 0) is None:  # still ours, so its number is no other process's
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+                if self.reap(pid, KILL_WAIT) is None:
+                    self.left = pid
+        return output if status == 0 else None
+
+    @staticmethod
+    def run(work, writer):
+        """The child's whole life; it never returns. A child that hangs must hold nothing of this program's.
+
+        It was born with copies of all descriptors, and a copy of a lock file's keeps the lock. So only the pipe stays.
+        """
+        code = 1
+        try:
+            os.dup2(writer, 3)
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in range(3):
+                os.dup2(null, fd)
+            os.closerange(4, max(os.sysconf('SC_OPEN_MAX'), 65536))  # -1: no limit
+            answer = work()
+            while answer:
+                answer = answer[os.write(3, answer):]
+            code = 0
+        finally:
+            os._exit(code)  # no exception, no exit handler and no buffered output of the parent gets past this
+
+    @staticmethod
+    def reap(pid, seconds):
+        """The child's wait status once it has ended, or None if it has not within ``seconds``."""
+        deadline, pause = time.monotonic() + seconds, 0.0005
+        while True:
+            try:
+                ended, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:  # this process ignores SIGCHLD, so the system reaped it: as subprocess does
+                return 0
+            if ended:
+                return status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            pause = min(pause * 2, remaining, 0.05)
+            time.sleep(pause)
 
 
 def _own_user():
@@ -350,6 +449,8 @@ def _own_user():
 class Watcher:
     def __init__(self, config_path, clock=time.time, monotonic=time.monotonic, out=None, own_user=None,
                  call_timeout=CALL_TIMEOUT, runner=None):
+        if os.name != 'posix':  # before anything is looked at
+            raise Refused('the permissions of the config folder cannot be checked on this system')
         # Resolved ONCE, as the kernel would (a link before a '..' counts): the config and every file beside it are
         # opened under this one checked folder, never under the path as it was given.
         folder, name = os.path.split(config_path)
@@ -367,6 +468,7 @@ class Watcher:
         self.own_user = own_user if own_user is not None else _own_user()
         self.call_timeout = call_timeout
         self.runner = runner or Runner()  # only the tests give one; the CLI never does
+        self.child = Child()
 
     def path(self, name):
         return os.path.join(self.home, name)
@@ -499,11 +601,13 @@ class Watcher:
         self.check_watch(watch)
         root = self.root_of(user, folder)
         if user == self.own_user:
-            fd, reason = open_own_root(root)
-            if reason:
+            answer = self.child(lambda: self.root_answer(root), self.call_timeout)
+            if answer is None:
+                raise Refused('the root %s could not be looked at (that failed, or took more than %g seconds)'
+                              % (root, self.call_timeout))
+            if answer != OWN:
                 raise Refused('the root %s is not shown to be a real folder that belongs to %s, the user this program '
                               'runs as; register the lane user who owns it instead' % (root, user))
-            os.close(fd)
         with self.state_lock():
             watches = self.load_state()
             limits = self.config['limits']
@@ -539,7 +643,7 @@ class Watcher:
     def plan_calls(self, watches):
         """ONE call per lane user that has watches: the user's roots (sentinels), the directories, the markers.
 
-        The program's own user gets none: look() is its lookup.
+        The program's own user gets none: own_looks() is its lookup.
         """
         by_user = {}
         for watch in watches:
@@ -591,43 +695,126 @@ class Watcher:
             return None
         return seen
 
-    def look(self, watch):
-        """The own user's lookup for one watch, in this process: ``(reason, seen)``.
+    # The next four run in the child.
 
-        ``reason`` refuses the watch: its root is not shown to be ours, and nothing below it was looked at. ``seen`` is
-        as from call(), for this watch alone. Every step starts at the descriptor of the folder before it, so no link,
-        planted before or meanwhile, can lead the look out of the root.
+    @staticmethod
+    def root_answer(root):
+        fd, reason = open_own_root(root)
+        if reason:
+            return reason.encode('ascii')
+        close_all([fd])
+        return OWN
+
+    def answer(self, watches):
+        """One line per watch, in their order; own_looks() reads it."""
+        lines = []
+        for watch in watches:
+            reason, seen = self.look(watch)
+            if reason:
+                lines.append(reason.encode('ascii'))
+            elif seen is None:
+                lines.append(VOID)
+            else:
+                lines.append(b' '.join([SEEN] + [b'%x:%d' % seen[path] if path in seen else ABSENT
+                                                 for path in self.asked(watch)]))
+        return b''.join(line + b'\n' for line in lines)
+
+    def look(self, watch):
+        """The own user's lookup for one watch: ``(reason, seen)``.
+
+        ``reason`` refuses the watch: its root is not shown to be ours, and nothing below it was looked at, or something
+        that is no folder of the root's own mount is on the way. ``seen`` is as from call(), for this watch alone; None
+        is no evidence.
         """
         root = self.root_of(watch['user'], watch['dir'])
         fd, reason = open_own_root(root)
         if reason:
             return reason, None
-        held, seen = [fd], {}
+        held = [fd]
+        try:
+            reason, seen = self.walk(watch, root, held)
+        except OSError:
+            reason, seen = None, None
+        finally:
+            failed = close_all(held)
+        if failed or (seen is not None and not all(in_domain(*fields) for fields in seen.values())):
+            return None, None
+        return reason, seen
+
+    def walk(self, watch, root, held):
+        """From the root's descriptor down; each one opened is added to ``held``, for look() to close.
+
+        Every step starts at the descriptor of the folder before it, so no link, planted before or meanwhile, can lead
+        the look out of the root. An error that says nothing about the watch is raised.
+        """
+        info = os.fstat(held[0])
+        device, seen = info.st_dev, {}
 
         def record(path, info):
             seen[path] = (info.st_mode, info.st_mtime_ns // 10 ** 9)
-        try:
-            record(root, os.fstat(fd))
-            for folder in self.chain(root, watch['dir'])[1:]:
-                try:
-                    held.append(open_folder(os.path.basename(folder), held[-1]))
-                except OSError as error:
-                    if error.errno in NOT_A_FOLDER:
-                        return 'refused-not-directory', None
-                    return None, seen if error.errno in NO_RECORD else None
-                record(folder, os.fstat(held[-1]))
-            for name in [watch['done']] + watch['blocked']:
-                try:
-                    record(watch['dir'] + '/' + name, os.stat(name, dir_fd=held[-1], follow_symlinks=False))
-                except OSError as error:
-                    if error.errno not in NO_RECORD:
-                        return None, None
-        except OSError:
-            return None, None
-        finally:
-            for fd in held:
-                os.close(fd)
-        return None, seen if all(in_domain(*fields) for fields in seen.values()) else None
+        record(root, info)
+        for folder in self.chain(root, watch['dir'])[1:]:
+            try:
+                held.append(open_folder(os.path.basename(folder), held[-1]))
+            except OSError as error:
+                if error.errno in NOT_A_FOLDER:
+                    return 'refused-not-directory', None
+                if error.errno in NO_RECORD:
+                    return None, seen
+                raise
+            info = os.fstat(held[-1])
+            if info.st_dev != device:  # something is mounted here: not the root's own folder
+                return 'refused-not-directory', None
+            record(folder, info)
+        for name in [watch['done']] + watch['blocked']:
+            try:
+                record(watch['dir'] + '/' + name, os.stat(name, dir_fd=held[-1], follow_symlinks=False))
+            except OSError as error:
+                if error.errno not in NO_RECORD:
+                    raise
+        return None, seen
+
+    def asked(self, watch):
+        """The paths of one watch, in the order of the child's fields: the root, the folders, the markers."""
+        return self.chain(self.root_of(watch['user'], watch['dir']), watch['dir']) + \
+            [watch['dir'] + '/' + name for name in [watch['done']] + watch['blocked']]
+
+    def own_looks(self, watches):
+        """``{watch id: (reason, seen)}`` from ONE child for all watches of the own user, or None: no evidence.
+
+        As with call(), the answer counts only when it is whole: a line for each watch, a field for each path, every
+        field within its domain, every root there.
+        """
+        if not watches:
+            return {}
+        output = self.child(lambda: self.answer(watches), self.call_timeout)
+        if output is None or not output.endswith(b'\n'):
+            return None
+        lines = output[:-1].split(b'\n')
+        if len(lines) != len(watches):
+            return None
+        looks = {}
+        for watch, line in zip(watches, lines):
+            word, *fields = line.split(b' ')
+            paths, seen = self.asked(watch), {}
+            if not fields and word == VOID:
+                looks[watch['id']] = None, None
+                continue
+            if not fields and word.decode('ascii', 'replace') in REFUSALS:
+                looks[watch['id']] = word.decode('ascii'), None
+                continue
+            if word != SEEN or len(fields) != len(paths) or fields[0] == ABSENT:
+                return None
+            for path, field in zip(paths, fields):
+                if field == ABSENT:
+                    continue
+                match = FIELD.fullmatch(field)
+                record = match and (int(match.group(1), 16), int(match.group(2)))
+                if not match or not in_domain(*record):
+                    return None
+                seen[path] = record
+            looks[watch['id']] = None, seen
+        return looks
 
     def judge(self, watch, seen, now):
         """``('fired', [(kind, path, mtime)])``, ``('refused', reason)``, ``('stale', None)`` or ``(None, None)``."""
@@ -683,12 +870,12 @@ class Watcher:
             if seen is None:
                 counts['errors'] += 1
             results[call.user] = seen
-        own = {w['id']: self.look(w) for w in watches if w['user'] == self.own_user}
-        if any(reason is None and seen is None for reason, seen in own.values()):
+        own = self.own_looks([w for w in watches if w['user'] == self.own_user])
+        if own is None or (None, None) in own.values():
             counts['errors'] += 1  # one for the user, as for a lane user's call
         pruned, lines = set(), []
         for watch in watches:
-            reason, seen = own.get(watch['id']) or (None, results.get(watch['user']))
+            reason, seen = (own or {}).get(watch['id']) or (None, results.get(watch['user']))
             verdict, detail = ('refused', reason) if reason else self.judge(watch, seen, now)
             if verdict == 'fired':
                 for kind, path, mtime in detail:

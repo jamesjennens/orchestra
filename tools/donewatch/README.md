@@ -39,8 +39,9 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    - The call is an argument list, never a shell.
    - The two programs are fixed: `/usr/bin/sudo` and `/usr/bin/stat`. The config cannot name another.
    - It runs with `PATH=/usr/bin:/bin`, `LC_ALL=C` and a 15-second timeout.
-   - For the program's own user there is no call: the program looks itself, only below a root which that user owns
-     (see "Whose eyes it looks with").
+   - For the program's own user there is no call and no `stat`: one forked child of this program looks at all that
+     user's watches, only below a root which that user owns (see "Whose eyes it looks with"), with the same 15-second
+     limit.
 3. Each watch is then judged:
    - **Fired:** a registered name is a regular file, and every folder from the root down is a real directory. A
      marker that was there before the watch was added fires on the first pass. The pass prints one `FIRED done`
@@ -87,8 +88,12 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    mtime before 1970. If one lane must not be able to hold up another's watches, give each lane user roots that no
    other configured user shares.
 
-   The program's own user has no call that can fail as a whole. A look that fails, or an mtime out of range, leaves
-   only that watch without evidence; the pass line then counts one error for that user.
+   **The program's own user:** the child's answer is checked as a call's is. If the child runs out of time, crashes or
+   answers anything that is not whole and valid, none of that user's watches has evidence in that pass: none fires, is
+   refused or is dropped, except by its TTL. If only one watch's look fails, or finds an mtime out of range, only that
+   watch has no evidence. Either way the pass line counts one error for that user. The child is killed at the limit. If
+   it does not end even then (a hung mount can block it in the kernel), the pass goes on, and the same running process
+   makes no second child until the first has gone. The child holds no lock, so it never blocks another `run`.
 
    sudo runs as root, so this program may not be allowed to stop a call that hangs. It then stops waiting, and the
    **same running process** launches no new call for that user (each pass counts an error) until the old one has
@@ -103,7 +108,7 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    `calls` counts the calls the pass **attempted**, and `launched` those that really started a process. They differ
    when a user's last call still hangs, or when the program cannot be executed. `sudo` counts the launched calls that
    went through sudo, which now is all of them. The program's own user counts in `users` but not in `calls`: that
-   look starts no process.
+   look is made by a child of this program, not by a call.
 
    `errors` counts the users whose call or look failed in this pass. It does not count log or state trouble; those
    have lines of their own:
@@ -196,11 +201,12 @@ The recommended narrowing is a sudoers rule allowing **only `stat`**:
 | The watch names | The lookup runs as | Allowed when |
 | --- | --- | --- |
 | a lane user | that lane user, through sudo | always, below a root configured for that user |
-| the program's own user | the program's own user (the PM), inside this program: no sudo, no `stat` | the PM is shown to own the root, at `add` and at every pass |
+| the program's own user | the program's own user (the PM), in a child of this program: no sudo, no `stat` | the PM is shown to own the root, at `add` and at every pass |
 
 For a folder of another account, always register that account, even if an ACL lets the PM read it. Looking as the PM
 would let the lane point the look at anything the PM may see. `add` refuses a watch under the program's own user when
-its root belongs to another account, is not there, or is not a real folder (a link to one is not).
+its root belongs to another account, is not there, or is not a real folder (a link to one is not). It also refuses if
+the root cannot be looked at within 15 seconds.
 
 ## What it trusts, and what it does not
 
@@ -215,8 +221,15 @@ its root belongs to another account, is not there, or is not a real folder (a li
     one. It opens no marker.
   - So a link in the root's place or below it is refused, and nothing behind it is looked at, even if someone who may
     write in your folder plants it during the look.
-  - This look has no timeout. Do not register a folder of your own on a network mount, or one in which others may
-    mount a file system: if that hangs, the pass hangs with it.
+  - A folder below the root that is on another file system than the root (a mount, or a subvolume with its own device
+    number) is refused as not a directory of that tree. To watch inside a mount, give the mount itself as the root.
+  - The PM needs read **and** search permission (`r` and `x`) on the root and on each folder below it, since the look
+    opens them. A root the PM may only search is refused, and its watch is dropped. A folder below it that the PM may
+    only search gives no evidence, so its watch waits until its TTL.
+  - The look is made in a child of this program, with the 15-second limit of a call. The child is a fork: it runs no
+    other program, and nothing in the config, the state or the command line can change that.
+  - What remains: a folder that is moved out of the root after the look opened it is still the base for the rest of
+    that one look. The look is bounded in time and reaches only what is below that open folder.
 - **You choose the roots.** Pick roots inside the home of the user the watch names, where only that user or root can
   rename the folders above. The program checks that a root is a directory and not a symbolic link, but it does not
   judge whether the root is a good choice, and it does not check the folders above it.
