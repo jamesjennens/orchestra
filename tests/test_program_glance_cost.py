@@ -172,12 +172,16 @@ class NativeGlanceCostTests(unittest.TestCase):
     def test_c2_native_the_glance_view_reads_no_more_exports_than_the_full_view(self):
         _, full_reads, _ = self.run_view(None)
         view, glance_reads, _ = self.run_view('glance')
-        # The program, then each area whose program side is in and that exists (qq readable, rr for its one link
-        # fact): the proposed, the left and the missing area are never read, in either view.
-        self.assertEqual(['pp', 'qq', 'rr'], full_reads)
+        # The program, then each readable area whose program side is in and that exists (qq): the proposed, the left
+        # and the missing area are never read, in either view. kittrial-5bb.650.5 r5 (rc-6505A-r4, r5-01): rr, outside
+        # the readable set, is no longer exported for its link fact (r4 counted ['pp', 'qq', 'rr']); that fact is read
+        # from rr's program.member-of key alone, which this fixture's tracker does not hold, so rr's row is the
+        # one-sided hidden row.
+        self.assertEqual(['pp', 'qq'], full_reads)
         self.assertEqual(Counter(full_reads), Counter(glance_reads))
         rows = {row['area']: row for row in view['areas']['items']}
-        self.assertEqual(program_view.area_row('rr', 'linked'), rows['rr'])
+        self.assertEqual(program_view.area_row('rr', rows['rr']['state']), rows['rr'])
+        self.assertNotEqual('linked', rows['rr']['state'])
         self.assertTrue(rows['qq']['visible'])
         self.assertNotIn('Hidden area canary task', json.dumps(view))
 
