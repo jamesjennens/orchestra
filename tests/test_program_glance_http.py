@@ -1812,8 +1812,8 @@ class GlanceWorkingSetTests(unittest.TestCase):
     """r6-01 (rc-6505A-r5, Codex C-R5-01; PLAN-6505 sections 4.2 and 7.3): the glance view keeps no area's rows once
     that area's block is built. The endpoint's program read runs over six readable, linked areas on the host route,
     with each area's export a weak-referenceable list; just before each fresh area export, the earlier areas' lists
-    still alive are counted. The loop's own variables hold the area just built until the next area is read, so the
-    one-area working set is [0, 1, 1, 1, 1, 1]; a cache that keeps every admitted area's export gives
+    still alive are counted. The loop releases each area's export as soon as its block is built (r7-01), so
+    none is alive at the next export: [0, 0, 0, 0, 0, 0]; a cache that keeps every admitted area's export gives
     [0, 1, 2, 3, 4, 5]. Everything of each area but its export is the endpoint's own (the gate, the lanes, waits,
     releases, decisions and milestones folds), over an empty area."""
 
@@ -1870,7 +1870,7 @@ class GlanceWorkingSetTests(unittest.TestCase):
         rows = answer['areas']['items']
         self.assertEqual(list(self.AREAS), [row['area'] for row in rows], 'control: six areas on the page')
         self.assertTrue(all(row.get('visible') for row in rows), ('control: every area is read', rows))
-        self.assertEqual([0, 1, 1, 1, 1, 1], alive, 'earlier areas\' exports alive at each area\'s export')
+        self.assertEqual([0, 0, 0, 0, 0, 0], alive, 'earlier areas\' exports alive at each area\'s export')
 
 
 @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
