@@ -89,7 +89,8 @@ class Queue:
             if finished_at is not None and finished_at <= cutoff:
                 if phase in TERMINAL_STATES and binding in bound:
                     # Keep just enough to suppress this same still-current move.
-                    self.retired[key] = {'project': binding[0], 'recipient': binding[1]}
+                    self.retired[key] = {'project': binding[0], 'recipient': binding[1],
+                                         'reason': row.get('reason'), 'task': row.get('task')}
                 del self.rows[key]
                 self.changed = True
             elif binding not in bound:
@@ -130,10 +131,18 @@ class Queue:
             for reason in options:
                 key = identity(project, actor, move['source'], move.get('task') or move.get('note'), reason)
                 incoming[key] = dict(move, reason=reason)
+        def uncertain(row):
+            if row.get('reason') != 'owed-threshold':
+                return False
+            actor = row['recipient']
+            if isinstance(preserve_owed_for, dict):
+                return row.get('task') in preserve_owed_for.get(actor, ())
+            return actor in preserve_owed_for
+
         for key, row in list(self.rows.items()):
             if row['project'] != project or row['recipient'] not in recipients:
                 continue
-            uncertain_owed = row.get('reason') == 'owed-threshold' and row['recipient'] in preserve_owed_for
+            uncertain_owed = uncertain(row)
             if row['recipient'] not in allowed or (complete and key not in incoming and not uncertain_owed):
                 unbound = (row['recipient'] not in allowed and row.get('reason') == 'owed-threshold'
                            and row['state'] in ('pending', 'claimed') and row['attempts'] == 0)
@@ -147,7 +156,7 @@ class Queue:
                 self.changed = True
         for key, marker in list(self.retired.items()):
             if (marker['project'] == project and marker['recipient'] in recipients
-                    and complete and key not in incoming and marker['recipient'] not in preserve_owed_for):
+                    and complete and key not in incoming and not uncertain(marker)):
                 del self.retired[key]
                 self.changed = True
         self.active = frozenset(incoming)
@@ -177,11 +186,12 @@ class Queue:
                 active_counts[row['recipient']] += 1
             elif row['state'] != 'withdrawn':
                 changes = {'due_at': move.get('due_at')}
-                if 'age_seconds' in move and row['state'] == 'pending':
-                    changes['age_seconds'] = move['age_seconds']
                 self.update(row, **changes)
             if row['state'] == 'pending' and row['eligible_at'] <= self.now:
-                result.append(self.public(row))
+                offer = self.public(row)
+                if 'age_seconds' in move:
+                    offer['age_seconds'] = move['age_seconds']
+                result.append(offer)
         return sorted(result, key=lambda item: (item['created_at'], item['id']))
 
     def expire(self, row):

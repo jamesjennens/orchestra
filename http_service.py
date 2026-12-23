@@ -15585,8 +15585,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
                         try:
                             queue.observe(pid, set(bindings), candidates, allowed=live,
-                                          complete=(wake_view.get('complete') is True
-                                                    and not state.get('wake_owed_crossings')))
+                                          complete=wake_view.get('complete') is True,
+                                          preserve_owed_for=set(bindings))
                             self._save_wake_queue(state, queue)
                         except ValueError:
                             body['wake_error'] = 'Wake receipt store is unavailable'
@@ -22249,10 +22249,31 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.service.state.update(previous)
             raise busy() from None
 
-    def _reconcile_attention_owed(self, principal, project, now):
-        """Reconcile the caller's full owed set after a complete attention read."""
-        import threading
+    def _canonical_owed_for_reconciliation(self, project, actor, now, principal=None, binding=None):
+        """Use the carrier projection for wake state, never the display scope."""
         from work import merge_owed_project, owed_wait_pages, owed_wait_page_problems
+        if binding is None:
+            with self.service.store.lock:
+                binding = next((b for b in self.service.live_wake_enrollments().values()
+                                if b['project'] == project and b['recipient'] == actor), None)
+        if binding is not None:
+            return self.backend.owed_for_wake(project, now, actor, binding)
+        def read_page(args):
+            marker = OWED_WAIT_FACTS.set(True)
+            try:
+                return self.backend.waiting_read(project, principal, args, actor, 'all')
+            finally:
+                OWED_WAIT_FACTS.reset(marker)
+        waits = owed_wait_pages(read_page)
+        if owed_wait_page_problems(waits):
+            return {'items': [], 'complete': False}
+        named = self.backend.owed_snapshot(project, now, principal, actor)
+        items, unreadable, truncated = merge_owed_project(project, now, waits, named, actor=actor)
+        return {'items': items, 'complete': not unreadable and not truncated}
+
+    def _reconcile_attention_owed(self, principal, project, now):
+        """Reconcile the same recipient snapshot used by the carrier."""
+        import threading
         actor = self._lanes_actor(principal)
         with self.service.store.lock:
             if not self._agent_may_read(principal, project):
@@ -22260,26 +22281,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             gate = self.service._wake_pass_locks.setdefault(project, threading.Lock())
         with gate:
             try:
-                scope, _basis, _role = self._lanes_scope(principal, project)
-                def read_page(args):
-                    marker = OWED_WAIT_FACTS.set(True)
-                    try:
-                        return self.backend.waiting_read(project, principal, args, actor, scope)
-                    finally:
-                        OWED_WAIT_FACTS.reset(marker)
-                waiting_view = owed_wait_pages(read_page)
-                if owed_wait_page_problems(waiting_view):
-                    return False
-                named = self.backend.owed_snapshot(project, now, principal, actor)
-                entries, unreadable, truncated = merge_owed_project(project, now, waiting_view, named, actor=actor)
-            except (HttpError, ValueError, OSError):
+                view = self._canonical_owed_for_reconciliation(project, actor, now, principal)
+                with self.service.store.lock:
+                    if not self._agent_may_read(principal, project):
+                        return True
+                    complete = view.get('complete') is True
+                    self._reconcile_owed_snapshot(project, actor, view['items'], complete,
+                                                  observed_at=self.service._now())
+                    return complete
+            except (HttpError, ValueError, OSError, TypeError, KeyError):
                 return False
-            with self.service.store.lock:
-                if not self._agent_may_read(principal, project):
-                    return True
-                complete = not unreadable and not truncated
-                self._reconcile_owed_snapshot(project, actor, entries, complete, observed_at=self.service._now())
-                return complete
 
     def _reconcile_owed_snapshot(self, project, actor, entries, complete, *, observed_at=None):
         """Reconcile a caller's complete owed snapshot while holding store.lock."""
@@ -22293,6 +22304,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         has_live = any(b['project'] == project and b['recipient'] == actor for b in bindings.values())
         state = {field: copy.deepcopy(self.service.state.get(field, {}))
                  for field in wake_delivery.STORE_FIELDS}
+        if any(not isinstance(state[field], dict) for field in wake_delivery.STORE_FIELDS):
+            raise ValueError('Wake receipt store is unavailable')
         queue = wake_delivery.Queue(state, self.service._expiry_now())
         settings = self.service.state.get('wake_threshold_minutes', {})
         threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
@@ -22385,8 +22398,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         owed_now = datetime.fromtimestamp(self.service._now(), timezone.utc)
         for actor in start:
             try:
-                owed_views[actor] = self.backend.owed_for_wake(
-                    project, owed_now, actor, start[actor])
+                owed_views[actor] = self._canonical_owed_for_reconciliation(
+                    project, actor, owed_now, binding=start[actor])
             except (HttpError, ValueError, OSError):
                 owed_views[actor] = {'items': [], 'complete': False}
         with self.service.store.lock:
@@ -22401,7 +22414,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
             owed_complete = True
             owed_gaps = []
-            preserve_owed_for = set()
+            preserve_owed_for = {}
             for actor in live:
                 view = owed_views.get(actor, {})
                 complete = view.get('complete') is True and isinstance(view.get('items'), list)
@@ -22413,7 +22426,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         if actor_gaps:
                             # An unknown age cannot prove the episode disappeared;
                             # retain its queue and retirement records until a good read.
-                            preserve_owed_for.add(actor)
+                            preserve_owed_for[actor] = {gap['task'] for gap in actor_gaps}
                     candidates.extend(crossings(state['wake_owed_crossings'], project, actor,
                                                 view.get('items', []) if complete else [],
                                                 threshold, complete=complete, now=queue.now,
@@ -22462,7 +22475,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if key not in queue.active:
                     self._save_wake_queue(state, queue)
                     if (not snapshot.get('complete') or not owed_complete
-                            or (row.get('reason') == 'owed-threshold' and row['recipient'] in preserve_owed_for)) and row['state'] != 'withdrawn':
+                            or (row.get('reason') == 'owed-threshold' and row['task'] in preserve_owed_for.get(row['recipient'], ()))) and row['state'] != 'withdrawn':
                         raise HttpError(503, 'unavailable', 'Wake request coverage is incomplete')
                     raise conflict('Wake request is no longer current')
                 carrier = ctx.principal.credential_id
@@ -22505,6 +22518,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     raise conflict('Wake request lease is unavailable')
                 return response
             self._save_wake_queue(state, queue)
+            offers = [offer for offer in offers if bindings[offer['recipient']]['kind'] != 'inbox'
+                      or offer['reason'] == 'owed-threshold']
             offers = [dict(offer, kind=bindings[offer['recipient']]['kind'],
                            **({'unix_uid': bindings[offer['recipient']]['unix_uid']}
                               if bindings[offer['recipient']]['kind'] == 'inbox' else {})) for offer in offers]
@@ -22976,6 +22991,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         truncated = len(projects) > ME_WORK_MAX_PROJECTS
         found = []
         unavailable = []
+        wake_error = False
         for project in projects[:ME_WORK_MAX_PROJECTS]:
             pid = project['id']
             if not self._agent_may_read(principal, pid):
@@ -23019,9 +23035,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                             # kittrial-5bb.664 r4 (R3-1): a malformed field is one project's failure, staged like
                             # any other, so the caller's other projects are still answered.
                             project_error = 'unexpected_shape'
+                reconcile_view = None
+                reconcile_error = False
+                if project_error is None and not project_truncated and not project_unreadable:
+                    try:
+                        reconcile_view = self._canonical_owed_for_reconciliation(pid, actor, now, principal)
+                    except (HttpError, ValueError, OSError, TypeError, KeyError):
+                        reconcile_error = True
                 with self.service.store.lock:
                     if not self._agent_may_read(principal, pid):
                         continue
+                    wake_error = wake_error or reconcile_error
                     if project_error is not None:
                         unavailable.append({'project': pid, 'reason': project_error})
                         continue
@@ -23031,12 +23055,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                         unavailable.append({'project': pid, 'reason': 'unreadable_tasks',
                                             'tasks': project_unreadable})
                     entries = list(entries)
-                    self._reconcile_owed_snapshot(pid, actor, entries,
-                                                  not project_truncated and not project_unreadable,
-                                                  observed_at=self.service._now())
+                    if reconcile_view is not None:
+                        try:
+                            if reconcile_view.get('complete') is not True:
+                                wake_error = True
+                            else:
+                                self._reconcile_owed_snapshot(pid, actor, reconcile_view['items'], True,
+                                                              observed_at=self.service._now())
+                        except (ValueError, TypeError, KeyError):
+                            wake_error = True
                     from overdue_inbox import inactive, undelivered
                     marks = self.service.state.get('wake_undelivered') or {}
                     wake_rows = self.service.state.get('wake_requests') or {}
+                    if not isinstance(marks, dict) or not isinstance(wake_rows, dict):
+                        marks, wake_rows = {}, {}
+                        wake_error = True
                     for entry in entries:
                         mark = undelivered(marks, pid, actor, entry['task'])
                         if mark:
@@ -23045,8 +23078,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                             entry['inactive'] = True
                     found.extend(entries)
         found.sort(key=owed_sort_key)
-        return 200, self._paged(ctx, found, limit, state, actor=actor, unavailable=unavailable,
-                                truncated=truncated, complete=not truncated and not unavailable)
+        body = self._paged(ctx, found, limit, state, actor=actor, unavailable=unavailable,
+                           truncated=truncated, complete=not truncated and not unavailable)
+        if wake_error:
+            body['wake_error'] = 'Owed reconciliation is unavailable'
+        return 200, body
 
     @route('GET', r'/v1/me/work')
     def me_work(self, ctx):

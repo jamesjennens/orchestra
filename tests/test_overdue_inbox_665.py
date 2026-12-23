@@ -145,8 +145,6 @@ class UnboundRetentionContracts(unittest.TestCase):
         self.assertEqual(1, len(again))
         self.assertEqual(offer['id'], again[0]['id'])
 
-if __name__ == '__main__':
-    unittest.main()
 
 class CrossingClockContracts(unittest.TestCase):
     def test_crossings_require_a_supplied_observation_clock(self):
@@ -284,3 +282,7 @@ sys.exit(1)
             except TypeError as exc:
                 self.fail('string root must be accepted: %s' % exc)
             self.assertEqual(Path(root) / 'inbox', path)
+
+
+if __name__ == '__main__':
+    unittest.main()

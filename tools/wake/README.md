@@ -369,7 +369,8 @@ that any session was running or woke. An ambiguous write is not retried as if
 it were known to have failed.
 
 A running actor may run `python3 inbox_watch.py /absolute/private/inbox-directory`
-as its one foreground wait. On Linux it watches directory events so it also
+as its one foreground wait. Start the watch before the first owed read.
+On Linux it watches directory events so it also
 sees a replacement after rotation; it returns after a completed append and the
 actor rereads its own `client.py owed`. This choice does not wake for every
 change to the owed set, only for an inbox notification. It cannot start an
