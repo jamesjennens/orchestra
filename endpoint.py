@@ -1530,7 +1530,10 @@ def _area_registry(area_path,actor,key_principal):
     (``lanes_scope_for_area``, which checks it again) and the lanes and waiting reads' registry, so identity and scope
     never come from two versions of the registry (r4-02). A registry that cannot be read is None for every caller: the
     area is hidden, never read as "own" under a name the area may give to someone else, and the page stays (r4-04).
-    No bound key: no identity to check."""
+    No bound key: no identity to check. r5 (rc-6505A-r4, r5-05): a bound key principal that is not a non-empty
+    string is refused before the registry is read, so an empty principal never matches an empty owner."""
+    if key_principal is not None and (not isinstance(key_principal,str) or not key_principal):
+        return None
     try:
         from sessions import owner_map,read_registry
         registry=read_registry(area_path)
@@ -1674,13 +1677,18 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             area_governance=trace_read.read_governance(area_rows,area_path,area)
         return (held[0],held[1],area_rows,area_governance),None
     def outside_member(area,area_path):
-        # An area outside the web service's readable set: its link fact from its rows, as before r4 (only the web
-        # service's launch names a readable set; r4-01 is the refused identity of a bound key, which it never has).
+        # r5 (rc-6505A-r4, r5-01): an area outside the web service's readable set gives its link fact only, read under
+        # its shared lock from its program.member-of key alone (``_area_member_item``, its native diagnostics
+        # dropped), as an area whose identity is refused does (r4-01): never its export (cached or fresh), its
+        # governance or its catalog, whether or not a key principal is bound. A failed lookup is no item: the
+        # ordinary one-sided hidden row.
         with held_coordination_lock(area_path,shared=True):
-            area_rows=cached_export_rows(root,area_path,runner(area_path,area),area)
-        return next((item for item in reference_records.links(area_rows,operators).get('items') or []
-                     if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
+            return _area_member_item(root,area_path,area,actor,operators)
     areas,cited,pins,read_rows,journals=[],{},[],{},{name:path}
+    # r5 (rc-6505A-r4, r5-02): each area's first decision holds for the whole request, the refusal included: the
+    # snapshot read_area gave (None for a refused area or one whose registry cannot be read), so the interface
+    # inventory never reads an area's registry again or admits an area the page loop hid.
+    decided_areas={}
     expected=None
     if view=='glance':
         # kittrial-5bb.650.5 (ruling, conditions 2 and 3): the program's accepted expected-areas entry, from the
@@ -1706,6 +1714,7 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             member=outside_member(area,area_path)
         elif area_path is not None:
             snapshot,member=read_area(area,area_path)
+            decided_areas[area]=snapshot
         if snapshot is not None:
             member=next((item for item in reference_records.links(snapshot[2],operators).get('items') or []
                          if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
@@ -1766,11 +1775,17 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     def interface_rows(other):
         if other==name:return rows
         if other in read_rows:return read_rows[other]
+        if other in decided_areas:
+            # r5 (r5-02): the page loop's decision, never a second one.
+            held=decided_areas[other]
+            return None if held is None else held[2]
         area_path=area_path_of(other)
         if area_path is None:return None
         # r3 (r3-01), r4 (r4-01): an area whose identity the bound key does not hold, or whose registry cannot be
-        # read, reads None, as one outside the readable set; nothing of it is read before that gate.
+        # read, reads None, as one outside the readable set; nothing of it is read before that gate, and its link
+        # fact is not the inventory's to read (link_fact=False, r5-04). Its decision is kept like the page's.
         snapshot,_=read_area(other,area_path,link_fact=False)
+        decided_areas[other]=snapshot
         return None if snapshot is None else snapshot[2]
     interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'],
                                  _interface_origin(root,path,name,operators))

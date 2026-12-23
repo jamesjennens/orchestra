@@ -1031,7 +1031,10 @@ def lanes_scope_for(actor, operators, key_principal, owners=None, key_projects=N
     if key_principal is None:
         return 'own' if key_projects is not None else 'all'
     if bound_owner:
-        if not isinstance(owners, dict) or owners.get(actor) != key_principal:
+        # kittrial-5bb.650.5 r5 (rc-6505A-r4, r5-05): a bound principal that is not a non-empty string is no
+        # principal, so it never matches an empty (or non-string) owner in the snapshot.
+        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)
+                or owners.get(actor) != key_principal):
             raise ValueError('The area registry snapshot does not give this actor to the key\'s principal')
         return 'all' if listed_operator_actor(actor, operators, owners) else 'own'
     try:
