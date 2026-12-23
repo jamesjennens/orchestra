@@ -20,6 +20,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -746,12 +747,25 @@ class PlatformTests(unittest.TestCase):
 
     def test_a_system_that_is_not_posix_is_refused_before_anything_is_opened(self):
         rig = Rig(self)
-        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(os, 'open') as opened:
-            code, shown = rig.main('list')
-        self.assertEqual(2, code)
-        self.assertIn('cannot be checked on this system', shown)
-        self.assertEqual(1, len(shown.splitlines()))
-        self.assertEqual(0, opened.call_count)
+        config, touched = rig.config_path, []
+
+        def spied(real):
+            def look(path, *args, **more):
+                if str(path).startswith(str(rig.base)):  # not what argparse looks up for its messages
+                    touched.append((real.__name__, str(path)))
+                return real(path, *args, **more)
+            return look
+        for path in (config, rig.home / 'missing' / '..' / 'donewatch.json', rig.home / 'missing' / 'donewatch.json'):
+            with self.subTest(path=str(path.relative_to(rig.base))):
+                rig.config_path = path
+                spies = {name: spied(getattr(os, name)) for name in ('open', 'stat', 'lstat', 'readlink', 'scandir')}
+                with mock.patch.object(os, 'name', 'nt'), mock.patch.multiple(os, **spies), \
+                        mock.patch.object(builtins, 'open', spied(open)):
+                    code, shown = rig.main('list')
+                self.assertEqual([], touched)
+                self.assertEqual(2, code)
+                self.assertIn('cannot be checked on this system', shown)
+                self.assertEqual(1, len(shown.splitlines()))
 
     def test_t9_no_module_level_import_is_posix_only(self):
         for path in (PROGRAM, Path(__file__)):
@@ -1098,39 +1112,91 @@ def inode(info):
     return info.st_dev, info.st_ino
 
 
-def of_another_user(*paths):
-    """``os.lstat`` and ``os.fstat`` as if another account owned these paths: a test cannot chown."""
-    owned = {inode(os.lstat(path)) for path in paths}
+def altered(paths, **changed):
+    """``os.lstat`` and ``os.fstat`` as if these paths had another st_uid or st_dev."""
+    places = {'st_dev': 2, 'st_uid': 4}
+    targets = {inode(os.lstat(path)) for path in paths}
 
-    def as_foreign(real):
+    def seen_so(real):
         def look(target, **more):
             info = real(target, **more)
-            if inode(info) not in owned:
+            if inode(info) not in targets:
                 return info
             fields, named = info.__reduce__()[1]
-            return os.stat_result(fields[:4] + (info.st_uid + 1,) + fields[5:], named)
+            fields = list(fields)
+            for name, step in changed.items():
+                fields[places[name]] += step
+            return os.stat_result(fields, named)
         return look
-    return mock.patch.multiple(os, lstat=as_foreign(os.lstat), fstat=as_foreign(os.fstat))
+    return mock.patch.multiple(os, lstat=seen_so(os.lstat), fstat=seen_so(os.fstat))
+
+
+def of_another_user(*paths):
+    """As if another account owned these paths: a test cannot chown."""
+    return altered(paths, st_uid=1)
 
 
 @contextlib.contextmanager
 def recorded_looks():
-    """The inodes this process opens or looks at by name meanwhile."""
-    found, real_open = set(), os.open
+    """The inodes opened or looked at by name meanwhile, in this process or in a child of it; filled in at the end."""
+    found, real_open, real_fstat = set(), os.open, os.fstat
+    handle, notes = tempfile.mkstemp(prefix='looks')
+    os.close(handle)
+
+    def note(info):
+        fd = real_open(notes, os.O_WRONLY | os.O_APPEND)
+        os.write(fd, b'%d %d\n' % inode(info))
+        os.close(fd)
 
     def opened(*args, **more):
         fd = real_open(*args, **more)
-        found.add(inode(os.fstat(fd)))
+        note(real_fstat(fd))
         return fd
 
     def looked(real):
         def look(*args, **more):
             info = real(*args, **more)
-            found.add(inode(info))
+            note(info)
             return info
         return look
-    with mock.patch.multiple(os, open=opened, stat=looked(os.stat), lstat=looked(os.lstat)):
-        yield found
+    try:
+        with mock.patch.multiple(os, open=opened, stat=looked(os.stat), lstat=looked(os.lstat)):
+            yield found
+    finally:
+        found.update(tuple(map(int, line.split())) for line in Path(notes).read_text(encoding='utf-8').splitlines())
+        os.unlink(notes)
+
+
+def open_fds():
+    """This process's open descriptors, without the one that the listing itself uses."""
+    found = set()
+    for name in os.listdir('/dev/fd'):
+        with contextlib.suppress(OSError):
+            os.fstat(int(name))
+            found.add(int(name))
+    return found
+
+
+@contextlib.contextmanager
+def recorded_forks():
+    """The children this process forks meanwhile."""
+    pids, real = [], os.fork
+
+    def fork():
+        pid = real()
+        if pid:
+            pids.append(pid)
+        return pid
+    with mock.patch.object(os, 'fork', fork):
+        yield pids
+
+
+def is_child(pid):
+    """Whether ``pid`` is still a child of this process that nobody reaped (this reaps it if it has ended)."""
+    try:
+        return os.waitpid(pid, os.WNOHANG)[0] == 0
+    except ChildProcessError:
+        return False
 
 
 @NEEDS_POSIX
@@ -1163,15 +1229,18 @@ class OwnUserTests(unittest.TestCase):
         self.assertEqual([], self.watcher.watches())
 
     def check_pass(self, verdicts, errors=0, left=0):
-        """One pass: its verdict lines (without time and id), its errors, the watches left; no process, no leak."""
+        """One pass: its verdict lines (without time and id), its errors, the watches left; no program, no leak."""
         del self.rig.lines[:]
-        before = len(os.listdir('/dev/fd'))
-        self.watcher.run_pass()
-        self.assertEqual(before, len(os.listdir('/dev/fd')), 'descriptors left open')
+        before = len(open_fds())
+        with recorded_forks() as pids:
+            self.watcher.run_pass()
+        self.assertEqual(before, len(open_fds()), 'descriptors left open')
         self.assertEqual(verdicts, [' '.join(l.split()[2:6]) for l in self.rig.lines if ' donewatch pass ' not in l])
         self.assertEqual(('0', str(errors)), tuple(field(last_pass(self.rig.lines), n) for n in ('calls', 'errors')))
         self.assertEqual(left, len(self.watcher.watches()))
         self.assertEqual([], self.rig.ran)
+        self.assertEqual(1, len(pids), 'one child looks for all watches of the own user')
+        self.assertRaises(ChildProcessError, os.waitpid, pids[0], os.WNOHANG)
 
     def test_an_own_user_watch_on_a_root_of_another_uid_is_refused(self):
         with of_another_user(self.root):
@@ -1269,6 +1338,7 @@ class OwnUserTests(unittest.TestCase):
                 with recorded_looks() as looks:
                     self.check_pass(['REFUSED refused-not-directory lane1 %s' % folder])
                 self.assertEqual(set(), looks & inodes)
+                self.assertIn(inode(os.lstat(self.root)), looks)
 
     def test_a_folder_swapped_for_a_link_during_the_look_leads_nowhere(self):
         real = os.open
@@ -1279,18 +1349,16 @@ class OwnUserTests(unittest.TestCase):
                 folder = Path(self.rig.folder('lane1', 'b', 'out'))
                 victim = folder if swapped == 'out' else folder.parent
                 self.watcher.add('lane1', str(folder), 'DONE-a')
-                done = []
 
                 def swap(path, *args, **more):
                     fd = real(path, *args, **more)
-                    if os.path.basename(str(path)) == swapped and not done:
-                        done.append(path)
+                    if os.path.basename(str(path)) == swapped and not victim.is_symlink():
                         os.rename(victim, self.rig.base / ('moved-' + swapped))
                         os.symlink(target, victim)
                     return fd
                 with mock.patch.object(os, 'open', swap), recorded_looks() as looks:
                     self.watcher.run_pass()
-                self.assertEqual(1, len(done))
+                self.assertTrue(victim.is_symlink())
                 self.assertEqual([], [l for l in self.rig.lines if ' FIRED ' in l])
                 self.assertEqual(set(), looks & inodes)
 
@@ -1342,6 +1410,369 @@ class OwnUserTests(unittest.TestCase):
         self.watcher.add('lane1', self.folder, 'DONE-a')
         self.watcher.add('lane1', other, 'DONE-b')
         self.check_pass(['FIRED done lane1 %s/DONE-b' % other], errors=1, left=1)
+
+
+@NEEDS_POSIX
+class OwnLookTests(unittest.TestCase):
+    """C-R754-40 to -42, A-R754-40 to -42: the own user's look is made in a child, for a bounded time, on one mount."""
+
+    HANG = 3  # what a fake hung look takes; the limit in these tests is far below it
+
+    def setUp(self):
+        needs_program(self)
+        self.rig = Rig(self, users=['lane1', 'lane2'])
+        self.root = self.rig.roots['lane1']
+        self.watcher = self.rig.watcher(own_user='lane1', call_timeout=0.3)
+        self.folder = self.rig.folder('lane1', 'a')
+        self.rig.touch(os.path.join(self.folder, 'DONE-a'))
+
+    def add(self, folder=None, done='DONE-a', user='lane1'):
+        """Registered with the usual limit, whatever the test's own is."""
+        limit, self.watcher.call_timeout = self.watcher.call_timeout, 15
+        try:
+            return accepted(self, lambda: self.watcher.add(user, folder or self.folder, done))
+        finally:
+            self.watcher.call_timeout = limit
+
+    def run_pass(self):
+        """A pass; if it crashes, that is an assertion failure and never an error."""
+        try:
+            self.watcher.run_pass()
+        except Exception as error:
+            self.fail('the pass crashed: %r' % error)
+
+    def hang(self, *_):
+        time.sleep(self.HANG)
+        return None, None
+
+    def check_no_evidence(self, children=1):
+        """One pass: nothing of the own user fires, is refused or is dropped; one error; nobody left behind."""
+        del self.rig.lines[:]
+        started = time.monotonic()
+        with recorded_forks() as pids:
+            self.run_pass()
+        self.assertLess(time.monotonic() - started, self.HANG - 1)
+        self.assertEqual([], [l for l in self.rig.lines if ' lane1 ' in l])
+        line = last_pass(self.rig.lines)
+        self.assertEqual(('0', '1'), (field(line, 'refused'), field(line, 'errors')))
+        self.assertTrue([w for w in self.watcher.watches() if w['user'] == 'lane1'])
+        self.assertEqual(children, len(pids))
+        return pids
+
+    def test_a_look_that_hangs_ends_at_the_limit_and_is_not_repeated_in_the_pass(self):
+        self.add()
+        self.add(self.rig.folder('lane1', 'b'), 'DONE-b')
+        with mock.patch.object(self.watcher, 'look', self.hang):
+            [pid] = self.check_no_evidence()
+        self.assertRaises(ChildProcessError, os.waitpid, pid, os.WNOHANG)
+        self.assertEqual(2, len(self.watcher.watches()))
+        self.watcher.call_timeout = 15
+        self.run_pass()
+        self.assertEqual(('1', '0'), tuple(field(last_pass(self.rig.lines), n) for n in ('fired', 'errors')))
+
+    def test_a_system_call_that_hangs_ends_at_the_limit(self):
+        for name, last in (('open', 'work'), ('open', 'a'), ('stat', 'DONE-a')):
+            with self.subTest(name=name, last=last):
+                self.setUp()
+                self.add()
+                real = getattr(os, name)
+
+                def hanging(path, *args, **more):
+                    if os.path.basename(str(path)) == last:
+                        time.sleep(self.HANG)
+                    return real(path, *args, **more)
+                with mock.patch.object(os, name, hanging):
+                    self.check_no_evidence()
+
+    def test_a_hung_look_holds_up_no_lane_user(self):
+        self.add()
+        other = self.rig.folder('lane2', 'b')
+        self.rig.touch(os.path.join(other, 'DONE-b'))
+        self.add(other, 'DONE-b', 'lane2')
+        self.watcher.call_timeout = 1
+        with mock.patch.object(self.watcher, 'look', self.hang):
+            self.check_no_evidence()
+        self.assertEqual(1, len([l for l in self.rig.lines if ' FIRED done lane2 ' in l]))
+
+    def test_the_limit_is_the_one_of_a_stat_call(self):
+        self.assertEqual(15, donewatch.CALL_TIMEOUT)
+        self.assertEqual(15, self.rig.watcher().call_timeout)
+
+    def test_a_look_that_cannot_be_killed_keeps_no_lock_and_gets_no_second_child(self):
+        self.add()
+        with mock.patch.object(self.watcher, 'look', self.hang), mock.patch.object(os, 'kill') as kill:
+            with self.watcher.run_lock():
+                pids = self.check_no_evidence()
+            self.addCleanup(lambda: [(os.kill(p, signal.SIGKILL), os.waitpid(p, 0)) for p in pids if is_child(p)])
+            self.assertEqual([mock.call(pids[0], signal.SIGKILL)], kill.call_args_list)
+            self.assertTrue(is_child(pids[0]))
+
+            def again():
+                with self.watcher.run_lock():
+                    pass
+            accepted(self, again)  # the child did not keep the lock it was born with
+            self.check_no_evidence(children=0)
+            self.assertTrue(is_child(pids[0]))
+        os.kill(pids[0], signal.SIGKILL)
+        for _ in range(200):
+            time.sleep(0.01)
+            if os.waitid(os.P_PID, pids[0], os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                break
+        self.watcher.call_timeout = 15
+        self.run_pass()
+        self.assertEqual(('1', '0'), tuple(field(last_pass(self.rig.lines), n) for n in ('fired', 'errors')))
+
+    def test_an_answer_that_is_not_whole_and_valid_is_no_evidence(self):
+        good = b'seen 41ed:1700000000 41ed:1700000000 81a4:1700000000\n'
+        bad = {'nothing': b'', 'cut': good[:-1], 'too few lines': b'\n', 'too many lines': good + good,
+               'an empty line more': good + b'\n', 'a field missing': good.replace(b' 81a4:1700000000', b''),
+               'a field too many': good.replace(b'\n', b' -\n'), 'no root': good.replace(b'41ed:1700000000', b'-', 1),
+               'an unknown word': b'fired\n', 'an unknown reason': b'refused-because\n', 'not ASCII': b'\xff\xfe\n',
+               'a negative mtime': good.replace(b'81a4:', b'81a4:-'), 'no mode': good.replace(b'81a4:', b':'),
+               'an mtime past 64 bits': good.replace(b'81a4:1700000000', b'81a4:9223372036854775808'),
+               'no such type': good.replace(b'81a4', b'1a4'), 'a mode too wide': good.replace(b'81a4', b'181a4'),
+               'a refusal and more': b'refused-not-directory now\n', 'a flood': b'x' * (donewatch.OUTPUT_LIMIT + 1),
+               'a good start of a flood': good + b'x' * donewatch.OUTPUT_LIMIT}
+        for name, output in bad.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.add()
+                self.watcher.call_timeout = 2
+                with mock.patch.object(self.watcher, 'answer', lambda _: output, create=True):
+                    self.check_no_evidence()
+        self.setUp()
+        self.add()
+        self.watcher.call_timeout = 2
+        with mock.patch.object(self.watcher, 'answer', lambda _: good, create=True):
+            self.run_pass()
+        self.assertIn(' FIRED done lane1 ', self.rig.lines[-2])
+        self.assertTrue(self.rig.lines[-2].endswith(' mtime=1700000000'))
+
+    def test_a_child_that_crashes_is_no_evidence(self):
+        self.add()
+        self.watcher.call_timeout = 2
+        real_exit, me = os._exit, os.getpid()
+
+        def die(how):
+            def look(_):
+                if os.getpid() == me:
+                    self.fail('the look is made in this process')
+                return how()
+            return look
+
+        def crash():
+            raise RuntimeError('crashed')
+        for name, how in (('raises', crash), ('exits', lambda: real_exit(0)),
+                          ('is killed', lambda: os.kill(os.getpid(), signal.SIGKILL)),
+                          ('asks to stop', lambda: sys.exit(0))):
+            with self.subTest(name=name):
+                with mock.patch.object(self.watcher, 'look', die(how)):
+                    self.check_no_evidence()
+        with mock.patch.object(os, '_exit', lambda _: real_exit(7)):  # a whole answer, and then a bad end
+            self.check_no_evidence()
+
+    def test_the_size_of_an_answer_is_bounded(self):
+        self.assertTrue(hasattr(donewatch, 'Child'), 'Child is absent')
+        limit = donewatch.OUTPUT_LIMIT
+        self.assertEqual(limit, len(donewatch.Child()(lambda: b'x' * limit, 10) or b''))
+        self.assertIsNone(donewatch.Child()(lambda: b'x' * (limit + 1), 10))
+
+    def test_a_child_that_cannot_be_made_is_no_evidence(self):
+        self.add()
+        with mock.patch.object(os, 'fork', side_effect=BlockingIOError(errno.EAGAIN, 'no more processes')):
+            before = len(open_fds())
+            self.check_no_evidence(children=0)
+            self.assertEqual(before, len(open_fds()))
+
+    def test_the_child_keeps_none_of_this_programs_files(self):
+        self.add()
+        self.watcher.call_timeout = 15
+        notes = self.rig.base / 'notes'
+        real, me = self.watcher.look, os.getpid()
+
+        def look(watch):
+            if os.getpid() != me:
+                held = [os.readlink('/dev/fd/' + n) for n in os.listdir('/dev/fd') if os.path.islink('/dev/fd/' + n)]
+                notes.write_text(json.dumps(held), encoding='utf-8')
+            return real(watch)
+        if not os.path.islink('/dev/fd/0'):
+            self.skipTest('this system does not name what a descriptor leads to')
+
+        def closerange(low, high):  # as documented; the system call that some builds use reads -1 as "all"
+            for fd in range(low, min(high, 65536)):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        for limit in (os.sysconf('SC_OPEN_MAX'), -1):  # -1: the system names no limit
+            with self.subTest(limit=limit):
+                notes.unlink(missing_ok=True)
+                with self.watcher.run_lock(), mock.patch.object(self.watcher, 'look', look), \
+                        mock.patch.multiple(os, sysconf=lambda _: limit, closerange=closerange):
+                    self.run_pass()
+                self.add()
+                self.assertTrue(notes.exists(), 'no child looked')
+                held = json.loads(notes.read_text(encoding='utf-8'))
+                self.assertEqual([], [name for name in held if name.startswith(str(self.rig.home))])
+                self.assertEqual([os.devnull] * 3, sorted(held)[:3])
+                self.assertEqual(1, len([name for name in held if name.startswith('pipe:')]), held)
+
+    def test_the_child_cannot_be_made_to_run_a_program(self):
+        self.add()
+        self.watcher.call_timeout = 15
+        trap, mark = self.rig.base / 'trap', self.rig.base / 'mark'
+        trap.mkdir()
+        for name in ('stat', 'sudo', 'python3', 'python', 'sh', 'env'):
+            (trap / name).write_text('#!/bin/sh\necho %s >> %s\n' % (name, mark), encoding='utf-8')
+            (trap / name).chmod(0o700)
+        shadow = {'PATH': str(trap), 'PYTHONPATH': str(trap), 'PYTHONEXECUTABLE': str(trap / 'python3'), 'SHELL': 'sh'}
+
+        def noted(name):
+            def run(*args, **_):
+                with open(mark, 'a', encoding='utf-8') as handle:
+                    handle.write('%s %r\n' % (name, args))
+                raise OSError(errno.EPERM, name)
+            return run
+        runs = {name: noted(name) for name in ('execv', 'execve', 'posix_spawn', 'posix_spawnp', 'system')
+                if hasattr(os, name)}
+        more = {'look': str(trap / 'stat'), 'python': str(trap / 'python3'), 'stat': str(trap / 'stat')}
+        with mock.patch.dict(os.environ, shadow), mock.patch.object(sys, 'executable', str(trap / 'python3')), \
+                mock.patch.object(sys, 'argv', [str(trap / 'python3'), '--look']), mock.patch.multiple(os, **runs), \
+                mock.patch.object(subprocess, 'Popen', noted('Popen')), mock.patch.dict(self.watcher.config, more), \
+                recorded_forks() as pids:
+            self.run_pass()
+        self.assertEqual('1', field(last_pass(self.rig.lines), 'fired'))
+        self.assertFalse(mark.exists(), mark.exists() and mark.read_text(encoding='utf-8'))
+        self.assertEqual(1, len(pids))
+
+    def test_add_is_bounded_too(self):
+        real = donewatch.open_own_root
+
+        def hanging(root):
+            time.sleep(self.HANG)
+            return real(root)
+        started = time.monotonic()
+        with mock.patch.object(donewatch, 'open_own_root', hanging):
+            with self.assertRaisesRegex(donewatch.Refused, 'could not be looked at'):
+                self.watcher.add('lane1', self.folder, 'DONE-a')
+        self.assertLess(time.monotonic() - started, self.HANG - 1)
+        self.assertEqual([], self.watcher.watches())
+
+    # The next ones call look() here, in this process, so that what it leaves open can be counted.
+
+    def looked(self, folder=None):
+        self.add(folder)
+        watch = self.watcher.watches()[-1]
+        before = len(open_fds())
+        try:
+            answer = self.watcher.look(watch)
+        except OSError as error:
+            answer = error
+        self.assertEqual(before, len(open_fds()), 'descriptors left open')
+        self.watcher.remove(watch['id'])
+        return answer
+
+    def test_a_look_leaves_no_descriptor_open(self):
+        deep = self.rig.folder('lane1', 'b', 'c')
+        self.rig.touch(os.path.join(deep, 'DONE-a'))
+        os.symlink(deep, os.path.join(self.root, 'b', 'link'))
+        self.assertEqual(4, len(self.looked(deep)[1]))
+        self.assertEqual(('refused-not-directory', None), self.looked(os.path.join(self.root, 'b', 'link')))
+        self.assertEqual(2, len(self.looked(os.path.join(self.root, 'b', 'later'))[1]))
+
+    def test_a_root_that_is_not_ours_leaves_no_descriptor_open(self):
+        self.add()
+        [watch] = self.watcher.watches()
+        before = len(open_fds())
+        with of_another_user(self.root):
+            self.assertEqual(('refused-root-not-own', None), self.watcher.look(watch))
+        self.assertEqual(before, len(open_fds()))
+
+    def failing_close(self, *numbers):
+        """``os.close`` that closes, and then fails, for the calls with these numbers."""
+        real, calls = os.close, []
+
+        def close(fd):
+            real(fd)
+            calls.append(fd)
+            if len(calls) in numbers:
+                raise OSError(errno.EIO, 'close %d' % len(calls))
+        return mock.patch.object(os, 'close', close)
+
+    def test_a_close_that_fails_leaves_no_other_descriptor_open(self):
+        deep = self.rig.folder('lane1', 'b', 'c')
+        self.rig.touch(os.path.join(deep, 'DONE-a'))
+        self.add(deep)
+        [watch] = self.watcher.watches()
+        for numbers in ((1,), (2,), (3,), (1, 2, 3)):
+            with self.subTest(numbers=numbers):
+                before = open_fds()
+                with self.failing_close(*numbers):
+                    try:
+                        answer = self.watcher.look(watch)
+                    except OSError as error:
+                        answer = error
+                left = sorted(open_fds() - before)
+                for fd in left:
+                    os.close(fd)
+                self.assertEqual([], left)
+                self.assertEqual((None, None), answer)  # it failed, so it is no evidence
+
+    def test_every_descriptor_is_closed_and_the_first_error_is_kept(self):
+        self.assertTrue(hasattr(donewatch, 'close_all'), 'close_all is absent')
+        for numbers, first in (((), None), ((2, 3), 'close 2')):
+            with self.subTest(numbers=numbers):
+                fds = [os.open(self.root, os.O_RDONLY) for _ in range(3)]
+                with self.failing_close(*numbers):
+                    error = donewatch.close_all(fds)
+                self.assertEqual(first, error and error.strerror)
+                for fd in fds:
+                    self.assertRaises(OSError, os.fstat, fd)
+
+    def test_a_root_is_closed_after_any_exception(self):
+        for error in (OSError(errno.EIO, 'stat'), KeyboardInterrupt(), MemoryError(), RuntimeError('any')):
+            with self.subTest(error=type(error).__name__):
+                before = open_fds()
+                with mock.patch.object(os, 'fstat', side_effect=error):
+                    try:
+                        answer = donewatch.open_own_root(self.root)
+                    except BaseException as raised:
+                        answer = raised
+                left = sorted(open_fds() - before)
+                for fd in left:
+                    os.close(fd)
+                self.assertEqual([], left)
+                self.assertEqual((None, 'refused-root-not-own') if isinstance(error, OSError) else error, answer)
+
+    def test_a_refused_root_whose_close_fails_is_still_refused(self):
+        with of_another_user(self.root), self.failing_close(1):
+            try:
+                answer = donewatch.open_own_root(self.root)
+            except OSError as error:
+                answer = error
+        self.assertEqual((None, 'refused-root-not-own'), answer)
+
+    def test_a_folder_on_another_mount_is_refused_and_not_looked_into(self):
+        self.watcher.call_timeout = 15
+        deep = self.rig.folder('lane1', 'b', 'c')
+        self.rig.touch(os.path.join(deep, 'DONE-a'))
+        for mounted in (os.path.join(self.root, 'b'), deep):
+            with self.subTest(mounted=os.path.relpath(mounted, self.root)):
+                del self.rig.lines[:]
+                self.add(deep)
+                with altered([mounted], st_dev=1), recorded_looks() as looks:
+                    self.run_pass()
+                self.assertEqual([], [l for l in self.rig.lines if ' FIRED ' in l])
+                self.assertEqual(1, len([l for l in self.rig.lines
+                                         if ' REFUSED refused-not-directory lane1 %s ' % deep in l]))
+                self.assertNotIn(inode(os.lstat(os.path.join(deep, 'DONE-a'))), looks)
+                self.assertEqual([], self.watcher.watches())
+
+    def test_the_domains_are_checked_when_a_folder_is_missing_too(self):
+        os.utime(self.root, (-5, -5))
+        missing = os.path.join(self.root, 'later')
+        self.assertEqual((None, None), self.looked(missing))
+        self.add(missing)
+        self.watcher.call_timeout = 15
+        self.check_no_evidence()
 
 
 @NEEDS_POSIX
