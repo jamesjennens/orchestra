@@ -1,8 +1,9 @@
-"""The one way the lane programs open a file (tools/lanecheck; kittrial-libn).
+"""The two doors of the lane programs: one way to open a file, one way to run a command (kittrial-libn).
 
 A library with no command line. Every register, launcher, script, prompt and login.defs the lane programs
-read goes through ``read_file``. The kit has the same open in regular_file.py; it is not imported, because
-these programs are copied out of the kit and run with ``python3 -I``.
+read goes through ``read_file``, and every ``sudo`` or ``tmux`` command through ``call``. Reads of /proc do
+not. The kit has the same open in regular_file.py; it is not imported, because these programs are copied
+out of the kit and run with ``python3 -I``.
 
 Every folder from ``/`` down to the file is opened one step at a time, without following a link. Each must
 belong to root or to the owner and must not be writable by its group or others, so nobody else can swap a
@@ -10,7 +11,11 @@ file after it was checked. Nothing here imports a POSIX-only module at module le
 """
 import errno
 import os
+import selectors
+import signal
 import stat
+import subprocess
+import time
 
 #: The most that is read of any file. A larger one is refused, never judged by its first part.
 LIMIT = 256 * 1024
@@ -147,3 +152,73 @@ def read_file(path, owner, start='/', limit=LIMIT, file_owners=None, owner_of=ow
         raise _reason(error, path, 'no-such-file') from None
     finally:
         os.close(fd)
+
+
+# ------------------------------------------------------------------------------------------- commands
+
+#: What a command gets when the caller names no environment: TMUX and TMUX_TMPDIR are not in it.
+ENVIRONMENT = {'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'}
+DEADLINE = 10.0
+OUT_LIMIT = 64 * 1024
+ERR_LIMIT = 4 * 1024
+#: Children that were still there when ``call`` came back. They are looked at again, never waited for.
+_left = []
+
+
+class Answer:
+    """How one command ended. ``reason`` is None, ``call-timeout``, ``bad-output`` or ``route-failed``; with a
+    reason there is no output and no exit code, so nothing of a broken answer can be used by mistake."""
+
+    def __init__(self, reason=None, code=None, out=b'', err=b''):
+        self.reason, self.code, self.out, self.err = reason, code, out, err
+
+
+def call(words, env=None, deadline=DEADLINE, out_limit=OUT_LIMIT, err_limit=ERR_LIMIT, kill=os.kill):
+    """Run one ``sudo`` or ``tmux`` command and come back within ``deadline`` seconds, whatever it does.
+
+    The output is capped while it is read. Past the deadline or a cap the child is killed and NOT waited
+    for: ``sudo`` may run as root by then, the kill is refused, and a wait would have no limit. Only the
+    pipes are closed. (``subprocess.run(timeout=)`` kills and then waits.)"""
+    _left[:] = [child for child in _left if child.poll() is None]
+    end = time.monotonic() + deadline
+    try:
+        child = subprocess.Popen(words, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 cwd='/', env=dict(ENVIRONMENT if env is None else env))
+    except OSError:
+        return Answer('route-failed')
+    got = {child.stdout: bytearray(), child.stderr: bytearray()}
+    limits = {child.stdout: out_limit, child.stderr: err_limit}
+    reason = None
+    with selectors.DefaultSelector() as ready:
+        for pipe in got:
+            ready.register(pipe, selectors.EVENT_READ)
+        while ready.get_map() and reason is None:
+            left = end - time.monotonic()
+            if left <= 0:
+                reason = 'call-timeout'
+                break
+            for key, _ in ready.select(left):
+                pipe = key.fileobj
+                piece = os.read(pipe.fileno(), min(65536, limits[pipe] + 1 - len(got[pipe])))
+                got[pipe] += piece
+                if not piece:
+                    ready.unregister(pipe)
+                elif len(got[pipe]) > limits[pipe]:
+                    reason = 'bad-output'
+                    break
+    while reason is None and child.poll() is None:             # it closed its output and is still there
+        if time.monotonic() >= end:
+            reason = 'call-timeout'
+        else:
+            time.sleep(0.01)
+    if reason is not None and child.poll() is None:
+        try:
+            kill(child.pid, signal.SIGKILL)
+        except OSError:
+            pass                                               # it is root's by now; it ends when it ends
+        _left.append(child)
+    child.stdout.close()
+    child.stderr.close()
+    if reason is not None:
+        return Answer(reason)
+    return Answer(None, child.returncode, bytes(got[child.stdout]), bytes(got[child.stderr]))
