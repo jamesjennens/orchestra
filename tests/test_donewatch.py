@@ -110,6 +110,14 @@ def pass_lines(lines):
     return [line for line in lines if ' donewatch pass ' in line]
 
 
+def last_pass(lines):
+    """The newest pass line; a missing one is an assertion failure, never an IndexError."""
+    found = pass_lines(lines)
+    if not found:
+        raise AssertionError('no pass line in %r' % (lines[-3:],))
+    return found[-1]
+
+
 def field(line, name):
     for word in line.split():
         if word.startswith(name + '='):
@@ -137,7 +145,7 @@ class PrivilegeTests(unittest.TestCase):
         watcher.run_pass()
         self.assertEqual(8, len(rig.sudo_calls()))
         self.assertEqual(sorted('call ' + u for u in users), sorted(rig.sudo_calls()))
-        line = pass_lines(rig.lines)[0]
+        line = last_pass(rig.lines)
         self.assertEqual(('8', '8', str(made)), (field(line, 'calls'), field(line, 'sudo'), field(line, 'fired')))
         self.assertEqual(made, len([l for l in rig.lines if ' FIRED done ' in l]))
         self.assertEqual(250 - made, len(watcher.watches()))
@@ -150,14 +158,14 @@ class PrivilegeTests(unittest.TestCase):
             watcher.add(user, rig.folder(user, 'a', 'out'), 'DONE-a')
         watcher.run_pass()
         self.assertEqual(sorted('call ' + u for u in users[:3]), sorted(rig.sudo_calls()))
-        self.assertEqual('3', field(pass_lines(rig.lines)[0], 'calls'))
+        self.assertEqual('3', field(last_pass(rig.lines), 'calls'))
 
     def test_t1b_no_watches_means_no_calls_and_still_one_pass_line(self):
         rig = Rig(self)
         rig.watcher().run_pass()
         self.assertEqual([], rig.sudo_calls())
         self.assertEqual(1, len(pass_lines(rig.lines)))
-        self.assertEqual('0', field(pass_lines(rig.lines)[0], 'calls'))
+        self.assertEqual('0', field(last_pass(rig.lines), 'calls'))
 
     def test_t1c_the_calls_guard_aborts_a_pass_that_would_make_a_second_call_for_a_user(self):
         rig = Rig(self)
@@ -201,7 +209,7 @@ class PrivilegeTests(unittest.TestCase):
         rig.touch(os.path.join(folder, 'DONE-a'))
         watcher.run_pass()
         self.assertEqual([], rig.sudo_calls())
-        line = pass_lines(rig.lines)[0]
+        line = last_pass(rig.lines)
         self.assertEqual(('1', '0', '1'), (field(line, 'calls'), field(line, 'sudo'), field(line, 'fired')))
 
 
@@ -251,7 +259,7 @@ class PruningTests(unittest.TestCase):
         self.assertEqual(1, len(stale))
         self.assertIn(' STALE lane1 %s %s' % (self.folder, wid), stale[0])
         self.assertEqual([], self.watcher.watches())
-        self.assertEqual('1', field(pass_lines(self.rig.lines)[-1], 'stale'))
+        self.assertEqual('1', field(last_pass(self.rig.lines), 'stale'))
 
     def test_t3_a_clock_that_goes_back_never_prunes(self):
         self.watcher.add('lane1', self.folder, 'DONE-k1', ttl_hours=1)
@@ -294,7 +302,7 @@ class FailedCallTests(unittest.TestCase):
         watcher.run_pass()
         self.assertEqual([], [l for l in rig.lines if ' FIRED ' in l or ' REFUSED ' in l])
         self.assertEqual(1, len(watcher.watches()))
-        self.assertEqual('1', field(pass_lines(rig.lines)[-1], 'errors'))
+        self.assertEqual('1', field(last_pass(rig.lines), 'errors'))
 
     def test_sudo_refused(self):
         rig, watcher, _ = self.rig_with('echo "sudo: a password is required" >&2\nexit 1\n')
