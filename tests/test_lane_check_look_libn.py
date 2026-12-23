@@ -545,6 +545,12 @@ class JudgeTests(Look):
         self.assertEqual(('stale', 500), (found.word, found.youngest))
         self.assertEqual('stale', self.verdict([dict(self.SHELL, comm='codex', state='Z', age=1)]).word)
 
+    def test_a_process_without_a_state_is_no_zombie(self):
+        """A-LIBN-S12-04."""
+        for state, dead in (('', False), ('ZX', False), ('S', False), ('Z', True), ('X', True)):
+            with self.subTest(state=state):
+                self.assertIs(dead, lane_check.Process(1, LANE, 0, state, 0.0, 'codex', ()).zombie)
+
     def test_a_process_of_another_user_is_not_the_lanes_agent(self):
         """The server is the lane user's own and may say any number."""
         foreign = dict(pid=20, owner=OTHER, comm='codex', words=('codex',))
