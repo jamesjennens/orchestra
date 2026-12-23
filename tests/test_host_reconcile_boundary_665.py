@@ -1,7 +1,9 @@
 """Host reads display existing status and never mutate the service wake ledger."""
 import copy
 import json
+import os
 import unittest
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 try:
     import endpoint
@@ -99,7 +101,10 @@ result = unittest.TextTestRunner().run(suite)
 if not result.wasSuccessful() or result.testsRun == 0 or len(result.skipped) != result.testsRun:
     sys.exit(1)
 '''
-        run = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
+        root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(root), str(root / 'tests'))))
+        run = subprocess.run([sys.executable, '-c', code], cwd=str(root), env=env,
+                             capture_output=True, text=True, timeout=30)
         self.assertEqual(0, run.returncode, run.stdout + run.stderr)
 
     def test_fixture_module_does_not_expose_inherited_tests(self):
@@ -140,5 +145,8 @@ if missing:
     print('missing skips:', ', '.join(missing))
     sys.exit(1)
 '''
-        run = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
+        root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(root), str(root / 'tests'))))
+        run = subprocess.run([sys.executable, '-c', code], cwd=str(root), env=env,
+                             capture_output=True, text=True, timeout=30)
         self.assertEqual(0, run.returncode, run.stdout + run.stderr)
