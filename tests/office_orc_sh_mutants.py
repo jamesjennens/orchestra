@@ -220,6 +220,11 @@ MUTANTS = {
                                      [('        if not re.fullmatch(r"[a-z][a-z0-9]{1,23}", name):', '        if False:'),
                                       ('        admin.validate_backup_status(status)\n', '        pass\n'),
                                       ('        admin.validate_backup_copy_run(run)\n', '        pass\n')]),
+    'r2-O10-no-web-state-ok-all': ('item 10 (O10): a degraded web state is shipped (no web-state check, no kit validator, no record-status check)',
+                                   [('    if not isinstance(http, dict) or http.get("status") != "complete":', '    if not isinstance(http, dict):'),
+                                    ('        admin.validate_backup_status(status)\n', '        pass\n'),
+                                    ('    if status.get("status") != "complete" or status.get("scope") != "all" \\',
+                                     '    if False and status.get("status") != "complete" or status.get("scope") != "all" \\')]),
 }
 
 
