@@ -1530,7 +1530,10 @@ class LateCommitTests(ProbeEndpointCase):
 #: web arm adds what the HTTP service maps that endpoint answer to: base's ``invalid()``
 #: (http_auth.py:394, 422 ``invalid_payload``) raised by the canonical-command mapping
 #: (http_service.py, "Canonical command rejected the request").
-M75_HOST = {'returncode': 2, 'stderr': http_authority.REUSED_SENTENCE + '\n', 'stdout': '',
+#: r3 (RC r2 MUST 2, C-R750S2-21): the sentence is a LITERAL, base's own words
+#: (2f6042d6:http_authority.py:3655-3656), never the constant the code under test uses.
+M75_REUSED_STDERR = 'Operation identity reused with a different request\n'
+M75_HOST = {'returncode': 2, 'stderr': M75_REUSED_STDERR, 'stdout': '',
             'merge_slot_status': None, 'refused': None, 'merge_gate_refusal': None, 'replayed': None}
 M75_ENVELOPE = {'host': M75_HOST,
                 'web': dict(M75_HOST, web=('error', 422, 'invalid_payload', 'Canonical command rejected the request'))}

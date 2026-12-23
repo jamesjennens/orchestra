@@ -1509,13 +1509,10 @@ def f04_revert(review, contribution, journal, integration_commit=F04_MERGE):
         review.issue['comments'].append(dict(id=cid, text=args[3], author=OPERATOR,
                                              created_at='2026-12-23T03:00:00Z'))
         return json.dumps({'id': cid})
-    import os
-    os.environ['ORCHESTRA_OPERATORS'] = OPERATOR
-    try:
+    # r3 (C-R750S2-23): scoped with patch.dict, so the caller's own value (if any) comes back.
+    with patch.dict(os.environ, {'ORCHESTRA_OPERATORS': OPERATOR}):
         receipt = review_workflow.apply_revert(review.rows, review.task, OPERATOR, payload, run, operator=True,
-                                 operators=[OPERATOR], journal=Path(journal))
-    finally:
-        os.environ.pop('ORCHESTRA_OPERATORS', None)
+                                               operators=[OPERATOR], journal=Path(journal))
     return receipt['comment_id']
 
 
@@ -1626,6 +1623,33 @@ F04_ROWS = (
 )
 
 
+#: r3 (C-R750S2-25): a key the read left out, told apart from an explicit null.
+ABSENT = type('Absent', (), {'__repr__': lambda self: '<absent>'})()
+
+#: r3 (RC r2 MUST 1, C-R750S2-20 = A-R750S2-20): ONE table of ``approved_head`` values for BOTH
+#: readers, ``merge_gate.block_approves`` and ``client.premerge``. Each row is
+#: ``(label, approved_head, head asked for, approves)``. Only a canonical approved_head, lower-case
+#: 40 or 64 hex, can approve, and only the same commit; the caller's head may be any case.
+COMMIT_64 = 'c' * 64
+APPROVED_HEAD_ROWS = (
+    ('lower-case 40, same head', COMMIT_1, COMMIT_1, True),
+    ('lower-case 40, caller head upper-case', COMMIT_1, COMMIT_1.upper(), True),
+    ('lower-case 64, same head', COMMIT_64, COMMIT_64, True),
+    ('lower-case 40, another head', COMMIT_2, COMMIT_1, False),
+    ('upper-case 40', COMMIT_1.upper(), COMMIT_1, False),
+    ('upper-case 40, caller head upper-case', COMMIT_1.upper(), COMMIT_1.upper(), False),
+    ('mixed case 40', 'A' + COMMIT_1[1:], COMMIT_1, False),
+    ('upper-case 64', COMMIT_64.upper(), COMMIT_64, False),
+    ('short (39)', COMMIT_1[:39], COMMIT_1, False),
+    ('long (41)', COMMIT_1 + 'a', COMMIT_1, False),
+    ('non-hex 40', 'g' * 40, COMMIT_1, False),
+    ('surrounding space', ' ' + COMMIT_1 + ' ', COMMIT_1, False),
+    ('trailing newline', COMMIT_1 + '\n', COMMIT_1, False),
+    ('a number', 7, COMMIT_1, False),
+    ('null', None, COMMIT_1, False),
+)
+
+
 def f04_allowed(approved_head, code, head):
     """Whether the gate admits ``head`` for a row: no refusal and the approved head is that head."""
     return code is None and approved_head is not None and approved_head == head.lower()
@@ -1658,9 +1682,10 @@ class F04PublicReadsTests(WebCase):
         with patch.object(endpoint, 'execute', execute):
             http = self.harness.request('GET', '/v1/projects/pp/tasks/%s/brief' % TASK, token=self.token)
         self.assertEqual(http.status, 200, http.data)
-        return {'review TASK': review.get('merge_gate'),
-                'canonical brief': (brief.get('review') or {}).get('merge_gate'),
-                'HTTP brief': (http.data.get('review') or {}).get('merge_gate')}
+        # r3 (C-R750S2-25): an omitted key is kept apart from an explicit null (ABSENT).
+        return {'review TASK': review.get('merge_gate', ABSENT),
+                'canonical brief': (brief.get('review') or {}).get('merge_gate', ABSENT),
+                'HTTP brief': (http.data.get('review') or {}).get('merge_gate', ABSENT)}
 
     def test_every_row_on_every_read(self):
         for label, build, head, approved, code in F04_ROWS:
@@ -1674,11 +1699,12 @@ class F04PublicReadsTests(WebCase):
                     # r2 addendum 1 (MUST 13c): the two briefs carry the block only when it
                     # approves a head; a refusing block is left out of the size-bounded brief.
                     if read != 'review TASK' and not (code is None and approved is not None):
-                        self.assertIsNone(block, '%s carries a refusing merge_gate block for %r (addendum 1, '
-                                          'MUST 13c) %s' % (read, label, MARK))
-                        self.assertFalse(merge_gate.block_approves(block, head))
+                        # r3 (C-R750S2-25): the key is ABSENT, not null (the in-process projection,
+                        # a separate backend, keeps its null).
+                        self.assertIs(block, ABSENT, '%s does not omit the merge_gate key for %r (C-R750S2-25, '
+                                      'addendum 1 MUST 13c): %r %s' % (read, label, block, MARK))
                         continue
-                    self.assertIsInstance(block, dict, '%s has no merge_gate block for %r %s' % (read, label, MARK))
+                    self.assertIsInstance(block, dict, '%s has no merge_gate block for %r %s %r' % (read, label, MARK, block))
                     self.assertEqual((block.get('approved_head'), (block.get('refusal') or {}).get('code')),
                                      (approved, code), '%s disagrees with F04 for %r (C-R750S2-06) %s'
                                      % (read, label, MARK))

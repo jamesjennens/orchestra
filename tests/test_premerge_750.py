@@ -318,6 +318,50 @@ class PremergeR2Tests(unittest.TestCase):
         self.assert_clean(out, err, 'non-string stderr')
         self.assertIn('review read failed', err.lower())
 
+    # -- r3, RC r2 MUST 1 (C-R750S2-20): the two readers, one table -----------------------
+    def test_both_readers_agree_on_every_approved_head(self):
+        """Both readers accept only a canonical (lower-case 40/64 hex) approved_head, on one table."""
+        import merge_gate
+        import test_merge_gate_750 as gate_tests
+        for label, approved, head, approves in gate_tests.APPROVED_HEAD_ROWS:
+            with self.subTest(approved_head=label):
+                block = {'approved_head': approved, 'refusal': None}
+                server = merge_gate.block_approves(block, head)
+                code, out, err = self.run_block(block, head)
+                self.assertEqual(code == 0, server, 'premerge and block_approves disagree on %r: premerge exit '
+                                 '%d, block_approves %r (C-R750S2-20) %s' % (label, code, server, MARK))
+                self.assertEqual(server, approves, 'block_approves is wrong on %r (C-R750S2-20) %s' % (label, MARK))
+                self.assertEqual(code, 0 if approves else 3, 'premerge is wrong on %r (C-R750S2-20) %s'
+                                 % (label, MARK))
+                self.assertEqual(self.git, [])
+
+    # -- r3, RC r2 SHOULD 3 (C-R750S2-22): --json answers on stdout on every refusal ------------
+    def test_json_answer_on_failed_reads(self):
+        """With --json, a failed read still answers {task, head, approved: false, message} on stdout."""
+        def raises(*args, **kwargs):
+            raise RuntimeError('transport down\n' + CANARY)   # only the first line may be shown
+        cases = (('transport error', dict(side_effect=raises)),
+                 ('malformed envelope', dict(return_value=['not', 'an', 'envelope'])),
+                 ('returncode not an int', dict(return_value={'returncode': '0', 'stdout': '{}'})),
+                 ('nonzero read status', dict(return_value={'returncode': 1, 'stdout': '', 'stderr': 'no\n' + CANARY})))
+        cli = argparse.Namespace(config=str(self.config), project='pp', actor='coordinator/s', out=None)
+        for label, how in cases:
+            with self.subTest(read=label):
+                with patch.object(client, 'request', **how), patch('sys.stdout', new_callable=io.StringIO) as out, \
+                        patch('sys.stderr', new_callable=io.StringIO) as err:
+                    code = self.premerge(['pp-task', '--head', COMMIT_1.upper(), '--json'], cli)
+                self.assertEqual(code, 3)
+                try:
+                    answer = json.loads(out.getvalue())
+                except ValueError:
+                    self.fail('--json gave no JSON answer on stdout for a failed read (%s, C-R750S2-22) %s: %r'
+                              % (label, MARK, out.getvalue()))
+                self.assertEqual(set(answer), {'task', 'head', 'approved', 'message'},
+                                 'the failed-read answer is not the documented object (C-R750S2-22) ' + MARK)
+                self.assertEqual((answer['task'], answer['head'], answer['approved']), ('pp-task', COMMIT_1, False))
+                self.assertEqual(answer['message'], 'the review read failed, so premerge cannot approve')
+                self.assert_clean(out.getvalue(), err.getvalue(), label)
+
     # -- RC item 6 (C-R750S2-06): the client matrix over every F04 row ---------------------------
     def test_every_f04_row_on_the_client(self):
         import merge_gate
