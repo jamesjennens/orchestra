@@ -12,6 +12,7 @@ The terminal is behind the ``Terminal`` interface; ``TmuxTerminal`` is the one a
 Nothing here imports a POSIX-only module at module level.
 """
 import argparse
+import copy
 import errno
 import json
 import os
@@ -39,10 +40,20 @@ TARGET_RULE = ('the target must be exact: =SESSION: (SESSION is 1 to 64 letters,
 #: What tmux is asked about a target before anything is done with it: the session's name and the pane's id.
 IDENTITY_FORMAT = '#{session_name} #{pane_id}'
 IDENTITY = re.compile(r'(.*) (%[0-9]+)\n?')
+COMMAND_RULE = 'start_command must be a list of one or more strings, or left out'
 
 
 def exact_target(target):
     return isinstance(target, str) and EXACT_TARGET.fullmatch(target) is not None
+
+
+def usable_command(command):
+    """A non-empty list of strings, each of which can be an argument of a process (no NUL, no lone surrogate)."""
+    try:
+        return isinstance(command, list) and bool(command) and all(
+            isinstance(part, str) and b'\0' not in os.fsencode(part) for part in command)
+    except UnicodeEncodeError:
+        return False
 
 
 class Refused(Exception):
@@ -51,10 +62,15 @@ class Refused(Exception):
 
 
 class Terminal:
-    """What the supervisor needs from a terminal. An adapter implements these four; a test fakes them."""
+    """What the supervisor needs from a terminal. An adapter implements these; a test fakes them."""
 
     def exists(self):
         raise NotImplementedError
+
+    def held(self):
+        """The terminal as it is now, for the whole of one request, or ``None`` when there is none. An adapter whose
+        target can come to mean another terminal returns one that stays on the terminal found here."""
+        return self if self.exists() else None
 
     def foreground(self):
         """The name of the process in the foreground of the terminal, or ``None``."""
@@ -65,7 +81,7 @@ class Terminal:
         raise NotImplementedError
 
     def blocked(self):
-        """True when typed keys would not reach the program (a scroll or copy mode, a dead pane)."""
+        """True when typed keys would not reach the program (a scroll or copy mode, a dead pane, input turned off)."""
         return False
 
     def type_line(self, text):
@@ -74,8 +90,8 @@ class Terminal:
         raise NotImplementedError
 
     def restart(self, command):
-        """Stop what runs in the terminal and start ``command`` (a list of arguments) there. False only if
-        there was no terminal to restart, in which case nothing was started."""
+        """Stop what runs in the terminal and start ``command`` (a list of arguments) there. False if the
+        terminal is gone or declined, in which case nothing was started."""
         raise NotImplementedError
 
 
@@ -84,7 +100,7 @@ TYPED, REFUSED = 'orchestra-typed', 'orchestra-refused'
 
 
 class TmuxTerminal(Terminal):
-    BLOCKED_FORMAT = '#{||:#{pane_in_mode},#{pane_dead}}'
+    BLOCKED_FORMAT = '#{||:#{pane_in_mode},#{||:#{pane_dead},#{pane_input_off}}}'
 
     def __init__(self, target, tmux='tmux'):
         if not exact_target(target):
@@ -115,6 +131,16 @@ class TmuxTerminal(Terminal):
         except (OSError, subprocess.SubprocessError):
             return False
 
+    def held(self):
+        # The name is looked up here once per request: from now on the target is the %N, so another pane that
+        # becomes the session's active one is never checked, restarted or typed to in place of this one.
+        pane = self._pane()
+        if pane is None:
+            return None
+        terminal = copy.copy(self)
+        terminal.target = pane
+        return terminal
+
     def foreground(self):
         pane = self._pane()
         if pane is None:
@@ -130,12 +156,13 @@ class TmuxTerminal(Terminal):
         return out if code == 0 else ''
 
     def blocked(self):
-        # In copy or view mode send-keys goes to the mode, not the program; anything unclear counts as blocked.
+        # In copy or view mode send-keys goes to the mode, not the program; with the pane's input off tmux drops the
+        # keys and still answers rc 0. Anything unclear counts as blocked.
         pane = self._pane()
         if pane is None:
             return True
-        code, out = self._run('display-message', '-p', '-t', pane, '#{pane_in_mode} #{pane_dead}')
-        return code != 0 or out.split() != ['0', '0']
+        code, out = self._run('display-message', '-p', '-t', pane, '#{pane_in_mode} #{pane_dead} #{pane_input_off}')
+        return code != 0 or out.split() != ['0', '0', '0']
 
     @staticmethod
     def _quoted(text):
@@ -159,8 +186,8 @@ class TmuxTerminal(Terminal):
         pane = self._pane()
         if pane is None:
             return False
-        self._run('respawn-pane', '-k', '-t', pane, ' '.join(shlex.quote(part) for part in command))
-        return True
+        code, _ = self._run('respawn-pane', '-k', '-t', pane, ' '.join(shlex.quote(part) for part in command))
+        return code == 0
 
 
 def check_config_file(path):
@@ -209,6 +236,8 @@ def load_config(path):
             raise Refused('lane %d: %s' % (number, TARGET_RULE))
         if not setting['prompt'].strip():
             raise Refused('lane %d needs a prompt pattern that is not empty' % number)
+        if 'start_command' in setting and not usable_command(setting['start_command']):
+            raise Refused('lane %d: %s' % (number, COMMAND_RULE))
         re.compile(setting['prompt'])
     return config
 
@@ -309,7 +338,8 @@ class Supervisor:
         return answered
 
     def carry(self, item, setting, lane):
-        """``(outcome, detail)`` for one claimed request. The only call that types is the one at the end."""
+        """``(outcome, detail)`` for one claimed request. The only call that types is the one at the end, and it
+        types to the terminal that was held at the start and passed the prompt check, never to another."""
         text = nudge_messages.text_for(item.get('message'), item.get('message_set'))
         if text is None:
             return 'unsupported', None
@@ -322,16 +352,23 @@ class Supervisor:
             command = setting.get('start_command')
             if not command:
                 return 'failed', 'start-failed'
-            if not terminal.exists() or terminal.restart(command) is False:
+            terminal = terminal.held()
+            if terminal is None:
                 return 'failed', 'no-session'
+            if terminal.restart(command) is False:
+                return 'failed', 'start-failed' if terminal.exists() else 'no-session'
             deadline = self.clock() + RESTART_WAIT
             while not at_prompt(terminal, setting):
+                if not terminal.exists():
+                    return 'failed', 'no-session'
                 if self.clock() >= deadline:
                     return 'failed', 'start-failed'
                 self.sleep(1)
             restarted = True
-        elif not terminal.exists():
-            return 'failed', 'no-session'
+        else:
+            terminal = terminal.held()
+            if terminal is None:
+                return 'failed', 'no-session'
         # Not at its prompt, or blocked after the check: nothing was typed, so nothing is reported delivered.
         if not at_prompt(terminal, setting) or not terminal.type_line(text):
             return 'failed', 'not-at-prompt' if terminal.exists() else 'no-session'

@@ -56,9 +56,10 @@ account leaving or being disabled after the end. A carrier first heard after the
 ## The reference supervisor
 
 `tools/nudge/supervisor.py` (README beside it): types only when the pane's foreground process is the lane's
-harness at its prompt (not in tmux copy or scroll mode, not a dead pane), never sends the token anywhere a
+harness at its prompt (not in tmux copy or scroll mode, not a dead pane, not a pane with its input off), finds the pane
+once per request and checks, restarts and types in that one, never sends the token anywhere a
 redirect points, checks the pane and types in ONE tmux command (`if-shell -F` on
-`pane_in_mode`/`pane_dead`) and reports `delivered` only when that command printed that the typing branch ran (a pane
+`pane_in_mode`/`pane_dead`/`pane_input_off`) and reports `delivered` only when that command printed that the typing branch ran (a pane
 that turned blocked in between is `failed not-at-prompt`, nothing typed), and refuses to start when its config (which holds the token) is a symlink or readable by
 group or others.
 

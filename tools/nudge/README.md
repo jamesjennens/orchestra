@@ -13,12 +13,20 @@ requests (`GET /v1/me/nudges`), and for each request for a lane in its config it
 
 1. `resume`: types the kit's fixed text and Enter, **only if** the terminal's foreground process is the
    lane's configured `harness` and the last non-empty screen line matches its `prompt` **in full** (an empty pattern is refused at start), and
-   the pane is not in tmux copy or scroll mode and not dead. The check and the typing are one tmux `if-shell -F`
-   command that prints which branch ran; if the pane turned blocked after the earlier look, nothing is typed. Otherwise it types
-   nothing and answers `failed not-at-prompt`; no terminal at all is `failed no-session` (see "The target must be exact").
+   the pane is not blocked: not in tmux copy or scroll mode, not dead, and its input not turned off (`select-pane -d`).
+   The pane is found once per request: the pane that is checked is the pane that is typed to, also when another pane
+   becomes the active one in between. The last blocked check and the typing are one tmux `if-shell -F` command that
+   prints which branch ran; if the pane turned blocked after the earlier look, nothing is typed. Otherwise it types
+   nothing and answers `failed not-at-prompt`; no terminal, or one that went away on the way, is `failed no-session`
+   (see "The target must be exact"). Only a line that was typed starts the five minutes of point 4.
 2. `restart`: restarts the lane's own `start_command` in the terminal, waits up to a minute for the harness
-   at its prompt, then types the fixed `restart` text (`restarted`); no command or no prompt is
-   `failed start-failed`. No terminal to restart is `failed no-session`, and nothing is started.
+   at its prompt, then types the fixed `restart` text (`restarted`), all in the one pane found at the beginning.
+   - `failed start-failed`: the lane has no `start_command`; or tmux refused the respawn and the pane is still there
+     (nothing was started, nothing is waited for); or the harness was not at its prompt within the minute. A pane whose
+     input is off stays off through a restart, so it is restarted and then ends here.
+   - `failed no-session`: there was no pane, or it went away before the respawn, and nothing was started; or it went away
+     after the respawn, for example because the command exited at once.
+   - `failed not-at-prompt`: the harness reached its prompt, and left it or was blocked before the typing.
 3. A terminal that fails under it (tmux timeout, tmux gone) is answered `failed no-session`; the supervisor does
    not die holding the claim. A request id that is not `nudge-` and 24 hex digits is skipped and never used in a
    URL or a log line.
@@ -44,11 +52,15 @@ config. The program never rewrites a target. Rename a session whose name does no
 Why (seen on tmux 3.2a): with only `orc-x2` running, `-t orc-x` reached `orc-x2`; and a target with a window or pane
 number that did not exist was answered with another pane of the session.
 
-Before each look at the terminal, before typing and before a restart, the supervisor asks tmux for the target's session
-name and pane id. The session name must be exactly SESSION, or the pane id exactly `%N`; it then acts by that pane id.
-Any other answer, or none, means there is no session: nothing is typed, nothing is restarted, and a `resume` or a
-`restart` is answered `failed no-session`. If the pane goes away after a restart was carried out, the answer is
-`failed start-failed` when the harness never reached its prompt. (kittrial-5bb.755)
+At the start of each request the supervisor asks tmux once for the target's session name and pane id. The session name
+must be exactly SESSION, or the pane id exactly `%N`. Any other answer, or none, means there is no session: nothing is
+typed, nothing is restarted, and a `resume` or a `restart` is answered `failed no-session`. Everything after that, the
+checks, the restart, the wait for the prompt and the typing, goes to that one `%N`, and the name is not looked up again.
+Before each of these steps the pane is asked for by its id; if it is gone, nothing is typed and the answer is
+`failed no-session`, also when a restart was already carried out in it. (kittrial-5bb.755)
+
+`start_command` is a list of one or more strings, or is left out (then a `restart` is `failed start-failed`). Anything
+else is refused at start in the same way, by the lane's position.
 
 ## The config holds the credential
 
