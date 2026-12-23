@@ -4459,14 +4459,16 @@ class InProcessBackend:
                     if move:
                         candidates.append(move)
                 if not waking:
+                    # kittrial-5bb.748: a decision's own due-date item, beside any move or wait item. It is
+                    # appended FIRST, as on the canonical read (work.queue), so a tie on deadline_order keeps one
+                    # order on both backends and the same item falls past the 1,000 bound (r2 BR-1).
+                    decision_item = decision_due.attention(row, now)
+                    if decision_item:
+                        found.append(decision_item)
                     item = deadline_attention(row, review, role, named, facts['waits'], facts['authority'], now,
                                               facts['checkpoint_data'])
                     if item:
                         found.append(item)
-                    # kittrial-5bb.748: a decision's own due-date item, beside any move or wait item.
-                    decision_item = decision_due.attention(row, now)
-                    if decision_item:
-                        found.append(decision_item)
             if not waking:
                 for row in skipped:
                     decision_item = decision_due.attention(row, now)

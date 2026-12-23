@@ -608,7 +608,9 @@ The recipient, source and due time may be null. An active holder deferral adds
 A decision record (a row of type `decision` or labelled `decision`, not an
 event or gate) gets its own item from its `due_at` and `assignee` fields
 (kittrial-5bb.748). A task may therefore have two items: one for its move or
-wait, one for its decision due date. The decision item has the same fields,
+wait, one for its decision due date. When both are due at the same instant,
+the decision item comes first on every backend, so a bounded read keeps the
+same items. The decision item has the same fields,
 with `source` null, and one of these reason lists (codes exactly
 `decision-due-overdue`, `decision-due-missing`, `decision-owner-missing` and
 `decision-due-unreadable`):
@@ -631,9 +633,11 @@ never stored, and never blocks a write. Coordinator items have `role`
 `coordinator` and a null `recipient`. A closed decision has no item.
 
 The owner is the decision's `assignee`: the exact actor id of an agent or the
-`usr_` id of a person, as the reader is matched. A username, a display name or
-a parent actor id while the lane reads as a sub-label matches nobody, so the
-item then reaches only `scope=program` and the service read. A blank assignee
+`usr_` id of a person, as the reader is matched. A username or a display name
+matches no reader, so the item then reaches only `scope=program` and the
+service read. A parent actor id matches no reader that polls as one of its
+sub-labels: that sub-label reader does not see the item, while a reader
+polling as the parent itself does. A blank assignee
 is no owner. A viewer named as the owner sees their own item; it is read-only.
 Until a decision route exists, the decision's author or a project coordinator
 sets both fields by hand on the coordination host, with a full UTC time:

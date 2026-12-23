@@ -2245,6 +2245,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             # kittrial-5bb.748: a decision's own due-date item, a second item beside any move or wait item.
             # Appended BEFORE the keep condition below, which stays unchanged: a coordinator's `--mine
             # --attention` lists the item for a row it does not hold, and the row never pads its work items.
+            # It precedes the move or wait item appended below; InProcessBackend.deadline_snapshot keeps the
+            # same order, so a deadline_order tie cuts the same item at the 1,000 bound (r2 BR-1).
             import decision_due
             decision_item = decision_due.attention(row, now)
             if decision_item and (attention_service or attention_for(decision_item, actor, coordinator_allowed(actor))):
