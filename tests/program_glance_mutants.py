@@ -35,6 +35,7 @@ IN4 = 'test_program_glance_http.InProcessGlanceTodoTests.'
 EN4 = 'test_program_glance_http.EndpointGlanceTodoTests.'
 HOST = 'test_program_glance_http.HostScopeTests.'
 IGT = 'test_program_glance_http.InterfaceGuardTests.'
+PVN = 'test_program_view.NativeProgramTests.'
 
 
 def both4(name):
@@ -399,6 +400,19 @@ MUTANTS = {
         EP, "            member=outside_member(area,area_path)\n",
         "            snapshot,member=read_area(area,area_path)\n",
         (HOST + 'test_r5_01_an_area_outside_the_readable_set_is_not_read',)),
+    # ANSWER-k6505Ar5 Q3: an area outside the readable set whose member-of key cannot be read is exactly one-sided,
+    # never exported; the export mutant and a mutant that answers "linked" both fail the new exact test.
+    'R5-Q3a-outside-area-exported': (
+        EP, "            return _area_member_item(root,area_path,area,actor,operators)\n",
+        "            area_rows=cached_export_rows(root,area_path,runner(area_path,area),area)\n"
+        "        return next((item for item in reference_records.links(area_rows,operators).get('items') or []\n"
+        "                     if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)\n",
+        (PVN + 'test_native_an_area_outside_the_readable_set_whose_member_of_key_cannot_be_read_is_one_sided',)),
+    'R5-Q3b-failed-member-lookup-answers-linked': (
+        EP, "        link=program_view.link_state(name,area,own_item,member,memberships,users)\n",
+        "        link=(program_view.link_state(name,area,own_item,member,memberships,users)\n"
+        "              if snapshot is not None or member is not None else 'linked')\n",
+        (PVN + 'test_native_an_area_outside_the_readable_set_whose_member_of_key_cannot_be_read_is_one_sided',)),
     'R5-02-refusal-not-kept': (
         EP, "        if other in decided_areas:\n",
         "        if decided_areas.get(other) is not None:\n",

@@ -94,6 +94,16 @@ class EndpointCallCountTests(LinkCase):
 
 @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 @unittest.skipIf(fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
+class _KeyRead(list):
+    """The rows one real key read (``reference_records.read_key_rows``) returned, with its key and the projects its
+    native commands ran in (kittrial-5bb.650.5 r5, ANSWER-k6505Ar5 Q2)."""
+
+    def __init__(self, rows, key, projects):
+        super().__init__(rows)
+        self.key = key
+        self.projects = frozenset(projects)
+
+
 class NativeGlanceCostTests(unittest.TestCase):
     """C2 and C3 on the real endpoint and real bd. pp is the program; qq and rr are real areas, both linked; the
     service's readable set holds qq only. zz is entered but has no project; pq is only proposed and lf has left.
@@ -136,10 +146,17 @@ class NativeGlanceCostTests(unittest.TestCase):
                 item('program.area.lf', statement('Area', 'lf', state='left'), 'ops')]
 
     def fake_links(self, rows, operators):
+        if isinstance(rows, _KeyRead):
+            # kittrial-5bb.650.5 r5 (ANSWER-k6505Ar5 Q2): rr, outside the readable set, gives its member-of item
+            # through its key's own read (r5-01), read in rr alone; the key read answers for no other key or area.
+            if rows.key == pl.MEMBER_OF and rows.projects == frozenset({'rr'}):
+                return {'items': [item(pl.MEMBER_OF, statement('Program', 'pp'), 'ops')]}
+            return {'items': []}
         ids = {str(row.get('id', '')).split('-', 1)[0] for row in rows if isinstance(row, dict)}
         if 'pp' in ids:
             return {'items': list(self.PP_ITEMS)}
-        if ids & {'qq', 'rr'}:
+        if 'qq' in ids:
+            # qq is readable: its member-of item comes from its export. rr is never exported (r5-01).
             return {'items': [item(pl.MEMBER_OF, statement('Program', 'pp'), 'ops')]}
         return {'items': []}
 
@@ -157,10 +174,23 @@ class NativeGlanceCostTests(unittest.TestCase):
         def snapshot(*args, **kw):
             snapshots.append(args[1] if len(args) > 1 else kw.get('project'))
             return inner_snapshot(*args, **kw)
+        import native
+        import reference_records
+        inner_argv, inner_key_rows = native.argv, reference_records.read_key_rows
+        ran_in = []
+
+        def argv(root, path, actor, command, scoped=True):
+            ran_in.append(Path(str(path)).name)
+            return inner_argv(root, path, actor, command, scoped)
+
+        def key_rows(run, key, operation_id=None):
+            start = len(ran_in)
+            return _KeyRead(inner_key_rows(run, key, operation_id), key, ran_in[start:])
         args = (['--view', view] if view else []) + ['--readable', 'qq', '--lanes-as', 'qq|all|0|op']
         config = fixture.endpoint.AuthorityConfig(str(self.root / 'unread-authority.json'))
         request = {'action': 'program', 'project': 'pp', 'actor': 'http/read', 'args': args}
         with patch('reference_records.links', self.fake_links), patch('read_cache.cached_export_rows', counted), \
+                patch('reference_records.read_key_rows', key_rows), patch('native.argv', argv), \
                 patch('trace_read.Snapshot', snapshot):
             try:
                 answer = fixture.endpoint.execute(self.root, request, authority_config=config)
@@ -175,13 +205,11 @@ class NativeGlanceCostTests(unittest.TestCase):
         # The program, then each readable area whose program side is in and that exists (qq): the proposed, the left
         # and the missing area are never read, in either view. kittrial-5bb.650.5 r5 (rc-6505A-r4, r5-01): rr, outside
         # the readable set, is no longer exported for its link fact (r4 counted ['pp', 'qq', 'rr']); that fact is read
-        # from rr's program.member-of key alone, which this fixture's tracker does not hold, so rr's row is the
-        # one-sided hidden row.
+        # from rr's program.member-of key alone (ANSWER-k6505Ar5 Q2: the fixture gives it there).
         self.assertEqual(['pp', 'qq'], full_reads)
         self.assertEqual(Counter(full_reads), Counter(glance_reads))
         rows = {row['area']: row for row in view['areas']['items']}
-        self.assertEqual(program_view.area_row('rr', rows['rr']['state']), rows['rr'])
-        self.assertNotEqual('linked', rows['rr']['state'])
+        self.assertEqual(program_view.area_row('rr', 'linked'), rows['rr'])
         self.assertTrue(rows['qq']['visible'])
         self.assertNotIn('Hidden area canary task', json.dumps(view))
 
