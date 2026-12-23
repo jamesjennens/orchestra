@@ -261,16 +261,8 @@ class EndpointScopeConsistency(EndpointBackendMeOwedTests):
 
 
 class ReconciliationReadConditions(OwedFixtureMixin, TeamHarness):
-    def test_second_snapshot_only_for_inbox_binding_or_recorded_crossing(self):
-        self.wait('coordinator', waiting_on_actor=self.ids['olive'])
-        made = self.request('POST', '/v1/agents', {'name': 'R4ReadCarrier',
-                            'working_directory': '/tmp/r4-read', 'projects': [self.project],
-                            'scopes': ['nudges']}, token=self.olive)
-        self.assertEqual(201, made.status, made.data)
-        carrier = made.data['agent']['id']
-        base = '/v1/projects/%s/wake-requests/enrollment' % self.project
-        binding = {'recipient': self.ids['olive'], 'carrier': carrier, 'kind': 'inbox', 'unix_uid': 1234}
-        self.assertEqual(200, self.request('PUT', base, binding, token=self.olive).status)
+    def test_unbound_owed_reads_both_views_and_attention_reads_one(self):
+        self.wait('coordinator', waiting_on_actor=self.ids['carl'])
         original = self.backend.waiting_read
         calls = []
         def record(project, principal, args, actor, scope):
@@ -278,17 +270,13 @@ class ReconciliationReadConditions(OwedFixtureMixin, TeamHarness):
                 calls.append((actor, scope))
             return original(project, principal, args, actor, scope)
         with mock.patch.object(self.backend, 'waiting_read', side_effect=record):
-            answer = self.owed(self.olive)
-            self.assertEqual(200, answer.status, answer.data)
-            self.assertEqual(2, len(calls), calls)
+            attention = self.request('GET', '/v1/projects/%s/attention' % self.project,
+                                     token=self.olive)
+            self.assertEqual(200, attention.status, attention.data)
+            self.assertEqual([(self.ids['olive'], 'all')], calls)
             calls.clear()
             answer = self.owed(self.carl)
             self.assertEqual(200, answer.status, answer.data)
-            self.assertEqual(1, len(calls), calls)
-            off = dict(binding, kind='off')
-            off.pop('unix_uid')
-            self.assertEqual(200, self.request('PUT', base, off, token=self.olive).status)
-            calls.clear()
-            answer = self.owed(self.olive)
-            self.assertEqual(200, answer.status, answer.data)
-            self.assertEqual(2, len(calls), calls)
+            self.assertEqual([(self.ids['carl'], 'own'), (self.ids['carl'], 'all')], calls)
+            [row] = self.rows_for(answer)
+            self.assertEqual('no-live-carrier', row.get('undelivered'))
