@@ -131,7 +131,7 @@ class AnswerTests(Look):
                                (1, b'x\n', b'no server running on /tmp/x\n'), (2, b'', b'no server running on /tmp/x\n'),
                                (1, b'', b'sudo: warning\nno server running on /tmp/x\n'),
                                (1, b'', b'no server running on /tmp/x\nand more\n'),
-                               (124, b'', b''), (-15, b'', b''), (3, b'1 2 0 orc-lane1\n', b'')):
+                               (-15, b'', b''), (3, b'1 2 0 orc-lane1\n', b'')):
             with self.subTest(code=code, err=err):
                 found = self.read(code, out, err)
                 self.assertEqual(('route-failed', None), (found.reason, found.sessions))
@@ -142,6 +142,17 @@ class AnswerTests(Look):
         for reason in ('call-timeout', 'bad-output', 'route-failed'):
             found = self.read(reason=reason)
             self.assertEqual((reason, None), (found.reason, found.sessions))
+
+    def test_every_code_of_a_timeout_past_its_limit_is_call_timeout(self):
+        """MUST 3 of r2: 124 is what ``timeout`` documents for it, and no code of tmux, which ends with 0 or 1."""
+        for code in (137, -9, 124):
+            for out, err in ((b'', b''), (b'1 2 0 orc-lane1\n', b'')):
+                with self.subTest(code=code, out=out):
+                    found = self.read(code, out, err)
+                    self.assertEqual(('call-timeout', None), (found.reason, found.sessions))
+        for code in (3, 1, 2, 123, 125, 126, 127):             # 125 to 127: ``timeout`` could not run the command
+            with self.subTest(code=code):
+                self.assertEqual('route-failed', self.read(code).reason)
 
     def test_one_line_that_does_not_parse_spoils_the_answer(self):
         good = b'1 2 0 orc-lane1\n'
@@ -253,7 +264,8 @@ class CallTests(Look):
     def test_the_inner_timeout_is_told_apart(self):
         """The real ``timeout``: past its limit it ends by the signal, and a healthy command keeps its code."""
         killed = lane_io.call(['/usr/bin/timeout', '-s', 'KILL', '0.2', '/bin/sleep', '30'])
-        self.assertEqual('call-timeout', lane_check.read_answer(killed).reason)
+        self.assertEqual('call-timeout', lane_check.read_answer(killed).reason,
+                         'timeout -s KILL ended with code %r, reason %r' % (killed.code, killed.reason))
         self.assertEqual(3, lane_io.call(['/usr/bin/timeout', '-s', 'KILL', '8', '/bin/sh', '-c', 'exit 3']).code)
 
     def test_a_start_that_never_ends_is_ended_by_the_parents_deadline(self):
