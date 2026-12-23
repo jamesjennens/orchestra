@@ -67,7 +67,8 @@ and checks, restarts and types in that pane on that server only. What it checks,
   input off, a window with `synchronize-panes` on);
 - **the acknowledgement:** `delivered` only when that command printed that the typing branch ran, which says that tmux
   ran the `send-keys`, not that the harness read the line. A pane that turned blocked in between is
-  `failed not-at-prompt`, one on a replaced server `failed no-session`; nothing is typed in either.
+  `failed not-at-prompt`, one on a replaced server `failed no-session`; nothing is typed in either. A replacement
+  server that got the old pid within the same second (the start time is in whole seconds) is not told apart.
 
 The respawn of a `restart` runs only in the branch of the same server check. The coalescing five minutes count from
 the typing. It never sends the token anywhere a redirect points, and refuses to start when its config (which holds

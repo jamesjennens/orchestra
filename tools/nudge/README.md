@@ -36,8 +36,9 @@ requests (`GET /v1/me/nudges`), and for each request for a lane in its config it
      (nothing was started, nothing is waited for); or the harness was not at its prompt within the minute. A pane whose
      input is off, or whose window has `synchronize-panes` on, stays so through a restart, so it is restarted and then
      ends here.
-   - `failed no-session`: there was no pane, or it went away before the respawn, or the tmux server was replaced, and
-     nothing was started; or it went away after the respawn, for example because the command exited at once.
+   - `failed no-session`: there was no pane, or it went away or its tmux server was replaced before the respawn, and
+     nothing was started; or the pane went away, or its server was replaced, after the respawn: then the restart was
+     already carried out in it (for example, the command exited at once), and nothing is typed.
    - `failed not-at-prompt`: the harness reached its prompt, and left it or was blocked before the typing.
 3. A terminal that fails under it (tmux timeout, tmux gone) is answered `failed no-session`; the supervisor does
    not die holding the claim. A request id that is not `nudge-` and 24 hex digits is skipped and never used in a
@@ -79,10 +80,15 @@ A `%N` is unique only during one life of a tmux server: a server started again o
 from `%0` again. So every tmux command after the first checks the server together with its action, in the same
 command: `display-message` and `capture-pane` print the server's pid and start time with their answer, and the
 typing and the respawn run only in the branch of an `if-shell -F` that compares them. Another server counts as gone:
-nothing is typed or respawned and the answer is `failed no-session`.
+nothing more is typed or respawned and the answer is `failed no-session`; but a replacement noticed after the respawn
+comes after a restart that was already carried out in the pane. One replacement is not noticed: tmux gives the start
+time in whole seconds, so a new server that got the old server's pid and started within the same second as it looks
+like the old one. That needs the pid to be reused within one second; it is an accepted residual.
 
-`start_command` is a list of one or more strings, or is left out (then a `restart` is `failed start-failed`). Anything
-else is refused at start in the same way, by the lane's position.
+`start_command` is a list of one or more strings, or is left out (then a `restart` is `failed start-failed`). Each
+string must be strict UTF-8 text with no NUL (JSON's `\udcff`, a lone surrogate, is refused: tmux would get text that
+is not UTF-8). Anything else is refused at start in the same way, by the lane's position. The program (the first
+string) must not start with `-`, which tmux would read as an option: give it as a path (`./-x`).
 
 ## The config holds the credential
 

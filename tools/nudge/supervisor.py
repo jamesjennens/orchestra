@@ -43,6 +43,8 @@ IDENTITY_FORMAT = '#{session_name} #{pane_id} #{pid} #{start_time}'
 IDENTITY = re.compile(r'(.*) (%[0-9]+) ([0-9]+) ([0-9]+)\n?')
 SERVER_FORMAT = '#{pid} #{start_time}'
 COMMAND_RULE = 'start_command must be a list of one or more strings, or left out'
+#: respawn-pane would read a program that starts with "-" as one of its own options (C-R755-20).
+PROGRAM_RULE = 'the program of start_command must not start with "-"; give the program as a path, such as ./-x'
 
 
 def exact_target(target):
@@ -50,10 +52,12 @@ def exact_target(target):
 
 
 def usable_command(command):
-    """A non-empty list of strings, each of which can be an argument of a process (no NUL, no lone surrogate)."""
+    """A non-empty list of strings, each of which can be an argument of a process and a word of tmux's command
+    language: no NUL, and strict UTF-8. A lone surrogate is refused, also one that os.fsencode would turn back into
+    an undecodable byte: tmux would get text that is not UTF-8 (C-R755-21)."""
     try:
         return isinstance(command, list) and bool(command) and all(
-            isinstance(part, str) and b'\0' not in os.fsencode(part) for part in command)
+            isinstance(part, str) and b'\0' not in part.encode('utf-8') for part in command)
     except UnicodeEncodeError:
         return False
 
@@ -275,6 +279,8 @@ def load_config(path):
             raise Refused('lane %d needs a prompt pattern that is not empty' % number)
         if 'start_command' in setting and not usable_command(setting['start_command']):
             raise Refused('lane %d: %s' % (number, COMMAND_RULE))
+        if 'start_command' in setting and setting['start_command'][0].startswith('-'):
+            raise Refused('lane %d: %s' % (number, PROGRAM_RULE))
         re.compile(setting['prompt'])
     return config
 
