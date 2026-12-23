@@ -2253,19 +2253,14 @@ ACK = 'FENCED at epoch %s; service stopped (confirmed)'
 
 
 def serving(root):
-    """True when a process holds ``root``/office-service.lock, the kit's runtime lock (a supervisor serves it)."""
-    import fcntl
+    """True when a process holds ``root``/office-service.lock, the kit's runtime lock (a supervisor serves it).
+    Asked through flock(1), as orc.sh asks it, so this test process needs no fcntl (the W-01 no-fcntl proof)."""
     lock = Path(root) / 'office-service.lock'
     if not lock.is_file():
         return False
-    fd = os.open(str(lock), os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return True
-    finally:
-        os.close(fd)
-    return False
+    done = subprocess.run(['flock', '-n', '-E', '75', str(lock), 'true'], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL)
+    return done.returncode == 75
 
 
 def alive(pid):
