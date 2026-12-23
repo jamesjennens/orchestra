@@ -1729,6 +1729,8 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             # principal (r3-01: the ordinary read of the area would be refused) and one whose registry cannot be read
             # (r4-04): the row of an area this caller cannot read, in both views, with its link fact only.
             areas.append(program_view.area_row(area,link))
+            # r7 (r7-01): nothing of an area outlives its row; no export is held here (the earlier areas' are released).
+            snapshot=registry=owners=area_rows=area_governance=member=None
             continue
         registry,owners,area_rows,area_governance=snapshot
         # Section 5: the lanes are read with the scope the caller's own Lanes page for this area has (the service
@@ -1742,6 +1744,8 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             # r6 (r6-03): a snapshot the scope rule refuses is the area's decision, refused, for the whole request.
             decided_areas[area]=None
             areas.append(program_view.area_row(area,link))
+            # r7 (r7-01): the refused area's snapshot and every alias of it are released with its row.
+            snapshot=registry=owners=area_rows=area_governance=member=None
             continue
         import lanes
         if view=='glance':
@@ -1750,6 +1754,11 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
             # only as they are (Q13); nothing of the area is kept once its row is built, and no trace snapshot.
             areas.append(_glance_area(root,area,area_path,area_rows,link,scope,lanes_actor,registry,owners,options,
                                       operators,when,authority_config,state,name,path,decided))
+            # r7 (rc-6505A-r6, r7-01): the area's export is released as soon as its block is built: the snapshot and
+            # every alias of it (its registry, owners, rows, governance and the member item read from its rows), so
+            # the next area's export is never read while this one is alive, and the last one is not alive while the
+            # answer is built (PLAN-6505 sections 4.2 and 7.3).
+            snapshot=registry=owners=area_rows=area_governance=member=None
             continue
         # Counts and rows come from the one read.
         page=lanes.read(area_rows,lanes_actor,registry,
