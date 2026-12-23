@@ -30,6 +30,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -X utf8 tests/run_ci.py
+      # The per-test result file (kittrial-2lqz), kept for a failed run too: an approval names it.
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: test-results-${{ matrix.os }}-${{ matrix.python }}
+          path: dist/test-results.json
+          if-no-files-found: error
   clock-shift:
     runs-on: ubuntu-latest
     timeout-minutes: 15

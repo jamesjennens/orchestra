@@ -67,6 +67,7 @@ MODULES = ('actor_names.py',
            'host_reads.py', 'host_notes.py', 'http_auth.py', 'http_authority.py', 'interface_lock.py', 'interface_records.py',
            'interface_compatibility.py', 'interface_schema_source.py', 'interface_verification.py',
            'tools/interfaces_manifest.py',  # kittrial-5bb.618 slice 1: library-only; imported by tools/office_release.py
+           'tools/junit_results.py',  # kittrial-2lqz S1: library-only (no __main__ block); imported by tests/run_ci.py
            'tools/interfaces_build.py',  # kittrial-5bb.618 slice 2: library-only; imported by office_release's build()
            'invites.py',  # kittrial-5bb.578: library-only; imported by http_service
            'lookup.py', 'lookup_sources.py',
