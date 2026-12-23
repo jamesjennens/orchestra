@@ -6,7 +6,7 @@
   "build_id": "unreleased-source",
   "files": {
     "VERSION": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
-    "client.py": "dbe77882db27ab2ce19ee78eb79adbe828e23316512fbcf9fcc5244de93eb7c8",
+    "client.py": "f3fe1ade96bf9c70812fbad90389b483cfd57571ed53bc6926f4d8c568dd04e0",
     "version.py": "39ffd5cf6d7b61b9f5eafb4a5fdbfbe0f688f253e20810f6a37ac41e91b84d65"
   }
 }

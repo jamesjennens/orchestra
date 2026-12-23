@@ -489,13 +489,25 @@ def read_block(issue, operators, journal, *, independent_approval=False, owners=
             else False}
 
 
+def brief_carries(block):
+    """Whether the brief (and so the HTTP brief) carries ``block`` (r2 addendum 1, MUST 13c).
+
+    Only a block that approves a head: an explicit null ``refusal`` and a string
+    ``approved_head``. A refusing block stays out of the brief, whose size is bounded; its
+    absence means "cannot approve" to every consumer, and ``review TASK`` carries it whole.
+    """
+    return (isinstance(block, dict) and 'refusal' in block and block['refusal'] is None
+            and isinstance(block.get('approved_head'), str))
+
+
 def block_approves(block, head):
     """Whether a ``merge_gate`` block from a server approves ``head`` (fail closed).
 
-    A missing or null block, a non-object, a refusal that is not null, or an
+    A missing or null block, a non-object, a block WITHOUT a ``refusal`` member (r2,
+    C-R750S2-02: an omitted refusal is not a clearance), a refusal that is not null, or an
     ``approved_head`` that does not match: none of these approve.
     """
-    if not isinstance(block, dict) or block.get('refusal') is not None:
+    if not isinstance(block, dict) or 'refusal' not in block or block['refusal'] is not None:
         return False
     approved = block.get('approved_head')
     return isinstance(approved, str) and isinstance(head, str) and approved == head.lower()

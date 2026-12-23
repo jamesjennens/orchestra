@@ -697,6 +697,34 @@ def approval_basis_listed(help_payload):
     return isinstance(approve, list) and 'approval_basis' in approve
 
 
+#: kittrial-5bb.750 r2 (C-R750S2-01): a stored merge-slot acquire answer is replayed only after
+#: the merge gate allows it again. These are the two refusals when it cannot be judged.
+MERGE_REPLAY_NO_GUARD = ('The merge gate cannot be judged on this server, so a stored merge-slot acquire '
+                         'answer is not replayed. Nothing was done.')
+MERGE_REPLAY_UNDECIDED = ('The merge gate gave no affirmative decision for %s, so the stored merge-slot acquire '
+                          'answer is not replayed. Nothing was done; retry.')
+
+
+def merge_acquire_decision_allows(decision, head):
+    """Whether a decoded ``gate-check`` reply ALLOWS the acquire of ``head`` (fail closed).
+
+    The reply must be an object with ``allowed`` exactly ``True`` and both ``head`` and
+    ``approved_head`` members. For a headless request both are ``None``; for a headed one
+    both are the requested head, lowercased, as the gate pins it. Anything else is no
+    decision.
+    """
+    if not isinstance(decision, dict) or decision.get('allowed') is not True:
+        return False
+    if 'head' not in decision or 'approved_head' not in decision:
+        return False
+    if head is None:
+        return decision['head'] is None and decision['approved_head'] is None
+    if not isinstance(head, str):
+        return False
+    wanted = head.lower()
+    return decision['head'] == wanted and decision['approved_head'] == wanted
+
+
 class InProcessBackend:
     """Disposable canonical operations used for local validation.
 
@@ -5010,10 +5038,18 @@ class EndpointBackend:
         body = {'operation': 'gate-check', 'task': task_id}
         if head is not None:
             body['head'] = head
-        self._run('web-merge-slot', project_id, self._actor(principal), [json.dumps(body)],
-                  authority=authority_request(principal, project_id, CAP_COORDINATE,
-                                              now=self.service._expiry_now()),
-                  require_authority=True)
+        decision = self._run('web-merge-slot', project_id, self._actor(principal), [json.dumps(body)],
+                             authority=authority_request(principal, project_id, CAP_COORDINATE,
+                                                         now=self.service._expiry_now()),
+                             require_authority=True)
+        # r2 (C-R750S2-01): the decoded reply is the decision. Only a well-formed ALLOW for
+        # exactly this request's head (None for a headless one) releases the stored answer;
+        # anything else, a non-object, a missing or non-true ``allowed``, another head, fails
+        # closed. The endpoint answers {'allowed': True, 'head', 'approved_head'} (endpoint.py).
+        if not merge_acquire_decision_allows(decision, head):
+            failure = HttpError(503, 'unavailable', MERGE_REPLAY_UNDECIDED % task_id)
+            failure.nothing_done = True
+            raise failure
 
     @staticmethod
     def merge_acquire_binding(payload):
@@ -13593,10 +13629,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         # before/after holder metadata, without releasing a later holder.
         def replay_check():
             # kittrial-5bb.750 (D01): an HTTP receipt replay of an acquire is judged by the merge
-            # gate again (its original task and head), never by a slot read.
-            if operation == 'acquire' and hasattr(self.backend, 'merge_acquire_replay_guard'):
-                self.backend.merge_acquire_replay_guard(ctx.principal, ctx.params['pid'],
-                    ctx.payload['task_id'], ctx.payload.get('head'))
+            # gate again (its original task and head), never by a slot read. r2 (C-R750S2-01):
+            # a backend that cannot judge it (no guard) refuses; the stored success is never
+            # returned without a current affirmative decision.
+            if operation == 'acquire':
+                guard = getattr(self.backend, 'merge_acquire_replay_guard', None)
+                if not callable(guard):
+                    raise not_implemented(MERGE_REPLAY_NO_GUARD)
+                guard(ctx.principal, ctx.params['pid'], ctx.payload['task_id'], ctx.payload.get('head'))
         return self._mutate(ctx, 'merge-slot.' + operation, ctx.params['pid'], write,
                             capability=capability, serialize=False, canonical=True,
                             audit_success=False, replay_check=replay_check)

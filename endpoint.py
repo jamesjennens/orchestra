@@ -393,6 +393,16 @@ def _may_assign_work(root, path, actor, authority_config=None, request=None):
         return False
 
 
+def _merge_acquire_fields_complete(payload):
+    """Whether a merge-acquire payload has exactly its field set (operation, task, target, optional head)."""
+    from coordination import validate_merge_acquire_fields
+    try:
+        validate_merge_acquire_fields(payload)
+    except ValueError:
+        return False
+    return True
+
+
 def _guard_claiming_on_assignment(root, path, actor, authority_config, request, args):
     """Refuse ``--assignee``/``-a`` on create/update under ``assigned`` (review B1).
 
@@ -4382,7 +4392,13 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # kittrial-5bb.750: a host merge-acquire loads its rules and operators UNDER the
         # project lock, immediately before its decision (`merge_gate.locked_inputs`), so a
         # rule tightened while it queued is judged and the warning is given once.
-        merge_acquire=action=='coordinate' and isinstance(payload,dict) and payload.get('operation')=='merge-acquire'
+        # r2 addendum 1 (MUST 13a): only a payload with merge-acquire's complete field set takes this
+        # path (validated before guarded_write, decided in the identity check). Any other
+        # merge-acquire payload keeps base's path: one dispatch to coordination.apply_native, which
+        # refuses its field set with base's own ValueError before any decision or slot read
+        # (coordination.py, MERGE_FIELDS_SENTENCE), exactly as base answered it.
+        merge_acquire=(action=='coordinate' and isinstance(payload,dict) and payload.get('operation')=='merge-acquire'
+                       and _merge_acquire_fields_complete(payload))
         rules=None if merge_acquire else configured_coordinator_rules(root,warnings=switch_warnings)
         run_warnings.extend(switch_warnings)
         # The registry is read only when a rule that needs it is on, and for the
@@ -4480,13 +4496,19 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         try:
             with (path/'.coordination.lock').open('a') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX)
-                if merge_acquire:
-                    from coordination import validate_merge_acquire
-                    validate_merge_acquire(payload)
+                if not merge_acquire:
+                    # Base's route for every other host write, unchanged (r2 addendum 1, MUST 13b).
+                    return guarded_write(root,request,journal_path(path),lifecycle_effect,
+                                   authority_config=authority_config,
+                                   require_authority=require_authority,runner=runner)
+                from coordination import validate_merge_acquire
+                validate_merge_acquire(payload)
+                # The host merge-acquire: the same guarded write, with the decision as its identity
+                # check, and the gate's refusals marked on the answer (Q13).
                 answer=guarded_write(root,request,journal_path(path),lifecycle_effect,
                                      authority_config=authority_config,
                                      require_authority=require_authority,runner=runner,
-                                     **({'identity_check':acquire_identity} if merge_acquire else {}))
+                                     identity_check=acquire_identity)
                 if acquire_refusals and isinstance(answer,dict) and answer.get('returncode')==2:
                     refusal=acquire_refusals[-1]
                     if not merge_gate.is_marked(refusal):

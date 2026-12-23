@@ -2613,27 +2613,65 @@ def _local_config(path):
     return json.loads(Path(path).read_text())
 
 
+#: The refusal codes a merge_gate block may carry (merge_gate.MARKED_CODES and the read block's
+#: ``not-independent``). r2 (C-R750S2-07): any other code is not echoed.
+PREMERGE_REFUSAL_CODES = ('held', 'chain-unreadable', 'task-row', 'task-closed', 'head-required', 'not-approved',
+                          'not-independent')
+#: The longest refusal sentence premerge shows, and the longest line of a failed read's stderr.
+PREMERGE_SENTENCE_MAX = 600
+PREMERGE_STDERR_MAX = 200
+PREMERGE_HEAD = re.compile(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})')
+PREMERGE_UNKNOWN_REFUSAL = 'the server refused with an answer premerge does not recognise, so premerge cannot approve'
+PREMERGE_READ_FAILED = 'the review read failed, so premerge cannot approve'
+
+
+def _one_line(text, limit):
+    """The first line of ``text``, cut to ``limit`` characters and escaped for a terminal."""
+    first = text.split('\n', 1)[0].split('\r', 1)[0]
+    if len(first) > limit:
+        first = first[:limit] + '...'
+    return server_text(first)
+
+
+def premerge_refusal(block):
+    """``(code, sentence)`` of a block's refusal, only as documented (r2, C-R750S2-07).
+
+    ``code`` is one of :data:`PREMERGE_REFUSAL_CODES`, or ``None`` when the refusal is not a
+    recognised object; ``sentence`` is the server's sentence for a recognised code when it is
+    a string (one line, cut, escaped), else ``None``. Nothing else of the refusal is used.
+    """
+    refusal = block.get('refusal') if isinstance(block, dict) else None
+    if not isinstance(refusal, dict):
+        return None, None
+    code = refusal.get('code')
+    if not isinstance(code, str) or code not in PREMERGE_REFUSAL_CODES:
+        return None, None
+    sentence = refusal.get('sentence')
+    return code, (_one_line(sentence, PREMERGE_SENTENCE_MAX) if isinstance(sentence, str) else None)
+
+
 def premerge_decision(block, head):
     """``(exit_code, message)`` for one ``merge_gate`` block and a validated head (kittrial-5bb.750).
 
-    Fail closed: a block that is absent, null or not an object, a refusal that is not null,
-    or an ``approved_head`` that is not exactly ``head.lower()`` never approves (exit 3).
-    The same rule holds for any HTTP consumer of the brief's ``review.merge_gate``.
+    Fail closed: a block that is absent, null or not an object, a block WITHOUT a ``refusal``
+    member (r2, C-R750S2-02: only an explicit null clears), a refusal that is not null, or an
+    ``approved_head`` that is not exactly ``head.lower()`` never approves (exit 3). The same
+    rule holds for any HTTP consumer of the brief's ``review.merge_gate``. The message holds
+    only documented fields (r2, C-R750S2-07): a known code and its sentence, and an
+    ``approved_head`` only when it is 40 or 64 hex digits.
     """
-    if not isinstance(block, dict):
+    if not isinstance(block, dict) or 'refusal' not in block:
         return 3, PREMERGE_NO_BLOCK
-    refusal = block.get('refusal')
-    if refusal is not None:
-        if isinstance(refusal, dict):
-            sentence = refusal.get('sentence')
-            code = refusal.get('code')
-            return 3, '%s (%s)' % (sentence if isinstance(sentence, str) else 'refused',
-                                   code if isinstance(code, str) else 'unknown')
-        return 3, PREMERGE_NO_BLOCK
+    if block['refusal'] is not None:
+        code, sentence = premerge_refusal(block)
+        if code is None:
+            return 3, PREMERGE_UNKNOWN_REFUSAL
+        return 3, '%s (%s)' % (sentence if sentence is not None else 'refused', code)
     approved = block.get('approved_head')
-    if not isinstance(approved, str) or approved != head.lower():
+    approved = approved.lower() if isinstance(approved, str) and PREMERGE_HEAD.fullmatch(approved) else None
+    if approved is None or approved != head.lower():
         return 3, ('head %s is not the approved head of this task (approved: %s), so premerge cannot approve'
-                   % (head.lower(), approved if isinstance(approved, str) else 'none'))
+                   % (head.lower(), approved if approved is not None else 'none'))
     return 0, 'head %s is the approved head of this task' % head.lower()
 
 
@@ -2642,6 +2680,8 @@ def premerge(args, cli):
 
     It reads ``review TASK`` through the endpoint and uses only its ``merge_gate`` block.
     Every refusal exits 3 before any git runs; the tests/ comparison is a later step.
+    r2: a success envelope without a string stdout is the documented refusal (RC item 12),
+    and a failed read shows only the first line of its stderr, cut and escaped (C-R750S2-07).
     """
     parser = argparse.ArgumentParser(prog='premerge', allow_abbrev=False)
     parser.add_argument('task')
@@ -2652,23 +2692,34 @@ def premerge(args, cli):
         parser.error('Invalid head: give the full commit id being merged (40 or 64 hex digits, nothing else)')
     if not cli.config or not cli.project:
         parser.error('--config and --project are required')
+    document = None
     try:
         config = _local_config(cli.config)
         read = request(config, cli.project, cli.actor, [options.task], 'review')
-        if not isinstance(read, dict) or type(read.get('returncode')) is not int:
-            raise ValueError('Invalid review read response')
-        if read['returncode']:
-            raise ValueError(read.get('stderr') or 'Review read failed')
-        document = guarded_json_loads(read['stdout'])
     except (ValueError, RuntimeError, OSError) as exc:
-        print(server_text(str(exc)), file=sys.stderr)
+        print(_one_line(str(exc), PREMERGE_STDERR_MAX), file=sys.stderr)
         return 3
+    if not isinstance(read, dict) or type(read.get('returncode')) is not int:
+        print(PREMERGE_READ_FAILED, file=sys.stderr)
+        return 3
+    if read['returncode']:
+        said = read.get('stderr')
+        shown = _one_line(said, PREMERGE_STDERR_MAX) if isinstance(said, str) and said.strip() else ''
+        print(PREMERGE_READ_FAILED + (': ' + shown if shown else ''), file=sys.stderr)
+        return 3
+    stdout = read.get('stdout')
+    if isinstance(stdout, str):
+        try:
+            document = guarded_json_loads(stdout)
+        except (ValueError, RecursionError):
+            document = None
     block = document.get('merge_gate') if isinstance(document, dict) else None
     code, message = premerge_decision(block, options.head)
     if options.json:
         answer = {'task': options.task, 'head': options.head.lower(), 'approved': code == 0, 'message': message}
-        if isinstance(block, dict) and isinstance(block.get('refusal'), dict):
-            answer['refusal'] = block['refusal']
+        refusal_code, sentence = premerge_refusal(block)
+        if refusal_code is not None:
+            answer['refusal'] = dict({'code': refusal_code}, **({'sentence': sentence} if sentence is not None else {}))
         output = json.dumps(answer, sort_keys=True) + '\n'
     else:
         output = server_text(message) + '\n'

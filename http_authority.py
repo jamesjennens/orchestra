@@ -2285,21 +2285,53 @@ def _shm_header(path):
         return handle.read(136)
 
 
-def _sha256_file(path):
+#: kittrial-5bb.750 r2 (C-R750S2-04): the most bytes the read-only probe reads from ONE journal
+#: file (the legacy document, the store or its -wal), under the project lock. The journal's own
+#: byte budget is MAX_JOURNAL_BYTES (8 MiB of retained payload, reported, not enforced), and an
+#: envelope above MAX_ENVELOPE_BYTES is kept by digest only; 64 MiB is eight times that budget,
+#: so a journal its writer kept within budget is never refused, while a file that is not one
+#: cannot hold the locks for long or exhaust memory. Over it the probe answers UNKNOWN before the
+#: gate: ``unreadable-legacy`` for the legacy document, ``unreadable-store`` for the store family.
+PROBE_READ_LIMIT = 64 * 1024 * 1024
+
+
+def _bounded_chunks(path, reason):
+    """Yield one journal file's bytes in 1 MiB chunks, never more than :data:`PROBE_READ_LIMIT`.
+
+    The ceiling is checked on the OPENED file (``fstat``) before any read, and again on the
+    bytes actually read, so a file that grows after it was opened is cut at limit + 1 bytes.
+    Over it: ``OperationJournalUnknown(reason)``.
+    """
     from regular_file import open_regular
+    limit = PROBE_READ_LIMIT
+
+    def check(opened):
+        if opened.st_size > limit:
+            raise OperationJournalUnknown(reason)
+    total = 0
+    with open_regular(path, validate=check) as handle:
+        while True:
+            chunk = handle.read(min(1 << 20, limit + 1 - total))
+            if not chunk:
+                return
+            total += len(chunk)
+            if total > limit:
+                raise OperationJournalUnknown(reason)
+            yield chunk
+
+
+def _sha256_file(path):
     digest = hashlib.sha256()
-    with open_regular(path) as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b''):
-            digest.update(chunk)
+    for chunk in _bounded_chunks(path, 'unreadable-store'):
+        digest.update(chunk)
     return digest.hexdigest()
 
 
 def _copy_hashed(source, target):
-    """Copy one source journal file into the private directory, hashing what was copied."""
-    from regular_file import open_regular
+    """Copy one source journal file into the private directory, hashing what was copied (capped, r2)."""
     digest = hashlib.sha256()
-    with open_regular(source) as reader, open(target, 'xb') as writer:
-        for chunk in iter(lambda: reader.read(1 << 20), b''):
+    with open(target, 'xb') as writer:
+        for chunk in _bounded_chunks(source, 'unreadable-store'):
             digest.update(chunk)
             writer.write(chunk)
     return digest.hexdigest()
@@ -2315,7 +2347,9 @@ def _peek_legacy(path):
     """
     from regular_file import read_regular_text
     try:
-        text = read_regular_text(path)
+        # r2 (C-R750S2-04): the ceiling on the opened file and on the bytes read; over it the
+        # bound's ValueError is ``unreadable-legacy`` below, before anything is parsed.
+        text = read_regular_text(path, limit=PROBE_READ_LIMIT)
         data = _legacy_json(text)
     except FileNotFoundError:
         raise OperationJournalUnknown('changed-during-read') from None
@@ -3279,8 +3313,16 @@ class OperationJournal:
         except (OSError, ValueError, RecursionError, sqlite3.Error):
             raise OperationJournalUnknown('unreadable-store') from None
         if not marker and document is not None and document[1] is not None:
-            record = (document[1]['tombstones'].get(operation_id)
-                      or document[1]['entries'].get(operation_id))
+            # r2 (C-R750S2-03): chosen by KEY PRESENCE, never truthiness: the importer applies a
+            # tombstone after the entry, so a present tombstone wins even when it is empty, and
+            # the record chosen is then validated (an empty one has no principal: malformed-record).
+            tombstones, entries = document[1]['tombstones'], document[1]['entries']
+            if operation_id in tombstones:
+                record = tombstones[operation_id]
+            elif operation_id in entries:
+                record = entries[operation_id]
+            else:
+                record = None
             if record is not None:
                 row = {'principal': record.get('principal'), 'request_hash': record.get('request_hash')}
         if row is not None and not isinstance(row['principal'], str):
