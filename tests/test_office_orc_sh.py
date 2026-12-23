@@ -2895,5 +2895,51 @@ class AdmissionRecordR3(TwoMachines):
         self.assertEqual(result.returncode, 0, text(result))
         self.assertEqual(sorted(n for n in os.listdir(str(self.p.base)) if n.startswith('gate.admit')), [])
 
+
+# CI addendum W-03: the module is imported on Windows, where os.getuid and the rest do not exist. The import must not
+# call anything POSIX-only; the whole module then skips with W-01's reason (setUpModule).
+WINDOWS_IMPORT = r"""
+import os, sys
+# The standard library is imported as it would be on any host; then the POSIX-only names go away, as on Windows.
+import json, re, shutil, subprocess, tarfile, tempfile, unittest, pathlib, signal, time, io
+for name in ('getuid', 'geteuid', 'getgid', 'getegid', 'getgroups', 'getpgid', 'killpg', 'setsid', 'mkfifo', 'fork',
+             'getpwuid'):
+    if hasattr(os, name):
+        delattr(os, name)
+WINDOWS_O = {'O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_APPEND', 'O_CREAT', 'O_EXCL', 'O_TRUNC', 'O_BINARY', 'O_NOINHERIT',
+             'O_SHORT_LIVED', 'O_TEMPORARY', 'O_RANDOM', 'O_SEQUENTIAL', 'O_TEXT'}
+for name in [n for n in dir(os) if n.startswith('O_') and n not in WINDOWS_O]:
+    delattr(os, name)
+sys.modules['fcntl'] = None
+os.name = 'nt'
+# pathlib picks its class from os.name when Path() is called; on real Windows that is WindowsPath and works. Here the
+# host's own class stands in for it, so only this module's import-time code is put to the test.
+pathlib.WindowsPath = pathlib.PosixPath
+sys.path.insert(0, sys.argv[1])
+stream = io.StringIO()
+try:
+    suite = unittest.defaultTestLoader.loadTestsFromName('tests.test_office_orc_sh')
+except Exception as error:
+    print('IMPORT FAILED: %s: %s' % (type(error).__name__, error))
+    sys.exit(3)
+result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
+print('ran=%d skipped=%r errors=%d failures=%d' % (result.testsRun, [r for _, r in result.skipped],
+                                                   len(result.errors), len(result.failures)))
+"""
+
+
+class WindowsImportW03(unittest.TestCase):
+    """W-03 (CI 51290282632): importing the module on a host without os.getuid, fcntl or POSIX O_* flags works, and
+    the module then skips as a whole with W-01's reason."""
+
+    def test_the_module_imports_and_skips_without_posix(self):
+        done = subprocess.run([sys.executable, '-I', '-c', WINDOWS_IMPORT, str(KIT)], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=300)
+        out = done.stdout.decode(errors='replace')
+        self.assertNotIn('IMPORT FAILED', out)
+        self.assertEqual(done.returncode, 0, out)
+        self.assertIn("ran=0 skipped=['orc.sh needs a POSIX shell (sh) and POSIX tools; this host has none'] "
+                      "errors=0 failures=0", out)
+
 if __name__ == '__main__':
     unittest.main()
