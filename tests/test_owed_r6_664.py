@@ -145,6 +145,27 @@ class R6NullZeroCountDriftTests(_SiblingOwedR6Harness):
         return first, tasks, first_pages, observed.get('wread')
 
     def test_R6_R5_1_null_zero_count_drift_marks_truncated_with_control(self):
+        # This case deliberately has a live inbox binding, so a display scan
+        # and a separate canonical reconciliation scan are both required.
+        made = self.request('POST', '/v1/agents', {'name': 'R6WakeCarrier',
+                            'working_directory': '/tmp/r6-wake', 'projects': [self.project],
+                            'scopes': ['nudges']}, token=self.vera)
+        self.assertEqual(201, made.status, made.data)
+        carrier = made.data['agent']['id']
+        enrolled = self.request('PUT', '/v1/projects/%s/wake-requests/enrollment' % self.project,
+                                {'recipient': self.ids['vera'], 'carrier': carrier,
+                                 'kind': 'inbox', 'unix_uid': 1234}, token=self.vera)
+        self.assertEqual(200, enrolled.status, enrolled.data)
+
+        def assert_snapshot_pages(pages, first_page):
+            first_args = ['--on-me', '--limit', '100', '--offset', '0', '--stale-offset', '0']
+            second_args = ['--on-me', '--limit', '100', '--offset',
+                           str(first_page.get('next_offset') or 0), '--stale-offset',
+                           str(first_page.get('stale_next_offset') or 0)]
+            expected = [first_args, second_args]
+            self.assertEqual(expected, pages[:2], pages)
+            self.assertEqual(expected, pages[2:], pages)
+
         # Stable 101-record batches (100 on page 1 + 1 on page 2) in the OTHER group so length
         # checks never trigger truncation; only raw count drift decides truncated/complete.
         stale_p1 = _wait_batch('alpha-s', 100, self.ids['carl'], start_idx=0, base=NOW - 400 * H)
@@ -177,7 +198,7 @@ class R6NullZeroCountDriftTests(_SiblingOwedR6Harness):
         for label, p1, p2 in drift_cases:
             with self.subTest(case=label):
                 first, tasks, pages, wread = self._run_two_page_http(p1, p2)
-                self.assertEqual(2, len(pages), pages)
+                assert_snapshot_pages(pages, p1)
                 self.assertIn('beta-ok', tasks)
                 self.assertEqual([], first['unavailable'], first)
                 self.assertTrue(first['truncated'], first)
@@ -209,12 +230,48 @@ class R6NullZeroCountDriftTests(_SiblingOwedR6Harness):
         for label, p1, p2 in control_cases:
             with self.subTest(case=label):
                 first, tasks, pages, wread = self._run_two_page_http(p1, p2)
-                self.assertEqual(2, len(pages), pages)
+                assert_snapshot_pages(pages, p1)
                 self.assertIn('beta-ok', tasks)
                 self.assertEqual([], first['unavailable'], first)
                 self.assertFalse(first['truncated'], first)
                 self.assertTrue(first['complete'], first)
                 self.assertFalse(bool(wread.get('count_drift')), wread)
+
+        # The display is stable, but the second snapshot's raw counts drift.
+        # It must not change the display or retire/re-raise an existing crossing.
+        import copy
+        import overdue_inbox
+        stable1, stable2 = control_cases[0][1:]
+        drift1, drift2 = drift_cases[0][1:]
+        calls = []
+        drift_reconciliation = [False]
+        def scoped_wait(project_id, principal, args, actor, scope):
+            if project_id != self.project:
+                return self.real_wait(project_id, principal, args, actor, scope)
+            calls.append((scope, list(args)))
+            first_page = _is_first_wait_page(list(args))
+            if scope == 'all' and drift_reconciliation[0]:
+                return drift1 if first_page else drift2
+            return stable1 if first_page else stable2
+        with mock.patch.object(self.backend, 'waiting_read', side_effect=scoped_wait):
+            control = self.request('GET', '/v1/me/owed', token=self.vera)
+            self.assertEqual(200, control.status, control.data)
+            item = {'task': self.project + '-existing', 'source': 'episode',
+                    'since': iso(NOW - 2 * H), 'age_seconds': 7200}
+            crossings = self.service.state.setdefault('wake_owed_crossings', {})
+            overdue_inbox.crossings(crossings, self.project, self.ids['vera'], [item], 45,
+                                     complete=True, now=self.clock[0])
+            prior = copy.deepcopy(crossings)
+            calls.clear()
+            drift_reconciliation[0] = True
+            answer = self.request('GET', '/v1/me/owed', token=self.vera)
+        self.assertEqual(200, answer.status, answer.data)
+        for field in ('items', 'unavailable', 'truncated', 'complete'):
+            self.assertEqual(control.data[field], answer.data[field], field)
+        self.assertTrue(answer.data.get('wake_error'), answer.data)
+        self.assertEqual(prior, self.service.state['wake_owed_crossings'])
+        self.assertEqual(['own', 'own', 'all', 'all'], [scope for scope, _ in calls])
+        assert_snapshot_pages([args for _, args in calls], stable1)
 
 
 class R6FirstFailureKeptTests(_SiblingOwedR6Harness):

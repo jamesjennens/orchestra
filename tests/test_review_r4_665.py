@@ -258,3 +258,37 @@ class EndpointScopeConsistency(EndpointBackendMeOwedTests):
         ledger = [row for row in self.service.state['wake_requests'].values()
                   if row.get('reason') == 'owed-threshold' and row.get('recipient') == self.ids['carl']]
         self.assertEqual(1, len(ledger))
+
+
+class ReconciliationReadConditions(OwedFixtureMixin, TeamHarness):
+    def test_second_snapshot_only_for_inbox_binding_or_recorded_crossing(self):
+        self.wait('coordinator', waiting_on_actor=self.ids['olive'])
+        made = self.request('POST', '/v1/agents', {'name': 'R4ReadCarrier',
+                            'working_directory': '/tmp/r4-read', 'projects': [self.project],
+                            'scopes': ['nudges']}, token=self.olive)
+        self.assertEqual(201, made.status, made.data)
+        carrier = made.data['agent']['id']
+        base = '/v1/projects/%s/wake-requests/enrollment' % self.project
+        binding = {'recipient': self.ids['olive'], 'carrier': carrier, 'kind': 'inbox', 'unix_uid': 1234}
+        self.assertEqual(200, self.request('PUT', base, binding, token=self.olive).status)
+        original = self.backend.waiting_read
+        calls = []
+        def record(project, principal, args, actor, scope):
+            if project == self.project:
+                calls.append((actor, scope))
+            return original(project, principal, args, actor, scope)
+        with mock.patch.object(self.backend, 'waiting_read', side_effect=record):
+            answer = self.owed(self.olive)
+            self.assertEqual(200, answer.status, answer.data)
+            self.assertEqual(2, len(calls), calls)
+            calls.clear()
+            answer = self.owed(self.carl)
+            self.assertEqual(200, answer.status, answer.data)
+            self.assertEqual(1, len(calls), calls)
+            off = dict(binding, kind='off')
+            off.pop('unix_uid')
+            self.assertEqual(200, self.request('PUT', base, off, token=self.olive).status)
+            calls.clear()
+            answer = self.owed(self.olive)
+            self.assertEqual(200, answer.status, answer.data)
+            self.assertEqual(2, len(calls), calls)
