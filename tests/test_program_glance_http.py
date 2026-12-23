@@ -1042,6 +1042,26 @@ import subprocess  # noqa: E402
 UNREADABLE = 'unreadable'
 
 
+class CountedOwners(dict):
+    """An owner map (actor -> principal) that records every key looked up in it (r6-02)."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.lookups = []
+
+    def get(self, key, default=None):
+        self.lookups.append(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self.lookups.append(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self.lookups.append(key)
+        return super().__contains__(key)
+
+
 class RegistrySource:
     """Each project's session registry as the endpoint reads it (``sessions.read_registry``, under every owner map),
     with the reads counted per project. ``registries``: {project: owner map} for a registry that holds still, a LIST of
@@ -1470,6 +1490,41 @@ class HostScopeTests(GlanceCase):
             self.assert_nothing_of_north(answer, view, 'empty principal')
             self.assertNotIn('South canary title', json.dumps(answer), (view, 'empty principal reads south'))
 
+    def test_r6_02_a_malformed_principal_reads_no_registry_and_no_owner_in_the_area_gate(self):
+        # r6-02 (rc-6505A-r5, Codex C-R5-02; ANSWER-k6505Ar6-1): the area gate refuses a bound key principal that is
+        # not a non-empty string BEFORE anything of the area is read: zero registry reads, no owner map built and no
+        # owner looked up in it, so a guard moved below read_registry fails here. None is the UNBOUND key (r5-05;
+        # the host route, r4-04): exactly ONE registry read, the snapshot, never a second, and no owner looked up in
+        # the owner map (the map is built once from that read: the lanes' and comment authority's snapshot, r4-02).
+        import sessions
+
+        class CountedActor(str):
+            """The actor: every lookup of it in a map hashes it, which is recorded."""
+            lookups = []
+
+            def __hash__(self):
+                CountedActor.lookups.append(str(self))
+                return str.__hash__(self)
+        area_path = self.root / 'projects' / 'north'
+        for principal in ('', 0, False, [], {}, None):
+            source = RegistrySource({}, default={self.ACTOR: principal or '', OPERATOR: 'p-ops'})
+            maps, CountedActor.lookups = [], []
+
+            def owner_map(registry, real=sessions.owner_map):
+                maps.append(registry)
+                return real(registry)
+            with patch('sessions.read_registry', source), patch('sessions.owner_map', owner_map):
+                held = fixture.endpoint._area_registry(area_path, CountedActor(self.ACTOR), principal)
+            lookups = list(CountedActor.lookups)
+            if principal is None:
+                self.assertIsNotNone(held, 'the unbound key is admitted')
+                self.assertEqual(({'north': 1}, 1, []), (source.reads, len(maps), lookups),
+                                 'None: one registry read, one owner map, no owner looked up')
+            else:
+                self.assertIsNone(held, repr(principal))
+                self.assertEqual(({}, 0, []), (source.reads, len(maps), lookups),
+                                 (repr(principal), 'read before the gate refused'))
+
     def test_r5_05_a_scope_the_rule_refuses_after_the_gate_hides_the_area(self):
         # Pin of the program read's own handling: if the area gate ever admits a snapshot the scope rule refuses
         # (here the gate is replaced by one that admits any readable registry), the area is hidden and the page stays.
@@ -1646,6 +1701,29 @@ class InterfaceGuardTests(unittest.TestCase):
             row = next(entry for entry in answer['areas']['items'] if entry['area'] == 'area')
             self.assertEqual('linked', row['state'], (who, row))
 
+    def test_r6_03_an_area_the_scope_rule_refuses_stays_refused_for_the_interfaces(self):
+        # r6-03 (rc-6505A-r5, agy A-R5-01): the forced-inconsistent owner map of the r5-05 pin. The area gate is
+        # replaced by one that admits any readable registry, area's registry gives the actor to p-ivy while the key is
+        # bound to p-kim, so the scope rule refuses area after the gate admitted it. The page hides area, and that
+        # refusal holds for the rest of the request: the interface inventory gets nothing of area either (no consumer,
+        # no provider, an incomplete section), and area's registry is not read again.
+        endpoint = fixture.endpoint
+        ops = {self.operator: 'p-ops'}
+
+        def admits(area_path, actor, key_principal):
+            import sessions
+            registry = sessions.read_registry(area_path)
+            return registry, dict(sessions.owner_map(registry))
+        answer, exported = self.full({self.ACTOR: 'p-kim', **ops})
+        self.assertEqual([{'area': 'area', 'minimum': 2}], answer['interfaces']['items'][0]['consumers'],
+                         'control: the area the key may read is a consumer')
+        with patch.object(endpoint, '_area_registry', admits):
+            answer, exported = self.full({self.ACTOR: 'p-ivy', **ops})
+        row = next(item for item in answer['areas']['items'] if item['area'] == 'area')
+        self.assertEqual(program_view.area_row('area', row['state']), row, 'the page hides area')
+        self.assert_nothing_of_area(answer, 'scope refused after the gate')
+        self.assertEqual(1, self.source.reads.get('area'), 'area\'s registry is read once')
+
 class PortableScopeTests(unittest.TestCase):
     """r3-04 (rc-6505A-r2): the in-process path never imports ``endpoint`` (which imports fcntl, POSIX-only). In a
     subprocess with ``endpoint`` and ``fcntl`` blocked, as on Windows, the scope rule still answers for a host
@@ -1711,3 +1789,85 @@ print(json.dumps([f(None, 'north', 'linked', 'program', False),
         with self.assertRaises(ValueError):
             program_view.lanes_scope_for_area(None, 'north', 'linked', 'kim', False, key_principal='p-kim',
                                               operators=['ops'], owners={'kim': 'p-ops', 'ops': 'p-ops'})
+
+    def test_r6_02_a_malformed_principal_looks_up_no_owner_in_the_bound_owner_rule(self):
+        # r6-02 (rc-6505A-r5, Codex C-R5-02; ANSWER-k6505Ar6-1): the portable bound-owner rule refuses a bound key
+        # principal that is not a non-empty string before it looks anything up in the snapshot: zero owner-map
+        # lookups, so a guard moved below the lookup fails here, even against a snapshot that gives the actor that
+        # same value. None is the unbound key: its route's scope, and no owner looked up either.
+        import review_workflow
+        for principal in ('', 0, False, [], {}):
+            owners = CountedOwners({'kim': principal, 'ops': 'p-ops'})
+            with self.assertRaises(ValueError, msg=repr(principal)):
+                review_workflow.lanes_scope_for('kim', ['ops'], principal, owners, bound_owner=True)
+            self.assertEqual([], owners.lookups, (repr(principal), 'looked up before the rule refused'))
+        for key_projects, scope in ((None, 'all'), (['north'], 'own')):
+            owners = CountedOwners({'kim': 'p-kim', 'ops': 'p-ops'})
+            self.assertEqual(scope, review_workflow.lanes_scope_for('kim', ['ops'], None, owners, key_projects,
+                                                                    bound_owner=True), ('None', key_projects))
+            self.assertEqual([], owners.lookups, ('None', key_projects, 'an owner looked up for the unbound key'))
+
+@unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class GlanceWorkingSetTests(unittest.TestCase):
+    """r6-01 (rc-6505A-r5, Codex C-R5-01; PLAN-6505 sections 4.2 and 7.3): the glance view keeps no area's rows once
+    that area's block is built. The endpoint's program read runs over six readable, linked areas on the host route,
+    with each area's export a weak-referenceable list; just before each fresh area export, the earlier areas' lists
+    still alive are counted. The loop's own variables hold the area just built until the next area is read, so the
+    one-area working set is [0, 1, 1, 1, 1, 1]; a cache that keeps every admitted area's export gives
+    [0, 1, 2, 3, 4, 5]. Everything of each area but its export is the endpoint's own (the gate, the lanes, waits,
+    releases, decisions and milestones folds), over an empty area."""
+
+    ACTOR = 'kim-host'
+    AREAS = ('a1', 'a2', 'a3', 'a4', 'a5', 'a6')
+
+    def setUp(self):
+        import tempfile
+        temp = tempfile.TemporaryDirectory(prefix='glance-working-set-')
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        for project in ('prog',) + self.AREAS:
+            (self.root / project / '.beads').mkdir(parents=True)
+            (self.root / project / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+
+    def read(self, view):
+        """(alive, answer): the count of earlier areas' export lists alive at each area's export, and the answer."""
+        import gc
+        import weakref
+        endpoint = fixture.endpoint
+
+        class AreaRows(list):
+            pass
+        refs, alive = {}, []
+
+        def export(root_, path, run, name=None):
+            name = name or Path(path).name
+            if name != 'prog':
+                gc.collect()
+                alive.append(sum(1 for ref in refs.values() if ref() is not None))
+            rows = AreaRows()
+            if name != 'prog':
+                refs[name] = weakref.ref(rows)
+            return rows
+
+        def links(rows, operators):
+            return {'items': [{'key': pl.MEMBER_OF}] if isinstance(rows, AreaRows) else []}
+        member = {'key': pl.MEMBER_OF}
+        source = RegistrySource({}, default={self.ACTOR: 'p-kim', OPERATOR: 'p-ops'})
+        with patch('read_cache.cached_export_rows', export), patch('reference_records.links', links), \
+                patch('sessions.read_registry', source), \
+                patch.object(program_view, 'area_keys', lambda items: [(area, member) for area in self.AREAS]), \
+                patch.object(program_view, 'program_side', lambda *args: 'in'), \
+                patch.object(program_view, 'link_state', lambda *args: 'linked'), \
+                patch.object(endpoint, 'configured_operators', lambda root_: [OPERATOR]), \
+                patch.object(endpoint, 'environment', lambda root_: {}):
+            answer, _warnings = endpoint.program_answer(self.root, self.root / 'prog', 'prog',
+                                                        ['--view', view] if view == 'glance' else [], self.ACTOR,
+                                                        project_path=lambda other: self.root / other)
+        return alive, answer
+
+    def test_r6_01_the_glance_view_keeps_no_earlier_areas_rows(self):
+        alive, answer = self.read('glance')
+        rows = answer['areas']['items']
+        self.assertEqual(list(self.AREAS), [row['area'] for row in rows], 'control: six areas on the page')
+        self.assertTrue(all(row.get('visible') for row in rows), ('control: every area is read', rows))
+        self.assertEqual([0, 1, 1, 1, 1, 1], alive, 'earlier areas\' exports alive at each area\'s export')
