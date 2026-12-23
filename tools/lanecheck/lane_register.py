@@ -106,9 +106,10 @@ def _home(owner, accounts, path):
 
 
 def uid_min(path, owner, start='/', owner_of=lane_io.owner_of):
-    """The host's UID_MIN, or 1000 if login.defs cannot be read or has no such number."""
+    """The host's UID_MIN, or 1000 if login.defs cannot be read, can be changed by others or has
+    no such number."""
     try:
-        lines = lane_io.read_file(path, owner, start=start, owner_of=owner_of).splitlines()
+        lines = lane_io.read_file(path, owner, start=start, file_owners=(0, owner), owner_of=owner_of).splitlines()
     except lane_io.Refused:
         return UID_MIN
     found = UID_MIN
