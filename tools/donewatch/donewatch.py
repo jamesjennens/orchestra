@@ -26,6 +26,7 @@ module level.
 import argparse
 import contextlib
 import errno
+import functools
 import json
 import os
 import re
@@ -246,23 +247,84 @@ class Call:
         self.user, self.argv, self.roots = user, argv, roots
 
 
-@contextlib.contextmanager
-def waitable_children():
+def set_mask(how, signals):
+    """The signals that were blocked before. Where they cannot be blocked, nothing may be started: NotLaunched."""
+    try:
+        return signal.pthread_sigmask(how, signals)
+    except (AttributeError, ValueError, OSError):
+        raise NotLaunched
+
+
+def block():
+    """Block what may stop this program at any line; what was blocked before is returned, for unblock().
+
+    A signal that comes from now on waits, and its handler runs inside unblock(). One that came just before is raised
+    here, and then nothing is blocked.
+    """
+    before = set_mask(signal.SIG_BLOCK, ())
+    try:
+        set_mask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+    except BaseException:
+        unblock(before)
+        raise
+    return before
+
+
+def unblock(before):
+    set_mask(signal.SIG_SETMASK, before)
+
+
+def guarded(enter, body, *cleanup):
+    """``enter()``, then what ``body()`` returns; every step of ``cleanup`` is done, whatever happens to the others.
+
+    An interrupt can arrive only in body(), which runs inside the try that owns all that enter() made. enter() and the
+    cleanup are masked, so an interrupt waits until each result has its owner, or has been cleaned up. The first error
+    is raised in the end, but an interrupt goes before any other error.
+    """
+    before = block()
+    result = failure = None
+    try:
+        try:
+            enter()
+            unblock(before)
+            result = body()
+        finally:
+            block()
+    except BaseException as error:
+        failure = error
+    # block() once more: an interrupt that came just before the one above kept it from blocking anything.
+    for step in (block,) + cleanup + (lambda: unblock(before),):
+        try:
+            step()
+        except BaseException as error:
+            if failure is None or isinstance(failure, Exception) and not isinstance(error, Exception):
+                failure = error
+    if failure is None:
+        return result
+    try:
+        raise failure
+    finally:
+        failure = None  # or it would refer to itself through this frame, and keep all it saw open until a collection
+
+
+def waitable_children(function):
     """While SIGCHLD is ignored, the system reaps children and their exit status is lost: subprocess then reports 0.
 
-    A program is born with that if whoever started it ignored the signal. So it is set to its default meanwhile.
+    A program is born with that if whoever started it ignored the signal. So it is set to its default while
+    ``function`` runs.
     """
-    ignored = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
-    if ignored:
+    def handle(how):
         try:
-            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            signal.signal(signal.SIGCHLD, how)
         except ValueError:  # not the main thread, which the program never is
             raise NotLaunched
-    try:
-        yield
-    finally:
-        if ignored:
-            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
+    @functools.wraps(function)
+    def run(*args):
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN:
+            return function(*args)
+        return guarded(lambda: handle(signal.SIG_DFL), lambda: function(*args), lambda: handle(signal.SIG_IGN))
+    return run
 
 
 class Runner:
@@ -276,7 +338,7 @@ class Runner:
     def __init__(self):
         self.left = {}
 
-    @waitable_children()
+    @waitable_children
     def __call__(self, argv, timeout):
         key = tuple(argv[:argv.index('--')])
         if key in self.left and self.left[key].poll() is None:
@@ -392,52 +454,67 @@ class Child:
     """
 
     def __init__(self):
-        self.left = None
+        self.left = None  # the child, from the fork until it is known to have gone
 
     def __call__(self, work, timeout):
         try:
-            with waitable_children():
-                return self.launch(work, timeout)
-        except NotLaunched:
+            return self.launch(work, timeout)
+        except Exception:  # whatever broke, the answer did not come whole; the pass counts that and goes on
             return None
 
+    @waitable_children
     def launch(self, work, timeout):
         if self.left is not None and self.reap(self.left, 0) is None:
             return None
         self.left = None
         deadline = time.monotonic() + timeout
-        try:
-            ends = list(os.pipe())  # the ends this process still has to close
-        except OSError:
-            return None
-        reader, writer = ends
-        pid = output = status = None
-        try:
-            pid = os.fork()
-            if pid == 0:
-                self.run(work, writer)
-            os.close(writer)
-            ends.remove(writer)
-            with os.fdopen(reader, 'rb') as stream:
-                ends.remove(reader)
+        ends = []  # the ends of the pipe this process still has to close: the reader, then the writer
+
+        def start():
+            ends.extend(os.pipe())
+            me = os.getpid()
+            try:
+                self.left = os.fork()
+                if self.left == 0:
+                    self.run(work, ends[1])
+            finally:
+                if os.getpid() != me:  # the child must never act as its parent, whatever happened to it
+                    os._exit(1)
+            os.close(ends.pop())
+
+        def listen():
+            # closefd=False: the reader is never handed over, it stays in ``ends``.
+            with os.fdopen(ends[0], 'rb', closefd=False) as stream:
                 output = Runner.collect(stream, deadline)
-            if output is not None:
-                status = self.reap(pid, deadline - time.monotonic())
-        except Exception:  # whatever broke here: the answer did not come whole, and the pass goes on
-            output = None
+            status = None if output is None else self.reap(self.left, deadline - time.monotonic())
+            if status is not None:
+                self.left = None  # it has gone, so nothing may be sent to its number any more
+            return output if status == 0 else None
+
+        def close():
+            # Once each: a close that fails has freed the number all the same, and it may be another file's by now.
+            fds, ends[:] = list(ends), []
+            error = close_all(fds)
+            if error:
+                raise error
+        return guarded(start, listen, self.kill, self.bury, close)
+
+    def kill(self):
+        """Kill the child, unless it has ended. If the wait fails, it is killed all the same."""
+        if self.left is None:
+            return
+        ended = None
+        try:
+            ended = self.reap(self.left, 0)
         finally:
-            if pid == 0:
-                os._exit(1)  # an interrupt before run() had begun; the child must never act as its parent
-            # An end whose close failed is closed once more: this process has one thread, so no other file can have
-            # its number by now.
-            close_all(ends)
-            if pid is not None and status is None and self.reap(pid, 0) is None:
-                # Still ours, so its number is no other process's.
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGKILL)
-                if self.reap(pid, KILL_WAIT) is None:
-                    self.left = pid
-        return output if status == 0 else None
+            if ended is None:  # still ours, so its number is no other process's
+                os.kill(self.left, signal.SIGKILL)
+            else:
+                self.left = None
+
+    def bury(self):
+        if self.left is not None and self.reap(self.left, KILL_WAIT) is not None:
+            self.left = None
 
     @staticmethod
     def run(work, writer):
@@ -445,14 +522,21 @@ class Child:
 
         It was born with copies of all descriptors, and a copy of a lock file's keeps the lock. So it closes all but the
         pipe FIRST, before anything that can block. It closes what the system lists, not what the limit on descriptors
-        suggests: the limit may have been lowered since one was opened. Without that list it does not look.
+        suggests: the limit may have been lowered since one was opened. Without that list, or if a close fails, it does
+        not look. It is born with the interrupts blocked and never unblocks them; SIGKILL ends it all the same.
         """
         code = 1
         try:
             for name in os.listdir(OPEN_FDS):
                 if int(name) != writer:
-                    with contextlib.suppress(OSError):  # the one that made the list is closed already
+                    try:
                         os.close(int(name))
+                    except OSError as error:
+                        if error.errno != errno.EBADF:  # EBADF: the one that made the list, closed already
+                            os._exit(code)
+            if writer <= 2:  # this program was started without a standard stream: that place is not the pipe's
+                low, writer = writer, os.dup2(writer, 3)
+                os.close(low)
             while os.open(os.devnull, os.O_RDWR) < 2:  # the lowest free numbers: stdin, stdout and stderr
                 pass
             answer = work()

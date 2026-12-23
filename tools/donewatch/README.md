@@ -94,8 +94,17 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    refused or is dropped, except by its TTL. If only one watch's look fails, or finds an mtime out of range, only that
    watch has no evidence. Either way the pass line counts one error for that user. The child is killed at the limit. If
    it does not end even then (a hung mount can block it in the kernel), the pass goes on, and the same running process
-   makes no second child until the first has gone. Before anything else the child closes every file it was born with, so
-   it holds no lock and never blocks another `run`.
+   makes no second child until the first has gone. An error while the child is ended or the pipe is closed counts in the
+   same way: one error, and the pass goes on.
+
+   **What the child holds:** it first lists its open files and closes every one but its pipe. Only then does it look at
+   anything, so a look that hangs holds no lock and blocks no other `run`. If the list is missing or a close fails, the
+   child ends at once and does not look, and the pass counts an error.
+
+   **Ctrl-C, SIGTERM and SIGHUP** are held back for the moments in which the child and its pipe are made or ended, and
+   while an ignored SIGCHLD is changed or put back. They then act at once. Where they cannot be held back, no child is
+   made and the pass counts an error. The child itself never acts on them: this program ends it with SIGKILL. If this
+   program is killed first, the child ends by itself after its look.
 
    sudo runs as root, so this program may not be allowed to stop a call that hangs. It then stops waiting, and the
    **same running process** launches no new call for that user (each pass counts an error) until the old one has
