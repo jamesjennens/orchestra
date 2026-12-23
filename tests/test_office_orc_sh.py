@@ -28,6 +28,13 @@ README = INSTALL_DIR / 'README.md'
 SH = os.environ.get('ORC_SH_SHELL') or shutil.which('sh')
 
 
+def root_here():
+    """CI addendum W-03: whether this runs as root; False where the host has no POSIX user ids (Windows). Safe at
+    import time (it is used in skip decorators): it calls nothing that a host may lack."""
+    geteuid = getattr(os, 'geteuid', None)
+    return callable(geteuid) and geteuid() == 0
+
+
 def setUpModule():
     # CI addendum W-01: every test here drives office-install/orc.sh through a POSIX shell and POSIX tools
     # (tar, sha256sum, find, a fake systemctl and ssh written as shell scripts, fifos, /proc). Windows has none.
@@ -1919,7 +1926,7 @@ class RoleMarkerR2(TwoMachines):
         self.assertNotEqual(self.p.run('start').returncode, 0)
         self.assertFalse(self.p.is_running())
 
-    @unittest.skipIf(os.getuid() == 0, 'root reads a mode-000 file')
+    @unittest.skipIf(root_here(), 'root reads a mode-000 file')
     def test_an_unreadable_marker_is_an_error(self):
         self.p.role('primary 1 2026-12-22T00:00:00Z')
         marker = self.p.base / 'role'
@@ -2107,7 +2114,7 @@ class QuotingR2(ShipRig):
         self.assertFalse(canary.exists(), 'ssh ran a ProxyCommand from PEER')
         self.assertEqual(read(self.rig.fake / 'ssh-argv.log'), '')
 
-    @unittest.skipIf(os.getuid() == 0, 'root reads a mode-000 file')
+    @unittest.skipIf(root_here(), 'root reads a mode-000 file')
     def test_a_file_the_checksums_cannot_read_stops_the_ship(self):
         (self.rig.fake / 'unreadable-copy').write_text('')
         result = self.ship()
@@ -2200,7 +2207,7 @@ class StagingAndTransferR2(ShipRig):
         self.assertEqual(list(outside.iterdir()), [])
         self.assertEqual(self.copies(), [])
 
-    @unittest.skipIf(os.getuid() == 0, 'root removes anything')
+    @unittest.skipIf(root_here(), 'root removes anything')
     def test_a_copy_that_cannot_be_pruned_is_reported(self):
         folder = self.s.base / 'copies'
         folder.mkdir(parents=True)
@@ -2849,7 +2856,7 @@ class RetainedFilesR3(TakeOverBase):
 class RetainedPartialR3(ShipRig):
     """SHOULD 10 (C-R2-10): a refused receive that cannot remove its partial copy names it."""
 
-    @unittest.skipIf(os.geteuid() == 0, 'root removes a read-only folder anyway')
+    @unittest.skipIf(root_here(), 'root removes a read-only folder anyway')
     def test_a_refused_receive_names_a_partial_copy_it_could_not_remove(self):
         import io
         stamp = '20261222T120000Z'
