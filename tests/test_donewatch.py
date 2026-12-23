@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import weakref
@@ -50,6 +51,56 @@ T0 = 1_800_000_000.0
 
 def needs_program(test):
     test.assertIsNotNone(donewatch, 'tools/donewatch/donewatch.py is absent')
+
+
+ALONE = False  # True only in an interpreter that runs alone()
+ALONE_LIMIT = 300  # seconds for one test there; it takes a few
+
+
+def alone(name, report):
+    """In a fresh interpreter: runs the one test ``name`` in it, and writes what came of it to ``report``."""
+    global ALONE
+    ALONE, me, threads, result = True, os.getpid(), threading.active_count(), unittest.TestResult()
+    unittest.defaultTestLoader.loadTestsFromName(name, sys.modules[__name__]).run(result)
+    if os.getpid() != me:  # a forked child came back into its parent's code: the report is not its to write
+        os._exit(1)
+    Path(report).write_text(json.dumps({
+        'threads': threads, 'ran': result.testsRun, 'skipped': len(result.skipped),
+        'failed': [(str(case), trace) for case, trace in result.failures + result.errors]}), encoding='utf-8')
+
+
+def in_fresh_interpreter(test):
+    """For a test that sends a signal inside a masked step: it runs in an interpreter of its own, and fails here.
+
+    The mask is the calling thread's, and donewatch has only that one. The whole suite's process has more: there the
+    system gives the signal to another thread, and Python then runs its handler in the main one, masked or not.
+    """
+    @functools.wraps(test)
+    def outside(self):
+        if ALONE:
+            return test(self)
+        folder = Path(tempfile.mkdtemp(prefix='dw'))
+        self.addCleanup(shutil.rmtree, folder, True)
+        report, name = folder / 'report.json', '%s.%s' % (type(self).__name__, test.__name__)
+        # The caller's own path comes last: tools/clock_shift_run.py reaches this interpreter through it.
+        path = [str(KIT), str(KIT / 'tests')] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]
+        code = 'import sys, test_donewatch; test_donewatch.alone(*sys.argv[1:])'
+        with open(folder / 'output', 'w+b') as output:  # not a pipe: a child that is left over would hold it open
+            try:
+                ended = subprocess.run([sys.executable, '-B', '-c', code, name, str(report)], cwd=str(KIT),
+                                       env=dict(os.environ, PYTHONPATH=os.pathsep.join(path)), timeout=ALONE_LIMIT,
+                                       stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT).returncode
+            except subprocess.TimeoutExpired:
+                ended = 'stopped at the limit'
+            output.seek(0)
+            said = output.read().decode('utf-8', 'replace')
+        self.assertTrue(report.exists(), 'no report from the interpreter (%s): %s' % (ended, said))
+        found = json.loads(report.read_text(encoding='utf-8'))
+        for case, trace in found.pop('failed'):
+            with self.subTest(alone=case):
+                self.fail(trace)
+        self.assertEqual(({'threads': 1, 'ran': 1, 'skipped': 0}, 0), (found, ended), said)
+    return outside
 
 
 class Rig:
@@ -1038,6 +1089,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual('1', field(last_pass(rig.lines), 'errors'))
         self.assertEqual(1, len(watcher.watches()))
 
+    @in_fresh_interpreter
     def test_an_interrupt_at_the_sigchld_swap_waits_and_the_call_itself_is_not_masked(self):
         for name in INTERRUPTS:
             for to in (signal.SIG_DFL, signal.SIG_IGN):
@@ -1797,6 +1849,7 @@ class OwnLookTests(unittest.TestCase):
         self.assertFalse(mark.exists())
         self.assertIsNone(answer)
 
+    @in_fresh_interpreter
     def test_an_interrupt_in_a_transition_waits_until_its_result_has_an_owner(self):
         windows = {'the swap': (signal, 'signal', swap(signal.SIG_DFL)),
                    'the swap back': (signal, 'signal', swap(signal.SIG_IGN)),
@@ -1817,6 +1870,7 @@ class OwnLookTests(unittest.TestCase):
                                      (stopped, disposition, orphans, left, blocked()))
                     self.assertEqual([True], notes, 'the transition was not masked')
 
+    @in_fresh_interpreter
     def test_an_interrupt_at_any_line_of_the_look_leaves_nothing(self):
         source, me, at, mask = donewatch.Child.__call__.__code__.co_filename, os.getpid(), 0, blocked()
         while True:
@@ -1849,6 +1903,7 @@ class OwnLookTests(unittest.TestCase):
                              (stopped, disposition, orphans, left, blocked()), 'at line %d' % seen[at - 1])
         self.assertGreater(at, 30)
 
+    @in_fresh_interpreter
     def test_an_interrupt_that_keeps_the_mask_off_does_not_leave_the_cleanup_without_it(self):
         real, me, taken, notes, before, mask = signal.pthread_sigmask, os.getpid(), [], [], open_fds(), blocked()
 
@@ -1865,6 +1920,7 @@ class OwnLookTests(unittest.TestCase):
         self.assertEqual((Stopped, [], [], mask), (stopped, orphans, left, blocked()))
         self.assertEqual([True], notes, 'the cleanup was not masked')
 
+    @in_fresh_interpreter
     def test_a_signal_is_never_delivered_in_the_child(self):
         me, real_fork, real_exit = os.getpid(), os.fork, os._exit
         for name in INTERRUPTS:
@@ -1912,6 +1968,7 @@ class OwnLookTests(unittest.TestCase):
                     with self.assertRaisesRegex(donewatch.Refused, 'could not be looked at'):
                         self.watcher.add('lane1', self.folder, 'DONE-a')
 
+    @in_fresh_interpreter
     def test_what_an_interrupted_look_held_is_freed_at_once(self):
         class Held:
             pass
