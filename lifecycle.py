@@ -12,6 +12,7 @@ import hashlib
 import json
 import record_json
 import re
+import run_evidence
 import subprocess
 import sys
 from pathlib import Path
@@ -39,7 +40,9 @@ DEFECT_VALUE = 'enabled-with-known-defect'
 LIVE = 'live'
 LIVE_VALUES = ('live','superseded')
 LIVE_SUPERSEDED = 'superseded'
-OPTIONAL_FIELDS = ('note','trigger','defect_task')
+# The last two (kittrial-2lqz) name the test run behind a `tested=passed` fact. A stored one is read with
+# any value; `apply_native` refuses a sent one until the evidence check is in place.
+OPTIONAL_FIELDS = ('note','trigger','defect_task',*run_evidence.FACT_FIELDS)
 PAYLOAD_FIELDS = {'schema_version','operation_id','task','dimension','value','scope','evidence','provenance','actor'}
 TEXT_MAX = 500
 # One release-level write covers many tasks: one operation for the caller, one
@@ -335,6 +338,8 @@ def validate_payload(p):
     if 'defect_task' in p:
         if p['dimension']!=ENABLED or p['value']!=DEFECT_VALUE:raise ValueError('defect_task belongs to an enabled-with-known-defect fact')
         if not isinstance(p['defect_task'],str) or not LABEL.fullmatch(p['defect_task']):raise ValueError('invalid defect_task')
+    for key in run_evidence.FACT_FIELDS:
+        if key in p and (p['dimension'],p['value'])!=('tested','passed'):raise ValueError(key+' belongs to a tested=passed fact')
     if p['dimension']==ENABLED:
         if p['value'] not in ENABLED_VALUES:raise ValueError('invalid lifecycle dimension/value')
         if not p['evidence']:raise ValueError('asserted facts need evidence')
@@ -2202,6 +2207,7 @@ def apply_native(payload, actor, run, operators=None, journal=None, lifecycle_au
                              lifecycle_authors=lifecycle_authors,owners=owners)
     validate_payload(payload)
     if payload['actor']!=actor:raise ValueError('payload actor must match request actor')
+    run_evidence.refuse_unchecked(payload)
     if getattr(run,'bounded_task_reads',False):
         # The endpoint's host runner can answer a bounded per-task read, so a
         # one-fact write compares against the task's LIVE rows instead of paying

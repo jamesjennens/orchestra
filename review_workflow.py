@@ -84,6 +84,7 @@ import tempfile
 from pathlib import Path
 import recovery
 import external_lanes
+import run_evidence
 from coordination import is_merge_slot, merge_slot_sentence
 from field_limits import check_text, describe
 from requirements import canonical_bytes, content_hash
@@ -740,6 +741,7 @@ def check_write_fields(payload, by_service=False):
     if APPROVAL_BASIS in payload and not by_service:
         # The basis is the server's statement about an approval; nobody else writes it (kittrial-5bb.515).
         raise ValueError('approval_basis is set by the web service and cannot be written here')
+    run_evidence.refuse_unchecked(payload)
     if op in ('approve', 'request-changes') and CI_FIELD in payload:
         if payload[CI_FIELD] is None:
             raise ValueError('%s ci must be an object or absent, not null' % op)
@@ -1098,6 +1100,9 @@ def validate(p, task):
     allowed = required | OPTIONAL.get(p['operation'], frozenset())
     if p['operation'] == 'approve':
         allowed = allowed | {ASSIGNEE_SNAPSHOT}
+    # kittrial-2lqz: read here with any value, so one bad field never hides a task's history; whoever judges the
+    # acceptance checks it. Not in OPTIONAL, which the `review` help lists as fields a caller may send.
+    allowed = allowed | run_evidence.REVIEW_FIELDS.get(p['operation'], frozenset())
     problem = _field_problem('Invalid review workflow fields', p, required, allowed)
     if problem is not None:
         raise ValueError(problem)
