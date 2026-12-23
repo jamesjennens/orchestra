@@ -1854,6 +1854,10 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
     review=workflow(issue,scopes_for(rows,task),operators=operators,journal=journal,
                     actor=actor,independent_approval=independent_approval,owners=owners,
                     provenance_writes=provenance_writes)
+    # kittrial-5bb.750 (D06): the merge gate's answer, as `review TASK` gives it.
+    import merge_gate
+    review['merge_gate']=merge_gate.read_block(issue,operators,journal,
+                                               independent_approval=independent_approval,owners=owners)
     # ORIGINAL meaning: does the scope currently shown in `lifecycle`/`lifecycle_scope`
     # (the newest recorded scope) belong to the current contribution? The ANY-scope
     # answer is additive as `review.integration.matches_contribution`.

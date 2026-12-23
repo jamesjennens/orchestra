@@ -2603,6 +2603,84 @@ def _carry_post(config, wire, task):
                 raise
 
 
+#: kittrial-5bb.750: the sentence when a read carries no usable merge-gate answer. Fail closed:
+#: an older server, the in-process backend and anything not an object never approve.
+PREMERGE_NO_BLOCK = 'the server does not expose its merge-gate answer, so premerge cannot approve'
+
+
+def _local_config(path):
+    """The client's local configuration document (review carry and premerge read it alike)."""
+    return json.loads(Path(path).read_text())
+
+
+def premerge_decision(block, head):
+    """``(exit_code, message)`` for one ``merge_gate`` block and a validated head (kittrial-5bb.750).
+
+    Fail closed: a block that is absent, null or not an object, a refusal that is not null,
+    or an ``approved_head`` that is not exactly ``head.lower()`` never approves (exit 3).
+    The same rule holds for any HTTP consumer of the brief's ``review.merge_gate``.
+    """
+    if not isinstance(block, dict):
+        return 3, PREMERGE_NO_BLOCK
+    refusal = block.get('refusal')
+    if refusal is not None:
+        if isinstance(refusal, dict):
+            sentence = refusal.get('sentence')
+            code = refusal.get('code')
+            return 3, '%s (%s)' % (sentence if isinstance(sentence, str) else 'refused',
+                                   code if isinstance(code, str) else 'unknown')
+        return 3, PREMERGE_NO_BLOCK
+    approved = block.get('approved_head')
+    if not isinstance(approved, str) or approved != head.lower():
+        return 3, ('head %s is not the approved head of this task (approved: %s), so premerge cannot approve'
+                   % (head.lower(), approved if isinstance(approved, str) else 'none'))
+    return 0, 'head %s is the approved head of this task' % head.lower()
+
+
+def premerge(args, cli):
+    """``premerge TASK --head COMMIT [--json]``: the approval step (kittrial-5bb.750, slice 2).
+
+    It reads ``review TASK`` through the endpoint and uses only its ``merge_gate`` block.
+    Every refusal exits 3 before any git runs; the tests/ comparison is a later step.
+    """
+    parser = argparse.ArgumentParser(prog='premerge', allow_abbrev=False)
+    parser.add_argument('task')
+    parser.add_argument('--head', required=True)
+    parser.add_argument('--json', action='store_true')
+    options = parser.parse_args(args)
+    if not CARRY_COMMIT.fullmatch(options.head):
+        parser.error('Invalid head: give the full commit id being merged (40 or 64 hex digits, nothing else)')
+    if not cli.config or not cli.project:
+        parser.error('--config and --project are required')
+    try:
+        config = _local_config(cli.config)
+        read = request(config, cli.project, cli.actor, [options.task], 'review')
+        if not isinstance(read, dict) or type(read.get('returncode')) is not int:
+            raise ValueError('Invalid review read response')
+        if read['returncode']:
+            raise ValueError(read.get('stderr') or 'Review read failed')
+        document = guarded_json_loads(read['stdout'])
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(server_text(str(exc)), file=sys.stderr)
+        return 3
+    block = document.get('merge_gate') if isinstance(document, dict) else None
+    code, message = premerge_decision(block, options.head)
+    if options.json:
+        answer = {'task': options.task, 'head': options.head.lower(), 'approved': code == 0, 'message': message}
+        if isinstance(block, dict) and isinstance(block.get('refusal'), dict):
+            answer['refusal'] = block['refusal']
+        output = json.dumps(answer, sort_keys=True) + '\n'
+    else:
+        output = server_text(message) + '\n'
+    # --json answers on stdout either way; the plain text of a refusal goes to stderr.
+    stream = sys.stdout if code == 0 or options.json else sys.stderr
+    if cli.out and stream is sys.stdout:
+        Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
+    else:
+        stream.write(output)
+    return code
+
+
 def review_carry(args, cli):
     parser = argparse.ArgumentParser(prog='review carry', allow_abbrev=False)
     parser.add_argument('task')
@@ -2621,7 +2699,7 @@ def review_carry(args, cli):
         print('Supply a short contributor/session actor', file=sys.stderr)
         return 1
     try:
-        config = json.loads(Path(cli.config).read_text())
+        config = _local_config(cli.config)
         observation = _observe_with_signals(options.bundle)
         head = _carry_head(observation, options.head)
         read = request(config, cli.project, cli.actor, [options.task], 'review')
@@ -2704,6 +2782,9 @@ def main():
         return review_carry(args[2:], a)
     if args[:2]==['standards','inspect-commit']:
         return _standards_inspect_commit(args[2:],a.out)
+    if args[:1]==['premerge']:
+        # kittrial-5bb.750: answered by the client from the review read; not a native command.
+        return premerge(args[1:],a)
     if ((not a.config or not a.project) and args[0] in contributor_command_names()
             and help_requested(args[1:])):
         sys.stdout.write(contributor_command_help(args[0]))

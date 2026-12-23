@@ -921,6 +921,22 @@ A closed task remains history, and an unassigned integrated task does not invent
 holder. A newer coordinator comment on an open assigned task requires the assignee to read and acknowledge it; a recorded hand-back separately holds the implementation move until resolved.
 
 
+## The merge gate: the slot only for the approved head (kittrial-5bb.750)
+
+A `merge-acquire` that names a `head` is judged on the review chain, under the project lock, before any slot or context read. The slot is taken only under all of these conditions:
+
+- the exact task row exists;
+- the chain is readable and unheld;
+- the task is open;
+- the current contribution's validated approval names exactly that head;
+- with `independent_approval` on, that approval is independent.
+
+The same decision runs on every replay, so a stale success is never returned for a world that now refuses. A project can require a head with `premerge_requires_head` (`admin.py merge-gate`, or the web merge-slot panel; see [the operational workflow](OPERATIONAL_WORKFLOW.md#acquire-for-the-approved-head-kittrial-5bb750)).
+
+**A headless acquire with the setting off keeps base's behaviour.** A hold or an unreadable chain still refuses, as do `independent_approval` and `coordinator_writes` when they are on. Closure and approval are not judged, so an unheld closed task can take the slot, and so can an unapproved one when `independent_approval` is off. A project closes that gap by turning the setting on.
+
+**The kit cannot stop a forge merge that never asks it.** The single-task reads (`review TASK`, `brief`, and the HTTP brief) carry a `merge_gate` block computed by the same function as the gate. `client.py premerge TASK --head COMMIT` exits 0 only when that block approves exactly that head. Run it in the forge's CI job, or by hand before pressing merge. Any other HTTP consumer must fail closed in the same way. A missing, null or non-object block does not approve, and neither does a non-null `refusal` or an `approved_head` other than the head being merged (see [the CLI contract](CLI_CONTRACT.md#the-merge_gate-block-and-premerge-kittrial-5bb750)).
+
 ## Review standards and accountable sign-off (Phase 1)
 
 Projects can adopt an explicit, versioned **review standards register** (`.standards/head.json` + append-only `.standards/versions/v<N>.json`).

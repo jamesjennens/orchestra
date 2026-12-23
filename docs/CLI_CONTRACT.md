@@ -233,6 +233,37 @@ as JSON on stdout, exactly as the usage line and option list say. The `checkpoin
 usage line is `checkpoint TASK --file checkpoint.json [--json]`. Help is data, not a
 `SystemExit`, so it survives the endpoint envelope.
 
+### The `merge_gate` block and `premerge` (kittrial-5bb.750)
+
+The single-task reads carry the server's answer to "may this task's head be merged?":
+
+- the host `review TASK` read;
+- the canonical `brief`, copied into `brief_review`;
+- the HTTP brief, `GET /v1/projects/{project}/tasks/{task}/brief`, as `review.merge_gate`.
+
+The `work` queue does not carry it. The block is:
+
+```json
+"merge_gate": {"approved_head": "<lowercase commit or null>",
+               "refusal": null,
+               "contribution": "<comment id or null>",
+               "premerge_requires_head": false}
+```
+
+`refusal`, when it is not null, is `{"code", "sentence"}`, and the code is one of `held`, `chain-unreadable`, `task-closed`, `not-approved`, or `not-independent` (with `independent_approval` on). The block is computed by the same function the `merge-acquire` gate calls, so the two agree. It leaves out the actor-dependent `coordinator_writes` rule, because a read has no acquiring actor; `merge-acquire` stays the authoritative gate.
+
+**Fail closed.** None of the following approves a merge:
+
+- a missing key (an older server);
+- `null` (the in-process backend, which has no merge slot);
+- a block that is not an object;
+- a `refusal` that is not null;
+- an `approved_head` that is not the head being merged, compared lowercase.
+
+Any HTTP consumer, such as a forge CI job, must apply the same rule.
+
+`client.py premerge TASK --head COMMIT [--json]` applies it. It reads `review TASK` and uses only this block. It exits 0 when the block approves exactly `COMMIT`. It exits 3, with no git run, on each case above, and the message names the refusal's sentence and code. A head that is not 40 or 64 hex characters is a usage error (exit 2), and nothing is read. With `--json`, the answer goes to stdout either way as `{"task", "head", "approved", "message"}`, plus `refusal` when the block carried one. `premerge` is dispatched by the client itself; it is not a native command.
+
 ### `help`: the commands a contributor may run
 
 `client.py help` (and `client.py --help`) prints every command a contributor may run,

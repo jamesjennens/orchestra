@@ -2902,9 +2902,15 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
         if args[1:]==['--rounds']:
             from review_rounds import read
             return read(issue,scopes,operators=operators,journal=path)
-        return workflow(issue,scopes,operators=operators,journal=path,
+        result=workflow(issue,scopes,operators=operators,journal=path,
                         actor=actor,independent_approval=independent_approval,owners=owners,
                         provenance_writes=provenance_writes)
+        # kittrial-5bb.750 (C3 extended, D06): the merge gate's own answer for this task, from
+        # the function merge-acquire decides with, so this read and the gate cannot disagree.
+        import merge_gate
+        result['merge_gate']=merge_gate.read_block(issue,operators,path,
+                                                   independent_approval=independent_approval,owners=owners)
+        return result
     if len(args)!=2 or not args[1].startswith('@attachment:'):raise ValueError('A JSON file attachment is required')
     item=attachments.get(args[1].partition(':')[2],{})
     if not isinstance(item,dict) or item.get('flag') not in ('--file','-f') or not isinstance(item.get('text'),str):raise ValueError('Invalid attachment')

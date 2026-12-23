@@ -926,6 +926,13 @@ class MergeHoldRefusal(CoordinatorRuleRefusal):
     keeps raising exactly as before - no contract change beyond it."""
 
 
+class MergeApprovalRefusal(CoordinatorRuleRefusal):
+    """A merge-gate refusal other than a hold (kittrial-5bb.750): the task is closed, no head
+    is approved, the head is not the approved one, or the project requires a head. It carries
+    ``merge_gate_code``; the host answers it rc 2 with the ``coordinator-rule`` marker, as it
+    answers a hold."""
+
+
 def approval_owners(owners):
     """Load ownership before an independent-approval write; never guess on failure."""
     try:
@@ -3247,6 +3254,63 @@ def approving_record(ordered, contribution_id):
     return entry[1] if entry else None
 
 
+def approval_projection(issue, operators=None, journal=None):
+    """``(ordered, state)``: the history and projection the approval is judged on.
+
+    Built with the operators, the journal and the closure flag, exactly as the
+    independent-approval gate has always built them (kittrial-5bb.750 extraction).
+    """
+    ordered, voids, invalid, refused, positions, reverts, invalid_reverts = history(
+        issue, operators, journal)
+    state = projection(ordered, voids, invalid, refused, positions, reverts, invalid_reverts,
+                       closed=issue.get('status') == 'closed')
+    return ordered, state
+
+
+def approved_contribution(ordered, state):
+    """The ONE approval core: ``((contribution, (approve payload, comment)), None)`` or ``(None, reason)``.
+
+    A contribution present, the raw state ``awaiting-integration``, no
+    ``pending_requests``, and an ``approve`` record naming it. Both
+    :func:`independent_approval_state` and :func:`approved_head` (the merge gate,
+    kittrial-5bb.750) call it, so the two cannot drift apart.
+    """
+    contribution = state.get('contribution') or {}
+    if not contribution:
+        return None, 'this task has no contribution to record that fact against'
+    if state.get('review_state') != 'awaiting-integration' or state.get('pending_requests'):
+        return None, 'the current contribution has no standing approval from another party'
+    entry = approving_entry(ordered, contribution['comment_id'])
+    if entry is None:
+        return None, 'the current contribution has no approval record'
+    return (contribution, entry), None
+
+
+def approval_summary(issue, operators=None, journal=None):
+    """``(approved_head, reason, contribution_id)`` from one projection (kittrial-5bb.750).
+
+    ``approved_head`` is the approved current contribution's commit, lowercased, or None
+    with the reason. It is RAW: closure is not judged here (the merge gate's
+    ``task-closed`` refusal says that), so a closed task keeps its approved commit.
+    """
+    ordered, state = approval_projection(issue, operators, journal)
+    contribution = state.get('contribution') or {}
+    current = contribution.get('comment_id') if isinstance(contribution, dict) else None
+    found, reason = approved_contribution(ordered, state)
+    if found is None:
+        return None, reason, current
+    commit = found[0].get('commit')
+    if not isinstance(commit, str) or not commit:
+        return None, 'the current contribution names no commit', current
+    return commit.lower(), None, current
+
+
+def approved_head(issue, operators=None, journal=None):
+    """``(commit_lower, None)`` or ``(None, reason)``: the head an approve stands on (C3)."""
+    head, reason, _ = approval_summary(issue, operators, journal)
+    return head, reason
+
+
 def independent_approval_state(issue, operators=None, owners=None, journal=None):
     """``(True, None)`` when the CURRENT contribution carries an approve from another party.
 
@@ -3262,19 +3326,11 @@ def independent_approval_state(issue, operators=None, owners=None, journal=None)
     strictly before using it. Returns ``(False, reason)`` when the contribution does not qualify, so the
     caller can refuse with the setting named.
     """
-    ordered, voids, invalid, refused, positions, reverts, invalid_reverts = history(
-        issue, operators, journal)
-    state = projection(ordered, voids, invalid, refused, positions, reverts, invalid_reverts,
-                       closed=issue.get('status') == 'closed')
-    contribution = state.get('contribution') or {}
-    if not contribution:
-        return False, 'this task has no contribution to record that fact against'
-    if state.get('review_state') != 'awaiting-integration' or state.get('pending_requests'):
-        return False, 'the current contribution has no standing approval from another party'
-    entry = approving_entry(ordered, contribution['comment_id'])
-    if entry is None:
-        return False, 'the current contribution has no approval record'
-    approving, approval = entry
+    ordered, state = approval_projection(issue, operators, journal)
+    found, reason = approved_contribution(ordered, state)
+    if found is None:
+        return False, reason
+    contribution, (approving, approval) = found
     author = contribution.get('author')
     approver = approval.get('author')
     if same_party(approver, author, owners):
