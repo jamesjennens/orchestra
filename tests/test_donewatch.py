@@ -496,10 +496,11 @@ class SafetyTests(unittest.TestCase):
         before = rig.state_bytes()
         for folder, name in cases:
             with self.subTest(folder=folder, name=name):
-                code, shown = rig.main('add', '--user', 'lane1', '--dir', folder, '--done', name)
+                # --opt=value, so that a value starting with '-' reaches the program rather than argparse.
+                code, shown = rig.main('add', '--user=lane1', '--dir=' + folder, '--done=' + name)
                 self.assertEqual(3, code, shown)
                 self.assertIn('refused', shown)
-                code, shown = rig.main('add', '--user', 'lane1', '--dir', good, '--done', 'DONE-ok', '--blocked', name)
+                code, shown = rig.main('add', '--user=lane1', '--dir=' + good, '--done=DONE-ok', '--blocked=' + name)
                 self.assertEqual(3, code, (name, shown))
         self.assertEqual(before, rig.state_bytes())
 
