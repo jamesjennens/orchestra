@@ -265,9 +265,11 @@ def read(task, actor, run, project, *, coordinate=False, mark_writes=False,
             lifecycle.require_unheld_fact(issue, dimension, task, operators=operators, journal=project)
         except ValueError as error:
             hold_refusals[dimension] = str(error)
-    from coordination import require_unheld_merge_task
+    from coordination import merge_task_row, require_unheld_merge_task
     try:
-        require_unheld_merge_task(issue, task, operators, project)
+        # kittrial-jszp: the merge-acquire receipt replays read this; a duplicated row
+        # is refused as the acquire refuses it (task_state above takes the first row).
+        require_unheld_merge_task(merge_task_row(rows, task), task, operators, project)
     except ValueError as error:
         hold_refusals['merge-acquire'] = str(error)
     affordances = {}
