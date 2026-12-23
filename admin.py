@@ -8916,6 +8916,15 @@ def resolve_http_state_path(root, named=None, *, strict=False):
     if strict and value is not None:
         raise ConfigurationUnreadable('The deployment http_state must be a nonempty path')
     default=root/HTTP_STATE_JSON
+    if strict:
+        # kittrial-9oyn r3 item 8: strict callers take the default as absent only when lstat says nothing is
+        # there. A FIFO, a folder, a link (dangling or not) or an entry lstat cannot reach is returned (or the
+        # OSError raised), so the caller's guarded read refuses it as it refuses a configured path.
+        try:
+            os.lstat(str(default))
+        except FileNotFoundError:
+            return None,None
+        return default,'default'
     if default.is_file():
         return default,'default'
     return None,None
@@ -9597,19 +9606,54 @@ def http_service_processes(root,live):
             found.append(int(entry))
     return found
 
-def same_name_locks_note(name,stage):
-    """kittrial-9oyn r2 SN2: what a --same-name refusal under the locks has left: only empty lock files.
+#: kittrial-9oyn r3 item 10: the lock files this restore-new run has opened (path relative to the runtime ->
+#: True when this run created the file, False when it was already there). main() empties it at the start and
+#: the end of every run; ``note_restore_new_lock`` adds to it just before each open.
+RESTORE_NEW_LOCKS={}
+INTERFACE_LOCK_NAME='.interface-mutations.lock'
 
-    ``stage`` is how far restore-new got: 'office' (office-service.lock), 'backup' (and backups/NAME.lock) or
-    'restore' (and backups/NAME.restore.lock). Each may have existed already; none holds data."""
-    locks=['office-service.lock']
+def note_restore_new_lock(root,relative):
+    """Record, just before restore-new opens the lock file ``relative``, whether it is already there (the open
+    that follows creates it otherwise). The first record of a path stands."""
+    RESTORE_NEW_LOCKS.setdefault(relative,not os.path.lexists(str(Path(root)/relative)))
+
+def noting_restore_new_lock(root,relative,manager):
+    """``manager`` unchanged, after ``note_restore_new_lock``: for a lock opened in a ``with`` header."""
+    note_restore_new_lock(root,relative)
+    return manager
+
+def _named(items):
+    return items[0] if len(items)==1 else '%s and %s'%(', '.join(items[:-1]),items[-1])
+
+def same_name_locks_note(name,stage,kept=()):
+    """kittrial-9oyn r2 SN2, r3 item 10: what a restore-new refusal leaves, naming every file.
+
+    ``stage`` is how far restore-new got: None (only the interface lock admin.main takes first), 'office'
+    (and office-service.lock), 'backup' (and backups/NAME.lock) or 'restore' (and backups/NAME.restore.lock).
+    The interface lock is named when this run took it. A lock file this run created is told apart from one
+    that was already there (``RESTORE_NEW_LOCKS``; a lock with no record counts as created). ``kept`` names
+    what this run made and could not remove. "Nothing was changed." only when this run created nothing."""
+    locks=[INTERFACE_LOCK_NAME] if INTERFACE_LOCK_NAME in RESTORE_NEW_LOCKS else []
+    if stage in ('office','backup','restore'):locks.append('office-service.lock')
     if stage in ('backup','restore'):locks.append('backups/%s.lock'%name)
     if stage=='restore':locks.append('backups/%s.restore.lock'%name)
-    if len(locks)==1:
-        return ('Nothing was restored and no project was created; the only file restore-new has written is its '
-                'empty lock file %s.'%locks[0])
-    return ('Nothing was restored and no project was created; the only files restore-new has written are its '
-            'empty lock files %s and %s.'%(', '.join(locks[:-1]),locks[-1]))
+    created=[lock for lock in locks if RESTORE_NEW_LOCKS.get(lock,True)]
+    there=[lock for lock in locks if not RESTORE_NEW_LOCKS.get(lock,True)]
+    kept=list(kept)
+    if not created and not kept:
+        return 'Nothing was changed.'
+    text='Nothing was restored and no project was created'
+    if created:
+        text+=('; the only file restore-new has written is its empty lock file %s' if len(created)==1 else
+               '; the only files restore-new has written are its empty lock files %s')%_named(created)
+    text+='.'
+    if there:
+        text+=(' The lock file %s was already there and was left as it was.' if len(there)==1 else
+               ' The lock files %s were already there and were left as they were.')%_named(there)
+    if kept:
+        text+=(' restore-new could not remove %s, which it made; it is kept.' if len(kept)==1 else
+               ' restore-new could not remove %s, which it made; they are kept.')%_named(kept)
+    return text
 
 def same_name_web_projects(root):
     """kittrial-9oyn r2 SN2: the project map of the live web state, ``{}`` for a runtime with none, or ValueError.
@@ -9642,6 +9686,10 @@ def same_name_web_projects(root):
             elif not all(isinstance(project,dict) and isinstance(project.get('name'),str)
                          for project in projects.values()):
                 problem='a project in it is not an object with a text name'
+            elif not all(type(project.get('archived')) is bool for project in projects.values()):
+                # kittrial-9oyn r3 item 8: the web readers take any truthy value as archived; only a JSON
+                # boolean is an answer, anything else (missing included) is refused.
+                problem='a project in it has an archived field that is not true or false'
             else:
                 return projects
     raise ValueError('restore-new --same-name: the web state %s cannot be read (%s), so an archived project '
@@ -9660,7 +9708,7 @@ def refuse_same_name_held(root,name,locked=None):
     ``locked`` naming the lock stage once the office lock and the backup lock are held, so a project or an
     archive that appeared in between is seen; that refusal names the lock files it leaves."""
     import project_creation
-    tail='Nothing was changed.' if locked is None else same_name_locks_note(name,locked)
+    tail=same_name_locks_note(name,locked)
     path=project_dir(root,name)
     held=path.exists() and (not path.is_dir() or any(path.iterdir()))
     if held or project_creation.read_record(root,name) is not None:
@@ -9669,11 +9717,10 @@ def refuse_same_name_held(root,name,locked=None):
     try:
         projects=same_name_web_projects(root)
     except ValueError as error:
-        if locked is None:raise
         raise ValueError(str(error).replace('Nothing was changed.',tail)) from None
     for project in projects.values():
         if project['name'].lower()==name.lower() \
-                    and project.get('archived') is True:
+                    and project['archived'] is True:
             raise ValueError('restore-new --same-name: the web state of this runtime lists project %s as '
                              'archived. Restore into a runtime that does not hold it. %s'%(name,tail))
 
@@ -9751,8 +9798,11 @@ def hold_same_name_source(root,name):
         if made_parent:
             try:parent.rmdir()  # only while empty
             except OSError:pass
+        # kittrial-9oyn r3 item 10: what this call made and could not remove is named, never passed over.
+        kept=[str(path.relative_to(root)) for path in (held,parent if made_parent else None)
+              if path is not None and os.path.lexists(str(path))]
         raise ValueError('restore-new --same-name: could not keep a copy of the source backup in restore-held/ (%s). '
-                         '%s'%(str(error)[:200],same_name_locks_note(name,'restore'))) from None
+                         '%s'%(str(error)[:200],same_name_locks_note(name,'restore',kept=kept))) from None
 
 @contextmanager
 def http_restore_hold(root,args):
@@ -9767,15 +9817,27 @@ def http_restore_hold(root,args):
     # kittrial-9oyn R7: restore-new --same-name needs the web service stopped, with or without the state flag.
     command='restore-new --same-name' if same_name else '--restore-http-state'
     again='run restore-new again' if same_name else None
-    fd=office_service_lock(root,command=command,again=again)
+    # kittrial-9oyn r3 item 10 (A-R2-04): every refusal from here names the lock files this run created (the
+    # office lock included, with --restore-http-state too), never "Nothing was changed." after creating one.
+    note_restore_new_lock(root,'office-service.lock')
+    try:
+        fd=office_service_lock(root,command=command,again=again)
+    except ValueError as error:
+        # Refused before the open (no POSIX lock): the office lock file was not created.
+        if not os.path.lexists(str(root/'office-service.lock')):
+            RESTORE_NEW_LOCKS.pop('office-service.lock',None)
+        stage='office' if 'office-service.lock' in RESTORE_NEW_LOCKS else None
+        raise ValueError(str(error).replace('Nothing was changed.',same_name_locks_note(args.destination,stage))) \
+            from None
     try:
         live,_=resolve_http_state_path(root)
         if same_name:
             refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON,
                                         again=', then run restore-new again',command=command,
-                                        tail=same_name_locks_note(args.project,'office'))
+                                        tail=same_name_locks_note(args.destination,'office'))
         else:
-            refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON)
+            refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON,
+                                        tail=same_name_locks_note(args.destination,'office'))
         yield
     finally:
         import fcntl
@@ -14262,10 +14324,16 @@ def main():
     participating=command in ('interface-apply','interface-reconcile','interface-verify','interface-report',
         'record-reconcile','reference-reconcile','capability-reconcile',
         'void-record','anchor-release','operators','restore-new')
-    if root_arg is not None and participating:
-        with interface_lock.held(Path(root_arg)):
-            return _main()
-    return _main()
+    # kittrial-9oyn r3 item 10: restore-new's refusals name the lock files this run created.
+    RESTORE_NEW_LOCKS.clear()
+    try:
+        if root_arg is not None and participating:
+            if command=='restore-new':note_restore_new_lock(root_arg,INTERFACE_LOCK_NAME)
+            with interface_lock.held(Path(root_arg)):
+                return _main()
+        return _main()
+    finally:
+        RESTORE_NEW_LOCKS.clear()
 
 
 def _main():
@@ -16127,12 +16195,12 @@ def _main():
         # kittrial-9oyn: --same-name is checked first, before the lock or anything is created.
         if args.same_name and args.project!=args.destination:
             raise ValueError('--same-name restores a backup into the project of the same name: give the name twice '
-                             '(restore-new NAME NAME --same-name). Nothing was changed.')
+                             '(restore-new NAME NAME --same-name). '+same_name_locks_note(args.destination,None))
         if args.same_name and args.without_coordination:
             raise ValueError('--same-name cannot be combined with --without-coordination: a same-name restore keeps '
                              'the web integration marks of the coordination sidecar bound to the project, so it '
-                             'needs a usable sidecar. Restore into a new name for a native-only restore. Nothing '
-                             'was changed.')
+                             'needs a usable sidecar. Restore into a new name for a native-only restore. '
+                             +same_name_locks_note(args.destination,None))
         refuse_retired_name(root,args.destination)
         backup=root/'backups'/args.project
         if not backup.is_dir():raise ValueError('Source backup missing')
@@ -16140,7 +16208,8 @@ def _main():
             raise ValueError('Restore requires a different destination; to restore into the same name in a runtime '
                              'that does not hold it, add --same-name.')
         if args.same_name:refuse_same_name_held(root,args.destination)
-        with http_restore_hold(root,args), backup_lock(root,args.project):
+        with http_restore_hold(root,args), \
+                noting_restore_new_lock(root,'backups/%s.lock'%args.project,backup_lock(root,args.project)):
             # kittrial-9oyn r2 SN2: again under the office lock (and the backup lock), so a project or an
             # archive written since the check above is seen.
             if args.same_name:refuse_same_name_held(root,args.destination,locked='backup')
@@ -16235,6 +16304,7 @@ def _main():
                         # stop or Ctrl-C in add-project, in the native restore, or in what follows it.
                         import fcntl
                         (root/'backups').mkdir(exist_ok=True)
+                        note_restore_new_lock(root,'backups/%s.restore.lock'%args.destination)
                         restoring=restore_lock_path(root,args.destination).open('a')
                         fcntl.flock(restoring,fcntl.LOCK_EX)
                         # ``step`` is a one-word holder: ``finish_restore`` names the provisioning step
