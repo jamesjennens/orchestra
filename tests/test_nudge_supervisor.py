@@ -163,6 +163,20 @@ class TypingTests(unittest.TestCase):
                 self.assertEqual(('if-shell', '-F', '-t', '%1', CONDITION), calls[1][:5])
                 self.assertIn('-l -- "it\'s \\"x\\" \\$HOME\\; \\#{a}"', calls[1][6])
 
+    def test_the_tmux_adapter_respawns_only_on_its_server_and_only_says_so_when_that_branch_ran(self):
+        # R755-13: the respawn is the branch of an if-shell on the server found at the lookup, in ONE tmux command.
+        for answer, respawned in (((0, supervisor.RESPAWNED + '\n'), True), ((0, supervisor.REFUSED + '\n'), False),
+                                  ((0, ''), False), ((1, supervisor.RESPAWNED + '\n'), False)):
+            with self.subTest(answer=answer):
+                terminal, calls = supervisor.TmuxTerminal('%1'), []
+                terminal._run = lambda *args, answer=answer: calls.append(args) or (
+                    (0, 'a %1 100 200\n') if args[-1] == RESOLVE else answer)
+                self.assertEqual(respawned, terminal.restart(['copilot', '--resume']))
+                self.assertEqual(2, len(calls))
+                self.assertEqual(('if-shell', '-F', '-t', '%1', '#{&&:#{==:#{pid},100},#{==:#{start_time},200}}',
+                                  'respawn-pane -k -t %1 "copilot --resume" ; display-message -p orchestra-respawned',
+                                  'display-message -p orchestra-refused'), calls[1])
+
     @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
     def test_on_a_private_tmux_server_the_text_is_typed_when_free_and_nothing_is_typed_in_copy_mode(self):
         base = tempfile.mkdtemp(prefix='nudge-tmux-')
