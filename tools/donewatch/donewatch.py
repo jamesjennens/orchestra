@@ -10,8 +10,9 @@ markers::
 
 ``stat`` without ``-L`` only lstats: it follows no link in the final component, opens no file, runs nothing and
 writes nothing. For its OWN user it runs no program: a forked child of this one walks down from the root, one descriptor
-at a time, through no link and onto no other mount, and only from a root shown to be that user's. The child has the same
-time limit as a call.
+at a time, through no link and into no folder with another device number than the root's, and only from a root shown to
+be that user's. That is a device boundary, not a mount boundary: a bind mount from the same device passes it, and
+markers are not checked for it. The child has the same time limit as a call.
 
 A watch that fired, went stale (by this program's own clock) or found the wrong kind of file is pruned in the same
 pass. Hard caps refuse a new watch with a sentence; nothing is ever dropped silently. Each pass writes one line, plus
@@ -245,6 +246,25 @@ class Call:
         self.user, self.argv, self.roots = user, argv, roots
 
 
+@contextlib.contextmanager
+def waitable_children():
+    """While SIGCHLD is ignored, the system reaps children and their exit status is lost: subprocess then reports 0.
+
+    A program is born with that if whoever started it ignored the signal. So it is set to its default meanwhile.
+    """
+    ignored = signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+    if ignored:
+        try:
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        except ValueError:  # not the main thread, which the program never is
+            raise NotLaunched
+    try:
+        yield
+    finally:
+        if ignored:
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
+
 class Runner:
     """Runs one call: ``(exit code, stdout)``, or None when it ran out of time or printed more than OUTPUT_LIMIT.
 
@@ -256,6 +276,7 @@ class Runner:
     def __init__(self):
         self.left = {}
 
+    @waitable_children()
     def __call__(self, argv, timeout):
         key = tuple(argv[:argv.index('--')])
         if key in self.left and self.left[key].poll() is None:
@@ -312,6 +333,10 @@ NO_RECORD = {errno.ENOENT, errno.EACCES}
 REFUSALS = ('refused-not-directory', 'refused-root-not-own')
 VOID, SEEN, OWN, ABSENT = b'void', b'seen', b'own', b'-'
 FIELD = re.compile(rb'([0-9a-f]{1,8}):([0-9]{1,19})')
+#: What Child.reap() gives for a child whose exit status nobody can confirm. It is never a success.
+LOST = 'lost'
+#: Linux lists a process's open descriptors here.
+OPEN_FDS = '/proc/self/fd'
 
 
 def open_folder(name, within=None):
@@ -370,30 +395,44 @@ class Child:
         self.left = None
 
     def __call__(self, work, timeout):
+        try:
+            with waitable_children():
+                return self.launch(work, timeout)
+        except NotLaunched:
+            return None
+
+    def launch(self, work, timeout):
         if self.left is not None and self.reap(self.left, 0) is None:
             return None
         self.left = None
         deadline = time.monotonic() + timeout
         try:
-            reader, writer = os.pipe()
+            ends = list(os.pipe())  # the ends this process still has to close
         except OSError:
             return None
+        reader, writer = ends
+        pid = output = status = None
         try:
             pid = os.fork()
-        except OSError:
-            close_all([reader, writer])
-            return None
-        if pid == 0:
-            self.run(work, writer)
-        status = None
-        try:
+            if pid == 0:
+                self.run(work, writer)
             os.close(writer)
+            ends.remove(writer)
             with os.fdopen(reader, 'rb') as stream:
+                ends.remove(reader)
                 output = Runner.collect(stream, deadline)
             if output is not None:
                 status = self.reap(pid, deadline - time.monotonic())
+        except Exception:  # whatever broke here: the answer did not come whole, and the pass goes on
+            output = None
         finally:
-            if status is None and self.reap(pid, 0) is None:  # still ours, so its number is no other process's
+            if pid == 0:
+                os._exit(1)  # an interrupt before run() had begun; the child must never act as its parent
+            # An end whose close failed is closed once more: this process has one thread, so no other file can have
+            # its number by now.
+            close_all(ends)
+            if pid is not None and status is None and self.reap(pid, 0) is None:
+                # Still ours, so its number is no other process's.
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGKILL)
                 if self.reap(pid, KILL_WAIT) is None:
@@ -404,31 +443,34 @@ class Child:
     def run(work, writer):
         """The child's whole life; it never returns. A child that hangs must hold nothing of this program's.
 
-        It was born with copies of all descriptors, and a copy of a lock file's keeps the lock. So only the pipe stays.
+        It was born with copies of all descriptors, and a copy of a lock file's keeps the lock. So it closes all but the
+        pipe FIRST, before anything that can block. It closes what the system lists, not what the limit on descriptors
+        suggests: the limit may have been lowered since one was opened. Without that list it does not look.
         """
         code = 1
         try:
-            os.dup2(writer, 3)
-            null = os.open(os.devnull, os.O_RDWR)
-            for fd in range(3):
-                os.dup2(null, fd)
-            os.closerange(4, max(os.sysconf('SC_OPEN_MAX'), 65536))  # -1: no limit
+            for name in os.listdir(OPEN_FDS):
+                if int(name) != writer:
+                    with contextlib.suppress(OSError):  # the one that made the list is closed already
+                        os.close(int(name))
+            while os.open(os.devnull, os.O_RDWR) < 2:  # the lowest free numbers: stdin, stdout and stderr
+                pass
             answer = work()
             while answer:
-                answer = answer[os.write(3, answer):]
+                answer = answer[os.write(writer, answer):]
             code = 0
         finally:
             os._exit(code)  # no exception, no exit handler and no buffered output of the parent gets past this
 
     @staticmethod
     def reap(pid, seconds):
-        """The child's wait status once it has ended, or None if it has not within ``seconds``."""
+        """The child's wait status once it has ended, LOST if nobody can tell it any more, or None if it still runs."""
         deadline, pause = time.monotonic() + seconds, 0.0005
         while True:
             try:
                 ended, status = os.waitpid(pid, os.WNOHANG)
-            except ChildProcessError:  # this process ignores SIGCHLD, so the system reaped it: as subprocess does
-                return 0
+            except ChildProcessError:  # it has gone, and somebody else was told how it ended
+                return LOST
             if ended:
                 return status
             remaining = deadline - time.monotonic()
@@ -602,7 +644,7 @@ class Watcher:
         root = self.root_of(user, folder)
         if user == self.own_user:
             answer = self.child(lambda: self.root_answer(root), self.call_timeout)
-            if answer is None:
+            if answer in (None, VOID):
                 raise Refused('the root %s could not be looked at (that failed, or took more than %g seconds)'
                               % (root, self.call_timeout))
             if answer != OWN:
@@ -702,8 +744,7 @@ class Watcher:
         fd, reason = open_own_root(root)
         if reason:
             return reason.encode('ascii')
-        close_all([fd])
-        return OWN
+        return VOID if close_all([fd]) else OWN  # as in look(): a failed close voids it
 
     def answer(self, watches):
         """One line per watch, in their order; own_looks() reads it."""

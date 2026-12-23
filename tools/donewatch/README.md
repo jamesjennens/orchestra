@@ -88,12 +88,14 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    mtime before 1970. If one lane must not be able to hold up another's watches, give each lane user roots that no
    other configured user shares.
 
-   **The program's own user:** the child's answer is checked as a call's is. If the child runs out of time, crashes or
-   answers anything that is not whole and valid, none of that user's watches has evidence in that pass: none fires, is
+   **The program's own user:** the child's answer is checked as a call's is. If the child runs out of time, crashes,
+   answers anything that is not whole and valid, or ends in a way this program cannot confirm as a success, or if the
+   pipe to it fails, none of that user's watches has evidence in that pass: none fires, is
    refused or is dropped, except by its TTL. If only one watch's look fails, or finds an mtime out of range, only that
    watch has no evidence. Either way the pass line counts one error for that user. The child is killed at the limit. If
    it does not end even then (a hung mount can block it in the kernel), the pass goes on, and the same running process
-   makes no second child until the first has gone. The child holds no lock, so it never blocks another `run`.
+   makes no second child until the first has gone. Before anything else the child closes every file it was born with, so
+   it holds no lock and never blocks another `run`.
 
    sudo runs as root, so this program may not be allowed to stop a call that hangs. It then stops waiting, and the
    **same running process** launches no new call for that user (each pass counts an error) until the old one has
@@ -206,7 +208,7 @@ The recommended narrowing is a sudoers rule allowing **only `stat`**:
 For a folder of another account, always register that account, even if an ACL lets the PM read it. Looking as the PM
 would let the lane point the look at anything the PM may see. `add` refuses a watch under the program's own user when
 its root belongs to another account, is not there, or is not a real folder (a link to one is not). It also refuses if
-the root cannot be looked at within 15 seconds.
+the look at the root fails in any way, even when it closes the root again, or takes more than 15 seconds.
 
 ## What it trusts, and what it does not
 
@@ -221,8 +223,12 @@ the root cannot be looked at within 15 seconds.
     one. It opens no marker.
   - So a link in the root's place or below it is refused, and nothing behind it is looked at, even if someone who may
     write in your folder plants it during the look.
-  - A folder below the root that is on another file system than the root (a mount, or a subvolume with its own device
-    number) is refused as not a directory of that tree. To watch inside a mount, give the mount itself as the root.
+  - **A device boundary:** a folder below the root whose device number differs from the root's (most mounts, or a
+    subvolume with a number of its own) is refused as not a directory of that tree. To watch inside a mount, give the
+    mount itself as the root. This is not a full mount boundary. It has two exceptions:
+    - a bind mount of a folder from the **same** device has the same number, so the look goes into it;
+    - **markers** are not checked for their device, so a file mounted over a marker's name is judged like any other.
+      (On some overlay file systems a normal file has another number than its folder.)
   - The PM needs read **and** search permission (`r` and `x`) on the root and on each folder below it, since the look
     opens them. A root the PM may only search is refused, and its watch is dropped. A folder below it that the PM may
     only search gives no evidence, so its watch waits until its TTL.
@@ -257,4 +263,6 @@ One bounded `stat` per lane user per pass is simpler and costs little.
   kittrial-5bb.755.
 - **GNU `stat` only:** it needs `/usr/bin/stat` from GNU coreutils (for `--printf`) and `/usr/bin/sudo`. With
   another `stat`, every call fails and is counted in `errors`; nothing fires.
+- **Linux's `/proc`:** the child that looks for the program's own user lists its open files in `/proc/self/fd`. Where
+  that is missing, it does not look: `add` refuses, and each pass counts an error.
 - **POSIX only:** it refuses to start on a system that is not POSIX, though it still imports everywhere.
