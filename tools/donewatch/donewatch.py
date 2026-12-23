@@ -64,11 +64,19 @@ SEGMENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 DONE = re.compile(r'DONE-[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 SIBLING = re.compile(r'(?:BLOCKED|QUESTION|QUESTIONS)-[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 WATCH_ID = re.compile(r'w-[0-9a-f]{12}', re.ASCII)
-RECORD = re.compile(rb'([0-9a-f]{1,8}) (-?[0-9]{1,20}) (/.*)')
+RECORD = re.compile(rb'([0-9a-f]{1,8}) ([0-9]{1,19}) (/.*)')
+#: What the two fields of a record may hold; anything else did not come from a working stat.
+MTIME_MAX = 2 ** 63 - 1
+MODE_MAX = 0o177777
+FILE_TYPES = {stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK, stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK}
 
 
 class Refused(Exception):
     """The program will not start, or will not add a watch: the sentence says why."""
+
+
+class NotLaunched(Exception):
+    """No process was started for a call: the user's last one still runs, or the program cannot be executed."""
 
 
 def effective_interval(seconds):
@@ -95,8 +103,11 @@ def stamp(now):
 
 # ----------------------------------------------------------------------------------------------- private files
 
-def open_private(path, flags=os.O_RDONLY, what='the config file', create=False):
-    """Open one of this program's own files without following a link; judge it by fstat of the SAME descriptor."""
+def open_private(path, flags=os.O_RDONLY, what='the config file', create=False, exact=False):
+    """Open one of this program's own files without following a link; judge it by fstat of the SAME descriptor.
+
+    With ``exact`` its mode must be 600 and nothing else; without, its group and others must have no access.
+    """
     if os.name != 'posix':
         raise Refused('the permissions of %s cannot be checked on this system' % what)
     flags |= os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
@@ -116,6 +127,8 @@ def open_private(path, flags=os.O_RDONLY, what='the config file', create=False):
             raise Refused('%s is readable by its group or others; run chmod 600 on it' % what)
         if info.st_uid != os.getuid():
             raise Refused('%s belongs to another user' % what)
+        if exact and stat.S_IMODE(info.st_mode) != 0o600:
+            raise Refused('the mode of %s is not 600; run chmod 600 on it' % what)
         return fd
     except BaseException:
         os.close(fd)
@@ -123,15 +136,20 @@ def open_private(path, flags=os.O_RDONLY, what='the config file', create=False):
 
 
 def check_home(folder):
-    """The folder of the config also holds the locks, the state and the log: only its owner may change its names."""
+    """The folder of the config also holds the locks, the state and the log: only its owner may change its names.
+
+    The caller gives a resolved path, so a link here means that it was swapped after that.
+    """
     if os.name != 'posix':
         raise Refused('the permissions of the config folder cannot be checked on this system')
     try:
-        info = os.stat(folder)
+        info = os.lstat(folder)
     except FileNotFoundError:
         raise
     except OSError:
         raise Refused('the config folder cannot be checked')
+    if not stat.S_ISDIR(info.st_mode):
+        raise Refused('the config folder is not a folder')
     if info.st_uid != os.getuid():
         raise Refused('the config folder belongs to another user')
     if info.st_mode & 0o022:
@@ -229,7 +247,8 @@ class Runner:
     """Runs one call: ``(exit code, stdout)``, or None when it ran out of time or printed more than OUTPUT_LIMIT.
 
     stdout is bounded WHILE it is read; stderr is never collected. sudo runs as root, so the kill may be refused: then
-    the wait ends anyway, the output is discarded, and the same user gets no new call until the old one has gone.
+    the wait ends anyway, the output is discarded, and the same user gets no new call (NotLaunched) until the old one
+    has gone. Only this object remembers that: another process, or this program restarted, does not know of it.
     """
 
     def __init__(self):
@@ -238,11 +257,14 @@ class Runner:
     def __call__(self, argv, timeout):
         key = tuple(argv[:argv.index('--')])
         if key in self.left and self.left[key].poll() is None:
-            return None
+            raise NotLaunched
         self.left.pop(key, None)
         deadline = time.monotonic() + timeout
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, env=dict(ENV))
+        try:
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, env=dict(ENV))
+        except OSError:
+            raise NotLaunched
         try:
             output = self.collect(process.stdout, deadline)
             if output is None:
@@ -289,9 +311,12 @@ def _own_user():
 class Watcher:
     def __init__(self, config_path, clock=time.time, monotonic=time.monotonic, out=None, own_user=None,
                  call_timeout=CALL_TIMEOUT, runner=None):
-        self.home = os.path.dirname(os.path.abspath(config_path))
+        # Resolved ONCE, as the kernel would (a link before a '..' counts): the config and every file beside it are
+        # opened under this one checked folder, never under the path as it was given.
+        folder, name = os.path.split(config_path)
+        self.home = os.path.realpath(folder or os.curdir)
         check_home(self.home)
-        self.config = load_config(config_path)
+        self.config = load_config(self.path(name))
         self.clock, self.monotonic = clock, monotonic
         self.out = out or (lambda line: print(line, flush=True))
         self.own_user = own_user if own_user is not None else _own_user()
@@ -318,6 +343,17 @@ class Watcher:
                     return root
         raise Refused('the folder must be 1 to %d plain folders below a root configured for %s'
                       % (MAX_SEGMENTS, user))
+
+    def own_root(self, root):
+        """True if the program's own user owns ``root``, False if another does, None if that cannot be seen.
+
+        For its own user the program looks without sudo, so its own rights bound the look and not the lane's. That is
+        right only in a tree of its own.
+        """
+        try:
+            return os.lstat(root).st_uid == os.getuid()
+        except OSError:
+            return None
 
     def check_watch(self, watch):
         """Raise Refused if a watch (from add, or from the state file) is outside the closed model."""
@@ -427,6 +463,10 @@ class Watcher:
         watch = {'id': 'w-' + secrets.token_hex(6), 'user': user, 'dir': folder, 'done': done, 'blocked': blocked,
                  'registered_at': self.clock(), 'ttl': ttl_hours * 3600}
         self.check_watch(watch)
+        root = self.root_of(user, folder)
+        if user == self.own_user and not self.own_root(root):
+            raise Refused('the root %s does not belong to %s, the user this program runs as; register the lane user '
+                          'who owns it instead' % (root, user))
         with self.state_lock():
             watches = self.load_state()
             limits = self.config['limits']
@@ -483,8 +523,9 @@ class Watcher:
         """``{path: (mode, mtime)}`` from one call, or None when the call is not evidence.
 
         The answer counts only when it is whole: complete lines, each one a record of a path that was asked for, no
-        path twice, every root there, and every path there when the exit code is 0. Exit 1 is ordinary: a marker that
-        does not exist yet has no record. What a missing DIRECTORY record means is judge()'s to say.
+        path twice, every field within its domain, every root there, and every path there when the exit code is 0.
+        Exit 1 is ordinary: a marker that does not exist yet has no record. What a missing DIRECTORY record means is
+        judge()'s to say. NotLaunched passes through: run_pass() counts it.
         """
         asked = set(call.argv[call.argv.index(PRINTF) + 2:])
         try:
@@ -502,7 +543,10 @@ class Watcher:
             path = match and match.group(3).decode('utf-8', 'replace')
             if not match or path not in asked or path in seen:
                 return None
-            seen[path] = (int(match.group(1), 16), int(match.group(2)))
+            mode, mtime = int(match.group(1), 16), int(match.group(2))
+            if mtime > MTIME_MAX or mode > MODE_MAX or stat.S_IFMT(mode) not in FILE_TYPES:
+                return None
+            seen[path] = (mode, mtime)
         # A refused sudo exits 1 like a missing path does: only the roots' own records prove the call ran.
         if not all(root in seen for root in call.roots) or (code == 0 and len(seen) != len(asked)):
             return None
@@ -542,24 +586,33 @@ class Watcher:
         except Refused as error:
             self.say('%s donewatch pass ABORTED state: %s' % (when, error))
             return None
-        calls = self.plan_calls(watches)
+        # A stored watch of the own user whose root now belongs to another account: refused, and never looked at.
+        foreign = {w['id'] for w in watches if w['user'] == self.own_user
+                   and self.own_root(self.root_of(w['user'], w['dir'])) is False}
+        calls = self.plan_calls([w for w in watches if w['id'] not in foreign])
         users = len({w['user'] for w in watches})
-        counts = {'watches': len(watches), 'users': users, 'calls': 0, 'sudo': 0, 'fired': 0, 'stale': 0,
-                  'refused': 0, 'errors': 0}
+        counts = {'watches': len(watches), 'users': users, 'calls': 0, 'launched': 0, 'sudo': 0, 'fired': 0,
+                  'stale': 0, 'refused': 0, 'errors': 0}
         results = {}
         for call in calls:
-            if counts['calls'] >= users:
-                self.say('%s donewatch pass ABORTED calls-guard calls=%d users=%d' % (when, counts['calls'] + 1, users))
+            if counts['calls'] >= users or call.user in results:
+                self.say('%s donewatch pass ABORTED calls-guard calls=%d users=%d user=%s'
+                         % (when, counts['calls'] + 1, users, call.user))
                 return None
             counts['calls'] += 1
-            counts['sudo'] += 1 if call.privileged else 0
-            seen = self.call(call)
+            try:
+                seen = self.call(call)
+                counts['launched'] += 1
+                counts['sudo'] += 1 if call.privileged else 0
+            except NotLaunched:
+                seen = None
             if seen is None:
                 counts['errors'] += 1
             results[call.user] = seen
         pruned, lines = set(), []
         for watch in watches:
-            verdict, detail = self.judge(watch, results.get(watch['user']), now)
+            verdict, detail = ('refused', 'refused-root-not-own') if watch['id'] in foreign else \
+                self.judge(watch, results.get(watch['user']), now)
             if verdict == 'fired':
                 for kind, path, mtime in detail:
                     lines.append('%s donewatch FIRED %s %s %s %s mtime=%d' % (when, kind, watch['user'], path,
@@ -585,10 +638,10 @@ class Watcher:
                 self.say('%s donewatch pass ABORTED state: %s' % (when, error))
                 aborted = True
         counts['elapsed'] = self.monotonic() - started
-        self.say('%s donewatch pass watches=%d users=%d calls=%d sudo=%d fired=%d stale=%d refused=%d errors=%d '
-                 'elapsed=%.2fs' % (when, counts['watches'], counts['users'], counts['calls'], counts['sudo'],
-                                    counts['fired'], counts['stale'], counts['refused'], counts['errors'],
-                                    counts['elapsed']))
+        self.say('%s donewatch pass watches=%d users=%d calls=%d launched=%d sudo=%d fired=%d stale=%d refused=%d '
+                 'errors=%d elapsed=%.2fs' % (when, counts['watches'], counts['users'], counts['calls'],
+                                              counts['launched'], counts['sudo'], counts['fired'], counts['stale'],
+                                              counts['refused'], counts['errors'], counts['elapsed']))
         return None if aborted else counts
 
     # ----------------------------------------------------------------------------------------------- output
@@ -614,7 +667,7 @@ class Watcher:
                     raise Refused('the log file is larger than this program ever makes it; move it away')
                 if size and size + len(data) > LOG_MAX_BYTES:
                     with contextlib.suppress(FileNotFoundError):
-                        os.close(open_private(log + '.1', what='the old log file'))
+                        self.check_old_log(log + '.1')
                     os.replace(log, log + '.1')  # at most two files of the cap each
                     os.close(fd)
                     fd = -1
@@ -626,7 +679,16 @@ class Watcher:
                     os.close(fd)
 
     def open_log(self):
-        return open_private(self.path(LOG_NAME), os.O_WRONLY | os.O_APPEND, what='the log file', create=True)
+        return open_private(self.path(LOG_NAME), os.O_WRONLY | os.O_APPEND, what='the log file', create=True, exact=True)
+
+    @staticmethod
+    def check_old_log(path):
+        fd = open_private(path, what='the old log file', exact=True)
+        try:
+            if os.fstat(fd).st_size > LOG_MAX_BYTES:
+                raise Refused('the old log file is larger than this program ever makes it; move it away')
+        finally:
+            os.close(fd)
 
 
 # ------------------------------------------------------------------------------------------------------- CLI
