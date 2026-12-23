@@ -3,6 +3,7 @@ import unittest
 from unittest import mock
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 from test_lane_nudge_carrier import CarrierCase
 import wake_delivery
@@ -44,8 +45,9 @@ class InboxRouteContracts(CarrierCase):
                              {'recipient': recipient, 'carrier': carrier, 'kind': 'parked'},
                              token=self.tokens['carl'])
         self.assertEqual(200, reply.status, reply.data)
+        since = datetime.fromtimestamp(self.service._now() - 3600, timezone.utc).isoformat()
         item = {'task': self.project + '-overdue', 'source': 'episode',
-                'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
+                'since': since, 'age_seconds': 2700}
         with mock.patch.object(self.backend, 'wake_snapshot', return_value={'items': [], 'complete': True}), \
              mock.patch.object(self.backend, 'owed_for_wake', create=True,
                                return_value={'items': [item], 'complete': True}):
@@ -79,8 +81,9 @@ class InboxRouteContracts(CarrierCase):
         self.assertEqual(200, enrolled.status, enrolled.data)
         ordinary = {'project': self.project, 'recipient': actor, 'task': self.project + '-normal',
                     'source': 'assignment-episode', 'reason': 'assignment', 'role': 'member'}
+        since = datetime.fromtimestamp(self.service._now() - 3600, timezone.utc).isoformat()
         owed = {'task': self.project + '-owed', 'source': 'owed-episode',
-                'since': '2026-01-01T00:00:00Z', 'age_seconds': 2700}
+                'since': since, 'age_seconds': 2700}
         with mock.patch.object(self.backend, 'wake_snapshot', return_value={'items': [ordinary], 'complete': True}), \
              mock.patch.object(self.backend, 'owed_for_wake', return_value={'items': [owed], 'complete': True}):
             first = self.request('GET', path, token=secret)
