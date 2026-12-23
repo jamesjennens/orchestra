@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -246,7 +247,7 @@ def private_tmux(path, base, executable):
     """Write a wrapper that runs ``executable`` on a private server only: the adapter takes one executable."""
     with open(path, 'w', encoding='utf-8') as handle:
         handle.write('#!/bin/sh\nTMUX_TMPDIR=%s; export TMUX_TMPDIR; unset TMUX\nexec %s -f /dev/null -L k755r2 "$@"\n'
-                     % (base, executable))
+                     % (shlex.quote(base), shlex.quote(executable)))
     os.chmod(path, 0o700)
 
 

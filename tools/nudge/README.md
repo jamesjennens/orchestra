@@ -15,10 +15,10 @@ requests (`GET /v1/me/nudges`), and for each request for a lane in its config it
    lane's configured `harness` and the last non-empty screen line matches its `prompt` **in full** (an empty pattern is refused at start), and
    the pane is not in tmux copy or scroll mode and not dead. The check and the typing are one tmux `if-shell -F`
    command that prints which branch ran; if the pane turned blocked after the earlier look, nothing is typed. Otherwise it types
-   nothing and answers `failed not-at-prompt`; no terminal at all is `failed no-session`.
+   nothing and answers `failed not-at-prompt`; no terminal at all is `failed no-session` (see "The target must be exact").
 2. `restart`: restarts the lane's own `start_command` in the terminal, waits up to a minute for the harness
    at its prompt, then types the fixed `restart` text (`restarted`); no command or no prompt is
-   `failed start-failed`.
+   `failed start-failed`. No terminal to restart is `failed no-session`, and nothing is started.
 3. A terminal that fails under it (tmux timeout, tmux gone) is answered `failed no-session`; the supervisor does
    not die holding the claim. A request id that is not `nudge-` and 24 hex digits is skipped and never used in a
    URL or a log line.
@@ -30,19 +30,25 @@ task, a comment or the board: it calls those four routes and no others.
 
 ## The target must be exact
 
-tmux matches a bare session name by **prefix**: with only `orc-x2` running, `-t orc-x` reaches `orc-x2`, so a
-nudge for one lane could be typed into another. Each lane's `target` must therefore name one pane exactly, in one
-of three forms:
+Each lane's `target` must have one of two forms:
 
-- `=SESSION:` (the session's active pane; the `=` asks tmux for the exact name, the `:` names its window, which
-  `capture-pane` needs);
-- `=SESSION:W.P` (window and pane by number; a window name is matched by prefix too, so only numbers);
-- `%N` (a pane id, as `tmux display-message -p '#{pane_id}'` prints it).
+- `=SESSION:` (the active pane of the session with exactly this name). SESSION is 1 to 64 characters, each an ASCII
+  letter, a digit, `_` or `-`. Write the `=` and the `:`.
+- `%N` (a pane id, as `tmux display-message -p '#{pane_id}'` prints it in that pane).
 
-Anything else (`orc-x`, `=orc-x` without the colon, `orc-x:0`) is **refused at start** with a sentence that names
-the three forms; the program never rewrites a target. The supervisor also counts a terminal as present only when
-tmux prints a pane id for it: tmux answers an exact target that is gone with no error and no output.
-(kittrial-5bb.755)
+Anything else is **refused at start**: a name without the `=` or the `:` (`orc-x`, `=orc-x`), a window or pane number
+(`=orc-x:0.1`), a session id (`$0`), any other character in the name. The refusal states the two forms and names the
+lane by its position in the file ("lane 3"); it never repeats the lane's key, the target or any other text of the
+config. The program never rewrites a target. Rename a session whose name does not fit, or use its `%N`.
+
+Why (seen on tmux 3.2a): with only `orc-x2` running, `-t orc-x` reached `orc-x2`; and a target with a window or pane
+number that did not exist was answered with another pane of the session.
+
+Before each look at the terminal, before typing and before a restart, the supervisor asks tmux for the target's session
+name and pane id. The session name must be exactly SESSION, or the pane id exactly `%N`; it then acts by that pane id.
+Any other answer, or none, means there is no session: nothing is typed, nothing is restarted, and a `resume` or a
+`restart` is answered `failed no-session`. If the pane goes away after a restart was carried out, the answer is
+`failed start-failed` when the harness never reached its prompt. (kittrial-5bb.755)
 
 ## The config holds the credential
 
@@ -57,5 +63,5 @@ Get the credential from the account that owns the lane: make an agent for that a
 ## Limits of this reference
 
 It is tested with a fake terminal and on a private tmux server; the tmux adapter is a thin one (`display-message`, `capture-pane`,
-`if-shell` with `send-keys`, `respawn-pane`), always with the exact target from the config. Check your harness's prompt pattern by hand before you trust it, as the wake
+`if-shell` with `send-keys`, `respawn-pane`); the target from the config is only looked up, and the pane id found is what it acts on. Check your harness's prompt pattern by hand before you trust it, as the wake
 README says of its own command. One instance per lane set: it keeps no lock file.

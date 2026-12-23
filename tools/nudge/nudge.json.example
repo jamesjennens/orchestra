@@ -1,4 +1,5 @@
 {
+  "comment": "target is =SESSION: (SESSION is 1 to 64 ASCII letters, digits, _ or -) or a %N pane id; anything else is refused at start. When no such session or pane exists, nothing is typed or restarted and the answer is failed no-session.",
   "server": "https://REPLACE.example.invalid",
   "token": "REPLACE_WITH_THE_NUDGES_CREDENTIAL",
   "lanes": {
