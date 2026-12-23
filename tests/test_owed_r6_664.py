@@ -426,6 +426,15 @@ class R6DriftSensitivityTests(_SiblingOwedR6Harness):
         return merged, first, tasks, first_calls, observed.get('wread')
 
     def test_R6_R5_3_shrink_asserts_drift_and_stale_growth_uses_full_pages(self):
+        def assert_snapshot_pages(calls, first_page):
+            first_args = ['--on-me', '--limit', '100', '--offset', '0', '--stale-offset', '0']
+            second_args = ['--on-me', '--limit', '100', '--offset',
+                           str(first_page.get('next_offset') or 0), '--stale-offset',
+                           str(first_page.get('stale_next_offset') or 0)]
+            expected = [first_args, second_args]
+            self.assertEqual(expected, calls[:2], calls)
+            self.assertEqual(expected, calls[2:], calls)
+
         # 1. Fresh-total shrink (101 -> 100) with a full 100-item page 1 and empty page 2:
         #    asserts the detected count_drift flag itself (independent of total > len(items)).
         with self.subTest(case='total-shrink-101-to-100-asserts-drift'):
@@ -437,7 +446,7 @@ class R6DriftSensitivityTests(_SiblingOwedR6Harness):
             p2 = _valid_wait_page(items=[], total=100, next_offset=None)
             merged, first, tasks, calls, wread = self._run_pager_and_http(p1, p2)
             self.assertTrue(merged.get('count_drift'), merged)
-            self.assertEqual(2, len(calls), calls)
+            assert_snapshot_pages(calls, p1)
             self.assertIn('beta-ok', tasks)
             self.assertTrue(first['truncated'], first)
             self.assertFalse(first['complete'], first)
@@ -461,7 +470,7 @@ class R6DriftSensitivityTests(_SiblingOwedR6Harness):
             self.assertEqual(102, len(merged['stale']))
             self.assertIsNone(merged['stale_next_offset'])
             self.assertTrue(merged.get('count_drift'), merged)
-            self.assertEqual(2, len(calls), calls)
+            assert_snapshot_pages(calls, p1)
             self.assertIn('beta-ok', tasks)
             self.assertEqual(102, len(wread['stale']))
             self.assertTrue(first['truncated'], first)
@@ -478,7 +487,7 @@ class R6DriftSensitivityTests(_SiblingOwedR6Harness):
             p2 = _valid_wait_page(stale=[], stale_count=100, stale_next_offset=None)
             merged, first, tasks, calls, wread = self._run_pager_and_http(p1, p2)
             self.assertTrue(merged.get('count_drift'), merged)
-            self.assertEqual(2, len(calls), calls)
+            assert_snapshot_pages(calls, p1)
             self.assertIn('beta-ok', tasks)
             self.assertTrue(first['truncated'], first)
             self.assertFalse(first['complete'], first)
@@ -505,7 +514,7 @@ class R6DriftSensitivityTests(_SiblingOwedR6Harness):
             )
             merged, first, tasks, calls, wread = self._run_pager_and_http(p1, p2)
             self.assertTrue(merged.get('count_drift'), merged)
-            self.assertEqual(2, len(calls), calls)
+            assert_snapshot_pages(calls, p1)
             self.assertIn('beta-ok', tasks)
             self.assertTrue(first['truncated'], first)
             self.assertFalse(first['complete'], first)

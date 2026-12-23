@@ -87,6 +87,18 @@ class OwedReadRobustness(OwedFixtureMixin, TeamHarness):
                 self.assertTrue(response.data.get('wake_error'), response.data)
                 self.service.state.pop(field, None)
 
+    def test_reconciliation_index_error_preserves_display_and_reports_unavailable(self):
+        import http_service
+        before = self.owed(self.olive)
+        self.assertEqual(200, before.status, before.data)
+        with mock.patch.object(http_service.ApiHandler, '_canonical_owed_for_reconciliation',
+                               side_effect=IndexError('fixture'), create=True):
+            after = self.owed(self.olive)
+        self.assertEqual(200, after.status, after.data)
+        for field in ('items', 'unavailable', 'truncated', 'complete'):
+            self.assertEqual(before.data[field], after.data[field], field)
+        self.assertTrue(after.data.get('wake_error'), after.data)
+
     def test_age_only_repeated_owed_read_does_not_save(self):
         first = self.owed(self.olive)
         self.assertEqual(200, first.status, first.data)
