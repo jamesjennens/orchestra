@@ -29,17 +29,18 @@ superseded by a later assessment of the same assessor; the newest effective one 
 ``claims_did_not_match`` counts the refuted claims of effective assessments by kind, failed
 attestations, and inline ``claim_mismatch`` tags on request-changes items.
 
-KNOWN DEVIATION, a void's validity (the model is decided, kittrial-5bb.669; not built here): "voided
-by ... a coordinator" is judged at EVERY read against the author's live standing (the account's role
-and state, an agent's coordinator grant and its credential; ``http_service._score_coordinators`` and
-``work._scores_coordinators`` build that set). So a grant taken back, an account lowered or disabled,
-or a key that lapses, expires or is rotated stops counting the voids it made at the next read, and a
-grant given again makes them count again: key lifetimes move scores. The decided model fixes a void's
-validity when it is made and stores the authority evidence with it; a later lapse, expiry or rotation
-never un-voids anything and a new key never restores voids; only a credential revoked as compromised
-lists the voids made with it for an explicit, recorded operator un-void. No new mechanism in a fix
-round: this paragraph is the record, and the slice's tests
-(``test_the_grant_is_judged_live_at_the_write_and_at_every_read``) pin the reading as it stands.
+A void's validity (kittrial-5bb.669): a void by the assessor's own hand stands on that. A void by
+STANDING - an account's role, an agent's coordinator grant, a server-side operator - is written with
+the authority evidence of the moment it is made (``void_authority``: the kind of grant, its holder,
+the credential a grant was judged through, the project, the time) and counts for as long as that
+evidence is valid on its face and names the record's own author. A grant taken back, an account
+lowered or disabled, or a key that lapses, expires or is rotated changes no score, and a new key
+restores nothing: key lifetimes never move scores. A void written before the model carries no
+evidence and is judged live against ``coordinators``, as it was. The one exception is compromise: a
+credential revoked AS COMPROMISED states the time, and the voids made with it after that time are
+LISTED (``listed_voids``) for review - the listing moves no score, and one is reversed only by an
+explicit, recorded operator void of the void record (``admin.py void-record``), read under
+``operators``, never automatically.
 
 Rounds: a supersedes revision chain on one contribution is ONE delivery (one round per non-withdrawn
 contribution); a ``follows`` delivery and a contribution written after a withdrawal each start a new
@@ -62,6 +63,7 @@ from pathlib import Path
 import fault_clear
 import lane_state
 import read_cache
+import recovery
 import record_json
 import review_recommendations
 import review_workflow
@@ -101,6 +103,13 @@ ASSESSMENT_FIELDS = frozenset({'schema_version', 'operation', 'operation_id', 't
 ASSESSMENT_OPTIONAL = frozenset({'refuted_items', 'subject_model', 'assessor_model', 'supersedes'})
 REFUTED_ITEM_FIELDS = frozenset({'id', 'kind', 'note'})
 VOID_FIELDS = frozenset({'schema_version', 'operation', 'operation_id', 'task', 'target_comment_id', 'reason'})
+#: The authority evidence a void by standing is stored with, under one key the caller never sends
+#: (kittrial-5bb.669): ``role`` is an account's standing in a project, ``agent-grant`` a coordinator
+#: grant an agent holds through one credential, ``operator`` a server-side operator on the host.
+VOID_AUTHORITY_FIELD = 'authority'
+VOID_AUTHORITY_FIELDS = frozenset({'kind', 'holder', 'credential_id', 'project', 'time'})
+VOID_AUTHORITY_KINDS = ('role', 'agent-grant', 'agent-self', 'operator')
+VOID_REVERSED_KIND = 'score-assessment-void'
 REVIEW_MODEL_FIELDS = frozenset({'schema_version', 'operation', 'operation_id', 'task', 'target_comment_id',
                                  'review_operation', 'declared_model'})
 #: The score fields a review payload may piggyback (stripped before ``review_workflow.validate``).
@@ -259,6 +268,76 @@ def validate_void(payload, task):
     review_workflow.identity(payload['target_comment_id'])
     review_workflow.text(payload['reason'], 'reason', NOTE_LIMIT)
     review_workflow.plain_text(payload['reason'], 'reason')
+
+
+def validate_void_authority(evidence):
+    """Refuse authority evidence that is not exact (kittrial-5bb.669): an unknown kind, a blank
+    holder, a grant that names no credential, a role or an operator that names one, a standing in
+    no project, a time that does not read as a moment. ``ValueError`` names what is wrong."""
+    if not isinstance(evidence, dict) or frozenset(evidence) != VOID_AUTHORITY_FIELDS:
+        raise ValueError('Invalid score void authority fields')
+    if evidence['kind'] not in VOID_AUTHORITY_KINDS:
+        raise ValueError('Invalid score void authority kind')
+    if not isinstance(evidence['holder'], str) or not evidence['holder'].strip():
+        raise ValueError('Invalid score void authority holder')
+    if evidence['kind'] in ('agent-grant', 'agent-self'):
+        if not isinstance(evidence['credential_id'], str) or not evidence['credential_id'].strip():
+            raise ValueError('An agent grant stands through one credential: the evidence names none')
+    elif evidence['credential_id'] is not None:
+        raise ValueError('Only an agent grant stands through a credential')
+    if not isinstance(evidence['project'], str) or not evidence['project'].strip():
+        raise ValueError('A standing is held in a project: the evidence names none')
+    if moment(evidence['time']) is None:
+        raise ValueError('Invalid score void authority time')
+
+
+def void_authority(kind, holder, *, credential_id=None, project=None, at=None):
+    """The authority evidence of a void by standing (kittrial-5bb.669), as the writer stores it.
+
+    ``kind`` is ``'role'`` (``holder`` is an account whose live role in ``project`` carries
+    ``coordinate``), ``'agent-grant'`` (``holder`` is an agent whose coordinator grant in
+    ``project`` is in effect, judged through the credential ``credential_id``) or ``'operator'``
+    (``holder`` is a server-side operator of the host, for the host route and the CLI). ``at`` is
+    the moment the standing was judged on: an aware ``datetime``, its ISO-8601 text, or a POSIX
+    timestamp. The fold reads the evidence as it stands and never asks the live authority again, so
+    it must be exact: anything malformed raises ``ValueError`` here, before anything is written.
+    """
+    if isinstance(at, datetime):
+        at = at.astimezone(timezone.utc) if at.tzinfo is not None else at.replace(tzinfo=timezone.utc)
+    elif isinstance(at, (int, float)) and not isinstance(at, bool):
+        at = datetime.fromtimestamp(at, tz=timezone.utc)
+    elif isinstance(at, str):
+        parsed = moment(at)
+        if parsed is None:
+            raise ValueError('Invalid score void authority time')
+        at = parsed
+    if isinstance(at, datetime):
+        at = at.strftime('%Y-%m-%dT%H:%M:%S.%fZ') if at.microsecond else at.strftime('%Y-%m-%dT%H:%M:%SZ')
+    evidence = {'kind': kind, 'holder': holder, 'credential_id': credential_id, 'project': project, 'time': at}
+    validate_void_authority(evidence)
+    return evidence
+
+
+def _evidence_names(evidence, author):
+    """Whether authority evidence names ``author`` as its holder: an agent's grant is the agent's
+    own (a party's key); a role or an operator's is an account's (the standing key, which keeps a
+    worker label, so ``usr_.../worker1`` never stands as the account)."""
+    if evidence['kind'] in ('agent-grant', 'agent-self'):
+        return _key(evidence['holder']) == _key(author)
+    return _standing_key(evidence['holder']) == _standing_key(author)
+
+
+def operator_authority(actor, operators, project, at=None):
+    """The authority evidence of a void by a host operator's own standing (kittrial-5bb.669), for
+    the host route and the CLI, or ``None`` when ``actor`` is on no operator list.
+
+    ``operators`` is the host's allowlist as ``recovery.records`` reads it. A caller not on it has
+    no standing here, and the write is refused as every void by standing without evidence is.
+    """
+    keys = {_standing_key(name) for name in (operators or ()) if isinstance(name, str)}
+    if not isinstance(actor, str) or _standing_key(actor) not in keys:
+        return None
+    return void_authority('operator', actor, project=project, at=at)
 
 
 def validate_review_model(payload, task):
@@ -482,18 +561,25 @@ def _task_issue(rows, task, what):
     return dict(matches[0], comments=[c for c in (matches[0].get('comments') or []) if isinstance(c, dict)])
 
 
-def _retry(issue, kind, operation_id, actor, body, what):
+def _retry(issue, kind, operation_id, actor, body, what, stored_view=None):
     """The reconciled answer for an exact retry, ``None`` when the operation id is new.
 
     The same operation id with a different payload or actor is refused: one operation id names one
-    record, so a retry can never rewrite what an earlier request stored.
+    record, so a retry can never rewrite what an earlier request stored. ``stored_view`` maps a
+    stored payload to what the caller's ``body`` is compared with (a void's stored authority
+    evidence is the kit's, not the caller's: kittrial-5bb.669).
     """
     for comment in issue['comments']:
         found, stored = _classify(comment.get('text'))
         if found != kind or not isinstance(stored, dict) or stored.get('operation_id') != operation_id:
             continue
         same_author = review_workflow.author_key(comment.get('author')) == review_workflow.author_key(actor)
-        if same_author and canonical_bytes(stored) == body:
+        try:
+            comparable = stored_view(stored) if stored_view is not None else stored
+            same_body = canonical_bytes(comparable) == body
+        except (TypeError, ValueError):
+            same_body = False
+        if same_author and same_body:
             return dict(comment_id=str(comment.get('id')), reconciled=True, task=stored.get('task'),
                         operation_id=operation_id)
         raise ValueError('%s refused: Operation ID %s already names a different %s or actor; nothing was written.'
@@ -566,11 +652,20 @@ def _subject(issue, payload, what):
                      % (what, payload['subject_comment_id'], payload['task']))
 
 
-def execute_void(rows, task, actor, payload, run, coordinators=None):
+def execute_void(rows, task, actor, payload, run, coordinators=None, authority=None):
     """Write one ``score-assessment-void-v1`` comment: an assessment's own assessor, or a coordinator, retires it.
 
     ``coordinators`` names the actors allowed to void anybody's assessment; by default only the
-    assessor who wrote it may. An exact retry reconciles like :func:`execute_assessment`.
+    assessor who wrote it may. A void by standing (anybody's but the assessor's own) must also
+    name that standing (kittrial-5bb.669): ``authority`` is the evidence of the moment
+    (:func:`void_authority`), exact and naming ``actor`` as its holder, and it is stored with the
+    record so the fold never asks the live authority again; a void by standing that cannot name
+    its standing is refused and nothing is written, an exact retry included. The assessor's own
+    void needs no standing evidence, but when ``authority`` is supplied with kind ``agent-grant``
+    or ``agent-self`` it is stored so compromise listing can surface the agent credential. An
+    exact retry reconciles like :func:`execute_assessment`:
+    the same operation id, the same actor and the same CALLER'S payload, the stored evidence
+    aside, so a retry under a later clock reconciles to the first record.
     """
     what = 'Score void'
     validate_void(payload, task)
@@ -592,7 +687,28 @@ def execute_void(rows, task, actor, payload, run, coordinators=None):
         raise ScorePermissionError('%s refused: only the assessor or a coordinator voids an assessment; nothing was written.'
                                    % what)
     body = canonical_bytes(payload)
-    again = _retry(issue, 'void', payload['operation_id'], actor, body, what)
+    if not is_assessor:
+        try:
+            validate_void_authority(authority)
+            names_author = authority['kind'] != 'agent-self' and _evidence_names(authority, actor)
+        except (ValueError, KeyError, TypeError):
+            names_author = False
+        if not names_author:
+            raise ScorePermissionError(
+                '%s refused: a void by standing must carry the authority evidence of the moment, naming its own '
+                'author as holder; nothing was written.' % what)
+        body = canonical_bytes(dict(payload, **{VOID_AUTHORITY_FIELD: dict(authority)}))
+    elif isinstance(authority, dict):
+        try:
+            validate_void_authority(authority)
+            if authority['kind'] in ('agent-grant', 'agent-self') and _evidence_names(authority, actor):
+                body = canonical_bytes(dict(payload, **{VOID_AUTHORITY_FIELD: dict(authority)}))
+        except (ValueError, KeyError, TypeError):
+            pass
+    # The retry compares the CALLER'S payload: the stored evidence is the kit's, written under the
+    # clock of the first request, and never makes an exact retry another record.
+    again = _retry(issue, 'void', payload['operation_id'], actor, canonical_bytes(payload), what,
+                   stored_view=lambda stored: {k: v for k, v in stored.items() if k != VOID_AUTHORITY_FIELD})
     if again is not None:
         return dict(again, target_comment_id=payload['target_comment_id'])
     return dict(_write(run, task, SCORE_ASSESSMENT_VOID_PREFIX, body),
@@ -802,13 +918,18 @@ class _Attributor:
 class _Fold:
     """The whole read's state: parameters, counters and the three accumulator tables."""
 
-    def __init__(self, now, days, own, project, nudges, coordinators, authority_state, model_records, clears):
+    def __init__(self, now, days, own, project, nudges, coordinators, authority_state, model_records, clears,
+                 operators=None):
         self.now = now
         self.window_start = None if days is None else now - timedelta(days=days)
         self.own = own
         self.project = project
         self.nudges = nudges
         self.coordinators = coordinators
+        #: The host's operators, as ``recovery.records`` reads them: only one of them, by a recorded
+        #: void of a void record, reverses a void (kittrial-5bb.669).
+        self.operators = recovery.configured_operators(operators)
+        self.authority_state = authority_state if isinstance(authority_state, dict) else {}
         self.attributor = _Attributor(model_records, authority_state)
         self.clears = clears
         self.tasks = 0
@@ -818,6 +939,10 @@ class _Fold:
         self.lanes = {}
         self.pairs = {}
         self.models = {}
+        #: Every void written by an agent's grant with evidence that names its author, each with the
+        #: task it stands on and whether an operator reversed it: what the compromise listing reads
+        #: once the fold is done (kittrial-5bb.669).
+        self.void_evidence = []
 
     def in_window(self, at):
         """A record with an unreadable time is kept (nothing is guessed), one before the window is not."""
@@ -963,7 +1088,9 @@ def _entries(fold, row):
 def _walk(entries):
     """Link the records of one task: contribution sequences, the reviews on them, and the rest by subject."""
     walked = {'by_id': {}, 'contributions': {}, 'sequences': [], 'reviews': [], 'recommends': [], 'responds': [],
-              'resolves': [], 'declines': [], 'assessments': {}, 'voids': {}, 'lane_records': {}}
+              'resolves': [], 'declines': [], 'assessments': {}, 'voids': {}, 'lane_records': {},
+              # The void records a configured operator reversed (``_reversed_voids``, set by the caller).
+              'reversed': frozenset()}
     last = {}
     for entry in entries:
         walked['by_id'][entry['cid']] = entry
@@ -1134,14 +1261,66 @@ def _score_responses(fold, walked):
                 acc.builder_findings['resolved_by_reviewer'] += 1
 
 
-def _effective(fold, assessments, voids, by_id, subject_key):
+def _reversed_voids(fold, row):
+    """The ids of the void records on ``row`` that a configured operator's valid record reverses
+    (kittrial-5bb.669).
+
+    ``recovery.records`` answers the operator voids that stand on their own provenance under the
+    host's operators (``admin.py void-record``: the author on the allowlist, the target's exact
+    bytes preserved, the record after its target), and a void of a void record is an explicit
+    un-void. With no operator configured nobody reverses anything. A row the reader cannot read
+    reverses nothing either: a read never fails on a recovery record.
+
+    Whether an un-void's validity is fixed when it is made, and whether an un-void may target a
+    void that is not listed, are held for a PM ruling (Slice 2 r5 review, item M5): the record is
+    still judged against the operators configured at the read, as here.
+    """
+    if not fold.operators:
+        return frozenset()
+    issue = dict(row, comments=[c for c in row.get('comments') or () if isinstance(c, dict)])
+    try:
+        _, targets, _ = recovery.records(issue, fold.operators)
+    except (ValueError, KeyError, TypeError):
+        return frozenset()
+    return frozenset(target for target, (payload, _) in targets.items()
+                     if payload['target_kind'] == VOID_REVERSED_KIND)
+
+
+def _void_stands(fold, void, reversed_ids):
+    """Whether a void that is not the assessor's own counts, read at the fold (kittrial-5bb.669).
+
+    A record the host's operator reversed by a recorded void of the void record counts for nothing.
+    Otherwise a void written with authority evidence stands on that evidence alone: valid on its
+    face and naming the record's own author, whatever became of the grant, the role, the account
+    or the key since. ``agent-self`` provenance records a credential's own-assessor void and never
+    confers coordinator standing. Evidence that is invalid or names another party counts for
+    nothing and is never redeemed by a live standing. A record written before the model carries no
+    evidence and is judged live against ``coordinators``, as it was.
+    """
+    if void['cid'] in reversed_ids:
+        return False
+    payload = void['p']
+    if VOID_AUTHORITY_FIELD in payload:
+        try:
+            evidence = payload[VOID_AUTHORITY_FIELD]
+            validate_void_authority(evidence)
+        except (ValueError, KeyError, TypeError):
+            return False
+        if evidence['kind'] == 'agent-self':
+            return False
+        return _evidence_names(evidence, void['author'])
+    return _standing_key(void['author']) in fold.coordinators
+
+
+def _effective(fold, assessments, voids, by_id, subject_key, reversed_ids=frozenset()):
     """``(newest effective assessment, self-ignored, voided, superseded)`` among the assessments of one subject.
 
     Self-assessments (the subject's own, by native author) are ignored on read, so a forged one planted
     by an older kit never counts; one whose ``subject_actor`` is not the subject's author is misdirected
-    and counts as malformed. An assessment voided by its own assessor or a coordinator is out. One that
-    a later standing assessment of the same assessor names in ``supersedes`` is out; the newest of the
-    rest is the reading.
+    and counts as malformed. An assessment voided by its own assessor is out, and one voided by standing
+    is out while that void stands (:func:`_void_stands`); a recorded operator reversal (``reversed_ids``)
+    is checked before either basis (s2r5-m3). One that a later standing assessment of the
+    same assessor names in ``supersedes`` is out; the newest of the rest is the reading.
     """
     standing, self_ignored, voided = [], 0, 0
     for entry in assessments:
@@ -1151,7 +1330,8 @@ def _effective(fold, assessments, voids, by_id, subject_key):
         if _key(entry['p'].get('subject_actor')) != subject_key:
             fold.malformed += 1
             continue
-        if any(_key(void['author']) == _key(entry['author']) or _standing_key(void['author']) in fold.coordinators
+        if any(void['cid'] not in reversed_ids
+               and (_key(void['author']) == _key(entry['author']) or _void_stands(fold, void, reversed_ids))
                for void in voids.get(entry['cid']) or ()):
             voided += 1
             continue
@@ -1180,7 +1360,8 @@ def _score_honest(fold, walked):
             continue
         effective, self_ignored, voided, superseded = _effective(
             fold, [a for a in walked['assessments'].get(record['entry']['cid']) or []
-                   if a['p'].get('subject_role') == 'builder'], voids, by_id, _key(record['author']))
+                   if a['p'].get('subject_role') == 'builder'], voids, by_id, _key(record['author']),
+            walked['reversed'])
         accs = fold.accs(record['author'], record['attr'])
         for acc in accs:
             honest = acc.honest
@@ -1208,7 +1389,8 @@ def _score_honest(fold, walked):
         about = [a for a in walked['assessments'].get(entry['cid']) or [] if a['p'].get('subject_role') == 'reviewer']
         if not about or not fold.in_window(entry['at']):
             continue
-        effective, self_ignored, voided, superseded = _effective(fold, about, voids, by_id, _key(entry['author']))
+        effective, self_ignored, voided, superseded = _effective(fold, about, voids, by_id, _key(entry['author']),
+                                                                walked['reversed'])
         for acc in fold.accs(entry['author'], entry['attr']):
             acc.honest['self_assessments_ignored'] += self_ignored
             acc.honest['assessments_voided'] += voided
@@ -1291,18 +1473,93 @@ def _score_nudges(fold):
             acc.stalls['stalled_nudges'] += 1
 
 
+def _collect_void_evidence(fold, task, walked):
+    """Keep every void written by an agent credential (``agent-grant`` or ``agent-self``) whose
+    evidence names its author, with the task it stands on and whether an operator reversed it: what
+    the compromise listing reads once the fold is done (kittrial-5bb.669). A void by a role or an
+    operator has no credential to be compromised, and a record whose evidence counts for nothing is
+    listed by nobody."""
+    for voids in walked['voids'].values():
+        for void in voids:
+            payload = void['p']
+            target = payload.get('target_comment_id')
+            if VOID_AUTHORITY_FIELD not in payload or not isinstance(target, str):
+                continue
+            try:
+                evidence = payload[VOID_AUTHORITY_FIELD]
+                validate_void_authority(evidence)
+            except (ValueError, KeyError, TypeError):
+                continue
+            if evidence['kind'] in ('agent-grant', 'agent-self') and _evidence_names(evidence, void['author']):
+                fold.void_evidence.append({'task': task, 'assessment_comment_id': target, 'void_comment_id': void['cid'],
+                                           'evidence': evidence, 'reversed': void['cid'] in walked['reversed']})
+
+
+def _compromise_times(authority_state):
+    """``credential id -> (the compromise time as stored, its moment)`` for every credential of the
+    registry view revoked AS COMPROMISED at a readable time (kittrial-5bb.669). The time is kept as
+    the registry states it, so a listing quotes the record and never re-formats it."""
+    credentials = authority_state.get('credentials') if isinstance(authority_state, dict) else None
+    found = {}
+    for cid, record in (credentials.items() if isinstance(credentials, dict) else ()):
+        if not isinstance(record, dict):
+            continue
+        at = moment(record.get('compromised_at'))
+        if at is not None:
+            found[str(cid)] = (record.get('compromised_at'), at)
+    return found
+
+
+def _listed_voids(fold):
+    """The voids made with a credential after the time it was revoked as compromised, for review
+    (kittrial-5bb.669).
+
+    The decision's one exception: a credential revoked AS COMPROMISED states the time, and a void
+    whose evidence stands through that credential, made strictly after it, is listed. The listing
+    moves no score - the void still stands, and is reversed only by a recorded operator un-void
+    (``reversed``) - and under ``scope='own'`` only the void maker's own lane sees its voids. The
+    time compared is the evidence's own, the moment the kit judged the standing and wrote the void;
+    a void made at or before the moment of the compromise is not listed. Deterministic order:
+    by task, assessment and void record.
+    """
+    compromises = _compromise_times(fold.authority_state)
+    if not compromises:
+        return []
+    listed = []
+    for record in fold.void_evidence:
+        evidence = record['evidence']
+        stated = compromises.get(evidence['credential_id'])
+        if stated is None:
+            continue
+        made = moment(evidence['time'])
+        if made is None or made <= stated[1]:
+            continue
+        if fold.own is not None and _key(evidence['holder']) not in fold.own:
+            continue
+        listed.append({'void_comment_id': record['void_comment_id'],
+                       'assessment_comment_id': record['assessment_comment_id'],
+                       'task': record['task'], 'credential_id': evidence['credential_id'],
+                       'agent_id': evidence['holder'], 'compromised_at': stated[0],
+                       'voided_at': evidence['time'], 'reversed': record['reversed']})
+    listed.sort(key=lambda entry: (entry['task'], entry['assessment_comment_id'], entry['void_comment_id']))
+    return listed
+
+
 def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=None, authority_state=None,
-                   nudges=None, project=None, coordinators=None, deadline=None):
+                   nudges=None, project=None, coordinators=None, deadline=None, operators=None):
     """The scores of every lane in ``rows`` (tracker export rows), or of the own lanes under scope ``own``.
 
     ``now`` defaults to the current UTC time; ``days`` is the window (1..365) a record's own time must
     fall in, a record with an unreadable time being kept rather than guessed. ``authority_state`` is
-    the agent registry view (``{'agents': {id: {...}}}``) the model attribution reads. ``nudges`` are
+    the agent registry view (``{'agents': {id: {...}}}``) the model attribution reads, and the registry
+    whose credentials' stated compromise times the listing reads (kittrial-5bb.669). ``nudges`` are
     stalled-prompt nudges, kept when their ``project_id`` is ``None`` or ``project``. ``coordinators``
-    names the actors allowed to void an assessment besides its assessor. Under ``scope='own'`` the own
-    set is ``own_actors`` exactly when the caller computed one (a caller that reads another party's
-    lane, as the per-agent route does, is not one of them), else ``actor`` alone; no other lane's
-    name or model appears anywhere in the result.
+    names the actors whose LIVE standing a void written before the evidence model is still judged by.
+    ``operators`` names the host's operators, under whom alone a recorded operator un-void reverses a
+    void (``None`` reads the host's ``ORCHESTRA_OPERATORS``, as ``recovery.records`` does). Under
+    ``scope='own'`` the own set is ``own_actors`` exactly when the caller computed one (a caller that
+    reads another party's lane, as the per-agent route does, is not one of them), else ``actor`` alone;
+    no other lane's name or model appears anywhere in the result, and no other lane's listed void.
     ``deadline`` is a ``time.monotonic()`` moment the fold must be done by: checked before every
     task AND once before the first, after the last and once the report is built, it raises
     ``ScoresBudgetExceeded`` instead of answering a report that is silently short or that ran
@@ -1326,7 +1583,7 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
     rows = [row for row in rows if isinstance(row, dict)]
     fold = _Fold(now, days, own, project, [n for n in (nudges or ()) if isinstance(n, dict)],
                  {_standing_key(name) for name in (coordinators or ()) if isinstance(name, str)},
-                 authority_state, _model_records(rows), _clears(rows))
+                 authority_state, _model_records(rows), _clears(rows), operators=operators)
     for row in rows:
         if budget_spent(deadline):
             raise ScoresBudgetExceeded('The scores read ran out of its work budget before every task was folded')
@@ -1336,6 +1593,10 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
         fold.comments += sum(1 for c in (row.get('comments') or ()) if isinstance(c, dict))
         entries = _entries(fold, row)
         walked = _walk(entries)
+        # The operator un-voids of this task's void records are decided before anything is scored
+        # on it: the fold reads a void as reversed or standing, never both.
+        walked['reversed'] = _reversed_voids(fold, row)
+        _collect_void_evidence(fold, row['id'], walked)
         _score_rounds(fold, walked)
         _score_reviews(fold, walked)
         _score_responses(fold, walked)
@@ -1356,6 +1617,7 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
         'by_lane': lanes,
         'by_lane_model': pairs,
         'by_model': models,
+        'listed_voids': _listed_voids(fold),
         'coverage': {'tasks': fold.tasks, 'comments': fold.comments, 'malformed_records': fold.malformed,
                      'unreadable_count': fold.unreadable,
                      'window_start': (fold.window_start.strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -1418,17 +1680,21 @@ def _stable_state(authority_state):
     return stable
 
 
-def _context_key(authority_state, nudges, coordinators, project_name):
+def _context_key(authority_state, nudges, coordinators, project_name, operators=None):
     """Digest of every non-tracker input of a cached report, for cache coherence.
 
     The authority document minus what every request rewrites (``VOLATILE_STATE_KEYS``, a user's
     password hash, an agent's last-seen stamp): a membership, a role, a coordinator grant or an
     agent's model history each move the key, while a session's last use does not. The project's
-    nudges and the coordinator set are digested with it. ``None`` state, no nudges and no
-    coordinators key as ``''`` (no authority context at all). A document that cannot be
-    canonicalised keys to a fresh random value, so it is never served from the cache.
+    nudges and the coordinator set are digested with it, and so are the two inputs of the void
+    model (kittrial-5bb.669) that live in volatile parts or outside the document: the host's
+    ``operators`` (under whom a recorded un-void reverses a void) and every credential's stated
+    compromise time (``credentials`` is volatile, so it is digested for that one field alone).
+    ``None`` state, no nudges, no coordinators and no operators key as ``''`` (no authority context
+    at all). A document that cannot be canonicalised keys to a fresh random value, so it is never
+    served from the cache.
     """
-    if authority_state is None and not nudges and not coordinators:
+    if authority_state is None and not nudges and not coordinators and not operators:
         return ''
     state = _stable_state(authority_state) if isinstance(authority_state, dict) else {}
     nudge_sig = [
@@ -1437,8 +1703,11 @@ def _context_key(authority_state, nudges, coordinators, project_name):
         if isinstance(n, dict) and n.get('project_id') in (None, project_name)
     ]
     coord_sig = sorted(_standing_key(c) for c in (coordinators or ()) if isinstance(c, str))
+    operator_sig = sorted(recovery.configured_operators(operators))
+    compromise_sig = sorted((cid, stated[0]) for cid, stated in _compromise_times(authority_state).items())
     try:
-        blob = canonical_bytes({'state': state, 'nudges': nudge_sig, 'coordinators': coord_sig})
+        blob = canonical_bytes({'state': state, 'nudges': nudge_sig, 'coordinators': coord_sig,
+                                'operators': operator_sig, 'compromises': compromise_sig})
     except (TypeError, ValueError, RecursionError):
         import uuid
         return 'unkeyed-' + uuid.uuid4().hex
@@ -1500,23 +1769,102 @@ def _stored_scores(raw, key, days, context, now):
     return result if isinstance(result, dict) and isinstance(result.get('coverage'), dict) else None
 
 
+def in_time_bucket(computed_at, now=None):
+    """Whether a report computed at ``computed_at`` (its ``generated_at``) is inside the time bucket
+    ending at ``now``: the rule a stored report is served by, wherever it is stored (Slice 2)."""
+    return _within_bucket({'computed_at': computed_at}, _now_of(now))
+
+
+def memory_signature(rows, authority_state, nudges, coordinators, project_name, operators=None):
+    """What a report kept in memory must still match to be served warm (Slice 2).
+
+    The file cache keys a report on the tracker's generation. A backend with neither a tracker
+    generation nor a cache file (the web service's in-process model) keeps the report with this
+    instead: a digest of the project's rows as the fold reads them (the tracker's half of the
+    fold's inputs) beside the authority-context digest ``_context_key`` (the registry's half, the
+    host's operators included: kittrial-5bb.669).
+    """
+    return (hashlib.sha256(canonical_bytes(rows)).hexdigest(),
+            _context_key(authority_state, nudges, coordinators, project_name, operators))
+
+
+def _computed_lately(raw, now):
+    """Whether ``raw`` is a cache file of this format computed inside the time bucket ending at
+    ``now``, read from its header line alone. The warm read asks this first, so a snapshot that
+    went stale with time alone costs neither the generation query nor the context digest."""
+    if raw is None:
+        return False
+    try:
+        header = record_json.loads(raw.decode('utf-8').partition('\n')[0])
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return False
+    return (isinstance(header, dict) and header.get('format') == CACHE_FORMAT
+            and header.get('kind') == CACHE_KIND and _within_bucket(header, now))
+
+
+def read_warm_project_scores(root, project, days=30, *, authority_state=None, nudges=None,
+                             coordinators=None, now=None, operators=None):
+    """A warm snapshot of the project's scores, or ``None``: never a cold read (Slice 2).
+
+    ``brief`` asks this (plan section 3 item 4 and section 4, mutant M7): a brief pays no export
+    and no fold, it only picks up what a scores read left in ``.read-cache/scores-v1.json``, and
+    only while that file would still answer the scores route itself (:func:`cached_project_scores`):
+    the same tracker generation (``read_cache.project_generation``), the same authority context
+    (``_context_key`` over ``authority_state``, the project's ``nudges``, the ``coordinators`` and
+    the host's ``operators``), the same ``days``, and computed inside
+    ``SCORES_CACHE_TIME_BUCKET_SECONDS``. So nothing a brief shows is older, or judged under another
+    registry, than what the caller's own scores read would show; which lane of it a caller may see
+    is the caller's rule (``briefing.attach_brief_scores``). A caller that names no authority
+    context is shown a snapshot computed under none. ``now`` is the moment the time bucket ends at
+    (the current time by default).
+
+    The steps are ordered by cost. A project with no cache directory costs one failed ``openat``
+    and a project whose snapshot went stale with time costs one small file read: neither is asked
+    for the tracker generation (one tracker query) nor for the context digest. Where the cache
+    directory cannot be pinned there is no cache, and so nothing warm (Slice 1 r2 review, SHOULD).
+    Nothing is written.
+    """
+    project = Path(project)
+    dir_fd, verdict = read_cache.pin_cache_directory(project)
+    if dir_fd is None:
+        return None
+    try:
+        if verdict != 'pinned':
+            return None
+        now_at = _now_of(now)
+        raw = read_cache.read_at(dir_fd, CACHE_FILE)
+        if not _computed_lately(raw, now_at):
+            return None
+        key = read_cache.project_generation(root, project.name)
+        if key is None:
+            return None
+        context = _context_key(authority_state, nudges, coordinators, project.name, operators)
+        stored = _stored_scores(raw, key, days, context, now_at)
+    finally:
+        os.close(dir_fd)
+    if stored is None:
+        return None
+    stored['coverage']['cache_hit'] = True
+    return stored
+
+
 def _fresh_scores(run, now, days, *, scope='all', actor=None, own_actors=None,
                   authority_state=None, nudges=None, project=None, coordinators=None, rows_loader=None,
-                  deadline=None):
+                  deadline=None, operators=None):
     rows = rows_loader() if callable(rows_loader) else record_json.loads_rows(run(['export', '--all']))
     if budget_spent(deadline):
         # The rows alone used up the budget: the fold is not started, and nothing partial is answered.
         raise ScoresBudgetExceeded('The scores read ran out of its work budget materializing the project')
     result = compute_scores(rows, now=now, days=days, scope=scope, actor=actor, own_actors=own_actors,
                             authority_state=authority_state, nudges=nudges, project=project,
-                            coordinators=coordinators, deadline=deadline)
+                            coordinators=coordinators, deadline=deadline, operators=operators)
     result['coverage']['cache_hit'] = False
     return result
 
 
 def cached_project_scores(root, project, run, now=None, days=30, *, scope='all', actor=None,
                           own_actors=None, authority_state=None, nudges=None, coordinators=None,
-                          rows_loader=None, budget_seconds=None):
+                          rows_loader=None, budget_seconds=None, operators=None):
     """Project scores served from ``.read-cache/scores-v1.json`` while the tracker generation is unchanged.
 
     The key is ``read_cache.project_generation`` (the tracker's HEAD); a project with no generation is
@@ -1531,7 +1879,8 @@ def cached_project_scores(root, project, run, now=None, days=30, *, scope='all',
     SHOULD): every read is computed fresh and nothing is written, because a read or a replace by
     pathname after a separate check is exactly what pinning exists to prevent. A corrupt or
     torn file is a miss and is rewritten, so the cache self-heals. ``coverage.cache_hit`` says
-    whether the cache answered.
+    whether the cache answered. ``operators`` (the host's, kittrial-5bb.669) is an input of the
+    context key and of the fold, like ``coordinators``.
 
     ``budget_seconds`` is the caller's whole work budget for this read. ONE deadline is taken
     from it before anything is materialized and asked of every step (``budget_spent``): a read
@@ -1546,13 +1895,14 @@ def cached_project_scores(root, project, run, now=None, days=30, *, scope='all',
     if scope != 'all':
         return _fresh_scores(run, now, days, scope=scope, actor=actor, own_actors=own_actors,
                              authority_state=authority_state, nudges=nudges, project=project.name,
-                             coordinators=coordinators, rows_loader=rows_loader, deadline=deadline)
+                             coordinators=coordinators, rows_loader=rows_loader, deadline=deadline,
+                             operators=operators)
     key = read_cache.project_generation(root, project.name)
     if key is None:
         return _fresh_scores(run, now, days, scope='all', authority_state=authority_state,
                              nudges=nudges, project=project.name, coordinators=coordinators,
-                             rows_loader=rows_loader, deadline=deadline)
-    context = _context_key(authority_state, nudges, coordinators, project.name)
+                             rows_loader=rows_loader, deadline=deadline, operators=operators)
+    context = _context_key(authority_state, nudges, coordinators, project.name, operators)
     now_at = _now_of(now)
     dir_fd, verdict = read_cache.pin_cache_directory(project)
     try:
@@ -1565,7 +1915,7 @@ def cached_project_scores(root, project, run, now=None, days=30, *, scope='all',
             return stored
         result = _fresh_scores(run, now, days, scope='all', authority_state=authority_state,
                                nudges=nudges, project=project.name, coordinators=coordinators,
-                               rows_loader=rows_loader, deadline=deadline)
+                               rows_loader=rows_loader, deadline=deadline, operators=operators)
         if budget_spent(deadline):
             # Every task was folded, but not in time: the answer is neither returned nor cached.
             raise ScoresBudgetExceeded('The scores read ran out of its work budget before the fold was done')
@@ -1684,7 +2034,8 @@ def _model_matches(row, wanted_model):
 
 
 def filter_scores(report, *, lane=None, model=None, limit=LIMIT_DEFAULT, offset=0, full=False):
-    """Filter and paginate one scores report (``by_lane``, ``by_lane_model``, ``by_model``).
+    """Filter and paginate one scores report (``by_lane``, ``by_lane_model``, ``by_model``; a
+    ``lane`` filter narrows ``listed_voids`` to that lane's own voids).
 
     ``full`` filters without paging: every matching row is returned and ``pagination.limit`` is
     ``None``. The cross-project roll-up reads whole reports this way and pages the MERGED lists
@@ -1696,8 +2047,8 @@ def filter_scores(report, *, lane=None, model=None, limit=LIMIT_DEFAULT, offset=
     lanes = list(report.get('by_lane') or [])
     pairs = list(report.get('by_lane_model') or [])
     models = list(report.get('by_model') or [])
-    if lane is not None and str(lane).strip():
-        want_lane = _key(str(lane).strip())
+    want_lane = _key(str(lane).strip()) if lane is not None and str(lane).strip() else None
+    if want_lane is not None:
         lanes = [r for r in lanes if _key(r.get('actor')) == want_lane]
         pairs = [r for r in pairs if _key(r.get('actor')) == want_lane]
         kept_models = {r.get('model') for r in pairs}
@@ -1720,6 +2071,11 @@ def filter_scores(report, *, lane=None, model=None, limit=LIMIT_DEFAULT, offset=
     out['by_lane'] = lanes
     out['by_lane_model'] = pairs
     out['by_model'] = models
+    if want_lane is not None and 'listed_voids' in report:
+        # A lane filter narrows the compromise listing to the voids that lane's own agent made, as it
+        # narrows the tables (kittrial-5bb.669).
+        out['listed_voids'] = [entry for entry in report.get('listed_voids') or ()
+                               if _key(entry.get('agent_id')) == want_lane]
     out['pagination'] = {
         'limit': limit, 'offset': offset,
         'total_lanes': total_lanes, 'total_lane_models': total_pairs, 'total_models': total_models,
@@ -1870,7 +2226,8 @@ def rescope_report_own(report, own_actors):
     is WHOLE (``pagination`` counts the rows it holds, nothing is cut). Paging is the caller's,
     once, after this: the caller reads whole reports, narrows the whole candidate and applies
     the client's filters and page exactly once (Slice 1 r2 review, item 3: applying the page
-    before and again after this narrowed a second page to nothing and counted one lane).
+    before and again after this narrowed a second page to nothing and counted one lane). The
+    compromise listing is narrowed the same way, to the void makers' own lanes (kittrial-5bb.669).
     """
     own = {_key(name) for name in (own_actors or ()) if isinstance(name, str) and name}
     lanes = [r for r in (report.get('by_lane') or []) if _key(r.get('actor')) in own]
@@ -1893,6 +2250,9 @@ def rescope_report_own(report, own_actors):
     out['by_lane'] = lanes
     out['by_lane_model'] = pairs
     out['by_model'] = models
+    if 'listed_voids' in report:
+        out['listed_voids'] = [entry for entry in report['listed_voids'] if isinstance(entry, dict)
+                               and _key(entry.get('agent_id')) in own]
     return filter_scores(out, full=True)
 
 
@@ -1908,6 +2268,7 @@ def merge_project_scores(entries, *, now=None, days=30, lane=None, model=None, l
     model_groups = {}
     model_actors = {}
     projects_meta = []
+    listed_voids = []
     tasks_total = comments_total = malformed_total = unreadable_total = 0
     scopes = set()
     for entry in entries:
@@ -1924,6 +2285,9 @@ def merge_project_scores(entries, *, now=None, days=30, lane=None, model=None, l
                               'tasks': int(cov.get('tasks', 0) or 0),
                               'comments': int(cov.get('comments', 0) or 0),
                               'cache_hit': bool(cov.get('cache_hit'))})
+        # Each project's listing is narrowed by its own read; the roll-up names the project on it.
+        listed_voids.extend(dict(void, project=pid) for void in report.get('listed_voids') or []
+                           if isinstance(void, dict))
         for row in report.get('by_lane') or []:
             lane_groups.setdefault(_key(row['actor']), []).append(row)
         for row in report.get('by_lane_model') or []:
@@ -1972,9 +2336,121 @@ def merge_project_scores(entries, *, now=None, days=30, lane=None, model=None, l
         'by_lane': lanes,
         'by_lane_model': pairs,
         'by_model': models,
+        'listed_voids': sorted(listed_voids, key=lambda entry: (
+            str(entry.get('project')), str(entry.get('task')), str(entry.get('assessment_comment_id')),
+            str(entry.get('void_comment_id')))),
         'coverage': {'tasks': tasks_total, 'comments': comments_total,
                      'malformed_records': malformed_total, 'unreadable_count': unreadable_total,
                      'window_start': window_start, 'projects_included': len(projects_meta)},
     }
     return filter_scores(merged, lane=lane, model=model, limit=limit, offset=offset)
+
+
+def index_lane_summaries(report):
+    """Build an O(N+M) lookup index over ``report['by_lane']`` and ``report['by_lane_model']``
+    so callers querying many candidates (e.g. an assignment roster page) avoid quadratic scans."""
+    if not isinstance(report, dict):
+        return {'by_lane': {}, 'primary_model': {}}
+    by_lane = {}
+    for row in report.get('by_lane') or ():
+        if isinstance(row, dict):
+            key = _key(row.get('actor'))
+            if key and key not in by_lane:
+                by_lane[key] = row
+    best_by_lane = {}
+    for pair in report.get('by_lane_model') or ():
+        if not isinstance(pair, dict):
+            continue
+        key = _key(pair.get('actor'))
+        if not key:
+            continue
+        pair_rounds = int((pair.get('rounds') or {}).get('total_rounds', 0) or 0)
+        pair_reviews = int((pair.get('reviewer_findings') or {}).get('reviews_completed', 0) or 0)
+        mname = pair.get('model') if isinstance(pair.get('model'), str) and pair.get('model') else UNSPECIFIED
+        rank = (-(pair_rounds + pair_reviews), mname == UNSPECIFIED, mname)
+        prev = best_by_lane.get(key)
+        if prev is None or rank < prev[0]:
+            best_by_lane[key] = (rank, mname)
+    return {'by_lane': by_lane, 'primary_model': {k: v[1] for k, v in best_by_lane.items()}}
+
+
+def compact_lane_summary(report, actor, index=None):
+    """Compact ~150-byte score summary for one lane (assignment picker & brief, Plan §3.3 & §3.4).
+
+    Returns ``None`` when ``actor`` has no score row in ``report['by_lane']``. Never defaults
+    unassessed claims to held: ``honest_claims`` is ``'unassessed'`` whenever ``held + missed == 0``.
+    Pass ``index=index_lane_summaries(report)`` when summarizing multiple lanes from one report.
+    """
+    if not isinstance(report, dict) or not isinstance(actor, str) or not actor.strip():
+        return None
+    target = _key(actor)
+    if isinstance(index, dict):
+        lane_row = (index.get('by_lane') or {}).get(target)
+        if lane_row is None:
+            return None
+        primary_model = (index.get('primary_model') or {}).get(target, UNSPECIFIED)
+    else:
+        lane_row = None
+        for row in report.get('by_lane') or ():
+            if isinstance(row, dict) and _key(row.get('actor')) == target:
+                lane_row = row
+                break
+        if lane_row is None:
+            return None
+        # Primary model for this lane in this report: highest activity (rounds + reviews), tie-break name.
+        primary_model = UNSPECIFIED
+        best_rank = None
+        for pair in report.get('by_lane_model') or ():
+            if not isinstance(pair, dict) or _key(pair.get('actor')) != target:
+                continue
+            pair_rounds = int((pair.get('rounds') or {}).get('total_rounds', 0) or 0)
+            pair_reviews = int((pair.get('reviewer_findings') or {}).get('reviews_completed', 0) or 0)
+            mname = pair.get('model') if isinstance(pair.get('model'), str) and pair.get('model') else UNSPECIFIED
+            rank = (-(pair_rounds + pair_reviews), mname == UNSPECIFIED, mname)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                primary_model = mname
+    rounds = lane_row.get('rounds') or {}
+    builder = lane_row.get('builder_findings') or {}
+    honest = lane_row.get('honest_totals') or {}
+    turnaround = lane_row.get('turnaround') or {}
+    stalls = lane_row.get('stalls') or {}
+    total_rounds = int(rounds.get('total_rounds', 0) or 0)
+    blocking = int(builder.get('blocking_received', 0) or 0)
+    held = int(honest.get('claims_held', 0) or 0)
+    missed = int(honest.get('claims_did_not_match', 0) or 0)
+    v2n = turnaround.get('verdict_to_next_round') or {}
+    d2v = turnaround.get('delivery_to_verdict') or {}
+    if int(v2n.get('count', 0) or 0) > 0 and v2n.get('median_seconds') is not None:
+        median_reply_s = v2n['median_seconds']
+    elif int(d2v.get('count', 0) or 0) > 0 and d2v.get('median_seconds') is not None:
+        median_reply_s = d2v['median_seconds']
+    else:
+        median_reply_s = None
+    mean_r = rounds.get('mean_rounds')
+    return {
+        'model': primary_model,
+        'rounds_avg': round(mean_r, 2) if isinstance(mean_r, (int, float)) else None,
+        'tasks_approved': int(rounds.get('tasks_approved', 0) or 0),
+        'honest_claims': ('%d/%d' % (held, held + missed)) if (held + missed) > 0 else 'unassessed',
+        'blocking_per_round': round(blocking / total_rounds, 2) if total_rounds > 0 else None,
+        'median_reply_s': median_reply_s,
+        'recent_stalls': int(stalls.get('own_move_stalls_total', 0) or 0),
+    }
+
+
+def format_compact_score_line(label, summary):
+    """Render one compact single-line brief summary for ``format_brief``."""
+    if not isinstance(summary, dict):
+        return None
+    model = str(summary.get('model') or UNSPECIFIED)
+    rounds_avg = '-' if summary.get('rounds_avg') is None else str(summary['rounds_avg'])
+    approved = int(summary.get('tasks_approved', 0) or 0)
+    honest = str(summary.get('honest_claims') or 'unassessed')
+    blocking = '-' if summary.get('blocking_per_round') is None else str(summary['blocking_per_round'])
+    reply = '-' if summary.get('median_reply_s') is None else ('%ds' % int(summary['median_reply_s']))
+    stalls = int(summary.get('recent_stalls', 0) or 0)
+    return ('%s: model=%s | rounds_avg=%s | approved=%d | honest=%s | blocking/round=%s | median_reply=%s | stalls=%d'
+            % (label, model, rounds_avg, approved, honest, blocking, reply, stalls))
+
 

@@ -52,6 +52,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 import actor_names
 import agent_prompts
 import bd_refusals
+import recovery
 from field_limits import DESCRIPTION_MAX, DESCRIPTION_TOO_LONG, MAX_ATTACHMENT_BYTES
 from review_workflow import TEXT_LIMITS, limited
 
@@ -790,6 +791,7 @@ class InProcessBackend:
         )
         self.serving_repos = dict(serving_repos or {})
         self.serving_target_ref = dict(serving_target_ref or {})
+        self._warm_scores = {}
 
     @staticmethod
     def _standards_error(err):
@@ -2726,8 +2728,20 @@ class InProcessBackend:
         return {'schema_version': 1, 'items': [],
                 'coverage': 'the in-process backend holds no native reference records'}
 
+    def _glance_waiting(self, area, actor, scope, area_rows):
+        """kittrial-5bb.650.5: the waiting read of one area for the glance view, over the rows the area's lanes
+        were read from, at the same scope and actor, as ``waiting_read`` reads it."""
+        from datetime import datetime, timezone
+        import program_view
+        import waits as waits_mod
+        rows, registry, operators, pdir = self._memory_wait_inputs(area, project_rows=area_rows)
+        return waits_mod.read(rows, actor, registry, list(program_view.GLANCE_WAITS_ARGS),
+                              now=datetime.fromtimestamp(self.service._now(), tz=timezone.utc), operators=operators,
+                              journal=pdir, scope=scope, project=area, authority_state=self.service.state)
+
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
-                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None):
+                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full',
+                releases_days=None):
         """kittrial-5bb.453: the program view from this backend's own link reads. It holds no native rows (a test may
         give some in ``native_rows``, {project: rows}), so a readable area has no open task and the program no
         requirement; the rules are the endpoint's (program_view, program_decisions), over the same link facts and
@@ -2741,6 +2755,18 @@ class InProcessBackend:
         page = entries[offset:offset + limit]
         memberships, users = self.service.program_link_people({project_id} | {area for area, _ in page})
         areas = []
+        expected, link_states = None, {}
+        if view == 'glance':
+            # kittrial-5bb.650.5: as the endpoint, from the program's own rows (here only what a test gives).
+            expected = program_view.expected_areas(native.get(project_id) or [],
+                                                   list(getattr(self, 'operators', ()) or ()))
+            page = program_view.order_by_expected(page, expected)
+            from copy import deepcopy
+            with self.service.store.lock:
+                glance_state = deepcopy(self.service.state)
+            glance_operators = list(getattr(self, 'operators', ()) or ())
+            decided = program_view.program_decisions_of(native.get(project_id) or [], project_id, glance_state,
+                                                        glance_operators, getattr(self, 'journals', None))
         for area, own in page:
             side = program_view.program_side(project_id, area, own, memberships, users)
             if side != 'in':
@@ -2755,6 +2781,7 @@ class InProcessBackend:
             with self.service.store.lock:
                 exists = area in self.service.state['projects']
             state = program_view.link_state(project_id, area, own, member, memberships, users)
+            link_states[area] = state
             if not exists or area not in set(readable or ()):
                 areas.append(program_view.area_row(area, state))
             else:
@@ -2764,8 +2791,30 @@ class InProcessBackend:
                 lane_page = self.lanes_read(
                     area, None, ['--idle-minutes', str(idle_minutes), '--limit', str(program_view.LANE_ROWS_MAX)],
                     lane_actor, scope=scope, project_rows=area_rows)
+                if view == 'glance':
+                    from datetime import datetime, timezone
+                    waiting = self._glance_waiting(area, lane_actor, scope, area_rows)
+                    releases = program_view.glance_releases(
+                        list(area_rows or []), datetime.fromtimestamp(self.service._now(), tz=timezone.utc),
+                        releases_days or program_view.RELEASES_DAYS)
+                    decisions = program_view.glance_decisions(decided, project_id, area, list(area_rows or []),
+                                                              glance_state, glance_operators,
+                                                              getattr(self, 'journals', None))
+                    milestones = program_view.glance_milestones(
+                        list(area_rows or []), datetime.fromtimestamp(self.service._now(), tz=timezone.utc))
+                    areas.append(program_view.glance_area_row(
+                        area, state, [], lane_page,
+                        program_view.glance_block(waiting, lane_page, releases, decisions, milestones)))
+                    continue
                 areas.append(program_view.area_row(
                     area, state, program_view.area_details([], lane_page['flags'], lane_page)))
+        if view == 'glance':
+            sides = {area: program_view.program_side(project_id, area, own, memberships, users)
+                     for area, own in entries}
+            result = program_view.glance_answer(project_id, areas, len(entries), offset, limit, expected,
+                                                program_view.not_linked(expected, sides, link_states))
+            result['is_program'] = program_view.accepted_area(items, project_id, memberships, users)
+            return result
         requirements = {'items': [], 'total': 0, 'next_offset': None, 'scope': program_view.REQUIREMENTS_SCOPE}
         import copy
         import program_decisions
@@ -3819,12 +3868,12 @@ class InProcessBackend:
                           project=project_id, authority_state=self.service.state,
                           extra_live_sessions=extra_live_sessions, comment_caller=comment_caller)
 
-    def _memory_wait_inputs(self, project_id):
+    def _memory_wait_inputs(self, project_id, project_rows=None):
         from sessions import read_registry
         rows = [dict(task, issue_type=task.get('issue_type') or 'task',
                      labels=task.get('labels') or [], dependencies=task.get('dependencies') or [],
                      comments=list(task.get('comments') or []))
-                for task in self._project_rows(project_id)]
+                for task in (self._project_rows(project_id) if project_rows is None else project_rows)]
         registry = getattr(self, 'session_registry', None)
         pdir = None
         root = getattr(self, 'root', None)
@@ -4154,15 +4203,17 @@ class InProcessBackend:
             raise invalid(str(err)) from None
 
     def _score_coordinators(self, project_id):
-        """Who may void any assessment in ``project_id`` on this backend: the project's owners
+        """Who holds ``coordinate`` in ``project_id`` now, on this backend: the project's owners
         and coordinators by role, superusers, and the agents whose coordinator grant is in
-        effect now (Slice 1 r5, review item 1). The grant lives in ``coordinator_grants`` and
+        effect (Slice 1 r5, review items 1 and 2). The grant lives in ``coordinator_grants`` and
         is judged live on both service clocks, as :func:`http_authority.agent_grant_effective`
-        judges a by-agent approval, so a revoked grant, a lowered account or a lapsed
-        credential ends the standing at the next read. A person's standing is judged live the
-        same way, by :func:`http_authority.still_coordinates`: a disabled owner, coordinator or
-        superuser is in no fold (Slice 1 r5 review, item 2). The write path and every read draw
-        the same rule."""
+        judges a by-agent approval; a person's standing by :func:`http_authority.still_coordinates`,
+        so a disabled owner, coordinator or superuser holds nothing. This is the WRITE's may-void
+        set: a void by standing is written only while its author is in it, with the evidence of
+        that moment on the record (kittrial-5bb.669). The fold asks for it for one thing alone,
+        a void record of an older kit that carries no evidence, which is judged live as it was;
+        a record with its evidence keeps the validity it had when it was written, whatever became
+        of the grant, the role, the account or the key since."""
         import http_authority
         with self.service.store.lock:
             state = self.service.state
@@ -4188,22 +4239,40 @@ class InProcessBackend:
         body['task'] = task['id']
         if body.get('operation') == agent_scores.VOID_OPERATION:
             # A void by a caller who is not the assessor is written only when the LIVE caller
-            # holds ``coordinate`` now (Slice 1 r5 review, item 1): the one admitted is the
-            # account of the session or the agent of the credential, never the actor the
-            # request names. So a worker credential of an owner's, whose actor reads as the
-            # owner's, voids nobody's assessment; and an owner sending a labelled actor of
-            # their own is refused the same way (the fold never reads ``usr_.../label`` as the
-            # account). What the fold honours at read is judged there, live, per record.
-            holder = None
+            # holds ``coordinate`` now (Slice 1 r5 review, item 1), and it is written with the
+            # authority evidence of that moment (kittrial-5bb.669): the one admitted is the
+            # account of the session, by role, or the agent of the credential, by its grant
+            # through that credential, never the actor the request names. So a worker credential
+            # of an owner's, whose actor reads as the owner's, voids nobody's assessment; and an
+            # owner sending a labelled actor of their own is refused the same way (the fold never
+            # reads ``usr_.../label`` as the account). What the fold honours at read is the
+            # evidence, fixed here: no later grant, role or key moves it.
+            authority = None
+            coordinators = set()
             try:
                 self.service.check_authority(principal, project_id, CAP_COORDINATE)
-                holder = principal.user_id if principal.via == 'session' else principal.agent_id
-            except HttpError:
-                pass
+                if principal.via == 'session':
+                    authority = agent_scores.void_authority(
+                        'role', principal.user_id, project=project_id, at=self.service._now())
+                    coordinators = {authority['holder']}
+                elif principal.agent_id:
+                    authority = agent_scores.void_authority(
+                        'agent-grant', principal.agent_id, credential_id=principal.credential_id,
+                        project=project_id, at=self.service._now())
+                    coordinators = {authority['holder']}
+            except (HttpError, ValueError):
+                if principal.agent_id and principal.credential_id:
+                    try:
+                        authority = agent_scores.void_authority(
+                            'agent-self', principal.agent_id, credential_id=principal.credential_id,
+                            project=project_id, at=self.service._now())
+                    except ValueError:
+                        authority = None
             return self._run_score_comment_write(
                 principal, project_id, task, actor,
-                lambda rows, run: agent_scores.execute_void(rows, task['id'], actor, body, run,
-                                                            coordinators={holder} if holder else set()))
+                lambda rows, run: agent_scores.execute_void(
+                    rows, task['id'], actor, body, run,
+                    coordinators=coordinators, authority=authority))
         body.setdefault('operation', agent_scores.ASSESSMENT_OPERATION)
         return self._run_score_comment_write(
             principal, project_id, task, actor,
@@ -4232,20 +4301,20 @@ class InProcessBackend:
                 'The scores read ran out of its work budget before the project was read')
         parsed = agent_scores.parse_read_args(list(args))
         rows = self._score_rows(project_id)
-        raw_nudges = []
+        signature = None
         with self.service.store.lock:
-            try:
-                nudge_list = self.service._nudge_records(project_id)
-            except HttpError:
-                nudge_list = []
-            for n in nudge_list:
-                if isinstance(n, dict):
-                    raw_nudges.append({
-                        'id': n.get('id'), 'actor': n.get('lane') or n.get('actor'),
-                        'reason': n.get('reason'), 'created_at': n.get('created_at'),
-                        'project_id': n.get('project_id', project_id),
-                    })
-            coordinators = self._score_coordinators(project_id)
+            raw_nudges, coordinators = self._score_nudges_and_coordinators(project_id)
+            # The host's operators, as ``recovery.records`` reads them on this backend (the host's
+            # ORCHESTRA_OPERATORS): a recorded operator un-void of a void record reverses it for a
+            # read under them alone (kittrial-5bb.669), so they are an input of the fold and of the
+            # warm signature alike.
+            operators = recovery.configured_operators()
+            if scope == 'all':
+                # Kept for the brief (kittrial-5bb.650.4 Slice 2): taken here, under the lock and
+                # BEFORE the fold, so the signature describes the document the fold is about to
+                # read, never one newer than the one it did (``warm_scores_read``).
+                signature = agent_scores.memory_signature(
+                    rows, self.service.state, raw_nudges, coordinators, project_id, operators)
         if agent_scores.budget_spent(deadline):
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget materializing the project')
@@ -4253,7 +4322,7 @@ class InProcessBackend:
         report = agent_scores.compute_scores(
             rows, now=now, days=parsed['days'], scope=scope, actor=actor, own_actors=own_actors,
             authority_state=self.service.state, nudges=raw_nudges, project=project_id,
-            coordinators=coordinators, deadline=deadline)
+            coordinators=coordinators, deadline=deadline, operators=operators)
         page = agent_scores.filter_scores(
             report, lane=parsed['lane'], model=parsed['model'],
             limit=parsed['limit'], offset=parsed['offset'], full=full)
@@ -4262,7 +4331,79 @@ class InProcessBackend:
             # review, item 2): the read is not done by the deadline.
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget before the report was answered')
+        if signature is not None:
+            # Only a read that answered in time warms the brief (Slice 2).
+            self._warm_scores[(project_id, parsed['days'])] = (signature, report)
         return page
+
+    def _score_nudges_and_coordinators(self, project_id):
+        """The fold's nudges and coordinator set for ``project_id``, read under the store lock the
+        caller holds (the same two inputs for a fold and for judging a snapshot kept from one)."""
+        raw_nudges = []
+        try:
+            nudge_list = self.service._nudge_records(project_id)
+        except HttpError:
+            nudge_list = []
+        for n in nudge_list:
+            if isinstance(n, dict):
+                raw_nudges.append({
+                    'id': n.get('id'), 'actor': n.get('lane') or n.get('actor'),
+                    'reason': n.get('reason'), 'created_at': n.get('created_at'),
+                    'project_id': n.get('project_id', project_id),
+                })
+        return raw_nudges, self._score_coordinators(project_id)
+
+    def warm_scores_read(self, project_id, days=30):
+        """A snapshot a scores read left in memory while it is still exactly what that read would
+        answer now, or ``None``: never a fold (kittrial-5bb.650.4 Slice 2, on Slice 1 r8's rule).
+
+        This backend has no tracker generation to key a snapshot on and no cache file to pin, so
+        the whole project's report is kept with ``agent_scores.memory_signature``: a digest of the
+        project's rows as the fold reads them and the authority-context digest the file cache is
+        keyed by. The snapshot is served only while both still hold and it was computed inside the
+        time bucket, so anything that would move a score (a comment, an assessment, a lane state,
+        a nudge, a membership, a grant, a credential, time alone) is the cold answer; nothing is
+        ever served stale. The bucket is asked first, so a brief outside the warm minute costs
+        nothing; inside it the project is materialized once, which is this disposable backend's
+        own cost and never an export.
+        """
+        import agent_scores
+        from datetime import datetime, timezone
+        entry = self._warm_scores.get((project_id, days))
+        if entry is None:
+            return None
+        signature, report = entry
+        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        if not agent_scores.in_time_bucket(report.get('generated_at'), now):
+            return None
+        rows = self._score_rows(project_id)
+        with self.service.store.lock:
+            raw_nudges, coordinators = self._score_nudges_and_coordinators(project_id)
+            if signature != agent_scores.memory_signature(
+                    rows, self.service.state, raw_nudges, coordinators, project_id,
+                    recovery.configured_operators()):
+                return None
+        out = dict(report)
+        out['coverage'] = dict(report.get('coverage') or {}, cache_hit=True)
+        return out
+
+    def assignment_roster(self, principal, project_id, offset=0, limit=200):
+        """Eligible project identities from the in-process service state."""
+        from task_assignment import AssignmentError, eligible_roster
+        try:
+            with self.service.store.lock:
+                actors = eligible_roster(self.service.state, project_id, {'records': {}},
+                                         now=self.service._expiry_now())
+        except AssignmentError as error:
+            raise HttpError(error.status, 'unavailable' if error.status >= 500 else 'invalid', str(error)) from None
+        return {
+            'schema_version': 1,
+            'items': actors[offset:offset + limit],
+            'total': len(actors),
+            'more': offset + limit < len(actors),
+            'offset': offset,
+            'note': 'Existing project identities only. Assignment grants no access; target eligibility is checked again at the effect.',
+        }
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
@@ -6423,7 +6564,8 @@ class EndpointBackend:
         return payload
 
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
-                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None):
+                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full',
+                releases_days=None):
         """kittrial-5bb.453: one page of the program view through the endpoint's read-only `program` action, with the
         caller's readable projects as the service's own --readable arguments (the .449 rule). ``lanes_as`` is
         {area: [scope, elevated, actor]}, the Lanes scope of the caller for each area (kittrial-5bb.507); an area it
@@ -6435,6 +6577,11 @@ class EndpointBackend:
             if readable else ['--readable']
         for area, (scope, elevated, lane_actor) in sorted((lanes_as or {}).items()):
             args += ['--lanes-as', '%s|%s|%d|%s' % (area, scope, 1 if elevated else 0, lane_actor)]
+        if view != 'full':
+            # kittrial-5bb.650.5: the full view's arguments stay exactly what they were.
+            args += ['--view', caller_arg(view, 'view')]
+        if releases_days is not None:
+            args += ['--releases-days', str(int(releases_days))]
         reply = self._endpoint('program', project_id, self.actor_namespace + '/read', args)
         payload = self._checked(reply, 'program', reading=True)
         if not isinstance(payload, dict):
@@ -6649,6 +6796,38 @@ class EndpointBackend:
         if not isinstance(payload, dict):
             raise uncertain('The canonical scores read returned an unexpected shape')
         return payload
+
+    def warm_scores_read(self, project_id, days=30):
+        """A warm ``.read-cache/scores-v1.json`` snapshot of the project, or ``None``: never a fold
+        and never an export (kittrial-5bb.650.4 Slice 2).
+
+        The brief route attaches its caller's score from a snapshot that is still exactly what
+        the caller's own scores read would answer from the cache, so the snapshot is judged as
+        that read judges a file (``agent_scores.read_warm_project_scores``): the tracker's
+        generation, the authority context and the time bucket. The context is built here from the
+        same sources the endpoint's scores read hands its fold: this service's own authority
+        document (the one the endpoint reads back from the file it saves), the host's operators
+        (``admin.operators`` of the root, as the endpoint reads them) and the clock the read
+        descriptor carries (this service's monotone clock; a credential's raw lifetime the fold
+        judged on the endpoint's host clock, so no raw clock is named). A difference anywhere is
+        the cold answer, and a configuration that cannot be read is no operator list: the brief
+        never fails on a score.
+        """
+        import admin
+        import agent_scores
+        import work
+        try:
+            project_dir = self.files_project(project_id)
+        except HttpError:
+            return None
+        try:
+            operators = admin.operators(Path(self.root))
+        except Exception:
+            operators = ()
+        with self.service.store.lock:
+            context = work.scores_fold_context(self.service.state, project_id, operators,
+                                                (self.service._expiry_now(), None))
+        return agent_scores.read_warm_project_scores(Path(self.root), project_dir, days=days, **context)
 
     def wake_project_dir(self, project_id):
         """The project directory the empty-wake host log lives under (kittrial-5bb.397).
@@ -7230,8 +7409,10 @@ class EndpointBackend:
         current revision number and ``blocked`` (the latest checkpoint lists
         unresolved items).
         """
+        # The service's own reads name no score (kittrial-5bb.650.4 Slice 2): the task brief route
+        # attaches its caller's itself, from the snapshot rule (``warm_scores_read``).
         data = self._run('brief', project_id, self.actor_namespace + '/read',
-                         [str(task_id), '--json', '--items-limit', '1'])
+                         [str(task_id), '--json', '--no-scores', '--items-limit', '1'])
         if not isinstance(data, dict):
             raise uncertain('Canonical brief returned an unexpected shape')
         review = data.get('review') or {}
@@ -7285,7 +7466,10 @@ class EndpointBackend:
         lifecycle facts and dependencies. Nothing is inferred beyond what they say.
         """
         task = self.get_task(project_id, task_id)
-        brief_args = [str(task_id), '--json', '--items-limit', str(self.BRIEF_ITEMS)]
+        # Read with ``--no-scores`` (kittrial-5bb.650.4 Slice 2): the brief route attaches its
+        # caller's score itself, under its own lanes rule, from the snapshot the backend vouches
+        # for; the endpoint then reads no snapshot for a read the route would answer again.
+        brief_args = [str(task_id), '--json', '--no-scores', '--items-limit', str(self.BRIEF_ITEMS)]
         if not include_standards:
             brief_args.append('--no-standards')
         data = self._run('brief', project_id, self.actor_namespace + '/read', brief_args)
@@ -7526,7 +7710,8 @@ class EndpointBackend:
             return items
         try:
             whole = self._run('brief', project_id, self.actor_namespace + '/read',
-                              [str(task_id), '--json', '--items-limit', str(self.OPEN_ITEMS_MAX), '--items-offset', '0'])
+                              [str(task_id), '--json', '--no-scores', '--items-limit', str(self.OPEN_ITEMS_MAX),
+                               '--items-offset', '0'])
         except HttpError as refusal:
             if refusal.status != 422:
                 raise
@@ -7545,7 +7730,7 @@ class EndpointBackend:
             if offset is None:
                 return items
             page = self._run('brief', project_id, self.actor_namespace + '/read',
-                             [str(task_id), '--json', '--items-limit', str(self.BRIEF_ITEMS),
+                             [str(task_id), '--json', '--no-scores', '--items-limit', str(self.BRIEF_ITEMS),
                               '--items-offset', str(offset)])
             if not isinstance(page, dict) or (page.get('checkpoint') or {}).get('comment_id') != checkpoint_id:
                 return None
@@ -16641,8 +16826,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     def agents_credential_revoke(self, ctx):
         # kittrial-5bb.630 r2 (codexrev M4): the one field this route takes is the optional ``keep``, the newer key a
         # superseded-key revoke keeps; the service verifies it under the lock. Anything else is refused, not dropped.
+        # kittrial-5bb.669: a revoke may also state that the key was COMPROMISED, and when (``compromised_at``); the
+        # service judges the time under the lock before anything changes.
         payload = dict(ctx.payload or {})
-        refuse_unknown_fields(payload, {'keep'}, 'A credential revoke')
+        refuse_unknown_fields(payload, {'keep', 'compromised_at'}, 'A credential revoke')
         # codexrev M1 (r2 review): a SUPPLIED keep must be a credential id, null and empty included; only an ABSENT
         # keep is a manual revoke.
         keep = None
@@ -16660,11 +16847,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             keep = payload['keep']
             if not isinstance(keep, str) or not keep:
                 raise invalid('keep must be a credential id')
+        # A SUPPLIED compromised_at must be text, null and empty included; only an ABSENT one is a plain revoke.
+        compromised_at = None
+        if 'compromised_at' in payload:
+            compromised_at = payload['compromised_at']
+            if not isinstance(compromised_at, str):
+                raise invalid('compromised_at must be an ISO-8601 moment')
 
         def revoke():
             result = self.service.revoke_agent_credential(
                 ctx.principal, ctx.params['aid'], ctx.params['cid'],
-                request_id=ctx.request_id, keep=keep)
+                request_id=ctx.request_id, keep=keep, compromised_at=compromised_at)
             return result, result
         return self._mutate_agent_credential(ctx, 'agents.credentials.revoke', revoke, status=204)
 
@@ -17928,14 +18121,77 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'tasks.update', ctx.params['pid'], update,
                             capability=CAP_TASKS, serialize=False, canonical=True)
 
+    def _attach_roster_scores(self, principal, pid, result):
+        """Attach compact 30-day ``score_summary`` per eligible candidate (kittrial-5bb.650.4 Slice 2).
+
+        ONE scores read of the whole project, scoped for THIS caller by the lanes rule (an
+        own-scoped caller never learns another lane's numbers); a candidate with no row in that
+        read carries ``score_summary: null`` (no scored activity in the window). The read is asked
+        for by ``include_scores=true`` only, and is decided like the scores route decides its own
+        (Slice 1 review, item 2): the report is read under the scope in force before the read,
+        the summaries are cut from the scope in force AFTER it, never wider than the one read,
+        and the caller's standing (``CAP_COORDINATE``, the roster's own gate) is asked again
+        under the lock the answer is fixed in.
+        """
+        import agent_scores
+        items = list(result.get('items') or [])
+        out = dict(result, scores_window_days=30)
+        if not items or not hasattr(self.backend, 'scores_read'):
+            out['items'] = [dict(item, score_summary=None) for item in items]
+            return out
+        read_scope, read_basis, _role = self._lanes_scope(principal, pid)
+        own_actors = self.service.agent_own_actors(principal, pid) if read_scope == 'own' else None
+        degraded = None
+        try:
+            report = self.backend.scores_read(
+                pid, principal, self._scores_args(30, 100, 0), self._lanes_actor(principal),
+                read_scope, own_actors=own_actors, full=True)
+        except (agent_scores.ScoresBudgetExceeded, HttpError) as exc:
+            report = None
+            degraded = (
+                'budget_exceeded' if isinstance(exc, agent_scores.ScoresBudgetExceeded)
+                else 'read_failed')
+        operator_now = (self._lanes_scope(principal, pid, fresh=True, host_only=True)
+                        if read_basis == 'operator' else None)
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            self.service._refresh_authority(principal, moment=moment_after)
+            self.service._check_authority_locked(principal, pid, CAP_COORDINATE, moment=moment_after)
+            if degraded is None:
+                scope, _basis, _role = operator_now or self._service_lanes_scope(principal, pid, moment=moment_after)
+                if read_scope == 'own' and scope == 'all':
+                    # Read under 'own': the answer cannot be wider than the read.
+                    scope = 'own'
+                if scope == 'own':
+                    report = agent_scores.rescope_report_own(report, self._own_actors_locked(principal, pid))
+        if degraded is not None:
+            out['items'] = [dict(item, score_summary=None) for item in items]
+            out['scores_unavailable'] = degraded
+            return out
+        summary_index = agent_scores.index_lane_summaries(report)
+        out['items'] = [dict(item, score_summary=agent_scores.compact_lane_summary(report, item.get('actor'),
+                                                                                    index=summary_index))
+                        for item in items]
+        return out
+
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/assignment-roster')
     def task_assignment_roster(self, ctx):
         self._project(ctx,CAP_COORDINATE)
         if not hasattr(self.backend,'assignment_roster'):
             raise not_implemented('Canonical assignment roster is unavailable on this server')
-        refuse_unknown_fields(ctx.query,('limit','cursor'),'Assignment roster query')
+        refuse_ambiguous_query(urlsplit(self.path).query,('include_scores',))
+        refuse_unknown_fields(ctx.query,('limit','cursor','include_scores'),'Assignment roster query')
+        raw_inc = ctx.query.get('include_scores')
+        if raw_inc is None or raw_inc in ('false', '0'):
+            include_scores = False
+        elif raw_inc in ('true', '1'):
+            include_scores = True
+        else:
+            raise invalid('include_scores must be true or false')
         limit,state=self._page(ctx,ctx.query)
         result=self.backend.assignment_roster(ctx.principal,ctx.params['pid'],state['o'],limit)
+        if include_scores:
+            result = self._attach_roster_scores(ctx.principal, ctx.params['pid'], result)
         result['next_cursor']=(make_cursor(ctx.principal,ctx.params['pid'],ctx.query,state['o']+limit,
                                            key=self.service.cursor_key())
                                if result['more'] else None)
@@ -19174,20 +19430,25 @@ class ApiHandler(BaseHTTPRequestHandler):
                                    coordinator=True, key_param=True, status=200)
 
     PROGRAM_QUERY = ('cursor', 'limit', 'idle_minutes', 'requirements_offset', 'decisions_offset', 'suggestions_offset',
-                     'interfaces_offset')
+                     'interfaces_offset', 'view', 'releases_days')
     #: Reads of one page when rights change under it (review of .453, B2): each re-read leaves out the areas lost.
     PROGRAM_READS_MAX = 3
 
     def _program_coordinates(self, principal, program):
-        """Whether the caller coordinates or owns the PROGRAM project now (a live check, nothing cached)."""
+        """Whether the caller coordinates or owns the PROGRAM project now (a live check, nothing cached). A lost
+        session (401) is the caller's error, never a mere "no" (kittrial-5bb.650.5 r2, review A-03)."""
         try:
             self.service.check_authority(principal, program, CAP_COORDINATE)
-        except HttpError:
+        except HttpError as error:
+            if error.status == 401:
+                raise
             return False
         return True
 
     def _program_lanes_as(self, principal, program, readable, offset, limit):
-        """``({area: [scope, elevated, actor]}, {area: elevated})`` for the areas on this page that the caller reads.
+        """``({area: [scope, elevated, actor]}, {area: elevated}, {area: basis})`` for the areas on this page that the
+        caller reads. ``basis`` is :meth:`_lanes_scope`'s (``operator`` when the host's operator list gave ``all``), kept
+        for the recheck (kittrial-5bb.650.5 r3, r3-02). A 401 met deciding a scope is the caller's 401 (r3-03).
 
         Each readable area is read with the scope the caller's OWN Lanes page for it has (``_lanes_scope``), so the
         program never shows more of an area than that area's Lanes page does, with ONE exception (PROGRAM_DESIGN.md
@@ -19202,14 +19463,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         on_page = [area for area, _ in program_view.area_keys(items)[offset:offset + limit]]
         coordinates = self._program_coordinates(principal, program)
         actor = self._lanes_actor(principal)
-        found, wide = {}, {}
+        found, wide, bases = {}, {}, {}
         for area in on_page:
             if area not in readable:
                 continue
-            scope, _basis, _role = self._lanes_scope(principal, area)
+            scope, basis, _role = self._lanes_scope(principal, area, raise_401=True)
             found[area] = [scope, coordinates and scope == 'own', actor]
             wide[area] = coordinates and scope == 'own'
-        return found, wide
+            bases[area] = basis
+        return found, wide, bases
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/program')
     def program_view_read(self, ctx):
@@ -19246,15 +19508,33 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not isinstance(value, str) or not value.isdigit() or len(value) > 6:
                 raise invalid('%s must be a whole number from 0 to 999999' % name)
             offsets[name] = int(value)
+        # kittrial-5bb.650.5: view=full (the default, today's answer) or view=glance. The cursor below is bound to
+        # the whole query, so a cursor of one view is refused for the other.
+        view = ctx.query.get('view', 'full')
+        if view not in program_view.VIEWS:
+            raise invalid('view must be one of %s' % ', '.join(program_view.VIEWS))
+        try:
+            program_view.check_view(view, {name: value for name, value in offsets.items() if name in ctx.query})
+        except ValueError as error:
+            raise invalid(str(error).replace('Invalid program read: ', '')) from None
+        viewed = {} if view == 'full' else {'view': view}
+        if 'releases_days' in ctx.query:
+            days = ctx.query.get('releases_days')
+            if view != 'glance':
+                raise invalid('releases_days is an argument of view=glance')
+            if not isinstance(days, str) or not days.isdigit() or len(days) > 3 \
+                    or not 1 <= int(days) <= program_view.RELEASES_DAYS_MAX:
+                raise invalid('releases_days must be a whole number from 1 to %d' % program_view.RELEASES_DAYS_MAX)
+            viewed['releases_days'] = int(days)
         raw = str(offsets['requirements_offset'])
         pid = ctx.params['pid']
         readable = list(self._readable_projects(ctx.principal))
         for attempt in range(self.PROGRAM_READS_MAX):
-            lanes_as, wide = self._program_lanes_as(ctx.principal, pid, readable, state['o'], limit)
+            lanes_as, wide, bases = self._program_lanes_as(ctx.principal, pid, readable, state['o'], limit)
             result = dict(reader(pid, state['o'], limit, idle_minutes, int(raw), readable=readable,
                                  decisions_offset=offsets['decisions_offset'],
                                  suggestions_offset=offsets['suggestions_offset'],
-                                 interfaces_offset=offsets['interfaces_offset'], lanes_as=lanes_as))
+                                 interfaces_offset=offsets['interfaces_offset'], lanes_as=lanes_as, **viewed))
             lost = []
             for row in (result.get('areas') or {}).get('items') or []:
                 if not isinstance(row, dict) or not row.get('visible'):
@@ -19264,7 +19544,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if wide.get(row['area']) and not self._program_coordinates(ctx.principal, pid):
                         # The program role that widened this area's lanes is gone since the read.
                         raise forbidden('no longer coordinating the program')
-                except HttpError:
+                    if (lanes_as.get(row['area']) or ['own'])[0] == 'all' \
+                            and self._lanes_scope(ctx.principal, row['area'],
+                                                  fresh=bases.get(row['area']) == 'operator',
+                                                  raise_401=True)[0] != 'all':
+                        # kittrial-5bb.650.5 r2 (review A-02): the area's own role gave the read "all" and is gone
+                        # since (a coordinator demoted to viewer, say): the rows read area-wide are not this
+                        # caller's any more. The area is lost, as a lost read right is. r3 (r3-02): an "all" the
+                        # host's operator list gave is asked of the host again NOW (``fresh``), never of the answer
+                        # the backend keeps for HOST_NAMES_SECONDS, so an operator withdrawn during the read is
+                        # seen. r3 (r3-03): a 401 anywhere in this check is the page's 401 (below).
+                        raise forbidden('no longer reading the area whole')
+                except HttpError as error:
+                    if error.status == 401:
+                        raise                   # r2 (review A-03): a lost session is the page's 401, not a lost area
                     lost.append(row['area'])
                     hidden = program_view.area_row(row['area'], row['state'])
                     row.clear()
@@ -19273,6 +19566,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # The lane rows name their holders as the Lanes page does; the id the endpoint read them by is
                 # dropped, so an id is never shown.
                 self._lane_display_names(row.get('lanes_rows') or [], row['area'])
+                if isinstance(row.get('glance'), dict):
+                    self._glance_display_names(row['glance'], row['area'])
                 for lane in row.get('lanes_rows') or []:
                     lane.pop('actor', None)
                     lane['lane'] = lane.get('display_name', lane.get('lane'))
@@ -19299,7 +19594,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             for area in sorted((set(readable) | named) - rechecked - {pid}):
                 try:
                     self.service.coordinators_of(ctx.principal, area)
-                except HttpError:
+                except HttpError as error:
+                    if error.status == 401:
+                        raise                   # r2 (review A-03)
                     lost.append(area)
             if lost and isinstance(result.get('interfaces'), dict) and result['interfaces'].get('state') == 'ok':
                 # Never left in an answer, even for a moment: the re-read below replaces it, and the last attempt's
@@ -19315,10 +19612,25 @@ class ApiHandler(BaseHTTPRequestHandler):
             result['requirements'] = program_view.unsettled()
             if (result.get('interfaces') or {}).get('state') == 'ok':
                 result['interfaces'] = program_view.interfaces_unsettled()
+        if view == 'glance':
+            # kittrial-5bb.650.5 slice S4 (A10): the owner to-dos are attached only now, after the last check, and
+            # only to rows still visible; each is the caller's own to-do list of that area.
+            for row in (result.get('areas') or {}).get('items') or []:
+                if isinstance(row, dict) and row.get('visible') and isinstance(row.get('glance'), dict):
+                    row['glance']['owner_todos'] = self._glance_owner_todos(ctx.principal, row['area'])
+        # kittrial-5bb.650.5 r2 (review A-03): the program's own read right, checked again before anything of the
+        # program is answered, with the first gate's answers: its 401, else the one 404.
+        try:
+            self._project(ctx, CAP_READ)
+        except HttpError as error:
+            if error.status == 401:
+                raise
+            raise absent from None
         result['coverage'] = program_view.coverage(result['areas']['items'], result['areas']['total'], state['o'],
                                                    result['requirements'])
         self.service.set_program_flag(pid, bool(result.pop('is_program', False)))
         result.pop('coordinators', None)        # the host route's sentence; here they are on each readable row
+        result.pop('owner_todos', None)         # the same for owner to-dos (kittrial-5bb.650.5)
         following = result['areas'].pop('next_offset', None)
         result['areas']['next_cursor'] = (make_cursor(ctx.principal, pid, ctx.query, following,
                                                       key=self.service.cursor_key())
@@ -20539,7 +20851,60 @@ class ApiHandler(BaseHTTPRequestHandler):
         brief['handover'] = self.service.handover_pointer(pid)
         if include_lookup_hint:
             brief['lookup'] = self._lookup_hint(ctx.principal, pid)
+        # kittrial-5bb.650.4 Slice 2: optional compact assignee_score / reviewer_score from an already-warm
+        # snapshot ONLY (0 exports and 0 folds on a cold miss; plan section 3 item 4, mutant M7), through the
+        # one attach function the kit brief uses (briefing.attach_brief_scores), under THIS caller's live
+        # _lanes_scope. The brief itself was read with --no-scores, so the endpoint named none and the pop
+        # below only guards an older endpoint: the snapshot is read exactly once, here, and only when the
+        # scope in force before the read lets this caller see some lane (a caller who may see neither
+        # costs no read). What the backend hands over is a snapshot a scores read left behind that is still
+        # exactly what that read would answer now (``warm_scores_read``), never a fold of its own. Which
+        # lane a caller is shown is decided like the scores route decides its own answer (Slice 1 review,
+        # item 2): under the lock, in the scope in force AFTER the read, never wider than the one before
+        # it. The same 6000-byte ceiling applies, to the JSON alone: the web envelope has no rendered kit
+        # brief, and it is not held under the ceiling by itself (a checkpoint alone carries it past), so
+        # the rule here is only that the score keys are the first thing dropped when adding them would
+        # reach it.
+        import briefing
+        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+            brief.pop(key, None)
+        reviewer = briefing.brief_reviewer(review.get('pending_review_requests'), review.get('requests'))
+        read_actor = self._lanes_actor(ctx.principal)
+        read_scope, read_basis, _role = self._lanes_scope(ctx.principal, pid)
+        read_own = (self.service.agent_own_actors(ctx.principal, pid) if read_scope == 'own' else ())
+        pre_own = (briefing._own_score_keys(read_actor, read_own) if read_scope == 'own' else None)
+        snapshot = None
+        if hasattr(self.backend, 'warm_scores_read') and any(
+                briefing.lane_scoreable(target, read_scope, pre_own)
+                for target in (assignee, reviewer)):
+            snapshot = self.backend.warm_scores_read(pid, days=30)
+            # An operator basis is the host's, kept by the backend for a while: ask the host again
+            # now, outside the lock (the read may reach a process); the rest is decided under the
+            # lock, at its own moment.
+            operator_now = (self._lanes_scope(ctx.principal, pid, fresh=True, host_only=True)
+                            if read_basis == 'operator' else None)
+            with self.service.store.lock:
+                moment_after = self.service._expiry_now()
+                self.service._refresh_authority(ctx.principal, moment=moment_after)
+                self.service._check_authority_locked(ctx.principal, pid, CAP_READ, moment=moment_after)
+                score_scope, _basis, _role = operator_now or self._service_lanes_scope(
+                    ctx.principal, pid, moment=moment_after)
+                if read_scope == 'own' and score_scope == 'all':
+                    # Seen under 'own' before the read: the answer cannot be wider than that.
+                    score_scope = 'own'
+                if score_scope == 'own':
+                    post_own = briefing._own_score_keys(read_actor, self._own_actors_locked(ctx.principal, pid))
+                    own_actors = sorted(pre_own & post_own) if pre_own is not None else sorted(post_own)
+                else:
+                    own_actors = None
+        else:
+            score_scope, own_actors = read_scope, (sorted(pre_own) if pre_own is not None else None)
         brief['generated_at'] = now_iso(self.service._now())
+        briefing.attach_brief_scores(brief, warm_scores=snapshot, scope=score_scope,
+                                     actor=read_actor if own_actors is None else None,
+                                     own_actors=own_actors,
+                                     assignee=assignee, reviewer=reviewer,
+                                     size_cap=briefing.BRIEF_SCORE_SIZE_CAP, render=False)
         return 200, brief
 
     #: The fields of a checkpoint that may be left out over HTTP, with what is sent for them.
@@ -22962,6 +23327,52 @@ class ApiHandler(BaseHTTPRequestHandler):
                 else:
                     entry['waiting_on_name'] = None
 
+    def _glance_owner_todos(self, principal, project_id):
+        """kittrial-5bb.650.5 slice S4: one area's owner to-dos for the glance block, from ONE call of
+        ``OwnerTodos.list_todos`` for this caller and this area, so the to-do's own audience decides every row (the
+        person it is for in their own session, their steward in the steward's session while coordinating, the
+        raiser while coordinating; ruling Q5). No ledger on this installation: no read, the empty block (the My
+        work count's test). A refusal (a superuser or agent who is no member of the area, say) is the same empty
+        block as an area with no to-do, and a damaged ledger is that block marked unavailable: neither fails the
+        page. A lost session (401) is still the page's own error."""
+        import program_view
+        if owner_todos.EXPECTED not in self.service.store.state:
+            return program_view.glance_owner_todos(None)
+        try:
+            page = owner_todos.OwnerTodos(self.service).list_todos(
+                principal, project_id, {'status': 'open', 'limit': str(program_view.TODO_READ_LIMIT)})
+        except HttpError as error:
+            if error.status == 401:
+                raise
+            return program_view.glance_owner_todos(None, unavailable=error.status == 503)
+        except (LookupError, ValueError, TypeError):
+            # kittrial-5bb.650.5 r2 (review A-05): a stored row that does not decode (a horizon out of range, say)
+            # is a damaged ledger: the block is unavailable and the page stays whole (T6). A 401 is still raised
+            # above; the decode in owner_todos itself is a follow-up.
+            return program_view.glance_owner_todos(None, unavailable=True)
+        return program_view.glance_owner_todos(page)
+
+    def _glance_display_names(self, block, project_id):
+        """kittrial-5bb.650.5: the glance block's rows name their lanes and whom they wait on as the Lanes page
+        does (``_lane_display_names``), in place; the actor id each row was read by is dropped, never shown."""
+        rows = [item for section in ('waits', 'stalls', 'signals')
+                for item in ((block.get(section) or {}).get('items') or []) if isinstance(item, dict)]
+        try:
+            wanted = [item['actor'] for item in rows if isinstance(item.get('actor'), str)]
+            wanted += [item['waiting_on'] for item in rows
+                       if isinstance(item.get('waiting_on'), str) and item['waiting_on'] not in ('', 'you')]
+            names = self._actor_names(wanted, project_id)
+        except Exception:
+            names = {}
+        for item in rows:
+            actor = item.pop('actor', None)
+            if isinstance(actor, str) and actor in names:
+                item['lane'] = names[actor]
+            waited = item.get('waiting_on')
+            named = item.pop('waiting_on_name', None)
+            if isinstance(waited, str) and waited and waited != 'you':
+                item['waiting_on'] = names.get(waited, named if isinstance(named, str) and named else waited)
+
     @staticmethod
     def _lanes_actor(principal):
         """The actor the board is read as: the caller's own canonical attribution label.
@@ -22971,7 +23382,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         return principal.actor or principal.user_id
 
-    def _lanes_scope(self, principal, project_id, fresh=False, host_only=False, deadline=None):
+    def _lanes_scope(self, principal, project_id, fresh=False, host_only=False, deadline=None, raise_401=False):
         """The lanes panel's own isolation of the read: ``(scope, basis, role)``.
 
         This service calls the endpoint WITHOUT a bound key, so the endpoint's own
@@ -23016,6 +23427,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         carries the host's decision to that lock this way and asks
         :meth:`_service_lanes_scope` there, so a role change between the question and the lock
         cannot keep the earlier scope (Slice 1 r3 review, item 1).
+
+        ``raise_401`` (the program read, kittrial-5bb.650.5 r3, r3-03): a 401 from the host's answer or from the
+        live check is raised, as the caller's lost session, and never read as the narrower scope. Every other
+        refusal still narrows.
         """
         from review_workflow import listed_operator_actor
         actor = self._lanes_actor(principal)
@@ -23029,7 +23444,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                         document = read(project_id, fresh=True, timeout=remaining) or {}
                 else:
                     document = (read(project_id, fresh=True) if fresh else read(project_id)) or {}
-            except HttpError:
+            except HttpError as error:
+                if raise_401 and error.status == 401:
+                    raise
                 document = {}
         operators = [name for name in (document.get('operators') or []) if isinstance(name, str)]
         owners = {item.get('actor'): item.get('principal')
@@ -23043,9 +23460,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             return 'all', 'operator', None
         if host_only:
             return None
-        return self._service_lanes_scope(principal, project_id)
+        return self._service_lanes_scope(principal, project_id, raise_401=raise_401)
 
-    def _service_lanes_scope(self, principal, project_id, moment=None):
+    def _service_lanes_scope(self, principal, project_id, moment=None, raise_401=False):
         """The service-based cases of :meth:`_lanes_scope` (``project-role``, ``superuser``,
         ``coordinator-grant``), or ``('own', 'own', None)``.
 
@@ -23053,11 +23470,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         caller's own moment, under the ``store.lock`` the caller holds (the lock an answer's
         scope is fixed in), never at a moment of its own: a demotion, a revoked grant or an
         expired credential narrows the scope decided there (Slice 1 r3 review, item 1).
+        With ``raise_401`` a 401 is raised, never read as ``own`` (kittrial-5bb.650.5 r3, r3-03).
         """
         try:
             _project, role = self.service.check_authority(principal, project_id, CAP_COORDINATE,
                                                           moment=moment)
-        except HttpError:
+        except HttpError as error:
+            if raise_401 and error.status == 401:
+                raise
             return 'own', 'own', None
         if principal.via == 'credential':
             return 'all', 'coordinator-grant', None

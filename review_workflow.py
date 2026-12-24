@@ -1029,6 +1029,50 @@ def listed_operator_actor(actor, operators=None, owners=None):
     return any(mapping.get(name) == principal for name in authority)
 
 
+def lanes_scope_for(actor, operators, key_principal, owners=None, key_projects=None, bound_owner=False):
+    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
+
+    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
+    and a key bound to an operator may see every lane; a project-only key (``key_projects``
+    set without ``key_principal``) and any other bound key are contributor routes and see
+    only their own lane's row. What counts as an operator is the kit's ONE definition,
+    ``review_workflow.listed_operator_actor``: an actor on the installation's operator
+    allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
+    review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
+    map, or a callable returning it; a plain listed name is decided without reading it, and
+    ``owners=None`` is judged on the allowlist alone. A read must not fail on a damaged
+    session registry, so a loader failure falls back to the plain name. A member of another
+    project is refused earlier, by ``key_project_refusal``, before any read at all. One
+    function, so the scope cannot be computed one way for one caller and another way for
+    the next.
+
+    It lives here, beside ``listed_operator_actor``, and not in ``endpoint`` (which imports
+    ``fcntl``), so the portable in-process program read can ask it on a platform with no
+    ``fcntl`` (kittrial-5bb.650.5 r3, rc-6505A-r2 item r3-04); ``endpoint.lanes_scope_for``
+    is this same function.
+
+    ``bound_owner`` (kittrial-5bb.650.5 r4, rc-6505A-r3 item r4-02): the program read asks for a
+    bound key over ONE snapshot of the area's registry, the read its identity was checked on.
+    Then ``owners`` must be that map itself (never a loader, which would be a second, later
+    read) and it must give ``actor`` to ``key_principal``; otherwise there is no scope at all
+    (ValueError), never ``own`` under a name the snapshot does not give to this key.
+    """
+    if key_principal is None:
+        return 'own' if key_projects is not None else 'all'
+    if bound_owner:
+        # kittrial-5bb.650.5 r5 (rc-6505A-r4, r5-05): a bound principal that is not a non-empty string is no
+        # principal, so it never matches an empty (or non-string) owner in the snapshot.
+        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)
+                or owners.get(actor) != key_principal):
+            raise ValueError('The area registry snapshot does not give this actor to the key\'s principal')
+        return 'all' if listed_operator_actor(actor, operators, owners) else 'own'
+    try:
+        allowed = listed_operator_actor(actor, operators, owners)
+    except (ValueError, OSError):
+        allowed = actor in set(operators or ())
+    return 'all' if allowed else 'own'
+
+
 def operator_owners(project):
     """Lazy registry input for operator eligibility, independent of writer-rule flags."""
     def load():
@@ -2090,7 +2134,7 @@ def protected(issue, voided, target):
 def check_void(issue, payload, voided):
     """Whole-transition check for one operator void before any native mutation.
 
-    Two target kinds are voidable. A contribution-review record is voided to
+    Three target kinds are voidable. A contribution-review record is voided to
     reconcile a malformed, duplicate or conflicting one, and is refused when the
     surviving records still link it into the contribution history. An
     ``integration-revert`` record is voided to RETRACT an operator revert
@@ -2098,12 +2142,22 @@ def check_void(issue, payload, voided):
     part of the contribution chain, so it is never protected by it, and the void
     only has to preserve its exact bytes. ``apply_void`` additionally requires the
     retraction to be host-journaled, so a void can only retract a revert the host
-    itself issued.
+    itself issued. A ``score-assessment-void`` record is voided to REVERSE a void
+    (kittrial-5bb.669): the explicit, recorded operator un-void by which alone a
+    void made with a compromised credential stops counting; it is part of no
+    contribution chain, and only has to preserve its exact bytes. The reader that
+    honours it is ``agent_scores``.
     """
     raw = recovery.target_text(issue, payload['target'])
     if payload['target_kind'] == 'integration-revert':
         if not raw.startswith(REVERT_PREFIX):
             raise ValueError('Operator void target is not an integration revert record: ' + payload['target'])
+        if not recovery.preserves(raw, payload):
+            raise ValueError('Operator void record must preserve the exact current bytes of ' + payload['target'])
+        return
+    if payload['target_kind'] == 'score-assessment-void':
+        if not raw.startswith(recovery.SCORE_KIND_PREFIXES['score-assessment-void']):
+            raise ValueError('Operator void target is not a score assessment void record: ' + payload['target'])
         if not recovery.preserves(raw, payload):
             raise ValueError('Operator void record must preserve the exact current bytes of ' + payload['target'])
         return

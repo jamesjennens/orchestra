@@ -22,11 +22,15 @@ In process, with a stub tracker in place of bd, on the harness of tests/test_end
 * a void by a caller who is not the assessor stands on the LIVE caller alone (Slice 1 r5 review,
   r6): the owner's worker credential voids by nobody's standing, on the write and in the fold,
   the standing of a disabled account is none, a grant is judged on the clock the descriptor
-  carries, and the per-agent route's read folds the agent's lane alone;
+  carries, and the per-agent route's read folds the agent's lane alone; under kittrial-5bb.669
+  the standing is judged at the WRITE alone and stored with the record as its evidence, so a
+  grant taken back, an account lowered or a key lapsed since moves no score (the model itself is
+  pinned in tests/test_void_validity_669.py);
 * the two SHOULDs of Opus's r5 review that were tests alone (r7): the RAW clock of the fold is
   the one the descriptor carries (the endpoint's own where it carries none), and it is what
-  judges an agent key's raw deadline; and a coordinator grant lives with the project, so an
-  agent granted in another project alone has no standing in this one;
+  judges an agent key's raw deadline, for a record of an older kit that carries no evidence;
+  and a coordinator grant lives with the project, so an agent granted in another project alone
+  has no standing in this one;
 * the request's ``authority`` block is read on the web route alone, where the launch vouches
   for it (Opus's r6 review, r8): on the host route it names no void holder and carries no
   clock, so a caller's own block changes neither the write nor the fold;
@@ -290,18 +294,20 @@ class ScoreWriteAuthorityTests(ScoresEndpointHarness):
         totals = {row['actor']: row for row in report['by_lane']}[AUTHOR]['honest_totals']
         return totals['claims_did_not_match'], totals['assessments_voided'], totals['unassessed_count']
 
-    def test_a_granted_agents_void_is_written_and_honoured_and_the_grant_is_judged_live(self):
+    def test_a_granted_agents_void_is_written_with_its_evidence_and_the_grant_is_judged_live_at_the_write(self):
         void = self.void_body(self.assess())
         self.assertEqual(self.ASSESSED, self.totals())
         # The service asks for the first write standing the agent holds (reviews.write here).
         written = self.write('void', void, agent_block(http_authority.CAP_REVIEWS), AGENT)
         self.assertEqual(0, written['returncode'], written)
         self.assertEqual(self.VOIDED, self.totals())
-        # The grant taken back: the void is no longer honoured, and the action itself refuses a
-        # new one (the descriptor still names a standing the credential holds).
+        # The grant taken back: the void stands, its evidence fixed when it was written
+        # (kittrial-5bb.669: the grant through that very credential is on the record), and the
+        # action itself refuses a new one (the descriptor still names a standing the credential
+        # holds).
         self.state['coordinator_grants'] = {}
         self.save()
-        self.assertEqual(self.ASSESSED, self.totals())
+        self.assertEqual(self.VOIDED, self.totals())
         written_comments = [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']]
         # The action refuses it, as the endpoint's process reports it (``ScorePermissionError: ...``
         # on stderr, which the service answers as a 403): raised here, where it runs in process.
@@ -312,14 +318,19 @@ class ScoreWriteAuthorityTests(ScoresEndpointHarness):
                          [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']])
         self.grant()
         self.assertEqual(self.VOIDED, self.totals())
-        # The grant is capped by its owner's live role: the owner of the agent lowered to a
-        # contributor, it confers nothing.
+        # The grant is capped by its owner's live role at the WRITE: the owner of the agent
+        # lowered to a contributor, the next void confers nothing; the one made stands.
         self.state['memberships'][PROJECT][COORDINATOR] = 'contributor'
         self.save()
-        self.assertEqual(self.ASSESSED, self.totals())
+        self.assertEqual(self.VOIDED, self.totals())
+        with self.assertRaises(agent_scores.ScorePermissionError) as refused:
+            self.write('void', dict(void, operation_id='void-3'), agent_block(http_authority.CAP_REVIEWS), AGENT)
+        self.assertIn('only the assessor or a coordinator', str(refused.exception))
         self.state['memberships'][PROJECT][COORDINATOR] = 'coordinator'
         self.save()
         self.assertEqual(self.VOIDED, self.totals())
+        self.assertEqual(written_comments,
+                         [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']])
 
     def test_the_write_forms_take_any_one_of_the_three_standings_and_never_the_read(self):
         void = self.void_body(self.assess())
@@ -472,7 +483,10 @@ class ScoreWriteR6Pins(ScoreWriteAuthorityTests):
         return json.loads(written['stdout'])['comment_id']
 
     def test_a_disabled_owner_coordinator_or_superuser_has_no_standing_to_void(self):
-        # SHOULD (r5 review). The standing is judged live at each read, as the service judges it.
+        # SHOULD (r5 review). The record here is one an older kit wrote, with no evidence on it,
+        # so its standing is judged live at each read, as the service judges it now
+        # (kittrial-5bb.669 keeps that for such a record; a record written with its evidence
+        # keeps the validity it had when it was made, ``test_void_validity_669``).
         # The assessment is the contributor's: each of the three voids another party's assessment,
         # by the coordinator standing alone (the assessor's own retirement of its own record is
         # not a standing the project lends, and is not what the review names).
@@ -496,7 +510,8 @@ class ScoreWriteR6Pins(ScoreWriteAuthorityTests):
     def test_a_grant_is_judged_on_the_clock_the_descriptor_carries(self):
         # SHOULD (r5 review). r5 judged a coordinator grant on the endpoint's own wall clock, so a
         # grant whose agent credential lapsed on the service's clock (the one the descriptor names,
-        # the clock every other decision there is taken on) still voided at the endpoint.
+        # the clock every other decision there is taken on) still voided at the endpoint. The WRITE
+        # is judged on that clock; the void it wrote stands on every clock after (kittrial-5bb.669).
         void = self.void_body(self.assess())
         written = self.write('void', void, agent_block(http_authority.CAP_REVIEWS), AGENT)
         self.assertEqual(0, written['returncode'], written)
@@ -504,10 +519,19 @@ class ScoreWriteR6Pins(ScoreWriteAuthorityTests):
         moment = self.state['credentials'][CREDENTIAL]['expires_at'] - 3600
         self.state['credentials'][CREDENTIAL]['expires_at'] = moment + 600
         self.save()
+        written_comments = [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']]
         # On the descriptor's clock the agent's credential has lapsed and its owner's session has
-        # not: the grant is in effect no longer there, and still is on the clock of now.
+        # not: the grant is in effect no longer there, so a void sent on that clock is refused
+        # before anything is written ...
         late = dict(session_block(OWNER, 'read'), now=moment + 700)
-        self.assertEqual(self.ASSESSED, self.totals_under(OWNER, late))
+        refused = self.write('void', dict(void, operation_id='void-late'),
+                             dict(agent_block(http_authority.CAP_REVIEWS), now=moment + 700), AGENT)
+        self.assertEqual(126, refused.get('returncode'), refused)
+        self.assertEqual(written_comments,
+                         [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']])
+        # ... and the void made while the key was live stands, on that clock and on the clock of
+        # now: a key's lifetime moves no score.
+        self.assertEqual(self.VOIDED, self.totals_under(OWNER, late))
         self.assertEqual(self.VOIDED, self.totals())
 
     def test_the_per_agent_read_folds_the_agents_lane_alone_under_the_callers_own_actor(self):
@@ -542,10 +566,19 @@ class ScoreWriteR7Pins(ScoreWriteR6Pins):
     """
 
     def test_the_raw_clock_the_descriptor_carries_judges_an_agent_keys_raw_deadline(self):
+        # The void a live key wrote stands on every clock after (kittrial-5bb.669: a key's deadline
+        # moves no score, only the next write), its evidence dated by the clock its descriptor
+        # carried at the write. A record of an older kit, with no evidence on it, is still judged
+        # by the fold on the RAW clock the descriptor carries (r7's SHOULD), and on the endpoint's
+        # own host clock where it carries none.
         void = self.void_body(self.assess())
-        written = self.write('void', void, agent_block(http_authority.CAP_REVIEWS), AGENT)
+        moment = float(int(time.time()))
+        written = self.write('void', void, dict(agent_block(http_authority.CAP_REVIEWS), now=moment + 100, raw_now=moment + 100), AGENT)
         self.assertEqual(0, written['returncode'], written)
-        moment = time.time()
+        record = next(c for row in self.tracker.rows for c in row['comments']
+                      if c['id'] == json.loads(written['stdout'])['comment_id'])
+        evidence = json.loads(record['text'][len(SCORE_ASSESSMENT_VOID_PREFIX):])['authority']
+        self.assertEqual(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(moment + 100)), evidence['time'])
         key = self.state['credentials'][CREDENTIAL]
         key['expires_at'] = moment + 3600               # on the expiry clock
         key['agent_raw_expires_at'] = moment + 1800     # on the raw one, as an agent key is issued
@@ -554,15 +587,21 @@ class ScoreWriteR7Pins(ScoreWriteR6Pins):
         def owner(**clocks):
             return dict(session_block(OWNER, 'read'), **clocks)
 
-        # Both clocks short of their deadlines: the grant is in effect and the void is folded.
+        # Both clocks short of their deadlines: the void is folded.
         self.assertEqual(self.VOIDED, self.totals_under(OWNER, owner(now=moment + 100, raw_now=moment + 100)))
         # The raw clock the descriptor carries is past the key's raw deadline, its expiry clock
         # short of the stored expiry: the key has lapsed on the clock the service sent, and the
-        # void with it.
-        self.assertEqual(self.ASSESSED, self.totals_under(OWNER, owner(now=moment + 100, raw_now=moment + 1900)))
-        # A descriptor that carries no raw clock (the one the service sends for a scores read,
-        # ``ApiHandler.scores_read``): the endpoint judges the raw deadline on its own host clock,
-        # where the key is live ...
+        # void the live key wrote stands.
+        lapsed = owner(now=moment + 100, raw_now=moment + 1900)
+        self.assertEqual(self.VOIDED, self.totals_under(OWNER, lapsed))
+        # The same record as an older kit left it, with no evidence on it, is judged live on that
+        # clock: the grant is not in effect there, and the record counts for nothing ...
+        self.tracker.rows[0]['comments'].remove(record)
+        self.plant_void('planted-r7-legacy', AGENT, void)
+        self.assertEqual(self.ASSESSED, self.totals_under(OWNER, lapsed))
+        # ... while a descriptor that carries no raw clock (the one the service sends for a scores
+        # read, ``ApiHandler.scores_read``) has the endpoint judge the raw deadline on its own host
+        # clock, where the key is live ...
         self.assertEqual(self.VOIDED, self.totals_under(OWNER, owner(now=moment + 100)))
         # ... until that clock has passed it too.
         key['agent_raw_expires_at'] = moment - 3600
@@ -650,9 +689,9 @@ class ScoreWriteR8Pins(ScoreWriteR7Pins):
         # refused ...
         handed, real = [], agent_scores.execute_void
 
-        def spy(rows, task, actor, payload, run, coordinators=None):
+        def spy(rows, task, actor, payload, run, coordinators=None, authority=None):
             handed.append(set(coordinators or ()))
-            return real(rows, task, actor, payload, run, coordinators=coordinators)
+            return real(rows, task, actor, payload, run, coordinators=coordinators, authority=authority)
 
         with mock.patch.object(agent_scores, 'execute_void', spy):
             for block in (None, forged):

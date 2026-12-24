@@ -446,6 +446,16 @@ class EndpointArgumentTests(unittest.TestCase):
         self.assertTrue(fixture.endpoint.READ_ONLY_ACTIONS['program']([], None))
 
 
+class _KeyRead(list):
+    """The rows one real key read (``reference_records.read_key_rows``) returned, with its key and the projects its
+    native commands ran in (kittrial-5bb.650.5 r5, ANSWER-k6505Ar5 Q1)."""
+
+    def __init__(self, rows, key, projects):
+        super().__init__(rows)
+        self.key = key
+        self.projects = frozenset(projects)
+
+
 @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 @unittest.skipIf(fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class NativeProgramTests(unittest.TestCase):
@@ -488,11 +498,23 @@ class NativeProgramTests(unittest.TestCase):
     PP_ITEMS = [item('program.area.qq', statement('Area', 'qq'), 'ops'),
                 item('program.area.zz', statement('Area', 'zz'), 'ops')]
 
+    #: kittrial-5bb.650.5 r5 (ANSWER-k6505Ar5 Q1): the areas whose program.member-of key the real key read answers
+    #: for. r5-01 reads an area outside the readable set from that key alone, never from its export.
+    MEMBER_KEYS = ('qq',)
+
     def fake_links(self, rows, operators):
+        if isinstance(rows, _KeyRead):
+            # The key read answers only for the member-of key of an area the test names, read in that area alone.
+            if rows.key == pl.MEMBER_OF and len(rows.projects) == 1 and \
+                    next(iter(rows.projects)) in getattr(self, 'member_keys', self.MEMBER_KEYS):
+                return {'items': [item(pl.MEMBER_OF, statement('Program', 'pp'), 'ops')]}
+            return {'items': []}
         ids = {str(row.get('id', '')).split('-', 1)[0] for row in rows if isinstance(row, dict)}
         if 'pp' in ids:
             return {'items': list(getattr(self, 'pp_items', self.PP_ITEMS))}
         if 'qq' in ids:
+            # Still needed: a READABLE qq (the operator's key, and --readable qq, in
+            # test_native_the_view_over_real_projects_on_every_route) takes its member-of item from its export.
             return {'items': [item(pl.MEMBER_OF, statement('Program', 'pp'), 'ops')]}
         return {'items': []}
 
@@ -508,6 +530,26 @@ class NativeProgramTests(unittest.TestCase):
         def section(pointers, found, pins, offset):
             cited.append(sorted(found))
             return inner_section(pointers, found, pins, offset)
+        import native
+        import reference_records
+        inner_argv, inner_key_rows = native.argv, reference_records.read_key_rows
+        ran_in = []
+        self.key_reads = []
+
+        def argv(root, path, actor, command, scoped=True):
+            ran_in.append(Path(str(path)).name)
+            return inner_argv(root, path, actor, command, scoped)
+
+        def key_rows(run, key, operation_id=None):
+            # The real key read, with the project its commands ran in; a test may make it fail (ANSWER Q3).
+            failure = getattr(self, 'key_read_failure', None)
+            if failure is not None:
+                self.key_reads.append((key, 'failed'))
+                raise failure
+            start = len(ran_in)
+            read = _KeyRead(inner_key_rows(run, key, operation_id), key, ran_in[start:])
+            self.key_reads.append((key, sorted(read.projects)))
+            return read
         request = {'action': 'program', 'project': 'pp', 'actor': kw.pop('actor', 'op'), 'args': list(args)}
         self.resolved = []
         inner_dir = fixture.endpoint.project_dir
@@ -516,6 +558,7 @@ class NativeProgramTests(unittest.TestCase):
             self.resolved.append(name)
             return inner_dir(root, name)
         with patch('reference_records.links', self.fake_links), patch('read_cache.cached_export_rows', counted), \
+                patch('reference_records.read_key_rows', key_rows), patch('native.argv', argv), \
                 patch('program_view.requirements_section', section), \
                 patch.object(fixture.endpoint, 'project_dir', resolving):
             answer = fixture.endpoint.execute(self.root, request, **kw)
@@ -572,6 +615,30 @@ class NativeProgramTests(unittest.TestCase):
         # Anyone else giving a readable set is refused before anything is read.
         with self.assertRaises(ValueError):
             self.run_view(['--readable', 'qq'], key_projects=frozenset({'pp'}))
+
+    def test_native_an_area_outside_the_readable_set_whose_member_of_key_cannot_be_read_is_one_sided(self):
+        # kittrial-5bb.650.5 r5 (ANSWER-k6505Ar5 Q3): qq is outside the web service's readable set and its
+        # program.member-of key cannot be read (absent, or the read fails or is refused). Its row is exactly the
+        # one-sided hidden row (r5-01's rule for a failed member-of lookup), qq is never exported, and nothing of qq's
+        # own text is in the view.
+        self.created('pp', 'The program, outside case')
+        canary = self.created('qq', 'Outside area canary text')
+        self.assertEqual(0, self.bd('qq', 'close', canary).returncode)
+        config = fixture.endpoint.AuthorityConfig(str(self.root / 'unread-authority.json'))
+        cases = (('the key absent', (), None),
+                 ('the key read fails', ('qq',), RuntimeError('member-of read failed')),
+                 ('the key read is refused', ('qq',), ValueError('Refused: not allowed to read this key')))
+        try:
+            for case, member_keys, failure in cases:
+                self.member_keys, self.key_read_failure = member_keys, failure
+                view, reads, _ = self.run_view(['--readable'], actor='http/read', authority_config=config)
+                rows = {row['area']: row for row in view['areas']['items']}
+                self.assertEqual(program_view.area_row('qq', 'one-sided'), rows['qq'], case)
+                self.assertEqual(['pp'], reads, case)
+                self.assertEqual([(pl.MEMBER_OF, 'failed' if failure else ['qq'])], self.key_reads, case)
+                self.assertNotIn('Outside area canary text', json.dumps(view), case)
+        finally:
+            del self.member_keys, self.key_read_failure
 
 
 # -- the page ----------------------------------------------------------------------------------------------------

@@ -45,7 +45,7 @@ from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd
                                is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
                                reserved_label_in_args, refuse_http_actor, status_change_targets, title_change_targets,
                                unresolved_bd_flags)
-from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_holder, descriptor_clock
+from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_standing, descriptor_clock
 
 #: One warning per line on stderr (kittrial-5bb.197 review request 01a12894, item 6):
 #: the configuration warnings and the native warnings are collected in one list, and
@@ -89,10 +89,14 @@ def gate_marker(error):
     return marker
 
 
-def comment_contact_authority(root, path, operators, authority_config=None, state=None):
+def comment_contact_authority(root, path, operators, authority_config=None, state=None, owners=None):
     """A lazy, per-read current membership/operator view for comment attention. ``state``: the authority document the
-    caller already parsed for this read (kittrial-5bb.592 r5), used instead of reading it again."""
+    caller already parsed for this read (kittrial-5bb.592 r5), used instead of reading it again. ``owners``: the
+    actor -> principal map the caller already read for this read (kittrial-5bb.650.5 r4: the area's one registry
+    snapshot), used instead of reading the registry again."""
     cached = {} if state is None else {'state': state}
+    if owners is not None:
+        cached['owners'] = owners
     def ownership():
         if 'owners' not in cached:
             try:
@@ -870,7 +874,7 @@ def reserved_actors(root,path,rows=False,own=()):
         names['authors']=sorted(tracker_actors(root,path,None if rows is True else rows,own))
     return names
 
-def assignee_identities(root,path,authority_config=None,web_state=True,state=None):
+def assignee_identities(root,path,authority_config=None,web_state=True,state=None,registry=None):
     """Read the identities available for display labels and operator reports.
 
     ``{'entries': [{'actor', 'name', 'kind'}, ...], 'complete': bool}``. The project's
@@ -879,11 +883,13 @@ def assignee_identities(root,path,authority_config=None,web_state=True,state=Non
     installation's default ``http-state.json`` -- the accounts, agents and worker
     credentials of this project are added. A failed web read leaves native session labels.
     """
-    try:
-        from sessions import read_registry
-        registry=read_registry(path)
-    except (ValueError,OSError):
-        registry=None
+    # ``registry``: the session registry the caller already read for this read (kittrial-5bb.650.5 r4), else read here.
+    if registry is None:
+        try:
+            from sessions import read_registry
+            registry=read_registry(path)
+        except (ValueError,OSError):
+            registry=None
     # ``state``: the authority document the caller already parsed for this read (kittrial-5bb.592 r5).
     if not web_state:
         state=None
@@ -926,14 +932,14 @@ def _assignee_identity_entries(project, registry, state, *, include_ineligible=F
                             'name':credential.get('name'),'kind':'worker'})
     return entries
 
-def assignee_display_names(root,path,authority_config=None,state=None):
+def assignee_display_names(root,path,authority_config=None,state=None,registry=None):
     """``{actor id: display name}`` for LABELS only (kittrial-5bb.333).
 
     Actor -> name. It is used to render ``NAME (ACTOR id)`` now that an assignment stores
     the actor id; it is never consulted for an ownership, claim or move decision. No
     tracker read: the identities come from the registry and the live authority document.
     """
-    found=assignee_identities(root,path,authority_config,state=state)
+    found=assignee_identities(root,path,authority_config,state=state,registry=registry)
     return {entry['actor']:entry['name'] for entry in found['entries']
             if isinstance(entry.get('actor'),str) and entry.get('actor')
             and isinstance(entry.get('name'),str) and entry.get('name')}
@@ -1168,30 +1174,14 @@ def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
 
 
 def lanes_scope_for(actor,operators,key_principal,owners=None,key_projects=None):
-    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
+    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``, by ``review_workflow.lanes_scope_for``.
 
-    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
-    and a key bound to an operator may see every lane; a project-only key (``key_projects``
-    set without ``key_principal``) and any other bound key are contributor routes and see
-    only their own lane's row. What counts as an operator is the kit's ONE definition,
-    ``review_workflow.listed_operator_actor``: an actor on the installation's operator
-    allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
-    review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
-    map, or a callable returning it; a plain listed name is decided without reading it, and
-    ``owners=None`` is judged on the allowlist alone. A read must not fail on a damaged
-    session registry, so a loader failure falls back to the plain name. A member of another
-    project is refused earlier, by ``key_project_refusal``, before any read at all. One
-    function, so the scope cannot be computed one way for one caller and another way for
-    the next.
+    The rule itself lives in ``review_workflow`` since kittrial-5bb.650.5 r3 (rc-6505A-r2, r3-04): the portable
+    in-process program read asks it there, and this module imports fcntl. This name stays as the endpoint's entry to
+    the ONE rule (its callers here, and the capability record ``work.lanes-board``, point at it); it only delegates.
     """
-    if key_principal is None:
-        return 'own' if key_projects is not None else 'all'
-    from review_workflow import listed_operator_actor
-    try:
-        allowed=listed_operator_actor(actor,operators,owners)
-    except (ValueError,OSError):
-        allowed=actor in set(operators or ())
-    return 'all' if allowed else 'own'
+    from review_workflow import lanes_scope_for as rule
+    return rule(actor,operators,key_principal,owners,key_projects=key_projects)
 
 def lanes_scope_requested(scope,requested):
     """``scope``, narrowed to ``'own'`` when the request asks for it (kittrial-5bb.263).
@@ -1553,8 +1543,87 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset,ori
         views,usage,complete,lambda record:interface_records.flags(record,usage,complete),offset)
 
 
+def _area_registry(area_path,actor,key_principal):
+    """``(registry, owners)``: ONE validated read of the AREA's session registry and the identity gate on it, or None
+    (kittrial-5bb.650.5 r4, rc-6505A-r3 items r4-01, r4-02 and r4-04).
+
+    The gate is ``key_principal_refusal``'s rule, the gate of every ordinary read (r3-01): a key bound to a principal
+    may act in the area only as an actor the AREA's registry gives to that principal. The caller holds the area's
+    shared lock and reads nothing else of the area before this answers (r4-01). The same snapshot is the scope's input
+    (``lanes_scope_for_area``, which checks it again) and the lanes and waiting reads' registry, so identity and scope
+    never come from two versions of the registry (r4-02). A registry that cannot be read is None for every caller: the
+    area is hidden, never read as "own" under a name the area may give to someone else, and the page stays (r4-04).
+    No bound key: no identity to check. r5 (rc-6505A-r4, r5-05): a bound key principal that is not a non-empty
+    string is refused before the registry is read, so an empty principal never matches an empty owner."""
+    if key_principal is not None and (not isinstance(key_principal,str) or not key_principal):
+        return None
+    try:
+        from sessions import owner_map,read_registry
+        registry=read_registry(area_path)
+        owners=dict(owner_map(registry))
+    except Exception:
+        return None
+    if key_principal is not None and (not isinstance(actor,str) or owners.get(actor)!=key_principal):
+        return None
+    return registry,owners
+
+
+def _area_member_item(root,area_path,area,actor,operators):
+    """The area's ``program.member-of`` item, for an area this caller may not read (kittrial-5bb.650.5 r4, r4-01).
+
+    The one fact the program-links read shows every reader of the program is whether the area's own side counts
+    (kittrial-5bb.446); it needs this one item. It is read from that key's own rows (``ref get``'s read,
+    ``read_key_rows``), never from the area's export, its governance or the catalog of its other entries. The read's
+    native diagnostics are dropped: nothing of an area the caller may not read reaches stderr. Any failure is no item,
+    so the area's side does not count, as the program-links read answers for an area it cannot read."""
+    import program_links
+    import reference_records
+    def run(argv):
+        return native.split(native.run(native.argv(root,area_path,actor,argv),environment(root)))[0]
+    try:
+        items=reference_records.links(reference_records.read_key_rows(run,program_links.MEMBER_OF),
+                                      operators).get('items') or []
+    except Exception:
+        return None
+    return next((item for item in items if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
+
+
+def _glance_area(root,area,area_path,area_rows,link,scope,lanes_actor,registry,owners,options,operators,when,
+                 authority_config,state,program,program_path,decided):
+    """One readable area's glance row (kittrial-5bb.650.5): the lanes read the full view makes, and the waiting
+    read the area's own Waiting page makes, at the same scope and actor, over the same rows. ``registry`` and
+    ``owners`` are the area's one registry snapshot (r4), the one its identity and scope were decided on."""
+    import lanes
+    import program_view
+    import waits
+    from lifecycle import host_snapshot
+    page=lanes.read(area_rows,lanes_actor,registry,
+                    ['--idle-minutes',str(options['idle_minutes']),'--limit',str(program_view.LANE_ROWS_MAX)],
+                    now=when,operators=operators,journal=area_path,scope=scope,
+                    comment_authority=comment_contact_authority(root,area_path,operators,authority_config,
+                                                                owners=owners))
+    try:
+        names=assignee_display_names(root,area_path,authority_config,state=state,registry=registry)
+    except Exception:                       # display names only: a failure leaves the ids for the service to name
+        names=None
+    snapshot=host_snapshot(area_rows,project=area_path)
+    waiting=waits.read(snapshot,lanes_actor,registry,
+                       list(program_view.GLANCE_WAITS_ARGS),now=when,operators=operators,journal=area_path,
+                       scope=scope,project=area,authority_state=state,identity_names=names)
+    # Slice S2: the area's recent releases at CAP_READ (Q10; a reader of the area already reads each task's release
+    # facts), over the same host snapshot a task's facts are read from, and the program's decisions it has not
+    # adopted, by the full view's own rule.
+    releases=program_view.glance_releases(snapshot,when,options['releases_days'])
+    decisions=program_view.glance_decisions(decided,program,area,area_rows,state,operators,
+                                            {program:program_path,area:area_path})
+    # Slice S3: the area's milestones, open epics with a Target: line, from the same rows (task rows: CAP_READ).
+    milestones=program_view.glance_milestones(area_rows,when)
+    return program_view.glance_area_row(area,link,area_rows,page,
+                                        program_view.glance_block(waiting,page,releases,decisions,milestones))
+
+
 def program_answer(root,path,name,args,actor,authority_config=None,key_projects=None,by_service=False,project_path=None,
-                   now=None):
+                   now=None,key_principal=None):
     """(answer, warnings) of one page of the program view (kittrial-5bb.453; PROGRAM_DESIGN.md section 5).
 
     The readable set is .449's rule exactly: the web service's own --readable, honoured only from its launch; on
@@ -1576,7 +1645,13 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     if lanes_given is not None and not by_service:raise ValueError(trace_read.READABLE_REFUSED)
     readable=frozenset(given or ()) if by_service else key_projects
     facts=None if (by_service or key_projects is None) else key_projects
+    args,view=program_view.split_view(args)               # kittrial-5bb.650.5: full (the default) or glance
+    args,releases_days=program_view.split_glance_args(args)
     options=program_view.parse_args(args)
+    program_view.check_view(view,options)
+    if releases_days is not None and view!='glance':
+        raise ValueError('Invalid program read: %s is an argument of the glance view'%program_view.RELEASES_ARG)
+    options['releases_days']=releases_days or program_view.RELEASES_DAYS
     operators=configured_operators(root)
     when=trace_read.snapshot_now(now)
     run_warnings=[]
@@ -1601,20 +1676,51 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     # kittrial-5bb.454: the program's side of every entry, from its records alone, for the decisions section.
     sides={area:program_view.program_side(name,area,own,memberships,users) for area,own in entries}
     on_page={area for area,_ in page}
-    def read_area(area):
-        # An area's rows, read like the program's, or None for no project (no directory, not a project,
-        # unfinished): a missing area and one the caller may not read give the same row.
+    def area_path_of(area):
+        # The area's directory, or None for no project (no directory, not a project, unfinished): a missing area and
+        # one the caller may not read give the same row. Nothing of the area's records is read here.
         if project_path is None:return None
         try:area_path=project_path(area)
         except ValueError:return None
         if not (area_path/'.beads/metadata.json').is_file():return None
         import project_creation
         if project_creation.unfinished(root,area):return None
+        return area_path
+    def read_area(area,area_path,link_fact=True):
+        # r4 (rc-6505A-r3, r4-01 and r4-02): under the area's shared lock, ONE read of its session registry and the
+        # identity gate on it come before anything else of the area. Its export (cached or fresh, with the native
+        # diagnostics a fresh one adds to this read's warnings), its governance and its reference catalog are read
+        # only for an area the gate admits. (snapshot, member): snapshot is (registry, owners, rows, governance) for
+        # an admitted area, else None, and member is then the link fact's one item, read from program.member-of alone.
         with held_coordination_lock(area_path,shared=True):
+            held=_area_registry(area_path,actor,key_principal)
+            if held is None:
+                return None,(_area_member_item(root,area_path,area,actor,operators) if link_fact else None)
             area_rows=cached_export_rows(root,area_path,runner(area_path,area),area)
             area_governance=trace_read.read_governance(area_rows,area_path,area)
-        return area_path,area_rows,area_governance
+        return (held[0],held[1],area_rows,area_governance),None
+    def outside_member(area,area_path):
+        # r5 (rc-6505A-r4, r5-01): an area outside the web service's readable set gives its link fact only, read under
+        # its shared lock from its program.member-of key alone (``_area_member_item``, its native diagnostics
+        # dropped), as an area whose identity is refused does (r4-01): never its export (cached or fresh), its
+        # governance or its catalog, whether or not a key principal is bound. A failed lookup is no item: the
+        # ordinary one-sided hidden row.
+        with held_coordination_lock(area_path,shared=True):
+            return _area_member_item(root,area_path,area,actor,operators)
     areas,cited,pins,read_rows,journals=[],{},[],{},{name:path}
+    # r5 (rc-6505A-r4, r5-02): each area's first decision holds for the whole request, the refusal included: the
+    # snapshot read_area gave (None for a refused area or one whose registry cannot be read), so the interface
+    # inventory never reads an area's registry again or admits an area the page loop hid. r6 (r6-01): in the glance
+    # view only the decision (True or None), never the snapshot; r6 (r6-03): a scope refusal is recorded as None.
+    decided_areas={}
+    expected=None
+    if view=='glance':
+        # kittrial-5bb.650.5 (ruling, conditions 2 and 3): the program's accepted expected-areas entry, from the
+        # rows read above; this page's cards follow its order. Paging is the full view's.
+        expected=program_view.expected_areas(rows,operators)
+        page=program_view.order_by_expected(page,expected)
+        decided=program_view.program_decisions_of(rows,name,state,operators,{name:path})
+    link_states={}
     for area,own_item in page:
         # Review of .453, B1: the program's own side first, from its records alone. A side that is not in (proposed,
         # left, not accepted by an owner) reads nothing of the area, so a proposed entry tells nothing about whether
@@ -1626,26 +1732,63 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         if facts is not None and area not in facts:
             areas.append(program_view.area_row(area,'not-checked'))
             continue
-        loaded=read_area(area)
-        member=None
-        if loaded is not None:
-            member=next((item for item in reference_records.links(loaded[1],operators).get('items') or []
+        area_path=area_path_of(area)
+        snapshot=member=None
+        if area_path is not None and readable is not None and area not in readable:
+            member=outside_member(area,area_path)
+        elif area_path is not None:
+            snapshot,member=read_area(area,area_path)
+            # r6 (rc-6505A-r5, r6-01): the glance view keeps only the decision, never the area's rows or governance,
+            # so one area's rows are held at a time (PLAN-6505 sections 4.2 and 7.3); the full view's interface
+            # inventory reads the admitted areas' rows from their snapshots.
+            decided_areas[area]=snapshot if view!='glance' else (None if snapshot is None else True)
+        if snapshot is not None:
+            member=next((item for item in reference_records.links(snapshot[2],operators).get('items') or []
                          if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
         link=program_view.link_state(name,area,own_item,member,memberships,users)
-        if loaded is None or (readable is not None and area not in readable):
+        link_states[area]=link
+        if snapshot is None:
+            # No project, an area outside the readable set, one whose registry does not give this actor to the key's
+            # principal (r3-01: the ordinary read of the area would be refused) and one whose registry cannot be read
+            # (r4-04): the row of an area this caller cannot read, in both views, with its link fact only.
             areas.append(program_view.area_row(area,link))
+            # r7 (r7-01): nothing of an area outlives its row; no export is held here (the earlier areas' are released).
+            snapshot=registry=owners=area_rows=area_governance=member=None
             continue
-        area_path,area_rows,area_governance=loaded
-        import lanes
-        from sessions import read_registry
+        registry,owners,area_rows,area_governance=snapshot
         # Section 5: the lanes are read with the scope the caller's own Lanes page for this area has (the service
         # names it per area; an area it did not name is read as the program's own lane only), widened to the whole
-        # area only for a program coordinator over a link live on both sides. Counts and rows come from the one read.
-        scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service)
-        page=lanes.read(area_rows,lanes_actor,read_registry(area_path),
+        # area only for a program coordinator over a link live on both sides. r4 (r4-02): over the registry snapshot
+        # the identity was checked on, never a second read; a snapshot the rule refuses hides the area.
+        try:
+            scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,
+                                                                key_projects,operators,owners)
+        except ValueError:
+            # r6 (r6-03): a snapshot the scope rule refuses is the area's decision, refused, for the whole request.
+            decided_areas[area]=None
+            areas.append(program_view.area_row(area,link))
+            # r7 (r7-01): the refused area's snapshot and every alias of it are released with its row.
+            snapshot=registry=owners=area_rows=area_governance=member=None
+            continue
+        import lanes
+        if view=='glance':
+            # kittrial-5bb.650.5: the glance block, built inside the one branch that already reads an area's numbers
+            # (no second gate). The waits are read at the area's own Lanes scope, the one the lane rows use, widened
+            # only as they are (Q13); nothing of the area is kept once its row is built, and no trace snapshot.
+            areas.append(_glance_area(root,area,area_path,area_rows,link,scope,lanes_actor,registry,owners,options,
+                                      operators,when,authority_config,state,name,path,decided))
+            # r7 (rc-6505A-r6, r7-01): the area's export is released as soon as its block is built: the snapshot and
+            # every alias of it (its registry, owners, rows, governance and the member item read from its rows), so
+            # the next area's export is never read while this one is alive, and the last one is not alive while the
+            # answer is built (PLAN-6505 sections 4.2 and 7.3).
+            snapshot=registry=owners=area_rows=area_governance=member=None
+            continue
+        # Counts and rows come from the one read.
+        page=lanes.read(area_rows,lanes_actor,registry,
                         ['--idle-minutes',str(options['idle_minutes']),'--limit',str(program_view.LANE_ROWS_MAX)],
                         now=when,operators=operators,journal=area_path,scope=scope,
-                        comment_authority=comment_contact_authority(root,area_path,operators,authority_config))
+                        comment_authority=comment_contact_authority(root,area_path,operators,authority_config,
+                                                                    owners=owners))
         areas.append(program_view.area_row(area,link,program_view.area_details(area_rows,page['flags'],page)))
         read_rows[area]=area_rows
         journals[area]=area_path
@@ -1654,6 +1797,15 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         found,pinned=program_view.citations_to(snap,name,area)
         for key,where in found.items():cited.setdefault(key,[]).extend(where)
         pins.extend(pinned)
+    if view=='glance':
+        missing=program_view.not_linked(expected,sides,link_states)
+        result=program_view.glance_answer(name,areas,len(entries),options['offset'],options['limit'],expected,missing)
+        result['is_program']=program_view.accepted_area(reference_records.links(rows,operators).get('items'),name,
+                                                  memberships,users)
+        if not by_service:
+            result['coordinators']=program_view.COORDINATORS_ON_THE_WEB
+            result['owner_todos']=program_view.OWNER_TODOS_ON_THE_WEB
+        return result,''.join(run_warnings)
     requirements=program_view.requirements_section(ContextPointers(rows,name,operators,governance=governance),
                                                    cited,pins,options['requirements_offset'])
     # kittrial-5bb.467: the register, through the same context the `interface` read uses, gated by this read's
@@ -1661,8 +1813,18 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     def interface_rows(other):
         if other==name:return rows
         if other in read_rows:return read_rows[other]
-        loaded=read_area(other)
-        return None if loaded is None else loaded[1]
+        if other in decided_areas:
+            # r5 (r5-02): the page loop's decision, never a second one.
+            held=decided_areas[other]
+            return None if held is None else held[2]
+        area_path=area_path_of(other)
+        if area_path is None:return None
+        # r3 (r3-01), r4 (r4-01): an area whose identity the bound key does not hold, or whose registry cannot be
+        # read, reads None, as one outside the readable set; nothing of it is read before that gate, and its link
+        # fact is not the inventory's to read (link_fact=False, r5-04). Its decision is kept like the page's.
+        snapshot,_=read_area(other,area_path,link_fact=False)
+        decided_areas[other]=snapshot
+        return None if snapshot is None else snapshot[2]
     interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'],
                                  _interface_origin(root,path,name,operators))
     import program_decisions
@@ -2207,6 +2369,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         return find_read(root, path, name, request, key_projects, key_principal)
     if action in ('handoff','review','work','owed','wait','waiting','scores') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
+        from work import scores_nudges as work_scores_nudges
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
         run_warnings=[]
@@ -2344,15 +2507,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     # and is not read again; every other read takes the current state from the store.
                     st_loaded = authority_state if authority_state is not None else http_authority.read_state(store)
                     read_context['authority_state'] = st_loaded
-                    if action == 'scores' and isinstance(st_loaded, dict):
-                        raw_nudges = (st_loaded.get('nudges') or {}).get(name) if isinstance(st_loaded.get('nudges'), dict) else None
-                        if isinstance(raw_nudges, list):
-                            read_context['nudges'] = [
-                                {'actor': n.get('lane') or n.get('actor'), 'reason': n.get('reason'),
-                                 'created_at': n.get('created_at'), 'project_id': n.get('project_id', name),
-                                 'id': n.get('id')}
-                                for n in raw_nudges if isinstance(n, dict)
-                            ]
+                    if action == 'scores':
+                        # The project's nudges in the one shape the fold and the cache's context
+                        # digest read them (``work.scores_nudges``); a document that is no
+                        # document has none.
+                        read_context['nudges'] = work_scores_nudges(st_loaded, name)
                 except (OSError, ValueError, http_authority.AuthorityDenied):
                     read_context['authority_state'] = None
                 if action == 'wait' and '--coordinator' in args:
@@ -2380,21 +2539,37 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         read_context['budget_seconds'] = (float(budget) if isinstance(budget, (int, float))
                                                            and not isinstance(budget, bool) else None)
                     # A void by a caller who is not the assessor stands on the LIVE caller (Slice
-                    # 1 r5 review, item 1): decided HERE on the state read above, from the
-                    # descriptor the service sent, as the account of its session or the agent of
-                    # its credential, never from the actor the request names; and the fold judges
-                    # grants on the clock that descriptor carries (item 2), as the service does.
-                    # The descriptor is the service's own only where this endpoint was launched
+                    # 1 r5 review, item 1), and is written with the evidence of that standing
+                    # (kittrial-5bb.669): decided HERE on the state read above, from the
+                    # descriptor the service sent, as the account of its session by role or the
+                    # agent of its credential by grant, never from the actor the request names;
+                    # and the fold judges grants on the clock that descriptor carries (item 2),
+                    # as the service does, which is the clock the evidence is dated by. The
+                    # descriptor is the service's own only where this endpoint was launched
                     # with the authority store (``authority_config``: a command-line flag no
                     # request can set). On the host route the block is the caller's own writing,
                     # checked by nobody, and is ignored as the kit ignores it elsewhere there
-                    # (Opus's r6 review, r8): it names no holder and carries no clock; the host's
-                    # operators are the host's and the fold runs on the host clock.
+                    # (Opus's r6 review, r8): it names no standing and carries no clock; the host's
+                    # operators stand by their own evidence and the fold runs on the host clock.
                     trusted = authority_config is not None
-                    read_context['coordinate_holder'] = (
-                        coordinate_holder(read_context['authority_state'], request, name)
-                        if trusted and isinstance(read_context.get('authority_state'), dict)
-                        and isinstance(request, dict) else None)
+                    if trusted:
+                        standing = (coordinate_standing(read_context['authority_state'], request, name)
+                                    if isinstance(read_context.get('authority_state'), dict)
+                                    and isinstance(request, dict) else None)
+                        if standing is None and isinstance(read_context.get('authority_state'), dict) \
+                                and isinstance(request, dict):
+                            auth_d = request.get('authority')
+                            cid = auth_d.get('credential_id') if isinstance(auth_d, dict) else None
+                            crec = (read_context['authority_state'].get('credentials') or {}).get(cid) if cid else None
+                            aid = crec.get('agent_id') if isinstance(crec, dict) else None
+                            if isinstance(auth_d, dict) and auth_d.get('via') == 'credential' \
+                                    and auth_d.get('project') == name and isinstance(aid, str) and aid:
+                                standing = {'kind': 'agent-self', 'holder': aid, 'credential_id': cid}
+                        read_context['coordinate_standing'] = standing if standing is not None else {}
+                    else:
+                        route_op = lanes_scope_for(
+                            actor, operators, key_principal, lanes_owners, key_projects=key_projects) == 'all'
+                        read_context['coordinate_standing'] = None if route_op else {}
                     read_context['authority_clock'] = (
                         descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
                         if trusted else (None, None))
@@ -2499,7 +2674,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # kittrial-5bb.453: the program view. The same readable-set rule and the same resolver as the trace above;
         # the program's path is this request's, already through the gate.
         result=program_answer(root,path,name,request.get('args',[]),actor,authority_config,key_projects=key_projects,
-                              by_service=authority_config is not None,project_path=lambda other:project_dir(root,other))
+                              by_service=authority_config is not None,project_path=lambda other:project_dir(root,other),
+                              key_principal=key_principal)
         return {'returncode':0,'stdout':json.dumps(result[0],ensure_ascii=False)+'\n','stderr':result[1]}
     if action=='owner-requirements':
         from requirement_http import web_action
@@ -3511,16 +3687,54 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     except Exception:
                         std_pair=None
                         std_active=None
+            # The brief's optional score block follows the lanes read's route isolation
+            # (kittrial-5bb.650.4 slice 2, plan 5.1): the scope computed for THIS caller by the one
+            # rule of its lanes and scores reads (`lanes_scope_for`), narrowed the same way when the
+            # web service asks for the contributor view. `owners` is the map the rule already
+            # loaded; on a bound-key route that needed no rule it is read advisory, lazily.
+            # `configured_operators` is read once here and passed on unchanged, as in the work handler.
+            brief_operators=configured_operators(root)
+            brief_owners=owner_loader(path,'independent_approval') if rules['independent_approval'] else None
+            scope_owners=brief_owners
+            if scope_owners is None and key_principal is not None:
+                def load_scope_owners():
+                    import sessions
+                    return sessions.owners(path)
+                scope_owners=load_scope_owners
+            score_scope=lanes_scope_requested(
+                lanes_scope_for(actor,brief_operators,key_principal,scope_owners,key_projects=key_projects),
+                request.get('lanes_scope') if isinstance(request,dict) else None)
+            score_own_actors=scores_own_actors(request,path,actor,authority_config,key_principal,scope_owners)
+            # kittrial-5bb.650.4 Slice 2: the brief's warm snapshot is judged by the digest a scores
+            # read caches under, so it is handed the fold's non-tracker inputs from the SAME sources
+            # the scores action above reads: the authority document of this endpoint's store, the
+            # host's operators (``brief_operators``, read once here) and the clock the request's
+            # descriptor carries (the service's where this endpoint was launched with the store, the
+            # host's otherwise). Asked at most once, and only once some lane may be scored, so a
+            # brief that names no score reads no document.
+            def score_context():
+                import http_authority
+                import work
+                store = authority_config.store if authority_config is not None else (root / 'http-state.json')
+                try:
+                    state = http_authority.read_state(store)
+                except Exception:
+                    state = None
+                clock = (http_authority.descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
+                         if authority_config is not None else None)
+                return work.scores_fold_context(state, name, brief_operators, clock)
             return {'returncode':0,'stdout':briefing_execute(root,path,name,actor,action,args,request.get('attachments',{}),runner,
-                                                             operators=configured_operators(root),
+                                                             operators=brief_operators,
                                                              verifiers=configured_verifiers(root),
                                                              independent_approval=rules['independent_approval'],
-                                                             owners=owner_loader(path,'independent_approval')
-                                                             if rules['independent_approval'] else None,
+                                                             owners=brief_owners,
                                                              identity_names=assignee_display_names(root,path,authority_config),
                                                              git_observation=brief_git_obs,
                                                              standards_same_party_pair=std_pair,
                                                              standards_active_person=std_active,
+                                                             score_scope=score_scope,
+                                                             score_own_actors=score_own_actors,
+                                                             score_context=score_context,
                                                              # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
                                                              authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):

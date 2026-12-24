@@ -2548,7 +2548,11 @@ def _scores_coordinators(operators, authority_state, project_name, authority_clo
     as the service that sent the request judges, not on a clock of the endpoint's own), the
     host clock alone where the request carries none, as the endpoint's own ``decide`` does.
     The actor a request names is never in this set for being named: who may WRITE a void by
-    another party's standing is the live caller alone (``execute``, below).
+    another party's standing is the live caller alone (``execute``, below). The fold asks for this
+    set for one thing alone, a void record of an older kit that carries no evidence, which is
+    judged live as it was; a record written with its evidence keeps the validity it had when it
+    was written, whatever became of the grant, the role, the account or the key since
+    (kittrial-5bb.669).
     """
     import time
     from http_authority import coordinator_grant_holders, still_coordinates
@@ -2568,7 +2572,8 @@ def _scores_coordinators(operators, authority_state, project_name, authority_clo
                     coords.add(uid)
         # The grant lives with the project (``coordinator_grants``) and is judged live, as the
         # service judges it (Slice 1 r5, review item 1): a revoked grant, a lowered account or a
-        # lapsed credential ends the standing at the next read, as a membership does.
+        # lapsed credential ends the standing at the next WRITE, as a membership does (a void
+        # already written keeps the evidence of its moment, kittrial-5bb.669).
         now, raw_now = authority_clock if authority_clock is not None else (None, None)
         now = time.time() if now is None else now
         coords |= coordinator_grant_holders(authority_state, project_name, now,
@@ -2600,6 +2605,40 @@ def pin_tool_model(payload,std_extracted):
     if isinstance(carried,dict) and isinstance(carried.get('model_family'),str):
         return 'listed for lane %s'%carried['lane'],carried['model_family']
     return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
+
+
+def scores_nudges(authority_state, project_name):
+    """The project's stalled-prompt nudges as the fold and the cache's context digest read them
+    (kittrial-5bb.650.4): the five fields a nudge is judged and keyed by, and nothing else.
+
+    The ONE normalization of a nudge record for a scores read, on the endpoint and in the web
+    service alike, so a snapshot is cached under the same nudges it was folded with. A document
+    that holds no list for the project has none.
+    """
+    held = authority_state.get('nudges') if isinstance(authority_state, dict) else None
+    raw = held.get(project_name) if isinstance(held, dict) else None
+    return [
+        {'actor': n.get('lane') or n.get('actor'), 'reason': n.get('reason'),
+         'created_at': n.get('created_at'), 'project_id': n.get('project_id', project_name),
+         'id': n.get('id')}
+        for n in (raw if isinstance(raw, list) else ()) if isinstance(n, dict)
+    ]
+
+
+def scores_fold_context(authority_state, project_name, operators, authority_clock=None):
+    """The fold's non-tracker inputs for ``project_name``, as a scores read hands them to
+    ``agent_scores`` (kittrial-5bb.650.4 Slice 2): ``authority_state``, the project's ``nudges``,
+    the ``coordinators`` set and the host's ``operators`` (kittrial-5bb.669), in the shape
+    ``cached_project_scores`` and ``read_warm_project_scores`` take them.
+
+    The brief's warm read is judged by the same digest a scores read caches under, so it must be
+    handed the same inputs. Whoever asks builds them from the same sources as the fold: the
+    authority document the fold judged, the host's operators and the request's clock.
+    """
+    return {'authority_state': authority_state,
+            'nudges': scores_nudges(authority_state, project_name),
+            'coordinators': _scores_coordinators(operators, authority_state, project_name, authority_clock),
+            'operators': operators}
 
 
 def _wake_agent_id(actor, agents):
@@ -2753,7 +2792,7 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
             attention_bound=None, own_actors=None,nudges=None,
-            full=False,budget_seconds=None,coordinate_holder=None,authority_clock=None,
+            full=False,budget_seconds=None,coordinate_standing=None,authority_clock=None,
             attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None,
             wake_status_root=None,wake_context=None,owed_actor=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
@@ -2769,10 +2808,13 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
     is not a configured operator, so a lane sees only its own board row. It defaults to
     ``'all'``, so every existing caller is unchanged.
 
-    ``coordinate_holder`` (kittrial-5bb.650.4 Slice 1 r5 review, item 1) is the actor the LIVE
-    caller of a score-assessment void may stand as, decided by the endpoint from the request's
-    descriptor (``http_authority.coordinate_holder``), and ``authority_clock`` the clocks that
-    descriptor carries, ``(now, raw_now)``, for the fold's judgement of grants.
+    ``coordinate_standing`` (kittrial-5bb.650.4 Slice 1 r5 review, item 1; kittrial-5bb.669) is
+    the standing the LIVE caller of a score-assessment void writes its void under, decided by the
+    endpoint from the request's descriptor (``http_authority.coordinate_standing``:
+    ``{'kind', 'holder', 'credential_id'}``), and ``authority_clock`` the clocks that descriptor
+    carries, ``(now, raw_now)``, for the fold's judgement of grants and for the evidence's time.
+    ``operators`` (the host's) is an input of the scores read beside them: a recorded operator
+    un-void reverses a void for a read under the host's operators alone.
 
     ``waiting_now`` (kittrial-5bb.644 r3) is the clock of the ``waiting`` read when the
     caller has one: the 14-day cut that moves a wait to the stale group reads it, so a
@@ -2808,7 +2850,7 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
                     path.parent.parent, path, run, days=parsed['days'], scope=lanes_scope,
                     actor=actor, own_actors=own_actors, authority_state=authority_state,
                     nudges=nudges, coordinators=coordinators, rows_loader=_load_score_rows,
-                    budget_seconds=budget_seconds)
+                    budget_seconds=budget_seconds, operators=operators)
             except agent_scores.ScoresBudgetExceeded:
                 # The caller's work budget ran out before every task was folded: the project was
                 # NOT read within it, and the answer says so instead of a report that is short.
@@ -2986,16 +3028,36 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
             return agent_scores.execute_assessment(
                 rows, task, actor, payload, run, independent_check=_independent_pair, owners=None)
         # A void by a caller who is not the assessor is written only when the LIVE caller holds
-        # ``coordinate`` (Slice 1 r5 review, item 1): the host's operators, and the actor the
-        # endpoint decided the request's descriptor may stand as (``coordinate_holder``: the
-        # account of a session, the agent of a granted agent's credential). Nobody else's
-        # standing is lent to the write, and the actor the request names is credited for
-        # nothing: an owner's worker credential, whose actor reads as the owner's, voids by
-        # nobody's standing. What the fold honours is decided per record at read.
-        write_set={name for name in (operators or ()) if isinstance(name,str) and name}
-        if coordinate_holder:
-            write_set.add(coordinate_holder)
-        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=write_set)
+        # ``coordinate`` (Slice 1 r5 review, item 1), and it is written with the authority
+        # evidence of that moment (kittrial-5bb.669): the fold reads the evidence as it stands and
+        # never the live authority again, so a grant taken back, an account lowered or a key
+        # rotated afterwards moves no score, and a new key restores nothing. The evidence names
+        # the standing the endpoint decided the request's descriptor may stand as
+        # (``coordinate_standing``: the account of a session by role, the agent of a granted
+        # agent's credential through that credential), under the clock the descriptor carries, or
+        # else a host operator by the host's own standing, under the host clock. Nobody else's
+        # standing is lent to the write, and the actor the request names is credited for nothing:
+        # an owner's worker credential, whose actor reads as the owner's, voids by nobody's
+        # standing.
+        import time
+        _judged, raw = authority_clock if authority_clock is not None else (None, None)
+        at = raw if raw is not None else time.time()
+        if isinstance(coordinate_standing, dict):
+            write_set = set()
+            if coordinate_standing.get('holder'):
+                kind = coordinate_standing.get('kind')
+                if kind != 'agent-self':
+                    write_set.add(coordinate_standing['holder'])
+                authority = agent_scores.void_authority(
+                    kind, coordinate_standing['holder'],
+                    credential_id=coordinate_standing.get('credential_id'), project=path.name, at=at)
+            else:
+                authority = None
+        else:
+            write_set = {name for name in (operators or ()) if isinstance(name, str) and name}
+            authority = agent_scores.operator_authority(actor, operators, path.name, at=at)
+        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=write_set,
+                                         authority=authority)
     from lifecycle import read_event_rows
     rows=read_event_rows(run)
     from lifecycle import host_snapshot

@@ -1586,6 +1586,390 @@ class IntegrationDisagreementBriefTests(unittest.TestCase):
         self.assertNotIn('Integration fact disagreement', b.format_brief(result))
 
 
+class BriefScoresTests(unittest.TestCase):
+    """Slice 2 (plan section 3.4, mutant M7): optional compact brief scores.
+
+    Scores are attached only from a warm snapshot, only for authorized lanes, and are
+    dropped first whenever adding them would cross the 6000-byte compact brief bound.
+    """
+
+    def _warm_report(self, now=None):
+        """A report of two lanes (alice as assignee, bob as reviewer), computed at ``now``: a fixed
+        moment by default; a real one for a snapshot that must still be inside the cache's time bucket."""
+        import agent_scores
+        from datetime import datetime, timezone
+        if now is None:
+            now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+        t0 = '2026-12-03T10:00:00Z'
+        c1 = w.PREFIX + json.dumps({
+            'schema_version': 1, 'operation': 'contribute', 'operation_id': 'op-1',
+            'task': TASK, 'commit': 'a' * 40, 'summary': 'Work',
+        }, sort_keys=True, separators=(',', ':'))
+        rc1 = w.PREFIX + json.dumps({
+            'schema_version': 1, 'operation': 'request-changes', 'operation_id': 'rc-1',
+            'task': TASK, 'previous': 'c1', 'contribution': 'c1', 'summary': 'Fix',
+            'items': [{'id': 'i1', 'text': 'Fix one thing', 'severity': 'blocking'}],
+        }, sort_keys=True, separators=(',', ':'))
+        row = {'id': TASK, 'title': 'Task', 'status': 'in_progress', 'assignee': 'alice/session',
+               'created_at': t0, 'comments': [
+                   {'id': 'c1', 'author': 'alice/session', 'created_at': t0, 'text': c1},
+                   {'id': 'rc1', 'author': 'bob/reviewer', 'created_at': '2026-12-03T10:15:00Z', 'text': rc1},
+               ]}
+        return agent_scores.compute_scores([row], now=now, days=30)
+
+    def _task_with_open_request(self):
+        data = rows()
+        data[0]['assignee'] = 'alice/session'
+        add_review(data, contribution('a' * 40), 'delivery', 'alice/session')
+        add_review(data, {
+            'schema_version': 1, 'operation': 'request-changes', 'operation_id': 'rc-open-1',
+            'task': TASK, 'previous': 'delivery', 'contribution': 'delivery', 'summary': 'Needs fix',
+            'items': [{'id': 'i1', 'text': 'Fix', 'severity': 'blocking'}],
+        }, 'req1', 'bob/reviewer')
+        return data
+
+    def test_warm_and_cold_brief_scores_respect_scope_and_render(self):
+        data = self._task_with_open_request()
+        warm = self._warm_report()
+
+        # Operator (scope='all') with a warm report gets both assignee and reviewer compact summaries.
+        op = b.brief(data, PROJECT, TASK, actor='coord/session', warm_scores=warm, score_scope='all')
+        self.assertEqual(op['score_state'], 'warm')
+        self.assertEqual(op['assignee_score']['tasks_approved'], 0)
+        self.assertEqual(op['assignee_score']['honest_claims'], 'unassessed')
+        self.assertEqual(op['reviewer_score']['honest_claims'], 'unassessed')
+        rendered = b.format_brief(op)
+        self.assertIn('Assignee score:', rendered)
+        self.assertIn('Reviewer score:', rendered)
+
+        # Cold: authorized caller sees assignee_score=None and score_state='cold', never a fallback export.
+        cold = b.brief(data, PROJECT, TASK, actor='coord/session', warm_scores=None, score_scope='all')
+        self.assertEqual(cold['score_state'], 'cold')
+        self.assertIsNone(cold['assignee_score'])
+        self.assertNotIn('reviewer_score', cold)
+
+        # Own scope (M7 privacy half): alice sees her own assignee_score and NOT bob's reviewer_score.
+        own_alice = b.brief(data, PROJECT, TASK, actor='alice/session', warm_scores=warm, score_scope='own')
+        self.assertEqual(own_alice['score_state'], 'warm')
+        self.assertIn('assignee_score', own_alice)
+        self.assertNotIn('reviewer_score', own_alice)
+        # Bob (the reviewer) sees his own reviewer_score and NOT alice's assignee_score.
+        own_bob = b.brief(data, PROJECT, TASK, actor='bob/reviewer', warm_scores=warm, score_scope='own')
+        self.assertEqual(own_bob['score_state'], 'warm')
+        self.assertNotIn('assignee_score', own_bob)
+        self.assertIn('reviewer_score', own_bob)
+        # An unrelated third party sees neither key nor score_state.
+        other = b.brief(data, PROJECT, TASK, actor='carol/session', warm_scores=warm, score_scope='own')
+        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+            self.assertNotIn(key, other)
+
+        # Reviewer identical to assignee is never duplicated under reviewer_score.
+        same = b.attach_brief_scores({'task': {'id': TASK}}, warm_scores=warm, scope='all',
+                                     assignee='alice/session', reviewer='alice/session', full=True)
+        self.assertIn('assignee_score', same)
+        self.assertNotIn('reviewer_score', same)
+
+    def test_the_warm_snapshot_is_read_lazily_and_a_lane_without_a_row_is_answered_null(self):
+        data = self._task_with_open_request()
+        warm = self._warm_report()
+        reads = []
+
+        def loader():
+            reads.append(1)
+            return warm
+        # A caller that may see neither lane never reads the snapshot.
+        other = b.brief(data, PROJECT, TASK, actor='carol/session', warm_scores=loader, score_scope='own')
+        self.assertEqual([], reads)
+        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+            self.assertNotIn(key, other)
+        # An authorized caller reads it exactly once, for both blocks.
+        op = b.brief(data, PROJECT, TASK, actor='coord/session', warm_scores=loader, score_scope='all')
+        self.assertEqual([1], reads)
+        self.assertEqual('warm', op['score_state'])
+        self.assertIn('assignee_score', op)
+        self.assertIn('reviewer_score', op)
+        # Warm, but no row for the lane: the lane has no scored activity, said as null, not as cold.
+        quiet = list(data)
+        quiet[0] = dict(data[0], assignee='dora/session')
+        dora = b.brief(quiet, PROJECT, TASK, actor='dora/session', warm_scores=warm, score_scope='own')
+        self.assertEqual('warm', dora['score_state'])
+        self.assertIsNone(dora['assignee_score'])
+        self.assertNotIn('Assignee score', b.format_brief(dora))
+        self.assertNotIn('Reviewer score', b.format_brief(dora))
+
+    def test_the_json_only_cap_drops_the_blocks_without_rendering(self):
+        # render=False is the web envelope's rule: the JSON alone is measured, in the same drop order.
+        base = {'task': {'id': TASK}}
+        warm = self._warm_report()
+        base_json = len(json.dumps(base, ensure_ascii=False).encode())
+        kept = dict(base)
+        b.attach_brief_scores(kept, warm_scores=warm, scope='all', assignee='alice/session',
+                              reviewer='bob/reviewer', size_cap=base_json + 100000, render=False)
+        self.assertIn('assignee_score', kept)
+        self.assertIn('reviewer_score', kept)
+        both = len(json.dumps(kept, ensure_ascii=False).encode())
+        reviewer_first = dict(base)
+        b.attach_brief_scores(reviewer_first, warm_scores=warm, scope='all', assignee='alice/session',
+                              reviewer='bob/reviewer', size_cap=both, render=False)
+        self.assertIn('assignee_score', reviewer_first)
+        self.assertNotIn('reviewer_score', reviewer_first)
+        dropped = dict(base)
+        b.attach_brief_scores(dropped, warm_scores=warm, scope='all', assignee='alice/session',
+                              reviewer='bob/reviewer', size_cap=base_json + 50, render=False)
+        self.assertEqual(['score_state', 'task'], sorted(dropped))   # the state is the last to go
+        nothing = dict(base)
+        b.attach_brief_scores(nothing, warm_scores=warm, scope='all', assignee='alice/session',
+                              reviewer='bob/reviewer', size_cap=base_json + 10, render=False)
+        self.assertEqual(['task'], sorted(nothing))
+
+    def test_brief_scores_are_dropped_first_when_near_the_6000_byte_bound_kills_m7(self):
+        data = self._task_with_open_request()
+        warm = self._warm_report()
+        base = b.brief(data, PROJECT, TASK)
+        base_json = len((json.dumps(base, ensure_ascii=False, indent=2) + '\n').encode())
+        # Tight cap that fits base + one score block (~300 B indented) but not both (~600 B):
+        # reviewer_score is dropped first and assignee_score is kept.
+        one_fits = dict(base)
+        b.attach_brief_scores(one_fits, warm_scores=warm, scope='all',
+                              assignee='alice/session', reviewer='bob/reviewer',
+                              size_cap=base_json + 420)
+        self.assertIn('assignee_score', one_fits)
+        self.assertNotIn('reviewer_score', one_fits)
+        self.assertLess(len((json.dumps(one_fits, ensure_ascii=False, indent=2) + '\n').encode()), base_json + 420)
+        # Tighter cap where neither fits: both are dropped cleanly.
+        none_fits = dict(base)
+        b.attach_brief_scores(none_fits, warm_scores=warm, scope='all',
+                              assignee='alice/session', reviewer='bob/reviewer',
+                              size_cap=base_json + 50)
+        self.assertNotIn('assignee_score', none_fits)
+        self.assertNotIn('reviewer_score', none_fits)
+        # --full bypasses the compact cap.
+        full_res = dict(base)
+        b.attach_brief_scores(full_res, warm_scores=warm, scope='all',
+                              assignee='alice/session', reviewer='bob/reviewer',
+                              size_cap=base_json + 50, full=True)
+        self.assertIn('assignee_score', full_res)
+        self.assertIn('reviewer_score', full_res)
+
+        # 30-contribution chain with a warm report stays strictly below BRIEF_SCORE_SIZE_CAP (6000 B).
+        chain = rows()
+        chain[0]['assignee'] = 'alice/session'
+        prev = None
+        for i in range(30):
+            cid = 'c%02d' % i
+            p = contribution('%040x' % (i + 1))
+            p['operation_id'] = 'op-chain-%02d' % i
+            p['summary'] = 'S' * 400
+            if prev:
+                p['previous'] = prev
+                p['supersedes'] = prev
+            add_review(chain, p, cid, 'alice/session')
+            prev = cid
+        bounded = b.brief(chain, PROJECT, TASK, actor='coord/session', warm_scores=warm, score_scope='all')
+        self.assertLess(len(json.dumps(bounded, ensure_ascii=False).encode()), b.BRIEF_SCORE_SIZE_CAP)
+        self.assertLess(len(b.format_brief(bounded).encode()), b.BRIEF_SCORE_SIZE_CAP)
+
+    def test_execute_brief_never_writes_or_exports_when_cache_is_cold(self):
+        """M7 cold-export kill on the CLI/endpoint brief path."""
+        import agent_scores
+        data = self._task_with_open_request()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / 'projects' / PROJECT
+            (project_dir / '.beads').mkdir(parents=True)
+            (project_dir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            run = lambda argv: '\n'.join(json.dumps(row) for row in data)
+            with patch.object(agent_scores, 'cached_project_scores',
+                              side_effect=AssertionError('brief must never warm the cache')), \
+                 patch.object(agent_scores, 'compute_scores',
+                              side_effect=AssertionError('brief must never recompute scores')):
+                out = json.loads(b.execute(root, project_dir, PROJECT, 'coord-1', 'brief',
+                                           [TASK, '--json'], {}, run, operators=['coord-1']))
+            self.assertEqual(out['score_state'], 'cold')
+            self.assertIsNone(out['assignee_score'])
+            self.assertFalse((project_dir / '.read-cache' / agent_scores.CACHE_FILE).exists())
+            # A non-operator who is neither assignee nor reviewer gets none of the score keys.
+            other = json.loads(b.execute(root, project_dir, PROJECT, 'carol', 'brief',
+                                         [TASK, '--json'], {}, run, operators=['coord-1']))
+            for key in ('assignee_score', 'reviewer_score', 'score_state'):
+                self.assertNotIn(key, other)
+
+    @unittest.skipIf(not __import__('read_cache')._dir_fds(), 'the scores cache needs directory descriptors')
+    def test_execute_brief_takes_the_transports_scope_and_holds_a_library_caller_to_the_operator_rule(self):
+        """The transport (endpoint.py) hands the brief its lanes scope, plan 5.1; a library caller that
+        names none, or a nonsense word, is held to the kit's one operator rule, which is never wider."""
+        import agent_scores
+        import read_cache
+        data = self._task_with_open_request()
+        warm = self._warm_report()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / 'projects' / PROJECT
+            (project_dir / '.beads').mkdir(parents=True)
+            (project_dir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            run = lambda argv: '\n'.join(json.dumps(row) for row in data)
+
+            def brief(actor, operators, **scope):
+                out = json.loads(b.execute(root, project_dir, PROJECT, actor, 'brief', [TASK, '--json'], {}, run,
+                                           operators=operators, **scope))
+                return {key: out.get(key, 'absent') for key in ('assignee_score', 'reviewer_score', 'score_state')}
+
+            nothing = {'assignee_score': 'absent', 'reviewer_score': 'absent', 'score_state': 'absent'}
+            # Cold. The transport's word is honoured both ways: 'all' for an actor the operator list
+            # does not name, and 'own' for a listed operator who holds neither lane.
+            self.assertEqual({'assignee_score': None, 'reviewer_score': 'absent', 'score_state': 'cold'},
+                             brief('somebody', ['nobody'], score_scope='all'))
+            self.assertEqual(nothing, brief('coord-1', ['coord-1'], score_scope='own'))
+            # No word, or a nonsense one: the operator rule alone.
+            self.assertEqual(nothing, brief('somebody', ['nobody']))
+            self.assertEqual('cold', brief('coord-1', ['coord-1'])['score_state'])
+            self.assertEqual(nothing, brief('somebody', ['nobody'], score_scope='everything'))
+
+            # Warm: the transport's 'all' shows both lanes; 'own' shows a caller only their own lane.
+            # The snapshot is one a scores read would leave NOW (inside the cache's time bucket: a
+            # brief is served only what the scores route itself would still serve), for the
+            # tracker's current generation and under no authority context, which is what this
+            # brief, given no context, asks for.
+            from datetime import datetime, timezone
+            cache = project_dir / read_cache.CACHE_DIR
+            cache.mkdir(parents=True)
+            fresh = self._warm_report(now=datetime.now(timezone.utc))
+            (cache / agent_scores.CACHE_FILE).write_bytes(agent_scores._cache_bytes(fresh, 'a' * 32, 30))
+            with patch.object(read_cache, 'project_generation', return_value='a' * 32):
+                shown = lambda out: tuple(out[key] != 'absent' for key in ('assignee_score', 'reviewer_score'))
+                both = brief('somebody', ['nobody'], score_scope='all')
+                self.assertEqual(('warm', (True, True)), (both['score_state'], shown(both)))
+                alice = brief('alice/session', ['nobody'], score_scope='own')
+                self.assertEqual(('warm', (True, False)), (alice['score_state'], shown(alice)))
+                self.assertEqual(('warm', (False, True)),
+                                 (lambda bob: (bob['score_state'], shown(bob)))(brief('bob/reviewer', ['nobody'], score_scope='own')))
+                self.assertEqual(nothing, brief('somebody', ['nobody'], score_scope='own'))
+
+    @unittest.skipIf(not __import__('read_cache')._dir_fds(), 'the scores cache needs directory descriptors')
+    def test_no_scores_reads_no_snapshot_and_names_no_lane_even_when_warm(self):
+        """``brief TASK --no-scores``: the HTTP service reads its briefs with it and attaches the block
+        itself, once, under its own caller's live rule; so this brief reads no snapshot, asks for no
+        context and names no lane, warm or not."""
+        import agent_scores
+        import read_cache
+        data = self._task_with_open_request()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / 'projects' / PROJECT
+            (project_dir / '.beads').mkdir(parents=True)
+            (project_dir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            run = lambda argv: '\n'.join(json.dumps(row) for row in data)
+            from datetime import datetime, timezone
+            cache = project_dir / read_cache.CACHE_DIR
+            cache.mkdir(parents=True)
+            # A snapshot a brief COULD serve: computed now, for this generation, under the authority
+            # context the brief below names.
+            state = {'agents': {}}
+            (cache / agent_scores.CACHE_FILE).write_bytes(agent_scores._cache_bytes(
+                self._warm_report(now=datetime.now(timezone.utc)), 'a' * 32, 30,
+                context=agent_scores._context_key(state, None, None, PROJECT)))
+            asked = []
+            state = {'agents': {}}
+            context = lambda: asked.append('context') or {'authority_state': state}
+            with patch.object(read_cache, 'project_generation', return_value='a' * 32), \
+                    patch.object(agent_scores, 'read_warm_project_scores',
+                                 side_effect=AssertionError('--no-scores reads no snapshot')):
+                for actor in ('coord-1', 'alice/session', 'bob/reviewer', 'carol'):
+                    with self.subTest(actor=actor):
+                        out = json.loads(b.execute(root, project_dir, PROJECT, actor, 'brief',
+                                                   [TASK, '--json', '--no-scores'], {}, run,
+                                                   operators=['coord-1'], score_context=context))
+                        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+                            self.assertNotIn(key, out)
+            # The same brief without the flag reads the snapshot once: the flag is what turned it away.
+            with patch.object(read_cache, 'project_generation', return_value='a' * 32), \
+                    patch.object(agent_scores, 'read_warm_project_scores',
+                                 wraps=agent_scores.read_warm_project_scores) as read:
+                plain = json.loads(b.execute(root, project_dir, PROJECT, 'coord-1', 'brief', [TASK, '--json'], {},
+                                             run, operators=['coord-1'], score_context=context))
+            self.assertEqual('warm', plain['score_state'])
+            self.assertEqual(1, read.call_count)
+            self.assertEqual(['context'], asked)
+
+    def test_unpinned_cache_directory_answers_cold_everywhere(self):
+        """Coordinator ruling 01a26eb0 (Option A): where directories cannot be pinned (Windows,
+        ``read_cache.pin_cache_directory`` -> ``(None, 'unsupported')``), both the scores read and
+        the brief answer cold with correct cold values and no export beyond the cold path."""
+        import agent_scores
+        import read_cache
+        data = self._task_with_open_request()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / PROJECT
+            project_dir.mkdir()
+            exports = []
+            def run(cmd):
+                if cmd and cmd[0] == 'export':
+                    exports.append(list(cmd))
+                return '\n'.join(json.dumps(r) for r in data) + '\n'
+            with patch.object(read_cache, 'pin_cache_directory', return_value=(None, 'unsupported')), \
+                    patch.object(read_cache, 'project_generation', return_value='a' * 32):
+                scores = agent_scores.cached_project_scores(root, project_dir, run, days=30)
+                self.assertFalse(scores['coverage']['cache_hit'])
+                self.assertEqual(1, len(exports))
+                self.assertIsNone(agent_scores.read_warm_project_scores(root, project_dir, days=30))
+                self.assertEqual(1, len(exports))
+                out = json.loads(b.execute(root, project_dir, PROJECT, 'coord-1', 'brief',
+                                           [TASK, '--json'], {}, run, operators=['coord-1']))
+                self.assertEqual('cold', out['score_state'])
+                self.assertIsNone(out.get('assignee_score'))
+                self.assertIsNone(out.get('reviewer_score'))
+                # Brief itself runs one export for the task rows; the warm-score check runs none.
+                self.assertEqual(2, len(exports))
+
+    def test_the_context_is_asked_once_only_for_a_caller_who_may_see_a_lane_and_binds_the_snapshot(self):
+        """``score_context`` gives the brief the fold's non-tracker inputs; the warm read is asked for
+        them, once, and only for a caller who may see some lane (a caller who may see neither costs no
+        read and no context). A snapshot judged under another context is cold, as the scores route
+        would find it."""
+        import agent_scores
+        data = self._task_with_open_request()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / 'projects' / PROJECT
+            (project_dir / '.beads').mkdir(parents=True)
+            (project_dir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            run = lambda argv: '\n'.join(json.dumps(row) for row in data)
+            context = {'authority_state': {'agents': {'a1': {}}}, 'nudges': [], 'coordinators': ()}
+            for actor, scope, expected in (('carol', 'own', 0), ('coord-1', 'own', 0),
+                                           ('alice/session', 'own', 1), ('somebody', 'all', 1)):
+                with self.subTest(actor=actor, scope=scope):
+                    asked = []
+                    reads = []
+
+                    def give():
+                        asked.append(1)
+                        return dict(context)
+
+                    def read(root_, path_, **kwargs):
+                        reads.append(kwargs)
+                        return None
+                    with patch.object(agent_scores, 'read_warm_project_scores', side_effect=read):
+                        json.loads(b.execute(root, project_dir, PROJECT, actor, 'brief', [TASK, '--json'], {},
+                                             run, operators=['nobody'], score_scope=scope, score_context=give))
+                    self.assertEqual([1] * expected, asked)
+                    self.assertEqual(expected, len(reads))
+                    for kwargs in reads:
+                        self.assertEqual({'days': 30, **context}, kwargs)
+
+    def test_lane_scoreable_is_the_one_authorization_the_attach_uses(self):
+        self.assertTrue(b.lane_scoreable('alice/session', 'all'))
+        self.assertTrue(b.lane_scoreable('alice/session', 'own', {'alice'}))
+        self.assertTrue(b.lane_scoreable('Team/Bob', 'own', {'team'}))
+        self.assertFalse(b.lane_scoreable('alice/session', 'own', {'bob'}))
+        self.assertFalse(b.lane_scoreable('alice/session', 'none', {'alice'}))
+        self.assertFalse(b.lane_scoreable(None, 'all'))
+        self.assertFalse(b.lane_scoreable('  ', 'all'))
+        self.assertFalse(b.lane_scoreable('alice/session', 'own'))
+        self.assertFalse(b.lane_scoreable('alice/session', None, {'alice'}))
+
+
+
 if __name__ == '__main__':
     unittest.main()
 

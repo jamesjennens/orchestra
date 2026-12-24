@@ -392,7 +392,9 @@ class NoUnguardedParseTests(unittest.TestCase):
             # agent_scores.py (kittrial-5bb.650.4): every record comment the fold reads (other
             # people's text, skipped when it does not parse), then the scores cache file's header
             # line and body: a planted or deeply nested one reads as no cache, never a traceback.
-            'agent_scores.py': 3,
+            # The fourth (Slice 2) is that header line read ALONE, by the warm read before it asks
+            # for the tracker's generation or the context digest (_computed_lately).
+            'agent_scores.py': 4,
             # kittrial-2lqz: a per-test result file somebody attached to a task, with duplicate keys refused.
             'run_evidence.py': 1,
             'work.py': 1, 'worker_gate.py': 1})

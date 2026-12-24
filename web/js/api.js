@@ -629,6 +629,10 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     waiting: (pid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/waiting`, { params }),
     waitingMetrics: (pid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/waiting/metrics`, { params }),
     snoozeWait: (pid, body) => mutate('POST', `/v1/projects/${encodeURIComponent(pid)}/waiting/snooze`, body),
+    // Agent scores (kittrial-5bb.650.4): per-project, cross-project and per-agent reads.
+    scores: (pid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/scores`, { params }),
+    crossScores: (params) => call('GET', '/v1/scores', { params }),
+    agentScores: (aid, params) => call('GET', `/v1/agents/${encodeURIComponent(aid)}/scores`, { params }),
     // kittrial-5bb.513: ask that a fixed message reach one stalled lane, or list the requests.
     nudgeLane: (pid, body) => mutate('POST', `/v1/projects/${encodeURIComponent(pid)}/nudges`, body),
     nudges: (pid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/nudges`, { params }),
