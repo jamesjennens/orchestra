@@ -37,7 +37,7 @@ LANE = 'lane1'
 #:   front / end  text around its output         middle text put before the second member of its tar stream
 #:   code    exit with this code after running it
 STAND_IN = r'''
-import io, json, os, subprocess, sys, tarfile
+import json, os, subprocess, sys
 name, args = sys.argv[1], sys.argv[2:]
 base = os.environ['STAND_IN_DIR']
 log = os.path.join(base, name + '.log')
@@ -68,11 +68,14 @@ if 'before' in rule:
 if 'exit' in rule:
     sys.stderr.write('stand-in %s: call %d refused\n' % (name, call))
     raise SystemExit(rule['exit'])
+if not rule:
+    os.execvpe(command[0], command, env)        # the common case costs one interpreter start, no more
 if not {'front', 'middle', 'end'} & set(rule):
     raise SystemExit(rule.get('code', subprocess.run(command, env=env).returncode))
 ran = subprocess.run(command, env=env, stdout=subprocess.PIPE)
 out = ran.stdout
 if 'middle' in rule:
+    import io, tarfile
     with tarfile.open(fileobj=io.BytesIO(out), mode='r:') as archive:
         cut = archive.getmembers()[1].offset
     out = out[:cut] + rule['middle'].encode() + out[cut:]
@@ -120,15 +123,20 @@ def unlock(root):
         os.chmod(path, 0o700)
 
 
+#: The commands need() has found already, so that it asks once.
+FOUND = set()
+
+
 def need(case, name, *probe):
     """Fail (never error) when a program of tools/stage, or one command of it, is not there."""
     if not (STAGE / name).is_file():
         case.fail('tools/stage/%s is not there' % name)
-    if probe:
+    if probe and (name, probe) not in FOUND:
         ran = subprocess.run([sys.executable, str(STAGE / name)] + list(probe) + ['--help'],
                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if ran.returncode:
             case.fail('tools/stage/%s has no command %s' % (name, ' '.join(probe)))
+        FOUND.add((name, probe))
 
 
 class StageCase(unittest.TestCase):
@@ -147,13 +155,14 @@ class StageCase(unittest.TestCase):
         self.home.mkdir(parents=True)
         (self.base / 'stand_in.py').write_text(STAND_IN, encoding='utf-8')
         for name in ('sudo', 'ssh'):
-            self.script(self.bin / name, 'exec %s %s %s "$@"' % (
+            self.script(self.bin / name, 'exec %s -I -S %s %s "$@"' % (
                 shlex.quote(sys.executable), shlex.quote(str(self.base / 'stand_in.py')), name))
         self.script(self.bin / 'python3', 'exec %s "$@"' % shlex.quote(sys.executable))
         self.rules({})
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ.get('PATH', os.defpath),
                         STAND_IN_DIR=str(self.base), PYTHONDONTWRITEBYTECODE='1')
         self.source = self.tmp / 'source'
+        self.receipt = self.tmp / 'job.receipt'
 
     def script(self, path, body):
         path.write_text('#!/bin/sh\n%s\n' % body, encoding='utf-8', newline='\n')
@@ -196,10 +205,12 @@ class StageCase(unittest.TestCase):
         return self.source
 
     def task(self, *extra, name='job', user=LANE, source=None):
-        return self.program('stage.py', 'task', '--user=' + user, '--task=' + name, *extra, source or self.source)
+        return self.program('stage.py', 'task', '--user=' + user, '--task=' + name,
+                            '--receipt', self.receipt, *extra, source or self.source)
 
     def into(self, dest, *extra):
-        return self.program('stage.py', 'into', '--user', LANE, '--dest=%s' % dest, *extra, self.source)
+        return self.program('stage.py', 'into', '--user', LANE, '--dest=%s' % dest,
+                            '--receipt', self.receipt, *extra, self.source)
 
     def assertRan(self, ran):
         self.assertEqual(ran.returncode, 0, ran.stderr)
@@ -222,7 +233,7 @@ class StageTests(StageCase):
     """H1: a stage is whole and checked, or it is refused and nothing stands under the final name."""
 
     def setUp(self):
-        need(self, 'stage.py')
+        need(self, 'stage.py', 'type')              # --receipt, which every stage here passes, came with it
         super().setUp()
         self.job = self.home / 'work' / 'job'
 
@@ -418,7 +429,7 @@ class SumsTests(StageCase):
     """H3: only the source's own top-level SHA256SUMS stays behind."""
 
     def setUp(self):
-        need(self, 'stage.py')
+        need(self, 'stage.py', 'type')              # --receipt, which every stage here passes, came with it
         super().setUp()
 
     def both(self):
