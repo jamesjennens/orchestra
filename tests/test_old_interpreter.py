@@ -27,6 +27,8 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'admin.py': SERVER, 'office_service.py': SERVER, 'http_service.py': SERVER, 'tools/office_verify.py': SERVER,
           'interview_links.py': OWN, 'interview_store.py': OWN,
           'capabilities.py': OWN, 'http_client.py': OWN, 'lifecycle.py': OWN, 'coordination.py': OWN,
+          'inbox_watch.py': OWN,
+          'overdue_inbox.py': OWN,
           'lookup_metrics.py': OWN,
           'requirement_records.py': OWN, 'setup_assistant.py': OWN, 'worker.py': OWN, 'worker_gate.py': OWN,
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,

@@ -2031,7 +2031,7 @@ class Service:
                  lookup_max=LOOKUP_MAX_PER_WINDOW, lookup_window=LOOKUP_WINDOW_SECONDS,
                  approval_by_another_party=False, agent_credential_days=_AGENT_LIFETIME_DEFAULT,
                  agent_credential_profile='office',
-                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False):
+                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False, inbox_wakes_enabled=False):
         self.store = store
         self._pending_activity = OrderedDict()
         self._agent_activity = {}
@@ -2059,7 +2059,9 @@ class Service:
         #: on: with it off every review rule is exactly what it was.
         self.approval_by_another_party = approval_by_another_party is True
         self.desktop_wakes_enabled = desktop_wakes_enabled is True
+        self.inbox_wakes_enabled = inbox_wakes_enabled is True
         self._idle_wake_feeds = {}
+        self._wake_pass_locks = {}
         self.session_idle = session_idle
         self.session_absolute = session_absolute
         #: The installation's password minimum (kittrial-5bb.363), default 5 (kittrial-5bb.547). Every
@@ -6614,6 +6616,23 @@ class Service:
                     'set_at': entry.get('set_at') if isinstance(entry.get('set_at'), str) else None,
                     'set_by_display_name': self._owner_name(set_by) if set_by else None}
 
+    def set_wake_threshold(self, principal, project_id, minutes):
+        if principal is None or principal.via == 'credential':
+            raise forbidden('Session authority required to change the wake threshold')
+        if type(minutes) is not int or not 1 <= minutes <= 10080:
+            raise invalid('minutes must be a whole number from 1 to 10080')
+        with self.store.lock:
+            self._refresh_authority(principal)
+            stored = self.state.get('wake_threshold_minutes', {})
+            if not isinstance(stored, dict):
+                raise HttpError(503, 'unavailable', 'The wake threshold settings are damaged')
+            with self._widening() as change:
+                change.remember(self.state, 'wake_threshold_minutes')
+                self.state.setdefault('wake_threshold_minutes', {})[project_id] = minutes
+                change.save()
+            self._idle_wake_feeds.clear()
+        return {'minutes': minutes}
+
     def set_auto_nudge(self, principal, project_id, enabled):
         """Record the project's automatic lane nudge setting (kittrial-5bb.514): who set it and when.
 
@@ -6889,7 +6908,8 @@ class Service:
 
     def wake_transport_enabled(self, kind):
         """Only the service operator can enable Desktop delivery after its canary."""
-        return kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
+        return (kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
+                or (kind == 'inbox' and self.inbox_wakes_enabled))
 
     def wake_recipient_live(self, enrollment, role=None):
         """A registered actor and carrier still held by their one live project member."""
@@ -6923,8 +6943,14 @@ class Service:
             raise forbidden('A signed-in person manages their own wake enrollment')
         actor, carrier, kind = (payload.get(key) for key in ('recipient', 'carrier', 'kind'))
         if (not isinstance(actor, str) or len(actor) > 160 or not isinstance(carrier, str)
-                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'off')):
-            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked or off')
+                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'inbox', 'off')):
+            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked, inbox or off')
+        uid = payload.get('unix_uid')
+        if kind == 'inbox':
+            if type(uid) is not int or not 1 <= uid <= 2147483647:
+                raise invalid('Inbox enrollment requires a non-root Unix user ID')
+        elif 'unix_uid' in payload:
+            raise invalid('unix_uid is only for inbox enrollment')
         self.check_authority(principal, project, CAP_READ)
         key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
         entry = {'project': project, 'recipient': actor, 'carrier': carrier, 'owner': principal.user_id, 'kind': kind}
@@ -6932,17 +6958,27 @@ class Service:
         if not self.wake_recipient_live(entry) or (old is not None and old['owner'] != principal.user_id):
             raise not_found('Wake enrollment not found')
         enrollments = self.live_wake_enrollments()
+        if kind == 'inbox':
+            if any(other.get('kind') == 'inbox' and other is not old and (
+                    (other.get('unix_uid') == uid and other.get('recipient') != actor)
+                    or (other.get('recipient') == actor and other.get('unix_uid') != uid))
+                   for other in enrollments.values()):
+                raise conflict('Inbox actors and Unix users must have one-to-one bindings')
+            entry['unix_uid'] = uid
         if kind == 'off':
             if old is not None:
                 queue = wake_delivery.Queue(self.state, self._expiry_now())
                 queue.observe(project, {actor}, [], allowed=set())
                 queue.heartbeats.pop(wake_delivery.identity(project, actor, 'heartbeat', None, 'carrier'), None)
                 enrollments.pop(key, None)
+                self.state.setdefault('wake_ended_enrollments', {})[key] = {
+                    'project': project, 'recipient': actor, 'owner': principal.user_id}
         else:
             project_size = sum(binding['project'] == project for binding in enrollments.values())
             if key not in enrollments and project_size >= wake_delivery.MAX_ENROLLMENTS:
                 raise HttpError(503, 'unavailable', 'Wake enrollment quota exhausted')
             enrollments[key] = entry
+            self.state.setdefault('wake_ended_enrollments', {}).pop(key, None)
         self.state['wake_enrollments'] = enrollments
         return {'project': project, 'recipient': actor, 'kind': kind}
 

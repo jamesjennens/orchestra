@@ -2009,6 +2009,12 @@ def _briefing_membership(root,authority_config=None):
 
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
              rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None):
+    wake_owed_requested = isinstance(request, dict) and 'wake_owed_recipient' in request
+    if wake_owed_requested and (request.get('action') != 'work' or authority_config is None or require_authority
+            or key_principal is not None or key_projects is not None
+            or request.get('actor') != authority_config.service_namespace + '/read'
+            or request.get('authority') is not None):
+        raise ValueError('wake-owed is available only to the coordination service')
     # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
     if rows is not None and not (isinstance(request,dict) and request.get('action')=='work'):
         raise ValueError('Rows are given only to the work read')
@@ -2166,6 +2172,28 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         return answer
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@/-]{0,95}',actor):raise ValueError('Supply a short contributor/session actor')
     action=request.get('action','bd')
+    wake_owed_actor = None
+    if wake_owed_requested:
+        # Only the server's own private endpoint process can ask for this view;
+        # no contributor, HTTP actor or key may select somebody else's owed set.
+        if (authority_config is None or require_authority or key_principal is not None or key_projects is not None
+                or actor != authority_config.service_namespace + '/read' or request.get('authority') is not None):
+            raise ValueError('wake-owed is available only to the coordination service')
+        recipient = request.get('wake_owed_recipient')
+        carrier = request.get('carrier')
+        owner = request.get('owner')
+        if any(not isinstance(value, str) or not value or len(value) > 160
+               for value in (recipient, carrier, owner)):
+            raise ValueError('Invalid wake enrollment identity')
+        import http_authority, wake_delivery
+        wake_state = http_authority.read_state(authority_config.store)
+        wake_key = wake_delivery.identity(name, recipient, 'enrollment', None, 'recipient')
+        held = (wake_state.get('wake_enrollments') or {}).get(wake_key)
+        if not isinstance(held, dict) or any(held.get(key) != value for key, value in (
+                ('project', name), ('recipient', recipient), ('carrier', carrier), ('owner', owner))):
+            raise ValueError('Wake enrollment is no longer current')
+        wake_owed_actor = recipient
+        action = 'owed'
     import task_files
     if action in task_files.FRAMED_ACTIONS:
         # Only the framed reader of main() builds a Frame; a JSON request that names one of these actions has no
@@ -2308,6 +2336,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 store = authority_config.store if authority_config is not None else (root / 'http-state.json')
                 try:
                     import http_authority
+                    if authority_config is None and (action == 'owed' or (action == 'work' and '--attention' in args)):
+                        from admin import resolve_http_state_path
+                        store, _ = resolve_http_state_path(root, strict=True)
+                        store = store or (root / 'http-state.json')
                     # kittrial-5bb.592: a document the caller already parsed (the direct read's) is the read's state
                     # and is not read again; every other read takes the current state from the store.
                     st_loaded = authority_state if authority_state is not None else http_authority.read_state(store)
@@ -2329,7 +2361,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                             and isinstance(request.get('wake_context'), dict)):
                         read_context['wake_context'] = request['wake_context']
                 read_context['attention_service'] = authority_config is not None and (
-                    require_authority or (action == 'work' and '--wake-candidates' in args))
+                    require_authority or wake_owed_actor is not None or (action == 'work' and '--wake-candidates' in args))
+                if wake_owed_actor is not None:
+                    read_context['owed_actor'] = wake_owed_actor
                 if action in ('work', 'owed') and read_context['attention_service'] and 'attention_now' in request:
                     from lane_state import due_moment
                     read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')

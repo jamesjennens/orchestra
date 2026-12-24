@@ -207,7 +207,7 @@ class NoUnguardedParseTests(unittest.TestCase):
         'http_authority.py': (4, "the service's own store and journal, and its writer record (kittrial-5bb.607 r2)"),
         'http_client.py': (3, "the service's answer and caller-local input"),
         # The seventh (kittrial-5bb.592 r5): the endpoint's own work answer over the direct read's rows.
-        'http_service.py': (7, "the endpoint's answer and host configuration with bounded native parsing"),
+        'http_service.py': (9, "the endpoint's answer, host configuration with bounded native parsing, and two service-generated mark keys"),
         'keyed_records.py': (2, 'bd output'),
         'lane_state.py': (1, 'bd output'),
         'lifecycle.py': (4, "bd output, endpoint answers, and installed tracker metadata for a host journal"),
@@ -347,6 +347,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # kittrial-5bb.520 r2: office_dolt.py reads server.json for cfg_dir/data_dir (privileges.db)
             # and listener.socket (stale Unix socket cleanup) through the guard.
             'office_dolt.py': 1,
+            'overdue_inbox.py': 1,  # kittrial-5bb.665 r2-08: guarded inbox binding.
             'owner_ledger.py': 1,  # durable routing lists and operation outcomes
             'lookup.py': 2,  # signed lookup cursor and transported CLI query file
             'lookup_metrics.py': 1,  # durable project metrics ledger and CLI JSON payload

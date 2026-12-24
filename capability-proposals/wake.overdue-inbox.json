@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "operation_id": "capnew-kittrial-5bb-665-overdue-inbox-0001",
+  "key": "wake.overdue-inbox",
+  "name": "Overdue wake requests and the private inbox adapter",
+  "aliases": ["overdue inbox delivery", "wake request reconciliation"],
+  "summary": "The service tracks overdue episode threshold crossings and reconciles them with wake requests. The private inbox writer is off by default and the local watcher requires Linux and POSIX filesystem support. Partial or uncertain owed reads retain affected overdue state while normal moves are reconciled.",
+  "requirements": [],
+  "anchors": [],
+  "code": ["overdue_inbox.py::crossings", "overdue_inbox.py::append_inbox", "overdue_inbox.py::Inbox", "wake_delivery.py::Queue.observe", "http_service.py::ApiHandler._wake_pass_serial", "inbox_watch.py::Watch"],
+  "tests": ["tests/test_overdue_inbox_665.py", "tests/test_overdue_inbox_routes_665.py", "tests/test_inbox_carrier_665.py", "tests/test_inbox_watch_665.py"],
+  "owner": "person:orchestra-coordinator",
+  "tags": ["wake", "inbox", "overdue"]
+}

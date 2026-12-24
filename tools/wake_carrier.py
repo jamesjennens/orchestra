@@ -75,6 +75,9 @@ def main(argv=None):
     if config.get('parked_module'):
         module = importlib.import_module(config['parked_module'])
         adapters['parked'] = ParkedLane(config['parked_recipient'], module.idle_claim, module.resume_if_idle)
+    if config.get('inbox_bindings'):
+        from overdue_inbox import Inbox
+        adapters['inbox'] = Inbox(config['inbox_bindings'], max_bytes=config.get('inbox_max_bytes', 65536))
     client = Client(config['server'], timeout=25).use_credential(config['token'])
     carrier = Carrier(client.request, config['project'], adapters)
     with carrier_lock(path.with_name(path.name + '.lock')):
