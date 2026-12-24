@@ -121,6 +121,11 @@ def look(path, owner, start='/', owner_of=owner_of):
         os.close(fd)
 
 
+def safe_file(path, info, owners, owner_of=owner_of):
+    """Does the file belong to one of ``owners``, and can nobody else write it? ``info`` is its lstat or fstat."""
+    return owner_of(path, info) in owners and not stat.S_IMODE(info.st_mode) & OTHERS_WRITE
+
+
 def read_file(path, owner, start='/', limit=LIMIT, file_owners=None, owner_of=owner_of):
     """The bytes of one regular file, or ``Refused``.
 
@@ -138,8 +143,7 @@ def read_file(path, owner, start='/', limit=LIMIT, file_owners=None, owner_of=ow
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise Refused('not-regular', path)
-        if file_owners is not None and (owner_of(path, info) not in file_owners
-                                        or stat.S_IMODE(info.st_mode) & OTHERS_WRITE):
+        if file_owners is not None and not safe_file(path, info, file_owners, owner_of):
             raise Refused('unsafe-file', path)
         pieces, left = [], limit + 1
         while left:

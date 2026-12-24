@@ -77,8 +77,9 @@ class Problem:
 class Row:
     """One lane. A key that is absent, or whose value is bad, is None; an absent ``gap`` is 60.
 
-    ``unfit`` has ``run`` or ``role`` if that is no plain file: ``symlink`` or ``not-regular``. The path is
-    kept, so that whoever opens it through ``lane_io.read_file`` is refused and says so."""
+    ``unfit`` has ``run`` or ``role`` if a lane may not be started from it: ``symlink`` or ``not-regular`` if it
+    is no plain file, ``unsafe-file`` if it is of neither root nor the owner, or if its group or others can
+    write it. The path is kept: the check still reads the file for briefs."""
 
     def __init__(self, line, user, session, uid, home):
         self.line, self.user, self.session, self.uid, self.home = line, user, session, uid, home
@@ -287,10 +288,10 @@ def _value(key, value):
 
 
 def _place(key, value, launch_folder, script_roots, owner, start, owner_of):
-    """(problem word, reason) of a path; both None if it is in its place and a plain file, as far as is known.
+    """(problem word, reason) of a path; both None if it is in its place and fit to be used, as far as is known.
 
-    Only the folders above a script are opened, never the script. A script that is no plain file has a reason
-    and no word: that is no fault of the row's."""
+    Only the folders above a script are opened, never the script. A script that is no plain file, or that somebody
+    else could have changed, has a reason and no word: that is no fault of the row's."""
     if not lane_io.plain_path(value):
         return 'outside-folder', None
     folder, _, name = value.rpartition('/')
@@ -299,7 +300,7 @@ def _place(key, value, launch_folder, script_roots, owner, start, owner_of):
     if not any(lane_io.plain_path(root) and value.startswith(root + '/') for root in script_roots):
         return 'outside-folder', None
     try:
-        mode = lane_io.look(value, owner, start=start, owner_of=owner_of).st_mode
+        info = lane_io.look(value, owner, start=start, owner_of=owner_of)
     except lane_io.Refused as error:
         if error.reason in ('unsafe-folder', 'symlink', 'not-directory'):
             return 'unsafe-folder', error.reason
@@ -307,4 +308,6 @@ def _place(key, value, launch_folder, script_roots, owner, start, owner_of):
             return 'no-such-file', None if error.reason == 'no-such-file' else error.reason
         # no-permission and io-error: nothing is known against the row. Opening the file says it again.
         return None, None
-    return None, 'symlink' if stat.S_ISLNK(mode) else None if stat.S_ISREG(mode) else 'not-regular'
+    if not stat.S_ISREG(info.st_mode):
+        return None, 'symlink' if stat.S_ISLNK(info.st_mode) else 'not-regular'
+    return None, None if lane_io.safe_file(value, info, (0, owner), owner_of) else 'unsafe-file'
