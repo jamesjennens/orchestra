@@ -499,6 +499,56 @@ class PassTests(Look):
                     _, found = self.look([('lane1', LANE)], processes, call=call, clock=lambda: now[0])
                 self.assertEqual((reason, count), (found['lane1'].reason, len(calls)))
 
+    def later_calls(self, processes, popen, users=('lane1',), **options):
+        """The reasons of one more pass in this process, with ``popen`` in place of ``Popen``."""
+        with mock.patch.object(lane_io.subprocess, 'Popen', popen):
+            _, found = self.look([(user, LANE + number) for number, user in enumerate(users)], processes,
+                                 call=lambda words: lane_io.call(words, **options))
+        return [found[user].reason for user in users]
+
+    def test_a_start_that_is_still_pending_is_call_outstanding(self):
+        """C-LIBN-S12-R2-02: a start that never came back has no process yet, so /proc cannot show it."""
+        gate, asked, real, processes = threading.Event(), [], subprocess.Popen, self.made_up()[0]
+        self.addCleanup(gate.set)
+
+        def popen(words, **options):
+            asked.append(list(words))
+            if list(words) == self.words():
+                gate.wait()
+            return real(['/bin/true'], **options)
+
+        self.assertEqual(['call-timeout'], self.later_calls(processes, popen, deadline=0.3))
+        self.assertEqual(['call-outstanding', None], self.later_calls(processes, popen, ('lane1', 'lane2'), deadline=3))
+        self.assertEqual([self.words(), self.words('lane2')], asked)               # no second start for lane1
+        gate.set()
+        for _ in range(500):                                   # it clears once the start is over and its child gone
+            reasons = self.later_calls(processes, popen)
+            if reasons != ['call-outstanding']:
+                break
+            time.sleep(0.02)
+        self.assertEqual([None], reasons)
+        self.assertEqual(3, len(asked))
+
+    def test_a_child_that_could_not_be_killed_is_call_outstanding(self):
+        """The same for a child that did start: this check knows it at once, /proc only once it is old enough."""
+        children, real, processes = [], subprocess.Popen, self.made_up()[0]
+
+        def popen(words, **options):
+            children.append(real(['/bin/sleep', '25'] if not children else ['/bin/true'], **options))
+            return children[-1]
+
+        def refused(pid, number):
+            raise PermissionError(1, 'not yours')
+
+        self.assertEqual(['call-timeout'], self.later_calls(processes, popen, deadline=0.3, kill=refused))
+        self.addCleanup(children[0].wait)
+        self.addCleanup(children[0].kill)
+        self.assertEqual(['call-outstanding'], self.later_calls(processes, popen, deadline=3))
+        self.assertEqual(1, len(children))
+        children[0].kill()
+        children[0].wait()
+        self.assertEqual([None], self.later_calls(processes, popen))
+
     def test_the_check_does_not_pass_on_the_tmux_variables(self):
         with mock.patch.dict(os.environ, {'TMUX': '/elsewhere/default,1,0', 'TMUX_TMPDIR': '/elsewhere', 'SECRET_WORD': 'x'}):
             _, found = self.look([('lane1', LANE)], self.made_up()[0])
