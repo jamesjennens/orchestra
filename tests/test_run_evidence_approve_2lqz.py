@@ -9,6 +9,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -601,6 +602,16 @@ class Endpoint(Base):
 
     def test_the_refusal_is_marked_and_keeps_every_name(self):
         """What the program prints: fifty long names, each with a reason, and the mark the web service reads."""
+        # main() hands --root to admin.root_path, which by design takes only an absolute Linux path ('/...'):
+        # a Windows temporary folder (C:\...) is refused there, before the mocked execute (C-2LQZ-S34-02).
+        # Only that refusal, and only on Windows, skips; anywhere else it is this test's error.
+        try:
+            self.endpoint.root_path(str(self.root))
+        except ValueError as error:
+            if os.name != 'nt':
+                raise
+            self.skipTest('endpoint.main() takes --root only as an absolute Linux path, and this host refuses '
+                          'the temporary folder: %s' % error)
         kind = getattr(run_evidence, 'RunEvidenceRefusal')
         text = 'approve refused: ' + '; '.join('%s (skipped: %s)' % ('n' * 200, 'r' * 160) for _ in range(50))
         out = []
@@ -611,7 +622,7 @@ class Endpoint(Base):
                 contextlib.suppress(SystemExit):
             self.endpoint.main()
         answer = json.loads(next(line for line in out if line.startswith('{')))
-        self.assertEqual((answer['returncode'], answer.get('refused')), (2, 'run-evidence'))
+        self.assertEqual((answer['returncode'], answer.get('refused')), (2, 'run-evidence'), msg=answer.get('stderr'))
         self.assertIn(text, answer['stderr'])
 
 
