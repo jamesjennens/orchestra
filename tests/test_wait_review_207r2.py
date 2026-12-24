@@ -626,9 +626,85 @@ class R12T4bOneSlowSave(conditions.T4aKeepAliveOfferNeverWaits):
         self.assertEqual((200, 200), (first.status, second.status))
         self.assertEqual(1, len(saves), 'not exactly one save between the send and the next dispatch')
         interval = marks['entered'] - marks['sent']
-        self.assertGreaterEqual(interval, slow)
+        self.assertGreaterEqual(interval, slow - monotonic_slack())
         self.assertLess(interval, slow + 1.0, interval)
         self.assertLess(marks['read'] - marks['sent'], slow, 'the client waited for the save to get its reply')
+
+
+def monotonic_slack():
+    """kittrial-5bb.739: two ticks of time.monotonic, the tolerance on a lower bound timed around a sleep.
+
+    Windows' monotonic clock (GetTickCount64 before Python 3.13) ticks every 15.625 ms, so an interval timed around
+    time.sleep(0.6) can read short of it: 0.594 s (CI 49514804380, 50860927337, 50891169804), or one tick less again,
+    0.578 s. The tick is the clock's own resolution; two of them are at least 0.032 s on Windows, and the tolerance is
+    never more than the fixed ceiling of 0.05 s.
+    """
+    import os
+    resolution = time.get_clock_info('monotonic').resolution
+    return min(0.05, max(2 * resolution, 0.032 if os.name == 'nt' else 0.0))
+
+
+class _ShortClock:
+    """A stand-in for this module's `time`: monotonic only moves when the injected save sleeps, and each sleep of s
+    seconds reads as s - short on it. The clock reports Windows' 15.625 ms tick on every host."""
+    TICK = 0.015625
+
+    def __init__(self, short):
+        self.short = short
+        self.now = 0.0
+        self.lock = threading.Lock()
+
+    def monotonic(self):
+        with self.lock:
+            return self.now
+
+    def sleep(self, seconds):
+        with self.lock:
+            self.now += seconds - self.short
+
+    def get_clock_info(self, name):
+        info = mock.NonCallableMock(spec=['resolution'])
+        info.resolution = self.TICK
+        return info
+
+
+class R12T4bOneTickShort(R12T4bOneSlowSave):
+    """kittrial-5bb.739: the slow-save pin runs on a clock that reads the injected 0.6 s save short: 0.594 s, as Windows
+    CI measured it, or 0.578 s, one tick less again. The pin accepts both, and still refuses a shortfall beyond the
+    0.05 s ceiling."""
+    test_the_next_request_on_the_connection_is_entered_while_the_lock_is_still_held = None
+    test_exactly_one_injected_slow_save_between_send_and_the_next_dispatch = None
+
+    def pinned(self, short):
+        bounds = []
+        real = unittest.TestCase.assertGreaterEqual
+
+        def spy(first, second, msg=None):
+            bounds.append((first, second))
+            return real(self, first, second, msg)
+        with mock.patch(__name__ + '.time', _ShortClock(short)), \
+                mock.patch.object(self, 'assertGreaterEqual', spy):
+            R12T4bOneSlowSave.test_exactly_one_injected_slow_save_between_send_and_the_next_dispatch(self)
+        self.assertEqual(1, len(bounds), bounds)
+        return bounds[0]
+
+    def test_an_interval_one_tick_short_of_the_injected_save_passes_the_pin(self):
+        interval, floor = self.pinned(short=0.006)
+        self.assertAlmostEqual(0.594, interval, places=9)
+        self.assertLess(interval, 0.6, 'the bare bound would refuse this interval')
+        self.assertLessEqual(floor, interval)
+        self.assertGreaterEqual(floor, 0.6 - 0.05, 'the tolerance is above the fixed ceiling')
+
+    def test_an_interval_two_ticks_short_of_the_injected_save_passes_the_pin(self):
+        interval, floor = self.pinned(short=0.022)
+        self.assertAlmostEqual(0.578, interval, places=9)
+        self.assertLess(interval, 0.6 - _ShortClock.TICK, 'a tolerance of one tick would accept this interval too')
+        self.assertLessEqual(floor, interval)
+        self.assertGreaterEqual(floor, 0.6 - 0.05, 'the tolerance is above the fixed ceiling')
+
+    def test_a_shortfall_beyond_the_ceiling_still_fails_the_pin(self):
+        with self.assertRaisesRegex(AssertionError, 'not greater than or equal to'):
+            self.pinned(short=0.06)
 
 
 for _name in unittest.defaultTestLoader.getTestCaseNames(blocking.BlockingWaitTests):
