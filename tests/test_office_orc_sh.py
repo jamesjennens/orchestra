@@ -3330,8 +3330,19 @@ for name in [n for n in dir(os) if n.startswith('O_') and n not in WINDOWS_O]:
 sys.modules['fcntl'] = None
 os.name = 'nt'
 # pathlib picks its class from os.name when Path() is called; on real Windows that is WindowsPath and works. Here the
-# host's own class stands in for it, so only this module's import-time code is put to the test.
-pathlib.WindowsPath = pathlib.PosixPath
+# host's own class stands in for it, so only this module's import-time code is put to the test. The name is read where
+# Path.__new__ lives: the module pathlib up to Python 3.12, the module pathlib._local from 3.13 (C-OM3-02), so the
+# stand-in goes into each module that holds it, and is checked.
+for holder in (pathlib, sys.modules.get('pathlib._local')):
+    if holder is not None:
+        holder.WindowsPath = pathlib.PosixPath
+try:
+    made = pathlib.Path('x')
+except Exception as error:
+    made = error
+if not isinstance(made, pathlib.PosixPath):
+    print('STAND-IN FAILED: under os.name nt, pathlib.Path() gives %s: %s' % (type(made).__name__, made))
+    sys.exit(4)
 sys.path.insert(0, sys.argv[1])
 stream = io.StringIO()
 try:
