@@ -1,0 +1,103 @@
+"""tools/stage/stagein.sh: the shell function stagein SRC S U D (kittrial-gppr slice 3, H2).
+
+Existing scripts source a function of that name. This one runs in a subshell and hands over to stage.py, so
+the caller's variables, folder and shell options are the same after it, on success and on failure.
+"""
+import shlex
+import shutil
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_stage_gppr as shared  # noqa: E402
+
+LANE = shared.LANE
+STAGEIN = shared.STAGE / 'stagein.sh'
+SHELLS = [name for name in ('bash', 'dash') if shutil.which(name)]
+
+
+@shared.posix_only
+class StageinTests(shared.StageCase):
+    def setUp(self):
+        shared.need(self, 'stagein.sh')
+        super().setUp()
+        self.fill()
+        self.kept = self.tmp / 'stages' / 'one'
+        self.dest = self.tmp / 'far' / 'dest'
+
+    def shell(self, name, body):
+        """Source stagein.sh in a caller that has its own SRC, S, U, D and I, and run body."""
+        lines = ['SRC=mine-src S=mine-s U=mine-u D=mine-d I=mine-i']
+        if name != 'bash':                              # only bash can tell where a sourced file is
+            lines.append('KIT_STAGE_DIR=%s' % shlex.quote(str(shared.STAGE)))
+        lines += ['. %s' % shlex.quote(str(STAGEIN)), body]
+        return self.run_program([name, '-c', '\n'.join(lines)])
+
+    def call(self):
+        return 'stagein %s' % ' '.join(shlex.quote(str(each)) for each in (self.source, self.kept, LANE, self.dest))
+
+    def clean(self):
+        for path in (self.kept, self.dest):
+            if path.exists():
+                shared.unlock(str(path))
+                shutil.rmtree(path)
+        self.rules({})
+        self.forget_calls()
+
+    def test_it_stages_keeps_s_and_writes_a_receipt(self):
+        for name in SHELLS:
+            with self.subTest(name):
+                ran = self.assertRan(self.shell(name, self.call()))
+                self.assertEqual(ran.stdout, 'staged %s stage=%s files=5\n'
+                                 % (self.dest, shared.digest(self.dest / 'SHA256SUMS.stage')[:8]))
+                self.assertEqual(shared.tree(self.kept), shared.tree(self.dest))
+                self.assertIn('candidate/SHA256SUMS', shared.tree(self.dest))
+                gate = self.program('stage.py', 'type', '--user', LANE, '--dest', self.dest,
+                                    '--receipt', str(self.kept) + '.receipt', '--', 'sh', '-c', 'exit 9')
+                self.assertEqual(gate.returncode, 9, gate.stderr)
+                self.clean()
+
+    def test_the_caller_is_unchanged_after_it(self):
+        """K6: D, S, U and SRC keep their values; so do every other variable, the folder and the options."""
+        look = 'set > %s; pwd >> %s; set -o >> %s'
+        for name in SHELLS:
+            for fails in (False, True):
+                with self.subTest(shell=name, fails=fails):
+                    if fails:
+                        self.rules({'sudo2': {'exit': 1}})
+                    before, after = self.tmp / 'before', self.tmp / 'after'
+                    # The first look defines nothing new, so only the call stands between the two.
+                    ran = self.shell(name, '\n'.join([
+                        'code=none', look % ((shlex.quote(str(before)),) * 3), self.call() + ' && code=0 || code=1',
+                        'told=$code; code=none', 'last=$told; unset told',
+                        look % ((shlex.quote(str(after)),) * 3), 'echo "code $last $SRC $S $U $D $I"']))
+                    self.assertEqual(ran.stdout.splitlines()[-1],
+                                     'code %d mine-src mine-s mine-u mine-d mine-i' % fails, ran.stderr)
+                    # The shell's own bookkeeping, and `last` above, are not the caller's state.
+                    own = ('_=', 'PIPESTATUS=', 'BASH_LINENO=', 'LINENO=', 'BASH_ARGC=', 'BASH_ARGV=', 'last=')
+                    kept = [[line for line in path.read_text(encoding='utf-8').splitlines()
+                             if not line.startswith(own)] for path in (before, after)]
+                    self.assertIn('mine-d', '\n'.join(kept[0]))
+                    self.assertEqual(kept[0], kept[1])
+                    self.clean()
+
+    def test_a_failure_is_the_functions_status_and_the_caller_lives_on(self):
+        for name in SHELLS:
+            with self.subTest(name):
+                self.rules({'sudo3': {'exit': 1}})
+                ran = self.shell(name, self.call() + '; echo "still here $?"')
+                self.assertEqual(ran.stdout, 'still here 1\n', ran.stderr)
+                self.assertFalse(self.dest.exists())
+                self.clean()
+
+    def test_missing_arguments_are_refused(self):
+        for name in SHELLS:
+            with self.subTest(name):
+                ran = self.shell(name, 'set -u; stagein %s; echo "code $?"' % shlex.quote(str(self.source)))
+                self.assertNotIn('code 0', ran.stdout)
+                self.assertEqual(self.calls('sudo'), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
