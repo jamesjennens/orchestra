@@ -47,6 +47,26 @@ shell options, and a failure is its exit status, never an `exit` of the caller. 
 side: it must not exist yet, is kept after a good stage and is removed after a failed one. Source the file by
 its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first.
 
+## `pm_deliver.py pull`: copy a lane's delivery
+
+    python3 pm_deliver.py pull --host H --user LANE --out OUTDIR --marker DONE-X --to deliveries/NAME
+
+(`pm-deliver.sh` runs the same program.) Always in this order:
+
+1. ssh call A, as the lane: the marker is there, there are only files and folders, and `sha256sum -c --strict
+   SHA256SUMS` passes. It answers in fixed lines. **Any other byte is a refusal**, so a login script that
+   prints on that host stops the copy here.
+2. ssh call B: `sudo -n -u LANE tar -C OUTDIR -cf - .` and nothing else. Never add an `echo` or a check to it.
+3. The stream must be one whole archive with only zeros after it. Tar readers pass over stray bytes between
+   two members or at the end without an error, so a reader that trusts tar can lose files.
+4. What arrived must be what call A checked, and SHA256SUMS must list every file but itself and the marker.
+   For a file you know about, add `--allow-unlisted NAME`.
+5. The lane's sums become `SHA256SUMS.lane`, a new `SHA256SUMS` covers every file at every depth, the folder
+   is made read-only and gets its final name. The one line on stdout gives the first 8 characters of its digest.
+
+On failure there is no NAME, stdout is empty and the reason is on stderr. A partial folder that is left beside
+it is named there, for you to remove. Links are refused, also hard links: a lane delivers plain files.
+
 ## Moving from hand-written scripts
 
 Where a script staged with one line and typed with the next (here for the lane `$L`, the task `$J`, the
