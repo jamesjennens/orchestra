@@ -4619,12 +4619,17 @@ class InProcessBackend:
         active = [by_id[request['request']] for request in view['requests']
                   if request['status'] == 'open' and request.get('severity') != 'note']
         contributions = [record for record in records if record['kind'] == 'contribution']
+        # kittrial-5bb.750: ``workflow_state``, ``integration`` and ``contribution.commit`` are additive, so that
+        # ``work.integration_overdue`` reads one shape on both backends. ``review_state`` keeps this backend's
+        # ``approved``, and it cannot record an integrated fact, so the evidence is always unknown.
         review = {'review_state': state, 'pending_requests': [
             dict(request=record['id'], **verdict_move_fields(record)) for record in active
-        ]}
+        ], 'workflow_state': 'awaiting-integration' if state == 'approved' else state,
+            'integration': {'fact': 'unknown', 'matches_contribution': False}}
         if contributions:
             current = contributions[-1]
-            review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'])
+            review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'],
+                                          commit=current.get('commit'))
             if state not in ('approved', 'withdrawn', 'superseded'):
                 review['pending_review_requests'] = self._attention_invitations(records, current['id'])
         approved = [record for record in records if record['kind'] == 'approve']
@@ -4642,12 +4647,13 @@ class InProcessBackend:
         reads keep ``_attention_checkpoints`` and ``_memory_task_review`` as before.
 
         Yields one dict per open task that could be read: ``row``, ``review``, ``role``, ``plan``, ``named``,
-        ``waits``, ``episodes``, ``checkpoint_data``, ``authority`` and ``damaged``. A task whose waits cannot
-        be read is appended to ``unreadable`` and yields nothing. The caller holds ``self.service.store.lock``.
+        ``coordinator_named`` (kittrial-5bb.750), ``waits``, ``episodes``, ``checkpoint_data``, ``authority`` and
+        ``damaged``. A task whose waits cannot be read is appended to ``unreadable`` and yields nothing. The caller
+        holds ``self.service.store.lock``.
         """
         from review_state import next_actor
         from waits import _AuthorityResolver, _http_project_role_members, task_waits_recovering, unreadable_wait_reason
-        from work import coordinator_plan_wait, named_move
+        from work import coordinator_move, coordinator_plan_wait, named_move
         authority = _AuthorityResolver(project_id, authority_state=self.service.state)
         coord = _http_project_role_members(self.service.state, project_id, ('owner', 'coordinator'))
         single = next(iter(coord)) if len(coord) == 1 else None
@@ -4680,6 +4686,8 @@ class InProcessBackend:
                 role = 'coordinator'
             named = named_move(row, review, role, plan, single, coordinator_allowed)
             yield dict(row=row, review=review, role=role, plan=plan, named=named, waits=waits,
+                       coordinator_named=coordinator_move(row, review, role, named, now, single,
+                                                          coordinator_allowed),
                        episodes=episodes, checkpoint_data=checkpoint_data, authority=authority,
                        damaged=damaged)
 
@@ -4747,7 +4755,8 @@ class InProcessBackend:
                         candidates.append(move)
                 if not waking:
                     item = deadline_attention(row, review, role, named, facts['waits'], facts['authority'], now,
-                                              facts['checkpoint_data'])
+                                              facts['checkpoint_data'],
+                                              coordinator_named=facts['coordinator_named'])
                     if item:
                         found.append(item)
             reported = {'unreadable_tasks': unreadable} if unreadable else {}

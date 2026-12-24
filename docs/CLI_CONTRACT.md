@@ -644,8 +644,21 @@ verdict triage when they currently coordinate the project.
 task item has `task`, `role`, `recipient`, `source`, `due_at` and `reasons`.
 The recipient, source and due time may be null. An active holder deferral adds
 `deferral` with `until` and `reason`. Task reasons are
-`verdict-metadata-missing`, `move-overdue`, `wait-overdue` and
-`review-start-overdue`. A task may carry more than one reason.
+`verdict-metadata-missing`, `move-overdue`, `wait-overdue`,
+`review-start-overdue` and `integration-overdue`. A task may carry more than one
+reason.
+
+`integration-overdue` is always routed to the coordinator (`role` is
+`coordinator`), and every project coordinator sees it. It means the task has
+stood approved and not integrated for 24 hours, counted from the approval; the
+time is fixed. A later comment does not hand it to the assignee. `due_at` is the
+earliest of the approval plus 24 hours, an overdue wait and a passed approval
+`due_at`. It clears when the current commit has a passed integration, or the
+task is held, gets a new contribution, loses its approval, is closed or is in another
+terminal status (the ones the waits use, see `waiting`). A revert
+of the last passed integration, or the release of the hold, brings it back. It
+appears on `work --attention` and the project attention route only: no wake or
+push is sent for it.
 
 `GET /v1/projects/{project}/attention` adds `project` to each task item and
 includes overdue inbox notes with `note`, `project`, `due_at` and `reasons:
