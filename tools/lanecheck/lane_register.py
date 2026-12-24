@@ -2,6 +2,7 @@
 
 A library with no command line. It reads ``~/lane-register.txt`` and says for every line either what the
 lane is or what is wrong with it: a bad row is never skipped in silence. It never writes anything.
+``briefs`` knows how a prompt or a run script names one task or brief.
 
 A row is acted on only if its user is a lane account of this host. Its paths count only if they are in
 their place: the launcher in the owner's launcher folder, ``run`` and ``role`` below a script root.
@@ -29,6 +30,26 @@ FIELD = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)=(.*)', re.DOTALL)
 LAUNCHER = re.compile(r'[A-Za-z0-9_-]{1,64}\.sh')
 AGENT = re.compile(r'[A-Za-z0-9_.+-]{1,64}')
 KEYS = ('host', 'launcher', 'boot', 'bypass', 'agent', 'run', 'role', 'gap')
+#: What names ONE task or brief in a prompt or a run script. A placeholder (``TASK-<item>.md``), a wildcard and
+#: ordinary words ("take one task at a time") do not match.
+BRIEFS = tuple(re.compile(pattern, re.ASCII) for pattern in (
+    # TASK- or BRIEF- and a specific name
+    r'(?<![A-Za-z0-9_])(?:TASK|BRIEF)-[A-Za-z0-9][A-Za-z0-9._-]*'
+    r'(?:(?<=\.md)(?![A-Za-z0-9_*?$\[{])|(?<=\.txt)(?![A-Za-z0-9_*?$\[{])|(?![A-Za-z0-9._*?$<>{\[-]))',
+    # the same in lowercase, if the name has a digit or an ending
+    r'(?i)(?<![A-Za-z0-9_-])(?:task|brief)-(?=[a-z._-]*[0-9]|[a-z0-9._-]*\.(?:md|txt))[a-z0-9][a-z0-9._-]*'
+    r'(?:(?<=\.md)(?![a-z0-9_*?$\[{])|(?<=\.txt)(?![a-z0-9_*?$\[{])|(?![a-z0-9._*?$<>{\[-]))',
+    # a path from /, ~ or a variable to a task or brief file
+    r'(?i)(?:~|\$[a-z0-9_]+|\$\{[a-z0-9_]+\}|(?<![a-z0-9_.*>}\]-]))/'
+    r'(?:(?:[a-z0-9._-]+|\$[a-z0-9_]+|\$\{[a-z0-9_]+\})/)*'
+    r'(?:task|brief)(?:[a-z0-9._-]*\.(?:md|txt)(?![a-z0-9_*?$\[{])|'
+    r'(?:[0-9._-][a-z0-9._-]*)?(?![a-z0-9._*?$<>{\[/-]))',
+    # a relative path to one, with its ending
+    r'(?i)(?<![a-z0-9_./*>}\]$-])[a-z0-9._-]+/(?:[a-z0-9._-]+/)*'
+    r'(?:task|brief)[a-z0-9._-]*\.(?:md|txt)(?![a-z0-9_*?$\[{])',
+))
+#: A line is searched in pieces, so that one odd line cannot make the search slow.
+PIECE, OVERLAP = 2048, 512
 #: With one of these the row is never acted on: no call as that user, none of its files opened.
 NEVER_ACTED_ON = ('bad-line', 'no-such-user', 'root-user', 'system-user', 'other-host')
 
@@ -216,6 +237,30 @@ def load(path, owner, host, accounts=None, script_roots=SCRIPT_ROOTS, login_defs
                     problem('bad-value', key)
         rows.append(row)
     return Register(path, rows, problems, home)
+
+
+def briefs(data):
+    """[(line number, name)]: every place in ``data``, bytes, that names one task or brief, in order.
+
+    Matches that overlap are one place. The patterns see what stands before a piece, and a match that the end
+    of a piece may have cut is left to the next piece, so a piece finds nothing the whole line has not."""
+    places = []
+    for number, line in enumerate(data.decode('latin-1').split('\n'), 1):
+        spans = set()
+        for begin in range(0, max(len(line) - OVERLAP, 1), PIECE - OVERLAP):
+            end = min(begin + PIECE, len(line))
+            for pattern in BRIEFS:
+                for match in pattern.finditer(line, begin, end):
+                    if match.end() < end or end == len(line) or match.start() < end - OVERLAP:
+                        spans.add(match.span())
+        merged = []
+        for first, last in sorted(spans):
+            if merged and first < merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], last)
+            else:
+                merged.append([first, last])
+        places.extend((number, line[first:last].rstrip('.')) for first, last in merged)
+    return places
 
 
 def _fields(words):

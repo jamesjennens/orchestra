@@ -331,6 +331,8 @@ SENT = ('MISSING', 'STALE', 'STALE-PROMPT', 'NO-LAUNCHER', 'CANNOT-CHECK', 'EXTR
 #: The most EXTRA events of one user in one pass, the one that stands for the rest included.
 EXTRA_EVENTS = 4
 SERVER = 'tmux: server'
+RUN_SCRIPT = re.compile(r'run-.*\.sh', re.DOTALL)
+MATCH_LENGTH = 80
 
 
 class Finding:
@@ -439,6 +441,52 @@ def _of_servers(serving, rows, accounts):
         yield Finding('EXTRA', None, text, name, evidence={'state': 'user-not-in-register'})
 
 
+def scan(rows, me, script_roots, start='/', owner_of=lane_io.owner_of):
+    """STALE-PROMPT, and CANNOT-CHECK for what could not be read: a prompt or run script that names one brief
+    gives it to the agent again at every restart.
+
+    Looked at: launcher, run and role of every row, every ``run-*.sh`` in a script root and every file in its
+    ``prompts``. A file counts once, for the first row that names it. Of its text only the matched name leaves."""
+    files, refused = {}, {}
+    for row in rows:
+        for path in (row.launcher, row.run, row.role):
+            if path is not None:
+                files.setdefault(path, row)
+    for root in script_roots:
+        for folder, wanted in ((root, RUN_SCRIPT), (root + '/prompts', None)):
+            try:
+                names = lane_io.list_folder(folder, me, start, owner_of=owner_of)
+            except lane_io.Refused as error:
+                refused.setdefault((error.path, error.reason), (error, None))
+                continue
+            for name in names:
+                if wanted is None or wanted.fullmatch(name):
+                    files.setdefault(folder + '/' + name, None)
+    for path, row in files.items():
+        try:
+            places = lane_register.briefs(lane_io.read_file(path, me, start=start, owner_of=owner_of))
+        except lane_io.Refused as error:
+            if row is None or path != row.launcher or error.reason not in ('no-such-file', 'parent-missing'):
+                # A folder at fault is one finding, however many files are below it. An absent launcher is
+                # NO-LAUNCHER already.
+                refused.setdefault((error.path, error.reason), (error, row if error.path == path else None))
+            continue
+        if places:
+            line, name = places[0]
+            name = clean(name.encode('ascii'), MATCH_LENGTH)
+            text = 'line %d names %s' % (line, name) + (' (%d such places)' % len(places) if len(places) > 1 else '')
+            yield _about_file('STALE-PROMPT', path, text, row, evidence={'line': line, 'match': name, 'matches': len(places)})
+    for error, row in refused.values():
+        # The events know no no-such-file: it was there when the register or the folder was read.
+        reason, detail = ('io-error', 'ENOENT') if error.reason == 'no-such-file' else (error.reason, error.detail)
+        yield _about_file('CANNOT-CHECK', error.path, reason + (' (%s)' % detail if detail else ''), row, reason=reason)
+
+
+def _about_file(word, path, text, row, **more):
+    lane = [row.user, row.session] if row else []
+    return Finding(word, ' '.join(lane + [shown_path(path)]), text, *(lane or (None, None)), path=path, **more)
+
+
 def _not_checked(register, looks, hidden):
     if hidden:                                                 # one for the host, not one for each user
         yield Finding('CANNOT-CHECK', None, 'proc-hidden', reason='proc-hidden')
@@ -468,7 +516,8 @@ def check(path, me, host, script_roots=None, accounts=None, processes=None, logi
     if hidden:
         serving &= {me}                                        # nothing is said of anybody else
     findings = [*_of_rows(rows, looks, states, serving, me, hidden), *_of_sessions(rows, looks),
-                *_of_servers(serving, rows, accounts), *_not_checked(register, looks, hidden)]
+                *_of_servers(serving, rows, accounts), *scan(rows, me, script_roots, start, owner_of),
+                *_not_checked(register, looks, hidden)]
     return Report(host, len(rows), len(looks), findings)
 
 

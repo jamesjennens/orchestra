@@ -20,6 +20,8 @@ import time
 
 #: The most that is read of any file. A larger one is refused, never judged by its first part.
 LIMIT = 256 * 1024
+#: The most names of one folder. A folder with more is refused, never judged by some of them.
+ENTRIES = 500
 OTHERS_WRITE = 0o022
 
 
@@ -27,7 +29,7 @@ class Refused(Exception):
     """A file was not read. ``reason`` is one word of a closed set, ``path`` the file it is about.
 
     symlink, not-regular, not-directory, no-permission, unsafe-folder, unsafe-file, file-too-large,
-    no-such-file, parent-missing, bad-name, io-error (with ``detail``, the errno name)."""
+    no-such-file, parent-missing, bad-name, too-many-entries, io-error (with ``detail``, the errno name)."""
 
     def __init__(self, reason, path, detail=''):
         Exception.__init__(self, '%s: %s%s' % (path, reason, ' (%s)' % detail if detail else ''))
@@ -151,6 +153,23 @@ def read_file(path, owner, start='/', limit=LIMIT, file_owners=None, owner_of=ow
         return b''.join(pieces)
     except OSError as error:
         raise _reason(error, path, 'no-such-file') from None
+    finally:
+        os.close(fd)
+
+
+def list_folder(path, owner, start='/', limit=ENTRIES, owner_of=owner_of):
+    """The names in one folder, sorted, or ``Refused``. The folder and those above it are judged as ever."""
+    fd = open_folder(path, owner, start, owner_of)
+    try:
+        names = []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if len(names) == limit:
+                    raise Refused('too-many-entries', path)
+                names.append(entry.name)
+        return sorted(names)
+    except OSError as error:
+        raise _reason(error, path, 'parent-missing') from None
     finally:
         os.close(fd)
 
