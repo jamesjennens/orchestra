@@ -147,7 +147,8 @@ MUTANTS = {
     'r2-O6-loaded-not-verified': ('item 3 (O6): the unit is not checked as loaded after the reload',
                                   [('  unit_loaded_ok || die "systemd does not run the role gate', '  true || die "systemd does not run the role gate')]),
     'r2-O7-override-any-process': ('item 3 (O7) / r3 item 1: any admission record passes the gate, whoever wrote it',
-                                   [('  rm -f "$gu"\n  case "$apid" in', '  rm -f "$gu"; return 0\n  case "$apid" in')]),
+                                   # r4: the anchor follows the changed admit_take (same property: the record alone passes).
+                                   [('  rm -f "$gu"\n  [ $arc -eq 0 ]', '  rm -f "$gu"; return 0\n  [ $arc -eq 0 ]')]),
     'r2-O7-override-kept': ('item 3 (O7) / r3 item 1: the admission record is not removed after its start',
                             [("    trap 'rm -f \"$BASE/gate.admit\"' EXIT\n", ''),
                              ('    rm -f "$BASE/gate.admit"\n  else', '  else')]),
@@ -168,7 +169,9 @@ MUTANTS = {
                                       'SETUP DONE. Next:  sh orc.sh user NAME, then  sh orc.sh start')]),
     'r2-KMZX01-role-link-followed': ('item 7 (KMZX-01): a role marker that is a link is followed',
                                      [('        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)', '        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)'),
-                                      ('        if not stat.S_ISREG(os.fstat(fd).st_mode):', '        if False:')]),
+                                      # r4: the anchor follows the changed read_nofollow (same property: a link is read).
+                                      ('        st = os.fstat(fd)\n        if not stat.S_ISREG(st.st_mode):\n            return 4, None\n        if st.st_size > bound:',
+                                       '        st = os.fstat(fd)\n        if False:\n            return 4, None\n        if st.st_size > bound:')]),
     'r2-KMZX01-unreadable-is-none': ('item 7 (KMZX-01): an unreadable marker reads as no role',
                                      [('    *) RGWHY="the role marker $ROLEF is not a readable file"; return 1 ;;', '    *) return 0 ;;')]),
     'r2-KMZX02-dotdot-path': ('item 8 (KMZX-02): a SHA256SUMS line with .. is accepted',
@@ -288,6 +291,31 @@ MUTANTS = {
                                      '        if not isinstance(entry, dict) or entry.get("bytes") != len(data):')]),
     'r3-7-no-ship-record': ('r3 item 7: the copy is accepted without the ship record',
                             [('    try:\n        shipped = json.loads(regular("orc-ship.json").decode("utf-8"))', '    print("\\n".join(names)); sys.exit(0)\n    try:\n        shipped = json.loads(regular("orc-ship.json").decode("utf-8"))')]),
+    # kittrial-kmzx r4 (ADDENDUM-office2m-r4-1). A-R3-03: the five reviewer mutants of agy round 3, written against the
+    # r4 code with the same intent; then one per new r4 property (A-R3-01, A-R3-02, A-R3-04).
+    'r4-M1-admit-twice-skip-rename': ('A-R3-03 M1: the gate reads the admission record in place (no one-use rename)',
+                                      [('  gu=$BASE/gate.admit.used-$$\n  mvnr "$ga" "$gu" 2>/dev/null || return 1\n', '  gu=$ga\n'),
+                                       ('  rm -f "$gu"\n  [ $arc -eq 0 ]', '  [ $arc -eq 0 ]')]),
+    'r4-M2a-admit-wrong-pid': ('A-R3-03 M2a: the record counts for a start that does not hold orc.lock itself',
+                               [('        if not holds_flock(pid, lockf):\n', '        if False:\n')]),
+    'r4-M2b-admit-wrong-epoch': ('A-R3-03 M2b: the record counts at another epoch than the marker',
+                                 [('  [ "$ROLE" = primary ] && [ "$aepoch" = "$EPOCH" ] || return 1\n  say "gate: admitted',
+                                   '  [ "$ROLE" = primary ] || return 1\n  say "gate: admitted')]),
+    'r4-M3a-skip-web-after-only': ('A-R3-03 M3a: ship compares the copy with before, not the source after the copy',
+                                   [('  cmp -s "$P/web.before" "$P/web.after" && cmp -s "$P/web.before" "$P/web.copy" \\\n',
+                                     '  cmp -s "$P/web.before" "$P/web.copy" \\\n')]),
+    'r4-M5-accept-without-orc-ship': ('A-R3-03 M5: a copy without orc-ship.json is accepted (checked when present)',
+                                      [('    try:\n        shipped = json.loads(regular("orc-ship.json").decode("utf-8"))',
+                                        '    if not os.path.lexists(os.path.join(top, "orc-ship.json")):\n        print("\\n".join(names)); sys.exit(0)\n    try:\n        shipped = json.loads(regular("orc-ship.json").decode("utf-8"))')]),
+    'r4-1-read-one-chunk': ('A-R3-01: a web-state file is measured from its first 64 KiB only',
+                            [('        while True:\n            chunk = os.read(fd, CHUNK)\n', '        for _ in (1,):\n            chunk = os.read(fd, CHUNK)\n')]),
+    'r4-2-record-owner-unchecked': ('A-R3-02: an admission record of another user counts',
+                                    [('        if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:\n', '        if not stat.S_ISREG(st.st_mode):\n')]),
+    'r4-2-base-mode-unchecked': ('A-R3-02: an admission record in a BASE that others can write counts',
+                                 [('    if not stat.S_ISDIR(bst.st_mode) or bst.st_uid != euid or bst.st_mode & 0o022:\n',
+                                   '    if not stat.S_ISDIR(bst.st_mode) or bst.st_uid != euid:\n')]),
+    'r4-4-unmanaged-early-release': ('A-R3-04: the unmanaged start releases orc.lock before its child holds the runtime lock',
+                                     [('    child_up "$cpid"; cu=$?\n', '    cu=0\n')]),
 }
 
 
