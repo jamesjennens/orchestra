@@ -334,6 +334,34 @@ class PremergeFailedReadTests(unittest.TestCase):
                       'cut to 200 characters and escaped.', contract)
 
 
+class ConfiguredReviewHelpTests(unittest.TestCase):
+    """R3-03: `review --help` with a configuration is the server's JSON help; it names `review carry` too."""
+
+    def test_configured_review_help_names_carry_and_keeps_its_contract(self):
+        import work
+
+        def answer(config, project, actor, args, action, path=None):
+            self.assertEqual(('review', ['--help']), (action, args))
+            payload = work.execute(Path('.'), 'alice/session', action, args, {},
+                                   lambda argv: self.fail('help ran a native command'))
+            return {'returncode': 0, 'stdout': json.dumps(payload) + '\n', 'stderr': ''}
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'client.json'
+            config.write_text('{}')
+            argv = ['client.py', '--config', str(config), '--project', 'pp', '--actor', 'alice/session', 'review', '--help']
+            with patch.object(sys, 'argv', argv), patch.object(client, 'request', side_effect=answer), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(0, client.main())
+        self.assertEqual('', err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual({'schema_version', 'contract', 'command', 'usage', 'options', 'exit_codes', 'operations',
+                          'notes', 'limits', 'optional_fields', 'rounds_limits'}, set(payload))
+        self.assertEqual(('review', 'review TASK [--rounds | --file payload.json]'),
+                         (payload['command'], payload['usage']))
+        self.assertEqual(1, len([note for note in payload['notes'] if note.startswith('review carry TASK --bundle ')]),
+                         'the configured `review --help` must name `review carry` (R3-03)')
+
+
 class MalformedLegacyRootTests(unittest.TestCase):
     """A-R750S2-01: the behaviour AS IT IS, for the coordinator to decide on. Not an endorsement.
 
