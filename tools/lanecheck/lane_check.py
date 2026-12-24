@@ -216,7 +216,7 @@ def look(users, me, processes=None, sudo=SUDO, timeout=TIMEOUT, tmux=TMUX, call=
             found[user] = Look('proc-hidden')
         elif clock() - begun > LAST_START:
             found[user] = Look('pass-deadline')
-        elif processes.left_over(words, me):
+        elif lane_io.pending(words) or processes.left_over(words, me):
             found[user] = Look('call-outstanding')
         elif clock() - begun > LAST_START:                     # again: the scan took time as well
             found[user] = Look('pass-deadline')

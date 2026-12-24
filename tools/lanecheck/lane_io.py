@@ -162,8 +162,8 @@ ENVIRONMENT = {'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'}
 DEADLINE = 10.0
 OUT_LIMIT = 64 * 1024
 ERR_LIMIT = 4 * 1024
-#: Children, and starts of a child, that were still there when ``call`` came back. They are looked at again,
-#: never waited for.
+#: The starts (``_Start``) that were not over, or whose child was still there, when ``call`` came back. They
+#: are looked at again, never waited for.
 _left = []
 
 
@@ -194,7 +194,7 @@ class _Start:
     new program runs, and nobody could keep the deadline."""
 
     def __init__(self, words, env, kill):
-        self.child = self.error = None
+        self.words, self.child, self.error = list(words), None, None
         self._given_up, self._kill, self._lock = False, kill, threading.Lock()
         self._thread = threading.Thread(target=self._run, args=(words, env), daemon=True)
         self._thread.start()
@@ -225,6 +225,14 @@ class _Start:
         return self.child.poll() if self.child is not None else 0
 
 
+def pending(words):
+    """Is an earlier call of this process with exactly these words still there, its start included?
+
+    A start that has not come back has no process of its own words yet, so /proc cannot show it."""
+    _left[:] = [start for start in _left if start.poll() is None]
+    return any(start.words == list(words) for start in _left)
+
+
 def call(words, env=None, deadline=DEADLINE, out_limit=OUT_LIMIT, err_limit=ERR_LIMIT, kill=os.kill):
     """Run one ``sudo`` or ``tmux`` command and come back within ``deadline`` seconds, its start included and
     whatever it does.
@@ -232,7 +240,7 @@ def call(words, env=None, deadline=DEADLINE, out_limit=OUT_LIMIT, err_limit=ERR_
     The output is capped while it is read. Past the deadline or a cap the child is killed and NOT waited
     for: ``sudo`` may run as root by then, the kill is refused, and a wait would have no limit. Only the
     pipes are closed. (``subprocess.run(timeout=)`` kills and then waits.)"""
-    _left[:] = [child for child in _left if child.poll() is None]
+    _left[:] = [start for start in _left if start.poll() is None]
     end = time.monotonic() + deadline
     start = _Start(words, dict(ENVIRONMENT if env is None else env), kill)
     if not start.within(end - time.monotonic()):
@@ -269,7 +277,7 @@ def call(words, env=None, deadline=DEADLINE, out_limit=OUT_LIMIT, err_limit=ERR_
         else:
             time.sleep(0.01)
     if reason is not None and child.poll() is None:
-        _left.append(child)
+        _left.append(start)
     _end(child, kill)
     if reason is not None:
         return Answer(reason)
