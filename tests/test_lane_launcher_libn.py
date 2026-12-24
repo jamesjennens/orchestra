@@ -90,14 +90,30 @@ esac
         return self.program('start', rows, user, session, *arguments, **options)
 
     def at_a_terminal(self, rows, typed, user='lane1', session='orc-lane1', **options):
-        """``start`` by a person who types ``typed`` (bytes) at a real terminal; ``self.shown`` is what they saw."""
+        """``start`` by a person who types ``typed`` (bytes) at a real terminal; ``self.shown`` is all that they saw.
+
+        What the program writes reaches the person's side a moment later, so one read may miss it. It is read to its
+        end: EIO, or b'', once the program's side is closed, and never for more than five seconds."""
         import pty
+        import select
+        import time
         person, program = pty.openpty()
         self.addCleanup(os.close, person)
         os.write(person, typed)
         with open(program, 'r', encoding='utf-8') as keyboard, open(os.dup(program), 'w', encoding='utf-8') as screen:
             code = self.start(rows, user, session, **dict(dict(keyboard=keyboard, screen=screen), **options))
-            self.shown = os.read(person, 65536).decode('utf-8', 'replace')
+        shown, end = b'', time.monotonic() + 5
+        while select.select([person], [], [], max(0, end - time.monotonic()))[0]:
+            try:
+                piece = os.read(person, 65536)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            if not piece:
+                break
+            shown += piece
+        self.shown = shown.decode('utf-8', 'replace')
         return code
 
     def kept(self, name):
