@@ -8,11 +8,14 @@ their place: the launcher in the owner's launcher folder, ``run`` and ``role`` b
 Nothing here imports a POSIX-only module at module level.
 """
 import re
+import shlex
+import stat
 
 import lane_io
 
 NAME = 'lane-register.txt'
 LAUNCH_FOLDER = '.orchestra/lanes/launch'
+PROGRAM = '.orchestra/lanes/lane_launcher.py'
 SCRIPT_ROOTS = ('/usr/local/share/orchestra',)
 LOGIN_DEFS = '/etc/login.defs'
 UID_MIN = 1000
@@ -40,19 +43,26 @@ class Unreadable(Exception):
 
 
 class Problem:
-    """What is wrong with one line. ``user`` and ``session`` are None if they could not be read."""
+    """What is wrong with one line. ``user`` and ``session`` are None if they could not be read.
 
-    def __init__(self, line, word, user=None, session=None, field=None):
+    ``word`` is one of a few. If a folder on the way to a script is at fault, ``reason`` says how, in the words
+    of ``lane_io.Refused`` (a script root that is absent is ``parent-missing``), and ``path`` is the script."""
+
+    def __init__(self, line, word, user=None, session=None, field=None, reason=None, path=None):
         self.line, self.word, self.user, self.session, self.field = line, word, user, session, field
+        self.reason, self.path = reason, path
 
 
 class Row:
-    """One lane. A key that is absent, or whose value is bad, is None; an absent ``gap`` is 60."""
+    """One lane. A key that is absent, or whose value is bad, is None; an absent ``gap`` is 60.
+
+    ``unfit`` has ``run`` or ``role`` if that is no plain file: ``symlink`` or ``not-regular``. The path is
+    kept, so that whoever opens it through ``lane_io.read_file`` is refused and says so."""
 
     def __init__(self, line, user, session, uid, home):
         self.line, self.user, self.session, self.uid, self.home = line, user, session, uid, home
         self.host = self.launcher = self.boot = self.bypass = self.agent = self.run = self.role = None
-        self.gap = GAP
+        self.gap, self.unfit = GAP, {}
 
     @property
     def expected(self):
@@ -65,10 +75,19 @@ class Row:
 
 
 class Register:
-    """``rows``: the lanes that may be acted on. ``problems``: everything that is wrong, line by line."""
+    """``rows``: the lanes that may be acted on. ``problems``: everything that is wrong, line by line.
+    ``home`` is the home folder of the register's owner."""
 
-    def __init__(self, path, rows, problems):
-        self.path, self.rows, self.problems = path, rows, problems
+    def __init__(self, path, rows, problems, home):
+        self.path, self.rows, self.problems, self.home = path, rows, problems, home
+
+    def launchable(self, row):
+        """May a launcher be made and started from this row? Only from a whole row that is there once, has no
+        problem and names plain files. A row of another host for the same lane is no second row."""
+        if row.unfit or None in (row.host, row.boot, row.bypass, row.agent, row.launcher, row.run, row.role):
+            return False
+        return not any((problem.user, problem.session) == (row.user, row.session) and problem.word not in NEVER_ACTED_ON
+                       for problem in self.problems)
 
 
 class SystemAccounts:
@@ -105,6 +124,18 @@ def _home(owner, accounts, path):
     return entry[1].rstrip('/')
 
 
+def launcher_text(home, user, session, script_roots):
+    """The whole text of a generated launcher. It holds no rule: ``start`` reads the row again each time."""
+    words = ['/usr/bin/python3', '-I', home + '/' + PROGRAM, 'start']
+    for root in script_roots:
+        words += ['--script-root', root]
+    words += ['--user', user, '--session', session]
+    return ('#!/bin/sh\n'
+            '# Made by lane_launcher.py from the register row of %s. Do not edit it: change the row and make it again.\n'
+            '[ "$#" -eq 0 ] || { echo \'this launcher takes no arguments\' >&2; exit 2; }\n'
+            'exec %s\n' % (session, ' '.join(shlex.quote(word) for word in words)))
+
+
 def uid_min(path, owner, start='/', owner_of=lane_io.owner_of):
     """The host's UID_MIN, or 1000 if login.defs cannot be read, can be changed by others or has
     no such number."""
@@ -123,7 +154,8 @@ def load(path, owner, host, accounts=None, script_roots=SCRIPT_ROOTS, login_defs
          owner_of=lane_io.owner_of):
     """The ``Register`` at ``path``, or ``Unreadable``. ``host`` is the short name of this host."""
     accounts = accounts or SystemAccounts()
-    launch_folder = _home(owner, accounts, path) + '/' + LAUNCH_FOLDER
+    home = _home(owner, accounts, path)
+    launch_folder = home + '/' + LAUNCH_FOLDER
     try:
         data = lane_io.read_file(path, owner, start=start, file_owners=(owner,), owner_of=owner_of)
     except lane_io.Refused as error:
@@ -140,8 +172,8 @@ def load(path, owner, host, accounts=None, script_roots=SCRIPT_ROOTS, login_defs
         user = user if USER.fullmatch(user) else None
         session = session if SESSION.fullmatch(session) else None
 
-        def problem(word, field=None):
-            problems.append(Problem(number, word, user, session, field))
+        def problem(word, field=None, reason=None, path=None):
+            problems.append(Problem(number, word, user, session, field, reason, path))
 
         if user is None or session is None:
             problem('bad-line')
@@ -169,11 +201,13 @@ def load(path, owner, host, accounts=None, script_roots=SCRIPT_ROOTS, login_defs
             if key not in KEYS:
                 problem('unknown-key', key if AGENT.fullmatch(key) else None)
             elif key in ('launcher', 'run', 'role'):
-                word = _place(key, value, launch_folder, script_roots, owner, start, owner_of)
+                word, reason = _place(key, value, launch_folder, script_roots, owner, start, owner_of)
                 if word:
-                    problem(word, key)
+                    problem(word, key, reason, value if reason else None)
                 else:
                     setattr(row, key, value)
+                    if reason:
+                        row.unfit[key] = reason
             else:
                 good, value = _value(key, value)
                 if good:
@@ -181,7 +215,7 @@ def load(path, owner, host, accounts=None, script_roots=SCRIPT_ROOTS, login_defs
                 else:
                     problem('bad-value', key)
         rows.append(row)
-    return Register(path, rows, problems)
+    return Register(path, rows, problems, home)
 
 
 def _fields(words):
@@ -208,20 +242,24 @@ def _value(key, value):
 
 
 def _place(key, value, launch_folder, script_roots, owner, start, owner_of):
-    """The problem word of a path, or None. Only the folders above a script are opened, never the script."""
+    """(problem word, reason) of a path; both None if it is in its place and a plain file, as far as is known.
+
+    Only the folders above a script are opened, never the script. A script that is no plain file has a reason
+    and no word: that is no fault of the row's."""
     if not lane_io.plain_path(value):
-        return 'outside-folder'
+        return 'outside-folder', None
     folder, _, name = value.rpartition('/')
     if key == 'launcher':
-        return None if folder == launch_folder and LAUNCHER.fullmatch(name) else 'outside-folder'
+        return None if folder == launch_folder and LAUNCHER.fullmatch(name) else 'outside-folder', None
     if not any(lane_io.plain_path(root) and value.startswith(root + '/') for root in script_roots):
-        return 'outside-folder'
+        return 'outside-folder', None
     try:
-        lane_io.look(value, owner, start=start, owner_of=owner_of)
+        mode = lane_io.look(value, owner, start=start, owner_of=owner_of).st_mode
     except lane_io.Refused as error:
         if error.reason in ('unsafe-folder', 'symlink', 'not-directory'):
-            return 'unsafe-folder'
+            return 'unsafe-folder', error.reason
         if error.reason in ('no-such-file', 'parent-missing'):
-            return 'no-such-file'
+            return 'no-such-file', None if error.reason == 'no-such-file' else error.reason
         # no-permission and io-error: nothing is known against the row. Opening the file says it again.
-    return None
+        return None, None
+    return None, 'symlink' if stat.S_ISLNK(mode) else None if stat.S_ISREG(mode) else 'not-regular'

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """The read-only check of the lanes of this host (tools/lanecheck; kittrial-libn).
 
-This part looks: it asks each lane user's tmux server for its panes, with one fixed command, and reads the
-process list. It never starts, types into, attaches to or kills a session, and it reads no screen. The one
-tmux command here is ``look_words``; ``-N`` forbids tmux to start a server for it.
+It compares the lane register with what runs. It asks each lane user's tmux server for its panes, with one
+fixed command, and reads the process list. It never starts, types into, attaches to or kills a session, runs
+no launcher and reads no screen. The one tmux command here is ``look_words``; ``-N`` forbids tmux to start a
+server for it.
 
 An answer is a fact only if tmux gave it. A call that failed, was cut off or never came back is a reason
 why the user could not be checked, and never "no sessions". What a server says is not trusted: names are
 cleaned before they are shown, and a pane counts only if its process belongs to the lane user.
 
-The findings, the printed list and the command line come with a later slice: until then the program refuses.
+It prints one line per finding, worst first, and a summary. Exit 0: everything checked, nothing found. 1:
+findings, or something could not be checked. 2: refused to start.
 Nothing here imports a POSIX-only module at module level.
 """
 import sys
@@ -20,6 +22,7 @@ if sys.version_info < (3, 10):
                      'Nothing was carried out. Run it with Python 3.10 or newer.\n'
                      % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
     sys.exit(2)
+import argparse
 import hashlib
 import os
 import re
@@ -31,6 +34,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.append(_HERE)
 import lane_io  # noqa: E402
+try:
+    import lane_register  # noqa: E402
+except ModuleNotFoundError:                                    # a copy that was not copied whole: ``main`` says so
+    lane_register = None
 
 SUDO, TIMEOUT, TMUX = '/usr/bin/sudo', '/usr/bin/timeout', '/usr/bin/tmux'
 PANES = '#{session_created} #{pane_pid} #{pane_dead} #{session_name}'
@@ -159,21 +166,24 @@ class Session:
 
 
 class Look:
-    """What is known of one user: ``sessions`` if ``reason`` is None, else why it could not be looked at."""
+    """What is known of one user: ``sessions`` if ``reason`` is None, else why it could not be looked at.
+    ``table`` and ``now`` are the processes and the uptime right after the answer. They belong to it: another
+    user's server may hang for seconds, and a session that ended meanwhile would look like a dead one."""
 
     def __init__(self, reason=None, sessions=None):
         self.reason, self.sessions = reason, sessions
+        self.table, self.now = {}, 0.0
 
 
-def clean(name):
-    """A name of at most 64 printable characters, without quotes and backslashes.
+def clean(name, length=NAME_LENGTH):
+    """A name of at most ``length`` (64) printable characters, without quotes and backslashes.
 
     A changed name ends with ``~`` and 8 digits of the SHA-256 of the real one, so that two names which look
     the same when cleaned stay two. ``name`` is bytes and is never decoded before it is clean."""
     text = ''.join(chr(byte) if 0x20 <= byte <= 0x7e and byte not in b'"\\' else '?' for byte in name)
-    if text.encode('ascii') == name and len(text) <= NAME_LENGTH:
+    if text.encode('ascii') == name and len(text) <= length:
         return text
-    return text[:NAME_LENGTH - 9] + '~' + hashlib.sha256(name).hexdigest()[:8]
+    return text[:length - 9] + '~' + hashlib.sha256(name).hexdigest()[:8]
 
 
 def read_answer(answer):
@@ -222,6 +232,8 @@ def look(users, me, processes=None, sudo=SUDO, timeout=TIMEOUT, tmux=TMUX, call=
             found[user] = Look('pass-deadline')
         else:
             found[user] = read_answer(call(words))
+            if found[user].sessions:
+                found[user].table, found[user].now = processes.all(), processes.uptime()
     return hidden, found
 
 
@@ -310,8 +322,221 @@ def programs(words):
     return found
 
 
+# ------------------------------------------------------------------------------------- the findings
+
+#: The printed order, worst first.
+PRINTED = ('MISSING', 'STALE', 'STALE-PROMPT', 'NO-LAUNCHER', 'EXTRA', 'CANNOT-CHECK')
+#: The order of the events. EXTRA is last: a user's own scratch sessions must not use up what registered lanes need.
+SENT = ('MISSING', 'STALE', 'STALE-PROMPT', 'NO-LAUNCHER', 'CANNOT-CHECK', 'EXTRA')
+#: The most EXTRA events of one user in one pass, the one that stands for the rest included.
+EXTRA_EVENTS = 4
+SERVER = 'tmux: server'
+
+
+class Finding:
+    """One finding. ``where`` and ``text`` are what is printed; the rest is what an event about it needs.
+
+    ``session`` is a cleaned name. Two names can look the same when cleaned, so it is never compared: for that a
+    session that only its server names has ``name``, its real name as bytes. ``evidence`` holds the fields of the event besides host and session.
+    ``reason`` is that of a CANNOT-CHECK, and ``row_problem`` is (line, word) if it is about a bad row."""
+
+    def __init__(self, word, where, text, user=None, session=None, path=None, evidence=None, reason=None,
+                 row_problem=None, name=None):
+        self.name = name
+        self.word, self.where, self.text, self.user, self.session = word, where, text, user, session
+        self.path = None if path is None else shown_path(path)
+        self.evidence, self.reason, self.row_problem = evidence or {}, reason, row_problem
+
+
+class Report:
+    """What one pass found, in the printed order, and how much it looked at."""
+
+    def __init__(self, host, rows, users, findings):
+        self.host, self.rows, self.users = host, rows, users
+        self.findings = sorted(findings, key=lambda one: PRINTED.index(one.word))
+
+    def lines(self):
+        for one in self.findings:
+            yield line_of(one, self.host)
+        count = [one.word for one in self.findings].count
+        yield ('checked %d rows and %d users on %s: %d missing, %d extra, %d stale, %d without launcher, %d stale prompts, '
+               '%d not checked' % (self.rows, self.users, self.host, count('MISSING'), count('EXTRA'), count('STALE'),
+                                   count('NO-LAUNCHER'), count('STALE-PROMPT'), count('CANNOT-CHECK')))
+
+
+def line_of(finding, host):
+    return '%-13s %s: %s' % (finding.word, ' '.join([host] + ([finding.where] if finding.where else [])), finding.text)
+
+
+def shown_path(path):
+    """A path as it may be printed or sent. Only its odd characters are replaced; Linux has none over 4096."""
+    return clean(os.fsencode(path), 4096)
+
+
+def launcher_state(register, row, me, script_roots, start='/', owner_of=lane_io.owner_of):
+    """``ok``, or why this lane has no launcher that ``make`` would write for its row today."""
+    if row.launcher is None:
+        outside = [problem for problem in register.problems
+                   if (problem.line, problem.field, problem.word) == (row.line, 'launcher', 'outside-folder')]
+        return 'outside-folder' if outside else 'none'
+    try:
+        data = lane_io.read_file(row.launcher, me, start=start, file_owners=(me,), owner_of=owner_of)
+    except lane_io.Refused as error:
+        if error.reason in ('no-such-file', 'parent-missing'):
+            return 'missing-file'
+        return 'not-generated' if error.reason == 'file-too-large' else 'unsafe'
+    text = lane_register.launcher_text(register.home, row.user, row.session, script_roots)
+    return 'ok' if register.launchable(row) and data == os.fsencode(text) else 'not-generated'
+
+
+def _of_rows(rows, looks, states, serving, me, hidden):
+    """MISSING, STALE and NO-LAUNCHER of the rows. A user who could not be looked at has only the last."""
+    for row in rows:
+        where, state, look = row.user + ' ' + row.session, states[row.line], looks[row.user]
+        if state != 'ok':
+            yield Finding('NO-LAUNCHER', where, state, row.user, row.session, row.launcher, {'state': state})
+        if look.reason is not None:
+            continue
+        session = {one.name: one for one in look.sessions}.get(row.session.encode('ascii'))
+        if session is None:
+            if row.expected:
+                other = row.uid in serving
+                yield Finding('MISSING', where, 'expected after boot, no such session'
+                              + ('; this user has a tmux server running' if other else ''), row.user, row.session,
+                              evidence={'bypass': row.bypass_word, 'launcher': state, 'other_server': other})
+            continue
+        verdict = judge(session, row.uid, me, row.agent, row.gap, look.table, look.now, hidden)
+        if verdict.word == 'stale':
+            agent = ','.join(row.agent) if row.agent else 'not-named'
+            evidence = {'agent': agent, 'panes': verdict.panes}
+            text = 'no agent process (%s) in %d pane%s' % (agent, verdict.panes, '' if verdict.panes == 1 else 's')
+            if verdict.youngest is not None:
+                evidence['youngest_s'] = verdict.youngest
+                text += ', the youngest process is %d s old' % verdict.youngest
+            yield Finding('STALE', where, text, row.user, row.session, evidence=evidence)
+
+
+def _of_sessions(rows, looks):
+    """EXTRA and NO-LAUNCHER of the sessions that no row names, those of lanes (``orc-``) first."""
+    named = {(row.user, row.session.encode('ascii')) for row in rows}
+    for user, look in looks.items():
+        extra = [one for one in look.sessions or () if (user, one.name) not in named]
+        for one in sorted(extra, key=lambda one: (not one.name.startswith(b'orc-'), one.name)):
+            where = '%s "%s"' % (user, one.shown)              # quoted, so that no name can look like a finding
+            evidence = {'state': 'no-row', 'launcher': 'none'}
+            if one.shown != os.fsdecode(one.name):             # another session may really be called that
+                evidence['subkey'] = 'extra:' + hashlib.sha256(one.name).hexdigest()[:16]
+            yield Finding('EXTRA', where, 'a session with no row', user, one.shown, evidence=evidence, name=one.name)
+            yield Finding('NO-LAUNCHER', where, 'none', user, one.shown, evidence={'state': 'none'}, name=one.name)
+
+
+def _of_servers(serving, rows, accounts):
+    """EXTRA for each account that runs a tmux server and has no good row. It is never asked, or called a lane."""
+    for uid in sorted(serving - {row.uid for row in rows}):
+        entry = accounts.by_uid(uid)
+        name = clean(os.fsencode(entry[0])) if entry else 'uid-%d' % uid
+        text = '%s has a tmux server and is not in the register; its sessions were not looked at' % name
+        yield Finding('EXTRA', None, text, name, evidence={'state': 'user-not-in-register'})
+
+
+def _not_checked(register, looks, hidden):
+    if hidden:                                                 # one for the host, not one for each user
+        yield Finding('CANNOT-CHECK', None, 'proc-hidden', reason='proc-hidden')
+    for user, look in looks.items():
+        if look.reason not in (None, 'proc-hidden'):
+            yield Finding('CANNOT-CHECK', user, look.reason, user, reason=look.reason)
+    for problem in register.problems:
+        about = ' '.join(word for word in (problem.user, problem.session) if word)
+        about = ', '.join(word for word in (about, problem.field) if word)
+        where = '%s line %d' % (shown_path(register.path.rpartition('/')[2]), problem.line)
+        yield Finding('CANNOT-CHECK', where, (problem.reason or problem.word) + (' (%s)' % about if about else ''),
+                      problem.user, problem.session, problem.path or register.path, reason=problem.reason or 'register-row',
+                      row_problem=(problem.line, problem.word))
+
+
+def check(path, me, host, script_roots=None, accounts=None, processes=None, login_defs=None, start='/',
+          owner_of=lane_io.owner_of, sudo=SUDO, timeout=TIMEOUT, tmux=TMUX, call=lane_io.call):
+    """One pass over the lanes of the register at ``path``: a ``Report``, or ``lane_register.Unreadable``."""
+    accounts, processes = accounts or lane_register.SystemAccounts(), processes or Processes()
+    script_roots = tuple(script_roots or lane_register.SCRIPT_ROOTS)
+    register = lane_register.load(path, me, host, accounts, script_roots, login_defs or lane_register.LOGIN_DEFS, start,
+                                  owner_of)
+    rows = register.rows
+    states = {row.line: launcher_state(register, row, me, script_roots, start, owner_of) for row in rows}
+    hidden, looks = look([(row.user, row.uid) for row in rows], me, processes, sudo, timeout, tmux, call)
+    serving = {one.owner for one in processes.all().values() if one.comm == SERVER and not one.zombie}
+    if hidden:
+        serving &= {me}                                        # nothing is said of anybody else
+    findings = [*_of_rows(rows, looks, states, serving, me, hidden), *_of_sessions(rows, looks),
+                *_of_servers(serving, rows, accounts), *_not_checked(register, looks, hidden)]
+    return Report(host, len(rows), len(looks), findings)
+
+
+def to_send(findings):
+    """The findings an event is due for, in the order they are to be sent.
+
+    Everything about registered lanes goes before any EXTRA. A session with no row is ONE event: its EXTRA has
+    ``launcher: none`` and stands for its NO-LAUNCHER too. A user gets at most ``EXTRA_EVENTS`` of them: with
+    more sessions the last one is ``more-extra``, whose subkey changes when a new name is among the rest."""
+    chosen, extra = [], {}
+    unlisted = {(one.user, one.name) for one in findings if one.word == 'EXTRA' and one.name is not None}
+    for one in sorted(findings, key=lambda one: SENT.index(one.word)):
+        if one.word == 'EXTRA':
+            extra.setdefault(one.user, []).append(one)
+        elif one.word != 'NO-LAUNCHER' or (one.user, one.name) not in unlisted:
+            chosen.append(one)
+    for user, found in extra.items():
+        if len(found) > EXTRA_EVENTS:
+            rest = sorted(one.name for one in found[EXTRA_EVENTS - 1:])                  # the real names
+            digest = hashlib.sha256(b''.join(name + b'\n' for name in rest)).hexdigest()[:16]
+            found = found[:EXTRA_EVENTS - 1] + [Finding(
+                'EXTRA', user, '%d more sessions with no row' % len(rest), user,
+                evidence={'state': 'more-extra', 'count': len(rest), 'subkey': 'more-extra:' + digest})]
+        chosen.extend(found)
+    return chosen
+
+
+# --------------------------------------------------------------------------------- the command line
+
+NOTHING = 'Nothing was checked.'
+
+
+class Arguments(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, '%s: %s. %s\n' % (self.prog, message, NOTHING))
+
+
+def _folder(value):
+    if not lane_io.plain_path(value):
+        raise argparse.ArgumentTypeError('%r is not an absolute path in its plain form' % value)
+    return value
+
+
+def main(arguments=None, out=None, me=None, host=None, **doors):
+    """The program; its exit code. ``doors`` are options of ``check`` that only the tests set."""
+    parser = Arguments(prog='lane_check.py', allow_abbrev=False,
+                       description='Compare the lane register with the tmux sessions of this host. It only reads.')
+    parser.add_argument('--register', required=True, metavar='FILE', help='the lane register of the user who runs this')
+    parser.add_argument('--script-root', action='append', type=_folder, metavar='DIR',
+                        help='where the run scripts and prompts are; may be repeated (default: /usr/local/share/orchestra)')
+    given, out = parser.parse_args(arguments), out or sys.stdout
+    if lane_register is None:
+        parser.error('lane_register.py is not beside this program')
+    if not sys.platform.startswith('linux'):
+        parser.error('this check reads /proc and runs on Linux only')
+    host = clean(os.fsencode(host or os.uname().nodename.partition('.')[0]))
+    try:
+        report = check(given.register, os.getuid() if me is None else me, host, given.script_root, **doors)
+    except lane_register.Unreadable as error:
+        refused = Finding('CANNOT-CHECK', shown_path(error.path), 'register-unreadable (%s)' % error.reason, path=error.path,
+                          reason='register-unreadable')
+        out.write(line_of(refused, host) + '\n')
+        sys.stderr.write('lane_check.py: the lane register cannot be used. %s\n' % NOTHING)
+        return 2
+    for line in report.lines():
+        out.write(line + '\n')
+    return 1 if report.findings else 0
+
+
 if __name__ == '__main__':
-    # Exit 0 would read as "everything checked, nothing found".
-    sys.stderr.write('lane_check.py cannot report on lanes yet: this copy holds only the part that looks. '
-                     'Nothing was checked.\n')
-    sys.exit(2)
+    sys.exit(main())
