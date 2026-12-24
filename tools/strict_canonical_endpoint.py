@@ -317,6 +317,29 @@ def materialize(args, attachments, tmp):
     return final
 
 
+def configured_operators(root):
+    """The operator list, by the kit's one reader of it, as ``endpoint.py`` reads it (kittrial-x6yr)."""
+    from admin import operators
+    return operators(root)
+
+
+def party_owners(path):
+    """A lazy reader of the project's actor -> principal map, as ``endpoint.party_owner_loader`` is."""
+    def load():
+        import sessions
+        return sessions.owners(path)
+    return load
+
+
+def configuration_fault(root, error):
+    """Whether ``error`` is a failure to read the server's own configuration file, as ``endpoint.py`` marks it."""
+    import admin
+    unreadable = getattr(admin, 'ConfigurationUnreadable', None)
+    return (unreadable is not None and isinstance(error, unreadable)) or (
+        isinstance(error, OSError) and not isinstance(error, TimeoutError)
+        and str(getattr(error, 'filename', '') or '') == str(root / 'deployment.private.json'))
+
+
 def envelope(code, stdout='', stderr='', **extra):
     payload = {'returncode': code, 'stdout': stdout, 'stderr': stderr}
     payload.update(extra)
@@ -356,9 +379,7 @@ def dispatch(canonical, request, tmp, run=None):
         items = {k: dict(v, path=str(Path(tmp) / k)) for k, v in attachments.items()}
         options = {}
         if 'operators' in inspect.signature(briefing_execute).parameters:
-            config_file = canonical.root / 'deployment.private.json'
-            options['operators'] = (json.loads(config_file.read_text(encoding='utf-8')).get('operators') or []) \
-                if config_file.is_file() else []
+            options['operators'] = configured_operators(canonical.root)
         output = briefing_execute(canonical.root, canonical.path, project, actor, action,
                                   args, items, run, **options)
         return envelope(0, output)
@@ -372,9 +393,7 @@ def dispatch(canonical, request, tmp, run=None):
         options = {}
         parameters = inspect.signature(work_execute).parameters
         if 'operators' in parameters:
-            config_file = canonical.root / 'deployment.private.json'
-            options['operators'] = (json.loads(config_file.read_text(encoding='utf-8')).get('operators') or []) \
-                if config_file.is_file() else []
+            options['operators'] = configured_operators(canonical.root)
         try:
             from admin import review_workflow_writes
             review_writes = review_workflow_writes(canonical.root)
@@ -385,6 +404,8 @@ def dispatch(canonical, request, tmp, run=None):
         if 'ci_gate' in parameters:
             from admin import ci_gate_config
             options['ci_gate'] = ci_gate_config(canonical.path)
+        if 'owners' in parameters:
+            options['owners'] = party_owners(canonical.path)
         result = work_execute(canonical.path, actor, 'review', args, items, run, **options)
         return envelope(0, json.dumps(result, ensure_ascii=False) + '\n')
     if action in ('work', 'handoff'):
@@ -437,11 +458,11 @@ def dispatch(canonical, request, tmp, run=None):
         options = {}
         if 'ci_gate' in inspect.signature(apply_native).parameters:
             # As endpoint.py does (kittrial-2lqz). The project folder holds the task files the evidence is
-            # checked against, and the operator list decides an override. An older revision keeps its old call.
+            # checked against; the operator list and the session registry decide an override. An older revision
+            # keeps its old call.
             from admin import ci_gate_config, review_workflow_writes
-            config_file = canonical.root / 'deployment.private.json'
-            options['operators'] = (json.loads(config_file.read_text(encoding='utf-8')).get('operators') or []) \
-                if config_file.is_file() else []
+            options['operators'] = configured_operators(canonical.root)
+            options['owners'] = party_owners(canonical.path)
             options['journal'] = canonical.path
             options['ci_gate'] = ci_gate_config(canonical.path)
             options['review_writes'] = review_workflow_writes(canonical.root)
@@ -470,9 +491,7 @@ def dispatch(canonical, request, tmp, run=None):
             import http_authority as delegation_authority
         except ImportError:
             delegation_authority = None
-        config_file = canonical.root / 'deployment.private.json'
-        config_data = json.loads(config_file.read_text(encoding='utf-8')) if config_file.is_file() else {}
-        operators = config_data.get('operators') or []
+        operators = configured_operators(canonical.root)
         authority = request.get('authority') if isinstance(request.get('authority'), dict) else {}
 
         def refused(status, message):
@@ -542,7 +561,7 @@ def dispatch(canonical, request, tmp, run=None):
         # resolves them (tests/test_qualified_pointers.py, natively).
         args = trace_read.split_readable(list(args))[0] if hasattr(trace_read, 'split_readable') else args
         result = trace_read.answer(rows, project, trace_read.parse_options(args),
-                                   operators=config_data.get('operators') or [],
+                                   operators=configured_operators(canonical.root),
                                    verifiers=config_data.get('verifiers') or [], members=members,
                                    governance=trace_read.read_governance(rows, canonical.path, project))
         return envelope(0, json.dumps(result, ensure_ascii=False) + '\n')
@@ -556,7 +575,7 @@ def dispatch(canonical, request, tmp, run=None):
             raise ValueError('Unknown action')
         config_file = canonical.root / 'deployment.private.json'
         config_data = json.loads(config_file.read_text(encoding='utf-8')) if config_file.is_file() else {}
-        operators = config_data.get('operators') or []
+        operators = configured_operators(canonical.root)
         verifiers = config_data.get('verifiers') or []
         launched = canonical.authority_config is not None
         by_service = launched and canonical.require_authority
@@ -756,9 +775,7 @@ def dispatch(canonical, request, tmp, run=None):
             import proposal_records
         except ImportError:  # a revision that predates the action
             raise ValueError('Unknown action')
-        config = canonical.root / 'deployment.private.json'
-        operators = json.loads(config.read_text(encoding='utf-8')).get('operators') or [] \
-            if config.is_file() else []
+        operators = configured_operators(canonical.root)
         launched = canonical.authority_config is not None
         by_service = launched and canonical.require_authority
         writes = proposal_records.WRITE_COMMANDS + (proposal_records.HTTP_WRITE_COMMANDS if by_service else ())
@@ -812,10 +829,7 @@ def service_action(root, request, arguments):
     except Exception as error:  # noqa: BLE001
         answer = envelope(2, stderr='%s: %s\n' % (type(error).__name__, error))
         # As endpoint.main does: a failure to read the server's own configuration file is marked.
-        unreadable = getattr(admin, 'ConfigurationUnreadable', None)
-        if (unreadable is not None and isinstance(error, unreadable)) or (
-                isinstance(error, OSError) and not isinstance(error, TimeoutError)
-                and str(getattr(error, 'filename', '') or '') == str(root / 'deployment.private.json')):
+        if configuration_fault(root, error):
             answer['fault'] = 'configuration'
         return answer
 
@@ -1033,6 +1047,12 @@ def main():
             # A read without a merge slot is not transient: its own mark, so the service says
             # what to do (merge-create) rather than "try again shortly" (kittrial-5bb.202 item 1).
             answer['fault'] = 'merge-slot'
+        if configuration_fault(root, error):
+            # Not a fault of the request (kittrial-5bb.156): the service says so in its own words, and keeps
+            # the path this line names to its log.
+            if isinstance(error, ValueError):
+                answer['stderr'] = 'ValueError: %s\n' % error
+            answer['fault'] = 'configuration'
     print(json.dumps(answer, ensure_ascii=False))
 
 
