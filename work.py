@@ -1374,6 +1374,10 @@ def help_payload(action='work'):
             'Contribution payloads use contribution = the contribution record comment_id, '
             'never a Git SHA and never latest_comment_id.',
             'A JSON file attachment is required for every operation except read and rounds.',
+            'review carry TASK --bundle ABSOLUTE-PATH --base COMMIT --summary TEXT [--lane LANE] '
+            '[--head COMMIT] [--repository URL] [--supersede-approved] is a command of client.py, not an '
+            'operation: it writes the contribute payload for a delivered Git bundle (docs REVIEWS, '
+            'structured contribution delivery).',
             'review TASK --rounds is a read-only, newest-first projection of the existing review '
             'chain. It shares the effective review-state projection with review TASK and never '
             'writes a record. Rounds and their items, attestations and holds are bounded; omission '
