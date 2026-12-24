@@ -1,0 +1,527 @@
+"""Staging a folder for a lane: tools/stage/stage.py task and into (kittrial-gppr slice 1, H1 and H3).
+
+The programs are started as subprocesses and nothing of tools/stage is imported here, so a missing
+program is a FAIL and never an ERROR. `sudo` and `ssh` are only ever the stand-ins of StageCase: scripts
+in a temporary folder that is first on the child's PATH. They log their arguments and run the command
+locally, with a temporary folder as the lane's home. run_program() asserts that both names resolve to
+the stand-ins before every run, so no real lane or host can be reached.
+
+StageCase, need() and the source builders are shared by the other test_*_gppr.py files.
+"""
+import ast
+import hashlib
+import json
+import os
+import py_compile
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parents[1]
+STAGE = KIT / 'tools' / 'stage'
+sys.path.insert(0, str(KIT / 'tests'))
+LINT = KIT / 'tools' / 'stage_lint.py'
+
+POSIX_SKIP_REASON = 'the sudo, ssh and typer stand-ins are POSIX shell scripts, and the lane side is Linux'
+posix_only = unittest.skipIf(os.name == 'nt', POSIX_SKIP_REASON)
+
+LANE = 'lane1'
+
+#: Both stand-ins. rules.json names a call as sudo1, ssh2, ... (counted from 1 per program):
+#:   before  a shell command run first           exit   do not run the command, exit with this code
+#:   front / end  text around its output         middle text put before the second member of its tar stream
+#:   code    exit with this code after running it
+STAND_IN = r'''
+import io, json, os, subprocess, sys, tarfile
+name, args = sys.argv[1], sys.argv[2:]
+base = os.environ['STAND_IN_DIR']
+log = os.path.join(base, name + '.log')
+with open(log, 'a', encoding='utf-8') as handle:
+    handle.write(json.dumps(args) + '\n')
+with open(log, encoding='utf-8') as handle:
+    call = len(handle.readlines())
+with open(os.path.join(base, 'rules.json'), encoding='utf-8') as handle:
+    rule = json.load(handle).get('%s%d' % (name, call), {})
+env = dict(os.environ)
+at = 0
+if name == 'sudo':
+    while args[at].startswith('-'):
+        if args[at] == '-u':
+            at += 1
+            user = args[at]
+        at += 1
+    if '-H' in args[:at]:
+        env['HOME'] = os.path.join(base, 'homes', user)
+    command = args[at:]
+else:
+    while args[at].startswith('-'):
+        at += 2 if args[at] == '-o' else 1
+    env['HOME'] = os.path.join(base, 'homes', args[at])
+    command = ['sh', '-c', ' '.join(args[at + 1:])]
+if 'before' in rule:
+    subprocess.run(['sh', '-c', rule['before']], check=True)
+if 'exit' in rule:
+    sys.stderr.write('stand-in %s: call %d refused\n' % (name, call))
+    raise SystemExit(rule['exit'])
+if not {'front', 'middle', 'end'} & set(rule):
+    raise SystemExit(rule.get('code', subprocess.run(command, env=env).returncode))
+ran = subprocess.run(command, env=env, stdout=subprocess.PIPE)
+out = ran.stdout
+if 'middle' in rule:
+    with tarfile.open(fileobj=io.BytesIO(out), mode='r:') as archive:
+        cut = archive.getmembers()[1].offset
+    out = out[:cut] + rule['middle'].encode() + out[cut:]
+sys.stdout.buffer.write(rule.get('front', '').encode() + out + rule.get('end', '').encode())
+sys.stdout.buffer.flush()
+raise SystemExit(rule.get('code', ran.returncode))
+'''
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def snapshot(root):
+    """Every entry below root: kind, mode, time and content."""
+    root = Path(root)
+    found = {}
+    for path in [root] + sorted(root.rglob('*')):
+        info = path.lstat()
+        found[str(path.relative_to(root))] = (info.st_mode, info.st_mtime_ns,
+                                              path.read_bytes() if stat.S_ISREG(info.st_mode) else None)
+    return found
+
+
+def tree(root):
+    """The files below root, relative with '/'."""
+    return sorted(path.relative_to(root).as_posix() for path in Path(root).rglob('*') if path.is_file())
+
+
+def listed(sums):
+    """The paths a sums file lists, without a leading ./ ."""
+    lines = Path(sums).read_text(encoding='utf-8').splitlines()
+    return sorted(line[66:][2:] if line[66:].startswith('./') else line[66:] for line in lines)
+
+
+def write_sums(root, names=None, name='SHA256SUMS'):
+    root = Path(root)
+    names = [each for each in tree(root) if each != name] if names is None else names
+    text = ''.join('%s  ./%s\n' % (digest(root / each), each) for each in names)
+    (root / name).write_text(text, encoding='utf-8', newline='\n')
+
+
+def unlock(root):
+    for path, _, _ in os.walk(root):
+        os.chmod(path, 0o700)
+
+
+def need(case, name, *probe):
+    """Fail (never error) when a program of tools/stage, or one command of it, is not there."""
+    if not (STAGE / name).is_file():
+        case.fail('tools/stage/%s is not there' % name)
+    if probe:
+        ran = subprocess.run([sys.executable, str(STAGE / name)] + list(probe) + ['--help'],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if ran.returncode:
+            case.fail('tools/stage/%s has no command %s' % (name, ' '.join(probe)))
+
+
+class StageCase(unittest.TestCase):
+    """A temporary folder with stand-ins for sudo and ssh, and a home folder for each stand-in lane or host."""
+
+    maxDiff = None
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='gppr-'))
+        self.addCleanup(shutil.rmtree, str(self.tmp))
+        self.addCleanup(unlock, str(self.tmp))
+        self.base = self.tmp / 'standins'
+        self.bin = self.base / 'bin'
+        self.bin.mkdir(parents=True)
+        self.home = self.base / 'homes' / LANE
+        self.home.mkdir(parents=True)
+        (self.base / 'stand_in.py').write_text(STAND_IN, encoding='utf-8')
+        for name in ('sudo', 'ssh'):
+            self.script(self.bin / name, 'exec %s %s %s "$@"' % (
+                shlex.quote(sys.executable), shlex.quote(str(self.base / 'stand_in.py')), name))
+        self.script(self.bin / 'python3', 'exec %s "$@"' % shlex.quote(sys.executable))
+        self.rules({})
+        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ.get('PATH', os.defpath),
+                        STAND_IN_DIR=str(self.base), PYTHONDONTWRITEBYTECODE='1')
+        self.source = self.tmp / 'source'
+
+    def script(self, path, body):
+        path.write_text('#!/bin/sh\n%s\n' % body, encoding='utf-8', newline='\n')
+        path.chmod(0o755)
+
+    def rules(self, rules):
+        (self.base / 'rules.json').write_text(json.dumps(rules), encoding='utf-8')
+
+    def calls(self, name):
+        log = self.base / (name + '.log')
+        return [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+    def forget_calls(self):
+        for name in ('sudo', 'ssh'):
+            if (self.base / (name + '.log')).exists():
+                (self.base / (name + '.log')).unlink()
+
+    def run_program(self, argv, **options):
+        """Run argv with the stand-ins first on PATH, and only if sudo and ssh are the stand-ins."""
+        for name in ('sudo', 'ssh'):
+            self.assertEqual(shutil.which(name, path=self.env['PATH']), str(self.bin / name),
+                             '%s is not the stand-in: nothing was run' % name)
+        return subprocess.run([str(each) for each in argv], env=self.env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, cwd=options.pop('cwd', str(self.tmp)), **options)
+
+    def program(self, name, *args):
+        return self.run_program([sys.executable, STAGE / name] + list(args))
+
+    def fill(self, sums=True):
+        """A source with a brief, a nested folder with its own sums files, and (by default) a top-level SHA256SUMS."""
+        nested = self.source / 'candidate'
+        nested.mkdir(parents=True)
+        (self.source / 'TASK-x.md').write_text('# Task\n', encoding='utf-8')
+        (self.source / 'two words.txt').write_text('two\n', encoding='utf-8')
+        (nested / 'file.txt').write_text('nested\n', encoding='utf-8')
+        write_sums(nested)
+        (nested / 'SHA256SUMS.stage').write_text('a nested file of that name\n', encoding='utf-8')
+        if sums:
+            write_sums(self.source)
+        return self.source
+
+    def task(self, *extra, name='job', user=LANE, source=None):
+        return self.program('stage.py', 'task', '--user=' + user, '--task=' + name, *extra, source or self.source)
+
+    def into(self, dest, *extra):
+        return self.program('stage.py', 'into', '--user', LANE, '--dest=%s' % dest, *extra, self.source)
+
+    def assertRan(self, ran):
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        return ran
+
+    def assertRefused(self, ran, *words):
+        """Non-zero, a reason on stderr, not a byte on stdout, and no traceback."""
+        self.assertNotEqual(ran.returncode, 0, ran.stdout)
+        self.assertEqual(ran.stdout, '')
+        self.assertNotIn('Traceback', ran.stderr)
+        self.assertNotIn('usage:', ran.stderr)
+        self.assertNotEqual(ran.stderr.strip(), '')
+        for word in words:
+            self.assertIn(word, ran.stderr)
+        return ran
+
+
+@posix_only
+class StageTests(StageCase):
+    """H1: a stage is whole and checked, or it is refused and nothing stands under the final name."""
+
+    def setUp(self):
+        need(self, 'stage.py')
+        super().setUp()
+        self.job = self.home / 'work' / 'job'
+
+    def test_task_makes_the_whole_folder_and_prints_one_line(self):
+        self.fill()
+        ran = self.assertRan(self.task())
+        inside = self.job / 'in'
+        self.assertEqual(sorted(p.name for p in self.job.iterdir()), ['in', 'out', 'work'])
+        self.assertTrue((self.job / 'work' / 'tmp').is_dir())
+        self.assertEqual(ran.stdout, 'staged %s stage=%s files=5\n'
+                         % (inside, digest(inside / 'SHA256SUMS.stage')[:8]))
+        self.assertEqual(sorted(p.name for p in (self.home / 'work').iterdir()), ['job'])   # no partial folder left
+        for path in [inside] + list(inside.rglob('*')):
+            self.assertEqual(path.stat().st_mode & 0o222, 0, path)
+        for name in ('out', 'work/tmp'):
+            self.assertTrue((self.job / name).stat().st_mode & 0o200, name)
+        self.assertEqual(len(self.calls('sudo')), 3)
+        self.assertEqual(self.calls('ssh'), [])
+
+    def test_the_tar_call_runs_tar_and_nothing_else(self):
+        self.fill()
+        self.assertRan(self.task())
+        call = self.calls('sudo')[1]
+        self.assertEqual(call[:8], ['-n', '-H', '-u', LANE, 'tar', '-xf', '-', '-C'])
+        self.assertEqual(len(call), 9)
+
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root writes into a read-only folder')
+    def test_a_read_only_source_stages_and_is_unchanged(self):
+        self.fill()
+        for path in [self.source] + list(self.source.rglob('*')):
+            path.chmod(path.stat().st_mode & ~0o222)
+        before = snapshot(self.source)
+        self.assertRan(self.task())
+        self.assertEqual(snapshot(self.source), before)
+
+    def test_a_writable_source_is_unchanged_too(self):
+        self.fill()
+        before = snapshot(self.source)
+        self.assertRan(self.into(self.tmp / 'dest'))
+        self.assertEqual(snapshot(self.source), before)
+
+    def test_every_failure_is_refused_with_nothing_under_the_final_name(self):
+        each = 'for p in %s/.job.partial-*; do %%s; done' % shlex.quote(str(self.home / 'work'))
+        cases = [
+            ('sudo fails at the first call', {'sudo1': {'exit': 1}}, 'free failed (exit 1)'),
+            ('the first answer has another line in front', {'sudo1': {'front': 'welcome\n'}}, 'unexpected answer'),
+            ('the first answer has another line at the end', {'sudo1': {'end': 'bye\n'}}, 'unexpected answer'),
+            ('sudo fails at the tar call', {'sudo2': {'exit': 1}}, 'the copy failed (exit 1)'),
+            ('tar unpacks and then fails', {'sudo2': {'code': 2}}, 'the copy failed (exit 2)'),
+            ('sudo fails at the check', {'sudo3': {'exit': 1}}, 'arrived failed (exit 1)'),
+            ('a file changed on the way', {'sudo3': {'before': each % 'echo x >> "$p/in/TASK-x.md"'}},
+             'does not verify'),
+            ('a file was lost on the way', {'sudo3': {'before': each % 'rm -f "$p/in/TASK-x.md"'}}, 'does not verify'),
+            ('a file was added on the way', {'sudo3': {'before': each % 'echo x > "$p/in/more"'}},
+             '7 files arrived, 6 were sent'),
+        ]
+        self.fill()
+        for name, rules, reason in cases:
+            with self.subTest(name):
+                self.forget_calls()
+                self.rules(rules)
+                self.assertRefused(self.task(), reason)
+                self.assertFalse(self.job.exists())
+        self.forget_calls()
+        self.rules({})
+        self.assertRan(self.task())                 # what the failures left behind never blocks a retry
+
+    def test_a_failed_partial_folder_is_named_and_left(self):
+        self.fill()
+        self.rules({'sudo3': {'exit': 1}})
+        ran = self.assertRefused(self.task())
+        left = [p for p in (self.home / 'work').iterdir()]
+        self.assertEqual(len(left), 1)
+        self.assertIn(str(left[0]), ran.stderr)
+
+    def test_a_failed_sudo_is_not_read_as_absent(self):
+        """K5: the CLASH test must be answered; a sudo that fails answers nothing, and no tar may follow."""
+        self.fill()
+        self.rules({'sudo1': {'exit': 1}})
+        self.assertRefused(self.task())
+        self.assertEqual(len(self.calls('sudo')), 1)
+
+    def test_a_clash_leaves_the_old_folder_alone(self):
+        self.fill()
+        for what in ('a folder', 'a file', 'a dangling link'):
+            with self.subTest(what):
+                self.forget_calls()
+                if what == 'a folder':
+                    (self.job / 'in').mkdir(parents=True)
+                    (self.job / 'in' / 'old').write_text('old', encoding='utf-8')
+                elif what == 'a file':
+                    self.job.write_text('old', encoding='utf-8')
+                else:
+                    self.job.symlink_to('nowhere')
+                before = snapshot(self.home)
+                self.assertRefused(self.task(), 'CLASH', str(self.job))
+                self.assertEqual(snapshot(self.home), before)
+                self.assertEqual(len(self.calls('sudo')), 1)
+                shutil.rmtree(self.job) if self.job.is_dir() else self.job.unlink()
+
+    def test_a_source_that_fails_its_own_sums_never_reaches_the_lane(self):
+        self.fill()
+        (self.source / 'TASK-x.md').write_text('changed\n', encoding='utf-8')
+        self.assertRefused(self.task(), 'TASK-x.md', 'digest differs')
+        (self.source / 'TASK-x.md').unlink()
+        self.assertRefused(self.task(), 'TASK-x.md', 'missing')
+        self.assertEqual(self.calls('sudo'), [])
+
+    def test_sources_that_cannot_travel_checked_are_refused(self):
+        def fifo(root):
+            os.mkfifo(root / 'pipe')
+
+        def unreadable(root):
+            (root / 'closed').write_text('x', encoding='utf-8')
+            (root / 'closed').chmod(0)
+
+        cases = {
+            'symbolic link': lambda root: (root / 'link').symlink_to('TASK-x.md'),
+            'neither a file nor a folder': fifo,
+            'control character': lambda root: (root / 'a\nb').write_text('x', encoding='utf-8'),
+            'backslash': lambda root: (root / 'a\\b').write_text('x', encoding='utf-8'),
+            'closed': unreadable,
+        }
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            del cases['closed']                     # root reads every file
+        for word, spoil in cases.items():
+            with self.subTest(word):
+                self.fill(sums=False)
+                spoil(self.source)
+                self.assertRefused(self.task(), word)
+                shutil.rmtree(self.source)
+        self.source.mkdir()
+        self.assertRefused(self.task(), 'no files')
+        write_sums(self.source, [])
+        self.assertRefused(self.task())
+        self.assertRefused(self.task(source=self.tmp / 'not-there'))
+        self.assertEqual(self.calls('sudo'), [])
+
+    def test_names_that_would_leave_their_place_are_refused(self):
+        self.fill()
+        for name in ('', '.', '..', 'a/b', '../x', '-x', 'a b'):
+            with self.subTest(task=name):
+                self.assertRefused(self.task(name=name), 'task folder name')
+        for dest in ('', '/', '~/x', 'a/../../x', '/a/../b', 'a\nb'):
+            with self.subTest(dest=dest):
+                self.assertRefused(self.into(dest))
+        for user in ('', '-u', '#0', 'a b'):
+            with self.subTest(user=user):
+                self.assertRefused(self.task(user=user), 'user name')
+        self.assertEqual(self.calls('sudo'), [])
+
+    def test_a_destination_is_an_argument_and_never_shell_text(self):
+        self.fill()
+        dest = self.tmp / 'far' / "it's $(touch hit) `touch hit`; x"
+        self.assertRan(self.into(dest))
+        self.assertTrue((dest / 'TASK-x.md').is_file())
+        self.assertEqual([p for p in self.tmp.rglob('hit')], [])
+
+    def test_into_takes_a_path_from_the_lanes_home(self):
+        self.fill()
+        ran = self.assertRan(self.into('some/place'))
+        self.assertIn(str(self.home / 'some' / 'place'), ran.stdout)
+        self.assertTrue((self.home / 'some' / 'place' / 'TASK-x.md').is_file())
+
+    def test_keep_stage_keeps_what_was_sent(self):
+        self.fill()
+        kept = self.tmp / 'stages' / 'one'
+        self.assertRan(self.into(self.tmp / 'dest', '--keep-stage', kept))
+        self.assertEqual(tree(kept), tree(self.tmp / 'dest'))
+        self.assertEqual(digest(kept / 'SHA256SUMS.stage'), digest(self.tmp / 'dest' / 'SHA256SUMS.stage'))
+        self.assertEqual((kept / 'TASK-x.md').stat().st_mode & 0o222, 0)
+        before = snapshot(kept)
+        self.assertRefused(self.into(self.tmp / 'dest2', '--keep-stage', kept), str(kept))
+        self.assertEqual(snapshot(kept), before)
+
+    def test_keep_stage_is_gone_after_a_failure_so_the_retry_works(self):
+        self.fill()
+        kept = self.tmp / 'one'
+        self.rules({'sudo3': {'exit': 1}})
+        self.assertRefused(self.into(self.tmp / 'dest', '--keep-stage', kept))
+        self.assertFalse(kept.exists())
+        self.rules({})
+        self.assertRan(self.into(self.tmp / 'dest', '--keep-stage', kept))
+
+    def test_nothing_is_written_inside_the_source(self):
+        self.fill()
+        self.assertRefused(self.into(self.tmp / 'dest', '--keep-stage', self.source / 'kept'), 'inside')
+        self.assertFalse((self.source / 'kept').exists())
+
+
+@posix_only
+class SumsTests(StageCase):
+    """H3: only the source's own top-level SHA256SUMS stays behind."""
+
+    def setUp(self):
+        need(self, 'stage.py')
+        super().setUp()
+
+    def both(self):
+        """Stage the source with task and with into; the two staged folders."""
+        self.assertRan(self.task())
+        self.assertRan(self.into(self.tmp / 'dest'))
+        return [self.home / 'work' / 'job' / 'in', self.tmp / 'dest']
+
+    def test_nested_sums_files_arrive_and_are_listed(self):
+        self.fill()
+        (self.source / 'SHA256SUMS.stage').write_text('from an older stage\n', encoding='utf-8')
+        expected = ['TASK-x.md', 'candidate/SHA256SUMS', 'candidate/SHA256SUMS.stage', 'candidate/file.txt',
+                    'two words.txt']
+        for staged in self.both():
+            with self.subTest(staged.name):
+                self.assertEqual(listed(staged / 'SHA256SUMS.stage'), expected)
+                self.assertEqual(tree(staged), sorted(expected + ['SHA256SUMS.stage']))
+                self.assertEqual((staged / 'candidate' / 'SHA256SUMS').read_bytes(),
+                                 (self.source / 'candidate' / 'SHA256SUMS').read_bytes())
+                ran = subprocess.run(['sha256sum', '-c', '--strict', '--quiet', 'SHA256SUMS.stage'],
+                                     cwd=str(staged), capture_output=True, text=True)
+                self.assertEqual((ran.returncode, ran.stdout), (0, ''))
+
+    def test_a_source_without_top_level_sums_stages(self):
+        self.fill(sums=False)
+        for staged in self.both():
+            self.assertIn('candidate/SHA256SUMS', listed(staged / 'SHA256SUMS.stage'))
+
+    def test_require_sums_makes_the_missing_file_an_error(self):
+        self.fill(sums=False)
+        self.assertRefused(self.task('--require-sums'), 'SHA256SUMS')
+        self.assertEqual(self.calls('sudo'), [])
+        write_sums(self.source)
+        self.assertRan(self.task('--require-sums'))
+
+    def test_sums_that_list_themselves_are_refused_by_name(self):
+        self.fill()
+        sums = self.source / 'SHA256SUMS'
+        sums.write_text(sums.read_text(encoding='utf-8') + '%s  ./SHA256SUMS\n' % hashlib.sha256(b'').hexdigest(),
+                        encoding='utf-8')
+        self.assertRefused(self.task(), 'SHA256SUMS lists itself', 'egenerate')
+
+    def test_files_the_sums_do_not_list_are_counted_and_covered(self):
+        self.fill()
+        (self.source / 'extra.txt').write_text('extra\n', encoding='utf-8')
+        ran = self.assertRan(self.task())
+        self.assertIn('1 file', ran.stderr)
+        self.assertIn('extra.txt', listed(self.home / 'work' / 'job' / 'in' / 'SHA256SUMS.stage'))
+
+    def test_a_malformed_sums_file_is_refused(self):
+        self.fill()
+        for text in ('', 'not a sums line\n', '%s  /etc/hosts\n' % ('0' * 64)):
+            with self.subTest(text):
+                (self.source / 'SHA256SUMS').write_text(text, encoding='utf-8')
+                self.assertRefused(self.task(), 'SHA256SUMS')
+
+    def test_a_staged_folder_passes_rule_l1_of_the_stage_lint(self):
+        """C2: exactly one top-level sums file, every file listed. The lint is run, not copied."""
+        self.fill()
+        for staged in self.both():
+            with self.subTest(staged.name):
+                ran = subprocess.run([sys.executable, str(LINT), str(staged), '--json'],
+                                     capture_output=True, text=True)
+                self.assertIn(ran.returncode, (0, 1), ran.stderr)
+                findings = json.loads(ran.stdout)['findings']
+                self.assertEqual([each for each in findings if each['rule'] == 'L1'], [])
+
+
+class GenericTests(unittest.TestCase):
+    """The kit stays generic, and both programs load wherever CI runs."""
+
+    def setUp(self):
+        need(self, 'stage.py')
+
+    def test_no_host_home_folder_task_id_or_secret(self):
+        """C3: the patterns are those of the wake tools' own test."""
+        import test_wake_tools as wake
+        for path in sorted(STAGE.iterdir()):
+            if path.is_file():
+                with self.subTest(path.name):
+                    text = path.read_text(encoding='utf-8')
+                    self.assertIsNone(wake.HOST_SPECIFIC.search(text))
+                    self.assertIsNone(wake.SECRET.search(text))
+                    self.assertNotIn('/home/', text)    # also '/home/%s', which the pattern does not see
+
+    def test_every_program_compiles_and_refuses_an_old_interpreter(self):
+        for path in sorted(STAGE.glob('*.py')):
+            with self.subTest(path.name), tempfile.TemporaryDirectory() as folder:
+                py_compile.compile(str(path), cfile=os.path.join(folder, 'out.pyc'), doraise=True)
+                source = path.read_text(encoding='utf-8')
+                if '__main__' not in source:
+                    continue                            # the shared module; only the programs import it
+                ast.parse(source, feature_version=(3, 6))
+                ran = subprocess.run([sys.executable, '-c', 'import runpy, sys; sys.version_info = (3, 9, 1); '
+                                      'runpy.run_path(sys.argv[1], run_name="__main__")', str(path)],
+                                     capture_output=True, text=True)
+                self.assertEqual((ran.returncode, ran.stdout), (2, ''))
+                self.assertIn('%s needs Python 3.10 or newer and was started with Python 3.9.1' % path.name,
+                              ran.stderr)
+
+    def test_the_readme_is_there(self):
+        need(self, 'README.md')
+
+
+if __name__ == '__main__':
+    unittest.main()
