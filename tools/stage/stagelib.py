@@ -1,0 +1,356 @@
+"""What stage.py and pm_deliver.py share: the walk, the sums files, and putting a tree on the far side.
+
+"The far side" is a lane's account on this host (through sudo) or another host (through ssh). A Far is a
+function that turns an argument list into the command that runs it there. The far side is Linux with GNU
+coreutils, findutils and tar. Every path goes there as an argument, never as shell text.
+
+Every failure is a Refused: the program prints it on stderr, prints nothing on stdout and exits non-zero.
+"""
+import hashlib
+import os
+import posixpath
+import re
+import secrets
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+
+SOURCE_SUMS = 'SHA256SUMS'
+STAGE_SUMS = 'SHA256SUMS.stage'
+BLOCK = 1024 * 1024
+SUMS_LINE = re.compile(r'([0-9a-fA-F]{64}) [ *](.+)')
+HEX = re.compile(r'[0-9a-f]{64}')
+SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
+
+
+class Refused(Exception):
+    """Why nothing was staged, typed or delivered."""
+
+
+def tell(program, text):
+    sys.stderr.write('%s: %s\n' % (program, text))
+
+
+# ---- names -------------------------------------------------------------------------------------------------
+
+def name_problem(name):
+    """Why a file name cannot travel in a sums file, or None."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return 'its name holds a control character'
+    if '\\' in name:
+        return 'its name holds a backslash'
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        return 'its name is not UTF-8'
+    return None
+
+
+def account(name):
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*', name):
+        raise Refused('not a user name: %r' % name)
+    return name
+
+
+def far_path(text):
+    """A path on the far side, tidied: absolute, or relative to the home folder there."""
+    if not text or name_problem(text):
+        raise Refused('not a usable destination: %r' % text)
+    if text.startswith('~'):
+        raise Refused('%r: give a path relative to the home folder there, without the ~' % text)
+    if '..' in text.split('/'):
+        raise Refused('%r has a .. in it' % text)
+    path = posixpath.normpath(text)
+    if path.startswith('//'):
+        path = path[1:]
+    if path in ('/', '.'):
+        raise Refused('not a usable destination: %r' % text)
+    return path
+
+
+def inside(path, folder):
+    """Whether path is folder, or lies below it."""
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    try:
+        return os.path.commonpath([path, folder]) == folder
+    except ValueError:                                  # two drives (Windows)
+        return False
+
+
+# ---- the local tree ----------------------------------------------------------------------------------------
+
+def walk(root):
+    """The (folders, files) below root, relative with '/', sorted. Anything else that is there is Refused."""
+    folders, files, waiting = [], [], ['']
+    while waiting:
+        prefix = waiting.pop()
+        for entry in os.scandir(os.path.join(root, prefix)):
+            rel = prefix + entry.name
+            problem = name_problem(entry.name)
+            if problem:
+                raise Refused('%r: %s' % (rel, problem))
+            if entry.is_symlink():
+                raise Refused('%s is a symbolic link: it has no sum and would travel unchecked' % rel)
+            if entry.is_dir(follow_symlinks=False):
+                folders.append(rel)
+                waiting.append(rel + '/')
+            elif entry.is_file(follow_symlinks=False):
+                files.append(rel)
+            else:
+                raise Refused('%s is neither a file nor a folder' % rel)
+    return sorted(folders), sorted(files)
+
+
+def copy_tree(source, target):
+    """Copy source into the empty folder target; everything in the copy is writable by its owner. Its files."""
+    folders, files = walk(source)
+    for rel in folders:
+        path = os.path.join(target, rel)
+        os.mkdir(path)
+        os.chmod(path, stat.S_IMODE(os.stat(os.path.join(source, rel)).st_mode) & 0o777 | 0o700)
+    for rel in files:
+        path = os.path.join(target, rel)
+        shutil.copyfile(os.path.join(source, rel), path)
+        looked = os.stat(os.path.join(source, rel))
+        os.chmod(path, stat.S_IMODE(looked.st_mode) & 0o777 | 0o600)
+        os.utime(path, ns=(looked.st_atime_ns, looked.st_mtime_ns))
+    return files
+
+
+def change_modes(root, change):
+    """chmod everything below root, and root last."""
+    folders, files = walk(root)
+    for rel in files + sorted(folders, reverse=True) + ['']:
+        path = os.path.join(root, rel) if rel else root
+        os.chmod(path, change(stat.S_IMODE(os.stat(path).st_mode)))
+
+
+def read_only(mode):
+    return mode & ~0o222
+
+
+def readable_by_all(mode):
+    """chmod a+rX."""
+    return mode | 0o444 | (0o111 if mode & 0o111 else 0)
+
+
+def remove_tree(root):
+    """Remove a folder this program made, read-only or not."""
+    if os.path.isdir(root):
+        for folder, _, _ in os.walk(root):
+            os.chmod(folder, 0o700)
+        shutil.rmtree(root)
+
+
+# ---- sums --------------------------------------------------------------------------------------------------
+
+def digest_of(path):
+    found = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(BLOCK), b''):
+            found.update(block)
+    return found.hexdigest()
+
+
+def write_sums(root, name, files, prefix=''):
+    """Write root/name over files, a list made before that file exists, so it never lists itself. Its digest."""
+    text = ''.join('%s  %s%s\n' % (digest_of(os.path.join(root, rel)), prefix, rel) for rel in files)
+    with open(os.path.join(root, name), 'x', encoding='utf-8', newline='\n') as handle:
+        handle.write(text)
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def check_sums(root, name, files):
+    """Check every line of root/name against files (the walk of root). Returns the files it does not list."""
+    try:
+        with open(os.path.join(root, name), encoding='utf-8', newline='\n') as handle:
+            lines = handle.read().split('\n')
+    except UnicodeDecodeError:
+        raise Refused('%s is not UTF-8' % name)
+    if lines[-1] == '':
+        lines.pop()
+    if not lines:
+        raise Refused('%s is empty' % name)
+    there, listed, bad = set(files), set(), []
+    for number, line in enumerate(lines, 1):
+        match = SUMS_LINE.fullmatch(line)
+        if not match:
+            raise Refused('%s line %d is not a sums line' % (name, number))
+        rel = match.group(2)
+        rel = rel[2:] if rel.startswith('./') else rel
+        if rel == name:
+            raise Refused('%s lists itself, so it can never verify. A command like "find ... > %s" does that: the '
+                          'file is there before find runs. Regenerate it without its own line.' % (name, name))
+        listed.add(rel)
+        if rel not in there:
+            bad.append('%s (missing)' % rel)
+        elif digest_of(os.path.join(root, rel)) != match.group(1).lower():
+            bad.append('%s (digest differs)' % rel)
+    if bad:
+        raise Refused('%s does not verify: %s%s' % (name, ', '.join(bad[:10]),
+                                                    ' and %d more' % (len(bad) - 10) if len(bad) > 10 else ''))
+    return sorted(there - listed - {name})
+
+
+# ---- the far side ------------------------------------------------------------------------------------------
+
+def lane(user):
+    """The lane's account on this host. -H: $HOME there is the lane's own home folder."""
+    return lambda argv: ['sudo', '-n', '-H', '-u', account(user)] + list(argv)
+
+
+def host(name):
+    """The ssh account on another host."""
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@-]*', name):
+        raise Refused('not a host name: %r' % name)
+    return lambda argv: SSH + [name, ' '.join(shlex.quote(each) for each in argv)]
+
+
+#: Begins every far-side script. place: the path $1, absolute or below the home folder there.
+#: inspect: every sum of $2 in the folder $1 verifies; got = the digest of $2, n = the number of files.
+PRELUDE = r'''
+LC_ALL=C; export LC_ALL
+no() { printf '%s\n' "$1" >&2; exit 1; }
+place() {
+  case $1 in
+    /*) d=$1 ;;
+    *) case ${HOME-} in /*) d=${HOME%/}/$1 ;; *) no 'there is no home folder there' ;; esac ;;
+  esac
+}
+inspect() {
+  cd -- "$1" || exit 1
+  { [ -f "$2" ] && [ ! -L "$2" ]; } || no "$1 has no file $2"
+  sha256sum -c --strict --quiet -- "$2" >&2 || no "$2 does not verify in $1"
+  odd=$(find . ! -type f ! -type d -print) || exit 1
+  [ -z "$odd" ] || no "neither a file nor a folder in $1: $odd"
+  n=$(find . -type f -print0 | tr -dc '\000' | wc -c) || exit 1
+  got=$(sha256sum < "$2") || exit 1
+  got=${got%% *}
+}
+'''
+
+#: dest, token, folders to make: answer absent (and make the partial folder beside dest) or present.
+OPEN = r'''
+place "$1"
+if [ -e "$d" ] || [ -L "$d" ]; then printf 'present\n%s\nend\n' "$d"; exit 0; fi
+parent=${d%/*}
+mkdir -p -- "${parent:-/}" || exit 1
+p=$parent/.${d##*/}.partial-$2
+mkdir -- "$p" || exit 1
+shift 2
+for each do mkdir -p -- "$p/$each" || exit 1; done
+printf 'absent\n%s\nend\n' "$d"
+'''
+
+#: partial, the folder in it that holds the tree, final name, sums name, digest, number of files:
+#: check, make read-only, and only then give the folder its final name.
+SEAL = r'''
+inspect "$1/$2" "$4"
+[ "$got" = "$5" ] || no "$4 is not the one that was sent"
+[ "$n" -eq "$6" ] || no "$n files arrived, $6 were sent"
+chmod -R a-w . || exit 1
+cd / || exit 1
+if [ -e "$3" ] || [ -L "$3" ]; then no "CLASH: $3 appeared meanwhile"; fi
+mv -T -- "$1" "$3" || exit 1
+printf 'sealed\n%s\nend\n' "$got"
+'''
+
+
+def script(text, *args):
+    return ['sh', '-c', PRELUDE + text, 'stage'] + [str(each) for each in args]
+
+
+def ask(argv, what):
+    """Run a far-side check; its stdout. A sudo or ssh that fails is a refusal, never an answer."""
+    try:
+        ran = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    except OSError as error:
+        raise Refused('%s: cannot run %s: %s' % (what, argv[0], error.strerror))
+    if ran.returncode:
+        raise Refused('%s failed (exit %d)' % (what, ran.returncode))
+    return ran.stdout
+
+
+def answer(data, pattern, what):
+    """The groups of the one answer that is expected; any other byte is a refusal."""
+    match = re.fullmatch(pattern, data)
+    if not match:
+        raise Refused('%s: unexpected answer %r. Does something print at login there?' % (what, data[:200]))
+    return [os.fsdecode(each) for each in match.groups()]
+
+
+def send_tree(argv, root, folders, files):
+    """Stream the tree into a far-side tar. Only tar runs there."""
+    def member(rel, looked, kind, least):
+        info = tarfile.TarInfo('./' + rel)
+        info.type, info.mtime = kind, int(looked.st_mtime)
+        info.mode = stat.S_IMODE(looked.st_mode) & 0o777 | least
+        return info
+
+    try:
+        # stdout goes to our stderr: nothing of a failed copy may reach our stdout.
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=2)
+    except OSError as error:
+        raise Refused('the copy: cannot run %s: %s' % (argv[0], error.strerror))
+    failure = None
+    try:
+        with tarfile.open(fileobj=process.stdin, mode='w|', format=tarfile.PAX_FORMAT) as archive:
+            for rel in folders:
+                archive.addfile(member(rel, os.stat(os.path.join(root, rel)), tarfile.DIRTYPE, 0o700))
+            for rel in files:
+                with open(os.path.join(root, rel), 'rb') as handle:
+                    looked = os.fstat(handle.fileno())
+                    info = member(rel, looked, tarfile.REGTYPE, 0o600)
+                    info.size = looked.st_size
+                    archive.addfile(info, handle)
+    except OSError as error:
+        failure = error
+    try:
+        process.stdin.close()
+    except OSError as error:
+        failure = failure or error
+    code = process.wait()
+    if code:
+        raise Refused('the copy failed (exit %d)' % code)
+    if failure:
+        raise Refused('the copy failed: %s' % failure)
+
+
+def put(program, far, dest, root, name, folders_there=(), into='.'):
+    """Put the tree root under the name dest on the far side, whole and checked, or not at all.
+
+    root/name is its sums file. The tree goes into the folder `into` of dest. Three calls: is dest free (and
+    make a partial folder beside it), tar and nothing else, check and rename. Returns the absolute dest.
+    """
+    folders, files = walk(root)
+    sums = digest_of(os.path.join(root, name))
+    token = secrets.token_hex(6)
+
+    def partial_of(path):
+        return posixpath.join(posixpath.dirname(path), '.%s.partial-%s' % (posixpath.basename(path), token))
+
+    what = 'the check whether %s is free' % dest
+    try:
+        state, final = answer(ask(far(script(OPEN, dest, token, *folders_there)), what),
+                              rb'(absent|present)\n(/[^\n]*)\nend\n', what)
+    except BaseException:
+        tell(program, 'if %s was made, it is left there' % partial_of(dest))
+        raise
+    if state == 'present':
+        raise Refused('CLASH: %s is already there' % final)
+    partial = partial_of(final)
+    try:
+        send_tree(far(['tar', '-xf', '-', '-C', posixpath.normpath(posixpath.join(partial, into))]),
+                  root, folders, files)
+        what = 'the check of what arrived'
+        sealed, = answer(ask(far(script(SEAL, partial, into, final, name, sums, len(files))), what),
+                         rb'sealed\n([0-9a-f]{64})\nend\n', what)
+        if sealed != sums:
+            raise Refused('%s there is not the one that was sent' % name)
+    except BaseException:                               # also when the PM stops it by hand
+        tell(program, 'left there, for you to remove: %s' % partial)
+        raise
+    return final
