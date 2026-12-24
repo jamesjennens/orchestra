@@ -5067,6 +5067,10 @@ def main():
         if isinstance(e,CiGateRefusal):
             answer['stderr']=f'ValueError: {e}\n'
             answer['refused']='ci-gate'
+        from run_evidence import RunEvidenceRefusal
+        if isinstance(e,RunEvidenceRefusal):
+            answer['stderr']=f'ValueError: {e}\n'
+            answer['refused']='run-evidence'
         if isinstance(e,CoordinatorRuleRefusal):
             # Preserve the host's ValueError sentence while identifying a kit rule
             # refusal explicitly. HTTP never decides this from words in stderr.

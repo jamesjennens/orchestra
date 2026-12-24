@@ -8,8 +8,8 @@ contribution's ``accepted_tests``. ``run_evidence_override`` is an operator's ex
 
 This module holds the shapes and the readers. The READERS of stored records accept any value under these
 names, because one bad field must not make a task's history unreadable; whoever judges an acceptance
-applies the checks here and calls a bad value invalid. Until the evidence check itself is in place the
-writers refuse the fields (``refuse_unchecked``), so nothing unchecked is ever stored by the kit.
+applies the checks here and calls a bad value invalid. The writers check a sent field in full before
+anything is stored, whether or not the project requires one (``check``).
 
 The file is client-attested: the checks compare it with the claim, never with the CI service.
 """
@@ -18,7 +18,7 @@ import json
 import re
 
 import record_json
-from requirements import _unique_object
+from requirements import _unique_object, canonical_bytes
 
 ACCEPTED_TESTS = 'accepted_tests'
 RUN_EVIDENCE = 'run_evidence'
@@ -45,6 +45,8 @@ WORST_FIRST = ('failed', 'not-run', 'skipped', 'expected-failure', 'passed')
 MISSING = 'missing'
 NO_REASON = '(no reason given)'
 RESULT_REQUIRED = ('schema_version', 'kind', 'run_id', 'tested_sha', 'tree_clean', 'tests', 'modules')
+#: How much of one skip reason a refusal repeats, so that fifty of them fit in one.
+REASON_SHOWN = 160
 #: What the writer says of its host and its clock. Shown, never judged.
 RESULT_OPTIONAL = ('platform', 'python', 'started_at', 'finished_at')
 
@@ -57,8 +59,19 @@ CONTROL = re.compile(r'[\x00-\x1f\x7f]')
 DRIVE = re.compile(r'[A-Za-z]:')
 
 
+class _NotPassed:
+    """A gate argument the caller left out. Not ``None``, which says that a gate could not be read."""
+
+    def __repr__(self):
+        return '_NOT_PASSED'
+
+
+_NOT_PASSED = _NotPassed()
+
+
 class RunEvidenceRefusal(ValueError):
-    """Run evidence, or a field that goes with it, that cannot be accepted."""
+    """Run evidence, or a field that goes with it, that cannot be accepted. The endpoint marks it as
+    ``refused: run-evidence``, so that a long list of skipped tests reaches the caller whole."""
 
 
 def _plain(value, name):
@@ -254,6 +267,182 @@ def named_outcomes(document, names):
             worst = min(found, key=lambda entry: WORST_FIRST.index(entry['outcome']))
         answer.append((name, worst['outcome'], worst.get('reason', '')))
     return answer
+
+
+def check_review_fields(payload):
+    """The fields of one sent review record, by shape and by operation. A null was sent: it is refused."""
+    if STAMP in payload:
+        raise RunEvidenceRefusal('acceptance_stamp is set by the server and cannot be written here')
+    operation = payload.get('operation')
+    taken = REVIEW_FIELDS.get(operation, ()) if isinstance(operation, str) else ()
+    for name in (ACCEPTED_TESTS, RUN_EVIDENCE, OVERRIDE):
+        if name in payload and name not in taken:
+            raise RunEvidenceRefusal('%s is not a field of this review operation' % name)
+    if ACCEPTED_TESTS in payload:
+        check_accepted_tests(payload[ACCEPTED_TESTS])
+    check_sent_fields(payload, 'approve')
+
+
+def refuse_override_here(payload):
+    """The web service takes no override, as it takes no hold."""
+    if OVERRIDE in payload:
+        raise RunEvidenceRefusal('run_evidence_override is accepted over SSH only')
+
+
+def require_accepted_tests(payload):
+    """What a required gate asks of a contribution, on every path that writes one."""
+    if ACCEPTED_TESTS not in payload:
+        raise RunEvidenceRefusal('contribute refused: this project requires accepted_tests, the 1 to %d exact ids of the '
+                                 'tests that show this work; an approval then needs a run in which they all passed'
+                                 % ACCEPTED_TESTS_MAX)
+
+
+def _shown(text, limit):
+    """Text of a file somebody attached, on one line and without characters a terminal obeys."""
+    flat = ''.join(each if each.isprintable() else '?' for each in ' '.join(text.split()))
+    return flat if len(flat) <= limit else flat[:limit - 3] + '...'
+
+
+NO_STORE = 'run_evidence cannot be checked: the task\'s files are not available to this writer'
+
+
+def attached_file(files, task, sha256):
+    """``(bytes, journal entry)`` of one live file of the task; every refusal names ``file_sha256``."""
+    import task_files                               # imported here: most readers of this module open no file
+
+    def refuse(text):
+        raise RunEvidenceRefusal('the file of file_sha256 %s %s' % (sha256, text))
+    try:
+        entry = next((each for each in task_files.live(files, task) if each['sha256'] == sha256), None)
+        if entry is None:
+            refuse('is not attached to this task')
+        if entry.get('purged'):
+            refuse('was purged by an operator')
+        if entry['bytes'] > RESULT_MAX_BYTES:
+            refuse('is larger than %d MiB' % (RESULT_MAX_BYTES >> 20))
+        with task_files.open_blob(files, sha256) as handle:
+            data = handle.read(RESULT_MAX_BYTES + 1)
+    except RunEvidenceRefusal:
+        raise
+    except (OSError, ValueError):
+        refuse('is missing or damaged in the task\'s files')
+    if hashlib.sha256(data).hexdigest() != sha256:
+        refuse('is missing or damaged in the task\'s files')
+    return data, entry
+
+
+def verify(evidence, *, accepted_sha, contribution, files, task, ci_run_id=None):
+    """The claim against the attached file. Answers what the stamp keeps; raises without the operation's lead."""
+    claimed = evidence['tested_sha']
+    if claimed.lower() != str(accepted_sha or '').lower():
+        raise RunEvidenceRefusal('tested_sha %s is not the accepted commit %s' % (claimed, accepted_sha))
+    names = contribution.get(ACCEPTED_TESTS)
+    if ACCEPTED_TESTS not in contribution:
+        raise RunEvidenceRefusal('contribution %s names no accepted_tests' % contribution.get('comment_id'))
+    try:
+        check_accepted_tests(names)
+    except RunEvidenceRefusal as error:
+        raise RunEvidenceRefusal('contribution %s names no valid accepted_tests (%s)'
+                                 % (contribution.get('comment_id'), error)) from None
+    data, entry = attached_file(files, task, evidence['file_sha256'])
+    document = read_results(data, evidence['file_sha256'])
+    run_id, stated = evidence['run_id'], document['run_id']
+    if run_id.startswith('log:'):
+        if run_id != 'log:' + evidence['file_sha256']:
+            raise RunEvidenceRefusal('run_id %s does not match the result file log:%s' % (run_id, evidence['file_sha256']))
+        if stated is not None:
+            # Taken as a log it would escape the comparison with ci.run_id below.
+            raise RunEvidenceRefusal('run_id %s does not match the result file %s' % (run_id, stated))
+    else:
+        if run_id != stated:
+            raise RunEvidenceRefusal('run_id %s does not match the result file %s' % (run_id, stated or 'which names no run'))
+        if ci_run_id is not None and run_id != 'ci:%s' % ci_run_id:
+            raise RunEvidenceRefusal('run_id %s does not match ci.run_id %s' % (run_id, ci_run_id))
+    if document['tested_sha'].lower() != claimed.lower():
+        raise RunEvidenceRefusal('tested_sha %s is not the tested_sha of the result file, %s' % (claimed, document['tested_sha']))
+    if document['tree_clean'] is not True:
+        raise RunEvidenceRefusal('the result file says tree_clean is false; run the tests on a clean checkout of %s' % claimed)
+    bad = [row for row in named_outcomes(document, names) if row[1] != 'passed']
+    if bad:
+        raise RunEvidenceRefusal('%d of %d accepted_tests did not pass in the result file: %s' % (len(bad), len(names), '; '.join(
+            '%s (%s%s)' % (name, outcome, ': ' + _shown(reason, REASON_SHOWN) if reason.strip() else '')
+            for name, outcome, reason in bad)))
+    return {'tests': {'named': len(names), 'passed': len(names)},
+            'file': {'attached_by': entry['by'], 'attached_at': entry['at']}, 'attested': 'client'}
+
+
+def override_problem(actor, author, assignees, operators, owners):
+    """Why ``actor`` may not use the override, or None. The kit's one listed-operator rule, and never the party
+    of the work's author or assignee. What cannot be read refuses: nothing here falls back to names or to the
+    environment."""
+    from review_workflow import listed_operator_actor, load_party_owners, named_rule_actor, same_party
+    if operators is None:
+        return 'the operator list is unreadable'
+    owners, problem = load_party_owners(owners)
+    if problem:
+        return 'the session registry is unreadable'
+    if not listed_operator_actor(actor, operators, owners):
+        return 'only a listed operator may use run_evidence_override, and %s is not one' % named_rule_actor(actor)
+    for role, name in [('author', author)] + [('assignee', each) for each in assignees]:
+        if isinstance(name, str) and name and same_party(actor, name, owners):
+            return ('nobody overrides for their own work, and %s is the party of the %s'
+                    % (named_rule_actor(actor), 'contribution\'s author' if role == 'author' else 'task\'s assignee'))
+    return None
+
+
+def check(operation, payload, contribution, gate, *, accepted_sha, actor, assignee, files, task, operators, owners,
+          no_store=NO_STORE):
+    """Judge the evidence of one ``approve`` or ``tested=passed`` before its only native write.
+
+    Evidence or an override that was SENT is checked in full whatever the gate says, so no wrong claim is
+    stored. With the gate ``required`` a missing one is refused, but for the approval of a contribution that
+    names no ``accepted_tests`` at all (ruling Q-16): that reads NO-LOG and not accepted. Answers what
+    :func:`verify` found, or None when there is no evidence to describe.
+    """
+    lead = operation + ' refused: '
+    check_sent_fields(payload, operation)
+    if OVERRIDE in payload:
+        problem = override_problem(actor, contribution.get('author'), (assignee,), operators, owners)
+        if problem:
+            raise RunEvidenceRefusal(lead + problem)
+        return None
+    if RUN_EVIDENCE not in payload:
+        if gate.get('mode') == 'required' and (operation != 'approve' or ACCEPTED_TESTS in contribution):
+            check_run_evidence(None, operation)
+        return None
+    if files is None:
+        raise RunEvidenceRefusal(lead + no_store)
+    ci = payload.get('ci')
+    try:
+        return verify(payload[RUN_EVIDENCE], accepted_sha=accepted_sha, contribution=contribution, files=files, task=task,
+                      ci_run_id=ci.get('run_id') if isinstance(ci, dict) else None)
+    except RunEvidenceRefusal as error:
+        raise RunEvidenceRefusal(lead + str(error)) from None
+
+
+SCOPE_TOO_LARGE = {'state': 'UNKNOWN', 'reason': 'record too large to hold the scope'}
+#: Until the files an approval covers are computed from git (slice S6).
+SCOPE_NOT_COMPUTED = {'state': 'UNKNOWN', 'reason': 'this kit does not compute the scoped files yet'}
+
+
+def stamped(payload, *, accepted_sha, gate, found, scope, limit):
+    """The approve with the server's ``acceptance_stamp``, within ``limit`` canonical bytes.
+
+    Called last, so that what is measured is the record that will be written. The scope gives way first:
+    its paths, then all of it. If even that does not fit, an approve with evidence or an override is
+    refused, and one without is written with no stamp, as before this field existed.
+    """
+    stamp = dict({'schema_version': 1, 'accepted_sha': accepted_sha,
+                  'gate': {'mode': gate['mode'], 'source': gate.get('source', 'file')}}, **(found or {}))
+    for each in (scope, {key: value for key, value in scope.items() if key != 'paths'}, SCOPE_TOO_LARGE):
+        record = dict(payload, **{STAMP: dict(stamp, scope=each)})
+        size = len(canonical_bytes(record))
+        if size <= limit:
+            return record
+    if RUN_EVIDENCE in payload or OVERRIDE in payload:
+        raise RunEvidenceRefusal('approve refused: the record is %d bytes with its acceptance stamp; the limit is %d'
+                                 % (size, limit))
+    return payload
 
 
 def refuse_unchecked(payload):

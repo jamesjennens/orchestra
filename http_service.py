@@ -4588,6 +4588,19 @@ def refuse_unchecked_evidence(payload):
         raise invalid(str(error)) from None
 
 
+def check_review_evidence(payload):
+    """The run-evidence fields (kittrial-2lqz) of a review the web service carries: their shape, and no override.
+
+    Presence decides, not truth: a null is absent for the fields the released clients send as null
+    (kittrial-5bb.110), and no released client sends these.
+    """
+    try:
+        run_evidence.refuse_override_here(payload)
+        run_evidence.check_review_fields(payload)
+    except run_evidence.RunEvidenceRefusal as error:
+        raise invalid(str(error)) from None
+
+
 def refuse_unknown_fields(payload, allowed, where, takes=None):
     """Refuse a body field the route does not take, in the task-change shape (kittrial-5bb.183).
 
@@ -5346,6 +5359,9 @@ class EndpointBackend:
     #: is bounded well below 800 chars, and only typed `refused == 'ci-gate'` or exact fixed kit
     #: refusal sentences receive this limit so unrelated review diagnostics keep DETAIL_LIMIT.
     CI_GATE_REFUSAL_LIMIT = 800
+    #: A run-evidence refusal lists every named test that did not pass, with its reason (kittrial-2lqz): fifty
+    #: ids of 200 characters with 160 characters of reason each.
+    RUN_EVIDENCE_REFUSAL_LIMIT = 24000
     _CI_GATE_REFUSAL_RE = re.compile(
         r'^ValueError: (?:'
         r'approve refused: project CI gate configuration '
@@ -5378,6 +5394,8 @@ class EndpointBackend:
             return cls.BASE_REFUSAL_LIMIT            # the longest form of the sentence is well below it
         if action == 'review' and (refused == 'ci-gate' or cls.ci_gate_refusal(said)):
             return cls.CI_GATE_REFUSAL_LIMIT
+        if refused == 'run-evidence':
+            return cls.RUN_EVIDENCE_REFUSAL_LIMIT
         if refused == 'coordinator-rule':
             return cls.RULE_REFUSAL_LIMIT
         return cls.DETAIL_LIMITS.get(action, cls.DETAIL_LIMIT)
@@ -5819,11 +5837,12 @@ class EndpointBackend:
     #: of additive field (kittrial-5bb.94 items 3 and 5).
     REVIEW_OPTIONAL_FIELDS = {
         # carried_for / reviewer_lane: kittrial-5bb.668 (carried contributions; the canonical backend judges them).
-        'contribute': ('follows', 'declared_tool', 'declared_model', 'carried_for'),
+        # accepted_tests / run_evidence: kittrial-2lqz. acceptance_stamp is NOT here: only the canonical writer sets it.
+        'contribute': ('follows', 'declared_tool', 'declared_model', 'carried_for', 'accepted_tests'),
         'request-changes': ('summary', 'ci', 'checks', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at', 'reviewer_lane',
                             'claims_held', 'claims_refuted', 'refuted_items',
                             'subject_model', 'assessor_model'),
-        'approve': ('ci', 'checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at', 'reviewer_lane',
+        'approve': ('ci', 'run_evidence', 'checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at', 'reviewer_lane',
                     'claims_held', 'claims_refuted', 'refuted_items',
                     'subject_model', 'assessor_model'),
         'recommend': ('checks', 'declared_tool', 'declared_model',
@@ -6044,6 +6063,9 @@ class EndpointBackend:
             if operation not in self.REVIEW_FIELDS:
                 raise invalid('Unsupported review operation; expected one of: %s'
                               % ', '.join(sorted(self.REVIEW_FIELDS)))
+            # Fields this builder does not know are dropped below; these must not be (kittrial-2lqz). The HTTP route
+            # has checked them already, a caller in this process has not.
+            check_review_evidence(payload)
             common = tuple(field for field in self.REVIEW_COMMON
                            if not (field == 'previous' and operation in self.REVIEW_NO_PREVIOUS))
             if operation == 'recommend' and payload.get('items') is None:
@@ -20495,7 +20517,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         capability = CAP_APPROVE if payload.get('operation') == 'approve' else CAP_REVIEWS
         self._project(ctx, capability)
         self._refuse_caller_approval_basis(payload)
-        refuse_unchecked_evidence(payload)
+        check_review_evidence(payload)
         recommending = payload.get('operation') == 'recommend'
         # With the installation's setting on, an approval is judged by whose work it is, which
         # needs the same read a recommendation makes (kittrial-5bb.199). Off: no read, no rule.

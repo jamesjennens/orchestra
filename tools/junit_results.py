@@ -8,6 +8,8 @@ kit's folder, with the project's checkout anywhere:
     python3 -c 'from tools.junit_results import main; raise SystemExit(main())' --report report.xml \\
         --tested-sha SHA --checkout /path/to/checkout --output test-results.json [--run-id ci:NUMBER]
 
+``python3 tools/junit_results.py`` with the same arguments does the same.
+
 The rules:
 
 * R1: ``tree_clean`` is true only when git shows no change to a tracked file and HEAD is
@@ -24,6 +26,14 @@ EMPTY classname; it is recorded under ``modules``, so the reason (a missing pack
 
 Imports nothing that Windows has not. The kit's readers are in ``run_evidence.py``, not here.
 """
+import sys
+if sys.version_info < (3, 10):
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
+    sys.stderr.write('junit_results.py needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
+                     'Nothing was carried out. Run it with Python 3.10 or newer.\n'
+                     % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+    sys.exit(2)
 import argparse
 import json
 import os
@@ -255,3 +265,7 @@ def main(argv=None, say=print):
         return 1
     say('%s: %d tests, %d modules, tree_clean %s' % (given.output, len(outcomes.tests), len(outcomes.modules), str(clean).lower()))
     return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

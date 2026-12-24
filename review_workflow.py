@@ -85,6 +85,7 @@ from pathlib import Path
 import recovery
 import external_lanes
 import run_evidence
+from run_evidence import _NOT_PASSED
 from coordination import is_merge_slot, merge_slot_sentence
 from field_limits import check_text, describe
 from requirements import canonical_bytes, content_hash
@@ -599,8 +600,13 @@ def _read_stored_ci(raw):
     return summary, False
 
 
-def check_ci_gate(operation, payload, contribution, ci_gate):
+def check_ci_gate(operation, payload, contribution, ci_gate=_NOT_PASSED):
     """Enforce kittrial-5bb.680 CI rules on ``approve`` and ``request-changes`` (write-time).
+
+    A ``contribute`` is judged too (kittrial-2lqz): under a required gate it must name its
+    ``accepted_tests``, and a gate that could not be read refuses it. Only a caller that leaves the
+    argument out keeps the behaviour from before that rule. The run evidence of an ``approve`` is NOT
+    checked here but beside this call (``run_evidence.check``), where the task's files are at hand.
 
     Shared by ``review_workflow.execute`` and ``http_service.InProcessBackend._review_add``.
     Fails closed when ``operation == 'approve'`` and ``ci_gate`` is missing, None, or damaged.
@@ -608,6 +614,14 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
     bounded message (<= 800 chars including ``ValueError: ``) that keeps the remedy and names
     the gate repository before any bounded caller echo (r3, r5/r6/r9).
     """
+    if operation == 'contribute' and ci_gate is not _NOT_PASSED:
+        mode = ci_gate.get('mode') if isinstance(ci_gate, dict) else None
+        if mode not in ('off', 'required'):
+            raise CiGateRefusal('contribute refused: project CI gate configuration is unreadable or invalid; '
+                                'an operator must repair it before contributions can proceed.')
+        if mode == 'required':
+            run_evidence.require_accepted_tests(payload)
+        return
     if operation not in ('approve', 'request-changes'):
         return
     ci = payload.get(CI_FIELD)
@@ -741,7 +755,7 @@ def check_write_fields(payload, by_service=False):
     if APPROVAL_BASIS in payload and not by_service:
         # The basis is the server's statement about an approval; nobody else writes it (kittrial-5bb.515).
         raise ValueError('approval_basis is set by the web service and cannot be written here')
-    run_evidence.refuse_unchecked(payload)
+    run_evidence.check_review_fields(payload)
     if op in ('approve', 'request-changes') and CI_FIELD in payload:
         if payload[CI_FIELD] is None:
             raise ValueError('%s ci must be an object or absent, not null' % op)
@@ -768,9 +782,13 @@ def new_write_field(payload):
         delivery = payload.get('delivery')
         if isinstance(delivery, dict) and delivery.get('kind') == 'bundle' and 'attachment' in delivery:
             return 'contribute delivery attachment'
+        if run_evidence.ACCEPTED_TESTS in payload:
+            return 'contribute ' + run_evidence.ACCEPTED_TESTS
     named = [field for field in MOVE_FIELDS if field in payload] if op in ('approve', 'request-changes') else []
     if op in ('approve', 'request-changes') and CI_FIELD in payload:
         named.append(CI_FIELD)
+    if op == 'approve':
+        named += [field for field in (run_evidence.RUN_EVIDENCE, run_evidence.OVERRIDE) if field in payload]
     if op == 'request-changes':
         if 'summary' in payload:
             named.append('summary')
@@ -797,6 +815,8 @@ def new_write_refusal(payload):
     field = new_write_field(payload)
     if field == 'contribute delivery attachment':
         boundary = 'kittrial-5bb.610 (bundle task-file attachments)'
+    elif any(name in payload for name in (run_evidence.ACCEPTED_TESTS, run_evidence.RUN_EVIDENCE, run_evidence.OVERRIDE)):
+        boundary = 'kittrial-2lqz (run evidence)'
     elif operation in ('approve', 'request-changes') and CI_FIELD in payload:
         boundary = 'kittrial-5bb.680 (CI-attested verdicts)'
     elif operation in ('attest', 'hold', 'release-hold'):
@@ -3602,7 +3622,7 @@ def _retry_matches(stored, incoming):
     every other operation, and every other field of ``attest``, still refuses a
     different payload.
     """
-    ignored = {ASSIGNEE_SNAPSHOT}
+    ignored = {ASSIGNEE_SNAPSHOT, run_evidence.STAMP}          # both are the server's
     if isinstance(incoming, dict) and incoming.get('operation') == 'attest':
         ignored.add('previous')
     def scrubbed(p):
@@ -3787,7 +3807,7 @@ def carried_rules(payload, actor, issue, state, operators, owners, external_buil
 
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=None,
+            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=_NOT_PASSED,
             external_builder=False, lanes=None, known_names=None):
     """Validate, CAS and append once; return receipt and projected review state.
 
@@ -4011,8 +4031,19 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     # kittrial-5bb.680 (r2 m6): enforce CI gate on approve and ci-bearing request-changes before the
     # sole native write. Omitted/None ci_gate fails closed on approve; only the project-aware loader
     # converts a positively observed absent .ci-gate.json into {'mode': 'off'}.
-    if payload['operation'] in ('approve', 'request-changes'):
+    if payload['operation'] in ('contribute', 'approve', 'request-changes'):
         check_ci_gate(payload['operation'], payload, state.get('contribution') or {}, ci_gate)
+    if payload['operation'] == 'approve':
+        # kittrial-2lqz: the named run, against the task's own files (``journal`` is the project directory).
+        contribution = state['contribution']
+        found = run_evidence.check('approve', payload, contribution, ci_gate, accepted_sha=contribution['commit'],
+                                   actor=actor, assignee=issue.get('assignee'), files=journal, task=task,
+                                   operators=operators, owners=owners)
+        if review_writes:
+            # Last of all, so that the size rule measures the record as it will be written.
+            payload = run_evidence.stamped(payload, accepted_sha=contribution['commit'], gate=ci_gate, found=found,
+                                           scope=run_evidence.SCOPE_NOT_COMPUTED, limit=PAYLOAD_MAX_BYTES)
+        validate(payload, task)
     if payload['operation'] == 'contribute' and state.get('contribution') is not None:
         if payload['commit'].lower() == state['contribution']['commit'].lower():
             blocking_review, review_answered = active_changes_requested_review(ordered, state, voids, positions)

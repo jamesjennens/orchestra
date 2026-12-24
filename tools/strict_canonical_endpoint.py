@@ -1000,6 +1000,13 @@ def main():
             answer['review_status'] = 409
             answer['review_id'] = error.review_id
             answer['review_answered'] = bool(getattr(error, 'answered', False))
+        try:
+            from run_evidence import RunEvidenceRefusal
+        except ImportError:                    # a revision that predates run evidence (kittrial-2lqz)
+            RunEvidenceRefusal = ()
+        if isinstance(error, RunEvidenceRefusal):
+            answer['stderr'] = 'ValueError: %s\n' % error
+            answer['refused'] = 'run-evidence'
         import actor_names                    # a local import elsewhere in main() shadows the module name
         if isinstance(error, actor_names.TrackerUnreadable):
             # As endpoint.main does: an export that could not be read is a host fault the
