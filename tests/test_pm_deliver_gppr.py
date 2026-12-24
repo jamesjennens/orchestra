@@ -1,0 +1,184 @@
+"""Copying a lane's delivery: tools/stage/pm_deliver.py pull (kittrial-gppr slice 4, H4).
+
+The checks are one ssh call and the tar stream is the next, in that order, and nothing but tar writes to the
+stream. `ssh` and `sudo` are the stand-ins of test_stage_gppr.py; a rule for ssh2 puts stray bytes into the
+stream or changes the lane's folder between the two calls.
+"""
+import shlex
+import shutil
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_stage_gppr as shared  # noqa: E402
+
+LANE = shared.LANE
+HOST = 'host1'
+SSH = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', HOST]
+
+
+class PullCase(shared.StageCase):
+    def setUp(self):
+        shared.need(self, 'pm_deliver.py', 'pull')
+        super().setUp()
+        self.out = self.home / 'work' / 'job' / 'out'
+        (self.out / 'logs').mkdir(parents=True)
+        (self.out / 'empty').mkdir()
+        (self.out / 'REPORT.md').write_text('# Report\n', encoding='utf-8')
+        (self.out / 'logs' / 'run 1.log').write_text('line\n' * 5000, encoding='utf-8')
+        shared.write_sums(self.out / 'logs')
+        shared.write_sums(self.out)
+        (self.out / 'DONE-job').write_text('done\n', encoding='utf-8')
+        self.shelf = self.tmp / 'deliveries'
+        self.shelf.mkdir()
+        self.target = self.shelf / 'job'
+
+    def pull_args(self, *extra, **options):
+        given = dict({'host': HOST, 'user': LANE, 'out': self.out, 'marker': 'DONE-job', 'to': self.target}, **options)
+        return ['pull'] + ['--%s=%s' % each for each in given.items()] + list(extra)
+
+    def pull(self, *extra, **options):
+        return self.program('pm_deliver.py', *self.pull_args(*extra, **options))
+
+    def assertNoDelivery(self, ran, *words):
+        self.assertRefused(ran, *words)
+        self.assertFalse(self.target.exists())
+        self.assertEqual([p.name for p in self.shelf.iterdir() if '.stream-' in p.name], [])
+
+
+@shared.posix_only
+class PullTests(PullCase):
+    def test_a_delivery_arrives_whole_with_new_sums_over_every_file(self):
+        before = shared.snapshot(self.out)
+        ran = self.assertRan(self.pull())
+        files = ['DONE-job', 'REPORT.md', 'SHA256SUMS.lane', 'logs/SHA256SUMS', 'logs/run 1.log']
+        self.assertEqual(shared.tree(self.target), sorted(files + ['SHA256SUMS']))
+        self.assertEqual(shared.listed(self.target / 'SHA256SUMS'), files)
+        self.assertTrue((self.target / 'empty').is_dir())
+        for theirs, ours in (('SHA256SUMS', 'SHA256SUMS.lane'), ('logs/run 1.log', 'logs/run 1.log')):
+            self.assertEqual((self.out / theirs).read_bytes(), (self.target / ours).read_bytes())
+        self.assertEqual(ran.stdout, 'delivered %s sums=%s files=5\n'
+                         % (self.target, shared.digest(self.target / 'SHA256SUMS')[:8]))
+        for path in [self.target] + list(self.target.rglob('*')):
+            self.assertEqual(path.stat().st_mode & 0o222, 0, path)
+        self.assertEqual([p.name for p in self.shelf.iterdir()], ['job'])
+        self.assertEqual(shared.snapshot(self.out), before)
+
+    def test_the_checks_are_one_ssh_call_and_the_tar_is_the_next(self):
+        """K9 and K10: the second command is this fixed string, and nothing is joined to it."""
+        self.assertRan(self.pull())
+        self.assertEqual(len(self.calls('ssh')), 2)
+        checks, copy = self.calls('ssh')
+        self.assertEqual(copy, SSH + ['sudo -n -u %s tar -C %s -cf - .' % (LANE, self.out)])
+        self.assertEqual(checks[:-1], SSH)
+        self.assertTrue(checks[-1].startswith('sudo -n -u %s sh -c ' % LANE), checks[-1])
+        self.assertNotIn('tar -', checks[-1])
+        self.assertEqual([call[3] for call in self.calls('sudo')], ['sh', 'tar'])
+
+    def test_stray_bytes_in_the_stream_are_refused_wherever_they_are(self):
+        """A tar reader passes over stray bytes between members and after the archive without a word."""
+        for where in ('front', 'middle', 'end'):
+            for stray in ('sums ok\n', 'x' * 512, 'x' * 10240):
+                with self.subTest(where=where, length=len(stray)):
+                    self.forget_calls()
+                    self.rules({'ssh2': {where: stray}})
+                    self.assertNoDelivery(self.pull(), 'stream')
+
+    def test_a_stream_that_is_cut_short_or_fails_is_refused(self):
+        self.rules({'ssh2': {'code': 255}})
+        self.assertNoDelivery(self.pull(), 'exit 255')
+        self.forget_calls()
+        self.rules({'ssh2': {'exit': 0}})
+        self.assertNoDelivery(self.pull(), 'stream')
+        # Cut at a member: every member that is there is whole, and only the end of the archive is missing.
+        cut = self.tmp / 'cut'
+        cut.mkdir()
+        self.script(cut / 'tar', '%s "$@" | head -c 1024' % shlex.quote(shutil.which('tar')))
+        self.env['PATH'] = self.env['PATH'].replace(str(self.bin), str(self.bin) + ':' + str(cut), 1)
+        self.forget_calls()
+        self.rules({})
+        self.assertNoDelivery(self.pull(), 'stream')
+
+    def test_a_folder_that_changed_after_the_checks_is_refused(self):
+        """K11: what counts is what arrived."""
+        report = shlex.quote(str(self.out / 'REPORT.md'))
+        sums = shlex.quote(str(self.out / 'SHA256SUMS'))
+        for name, change, undo in (
+                ('a file changed', 'echo more >> ' + report, 'printf "# Report\\n" > ' + report),
+                ('a file went', 'mv %s %s.x' % (report, report), 'mv %s.x %s' % (report, report)),
+                ('a file came', 'echo x > %s.new' % report, 'rm %s.new' % report),
+                ('the sums changed', 'cp {0} {0}.x; tail -1 {0}.x > {0}; rm {0}.x; rm {1}'.format(sums, report),
+                 'true')):
+            with self.subTest(name):
+                self.forget_calls()
+                self.rules({'ssh2': {'before': change}})
+                self.assertNoDelivery(self.pull())
+                self.assertEqual(len(self.calls('ssh')), 2)
+                self.rules({})
+                self.run_program(['sh', '-c', undo])
+
+    def test_when_the_checks_fail_there_is_no_copy(self):
+        def spoil(path, text='changed\n'):
+            return lambda: (self.out / path).write_text(text, encoding='utf-8')
+
+        cases = [
+            ('ssh fails', {'ssh1': {'exit': 255}}, None),
+            ('sudo fails', {'sudo1': {'exit': 1}}, None),
+            ('a login script prints first', {'ssh1': {'front': 'welcome\n'}}, None),
+            ('something prints last', {'ssh1': {'end': 'bye\n'}}, None),
+            ('a symbolic link', {}, lambda: (self.out / 'link').symlink_to('REPORT.md')),
+            ('a bad sum', {}, spoil('REPORT.md')),
+            ('a malformed sums file', {}, spoil('SHA256SUMS', 'nothing\n')),
+            ('no sums file', {}, lambda: (self.out / 'SHA256SUMS').unlink()),
+            ('no marker', {}, lambda: (self.out / 'DONE-job').unlink()),
+            ('no folder', {}, lambda: shutil.rmtree(self.out)),
+        ]
+        for name, rules, change in cases:
+            with self.subTest(name):
+                self.forget_calls()
+                self.rules(rules)
+                if change:
+                    change()
+                self.assertNoDelivery(self.pull())
+                self.assertEqual(len(self.calls('ssh')), 1)
+                self.assertEqual(list(self.shelf.iterdir()), [])
+
+    def test_a_target_that_is_there_is_refused_before_any_call(self):
+        self.target.mkdir()
+        self.assertRefused(self.pull(), 'already there')
+        self.assertRefused(self.pull(to=self.tmp / 'none' / 'job'), 'none')
+        self.assertEqual(list(self.target.iterdir()), [])
+        self.assertEqual(self.calls('ssh'), [])
+
+    def test_files_the_lanes_sums_do_not_list_are_refused_unless_they_are_allowed(self):
+        (self.out / 'logs' / 'late.log').write_text('late\n', encoding='utf-8')
+        ran = self.pull()
+        self.assertNoDelivery(ran, 'logs/late.log', '--allow-unlisted')
+        left, = self.shelf.iterdir()                # the partial folder stays, and is named
+        self.assertIn(str(left), ran.stderr)
+        self.assertRan(self.pull('--allow-unlisted=logs/late.log'))
+        self.assertIn('logs/late.log', shared.listed(self.target / 'SHA256SUMS'))
+
+    def test_bad_arguments_never_reach_ssh(self):
+        for options in ({'host': '-oProxyCommand=x'}, {'host': ''}, {'user': '-x'}, {'out': 'work/job/out'},
+                        {'out': '/a/../b'}, {'marker': '../DONE'}, {'marker': ''}, {'to': ''}):
+            with self.subTest(options):
+                self.assertNoDelivery(self.pull(**options))
+        self.assertEqual(self.calls('ssh'), [])
+
+    def test_the_out_folder_is_an_argument_and_never_shell_text(self):
+        strange = self.out.parent / "o'ut $(touch hit); x"
+        self.out.rename(strange)
+        self.assertRan(self.pull(out=strange))
+        self.assertEqual(list(self.tmp.rglob('hit')), [])
+
+    def test_the_shell_name_runs_the_same_program(self):
+        shared.need(self, 'pm-deliver.sh')
+        self.assertRan(self.run_program(['sh', shared.STAGE / 'pm-deliver.sh'] + self.pull_args()))
+        self.assertTrue(self.target.is_dir())
+        self.assertRefused(self.run_program(['sh', shared.STAGE / 'pm-deliver.sh'] + self.pull_args()))
+
+
+if __name__ == '__main__':
+    unittest.main()
