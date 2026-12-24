@@ -6,12 +6,14 @@ through the wrapper of ``lane_private_tmux_libn``. The commands with the real pa
 """
 import ast
 import contextlib
+import errno
 import inspect
 import io
 import os
 import py_compile
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -220,6 +222,81 @@ class MakeTests(Launch):
                 self.refused(self.make(rows), 'no launcher was made', 'No space left')
             self.assertEqual(['orc-lane1.sh'], os.listdir(self.launch))
         self.assertEqual(self.text('lane1', 'orc-lane1'), Path(self.path()).read_text(encoding='utf-8'))
+
+    def test_two_rows_that_name_one_launcher_get_none(self):
+        """A-LIBN-S5-03. The second line of a launcher names the session and not the user, so one would replace the other."""
+        rows = self.row('lane1', 'orc-same', made=False) + self.row('lane2', 'orc-same', made=False)
+        for user in ('lane1', 'lane2'):
+            with self.subTest(user=user):
+                self.refused(self.make(rows, user, 'orc-same'), user + ' orc-same', 'no launcher was made', 'duplicate-launcher')
+                self.refused(self.start(rows, user, 'orc-same'), 'not started', 'duplicate-launcher')
+        self.assertEqual([], os.listdir(self.launch))
+        found = self.check(rows)
+        self.assertEqual([(1, 'duplicate-launcher'), (2, 'duplicate-launcher')], [one.row_problem for one in found if one.row_problem])
+        self.assertEqual(['box lane-register.txt line %d: duplicate-launcher (lane%d orc-same, launcher)' % (line, line) for line in (1, 2)],
+                         self.said('CANNOT-CHECK'))
+        self.assertEqual([('NO-LAUNCHER', 'lane1', 'orc-same'), ('NO-LAUNCHER', 'lane2', 'orc-same')], self.told(found, 'NO-LAUNCHER'))
+        self.assertEqual([{'state': 'none'}] * 2, [one.evidence for one in found if one.word == 'NO-LAUNCHER'])     # a bad field is absent
+        self.assertEqual(2, len(self.told(found, 'MISSING')))                                  # both lanes are still judged
+
+    def test_every_row_that_names_the_launcher_is_at_fault_and_no_other_row(self):
+        shared = self.path('orc-a')
+        rows = [self.row('lane1', 'orc-a', made=False), self.row('lane1', 'orc-b', made=False),
+                self.one_change(self.row('lane1', 'orc-c', made=False), 'launcher', shared),
+                self.one_change(self.row('lane2', 'orc-d', made=False), 'launcher', shared)]
+        self.assertEqual([(line, 'duplicate-launcher', 'launcher') for line in (1, 3, 4)],
+                         [(one.line, one.word, one.field) for one in self.load(''.join(rows)).problems])
+        self.assertEqual(0, self.make(''.join(rows), 'lane1', 'orc-b'), self.err)
+        elsewhere = self.one_change(rows[3], 'host', 'other')  # the same path on another host is another file
+        self.assertEqual(['other-host'], [one.word for one in self.load(rows[0] + elsewhere).problems])
+        self.assertEqual(0, self.make(rows[0] + elsewhere, 'lane1', 'orc-a'), self.err)
+
+    def test_the_launcher_folder_is_synced_after_the_rename(self):
+        """A-LIBN-S5-03. Without it a crash of the host can bring the old launcher back."""
+        rows, real, synced = self.row('lane1', 'orc-lane1', made=False), os.fsync, []
+
+        def fsync(fd):
+            info = os.fstat(fd)
+            synced.append((stat.S_ISDIR(info.st_mode), info.st_ino, os.listdir(self.launch)))
+            real(fd)
+
+        with mock.patch.object(lane_launcher.os, 'fsync', fsync):
+            self.assertEqual(0, self.make(rows), self.err)
+        self.assertEqual([(True, os.stat(self.launch).st_ino, ['orc-lane1.sh'])], [one for one in synced if one[0]])
+        self.assertFalse(synced[0][0])                         # the file itself first
+
+    def test_a_folder_that_cannot_be_synced_is_not_called_no_launcher(self):
+        rows, real = self.row('lane1', 'orc-lane1', made=False), os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, 'Input/output error')
+            real(fd)
+
+        with mock.patch.object(lane_launcher.os, 'fsync', fsync):
+            self.assertEqual((1, ''), (self.make(rows), self.out), self.err)
+        self.assertEqual(1, len(self.err.splitlines()))
+        self.assertIn('orc-lane1.sh was written', self.err)
+        self.assertNotIn('no launcher was made', self.err)
+        self.assertEqual(['orc-lane1.sh'], os.listdir(self.launch))
+        self.assertEqual(self.text('lane1', 'orc-lane1'), Path(self.path()).read_text(encoding='utf-8'))
+
+    def test_a_path_in_an_error_cannot_reach_the_terminal_raw(self):
+        """A-LIBN-S5-02. The home of the owner comes from the account database and may hold anything."""
+        def said(code, *parts):
+            self.refused(code, *parts)
+            self.assertRegex(self.err, r'\A[ -~]+\n\Z')
+
+        self.accounts.entries['owner'] = (OWNER, self.folder('home/own\x1b[2J\ner'))
+        for command in (self.make, self.start):
+            with self.subTest(command=command.__name__):
+                said(command(None), 'own?[2J?er/lane-register.txt', 'no-such-file')           # lane_io.Refused
+                self.file('home/own\x1b[2J\ner/lane-register.txt', 'lane1 orc-lane1\n', 0o664)
+                said(command(None), 'own?[2J?er/lane-register.txt', 'unsafe-file')            # lane_register.Unreadable
+                os.unlink(self.base + '/home/own\x1b[2J\ner/lane-register.txt')
+        self.accounts.entries['owner'] = (OWNER, self.home)
+        with mock.patch.object(lane_launcher.os, 'rename', side_effect=OSError(28, 'No space\x1b[2J\nleft')):
+            said(self.make(self.row('lane1', 'orc-lane1', made=False)), 'No space?[2J?left')
 
     def test_only_the_owner_makes_a_launcher(self):
         rows = self.row('lane1', 'orc-lane1', made=False)
