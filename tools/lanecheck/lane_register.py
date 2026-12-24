@@ -30,6 +30,8 @@ FIELD = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)=(.*)', re.DOTALL)
 LAUNCHER = re.compile(r'[A-Za-z0-9_-]{1,64}\.sh')
 AGENT = re.compile(r'[A-Za-z0-9_.+-]{1,64}')
 KEYS = ('host', 'launcher', 'boot', 'bypass', 'agent', 'run', 'role', 'gap')
+#: What a row must say before a launcher is made from it, or its lane is started.
+NEEDED = ('host', 'boot', 'bypass', 'agent', 'launcher', 'run', 'role')
 #: What names ONE task or brief in a prompt or a run script. A placeholder (``TASK-<item>.md``), a wildcard and
 #: ordinary words ("take one task at a time") do not match.
 BRIEFS = tuple(re.compile(pattern, re.ASCII) for pattern in (
@@ -105,11 +107,19 @@ class Register:
 
     def launchable(self, row):
         """May a launcher be made and started from this row? Only from a whole row that is there once, has no
-        problem and names plain files. A row of another host for the same lane is no second row."""
-        if row.unfit or None in (row.host, row.boot, row.bypass, row.agent, row.launcher, row.run, row.role):
-            return False
-        return not any((problem.user, problem.session) == (row.user, row.session) and problem.word not in NEVER_ACTED_ON
-                       for problem in self.problems)
+        problem and names files that are fit. A row of another host for the same lane is no second row."""
+        return not self.row_faults(row) and not self.file_faults(row)
+
+    def row_faults(self, row):
+        """What is wrong with the row itself, as texts: its problems, a second row, and what it does not say."""
+        faults = ['line %d: %s' % (problem.line, ' '.join(word for word in (problem.reason or problem.word, problem.field) if word))
+                  for problem in self.problems
+                  if (problem.user, problem.session) == (row.user, row.session) and problem.word not in NEVER_ACTED_ON]
+        return faults + ['no %s=' % key for key in NEEDED if getattr(row, key) is None]
+
+    def file_faults(self, row):
+        """Which of its two files is not fit, as texts."""
+        return ['%s is %s' % fault for fault in sorted(row.unfit.items())]
 
 
 class SystemAccounts:
