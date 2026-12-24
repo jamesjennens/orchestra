@@ -15584,6 +15584,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         queue = wake_delivery.Queue(state, self.service._expiry_now())
                         if isinstance(wake_view, dict):
                             candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
+                            candidates = self._inbox_wake_candidates(queue, pid, bindings, candidates)
                             try:
                                 queue.observe(pid, set(bindings), candidates, allowed=live,
                                               complete=wake_view.get('complete') is True,
@@ -22238,6 +22239,36 @@ class ApiHandler(BaseHTTPRequestHandler):
                                'reason': 'note', 'due_at': note.get('due_at')} for actor in recipients)
         return candidates, live
 
+    @staticmethod
+    def _inbox_wake_candidates(queue, project, bindings, candidates):
+        """Hide ordinary moves from inbox recipients, on the feed and on the attention read alike.
+
+        An inbox carries only owed thresholds. An ordinary request nobody has attempted is deleted, so the same
+        move is offered again on the first complete pass after its recipient leaves the inbox (kittrial-p1oo).
+        """
+        inbox = {actor for actor, binding in bindings.items() if binding['kind'] == 'inbox'}
+        queue.forget_ordinary(project, inbox)
+        return [move for move in candidates if move['recipient'] not in inbox or move['reason'] == 'owed-threshold']
+
+    @staticmethod
+    def _gaps_worth_polling(queue, project, bindings, gaps, entries):
+        """The gaps that keep a carrier on the fast poll (kittrial-p1oo).
+
+        An assignment with no contribution has no start time and no source, so it cannot cross a threshold until
+        someone acts, and an inbox does not carry the assignment itself. Every other gap may still become an offer:
+        an unreadable time, a gap on another transport, or a task whose crossed request is still undelivered.
+        """
+        import wake_delivery
+        undelivered = {(row['recipient'], row.get('task')) for row in queue.rows.values()
+                       if row['project'] == project and row.get('reason') == 'owed-threshold'
+                       and row['state'] in wake_delivery.ACTIVE_STATES}
+        unstarted = {(actor, entry.get('task')) for actor, rows in entries.items() for entry in rows
+                     if isinstance(entry, dict) and entry.get('owed_by') == 'named_move'
+                     and entry.get('source') is None and entry.get('since') is None}
+        return [gap for gap in gaps if bindings[gap['recipient']]['kind'] != 'inbox'
+                or (gap['recipient'], gap['task']) not in unstarted
+                or (gap['recipient'], gap['task']) in undelivered]
+
     def _save_wake_queue(self, state, queue):
         if not queue.changed:
             return
@@ -22425,6 +22456,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
             owed_complete = True
             owed_gaps = []
+            owed_entries = {}
             preserve_owed_for = {}
             for actor in live:
                 view = owed_views.get(actor, {})
@@ -22435,6 +22467,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         actor_gaps = gaps(view['items'])
                         owed_gaps.extend(dict(gap, recipient=actor) for gap in actor_gaps)
                         if actor_gaps:
+                            owed_entries[actor] = view['items']
                             # An unknown age cannot prove the episode disappeared;
                             # retain its queue and retirement records until a good read.
                             preserve_owed_for[actor] = {gap['task'] for gap in actor_gaps}
@@ -22473,8 +22506,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         queue.changed = True
                     bound = {(entry['project'], entry['recipient']) for entry in enrolled.values()}
                     queue.withdraw_unbound(bound)
-            candidates = [move for move in candidates if bindings[move['recipient']]['kind'] != 'inbox'
-                          or move['reason'] == 'owed-threshold']
+            candidates = self._inbox_wake_candidates(queue, project, bindings, candidates)
             delivered_keys = {wake_delivery.identity(project, marker['recipient'], crossing_source(key, marker),
                                                     marker['task'], 'owed-threshold')
                               for key, marker in state['wake_owed_crossings'].items()
@@ -22545,9 +22577,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             complete = snapshot.get('complete') is True and owed_complete and not queue.limited and len(offers) <= 50
             pending = any(key in queue.rows and queue.rows[key]['state'] in wake_delivery.ACTIVE_STATES
                           for key in queue.active)
-            idle = complete and not offers and not pending and not owed_gaps
+            idle = (complete and not offers and not pending
+                    and not self._gaps_worth_polling(queue, project, bindings, owed_gaps, owed_entries))
             idle_feeds.pop(idle_key, None)
-            if idle and bindings:
+            # The reused reply is an empty feed, so a feed that still reports a gap is never reused.
+            if idle and bindings and not owed_gaps:
                 if len(idle_feeds) >= wake_delivery.MAX_IDLE_FEEDS:
                     idle_feeds.pop(next(iter(idle_feeds)))
                 idle_feeds[idle_key] = (queue.now, cursor, bindings)
