@@ -640,7 +640,7 @@ class Principal:
 
     __slots__ = ('user_id', 'display_name', 'superuser', 'via', 'credential_id',
                  'credential_project', 'scopes', 'actor', 'csrf', 'session_hash',
-                 'agent_id', '_deferred_activity', '_private_activity')
+                 'agent_id', '_deferred_activity', '_private_activity', 'interviewer')
 
     def __init__(self, user_id, display_name, superuser, via, actor, *, credential_id=None,
                  credential_project=None, scopes=(), csrf=None, session_hash=None,
@@ -657,6 +657,9 @@ class Principal:
         self.session_hash = session_hash
         self.agent_id = agent_id
         self._deferred_activity = deferred_activity
+        #: kittrial-5bb.674: whether the credential's agent is a flagged interviewer, read live at each authentication
+        #: and refresh. The dispatcher's fence reads it (http_service.fenced_route_allowed).
+        self.interviewer = False
         #: kittrial-5bb.207 addendum 2 (MUST-1): the wait route's own use observation, (stamp, seq), private to this
         #: request until the wait is answered and sent; never in the service's shared activity indexes.
         self._private_activity = None
@@ -2665,6 +2668,16 @@ class Service:
         return policy.get('profile') == 'home' and \
             policy.get('revoke_agent_credentials_on_account_change') is False
 
+    def _always_revoked_on_account_change(self, credential):
+        """kittrial-5bb.674 r6 (674r5-r01): an interview credential, and any credential of a flagged interviewer
+        agent, ends with every account change, whatever the .631 policy says about agent credentials. Interview
+        credentials end with the owner's account (INTERVIEW_LINKS_DESIGN 2.6); the policy's keep choice is for
+        ordinary agents."""
+        if http_authority.INTERVIEW_SCOPE in (credential.get('scopes') or ()):
+            return True
+        agent_id = credential.get('agent_id')
+        return bool(agent_id) and http_authority._agent_is_interviewer(self.state, agent_id)
+
     def _account_change_revocation(self, requested=None):
         keep_permitted = self._account_change_keep_permitted()
         if requested is None:
@@ -2688,9 +2701,10 @@ class Service:
             if credential.get('user_id') != user_id or not agent_id or credential.get('revoked'):
                 continue
             agent = self.state['agents'].get(agent_id) or {}
+            ends = revoke or self._always_revoked_on_account_change(credential)
             items.append({'agent_id': agent_id, 'agent_name': agent.get('name') or agent_id,
                           'credential_id': credential_id,
-                          'disposition': 'revoke' if revoke else 'keep'})
+                          'disposition': 'revoke' if ends else 'keep'})
         items.sort(key=lambda item: item['credential_id'])
         return {'revoke_agent_credentials_on_account_change': revoke, 'agent_credentials': items}
 
@@ -2702,7 +2716,7 @@ class Service:
             agent_id = credential.get('agent_id')
             if agent_id:
                 agent_ids.add(agent_id)
-            if agent_id and not revoke:
+            if agent_id and not revoke and not self._always_revoked_on_account_change(credential):
                 kept.append(credential_id)
             else:
                 target.append(credential_id)
@@ -2943,7 +2957,8 @@ class Service:
         agents = self.state.get('agents') or {}
         for credential in self.state['credentials'].values():
             if credential['user_id'] == user_id and (
-                    revoke_agent_credentials or not credential.get('agent_id')):
+                    revoke_agent_credentials or not credential.get('agent_id')
+                    or self._always_revoked_on_account_change(credential)):
                 if not credential.get('revoked'):
                     credential['revoked'] = True
                     credential['revoked_at'] = revoked_iso
@@ -3728,6 +3743,7 @@ class Service:
                                  'credential', actor, credential_id=credential['id'],
                                  credential_project=credential['project_id'],
                                  scopes=credential['scopes'], agent_id=agent_id, deferred_activity=deferred)
+                made.interviewer = bool(agent_id) and self.state['agents'][agent_id].get('interviews') is True
                 if private_activity:
                     made._private_activity = (stamp, next(self._activity_seq))
                 return made
@@ -3785,6 +3801,7 @@ class Service:
             principal.credential_project = credential['project_id']
             principal.actor = credential.get('actor') or principal.actor
             principal.agent_id = agent_id
+            principal.interviewer = bool(agent_id) and self.state['agents'][agent_id].get('interviews') is True
             return user
         raise unauthenticated()
 
@@ -5543,8 +5560,8 @@ class Service:
             return []
         if not (principal.superuser or principal.user_id == agent.get('owner')):
             return []
-        if not agent.get('enabled'):
-            return []
+        if not agent.get('enabled') or http_authority.is_interviewer_agent(agent):
+            return []                     # kittrial-5bb.674 r3: a live interviewer is never offered a grant
         owner_id = agent.get('owner')
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
@@ -6523,6 +6540,14 @@ class Service:
         role = self.state.get('memberships', {}).get(project_id, {}).get(agent.get('owner'))
         return bool(owner.get('superuser')) or CAP_COORDINATE in ROLE_CAPABILITIES.get(role, frozenset())
 
+    #: kittrial-5bb.674 (INTERVIEW_LINKS_DESIGN 2.6, I6): what a flagged interviewer agent is refused.
+    INTERVIEWER_NO_CREDENTIAL = ('An interviewer agent holds no ordinary credential. Its only credentials are made for '
+                                 'one interview each, when its owner consents.')
+    INTERVIEWER_NO_PROJECTS = 'An interviewer agent is in no project; its projects cannot be changed.'
+    INTERVIEWER_NO_GRANT = 'An interviewer agent takes no coordinator or release grant.'
+    INTERVIEWER_NO_EXTENSION = 'An interviewer agent\'s credentials are not extended.'
+    INTERVIEWER_CREATION = 'An interviewer agent is made with no projects and no scopes.'
+
     NOT_A_COORDINATOR = ('This agent\'s account is not a coordinator or an owner of this project, so the grant would '
                          'have no effect. Make the account a coordinator first (Members), then grant the agent.')
 
@@ -6540,6 +6565,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent(agent_id)
+            if agent.get('interviews') is True:
+                raise conflict(self.INTERVIEWER_NO_GRANT)             # kittrial-5bb.674 (I6): even on a damaged record
             if project_id not in (agent.get('projects') or []):
                 raise not_found('Agent not found')
             if not agent.get('enabled'):
@@ -6915,7 +6942,8 @@ class Service:
         """The enabled agent behind a carrier credential, for the caller who holds ``store.lock``."""
         self._refresh_authority(principal)
         agent = self.state['agents'].get(principal.agent_id) if principal.agent_id else None
-        if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled'):
+        if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled') \
+                or http_authority.is_interviewer_agent(agent):   # the live flag (kittrial-5bb.674 r2)
             raise forbidden('A carrier credential is required')
         return agent
 
@@ -7276,6 +7304,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent(agent_id)
+            if agent.get('interviews') is True:
+                raise conflict(self.INTERVIEWER_NO_GRANT)             # kittrial-5bb.674 (I6): even on a damaged record
             if project_id not in (agent.get('projects') or []):
                 raise not_found('Agent not found')
             if not agent.get('enabled'):
@@ -7577,6 +7607,10 @@ class Service:
         inferred or unknown scopes, with or without a list. Once confirmed, another
         authorized account may narrow them, but widening remains owner-only.
         """
+        if agent.get('interviews') is True:
+            # kittrial-5bb.674 (I6, rollback-claim): an interviewer agent never holds an ordinary credential. Its only
+            # credentials are per-interview fenced ones, made when its owner consents.
+            raise conflict(self.INTERVIEWER_NO_CREDENTIAL)
         moment = self._expiry_now() if moment is None else moment
         requested = self._scope_names(scopes)
         if requested and VERIFY_SCOPE in requested:
@@ -7706,10 +7740,16 @@ class Service:
 
     def create_agent(self, principal, *, name, tool=None, model=None, working_directory=None,
                      machine=None, notes=None, projects=None, scopes=None,
-                     request_id=None, owner=None, claim_limit=None, role=None):
-        """Create an owner-bound agent and its first (one-time) credential."""
+                     request_id=None, owner=None, claim_limit=None, role=None, interviews=False):
+        """Create an owner-bound agent and its first (one-time) credential.
+
+        ``interviews=True`` (kittrial-5bb.674, INTERVIEW_LINKS_DESIGN 2.6) makes a FLAGGED interviewer agent instead:
+        set only here, by a person's session, with no project, no scopes and NO credential (its only credentials are
+        per-interview ones, made when its owner consents to an assignment)."""
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to create an agent')
+        if not isinstance(interviews, bool):
+            raise invalid('interviews must be true or false')
         clean_name = self._agent_name(name)
         tool = self._agent_text(tool, 'tool', AGENT_TOOL_MAX)
         model = self._agent_text(model, 'model', AGENT_MODEL_MAX)
@@ -7726,6 +7766,10 @@ class Service:
             if len(owned) >= AGENT_MAX_PER_OWNER:
                 raise conflict('At most %d agents per account' % AGENT_MAX_PER_OWNER)
             self._check_agent_file_name(owner_id, clean_name)
+            if interviews:
+                return self._create_interviewer_agent(principal, owner_id, clean_name, tool, working_directory,
+                                                      machine, notes, projects, scopes, claim_limit, clean_role,
+                                                      request_id, moment, model=model)
             granted = self._agent_projects(principal, projects, owner_id=owner_id)
             # What the agent may do is kept on its record from here on (kittrial-5bb.208): the
             # list asked for, or the default. Judged before anything is written.
@@ -7779,6 +7823,37 @@ class Service:
                 'secret_available': True,
             }
         return public
+
+    def _create_interviewer_agent(self, principal, owner_id, clean_name, tool, working_directory, machine, notes,
+                                  projects, scopes, claim_limit, clean_role, request_id, moment, model=None):
+        """The credentialless creation branch (kittrial-5bb.674; INTERVIEW_LINKS_DESIGN 2.6 [should-1 (1)]). Caller holds
+        ``store.lock``. No credential is issued here or ever by an ordinary path (_issue_agent_credential_locked
+        refuses one), so ``credential`` and ``setup`` are null and no secret is available."""
+        if projects or scopes is not None:
+            raise invalid(self.INTERVIEWER_CREATION)
+        agent_id = 'agent_' + secrets.token_hex(8)
+        created_at = now_iso(self._now())
+        agent = {
+            'id': agent_id, 'name': clean_name, 'owner': owner_id, 'created_by': principal.user_id,
+            # rc 01a26f83 R4-01: the model fields an ordinary agent starts with, and the same initialisation.
+            'tool': tool, 'model': None, 'model_first_seen_at': None, 'model_history': [],
+            'working_directory': working_directory, 'machine': machine, 'notes': notes,
+            'enabled': True, 'projects': [], 'created_at': created_at,
+            'claim_limit': CLAIM_LIMIT_DEFAULT if claim_limit is None else validate_claim_limit(claim_limit),
+            'last_seen_at': None, 'scopes': [], 'scopes_source': 'set', 'interviews': True,
+        }
+        if model is not None:
+            self._apply_agent_model(agent, model, created_at, tool=tool)
+        if clean_role is not None:
+            agent['role'] = clean_role
+        with self._widening() as change:
+            change.created(self.state['agents'], agent_id)
+            self.state['agents'][agent_id] = agent
+            event = self.audit(request_id, principal, 'agents.created', 'committed', actor=self.agent_actor(agent))
+            event.update(agent_id=agent_id, owner_id=owner_id, created_by=principal.user_id, interviewer=True)
+            change.save()
+        return {'operation': 'agents.create', 'agent': self.agent_view(agent, principal, moment=moment),
+                'credential': None, 'setup': None, 'secret_available': False}
 
     def list_agents(self, principal, moment=None, *, wake_snapshots=None):
         """Agents the principal may administer: its own, or every agent for a superuser."""
@@ -7977,6 +8052,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent_owned(principal, agent_id)
+            if agent.get('interviews') is True and 'projects' in payload:
+                raise conflict(self.INTERVIEWER_NO_PROJECTS)          # kittrial-5bb.674 (I6): nothing widens it
             # The limit is judged with the other fields, before any of them is applied.
             if 'claim_limit' in payload:
                 validate_claim_limit(payload.get('claim_limit'))
@@ -8255,6 +8332,8 @@ class Service:
             self.check_authority(principal, project_id,
                                  CAP_AGENTS if project_id is None else CAP_PROJECT_ADMIN)
             agent = self._agent_owned(principal, agent_id) if project_id is None else self._agent(agent_id)
+            if agent.get('interviews') is True:
+                raise conflict(self.INTERVIEWER_NO_EXTENSION)         # kittrial-5bb.674 (I6)
             if project_id is not None:
                 if project_id not in (agent.get('projects') or []):
                     raise not_found('Agent not found')
