@@ -111,7 +111,12 @@ logline() { printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(id -un)" "$(
 #                                       with failures not ignored
 #   argv PID WORD...                    the process PID runs exactly WORD... (its argv after the program)
 #   serves PID RT RTID                  PID holds RT/office-service.lock open and RT is the folder RTID
-#   web-snapshot BACKUPS                the sha256 and size of backup-status.json and the web-state pair, as JSON
+#   web-snapshot BACKUPS                the sha256 and size of backup-status.json and the web-state pair, as JSON;
+#                                       each file read to its end, up to WEB_MAX bytes; a larger one is refused by name
+#   admit RECORD LOCKF SELF             the admission record (gate.admit, renamed to RECORD) checked: BASE and RECORD
+#                                       of this user, BASE writable by no one else, and its pid an  orc.sh start
+#                                       (SELF) that itself holds the flock on LOCKF; prints PID EPOCH
+#   holds PID PATH                      PID itself holds an exclusive flock on PATH (read from /proc, never tried)
 #   ship-record SNAPSHOT                orc-ship.json from a snapshot
 HELPER_PY='
 import ctypes, errno, hashlib, json, os, re, stat, sys
@@ -127,22 +132,69 @@ def fsync_dir(path):
         os.fsync(fd)
     finally:
         os.close(fd)
-def read_nofollow(path):
+# kittrial-kmzx r4 A-R3-01: a file is read to its end, never cut at a chunk. A small record (the role marker, the
+# journal, the admission record) is read whole up to SMALL_MAX bytes; a web-state file or the completeness record is
+# hashed as it is read, up to WEB_MAX bytes (1 GiB: CHECK_PY on the spare still reads each whole, A-R3-06). A larger
+# file is refused (code 7), never measured in part.
+SMALL_MAX = 65536
+WEB_MAX = 1024 * 1024 * 1024
+CHUNK = 65536
+def open_nofollow(path):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
     except FileNotFoundError:
         return 3, None
     except OSError as error:
         return (4 if error.errno in (errno.ELOOP, errno.EMLINK) else 5), None
+    return 0, fd
+def read_nofollow(path, bound=SMALL_MAX, digest=False):
+    code, fd = open_nofollow(path)
+    if code:
+        return code, None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             return 4, None
-        data = os.read(fd, 65536)
+        if st.st_size > bound:
+            return 7, None
+        sha, chunks, total = hashlib.sha256(), [], 0
+        while True:
+            chunk = os.read(fd, CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > bound:
+                return 7, None
+            if digest:
+                sha.update(chunk)
+            else:
+                chunks.append(chunk)
     except OSError:
         return 5, None
     finally:
         os.close(fd)
-    return 0, data
+    return 0, ((sha.hexdigest(), total) if digest else b"".join(chunks))
+def holds_flock(pid, path):
+    """kittrial-kmzx r4 A-R3-02/04: whether process PID itself has an open file description of PATH that holds an
+    exclusive flock: /proc/PID/fdinfo/N lists the locks held through that descriptor (a request still waiting is
+    not one), so it is read, and the lock is never tried (a service that takes it without waiting would refuse)."""
+    want = os.lstat(path)
+    if not stat.S_ISREG(want.st_mode):
+        return False
+    for fd in os.listdir("/proc/%s/fd" % pid):
+        try:
+            st = os.stat("/proc/%s/fd/%s" % (pid, fd))
+            if (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino):
+                continue
+            with open("/proc/%s/fdinfo/%s" % (pid, fd)) as handle:
+                info = handle.read()
+        except OSError:
+            continue
+        for line in info.splitlines():
+            words = line.split()
+            if words[:1] == ["lock:"] and "FLOCK" in words and "WRITE" in words:
+                return True
+    return False
 def move(src, dst):
     libc = ctypes.CDLL(None, use_errno=True)
     fn = getattr(libc, "renameat2", None)
@@ -164,10 +216,12 @@ def ident(path):
     st = os.lstat(path)
     return "%d:%d" % (st.st_dev, st.st_ino)
 def sha_file(path):
-    code, data = read_nofollow(path)
+    code, got = read_nofollow(path, WEB_MAX, digest=True)
+    if code == 7:
+        fail(1, "%s is larger than %d bytes: refused (it is never measured in part)" % (path, WEB_MAX))
     if code:
         fail(1, "%s is missing or not a regular file" % path)
-    return hashlib.sha256(data).hexdigest(), len(data)
+    return got
 STAMP = r"[0-9]{8}T[0-9]{6}Z"
 STEPS = ("begin", "restoring", "fencing", "switching", "started")
 KEYS = ("J_PID", "J_STEP", "J_ROLE0", "J_EPOCH0", "J_NEW", "J_HIGH", "J_NOW", "J_COPY", "J_ASIDE", "J_ASIDE_ID",
@@ -357,10 +411,60 @@ elif cmd == "web-snapshot":
     folder = args[0]
     snap = {}
     for name in ("backup-status.json", "http-state.json", "http-state.json.records.sqlite3"):
-        code, data = read_nofollow(os.path.join(folder, name))
+        code, got = read_nofollow(os.path.join(folder, name), WEB_MAX, digest=True)
+        if code == 7:
+            fail(1, "%s is larger than %d bytes, the bound for a web-state file or the completeness record: "
+                    "refused (it is never measured in part)" % (name, WEB_MAX))
         # a missing file is recorded as missing (null); the check of the copy then names it
-        snap[name] = None if code else {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        snap[name] = None if code else {"sha256": got[0], "bytes": got[1]}
     out(json.dumps(snap, sort_keys=True) + "\n")
+elif cmd == "admit":
+    # kittrial-kmzx r4 A-R3-02: the admission counts only in a BASE of this user that no one else can write, from a
+    # record of this user, for a pid of this user that runs  orc.sh start  (SELF) and itself holds the flock on LOCKF.
+    record, lockf, self_path = args
+    euid = os.geteuid()
+    base = os.path.dirname(record)
+    try:
+        bst = os.lstat(base)
+    except OSError:
+        fail(1, "%s cannot be read" % base)
+    if not stat.S_ISDIR(bst.st_mode) or bst.st_uid != euid or bst.st_mode & 0o022:
+        fail(1, "%s is not a folder of this user that only this user can write (owner %d, mode %03o): an admission "
+                "record there does not count" % (base, bst.st_uid, stat.S_IMODE(bst.st_mode)))
+    code, fd = open_nofollow(record)
+    if code:
+        fail(1, "the admission record cannot be opened")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
+            fail(1, "the admission record is not a regular file of this user (owner %d): it does not count" % st.st_uid)
+        data = os.read(fd, 128)
+    finally:
+        os.close(fd)
+    words = data.decode("ascii", "replace").split()
+    if len(words) < 2 or not re.fullmatch(r"[1-9][0-9]{0,9}", words[0]) or not re.fullmatch(r"[0-9]{1,18}", words[1]):
+        fail(1, "the admission record is damaged")
+    pid = words[0]
+    try:
+        if os.stat("/proc/" + pid).st_uid != euid:
+            fail(1, "pid %s is not a process of this user" % pid)
+        with open("/proc/%s/cmdline" % pid, "rb") as handle:
+            argv = handle.read().split(b"\0")
+        script = os.fsdecode(argv[1]) if len(argv) > 2 else ""
+        if not script.startswith("/"):
+            script = os.path.join(os.readlink("/proc/%s/cwd" % pid), script)
+        if argv[2:3] != [b"start"] or not os.path.samefile(script, self_path):
+            fail(1, "pid %s is not an  orc.sh start  of this orc.sh" % pid)
+        if not holds_flock(pid, lockf):
+            fail(1, "pid %s does not hold %s itself" % (pid, lockf))
+    except OSError as error:
+        fail(1, "pid %s cannot be checked (%s)" % (pid, error.strerror))
+    out("%s %s\n" % (pid, words[1]))
+elif cmd == "holds":
+    try:
+        sys.exit(0 if holds_flock(args[0], args[1]) else 1)
+    except OSError:
+        sys.exit(1)
 elif cmd == "ship-record":
     snap = json.loads(open(args[0]).read())
     if any(snap.get(name) is None for name in ("backup-status.json", "http-state.json", "http-state.json.records.sqlite3")):
@@ -438,6 +542,21 @@ svc_state() {
   case "$rlk" in free) echo stopped ;; held) echo running ;; *) echo unknown ;; esac
 }
 running() { [ "$(svc_state)" = running ]; }
+# kittrial-kmzx r4 A-R3-04: $1 is a live process (not gone, not a zombie).
+pid_live() { [ -r "/proc/$1/stat" ] && [ "$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1)" != Z ]; }
+# The background child $1 of an unmanaged start runs the office service (svc_pid) and itself holds
+# $RT/office-service.lock, read from /proc (helper holds), never tried: the service takes it without waiting and would
+# refuse while orc.sh held it for a moment. 0 when it does, 1 when the child stopped first, 2 after CHILD_UP_SECONDS.
+CHILD_UP_SECONDS=30
+child_up() {
+  cw=0
+  while [ $cw -lt $((CHILD_UP_SECONDS * 5)) ]; do
+    pid_live "$1" || return 1
+    if svc_pid > /dev/null && helper holds "$1" "$RT/office-service.lock"; then return 0; fi
+    sleep 0.2; cw=$((cw+1))
+  done
+  return 2
+}
 must_be_stopped() {
   ms=$(svc_state)
   [ "$ms" = stopped ] && return 0
@@ -466,6 +585,7 @@ role_get() {
     0) ;;
     3) return 0 ;;
     4) RGWHY="the role marker $ROLEF is a symbolic link or not a regular file: refused (it is never followed)"; return 1 ;;
+    7) RGWHY="the role marker $ROLEF is larger than 64 KiB: refused (it is never read in part)"; return 1 ;;
     *) RGWHY="the role marker $ROLEF is not a readable file"; return 1 ;;
   esac
   set -f; set -- $rline; set +f
@@ -1089,21 +1209,21 @@ use_copy() {
 # made the admission itself, under the lock, and left this one-use record of it (its pid and epoch): it is taken by
 # one rename (a second gate finds nothing), and counts only while the lock is held, the pid is that start, running,
 # and the marker still says primary at that epoch.
+#
+# kittrial-kmzx r4 A-R3-02: "the pid is that start" means the pid ITSELF holds the flock on orc.lock: helper admit
+# reads /proc/PID/fdinfo of the descriptors PID has open on orc.lock, where the kernel lists the flock held through
+# each (a start still waiting for the lock holds none, and a process that only looks like a start has no such
+# descriptor). The record and BASE must be this user's, and BASE writable by no one else. Anything else: ignored, and
+# the gate makes the admission itself, under the lock.
 admit_take() {
   ga=$BASE/gate.admit
   [ -f "$ga" ] && [ ! -L "$ga" ] || return 1
   gu=$BASE/gate.admit.used-$$
   mvnr "$ga" "$gu" 2>/dev/null || return 1
-  apid=; aepoch=
-  { read -r apid aepoch _ < "$gu"; } 2>/dev/null
+  arec=$(helper admit "$gu" "$LOCKF" "$SELF" 2>&1); arc=$?
   rm -f "$gu"
-  case "$apid" in ''|0*|*[!0-9]*) return 1 ;; esac
-  lock_busy || { role_log "gate: an admission record was there, but no start holds the lock: ignored"; return 1; }
-  [ -r "/proc/$apid/cmdline" ] || return 1
-  a1=$(tr '\0' '\n' < "/proc/$apid/cmdline" | sed -n 2p); a2=$(tr '\0' '\n' < "/proc/$apid/cmdline" | sed -n 3p)
-  [ "$a2" = start ] || return 1
-  case "$a1" in /*) ap=$a1 ;; *) ap=$(readlink "/proc/$apid/cwd")/$a1 ;; esac
-  [ "$ap" -ef "$SELF" ] || return 1
+  [ $arc -eq 0 ] || { role_log "gate: an admission record was there, but it does not count: ignored ($(one_line "$arec"))"; return 1; }
+  apid=${arec%% *}; aepoch=${arec#* }
   role_get || return 1
   [ "$ROLE" = primary ] && [ "$aepoch" = "$EPOCH" ] || return 1
   say "gate: admitted by  orc.sh start  (pid $apid), which holds $LOCKF, at epoch $EPOCH"
@@ -1211,7 +1331,17 @@ start)
     rm -f "$BASE/gate.admit"
   else
     nohup "$PY" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port "$PORT" --stop-seconds 5 > "$LOGS/run.out" 2>&1 9>&- &
-    echo $! > "$PIDF"
+    cpid=$!
+    echo "$cpid" > "$PIDF"
+    # kittrial-kmzx r4 A-R3-04: orc.lock is kept until the child runs the service and holds the runtime lock (or has
+    # stopped), so a fence or a second start never finds it half started and takes it for stopped.
+    child_up "$cpid"; cu=$?
+    if [ $cu -eq 2 ]; then
+      kill -TERM "$cpid" 2>/dev/null; i=0
+      while [ $i -lt 50 ] && pid_live "$cpid"; do sleep 0.1; i=$((i+1)); done
+      kill -KILL "$cpid" 2>/dev/null
+      die "the service did not take $RT/office-service.lock within $CHILD_UP_SECONDS seconds, so it was stopped (see $LOGS/run.out)"
+    fi
   fi
   lock_release
   i=0; while [ $i -lt 30 ]; do
