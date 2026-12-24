@@ -233,11 +233,17 @@ class _Budget:
     def __init__(self, coverage, clock, deadline=None):
         self.coverage, self.clock = coverage, clock
         self.deadline = clock() + COMPUTE_SECONDS if deadline is None else deadline
+        self.open = True
 
     def check(self):
-        if self.clock() >= self.deadline:
+        if self.open and self.clock() >= self.deadline:
             self.coverage['cutoffs'].add('computation-time')
             raise _Stop()
+
+    def close(self):
+        """The budget applies only inside search(). Rows it hands back keep _Checked
+        comment lists, which a caller may read after the deadline (kittrial-5bb.746)."""
+        self.open = False
 
 
 class _Checked(list):
@@ -499,7 +505,21 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
 
     ``scope.kinds`` is a trusted own-reader permission set, NEVER a query flag.
     The endpoint currently gives project members the existing shared read set.
+    The computation budget ends when this returns or raises: nothing it hands
+    back can charge the budget or raise _Stop afterwards.
     """
+    budgets = []
+    try:
+        return _search(rows, project, actor, options, scope, budgets, operators=operators,
+                       project_path=project_path, requirement_reader=requirement_reader,
+                       decision_reader=decision_reader, clock=clock, deadline=deadline)
+    finally:
+        for budget in budgets:
+            budget.close()
+
+
+def _search(rows, project, actor, options, scope, budgets, *, operators, project_path,
+            requirement_reader, decision_reader, clock, deadline):
     if scope.get('project') != project or project not in scope.get('projects', ()):
         raise ValueError('Project search is unavailable')
     allowed = set(scope.get('kinds') or ()) & set(KINDS)
@@ -513,6 +533,7 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                 'text_cutoffs': 0, 'page_truncated': False,
                 'cutoffs': set(), 'not_searched': list(NOT_SEARCHED)}
     budget = _Budget(coverage, clock, deadline)
+    budgets.append(budget)
     words = capabilities.words(options['phrase'])
     pattern = re.compile('|'.join(re.escape(word) for word in words), re.IGNORECASE)
     overlap = max(map(len, words))
@@ -1009,8 +1030,9 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                                     -entry[0]['at'], entry[0]['id']))
     if position > len(matching):
         raise ValueError(RESTART)
-    coverage.update(documents=len(documents), truncated=partial or bool(coverage['text_cutoffs']),
-                    cutoffs=sorted(coverage['cutoffs']))
+    # The summary is a new dict with a new list: coverage['cutoffs'] stays the set the budget adds to.
+    summary = dict(coverage, documents=len(documents), truncated=partial or bool(coverage['text_cutoffs']),
+                   cutoffs=sorted(coverage['cutoffs']))
     warnings = []
     if partial:
         warnings.append('Only a bounded part of the permitted corpus was searched; totals are a lower bound.')
@@ -1022,7 +1044,7 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
         warnings.append('Current web authority could not be checked for one or more decisions.')
     result = {'schema': 'find-v1', 'project': project, 'phrase': _scalar(options['phrase']),
               'total': len(matching), 'total_is_lower_bound': partial, 'cursor': None,
-              'items': [], 'trust': 'data', 'coverage': coverage, 'warnings': warnings,
+              'items': [], 'trust': 'data', 'coverage': summary, 'warnings': warnings,
               'watermark': {'generation': generation, 'computed_at': datetime.now(timezone.utc).isoformat()},
               'stale': 'partial' if partial else 'unknown' if authority_unknown else 'current',
               'bounds': {'documents': MAX_DOCUMENTS, 'rows': MAX_ROWS, 'comments': MAX_COMMENTS,
