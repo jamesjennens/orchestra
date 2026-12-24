@@ -22,8 +22,22 @@ SCRIPT = KIT / 'helper' / 'heavy-run.sh'
 LONG = 60       # how long a thing that must happen may take on a busy host
 SHORT = 3       # how long a thing that must not happen is watched; the script looks every second
 
-#: One run: it says that it started and in which slot, and ends when its name.go appears.
-JOB = 'echo "$HEAVY_RUN_SLOT" > "$1.tmp"; mv "$1.tmp" "$1.started"; while [ ! -e "$1.go" ]; do sleep 0.1; done'
+#: One run: it says its pid, that it started and in which slot, and ends when its name.go appears.
+JOB = 'echo $$ > "$1.pid"; echo "$HEAVY_RUN_SLOT" > "$1.tmp"; mv "$1.tmp" "$1.started"; while [ ! -e "$1.go" ]; do sleep 0.1; done'
+
+
+def default_signals():
+    """A test run started in the background or under nohup ignores these, and a shell cannot trap an ignored signal."""
+    for number in (signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, signal.SIG_DFL)
+
+
+def alive(pid):
+    try:
+        state = Path('/proc/%d/stat' % pid).read_text().rsplit(')', 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return state != 'Z'
 
 
 @unittest.skipUnless(os.name == 'posix' and fcntl and shutil.which('flock') and shutil.which('bash'), 'needs POSIX, bash and flock(1)')
@@ -72,20 +86,27 @@ class HeavyRunTests(unittest.TestCase):
         return subprocess.run(['bash', str(SCRIPT), *command], env=self.environment(**settings), cwd=str(self.root),
                               capture_output=True, text=True, encoding='utf-8', timeout=LONG)
 
-    def start_job(self, name, **settings):
+    def start_job(self, name, script=JOB, **settings):
         errors = open(self.root / (name + '.err'), 'wb')
         self.addCleanup(errors.close)
-        job = subprocess.Popen(['bash', str(SCRIPT), 'bash', '-c', JOB, 'job', name], cwd=str(self.root),
-                               env=self.environment(**settings), stderr=errors, start_new_session=True)
+        job = subprocess.Popen(['bash', str(SCRIPT), 'bash', '-c', script, 'job', name], cwd=str(self.root),
+                               env=self.environment(**settings), stderr=errors, start_new_session=True,
+                               preexec_fn=default_signals)
 
         def stop():
-            try:
-                os.killpg(job.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            # The command has a process group of its own, so killing the gate's group alone would leave it.
+            for group in [job.pid, *self.pids(name)]:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             job.wait(LONG)
         self.addCleanup(stop)
         return job
+
+    def pids(self, name):
+        path = self.root / (name + '.pid')
+        return [int(pid) for pid in path.read_text().split()] if path.exists() else []
 
     def said(self, name):
         return (self.root / (name + '.err')).read_text(encoding='utf-8')
@@ -179,7 +200,7 @@ class HeavyRunTests(unittest.TestCase):
         self.assertIn('log: %s\n' % named, done.stderr)
         lines = named.read_text(encoding='utf-8').splitlines()
         self.assertEqual(len(lines), 2, lines)
-        self.assertRegex(lines[0], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \S+ slot1 start: bash -c exit 5$')
+        self.assertRegex(lines[0], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \S+ slot1 start pid=\d+ child=\d+: bash -c exit 5$')
         self.assertRegex(lines[1], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \S+ slot1 end rc=5$')
         self.assertEqual((self.slots / 'log').read_text(), '')
         self.assertFalse((self.home / '.heavy-run.log').exists())
@@ -227,6 +248,90 @@ class HeavyRunTests(unittest.TestCase):
         time.sleep(SHORT)
         self.assertEqual(self.started('a'), [])
         self.assertIn('at least 99999999 wanted', self.said('a'))
+
+    def test_a_command_that_starts_with_a_dash_is_not_an_option_of_nice(self):
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        for name in ('-n', '--version'):
+            stub = bin_dir / name
+            stub.write_text('#!/bin/bash\necho "stub nice=$(nice) $*"\n')
+            stub.chmod(0o755)
+        path = '%s%s%s' % (bin_dir, os.pathsep, os.environ['PATH'])
+        expected = 'stub nice=%d 0 nice\n' % min(19, os.nice(0) + 10)
+        for name in ('-n', '--version'):
+            with self.subTest(command=name):
+                done = self.run_gate(name, '0', 'nice', PATH=path)
+                self.assertEqual((done.returncode, done.stdout), (0, expected), done.stderr)
+
+    @unittest.skipUnless(Path('/proc/self/stat').is_file(), 'needs /proc')
+    def test_a_signal_to_the_gate_ends_the_command_and_is_logged(self):
+        # The command and a child of its own; only the gate itself is sent the signal. The child is in the
+        # foreground: a shell makes its background children ignore INT.
+        script = ('bash -c \'echo $PPID $$ > "$1.pid.tmp"; mv "$1.pid.tmp" "$1.pid"; exec sleep 300\' child "$1"; '
+                  'exit 0')
+        for name in ('TERM', 'INT', 'HUP'):
+            with self.subTest(signal=name):
+                number = getattr(signal, 'SIG' + name)
+                log = self.root / (name + '.log')
+                job = self.start_job(name, script, HEAVY_RUN_LOG=str(log))
+                self.wait_until(lambda: self.pids(name) and log.exists() and 'start' in log.read_text(), 'the command runs')
+                command, child = self.pids(name)
+                self.addCleanup(lambda pid=child: alive(pid) and os.kill(pid, signal.SIGKILL))
+                os.kill(job.pid, number)
+                self.wait_until(lambda: job.poll() is not None, 'the gate ends on ' + name)
+                self.assertEqual(job.returncode, 128 + number, self.said(name))
+                end = time.monotonic() + SHORT
+                while (alive(command) or alive(child)) and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertEqual((alive(command), alive(child)), (False, False), 'a process outlived the gate')
+                lines = log.read_text(encoding='utf-8').splitlines()
+                self.assertEqual(len(lines), 2, lines)
+                self.assertRegex(lines[1], r' slot1 end rc=%d \(signal\)$' % (128 + number))
+
+    def test_the_command_reads_the_stdin_of_the_gate(self):
+        done = subprocess.run(['bash', str(SCRIPT), 'cat'], env=self.environment(), cwd=str(self.root), input='given\n',
+                              capture_output=True, text=True, encoding='utf-8', timeout=LONG)
+        self.assertEqual((done.returncode, done.stdout), (0, 'given\n'), done.stderr)
+
+    def test_the_start_line_names_the_gate_and_the_command(self):
+        done = self.run_gate('bash', '-c', 'echo $PPID $$')
+        gate, command = done.stdout.split()
+        start = (self.home / '.heavy-run.log').read_text(encoding='utf-8').splitlines()[0]
+        self.assertIn(' slot1 start pid=%s child=%s: bash -c ' % (gate, command), start)
+
+    def test_a_refused_run_without_a_slot_file_leaves_no_log_file(self):
+        self.read_only()
+        named = self.root / 'named.log'
+        for settings, log in (({}, self.home / '.heavy-run.log'), ({'HEAVY_RUN_LOG': str(named)}, named)):
+            with self.subTest(**settings):
+                done = self.run_gate('touch', 'ran', **settings)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertFalse((self.root / 'ran').exists())
+                self.assertFalse(log.exists(), 'a log file was made')
+
+    def test_a_slot_that_is_a_symbolic_link_is_skipped_and_its_target_never_locked(self):
+        outside = self.root / 'outside'
+        outside.touch()
+        (self.slots / 'slot1').symlink_to(outside)
+        (self.slots / 'slot2').touch()
+        done = self.run_gate('bash', '-c', 'flock -n "$1" true; echo "slot=$HEAVY_RUN_SLOT outside=$?"', 'job', str(outside),
+                             HEAVY_RUN_SLOTS='2')
+        self.assertEqual((done.returncode, done.stdout), (0, 'slot=2 outside=0\n'), done.stderr)
+        named = [line for line in done.stderr.splitlines() if str(self.slots / 'slot1') in line]
+        self.assertEqual(len(named), 1, done.stderr)
+        self.assertIn('symbolic link', named[0])
+
+    def test_fewer_slot_files_than_configured_give_one_warning(self):
+        self.slot_files(2)
+        whole = self.run_gate('true', HEAVY_RUN_SLOTS='2')
+        self.assertEqual((whole.returncode, whole.stderr.count('WARN')), (0, 0), whole.stderr)
+        # The second one, so that the first is free and taken at once: the warning must come all the same.
+        (self.slots / 'slot2').chmod(0)
+        done = self.run_gate('true', HEAVY_RUN_SLOTS='2')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        warned = [line for line in done.stderr.splitlines() if 'WARN' in line]
+        self.assertEqual(len(warned), 1, done.stderr)
+        self.assertIn('only 1 of 2 slot files', warned[0])
 
     def test_the_script_names_no_installation(self):
         text = SCRIPT.read_text(encoding='utf-8')
