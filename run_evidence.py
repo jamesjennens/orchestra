@@ -507,12 +507,19 @@ def check_tested(payload, gate, chain, *, actor, assignee, files, task, operator
     ``chain()`` answers what :func:`review_chain` does. The commit must be the live contribution's wherever
     the gate is required, a field was sent, or the task has any contribution; a task without one, on a
     project without a gate, is written as it always was.
+
+    ``operators`` of None is a list that was not read: this refuses with ``the operator list is unreadable``
+    and calls no ``chain()``, which would take the operators of its voids from the environment. An empty list
+    was read, and names nobody. Only a caller that passes no gate either, and no field, is judged as before.
     """
     lead = TESTED + ' refused: '
+    as_before = gate is _NOT_PASSED and fact_field(payload) is None
     gate = {'mode': 'off'} if gate is _NOT_PASSED else gate
     if not isinstance(gate, dict) or gate.get('mode') not in ('off', 'required'):
         raise RunEvidenceRefusal(lead + 'project CI gate configuration is unreadable or invalid; an operator must repair it '
                                  'before this fact can be recorded.')
+    if operators is None and not as_before:
+        raise RunEvidenceRefusal(lead + 'the operator list is unreadable')
     try:
         contributions = chain()
     except ValueError as error:
