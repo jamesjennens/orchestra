@@ -393,6 +393,8 @@ class NoUnguardedParseTests(unittest.TestCase):
             # people's text, skipped when it does not parse), then the scores cache file's header
             # line and body: a planted or deeply nested one reads as no cache, never a traceback.
             'agent_scores.py': 3,
+            # kittrial-2lqz: a per-test result file somebody attached to a task, with duplicate keys refused.
+            'run_evidence.py': 1,
             'work.py': 1, 'worker_gate.py': 1})
 
     def test_the_parsers_that_do_not_call_it_directly_reach_it(self):

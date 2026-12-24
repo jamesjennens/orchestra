@@ -1,6 +1,7 @@
 """Review/contribution transport and bounded current work queues."""
 import external_lanes
 import argparse
+import functools
 import json
 from datetime import datetime, timezone
 import record_json
@@ -1379,7 +1380,12 @@ def help_payload(action='work'):
                                  'contribute', 'request-changes', 'respond', 'approve',
                                  'withdraw', 'request-review', 'resolve-item', 'decline-review',
                                  'recommend', 'attest', 'hold', 'release-hold']
+        from run_evidence import REVIEW_FIELDS, STAMP
         payload['notes'] = [
+            'Run evidence (kittrial-2lqz), beside optional_fields: ' + '; '.join(
+                '%s takes %s' % (name, ', '.join(sorted(REVIEW_FIELDS[name] - {STAMP}))) for name in ('contribute', 'approve')) +
+            '. run_evidence is {run_id, tested_sha, file_sha256} of a test-results-v1 file attached to the task; '
+            'run_evidence_override is {record: OVERRIDE, reason}, for a listed operator, over SSH only.',
             'Contribution payloads use contribution = the contribution record comment_id, '
             'never a Git SHA and never latest_comment_id.',
             'A JSON file attachment is required for every operation except read and rounds.',
@@ -2730,6 +2736,18 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
     return dict(lanes_payload, items=enriched) if changed else lanes_payload
 
 
+def _gate_may_be_left_out(function):
+    """``ci_gate=None`` says that the gate could not be read; a caller that leaves the argument out says nothing
+    (kittrial-2lqz, B-4). The published signature keeps its default of None, so the two are told apart here."""
+    @functools.wraps(function)
+    def call(*args,**options):
+        from run_evidence import _NOT_PASSED
+        options.setdefault('ci_gate',_NOT_PASSED)
+        return function(*args,**options)
+    return call
+
+
+@_gate_may_be_left_out
 def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
@@ -2987,8 +3005,13 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
     payload_no_score,_=agent_scores.strip_score_fields(payload)
     cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload_no_score)
     # kittrial-5bb.680 (G2): missing/None ci_gate fails closed on approve; never means 'off'.
-    if cleaned_payload.get('operation')=='approve' and ci_gate is None:
-        raise ValueError('approve refused: project CI gate configuration was not supplied; a missing gate fails closed')
+    # kittrial-2lqz (B-4): and on contribute, which must name its tests where the gate is required.
+    # A gate argument that was left out refuses an approve as before; a contribute then has no gate to answer to.
+    from run_evidence import _NOT_PASSED
+    if ((cleaned_payload.get('operation')=='approve' and ci_gate in (None,_NOT_PASSED))
+            or (cleaned_payload.get('operation')=='contribute' and ci_gate is None)):
+        raise ValueError('%s refused: project CI gate configuration was not supplied; a missing gate fails closed'
+                         %cleaned_payload['operation'])
     std_store=review_standards.HostStandardsStore(path,path.name,shared_loader=review_standards.host_shared_loader_for(path))
     reg_status,_,_=std_store.inspect_register_raw()
     op=cleaned_payload.get('operation')

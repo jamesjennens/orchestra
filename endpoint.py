@@ -3720,7 +3720,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             def lifecycle_effect():
                 # The integration check needs the same operators, owners and mark family
                 # read as the writers whose decisions it reports (kittrial-5bb.374).
-                strict=operation in ('read','check') or (payload and payload['dimension'] in ('reviewed','integrated'))
+                # A tested=passed is judged by the same voids and parties (kittrial-2lqz).
+                strict=operation in ('read','check') or (payload and (payload['dimension'] in ('reviewed','integrated') or
+                                                                      (payload['dimension'],payload['value'])==('tested','passed')))
                 operators=configured_operators(root) if strict else None
                 owners=owner_loader(path,'web lifecycle approval') if strict else None
                 try:
@@ -3750,7 +3752,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     result=web_lifecycle.apply(body,actor,runner,path,name,request['operation_id'],
                                                authority=lifecycle_authority,parties=lifecycle_parties,
                                                mark_writes=enabled,operators=operators,owners=owners,
-                                               by_agent=lifecycle_by_agent)
+                                               by_agent=lifecycle_by_agent,ci_gate=configured_ci_gate(path),
+                                               review_writes=configured_review_writes(root,warnings=run_warnings))
                 return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False)+'\n',
                         'stderr':warning_text(run_warnings)}
             with held_coordination_lock(path,shared=coordination_lock_shared(request,'web-lifecycle',args,operation)):
@@ -3767,7 +3770,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     answer['lifecycle_status']=denied_status[-1]
                 return answer
         except web_lifecycle.LifecycleError as error:
-            return {'returncode':2,'stdout':'','stderr':str(error)+'\n','lifecycle_status':error.status}
+            return dict({'returncode':2,'stdout':'','stderr':str(error)+'\n','lifecycle_status':error.status},
+                        **({'refused':error.refused} if error.refused else {}))
     if action=='web-release':
         # ``verified_web_authority`` is imported at module scope; importing it again here
         # would make it a local of ``execute`` and break every earlier action's use of it.
@@ -4483,7 +4487,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                     operators=lifecycle_operators,journal=path,
                                     lifecycle_authors=rules['lifecycle_authors'],
                                     independent_approval=rules['independent_approval'],
-                                    owners=owner_loader(path,'lifecycle_authors'),**diagnostic_context)
+                                    owners=owner_loader(path,'lifecycle_authors'),
+                                    ci_gate=configured_ci_gate(path),
+                                    review_writes=configured_review_writes(root,warnings=switch_warnings),
+                                    **diagnostic_context)
             elif action=='coordinate':
                 from coordination import apply_native as coordinate
                 def create_assignment(args):
@@ -5229,6 +5236,10 @@ def main():
         if isinstance(e,CiGateRefusal):
             answer['stderr']=f'ValueError: {e}\n'
             answer['refused']='ci-gate'
+        from run_evidence import RunEvidenceRefusal
+        if isinstance(e,RunEvidenceRefusal):
+            answer['stderr']=f'ValueError: {e}\n'
+            answer['refused']='run-evidence'
         if isinstance(e,CoordinatorRuleRefusal):
             # Preserve the host's ValueError sentence while identifying a kit rule
             # refusal explicitly. HTTP never decides this from words in stderr.
