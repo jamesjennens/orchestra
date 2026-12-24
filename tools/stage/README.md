@@ -37,6 +37,16 @@ TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
 
 A typer that is called directly skips the gate. R is never written over a file that is not a receipt.
 
+## `stagein.sh`: for scripts that call `stagein SRC S U D`
+
+    . KIT/tools/stage/stagein.sh
+    stagein SRC S U D && python3 KIT/tools/stage/stage.py type --user U --dest D --receipt S.receipt -- TYPER ARGS...
+
+The function runs `stage.py into` in a subshell. It changes none of the caller's variables, nor its folder or
+shell options, and a failure is its exit status, never an `exit` of the caller. S is the checked copy on this
+side: it must not exist yet, is kept after a good stage and is removed after a failed one. Source the file by
+its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first.
+
 ## Moving from hand-written scripts
 
 Where a script staged with one line and typed with the next (here for the lane `$L`, the task `$J`, the
