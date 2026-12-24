@@ -23,6 +23,15 @@ def now():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
 
 
+def warn_outside_slot(environment,stream):
+    """One line when a whole suite starts outside helper/heavy-run.sh (kittrial-5bb.687.2). It only warns.
+
+    A CI runner has its own machine and no slots, so CI hears nothing."""
+    if any(environment.get(name) for name in ('HEAVY_RUN_SLOT','CI','GITHUB_ACTIONS')):return
+    print('WARN: whole suite running outside a heavy-run slot (on a shared host, start it through helper/heavy-run.sh)',
+          file=stream,flush=True)
+
+
 def cases(suite):
     for each in suite:
         if isinstance(each,unittest.TestSuite):yield from cases(each)
@@ -123,6 +132,7 @@ class Recorder(unittest.TextTestResult):
         if err is not None:self.keep(test,'failed',first_line(err))
 
 
+warn_outside_slot(os.environ,sys.stderr)
 # Both read before anything of the suite is imported or run: a test may change the tree (R1).
 started=now()
 tested_sha,tree_clean=junit_results.checkout_state(root)

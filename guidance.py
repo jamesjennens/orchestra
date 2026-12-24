@@ -60,6 +60,18 @@ REPAIR_OPTIONAL_FIELDS = {'set_via'}
 REPAIR_LIMIT = 4096
 CLEAR_INVALID_NAME = '.guidance-clear.json.invalid'
 LIMIT = 8000
+# The kit's own rule for heavy runs on a shared host (kittrial-5bb.687.2), served beside the project's text by
+# GET /v1/projects/P/guidance. The slot directory and the slot count are settings of the installation
+# (helper/heavy-run.sh), so neither line names one.
+HEAVY_RUN_GUIDANCE_LINE = (
+    "On a shared host, at most the installation's slot count of whole test suites or long replays run at once "
+    'across all lanes: start each one through the installation\'s heavy-run gate (helper/heavy-run.sh, with '
+    'HEAVY_RUN_DIR set by the installation), and run one whole suite per lane at a time, at low priority (nice) '
+    'and with thread caps.'
+)
+HEAVY_RUN_COORDINATOR_GUIDANCE_LINE = (
+    "Start queued suites through the installation's heavy-run gate (helper/heavy-run.sh), never beside it."
+)
 HISTORY_LIMIT = 50
 ACK_LIMIT = 500
 CLEAR_LIMIT = 10

@@ -163,12 +163,13 @@ unavailable.
 The kittrial coordinator runs the full wall-clock shift sweep (`--tier full`) as
 part of the release batch suite before tagging (see
 [CLOCK_SHIFT_GUARD.md](CLOCK_SHIFT_GUARD.md) for the release checklist and
-allowlist rules). On goomba, run it only through `suite-slot.sh` at `nice -n 10`
+allowlist rules). On a shared host, run it only through the kit's heavy-run gate,
+`helper/heavy-run.sh`, which runs it at `nice -n 10`,
 with `OMP_NUM_THREADS=1` and isolated scratch `HOME`/`TMPDIR`:
 
 ```sh
-OMP_NUM_THREADS=1 bash /data/scratch/suite-slots/suite-slot.sh \
-  nice -n 10 python3 -X utf8 tools/clock_shift_run.py \
+OMP_NUM_THREADS=1 HEAVY_RUN_DIR=<your slot directory> bash helper/heavy-run.sh \
+  python3 -X utf8 tools/clock_shift_run.py \
   --days 30 --tier full --total-budget 9000
 ```
 
