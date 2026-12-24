@@ -50,6 +50,8 @@ TTL_DEFAULT_HOURS, TTL_MIN_HOURS, TTL_MAX_HOURS = 24, 1, 168
 LOG_MAX_BYTES = 256 * 1024
 CALL_TIMEOUT = 15
 KILL_WAIT = 1
+#: How long a wait that is masked goes on before it asks again whether an interrupt is pending.
+POLL = 0.1
 OUTPUT_LIMIT = 256 * 1024
 STATE_SCHEMA = 1
 #: A registration time is from 2020-01-01T00:00:00Z to a day ahead of the clock.
@@ -247,6 +249,14 @@ class Call:
         self.user, self.argv, self.roots = user, argv, roots
 
 
+class Interrupted(KeyboardInterrupt):
+    """An interrupt is pending, so the wait ends. The signal's own handler runs later, when it is let through."""
+
+
+def interrupts():
+    return signal.SIGINT, signal.SIGTERM, signal.SIGHUP
+
+
 def set_mask(how, signals):
     """The signals that were blocked before. Where they cannot be blocked, nothing may be started: NotLaunched."""
     try:
@@ -259,11 +269,11 @@ def block():
     """Block what may stop this program at any line; what was blocked before is returned, for unblock().
 
     A signal that comes from now on waits, and its handler runs inside unblock(). One that came just before is raised
-    here, and then nothing is blocked.
+    here, and then nothing is blocked that was not blocked before.
     """
     before = set_mask(signal.SIG_BLOCK, ())
     try:
-        set_mask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+        set_mask(signal.SIG_BLOCK, interrupts())
     except BaseException:
         unblock(before)
         raise
@@ -274,30 +284,40 @@ def unblock(before):
     set_mask(signal.SIG_SETMASK, before)
 
 
-def guarded(enter, body, *cleanup):
-    """``enter()``, then what ``body()`` returns; every step of ``cleanup`` is done, whatever happens to the others.
+def stop_if_interrupted(before):
+    """Raise Interrupted if a signal is pending that unblock(before) will deliver.
 
-    An interrupt can arrive only in body(), which runs inside the try that owns all that enter() made. enter() and the
-    cleanup are masked, so an interrupt waits until each result has its owner, or has been cleaned up. The first error
-    is raised in the end, but an interrupt goes before any other error.
+    One that the caller had blocked stays blocked, and one that is ignored (as under nohup) does nothing when it is let
+    through, though the system keeps it pending until then. Neither ends a wait.
+    """
+    pending = signal.sigpending()
+    if any(n in pending and n not in before and signal.getsignal(n) != signal.SIG_IGN for n in interrupts()):
+        raise Interrupted
+
+
+def guarded(enter, body, *cleanup):
+    """``enter()``, then what ``body(before)`` returns; every step of ``cleanup`` is done, whatever the others do.
+
+    All of it is masked, from before enter() until the last step is done. So no interrupt, not the second or third one
+    either, can come between a result and its cleanup: it waits, and is delivered in the end. A body that waits must
+    call stop_if_interrupted(before) meanwhile. A body that lifts the mask itself gives that up (waitable_children()).
+
+    The first error is raised in the end, but an interrupt goes before any other error, and the one that was delivered
+    goes before the Interrupted that only announced it.
     """
     before = block()
     result = failure = None
     try:
-        try:
-            enter()
-            unblock(before)
-            result = body()
-        finally:
-            block()
+        enter()
+        result = body(before)
     except BaseException as error:
         failure = error
-    # block() once more: an interrupt that came just before the one above kept it from blocking anything.
+    # block() again, for a body that lifted the mask. If it fails, the mask is not to be relied on: that is an error.
     for step in (block,) + cleanup + (lambda: unblock(before),):
         try:
             step()
         except BaseException as error:
-            if failure is None or isinstance(failure, Exception) and not isinstance(error, Exception):
+            if failure is None or isinstance(failure, (Exception, Interrupted)) and not isinstance(error, Exception):
                 failure = error
     if failure is None:
         return result
@@ -307,23 +327,41 @@ def guarded(enter, body, *cleanup):
         failure = None  # or it would refer to itself through this frame, and keep all it saw open until a collection
 
 
-def waitable_children(function):
-    """While SIGCHLD is ignored, the system reaps children and their exit status is lost: subprocess then reports 0.
+def set_sigchld(how):
+    try:
+        signal.signal(signal.SIGCHLD, how)
+    except ValueError:  # not the main thread, which the program never is
+        raise NotLaunched
 
-    A program is born with that if whoever started it ignored the signal. So it is set to its default while
-    ``function`` runs.
+
+def sigchld_ignored():
+    """Whether the system reaps children itself, so that their exit status is lost: subprocess then reports 0.
+
+    A program is born with that if whoever started it ignored the signal. It must be set to its default while a child's
+    status matters.
     """
-    def handle(how):
-        try:
-            signal.signal(signal.SIGCHLD, how)
-        except ValueError:  # not the main thread, which the program never is
-            raise NotLaunched
+    return signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
 
+
+def waitable_children(function):
+    """An ignored SIGCHLD is set to its default while ``function`` runs.
+
+    ``function`` starts a program, which would be born with the signals blocked. So it runs with the mask lifted, and
+    all that is owned here is the disposition of SIGCHLD.
+    """
     @functools.wraps(function)
     def run(*args):
-        if signal.getsignal(signal.SIGCHLD) != signal.SIG_IGN:
+        if not sigchld_ignored():
             return function(*args)
-        return guarded(lambda: handle(signal.SIG_DFL), lambda: function(*args), lambda: handle(signal.SIG_IGN))
+
+        def unmasked(before):
+            unblock(before)
+            try:
+                return function(*args)
+            finally:
+                with contextlib.suppress(Exception):  # guarded() tries again and reports it; an interrupt escapes
+                    block()
+        return guarded(lambda: set_sigchld(signal.SIG_DFL), unmasked, lambda: set_sigchld(signal.SIG_IGN))
     return run
 
 
@@ -368,14 +406,21 @@ class Runner:
                 self.left[key] = process
 
     @staticmethod
-    def collect(stream, deadline):
+    def collect(stream, deadline, check=None):
+        """All that comes until the end of ``stream``, or None. ``check()`` is called at least every POLL seconds."""
         chunks, size = [], 0
-        with selectors.DefaultSelector() as selector:
+        # Not DefaultSelector: that one is a descriptor of its own (epoll), and a lane user's call waits unmasked. An
+        # interrupt before ``with`` holds it, or as it lets go, would leave it open until some garbage collection.
+        with selectors.PollSelector() as selector:
             selector.register(stream, selectors.EVENT_READ)
             while True:
+                if check:
+                    check()
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
+                if remaining <= 0:
                     return None
+                if not selector.select(min(remaining, POLL) if check else remaining):
+                    continue
                 chunk = os.read(stream.fileno(), 65536)
                 if not chunk:
                     return b''.join(chunks)
@@ -462,15 +507,17 @@ class Child:
         except Exception:  # whatever broke, the answer did not come whole; the pass counts that and goes on
             return None
 
-    @waitable_children
     def launch(self, work, timeout):
         if self.left is not None and self.reap(self.left, 0) is None:
             return None
         self.left = None
         deadline = time.monotonic() + timeout
         ends = []  # the ends of the pipe this process still has to close: the reader, then the writer
+        ignored = sigchld_ignored()
 
         def start():
+            if ignored:
+                set_sigchld(signal.SIG_DFL)
             ends.extend(os.pipe())
             me = os.getpid()
             try:
@@ -482,11 +529,13 @@ class Child:
                     os._exit(1)
             os.close(ends.pop())
 
-        def listen():
+        def listen(before):
+            def check():
+                stop_if_interrupted(before)
             # closefd=False: the reader is never handed over, it stays in ``ends``.
             with os.fdopen(ends[0], 'rb', closefd=False) as stream:
-                output = Runner.collect(stream, deadline)
-            status = None if output is None else self.reap(self.left, deadline - time.monotonic())
+                output = Runner.collect(stream, deadline, check)
+            status = None if output is None else self.reap(self.left, deadline - time.monotonic(), check)
             if status is not None:
                 self.left = None  # it has gone, so nothing may be sent to its number any more
             return output if status == 0 else None
@@ -497,7 +546,11 @@ class Child:
             error = close_all(fds)
             if error:
                 raise error
-        return guarded(start, listen, self.kill, self.bury, close)
+
+        def restore():
+            if ignored:
+                set_sigchld(signal.SIG_IGN)
+        return guarded(start, listen, self.kill, self.bury, close, restore)
 
     def kill(self):
         """Kill the child, unless it has ended. If the wait fails, it is killed all the same."""
@@ -547,10 +600,12 @@ class Child:
             os._exit(code)  # no exception, no exit handler and no buffered output of the parent gets past this
 
     @staticmethod
-    def reap(pid, seconds):
+    def reap(pid, seconds, check=None):
         """The child's wait status once it has ended, LOST if nobody can tell it any more, or None if it still runs."""
         deadline, pause = time.monotonic() + seconds, 0.0005
         while True:
+            if check:
+                check()  # before the look: what that finds must reach the caller
             try:
                 ended, status = os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:  # it has gone, and somebody else was told how it ended

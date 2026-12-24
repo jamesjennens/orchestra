@@ -101,10 +101,14 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    anything, so a look that hangs holds no lock and blocks no other `run`. If the list is missing or a close fails, the
    child ends at once and does not look, and the pass counts an error.
 
-   **Ctrl-C, SIGTERM and SIGHUP** are held back for the moments in which the child and its pipe are made or ended, and
-   while an ignored SIGCHLD is changed or put back. They then act at once. Where they cannot be held back, no child is
-   made and the pass counts an error. The child itself never acts on them: this program ends it with SIGKILL. If this
-   program is killed first, the child ends by itself after its look.
+   **Ctrl-C, SIGTERM and SIGHUP** are held back from just before the child is made until it has been ended and its pipe
+   closed. This program asks ten times a second whether one is waiting. If so, it ends the look, and the signal acts as
+   soon as the child has been dealt with (up to one second more if the child does not end). A second Ctrl-C changes
+   nothing about that. A signal that this program was started to ignore (`nohup`) does not end a look. Where the
+   signals cannot be held back, no child is made and the pass counts an error. During a call for a lane user they are
+   not held back; there it is only for the moments in which an ignored SIGCHLD is changed or put back. The child itself
+   never acts on them: this program ends it with SIGKILL. If this program is killed first, the child ends by itself
+   after its look.
 
    sudo runs as root, so this program may not be allowed to stop a call that hangs. It then stops waiting, and the
    **same running process** launches no new call for that user (each pass counts an error) until the old one has
