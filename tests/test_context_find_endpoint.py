@@ -515,5 +515,172 @@ class ClientFindTests(unittest.TestCase):
         self.assertIn('find', client.contributor_command_names())
 
 
+# kittrial-5bb.746: a search that ends past its budget must not leave that budget
+# live in the rows it hands back, and the summary gets its own cutoffs list.
+import time
+
+import decision_attest
+from test_context_find import comment, search as find_search
+
+try:
+    import endpoint as _endpoint_module
+except ImportError:  # pragma: no cover - endpoint imports fcntl (POSIX); a run may also block it
+    _endpoint_module = None
+
+
+class SearchBudgetLifetimeTests(unittest.TestCase):
+    """search() itself, no endpoint: runs on every platform."""
+
+    def test_rows_handed_back_no_longer_charge_the_search_budget(self):
+        now, seen = [0.0], {}
+
+        def decision(prepared):
+            seen['row'] = prepared
+            return {'attestation': 'not-attested', 'title': prepared.get('title'),
+                    'description': prepared.get('description')}
+
+        rows = [row('pp-1', issue_type='decision', comments=[comment('A plain note')])]
+        answer = find_search(rows, decision_reader=decision, clock=lambda: now[0], deadline=1.0)
+        self.assertEqual(['task:pp-1'], [item['pointer'] for item in answer['items']])
+        self.assertEqual([], answer['coverage']['cutoffs'])
+        prepared = seen['row']['comments']
+        self.assertEqual(1, len(prepared))
+        now[0] = 5.0  # the deadline has passed since search() returned
+        try:
+            texts = [item['text'] for item in prepared]
+        except (Exception, context_find._Stop) as error:
+            self.fail('reading a returned comment list raised %s: %s' % (type(error).__name__, error))
+        self.assertEqual(['A plain note'], texts)
+        self.assertEqual([], answer['coverage']['cutoffs'])
+
+    def test_summary_cutoffs_is_a_new_list(self):
+        seen = {}
+
+        def decision(prepared):
+            seen['row'] = prepared
+            return {'attestation': 'not-attested', 'title': prepared.get('title'),
+                    'description': prepared.get('description')}
+
+        rows = [row('pp-1', issue_type='decision', comments=[comment('A plain note')])]
+        answer = find_search(rows, decision_reader=decision)
+        own = seen['row']['comments'].budget.coverage
+        self.assertIsNot(own, answer['coverage'])
+        self.assertIsInstance(own['cutoffs'], set)
+        self.assertIsInstance(answer['coverage']['cutoffs'], list)
+
+
+@unittest.skipIf(_endpoint_module is None, 'endpoint imports fcntl (POSIX-only)')
+class DeadlineRecheckTests(unittest.TestCase):
+    """find_read re-reads stamped decisions after search() returns, past its deadline."""
+
+    setUp = EndpointFindTests.setUp
+    request = EndpointFindTests.request
+    execute = EndpointFindTests.execute
+    decision_grant_fixture = EndpointFindTests.decision_grant_fixture
+    BUDGET = 0.25
+
+    def find(self, request=None, **kwargs):
+        """The find answer: rc 0 and valid JSON, or a failure (never an error)."""
+        try:
+            answer = self.execute(request, **kwargs)
+        except (Exception, context_find._Stop) as error:
+            self.fail('find raised %s: %s' % (type(error).__name__, error))
+        self.assertEqual(0, answer['returncode'], answer)
+        try:
+            return json.loads(answer['stdout'])
+        except ValueError:
+            self.fail('find output is not JSON: %r' % answer['stdout'][:200])
+
+    def past_deadline(self, after_call=1):
+        """Wrap search so that, after call ``after_call``, it returns past its deadline."""
+        search, calls = context_find.search, []
+
+        def wrapped(*args, **kwargs):
+            answer = search(*args, **kwargs)
+            calls.append(answer)
+            if len(calls) == after_call:
+                while time.monotonic() <= kwargs['deadline']:
+                    time.sleep(0.01)
+            return answer
+
+        patches = (mock.patch.object(context_find, 'COMPUTE_SECONDS', self.BUDGET),
+                   mock.patch.object(context_find, 'search', side_effect=wrapped))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return calls
+
+    def commented_decision(self):
+        self.rows.append(row('pp-3', issue_type='decision', comments=[comment('A plain note on this decision')]))
+
+    def assert_decision_answered(self, body, calls, state='not-attested'):
+        self.assertTrue(calls, 'search was not called')
+        for answer in calls:
+            self.assertNotIn('computation-time', answer['coverage']['cutoffs'], 'the fixture search itself ran out')
+        decision = [item for item in body['items'] if item['kind'] == 'decision']
+        self.assertEqual(['task:pp-3'], [item['pointer'] for item in decision])
+        self.assertEqual(state, decision[0]['state'])
+
+    def test_decision_recheck_after_deadline_answers(self):
+        self.commented_decision()
+        calls = self.past_deadline()
+        body = self.find()
+        self.assert_decision_answered(body, calls)
+        self.assertEqual('current', body['stale'])
+
+    def test_confined_decision_recheck_after_deadline_answers(self):
+        self.commented_decision()
+        calls = self.past_deadline()
+        body = self.find(key_projects={self.project})
+        self.assert_decision_answered(body, calls)
+        self.assertEqual('current', body['stale'])
+
+    def test_fresh_decision_recheck_after_deadline_answers(self):
+        # Stale generation: the recheck reads the decision rows of the second search.
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        fresh = copy.deepcopy(self.rows)
+        fresh[-1]['description'] = 'Replacement decision text'
+        self.cache.side_effect = [{'rows': copy.deepcopy(self.rows), 'generation': 'g1'},
+                                  {'rows': fresh, 'generation': 'g2'}]
+        calls = self.past_deadline(after_call=2)
+        with mock.patch('read_cache.project_generation', return_value='g2'):
+            body = self.find(self.request(['orthogonal', '--json']))
+        self.assertEqual(2, len(calls))
+        self.assert_decision_answered(body, calls, state='attestation-stale')
+        self.assertEqual('lagging', body['stale'])
+        self.assertIsNone(body['cursor'])
+
+    def test_damaged_web_authority_member_still_reads_unknown(self):
+        # What the narrowed except still catches: a fault raised while reading web authority.
+        import test_decision_attest as attest
+        path, views = self.decision_grant_fixture()
+        damaged = copy.deepcopy(views['counts'])
+        damaged['agents'][attest.AGENT]['projects'] = 5
+        path.write_text(json.dumps(damaged))
+        body = self.find(self.request(['orthogonal', '--json']))
+        decision = [item for item in body['items'] if item['kind'] == 'decision']
+        self.assertEqual(['unknown'], [item['state'] for item in decision])
+        self.assertEqual('unknown', body['stale'])
+
+    def test_decision_row_fault_is_not_retried_as_unknown_authority(self):
+        # A fault outside the authority check (here, once, while reading the row's
+        # comments) must surface, not become a read with no authority state.
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        reading, calls = decision_attest.reading, []
+
+        def flaky(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise AttributeError("'list' object has no attribute 'add'")
+            return reading(*args, **kwargs)
+
+        with mock.patch.object(decision_attest, 'reading', side_effect=flaky):
+            with self.assertRaises(AttributeError):
+                self.execute(self.request(['orthogonal', '--json']))
+        self.assertEqual(1, len(calls))
+
+
 if __name__ == '__main__':
     unittest.main()
