@@ -2497,11 +2497,30 @@ def _observe_with_signals(path):
     """observe_bundle_private, with SIGTERM and SIGHUP raised as CarrySignal while it runs.
 
     Only a signal left at its default action is mapped: one the caller ignores (nohup) stays ignored.
-    Each handler is restored afterwards."""
+    Each handler is restored afterwards.
+
+    subprocess.run kills its child on an exception only once it is inside ``communicate``. A signal
+    that arrives earlier in it (while Popen starts git) is held back and raised as ``communicate``
+    is entered, so git never outlives carry; one still held back at the end is raised then
+    (kittrial-7tht, R3-02). The interpreter's profile hook reports that entry, with no timer or
+    thread, and is set only while a signal is held back."""
     import signal
     import threading
     installed = {}
+    held = []
+    profile = sys.getprofile()
+    def in_subprocess(frame, name):
+        return frame.f_code.co_name == name and frame.f_globals is vars(subprocess)
+    def owned(frame, event, arg):
+        if event == 'call' and in_subprocess(frame, 'communicate'):
+            raise CarrySignal(held[0])
     def interrupt(signum, frame):
+        while frame is not None and not in_subprocess(frame, 'communicate'):
+            if in_subprocess(frame, 'run'):
+                held.append(signum)
+                sys.setprofile(owned)
+                return
+            frame = frame.f_back
         raise CarrySignal(signum)
     try:
         if threading.current_thread() is threading.main_thread():
@@ -2511,8 +2530,12 @@ def _observe_with_signals(path):
                     installed[signum] = signal.signal(signum, interrupt)
         return observe_bundle_private(path)
     finally:
+        if held:
+            sys.setprofile(profile)
         for signum, previous in installed.items():
             signal.signal(signum, previous)
+        if held:
+            raise CarrySignal(held[0])
 
 
 def _carry_commit(value):
@@ -2720,7 +2743,9 @@ def premerge(args, cli):
         config = _local_config(cli.config)
         read = request(config, cli.project, cli.actor, [options.task], 'review')
     except (ValueError, RuntimeError, OSError) as exc:
-        return read_failed(_one_line(str(exc), PREMERGE_STDERR_MAX))
+        # kittrial-dt23 (C-R750S2-31): the fixed sentence first, as for a nonzero read status.
+        shown = _one_line(str(exc), PREMERGE_STDERR_MAX)
+        return read_failed(PREMERGE_READ_FAILED + (': ' + shown if shown else ''))
     if not isinstance(read, dict) or type(read.get('returncode')) is not int:
         return read_failed(PREMERGE_READ_FAILED)
     if read['returncode']:
