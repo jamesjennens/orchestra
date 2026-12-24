@@ -50,6 +50,7 @@ from pathlib import Path
 # kit's validators (validate_backup_status, validate_backup_copy_run), which this module hands through.
 REAL_KIT = @REAL_KIT@
 PAIR = ('http-state.json', 'http-state.json.records.sqlite3')
+SPARSE_PAST = 64 * 1024 * 1024
 
 
 def _real():
@@ -132,6 +133,15 @@ def main():
         else:
             (backups / PAIR[0]).write_text('{"schema_version":1,"fixture":true}')
             (backups / PAIR[1]).write_bytes(b'fixture records')
+            if flag('records-bytes'):
+                # kittrial-kmzx r4 A-R3-01: a records file of the size named, up to 64 MiB written out, past that a
+                # sparse file of zeros (the test of the bound never writes it out).
+                size = int((fake / 'records-bytes').read_text())
+                with open(str(backups / PAIR[1]), 'wb') as handle:
+                    if size > SPARSE_PAST:
+                        handle.truncate(size)
+                    else:
+                        handle.write((b'fixture records ' * (size // 16 + 1))[:size])
             http = {'status': 'complete', 'path': str(root / PAIR[0]), 'origin': 'default',
                     'files': [{'name': f, 'bytes': (backups / f).stat().st_size} for f in PAIR]}
             if flag('http-degraded'):        # both files there, but the backup says the web state is degraded
@@ -169,11 +179,27 @@ def main():
             # bytes) after this ship's backup finished and before its copy reads it.
             records = backups / PAIR[1]
             records.write_bytes(bytes(reversed(records.read_bytes())))
+        if flag('backup-during-copy-tail'):
+            # kittrial-kmzx r4 A-R3-01: as backup-during-copy, but only the last byte changes (past the first 64 KiB
+            # when the file is larger).
+            records = backups / PAIR[1]
+            data = bytearray(records.read_bytes())
+            data[-1] ^= 0xff
+            records.write_bytes(bytes(data))
         for f in PAIR:
             if (backups / f).is_file():      # whichever are present, as the kit does: a leftover too
-                shutil.copy2(str(backups / f), str(dest / f))
+                if (backups / f).stat().st_size > SPARSE_PAST:
+                    with open(str(dest / f), 'wb') as handle:     # the fixture's own sparse file, copied sparse
+                        handle.truncate((backups / f).stat().st_size)
+                else:
+                    shutil.copy2(str(backups / f), str(dest / f))
                 os.chmod(str(dest / f), 0o600)
                 http.append({'name': f, 'bytes': (dest / f).stat().st_size})
+        if flag('backup-after-copy'):
+            # kittrial-kmzx r4 A-R3-03 (M3a): another backup replaces one half of the pair after the copy has read it,
+            # so the copy matches what ship measured before, and the source no longer does.
+            records = backups / PAIR[1]
+            records.write_bytes(bytes(reversed(records.read_bytes())))
         full = None
         if not skipped:
             shutil.copy2(str(backups / 'backup-status.json'), str(dest / 'backup-status.json'))
@@ -378,6 +404,11 @@ case "$1" in
     exit 0 ;;
   start)
     [ -f "$FAKE_DIR/start-fail-before-pre" ] && exit 1    # r3: systemd refuses before any ExecStartPre runs
+    # kittrial-kmzx r4 A-R3-02/03: with the FIFO $FAKE_DIR/start-hold there, this start says it is held and waits
+    # before its ExecStartPre (the orc.sh start that asked holds orc.lock, and its gate.admit is written).
+    if [ -p "$FAKE_DIR/start-hold" ]; then
+      mv "$FAKE_DIR/start-hold" "$FAKE_DIR/start-hold.$$" 2>/dev/null && { : > "$FAKE_DIR/start-held"; cat "$FAKE_DIR/start-hold.$$" > /dev/null; rm -f "$FAKE_DIR/start-hold.$$"; }
+    fi
     unit=$units/$2; [ -f "$loaded/$2" ] && unit=$loaded/$2
     if [ -f "$unit" ]; then
       # Run as systemd runs them: the effective entries, a fresh environment, no descriptor of the caller's
@@ -452,13 +483,19 @@ class Machine:
         self.here.mkdir(parents=True)
         shutil.copy2(str(ORC), str(self.here / 'orc.sh'))
         kit = self.base / 'install' / 'current' / 'kit'
+        # kittrial-kmzx r4 A-R3-04: with FAKE_DIR/slow-exec, the service's exec waits that many seconds first (a slow
+        # child: its pid runs no office service yet and holds no runtime lock).
         write_exec(self.base / 'install' / 'current' / 'python-runtime' / 'python' / 'bin' / 'python3.12',
-                   '#!/bin/sh\nexec %s "$@"\n' % sys.executable)
+                   '#!/bin/sh\nif [ -n "$FAKE_DIR" ] && [ -f "$FAKE_DIR/slow-exec" ] && [ "${1##*/}" = office_service.py ] '
+                   '&& [ "$2" = run ]; then : > "$FAKE_DIR/slow-exec-started"; sleep "$(cat "$FAKE_DIR/slow-exec")"; fi\n'
+                   'exec %s "$@"\n' % sys.executable)
         write_exec(kit / 'admin.py', FAKE_ADMIN)
         write_exec(kit / 'office_service.py', FAKE_SERVICE)
         write_exec(kit / 'tools' / 'office_verify.py', FAKE_SERVICE)
         (self.base / 'runtime').mkdir(parents=True)
         (self.base / 'logs').mkdir(parents=True)
+        # kittrial-kmzx r4 A-R3-02: BASE as setup makes it (umask 077), whatever the umask of the test run.
+        os.chmod(str(self.base), 0o700)
         (self.base / 'office.json').write_text('{}')
 
     def conf(self, **extra):
@@ -2968,6 +3005,312 @@ class RuntimeKeptR3(TakeOverBase):
         self.assertEqual(len(kept), 1, kept)
         self.assertEqual(tree(kept[0]), before)
         self.assertEqual(read(kept[0] / 'projects' / 'spare-own' / 'note'), 'the spare kept this')
+
+
+# ---------------------------------------------------------------------------------------------------
+# kittrial-kmzx r4 (ADDENDUM-office2m-r4-1): A-R3-01 to A-R3-04.
+# ---------------------------------------------------------------------------------------------------
+
+WEB_MAX = 1024 * 1024 * 1024     # the bound orc.sh states for each web-state file and the completeness record
+
+
+class LargeWebStateR4(ShipRig):
+    """A-R3-01 (MUST 7): web-snapshot reads each file to its end (no 64 KiB cut) under a stated bound, and refuses a
+    file over the bound by name; it never measures part of a file."""
+
+    def test_a_records_file_of_one_mib_ships_and_its_whole_sha256_is_recorded(self):
+        import hashlib
+        (self.rig.fake / 'records-bytes').write_text(str(1024 * 1024))
+        result = self.ship()
+        self.assertEqual(result.returncode, 0, text(result))
+        copy = self.s.base / 'copies' / self.copies()[-1]
+        records = copy / 'http-state.json.records.sqlite3'
+        self.assertEqual(records.stat().st_size, 1024 * 1024)
+        entry = json.loads((copy / 'orc-ship.json').read_text())['web_state']['http-state.json.records.sqlite3']
+        self.assertEqual(entry, {'bytes': 1024 * 1024, 'sha256': hashlib.sha256(records.read_bytes()).hexdigest()})
+
+    def test_a_change_past_the_first_64_kib_during_the_ship_stops_it_and_is_named(self):
+        (self.rig.fake / 'records-bytes').write_text(str(1024 * 1024))
+        (self.rig.fake / 'backup-during-copy-tail').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('changed while this ship copied it (another backup ran)', text(result))
+        self.assertEqual(self.copies(), [])
+
+    def test_a_records_file_over_the_bound_is_refused_by_name_and_nothing_is_shipped(self):
+        (self.rig.fake / 'records-bytes').write_text(str(WEB_MAX + 1))
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('http-state.json.records.sqlite3 is larger than %d bytes' % WEB_MAX, text(result))
+        self.assertIn('NOT SHIPPED', text(result))
+        self.assertEqual(self.copies(), [])
+
+
+class StartHold:
+    """The next fake ``systemctl start`` waits before its ExecStartPre until ``release``: the orc.sh start that asked
+    holds orc.lock, and the admission record it wrote (gate.admit) is there."""
+
+    def __init__(self, rig):
+        self.fifo = rig.fake / 'start-hold'
+        self.held = rig.fake / 'start-held'
+        os.mkfifo(str(self.fifo))
+
+    def wait(self):
+        return wait_for(self.held, 60)
+
+    def release(self):
+        for name in os.listdir(str(self.fifo.parent)):
+            if name.startswith('start-hold.'):
+                try:
+                    fd = os.open(str(self.fifo.parent / name), os.O_WRONLY | os.O_NONBLOCK)
+                except OSError:
+                    continue
+                os.close(fd)
+
+
+def give_to_another_user(path):
+    """Make ``path`` owned by a user id that is not this process's, or skip the test. As root: chown. Otherwise
+    through a user namespace that maps one of this user's subordinate ids (newuidmap, newgidmap, /etc/subuid)."""
+    if root_here():
+        os.chown(str(path), 65534, 65534)
+        return
+    import pwd
+    me = pwd.getpwuid(os.getuid()).pw_name
+
+    def first_sub(table, uid):
+        try:
+            for line in Path(table).read_text().splitlines():
+                parts = line.split(':')
+                if len(parts) == 3 and parts[0] in (me, str(uid)):
+                    return int(parts[1])
+        except OSError:
+            return None
+        return None
+    subuid, subgid = first_sub('/etc/subuid', os.getuid()), first_sub('/etc/subgid', os.getgid())
+    tools = [shutil.which(t) for t in ('unshare', 'newuidmap', 'newgidmap')]
+    if subuid is None or subgid is None or not all(tools):
+        raise unittest.SkipTest('no way to make a file of another user here (not root; no unshare/newuidmap/'
+                                'newgidmap or no subordinate ids)')
+    child = subprocess.Popen([tools[0], '-U', 'sh', '-c', 'read go; chown 1:1 "$1"', 'sh', str(path)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        own = os.readlink('/proc/self/ns/user')
+        end = time.time() + 10
+        while time.time() < end:
+            try:
+                if os.readlink('/proc/%d/ns/user' % child.pid) != own:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        maps = [subprocess.run([tools[1], str(child.pid), '0', str(os.getuid()), '1', '1', str(subuid), '1'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT),
+                subprocess.run([tools[2], str(child.pid), '0', str(os.getgid()), '1', '1', str(subgid), '1'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)]
+        out, _ = child.communicate(b'go\n', timeout=30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    if any(m.returncode for m in maps) or child.returncode or os.stat(str(path)).st_uid == os.getuid():
+        raise unittest.SkipTest('could not make a file of another user here: %s %s' % (
+            b' '.join(m.stdout for m in maps).decode(errors='replace'), out.decode(errors='replace')))
+
+
+class AdmissionBindingR4(TwoMachines):
+    """A-R3-02 (MUST 1, security) and A-R3-03 M1, M2a, M2b: the admission record counts only for the pid that holds
+    orc.lock itself, once, at the marker's epoch, in a BASE and a record of the service user that no one else can
+    write. Each test holds a real managed  orc.sh start  inside systemctl start (after it wrote gate.admit, before
+    its ExecStartPre), runs a gate of its own against the record, then lets the start finish."""
+
+    def setUp(self):
+        super().setUp()
+        self.service_on(self.p)
+        self.hold = StartHold(self.rig)
+        self.others = []
+        self.start = popen(self.p, 'start')
+        self.assertTrue(self.hold.wait(), 'the start never reached systemctl start')
+        self.ga = self.p.base / 'gate.admit'
+        self.apid = int(self.ga.read_text().split()[0])
+
+    def tearDown(self):
+        try:
+            self.finish_start()
+        finally:
+            super().tearDown()
+
+    def finish_start(self):
+        for other in self.others:
+            if other.poll() is None:
+                os.killpg(other.pid, signal.SIGKILL)
+            other.communicate(timeout=10)
+        # The record as the start wrote it, so the start's own gate (systemd's ExecStartPre) is admitted.
+        os.chmod(str(self.p.base), 0o700)
+        for name in os.listdir(str(self.p.base)):
+            if name.startswith('gate.admit'):
+                os.unlink(str(self.p.base / name))
+        self.ga.write_text('%d 1\n' % self.apid)
+        self.hold.release()
+        finish(self.start)
+
+    def plant(self, line):
+        for name in os.listdir(str(self.p.base)):
+            if name.startswith('gate.admit'):
+                os.unlink(str(self.p.base / name))
+        self.ga.write_text(line)
+
+    def gate_waits(self, why):
+        """A gate run now must not be admitted by the record: it waits for orc.lock (which the start holds)."""
+        gate = popen(self.p, 'gate')
+        self.others.append(gate)
+        time.sleep(2)
+        if gate.poll() is not None:
+            rc, out, err = finish(gate)
+            self.fail('%s: the gate ended (rc=%s) while the start held orc.lock: %s' % (why, rc, out + err))
+        os.killpg(gate.pid, signal.SIGKILL)
+        finish(gate, 10)
+
+    def test_the_record_of_the_start_that_holds_the_lock_admits_once(self):
+        # M1: the record is taken by one rename; a second gate finds nothing and waits for the lock.
+        rc, out, err = finish(popen(self.p, 'gate'), 30)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('gate: admitted by  orc.sh start  (pid %d)' % self.apid, out + err)
+        self.assertEqual(sorted(n for n in os.listdir(str(self.p.base)) if n.startswith('gate.admit')), [])
+        self.gate_waits('a second gate after the record was used')
+
+    def test_a_record_naming_a_waiting_start_that_does_not_hold_the_lock_is_refused(self):
+        # M2a and the agy probe 3b: a second  orc.sh start  waits for orc.lock; a record naming it must not count.
+        waiting = popen(self.p, 'start')
+        self.others.append(waiting)
+        time.sleep(1)
+        self.assertIsNone(waiting.poll(), 'the second start did not wait for the lock')
+        self.plant('%d 1\n' % waiting.pid)
+        self.gate_waits('a record naming a start that waits for the lock')
+
+    def test_a_record_naming_a_process_that_only_looks_like_a_start_is_refused(self):
+        # agy probe 3c: a process whose argv is  <cat> orc.sh start  holds no lock.
+        fifo = self.rig.top / 'start'
+        os.mkfifo(str(fifo))
+        cat = subprocess.Popen(['cat', str(self.p.here / 'orc.sh'), 'start'], cwd=str(self.rig.top),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.others.append(cat)
+        self.plant('%d 1\n' % cat.pid)
+        self.gate_waits('a record naming a process that is not the start holding the lock')
+
+    def test_a_record_at_another_epoch_than_the_marker_is_refused(self):
+        # M2b: the right pid (the start holding the lock), the wrong epoch.
+        self.plant('%d 2\n' % self.apid)
+        self.gate_waits('a record at epoch 2 while the marker says epoch 1')
+
+    def test_a_record_owned_by_another_user_is_refused(self):
+        self.plant('%d 1\n' % self.apid)
+        os.chmod(str(self.ga), 0o644)
+        give_to_another_user(self.ga)
+        self.gate_waits('a record owned by another user')
+
+    def test_a_base_folder_writable_by_its_group_is_refused(self):
+        os.chmod(str(self.p.base), 0o770)
+        self.gate_waits('a BASE writable by its group')
+
+
+class UnmanagedStartHoldsTheLockR4(TwoMachines):
+    """A-R3-04 (MUST 1): a background (unmanaged) start keeps orc.lock until its child holds office-service.lock (or
+    has visibly failed), so a fence or a second start in that window waits and then sees the service."""
+
+    def setUp(self):
+        super().setUp()
+        (self.rig.fake / 'slow-exec').write_text('3')
+
+    def start_in_the_window(self):
+        start = popen(self.p, 'start')
+        self.assertTrue(wait_for(self.rig.fake / 'slow-exec-started', 60), 'the service child never started')
+        return start
+
+    def test_a_fence_in_the_window_waits_and_stops_the_service(self):
+        start = self.start_in_the_window()
+        fence = popen(self.p, 'fence', '2')
+        time.sleep(1)
+        fence_waited = fence.poll() is None
+        rc, out, err = finish(fence)
+        start_rc, start_out, start_err = finish(start)
+        self.assertTrue(fence_waited, 'the fence did not wait for the start that is starting its child: %s' % (out + err))
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out.strip().splitlines()[-1:], [ACK % 2], out + err)
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+        time.sleep(4)          # past the child's slow exec: nothing may come up on the fenced machine
+        self.assertFalse(serving(self.p.base / 'runtime'),
+                         'a fenced machine serves its runtime: %s' % (start_out + start_err))
+
+    def test_a_second_start_in_the_window_is_refused_as_already_running(self):
+        start = self.start_in_the_window()
+        second = popen(self.p, 'start')
+        rc, out, err = finish(second)
+        finish(start)
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn('already running', out + err)
+        self.assertEqual(len(run_pids(self.rig, self.p.base / 'runtime')), 1, read(self.rig.fake / 'run-pids'))
+
+
+class ShipRecordRequiredR4(TwoMachines):
+    """A-R3-03 M5: a copy without orc-ship.json (an r2 copy) is refused by receive, take-over and the drill."""
+
+    def setUp(self):
+        super().setUp()
+        self.rig.same_name(True)
+        self.p.service_running()
+        result = self.p.run('ship')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.stamp = (self.s.base / 'copies' / 'last').read_text().strip()
+
+    def strip_record(self, copy):
+        os.chmod(str(copy), 0o700)
+        (copy / 'orc-ship.json').unlink()
+        subprocess.run('find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
+                       shell=True, cwd=str(copy), check=True)
+
+    def test_receive_refuses_a_copy_without_the_ship_record(self):
+        src = self.rig.top / 'r2' / self.stamp
+        shutil.copytree(str(self.s.base / 'copies' / self.stamp), str(src))
+        shutil.rmtree(str(self.s.base / 'copies' / self.stamp))
+        self.strip_record(src)
+        stream = self.rig.top / 'r2.tar'
+        with tarfile.open(str(stream), 'w') as tar:
+            tar.add(str(src), arcname=self.stamp)
+        result = self.s.run('receive', self.stamp, stdin=stream.read_bytes())
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('orc-ship.json is missing', text(result))
+        self.assertFalse((self.s.base / 'copies' / self.stamp).exists())
+
+    def test_take_over_refuses_a_copy_without_the_ship_record(self):
+        self.strip_record(self.s.base / 'copies' / self.stamp)
+        (self.p.home / '.fake-systemd-active').unlink()
+        self.service_on(self.s)
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('copy %s does not check out; passing over it' % self.stamp, text(result))
+        self.assertIn('no copy here checks out', text(result))
+        self.assertEqual(self.s.role_now(), ['spare', '1'])
+        self.assertFalse(self.s.is_running())
+
+    def test_the_drill_refuses_a_copy_without_the_ship_record(self):
+        self.strip_record(self.s.base / 'copies' / self.stamp)
+        result = self.s.run('drill')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('copy %s does not check out; passing over it' % self.stamp, text(result))
+        self.assertIn('no copy checks out', text(result))
+        self.assertEqual([c for c in self.rig.calls() if ' restore-new ' in c and '--help' not in c], [])
+
+
+class WebAfterCopyR4(ShipRig):
+    """A-R3-03 M3a: a backup that replaces the source after the copy read it (the copy matches what ship measured
+    before) stops the ship by the after-copy compare, and is named."""
+
+    def test_a_backup_after_the_copy_read_the_pair_stops_the_ship(self):
+        (self.rig.fake / 'backup-after-copy').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('changed while this ship copied it (another backup ran)', text(result))
+        self.assertEqual(self.copies(), [])
 
 
 # CI addendum W-03: the module is imported on Windows, where os.getuid and the rest do not exist. The import must not
