@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Stage a folder for a lane on this host, so that a failed stage stops everything after it.
 
-  stage.py task --user U --task N SRC     make work/N in U's home folder: in/ (SRC), work/tmp/ and out/
-  stage.py into --user U --dest D SRC     make the folder D (absolute, or below U's home folder)
+  stage.py task --user U --task N --receipt R SRC   make work/N in U's home folder: in/ (SRC), work/tmp/, out/
+  stage.py into --user U --dest D --receipt R SRC   make the folder D (absolute, or below U's home folder)
+  stage.py type --user U --dest IN --receipt R -- TYPER ARGS...
+                                                    run TYPER, only if R says that IN was just staged for U
 
 SRC is only read. The lane gets a checked, read-only copy with one top-level sums file, SHA256SUMS.stage.
-On failure nothing stands under the final name, stdout is empty, the reason is on stderr and the exit code
-is not 0 (1 refused, 2 usage). See README.md beside this file.
+On failure nothing stands under the final name, there is no receipt, stdout is empty, the reason is on stderr
+and the exit code is not 0 (1 refused, 2 usage). `type` passes TYPER's exit code on. See README.md beside
+this file.
 """
 import sys
 if sys.version_info < (3, 10):
@@ -19,6 +22,8 @@ if sys.version_info < (3, 10):
 import argparse
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -51,6 +56,20 @@ def prepare(source, copy, require_sums):
     return stagelib.write_sums(copy, STAGE_SUMS, files, prefix='./'), len(files)
 
 
+def clear_receipt(args):
+    """First of all, whatever fails later: an older receipt must not let this stage's message be typed."""
+    if not args.receipt:
+        raise Refused('--receipt is empty')
+    if stagelib.inside(args.receipt, args.source):
+        raise Refused('%s is inside the source, which is only read' % args.receipt)
+    if stagelib.read_receipt(args.receipt) is not None:
+        os.unlink(args.receipt)
+    parent = os.path.dirname(os.path.abspath(args.receipt))
+    os.makedirs(parent, exist_ok=True)
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise Refused('the receipt cannot be written in %s' % parent)
+
+
 def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
     far = stagelib.lane(stagelib.account(args.user))
     if not os.path.isdir(args.source):
@@ -74,23 +93,55 @@ def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
         final = stagelib.put(PROGRAM, far, dest, copy, STAGE_SUMS, folders_there, into)
         if keep is not None:
             stagelib.change_modes(copy, stagelib.read_only)
+        staged = final if into == '.' else final + '/' + into
+        stagelib.write_receipt(args.receipt, args.user, staged, sums, count)
         done = True
     finally:
         if keep is None or not done:
             stagelib.remove_tree(copy)
-    staged = final if into == '.' else final + '/' + into
     print('staged %s stage=%s files=%d' % (staged, sums[:8], count))
     return 0
 
 
 def task(args):
+    clear_receipt(args)
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', args.task):
         raise Refused('not a task folder name: %r' % args.task)
     return stage(args, 'work/' + args.task, ('in', 'work/tmp', 'out'), 'in')
 
 
 def into(args):
+    clear_receipt(args)
     return stage(args, stagelib.far_path(args.dest), keep=args.keep_stage, open_to_all=True)
+
+
+def type_(args):
+    """The gate: TYPER runs only with a receipt for exactly this folder, which must still be what was staged."""
+    if not args.typer:
+        args.usage('give the typer and its arguments after --')
+    far = stagelib.lane(stagelib.account(args.user))
+    dest = stagelib.far_path(args.dest)
+    receipt = stagelib.read_receipt(args.receipt)
+    if receipt is None:
+        raise Refused('there is no receipt %s: nothing was staged, or it was typed already. Nothing is typed'
+                      % args.receipt)
+    if receipt['user'] != args.user:
+        raise Refused('the receipt is for %s, not for %s. Nothing is typed' % (receipt['user'], args.user))
+    what = 'the check of %s' % dest
+    sums, count, there = stagelib.answer(
+        stagelib.ask(far(stagelib.script(stagelib.LOOK, dest, STAGE_SUMS)), what),
+        rb'verified\n([0-9a-f]{64})\n *([0-9]+)\n(/[^\n]*)\nend\n', what)
+    if there != receipt['dest']:
+        raise Refused('the receipt is for %s, not for %s. Nothing is typed' % (receipt['dest'], there))
+    if sums != receipt['sums'] or int(count) != receipt['files'] + 1:       # + 1: the sums file itself
+        raise Refused('%s is not what was staged any more. Nothing is typed' % there)
+    if shutil.which(args.typer[0]) is None:
+        raise Refused('there is no program %s. Nothing is typed' % args.typer[0])
+    used = args.receipt + '.used'
+    stagelib.read_receipt(used)                         # refuses to replace anything but a receipt
+    os.replace(args.receipt, used)                      # whoever moves it first is the only one to type
+    code = subprocess.run(args.typer).returncode
+    return code if code >= 0 else 128 - code
 
 
 def main(argv=None):
@@ -98,6 +149,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     staging = argparse.ArgumentParser(add_help=False)
     staging.add_argument('--user', required=True, help="the lane's account on this host")
+    staging.add_argument('--receipt', required=True, metavar='R',
+                         help='the receipt to write here, last of all; an older one is removed first')
     staging.add_argument('--require-sums', action='store_true',
                          help='refuse a source without a top-level SHA256SUMS')
     staging.add_argument('source', metavar='SRC', help='the folder to stage; it is only read')
@@ -110,7 +163,19 @@ def main(argv=None):
                      help="the folder to make: absolute, or below the lane's home folder")
     one.add_argument('--keep-stage', metavar='S', help='keep the checked copy here; S must not exist yet')
     one.set_defaults(run=into)
+    one = commands.add_parser('type', allow_abbrev=False, usage='%(prog)s --user U --dest IN --receipt R -- TYPER ...',
+                              help='run TYPER only after a good stage')
+    one.add_argument('--user', required=True, help="the lane's account on this host")
+    one.add_argument('--dest', required=True, metavar='IN', help='the staged folder the message is about')
+    one.add_argument('--receipt', required=True, metavar='R', help='the receipt of that stage; it works once')
+    one.set_defaults(run=type_, usage=one.error)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    typer = []
+    if argv[:1] == ['type'] and '--' in argv:           # split here: everything after the first -- is the typer's
+        cut = argv.index('--')
+        argv, typer = argv[:cut], argv[cut + 1:]
     args = parser.parse_args(argv)
+    args.typer = typer
     try:
         return args.run(args)
     except (Refused, OSError) as error:

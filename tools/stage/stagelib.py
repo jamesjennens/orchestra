@@ -7,6 +7,7 @@ coreutils, findutils and tar. Every path goes there as an argument, never as she
 Every failure is a Refused: the program prints it on stderr, prints nothing on stdout and exits non-zero.
 """
 import hashlib
+import json
 import os
 import posixpath
 import re
@@ -17,12 +18,15 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 SOURCE_SUMS = 'SHA256SUMS'
 STAGE_SUMS = 'SHA256SUMS.stage'
 BLOCK = 1024 * 1024
 SUMS_LINE = re.compile(r'([0-9a-fA-F]{64}) [ *](.+)')
 HEX = re.compile(r'[0-9a-f]{64}')
+RECEIPT = 'kit-stage-receipt-v1'
+RECEIPT_FIELDS = {'schema': str, 'user': str, 'dest': str, 'sums': str, 'files': int}
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
 
 
@@ -195,6 +199,40 @@ def check_sums(root, name, files):
     return sorted(there - listed - {name})
 
 
+# ---- the receipt -------------------------------------------------------------------------------------------
+
+def read_receipt(path):
+    """The receipt at path, or None when nothing is there. Anything else that is there is Refused."""
+    if not os.path.lexists(path):
+        return None
+    problem = Refused('%s is there and is not a receipt of stage.py: it is left alone' % path)
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise problem
+    with open(path, 'rb') as handle:
+        data = handle.read(65536)
+    try:
+        found = json.loads(data.decode('utf-8'))
+    except (ValueError, RecursionError):
+        raise problem
+    if not isinstance(found, dict) or {name: type(value) for name, value in found.items()} != RECEIPT_FIELDS \
+            or found['schema'] != RECEIPT:
+        raise problem
+    return found
+
+
+def write_receipt(path, user, dest, sums, files):
+    """Write the receipt whole, through a temporary file and a rename."""
+    handle, partial = tempfile.mkstemp(prefix='.receipt-', dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8', newline='\n') as stream:
+            json.dump({'schema': RECEIPT, 'user': user, 'dest': dest, 'sums': sums, 'files': files}, stream)
+            stream.write('\n')
+        os.replace(partial, path)
+    except BaseException:
+        os.unlink(partial)
+        raise
+
+
 # ---- the far side ------------------------------------------------------------------------------------------
 
 def lane(user):
@@ -256,6 +294,13 @@ cd / || exit 1
 if [ -e "$3" ] || [ -L "$3" ]; then no "CLASH: $3 appeared meanwhile"; fi
 mv -T -- "$1" "$3" || exit 1
 printf 'sealed\n%s\nend\n' "$got"
+'''
+
+#: dest, sums name: what stands there now.
+LOOK = r'''
+place "$1"
+inspect "$d" "$2"
+printf 'verified\n%s\n%s\n%s\nend\n' "$got" "$n" "$d"
 '''
 
 

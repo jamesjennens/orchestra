@@ -6,8 +6,8 @@ side must be Linux with GNU coreutils, findutils and tar.
 
 ## `stage.py`: stage
 
-    python3 stage.py task --user U --task N SRC
-    python3 stage.py into --user U --dest D [--keep-stage S] SRC
+    python3 stage.py task --user U --task N --receipt R SRC
+    python3 stage.py into --user U --dest D --receipt R [--keep-stage S] SRC
 
 `task` makes `work/N` in U's home folder, with `in/` (the staged files, read-only), `work/tmp/` and `out/`.
 `into` makes the one folder D. Both reach the lane through `sudo -n -H -u U`, which finds its home folder.
@@ -24,3 +24,26 @@ side must be Linux with GNU coreutils, findutils and tar.
   retry does not need that, as it uses a new partial name.
 - **Refused:** symbolic links, devices and the like, names with a control character or a backslash,
   unreadable files, and a source with no files.
+
+## `stage.py type`: the gate before the typing step
+
+    python3 stage.py type --user U --dest IN --receipt R -- TYPER ARGS...
+
+An exit code is lost under `;`, in a pipe into `tail`, and where the shell suspends `set -e`. So a stage also
+writes a **receipt** at R, last of all, and removes an older one first of all. The gate runs TYPER only if R
+is there, names this user and this folder, and the folder still has exactly the staged files, read as the
+lane. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on. Otherwise
+TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
+
+A typer that is called directly skips the gate. R is never written over a file that is not a receipt.
+
+## Moving from hand-written scripts
+
+Where a script staged with one line and typed with the next (here for the lane `$L`, the task `$J`, the
+message file `$F` and your typer `type.sh`):
+
+    R=~/stages/$J.receipt
+    python3 KIT/tools/stage/stage.py task --user "$L" --task "$J" --require-sums --receipt "$R" ~/stages/"$J" || exit 3
+    python3 KIT/tools/stage/stage.py type --user "$L" --dest "work/$J/in" --receipt "$R" -- bash type.sh "$L" "$F"
+
+No `chmod` and no `sha256sum -c` is needed before the first line: it does both on its own copy.
