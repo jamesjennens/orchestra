@@ -67,6 +67,15 @@ its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folde
 On failure there is no NAME, stdout is empty and the reason is on stderr. A partial folder that is left beside
 it is named there, for you to remove. Links are refused, also hard links: a lane delivers plain files.
 
+## `pm_deliver.py push`: copy a locked delivery to another host
+
+    python3 pm_deliver.py push --host H --from deliveries/NAME --to inbox/NAME
+
+The folder's `SHA256SUMS` must verify and list every other file, as `pull` leaves it. Three ssh calls, as the
+ssh account itself, without sudo: is `--to` free (it may be relative to the home folder there), `tar -xf -`
+and nothing else, then check, make read-only and rename. A failed partial folder stays on that host and is
+named on stderr.
+
 ## Moving from hand-written scripts
 
 Where a script staged with one line and typed with the next (here for the lane `$L`, the task `$J`, the

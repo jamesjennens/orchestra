@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Copy a lane's delivery from its host, checked before and after, with nothing but tar in the tar stream.
+"""Copy a lane's delivery, checked before and after, with nothing but tar in the tar stream.
 
   pm_deliver.py pull --host H --user LANE --out OUTDIR --marker DONE-X --to deliveries/NAME
+  pm_deliver.py push --host H --from deliveries/NAME --to inbox/NAME
 
-ssh call A runs the checks and answers in fixed lines. Only if they pass, ssh call B runs tar and nothing
-else. What arrived is checked again. On failure there is no --to folder, stdout is empty, the reason is on
+pull: ssh call A runs the checks and answers in fixed lines. Only if they pass, ssh call B runs tar and
+nothing else. What arrived is checked again. push copies such a folder on to another host: is --to free, tar
+and nothing else, check and rename. On failure there is no --to folder, stdout is empty, the reason is on
 stderr and the exit code is not 0 (1 refused, 2 usage). See README.md beside this file.
 """
 import sys
@@ -158,6 +160,23 @@ def pull(args):
     return 0
 
 
+def push(args):
+    far = stagelib.host(args.host)
+    dest = stagelib.far_path(args.to)
+    if not os.path.isdir(args.source):
+        raise Refused('there is no folder %r' % args.source)
+    files = stagelib.walk(args.source)[1]
+    if SOURCE_SUMS not in files:
+        raise Refused('%s has no top-level %s' % (args.source, SOURCE_SUMS))
+    unlisted = stagelib.check_sums(args.source, SOURCE_SUMS, files)
+    if unlisted:
+        raise Refused('not in %s: %s' % (SOURCE_SUMS, ', '.join(unlisted)))
+    sums = stagelib.digest_of(os.path.join(args.source, SOURCE_SUMS))
+    final = stagelib.put(PROGRAM, far, dest, args.source, SOURCE_SUMS)
+    print('pushed %s:%s sums=%s files=%d' % (args.host, final, sums[:8], len(files) - 1))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog=PROGRAM, description=__doc__.split('\n\n')[0], allow_abbrev=False)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -170,6 +189,12 @@ def main(argv=None):
     one.add_argument('--allow-unlisted', action='append', default=[], metavar='NAME',
                      help="accept this file although the lane's SHA256SUMS does not list it (repeatable)")
     one.set_defaults(run=pull)
+    one = commands.add_parser('push', allow_abbrev=False, help='copy a locked delivery to another host')
+    one.add_argument('--host', required=True, metavar='H', help='the ssh name of that host')
+    one.add_argument('--from', required=True, dest='source', metavar='FOLDER',
+                     help='a folder whose SHA256SUMS lists every other file in it, as pull leaves it')
+    one.add_argument('--to', required=True, help='the folder to make there: absolute, or below the home folder')
+    one.set_defaults(run=push)
     args = parser.parse_args(argv)
     try:
         return args.run(args)
