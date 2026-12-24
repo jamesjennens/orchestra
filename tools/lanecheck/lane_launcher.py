@@ -10,7 +10,7 @@ terminal and its session name typed by a person. That stops an accident; it cann
 agent that runs under the owner's account and works a terminal.
 
 Nothing in the kit runs a launcher. Exit 0: done. 2: refused, and nothing was made or started. 1: a start was
-tried, and it is not known that the lane runs.
+tried, and it is not known that the lane runs; or a launcher was written, and a crash of the host may undo it.
 Nothing here imports a POSIX-only module at module level.
 """
 import sys
@@ -22,6 +22,7 @@ if sys.version_info < (3, 10):
                      % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
     sys.exit(2)
 import argparse
+import errno
 import os
 import re
 import secrets
@@ -51,7 +52,7 @@ class Refusal(Exception):
 
 
 class Unknown(Exception):
-    """A start was tried, and it is not known that the lane runs."""
+    """A start was tried, and it is not known that the lane runs; or a launcher was written and may not last."""
 
 
 # ------------------------------------------------------------------------------------- the commands
@@ -128,7 +129,9 @@ def make(user, session, script_roots, host, ids, accounts=None, login_defs=lane_
 
 
 def _replace(folder, name, data):
-    """Write ``name`` in the open folder by a new file and a rename, so that no half of it is ever there."""
+    """Write ``name`` in the open folder by a new file and a rename, so that no half of it is ever there.
+
+    The folder is synced too: until then a crash of the host can bring the old file back."""
     new = '.%s.%s.new' % (name, secrets.token_hex(8))
     fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o700, dir_fd=folder)
     try:
@@ -141,6 +144,12 @@ def _replace(folder, name, data):
     except BaseException:
         os.unlink(new, dir_fd=folder)
         raise
+    if hasattr(os, 'O_DIRECTORY'):
+        try:
+            os.fsync(folder)
+        except OSError as error:
+            raise Unknown('%s was written, but its folder could not be synced (%s), so a crash of the host may undo it: '
+                          'make it again' % (name, errno.errorcode.get(error.errno, 'io-error'))) from None
 
 
 # ------------------------------------------------------------------------------------------- start
@@ -226,6 +235,13 @@ def start_lane(user, session, script_roots, host, ids, keyboard, screen, account
 
 # --------------------------------------------------------------------------------- the command line
 
+def _said(error):
+    """The text of an error with nothing in it that a terminal obeys. A path may come from the account database."""
+    if isinstance(error, (lane_io.Refused, lane_register.Unreadable)):
+        return str(error).replace(error.path, lane_check.shown_path(error.path))
+    return str(error) if isinstance(error, Refusal) else lane_check.clean(os.fsencode(str(error)), 4096)
+
+
 class Arguments(argparse.ArgumentParser):
     def error(self, message):
         self.exit(2, '%s: %s. Nothing was made or started.\n' % (self.prog, message))
@@ -264,7 +280,7 @@ def main(arguments=None, out=None, ids=None, host=None, keyboard=None, screen=No
         return 1
     except (Refusal, lane_io.Refused, lane_register.Unreadable, OSError) as error:
         sys.stderr.write('lane_launcher.py: %s: %s: %s.\n' % (
-            lane, 'no launcher was made' if given.command == 'make' else 'not started', error))
+            lane, 'no launcher was made' if given.command == 'make' else 'not started', _said(error)))
         return 2
 
 

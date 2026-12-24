@@ -247,6 +247,12 @@ def load(path, owner, host, accounts=None, script_roots=SCRIPT_ROOTS, login_defs
                 else:
                     problem('bad-value', key)
         rows.append(row)
+    given = [row.launcher for row in rows]
+    for row in rows:                                           # two lanes, one file: one would replace the other's launcher
+        if row.launcher is not None and given.count(row.launcher) > 1:
+            problems.append(Problem(row.line, 'duplicate-launcher', row.user, row.session, 'launcher'))
+            row.launcher = None
+    problems.sort(key=lambda one: one.line)
     return Register(path, rows, problems, home)
 
 
