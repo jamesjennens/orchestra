@@ -1,0 +1,6 @@
+{
+  "users": {
+    "replace_lane_user": ["/home/replace_lane_user/work"]
+  },
+  "limits": {"watches": 100, "markers": 400, "users": 8, "arg_bytes": 32768}
+}

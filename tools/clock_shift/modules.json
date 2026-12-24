@@ -188,6 +188,13 @@
       "timeout_seconds": 240
     },
     {
+      "module": "tests.test_donewatch",
+      "covers": [
+        "tools/donewatch/donewatch.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
       "module": "tests.test_read_cache",
       "covers": [
         "read_cache.py"
