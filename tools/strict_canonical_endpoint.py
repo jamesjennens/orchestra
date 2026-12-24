@@ -358,6 +358,9 @@ def dispatch(canonical, request, tmp, run=None):
     if action == 'bd':
         if not args or args[0] not in ALLOWED:
             raise ValueError('Command is outside the contributor interface')
+        # endpoint.py's refusal of a machine record sent as a comment (kittrial-x6yr), before its text is in any file.
+        from reserved_comments import check_raw_request, comment_target
+        check_raw_request(args, attachments, actor=actor, task=comment_target(args))
         final = materialize(args, attachments, tmp)
         code, stdout, stderr = canonical.bd(final)
         # endpoint.py's reading of a refusal bd makes before it writes (kittrial-5bb.185).
