@@ -9613,11 +9613,13 @@ def http_restore_hold(root,args):
 
 def _agent_credential_bulk_plan(service, moment, raw, days):
     """Group eligible keys by agent and select only an unambiguous raw issuance winner."""
+    import http_authority
     from http_auth import AGENT_CREDENTIAL_DAYS_MAX, HttpError, now_iso
 
     candidates = {}
     blocked = set()
     refused = []
+    barred = []
     for credential_id, key in sorted(service.state['credentials'].items()):
         if not isinstance(key, dict) or not key.get('agent_id'):
             continue
@@ -9651,6 +9653,13 @@ def _agent_credential_bulk_plan(service, moment, raw, days):
             # expired either; main's generic not-live branch below would call it 'expired'.
             refused.append(dict(row, reason='suspended'))
             continue
+        # kittrial-5bb.753 (R6-01): a flagged interviewer's key, and any key with a fenced scope, is never extended.
+        # Checked before liveness and issuance, so such a key is no candidate and does not block its agent's others.
+        # The refusal is bound into the preview, so apply answers for the same refusals the operator saw.
+        if http_authority.is_interviewer_agent(agent) or http_authority.is_fenced(key):
+            refused.append(dict(row, reason='ineligible'))
+            barred.append((agent_id, credential_id, 'ineligible'))
+            continue
         try:
             live = service._credential_live(key, moment)
         except (ValueError, TypeError, OverflowError):
@@ -9670,7 +9679,7 @@ def _agent_credential_bulk_plan(service, moment, raw, days):
             continue
         candidates.setdefault(agent_id, []).append((issued_raw, key, row))
 
-    eligible, updates, bindings = [], {}, []
+    eligible, updates, bindings = [], {}, barred
     for agent_id, keys in sorted(candidates.items()):
         newest = max(issued for issued, _, _ in keys)
         winners = [(key, row) for issued, key, row in keys if issued == newest]

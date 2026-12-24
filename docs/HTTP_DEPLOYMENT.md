@@ -5067,6 +5067,9 @@ has `used_more_recently_than_selected: true` if it was used after the selected k
 the selected key has no known use. Ordering uses the original raw issuance stamp.
 A live, otherwise eligible key with an unreadable stamp blocks the whole agent's
 selection, as does a tie for newest. Expired and revoked keys do not block selection.
+A key of a flagged interviewer agent, and any key with a fenced scope (`rooms`, `interview`),
+is refused as `ineligible`, is never extended and does not block the agent's other keys
+(kittrial-5bb.753).
 The dry run may create `office-service.lock`, create or upgrade the records SQLite
 sidecar, and advance the monotone clock there. It does not write credentials or audit.
 
