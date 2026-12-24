@@ -3848,10 +3848,12 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 slot_authority()
                 if operation=='acquire':
                     from lifecycle import read_event_rows
-                    from coordination import require_unheld_merge_task
+                    from coordination import merge_task_row, require_unheld_merge_task
                     rows=read_event_rows(runner)
-                    issue=next((row for row in rows if row.get('id')==payload['task']),None)
                     try:
+                        # kittrial-jszp: exactly one row with the exact id, or refused;
+                        # a missing row used to give issue=None and pass the hold check.
+                        issue=merge_task_row(rows,payload['task'])
                         # kittrial-5bb.297 review item 'operators-on-every-surface':
                         # the configured operators ALWAYS, not only when
                         # independent_approval is on - an operator void that repairs
