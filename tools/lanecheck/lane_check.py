@@ -426,7 +426,7 @@ def _of_sessions(rows, looks):
         for one in sorted(extra, key=lambda one: (not one.name.startswith(b'orc-'), one.name)):
             where = '%s "%s"' % (user, one.shown)              # quoted, so that no name can look like a finding
             evidence = {'state': 'no-row', 'launcher': 'none'}
-            if one.shown != os.fsdecode(one.name):             # another session may really be called that
+            if one.shown.encode('ascii') != one.name:          # another session may really be called that
                 evidence['subkey'] = 'extra:' + hashlib.sha256(one.name).hexdigest()[:16]
             yield Finding('EXTRA', where, 'a session with no row', user, one.shown, evidence=evidence, name=one.name)
             yield Finding('NO-LAUNCHER', where, 'none', user, one.shown, evidence={'state': 'none'}, name=one.name)
