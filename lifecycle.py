@@ -2186,7 +2186,8 @@ def require_unheld_fact(issue, dimension, task, operators=None, journal=None):
 
 
 def apply_native(payload, actor, run, operators=None, journal=None, lifecycle_authors=False,
-                 independent_approval=False, owners=None, operator_history=None):
+                 independent_approval=False, owners=None, operator_history=None,
+                 ci_gate=run_evidence._NOT_PASSED, review_writes=run_evidence._NOT_PASSED):
     """Caller holds project lock; run(argv) invokes pinned bd and returns stdout.
 
     ``lifecycle_authors`` and ``independent_approval`` are the per-installation
@@ -2199,6 +2200,13 @@ def apply_native(payload, actor, run, operators=None, journal=None, lifecycle_au
     review request 01a12894, item 4b). ``independent_approval`` adds the task's rule
     3: ``reviewed`` and ``integrated`` need the CURRENT contribution approved by a
     party other than its author and the task's assignee (part b).
+
+    ``ci_gate`` is the project's gate as ``admin.ci_gate_config`` reads it, and ``review_writes``
+    the installation's switch for new record shapes (kittrial-2lqz): a ``tested=passed`` fact is
+    judged by ``run_evidence.check_tested``, whose files are the task files under ``journal``. A
+    gate of None could not be read, and refuses. A caller that leaves them out writes as with the
+    gate off, and may send no run evidence; every production caller passes both
+    (tests/test_gate_callers_2lqz.py).
     """
     if isinstance(payload,dict) and payload.get('dimension')==RELEASE_QUERY:
         return release_query(payload,actor,run,operators,journal,operator_history)
@@ -2207,7 +2215,10 @@ def apply_native(payload, actor, run, operators=None, journal=None, lifecycle_au
                              lifecycle_authors=lifecycle_authors,owners=owners)
     validate_payload(payload)
     if payload['actor']!=actor:raise ValueError('payload actor must match request actor')
-    run_evidence.refuse_unchecked(payload)
+    run_evidence.check_fact_fields(payload)
+    if ci_gate is run_evidence._NOT_PASSED and run_evidence.fact_field(payload):
+        raise run_evidence.RunEvidenceRefusal(run_evidence.fact_field(payload)+' is not accepted here: this writer '
+                                              'passes no CI gate to judge it by')
     if getattr(run,'bounded_task_reads',False):
         # The endpoint's host runner can answer a bounded per-task read, so a
         # one-fact write compares against the task's LIVE rows instead of paying
@@ -2245,13 +2256,23 @@ def apply_native(payload, actor, run, operators=None, journal=None, lifecycle_au
     # every canonical reader uses (kittrial-5bb.272 review item 1).
     require_unheld_fact(issues.get(payload['task']), payload['dimension'], payload['task'],
                         operators=operators, journal=journal)
+    # The run evidence of `tested=passed`, and the contribution it speaks of (kittrial-2lqz).
+    # Not for an exact retry, an unknown task or a scope that is not current: _apply_fact
+    # answers those, as before.
+    op_index=_operation_index(rows);issue=issues.get(payload['task'])
+    if (payload['operation_id'] not in op_index and payload['operation_id'] not in op_index.blocked
+            and issue is not None and issue.get('issue_type')!='event' and current_scope==payload['scope']
+            and (payload['dimension'],payload['value'])==('tested','passed')):
+        run_evidence.require_fact_writes(payload,review_writes)
+        run_evidence.check_tested(payload,ci_gate,lambda:run_evidence.review_chain(issue,operators,journal),
+                                  actor=actor,assignee=issue.get('assignee'),files=journal,task=payload['task'],
+                                  operators=operators,owners=owners)
     # A SINGLE fact must name the task's CURRENT scope: a fact recorded under an
     # older, previously recorded scope is refused here with main's rule (rev3 item
     # 2). Only the release operation may write a fact under an already-recorded
     # older scope - a verify-only target or a per-environment supersede; see
     # apply_release and docs/OPERATIONAL_WORKFLOW.md.
-    return _apply_fact(payload,actor,rows,run,current_scope,
-                       _operation_index(rows),issues)
+    return _apply_fact(payload,actor,rows,run,current_scope,op_index,issues)
 
 
 def recorded_scope_tokens(rows):

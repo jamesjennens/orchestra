@@ -408,6 +408,8 @@ def check(operation, payload, contribution, gate, *, accepted_sha, actor, assign
         return None
     if RUN_EVIDENCE not in payload:
         if gate.get('mode') == 'required' and (operation != 'approve' or ACCEPTED_TESTS in contribution):
+            if files is None:
+                raise RunEvidenceRefusal(lead + no_store)
             check_run_evidence(None, operation)
         return None
     if files is None:
@@ -445,14 +447,205 @@ def stamped(payload, *, accepted_sha, gate, found, scope, limit):
     return payload
 
 
-def refuse_unchecked(payload):
-    """Refuse a sent field this kit reads but does not check yet, before anything is written."""
+def check_fact_fields(payload):
+    """The fields of one sent lifecycle fact, by shape. Only ``tested=passed`` takes any; a null was sent."""
     if STAMP in payload:
         raise RunEvidenceRefusal('acceptance_stamp is set by the server and cannot be written here')
-    for name in (ACCEPTED_TESTS, RUN_EVIDENCE, OVERRIDE):
-        if name in payload:
-            raise RunEvidenceRefusal('%s is not accepted yet: this kit reads the field in a stored record but does not '
-                                     'check a sent one. Nothing was written; send the record without it' % name)
+    if ACCEPTED_TESTS in payload:
+        raise RunEvidenceRefusal('accepted_tests is a field of a contribution, not of a lifecycle fact')
+    for name in FACT_FIELDS:
+        if name in payload and (payload.get('dimension'), payload.get('value')) != ('tested', 'passed'):
+            raise RunEvidenceRefusal(name + ' belongs to a tested=passed fact')
+    check_sent_fields(payload, TESTED)
+
+
+TESTED = 'tested=passed'
+FACT_WRITES_OFF = ('tested=passed refused: %s writes a new record shape that a kit built before kittrial-2lqz (run evidence) '
+                   'cannot read. This installation has review_workflow_writes off (the default). An operator turns it on with '
+                   '`admin.py review-writes on --actor OPERATOR` on the coordination host, once the rollback target is a kit '
+                   'that reads the new shapes.')
+
+
+def fact_field(payload):
+    """The first of the new fields this fact carries, or None."""
+    return next((name for name in FACT_FIELDS if name in payload), None)
+
+
+def require_fact_writes(payload, review_writes):
+    """The staged rollout of the new record shapes, as the review writer applies it."""
+    if fact_field(payload) and review_writes is not True:
+        raise RunEvidenceRefusal(FACT_WRITES_OFF % fact_field(payload))
+
+
+def review_chain(issue, operators=None, journal=None):
+    """The task's contributions, oldest first, each with a ``state``: ``live``, ``withdrawn`` or ``superseded``.
+
+    After operator voids, as every reader sees them. Raises where the history cannot be reconciled.
+    """
+    from review_workflow import history, projection
+    chain = history(issue, operators, journal)
+    projection(*chain)                                       # judges the chain as every reader does
+    ended = {}
+    for payload, comment in chain[0]:
+        if payload['operation'] == 'withdraw':
+            ended.setdefault(payload['contribution'], payload.get('disposition') or 'withdrawn')
+    found = [dict(payload, comment_id=str(comment['id']), author=comment['author'])
+             for payload, comment in chain[0] if payload['operation'] == 'contribute']
+    for number, each in enumerate(found, 1):
+        each['state'] = ended.get(each['comment_id'], 'live' if number == len(found) else 'superseded')
+    return found
+
+
+def _at_commit(contributions, commit):
+    """The newest contribution of that commit, or None. Commits are compared without regard to case."""
+    return next((each for each in reversed(contributions) if str(each['commit']).lower() == str(commit).lower()), None)
+
+
+def check_tested(payload, gate, chain, *, actor, assignee, files, task, operators, owners, no_store=NO_STORE):
+    """Judge one ``tested=passed`` before its native write: the live contribution (Q-7a), then :func:`check`.
+
+    ``chain()`` answers what :func:`review_chain` does. The commit must be the live contribution's wherever
+    the gate is required, a field was sent, or the task has any contribution; a task without one, on a
+    project without a gate, is written as it always was.
+    """
+    lead = TESTED + ' refused: '
+    gate = {'mode': 'off'} if gate is _NOT_PASSED else gate
+    if not isinstance(gate, dict) or gate.get('mode') not in ('off', 'required'):
+        raise RunEvidenceRefusal(lead + 'project CI gate configuration is unreadable or invalid; an operator must repair it '
+                                 'before this fact can be recorded.')
+    try:
+        contributions = chain()
+    except ValueError as error:
+        raise RunEvidenceRefusal('%sthe review history cannot be read: %s' % (lead, error)) from None
+    if not contributions and gate['mode'] == 'off' and fact_field(payload) is None:
+        return None
+    live = contributions[-1] if contributions else None
+    if live is None or live['state'] != 'live':
+        raise RunEvidenceRefusal(lead + 'this task has no live contribution')
+    commit = payload['scope']['source_commit']
+    if commit.lower() != live['commit'].lower():
+        older = _at_commit(contributions, commit)
+        raise RunEvidenceRefusal('%ssource_commit %s %s; the live contribution is %s at %s' % (
+            lead, commit, 'is the commit of contribution %s, which is %s' % (older['comment_id'], older['state']) if older
+            else 'matches no contribution on this task', live['comment_id'], live['commit']))
+    return check(TESTED, payload, live, gate, accepted_sha=commit, actor=actor, assignee=assignee, files=files, task=task,
+                 operators=operators, owners=owners, no_store=no_store)
+
+
+def acceptance_state(record, gate, context):
+    """What one stored acceptance shows: LOGGED, OVERRIDE or NO-LOG, whether it counts as accepted, and why not.
+
+    ``record`` is the stored payload of an ``approve`` or of a ``tested=passed`` fact, with the native
+    ``author`` of its comment or event. Nothing it says is trusted, a stored stamp least of all: an operator
+    with the host's ``bd`` can write any of it, so the check of the writers runs again here. ``context``:
+
+    * ``operators``: the list, or None where it could not be read (never the environment's);
+    * ``owners``: the session registry, or a callable that reads it; a project without one has an empty map;
+    * ``chain``: a callable that answers what :func:`review_chain` does;
+    * ``files``, ``task``, ``assignee``: the project folder of the task's files, and the task;
+    * ``no_evidence``: why this backend has none, where that is its own doing.
+
+    The files' part is remembered in ``context``, which therefore serves one command. Nothing raises.
+    """
+    approve = record.get('operation') == 'approve'
+    answer = {'state': 'NO-LOG', 'reason': None}
+    try:
+        answer.update(_judged(record, approve, gate, context))
+        if answer['state'] != 'NO-LOG':
+            answer.pop('reason')
+    except RunEvidenceRefusal as error:
+        answer['reason'] = str(error)
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError) as error:
+        answer['reason'] = 'the record cannot be judged (%s)' % type(error).__name__
+    off = gate is _NOT_PASSED or (isinstance(gate, dict) and gate.get('mode') == 'off')
+    answer['accepted'] = off or answer['state'] != 'NO-LOG'     # a gate that cannot be read is no gate that is off
+    return answer
+
+
+def _judged(record, approve, gate, context):
+    from review_workflow import ASSIGNEE_SNAPSHOT, load_party_owners
+    def no(reason):
+        raise RunEvidenceRefusal(reason)
+    if RUN_EVIDENCE in record and OVERRIDE in record:
+        no('run_evidence and run_evidence_override are both present')
+    if RUN_EVIDENCE not in record and OVERRIDE not in record:
+        no(context.get('no_evidence') or ('recorded without a gate' if gate is _NOT_PASSED else
+                                          'CI summary only, no per-test result' if record.get('ci') else 'no run evidence'))
+    operators = context.get('operators')
+    if operators is None:
+        no('the operator list is unreadable')
+    owners, problem = load_party_owners(context.get('owners'))
+    if problem:
+        no('the session registry is unreadable')
+    try:
+        contributions = context['chain']()
+    except (ValueError, OSError, RecursionError):
+        no('the review history cannot be read')
+    if not contributions:
+        no('no contribution on this task')
+    if approve:
+        # The one it NAMES, live or not: the approval of an earlier revision is still that revision's.
+        contribution = next((each for each in contributions if each['comment_id'] == record.get('contribution')), None)
+        if contribution is None:
+            no('contribution %s is not on this task' % record.get('contribution'))
+        commit = contribution['commit']
+    else:
+        contribution, commit = contributions[-1], record['scope']['source_commit']
+        if contribution['state'] != 'live':
+            no('the current contribution %s is %s' % (contribution['comment_id'], contribution['state']))
+        if commit.lower() != contribution['commit'].lower():
+            older = _at_commit(contributions, commit)
+            no('source_commit %s is contribution %s, replaced by %s at %s' % (
+                commit, older['comment_id'], contribution['comment_id'], contribution['commit']) if older
+               else 'source_commit %s matches no contribution on this task' % commit)
+    stamp = record.get(STAMP) if approve else None
+    if STAMP in record and approve and (not isinstance(stamp, dict) or str(stamp.get('accepted_sha')).lower() != commit.lower()):
+        no('acceptance_stamp does not match')
+    if OVERRIDE in record:
+        try:
+            check_override(record[OVERRIDE], 'approve' if approve else TESTED)
+        except RunEvidenceRefusal:
+            no('override has no valid reason')
+        assignees = [context.get('assignee')] + ([record[ASSIGNEE_SNAPSHOT]] if ASSIGNEE_SNAPSHOT in record and approve else [])
+        if override_problem(record.get('author'), contribution.get('author'), assignees, operators, owners):
+            no('override by an actor who may not override')
+        return {'state': 'OVERRIDE', 'accepted_sha': commit, 'override_reason': record[OVERRIDE]['reason'],
+                'override_by': record.get('author')}
+    try:
+        check_accepted_tests(contribution.get(ACCEPTED_TESTS))
+    except RunEvidenceRefusal:
+        no('contribution %s names no valid accepted_tests' % contribution['comment_id'])
+    found = _verified(record, contribution, commit, context)
+    if isinstance(found, str):
+        no('run evidence does not verify: ' + found)
+    if isinstance(stamp, dict) and 'tests' in stamp and stamp['tests'] != found['tests']:
+        no('acceptance_stamp does not match')
+    evidence = record[RUN_EVIDENCE]
+    return {'state': 'LOGGED', 'run_id': evidence['run_id'], 'tested_sha': evidence['tested_sha'], 'accepted_sha': commit,
+            'file_sha256': evidence['file_sha256'], 'tests': found['tests'], 'attested': TRUST}
+
+
+#: The kit checks the file against the claim. It did not see the run.
+TRUST = 'client-attested test results (unverified by server)'
+
+
+def _verified(record, contribution, commit, context):
+    """What :func:`verify` finds, or its refusal as text; each distinct question is asked of the files once."""
+    ci = record.get('ci')
+    ci_run = ci.get('run_id') if isinstance(ci, dict) else None
+    evidence = record[RUN_EVIDENCE]
+    key = json.dumps([context.get('task'), evidence, commit, contribution[ACCEPTED_TESTS], ci_run], sort_keys=True)
+    known = context.setdefault('verified', {})
+    if key not in known:
+        try:
+            check_run_evidence(evidence, 'read')
+            if context.get('files') is None:
+                raise RunEvidenceRefusal(NO_STORE)
+            known[key] = verify(evidence, accepted_sha=commit, contribution=contribution, files=context['files'],
+                                task=context.get('task'), ci_run_id=ci_run)
+        except RunEvidenceRefusal as error:
+            known[key] = str(error)
+    return known[key]
 
 
 def annotate_show(stdout, blocks):

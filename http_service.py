@@ -1010,6 +1010,9 @@ class InProcessBackend:
             facts = {d: dict(value='unknown', event_id=None, evidence=[], provenance=None)
                      for d in lifecycle.DIMENSIONS}
             facts.update((memory.get('scopes', {}).get(token) or {}).get('facts') or {})
+            tested = self._tested_acceptance(project_id, task)
+            if tested is not None:
+                facts['tested'] = dict(facts['tested'], acceptance=tested)
             contributions = self.state.get('contributions', {}).get(task_id, [])
             contribution = next((r for r in reversed(contributions) if r.get('kind') == 'contribution'), None)
             try:
@@ -1125,7 +1128,11 @@ class InProcessBackend:
         from requirements import content_hash
         self.service.check_authority(principal, project_id, CAP_COORDINATE)
         # The filter below would drop these fields and write the rest.
-        refuse_unchecked_evidence(payload)
+        try:
+            run_evidence.refuse_override_here(payload)
+            run_evidence.check_fact_fields(payload)
+        except run_evidence.RunEvidenceRefusal as error:
+            raise invalid(str(error)) from None
         task = self._task(project_id, payload['task_id'])
         operation = route.split('.', 1)[1]
         body = {key: payload[key] for key in web_lifecycle.FIELDS[operation] | web_lifecycle.OPTIONAL[operation]
@@ -1150,6 +1157,20 @@ class InProcessBackend:
                                 'its current approved contribution and task-held merge slot')
             failure.nothing_done = True
             raise failure
+        accepted = None
+        if (native['dimension'], native['value']) == ('tested', 'passed'):
+            # Before the stored task changes below. This backend refuses an override, so it needs no operator list.
+            gate, files, bare = self._acceptance_gate(project_id)
+            contributions = self._contribution_views(task['id'])
+            try:
+                run_evidence.require_fact_writes(native, self.review_workflow_writes)
+                run_evidence.check_tested(native, gate, lambda: contributions, actor=actor, assignee=task.get('assignee'),
+                                          files=files, task=task['id'], operators=(), owners={}, no_store=self.NO_FILE_STORE)
+            except run_evidence.RunEvidenceRefusal as error:
+                failure = HttpError(409, 'conflict', str(error), {'refused': 'run-evidence'})
+                failure.nothing_done = True
+                raise failure from None
+            accepted = self._acceptance(project_id, task, dict(native, author=actor))
         token = content_hash(native['scope'])
         record = memory['scopes'].setdefault(token, dict(scope=native['scope'], facts={}))
         event_id = 'lif_' + operation_id
@@ -1159,14 +1180,67 @@ class InProcessBackend:
         else:
             fact = dict(value=native['value'], event_id=event_id, evidence=native['evidence'],
                         provenance=native['provenance'])
-            for key in ('note', 'trigger'):
+            for key in ('note', 'trigger', 'run_evidence'):
                 if key in native:fact[key] = native[key]
+            if native['dimension'] == 'tested':
+                fact['actor'] = actor
             record['facts'][native['dimension']] = fact
         task['web_lifecycle'] = memory
         task['version'] += 1
         self._event(project_id, task['id'], route, principal, actor)
         return dict(event_id=event_id, task=task['id'], dimension=native['dimension'], value=native['value'],
-                    operation_id=operation_id, actor=actor, scope_token=token)
+                    operation_id=operation_id, actor=actor, scope_token=token, **self._acceptance_answer(project_id, accepted))
+
+    #: Why nothing can be checked here (kittrial-2lqz): the two settings a disposable backend may lack.
+    NO_FILE_STORE = 'run_evidence cannot be checked: this in-process backend has no file store (files_root is not set)'
+    NO_GATE = 'in-process backend: no CI gate configured'
+    NO_STORE_READ = 'in-process backend: no file store, so run evidence cannot be checked'
+
+    def _acceptance_gate(self, project_id):
+        """``(gate, folder of the project's files or None, why a bare acceptance has no evidence or None)``.
+
+        One reading for every writer and reader of this backend. The gate carries its ``source``, so that a
+        missing gate root never passes for a gate somebody turned off. The folder is named, not created.
+        """
+        import admin
+        root = self.ci_gate_root if self.ci_gate_root is not None else self.files_root
+        gate = ({'mode': 'off', 'source': 'in-process: no gate root'} if root is None
+                else dict(admin.ci_gate_config(Path(root) / project_id), source='file'))
+        files = None if self.files_root is None else Path(self.files_root) / project_id
+        bare = self.NO_GATE if root is None else (
+            self.NO_STORE_READ if files is None and gate.get('mode') == 'required' else None)
+        return gate, files, bare
+
+    def _contribution_views(self, task_id):
+        """The task's contributions as ``run_evidence.review_chain`` answers them. None is ever withdrawn here."""
+        found = [r for r in self.state.get('contributions', {}).get(task_id, []) if r.get('kind') == 'contribution']
+        return [dict({key: r[key] for key in ('accepted_tests',) if key in r}, commit=r.get('commit', ''), comment_id=r['id'],
+                     author=r.get('actor'), state='live' if r is found[-1] else 'superseded') for r in found]
+
+    def _acceptance(self, project_id, task, record):
+        gate, files, bare = self._acceptance_gate(project_id)
+        return run_evidence.acceptance_state(record, gate, {
+            'operators': (), 'owners': {}, 'files': files, 'task': task['id'], 'assignee': task.get('assignee'),
+            'chain': lambda: self._contribution_views(task['id']), 'no_evidence': bare})
+
+    def _acceptance_answer(self, project_id, accepted):
+        """The answer's part: the block, and a warning where the backend itself is why there is no evidence."""
+        if accepted is None:
+            return {}
+        bare = self._acceptance_gate(project_id)[2]
+        return dict({'acceptance': accepted}, **({'warnings': [bare]} if bare and accepted.get('reason') == bare else {}))
+
+    def _tested_acceptance(self, project_id, task):
+        """The block of the current scope's ``tested=passed``, or None when it has none."""
+        from requirements import content_hash
+        memory = task.get('web_lifecycle') or {}
+        scope = memory.get('scope')
+        fact = ((memory.get('scopes', {}).get(content_hash(scope) if scope is not None else None) or {})
+                .get('facts') or {}).get('tested') or {}
+        if fact.get('value') != 'passed':
+            return None
+        return self._acceptance(project_id, task, dict(
+            {key: fact[key] for key in ('run_evidence',) if key in fact}, scope=scope, author=fact.get('actor')))
 
     def _dispatch(self, route, principal, project_id, payload):
         handler = {
@@ -1749,7 +1823,7 @@ class InProcessBackend:
         import agent_scores
         import review_standards
         # This writer stores the fields it knows; a caller in this process has passed no field check.
-        refuse_unchecked_evidence(payload)
+        check_review_evidence(payload)
         if any(payload.get(name) is not None for name in ('carried_for', 'reviewer_lane')):
             # kittrial-5bb.668: carried contributions are recorded by the tracker backend only, where the lane list,
             # the vendor rule and independent approval are judged; this store refuses them rather than half-record.
@@ -1837,7 +1911,7 @@ class InProcessBackend:
                 canonical = {key: value for key, value in payload.items() if key in {
                     'schema_version', 'operation', 'operation_id', 'task', 'previous',
                     'repository', 'commit', 'base_commit', 'delivery', 'summary',
-                    'supersedes', 'follows'}}
+                    'supersedes', 'follows', 'accepted_tests'}}
                 canonical['task'] = task['id']
                 canonical['operation_id'] = payload.get('operation_id') or operation_key or 'inproc-pending'
                 try:
@@ -1900,7 +1974,8 @@ class InProcessBackend:
                             and stored.get('delivery') == delivery_block
                             and stored.get('bundle_sha256') == digest
                             and stored.get('branch') == branch
-                            and stored.get('summary') == summary.strip()):
+                            and stored.get('summary') == summary.strip()
+                            and stored.get('accepted_tests') == payload.get('accepted_tests')):
                         still_open = self._requests(contributions, True)
                         from review_state import OPEN_ITEMS_MAX, open_items_warnings
                         every = [{'request': r['request'], 'item': r['id'], 'contribution': r['contribution']}
@@ -1913,6 +1988,14 @@ class InProcessBackend:
                                 every, task['id'], '/v1/projects/%s/tasks/%s' % (project_id, task['id']))
                         return answer
                     raise invalid('Operation ID already used with different payload or actor')
+            if 'accepted_tests' in payload and not self.review_workflow_writes:
+                from review_workflow import new_write_refusal
+                raise invalid(new_write_refusal(payload))
+            from review_workflow import check_ci_gate
+            try:
+                check_ci_gate('contribute', payload, {}, self._acceptance_gate(project_id)[0])
+            except ValueError as error:
+                raise invalid(str(error)) from None
             if 'attachment' in delivery_block:
                 from review_workflow import verify_bundle_attachment
                 try:
@@ -1948,6 +2031,8 @@ class InProcessBackend:
                       'created_at': now_iso(self.service._now())}
             if isinstance(operation_id, str) and operation_id:
                 record['operation_id'] = operation_id
+            if 'accepted_tests' in payload:
+                record['accepted_tests'] = payload['accepted_tests']
             contributions.append(record)
             # Like the canonical projection, a new revision does not resolve requests
             # that need a respond record: they stay open until the contributor responds.
@@ -1998,7 +2083,8 @@ class InProcessBackend:
                 if stored.get('kind') != 'approve' or stored.get('operation_id') != operation_id:
                     continue
                 stored_move = read_move_fields(stored)
-                if reg_status == 'none' and not (move_fields or stored_move):
+                if reg_status == 'none' and not (move_fields or stored_move or 'run_evidence' in payload
+                                                 or 'run_evidence' in stored):
                     continue
                 if (
                     stored.get('actor') == actor
@@ -2006,6 +2092,7 @@ class InProcessBackend:
                     and stored.get('summary') == summary
                     and stored_move == move_fields
                     and stored.get('ci') == payload.get('ci')
+                    and stored.get('run_evidence') == payload.get('run_evidence')
                 ):
                     ans = {'review': stored, 'task_version': task['version']}
                     if reg_status == 'none':
@@ -2035,7 +2122,8 @@ class InProcessBackend:
                             ]
                     return ans
                 raise invalid('Operation ID already used with different payload or actor')
-        if operation == 'approve' and (move_fields or (payload.get('ci') is not None)) and not self.review_workflow_writes:
+        if operation == 'approve' and (move_fields or (payload.get('ci') is not None) or 'run_evidence' in payload) \
+                and not self.review_workflow_writes:
             raise invalid(new_write_refusal(payload))
         # A review names the revision it judges (canonical ``contribution``); a stale
         # reviewer who read an older revision is refused instead of judging new work.
@@ -2142,13 +2230,8 @@ class InProcessBackend:
             from review_workflow import unresolved_changes_approval_refusal
             raise conflict(unresolved_changes_approval_refusal(task.get('assignee')))
         if operation in ('approve', 'request-changes'):
-            import admin as _admin
             from review_workflow import check_ci_gate as _check_ci_gate
-            _gate_root = self.ci_gate_root if self.ci_gate_root is not None else self.files_root
-            if _gate_root is not None:
-                _ci_gate = _admin.ci_gate_config(Path(_gate_root) / project_id)
-            else:
-                _ci_gate = {'mode': 'off'}
+            _ci_gate, _files, _ = self._acceptance_gate(project_id)
             _contrib_view = {
                 'id': current[-1].get('id', ''),
                 'commit': current[-1].get('commit', ''),
@@ -2156,6 +2239,12 @@ class InProcessBackend:
             }
             try:
                 _check_ci_gate(operation, payload, _contrib_view, _ci_gate)
+                if operation == 'approve':
+                    # Before the sign-off below is staged. Nobody overrides here, so no operator list is needed.
+                    evidence_found = run_evidence.check(
+                        'approve', payload, self._contribution_views(task['id'])[-1], _ci_gate,
+                        accepted_sha=current[-1].get('commit', ''), actor=actor, assignee=task.get('assignee'), files=_files,
+                        task=task['id'], operators=(), owners={}, no_store=self.NO_FILE_STORE)
             except ValueError as _ci_err:
                 raise invalid(str(_ci_err)) from None
         if operation == 'approve' and reg_status != 'none':
@@ -2228,6 +2317,8 @@ class InProcessBackend:
                   'created_at': now_iso(self.service._now()), **move_fields}
         if operation in ('approve', 'request-changes') and payload.get('ci') is not None:
             record['ci'] = payload['ci']
+        if operation == 'approve' and 'run_evidence' in payload:
+            record['run_evidence'] = payload['run_evidence']
         if operation == 'approve' and payload.get(SERVER_APPROVAL_BASIS) is not None:
             # kittrial-5bb.515: the server's own statement, from the route (never a caller's key); the canonical
             # vocabulary.
@@ -2244,10 +2335,16 @@ class InProcessBackend:
             record['needs_respond'] = True
             if isinstance(operation_id, str) and operation_id:
                 record['operation_id'] = operation_id
-        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and (reg_status != 'none' or move_fields):
+        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and (reg_status != 'none' or move_fields
+                                                                                          or 'run_evidence' in payload):
             record['operation_id'] = eff_op_id
         if operation == 'respond':
             record['resolutions'] = resolutions
+        if operation == 'approve' and self.review_workflow_writes:
+            # No size to keep to: this store writes no native record, and the scope here is one short sentence.
+            record = run_evidence.stamped(record, accepted_sha=current[-1].get('commit', ''), gate=_ci_gate, found=evidence_found,
+                                          scope={'state': 'UNKNOWN', 'reason': 'this in-process backend runs no git'},
+                                          limit=float('inf'))
         contributions.append(record)
         if operation == 'approve':
             task['review_state'] = 'approved'
@@ -2257,6 +2354,8 @@ class InProcessBackend:
         task['version'] += 1
         self._event(project_id, task['id'], operation, principal, record['actor'])
         answer = {'review': record, 'task_version': task['version']}
+        if operation == 'approve':
+            answer.update(self._acceptance_answer(project_id, self._approve_acceptance(project_id, task, record)))
         if staged_signoff is not None:
             std_w = self._standards_store(project_id, writable=True)
             final_so = dict(staged_signoff, status='committed', approval_comment_id=record['id'])
@@ -2269,7 +2368,7 @@ class InProcessBackend:
                 ) from None
             answer['sign_off'] = final_so
             if final_so.get('would_have_refused'):
-                answer['warnings'] = [
+                answer['warnings'] = answer.get('warnings', []) + [
                     'Standards gate (warn mode) would have refused in block mode: '
                     + '; '.join(final_so['would_have_refused'])
                 ]
@@ -3175,6 +3274,10 @@ class InProcessBackend:
         items = self.state.get('feedback', {}).get(project_id, [])
         return {'items': items[offset:offset + limit], 'total': len(items)}
 
+    def _approve_acceptance(self, project_id, task, record):
+        return self._acceptance(project_id, task, dict(record, operation='approve', author=record.get('actor'),
+                                                       contribution=record.get('contribution_id')))
+
     def _review_view(self, task):
         """The task's review chain, projected like ``review_workflow.projection``.
 
@@ -3200,7 +3303,13 @@ class InProcessBackend:
                     if task.get('review_state') == 'approved' else [])
         basis = approved[0].get('approval_basis') if approved else None
         import review_workflow
+        tested = self._tested_acceptance(project_id, task) if project_id is not None else None
         view = {'state': task.get('review_state') or 'none', 'contribution': contribution,
+                # Additive (kittrial-2lqz): what evidence stands behind the approval and the tested=passed fact,
+                # judged again on every read. Absent where there is neither.
+                **({'acceptance': self._approve_acceptance(project_id, task, approved[0])}
+                   if approved and project_id is not None else {}),
+                **({'tested_acceptance': tested} if tested is not None else {}),
                 # Additive (kittrial-5bb.515): why the server let the standing approval through, only when it
                 # carries the field (an approval written before it has none).
                 **({'approval_basis': {'basis': basis, 'text': review_workflow.APPROVAL_BASES.get(basis, basis),
@@ -4576,18 +4685,6 @@ def refuse_ambiguous_query(raw_query, names):
             raise HttpError(400, 'invalid_request', '%s must not be blank' % name)
 
 
-def refuse_unchecked_evidence(payload):
-    """Refuse a run-evidence field (kittrial-2lqz) that is PRESENT, null included, before anything is written.
-
-    A null is absent for the fields the released clients send as null (kittrial-5bb.110); no released
-    client sends these, so a null one is a request this kit does not carry out, not an omission.
-    """
-    try:
-        run_evidence.refuse_unchecked(payload)
-    except run_evidence.RunEvidenceRefusal as error:
-        raise invalid(str(error)) from None
-
-
 def check_review_evidence(payload):
     """The run-evidence fields (kittrial-2lqz) of a review the web service carries: their shape, and no override.
 
@@ -5267,7 +5364,8 @@ class EndpointBackend:
             status = reply['lifecycle_status']
             error = HttpError(status, {403: 'forbidden', 404: 'not_found', 409: 'conflict',
                                       422: 'invalid'}.get(status, 'unavailable'),
-                              (reply.get('stderr') or 'Lifecycle state cannot be read').strip())
+                              (reply.get('stderr') or 'Lifecycle state cannot be read').strip(),
+                              {'refused': reply['refused']} if reply.get('refused') == 'run-evidence' else None)
             error.nothing_done = True
             raise error
         if action == 'review' and isinstance(reply, dict) and reply.get('returncode') == 2 and \
