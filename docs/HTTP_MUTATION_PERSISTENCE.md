@@ -75,6 +75,51 @@ Each confirmed operation saves one committed web audit entry in the existing ser
 
 There are 32 direct `_mutate` call sites and two credential-wrapper call sites. Backend operations require their own journal and recovery evidence; an inner-save witness does not prove every conditional path.
 
+## The merge-acquire journal probe (kittrial-5bb.750)
+
+A keyed `merge-acquire` (web, or host with an `operation_id`) answers a reused operation id **before** the merge gate: `http_authority.journal_request_conflict` reads this id's row through `OperationJournal.peek`, which only reads. The probe takes no lock, writes nothing in the project, and never opens a source journal file with SQLite. It reads a private copy between two samples, S0 and S1. A journal it cannot read reliably refuses the acquire with the journal-unknown sentence (`unreadable-store`, `unreadable-legacy`, `malformed-legacy`, `malformed-record`, `changed-during-read`, `rollback-journal`, `sidecar-without-store`, `wal-without-shm`) before the gate. It reads a store only on Linux x86_64. Everywhere else, including Linux aarch64, a store answers `unreadable-store`; a legacy-only journal, or no journal at all, is still read.
+
+**What it detects.** It detects a difference in what its samples read, and nothing more. Those are:
+
+- the `lstat` of the six journal names;
+- the bytes of the store and the `-wal`, which it hashes;
+- the `-shm` WAL-index header;
+- the bytes of the legacy document;
+- the two lock queries.
+
+A commit that changes none of these between S0's first content read and S1's final content check is not seen. In particular, a store that had no sidecars at S0 can take a commit before the final main-file hash and leave that hash unchanged (reproduced on SQLite 3.37.2). A commit like that is **late**, as are a transaction still in flight at S1 and any commit after S1. With no store, a migration that creates the store after S1's names is answered from the captured legacy document. That holds only when the document validated; one that did not is refused (`unreadable-legacy` or `malformed-legacy`). No lock is added, and there is no third sample.
+
+**What a late commit can do (W3).** When the probe answers "no conflict", base's `run_guarded` runs exactly as before. It builds the journal and looks the id up. It refuses a different principal, a different request, an expired identity or a reserved one, and only then reserves. The gate reads no operation journal. So a late commit can cost **precedence**: the answer is the gate's refusal, or base's own post-gate refusal, instead of the probe's conflict. It can never turn the request into a merge that base would refuse. A commit inside base's own `lookup`→`reserve` interval gets base's outcome, as it did before. That gap, and the writers below, are a separate follow-up.
+
+**The writers that share no lock with an acquire.** A web acquire holds the project lock and the service's authority lock. A host acquire holds the project lock only, because an SSH launch has no authority store. A writer can change this id's row in four ways:
+
+- **K1:** another request reserves the id; `_admit` replaces the row.
+- **K2:** the request that owns the row finishes it. It can do that in three ways:
+  - `complete`, which replaces the row with its committed receipt (same principal and hash);
+  - `mark_unknown`, which keeps the row and changes only its state;
+  - `discard`, which deletes the row and leaves the id **absent**.
+- **K3:** any `reserve` or `complete`, for any id, deletes tombstones past the 30-day horizon.
+- **K4:** a migration imports the id's record from the legacy document.
+
+Principals come in two families:
+
+- **Host principals** are keyed by actor, `actor:<label>`, and the same actor always gives the same principal.
+- **Web principals** are `user:…|cred:…|session:…` and never equal an `actor:` key.
+
+The probe answers only for the same principal or, on the web, for another session of the same account.
+
+| Writer path | Shares a lock with a web acquire? | With a host acquire? | Changes to this id | Outcome for this request when the commit is late |
+|---|---|---|---|---|
+| **Host per-item batch:** `capability-verify`, and `reference-apply` or `capability-apply` with `items`. The project hold is per item, inside the effect. | no | no | **K1** with an actor-keyed host principal. With the same actor, the hash differs because the action does; another actor gives a different principal. **K2** on its own row. **K3**. | If the gate refuses, the gate's refusal. Otherwise base's post-gate refusal: "reused with a different request" for the same actor, or "belongs to a different principal" for another actor. K2 `complete` or `mark_unknown` keeps the principal and hash, so the answer is unchanged. K2 `discard` leaves the id absent, so base reserves afresh. Inside base's `lookup`→`reserve` interval: base's own outcome. Never `UNKNOWN`. |
+| **Web per-item batch:** the same code with the authority store. | yes (authority lock) | no | **K1** with a web principal, never the host's `actor:` key. **K2**, **K3**. | Against a web acquire: none, because the two are serialized. Against a host acquire: as the row above, with "belongs to a different principal" for K1. |
+| **Web-release deploy:** only its query arm takes the project lock; the deploy holds the authority lock alone. | yes (authority lock) | no | **K1** (web principal, a release action), **K2**, **K3**. | Against a host acquire: the gate's refusal, base's "belongs to a different principal", or base's own outcome inside its interval. |
+| **Horizon-expired tombstone deletion** inside `_admit`, run by every row above and by every `reserve` or `complete` anywhere. | as its caller | as its caller | **K3**: the id's tombstone becomes absent. This happens only past 30 days, never while the store is suspect. Base's retry contract covers exact retries up to 29 days. | Seen at t as another request: the probe's conflict, with zero gate calls. Seen at t as the same request: the probe passes, and base answers "expired", or reserves afresh if the deletion lands first. Compacting a row to a tombstone keeps its principal and hash, so it never changes the probe's answer. |
+| **Different principal.** Base refuses a different principal before it compares the hash. | — | — | **K1** by another principal. | Visible at t, on the host and for another web account: no probe refusal. The answer is the gate's refusal, or base's "belongs to a different principal" after the gate. **The exception:** on the web, another session of the **same account** is answered by the probe before the gate. A changed request gets "reused with a different request"; an identical one gets the other-session sentence (409, zero gate calls). Late: the same answers, or base's own outcome inside its interval. |
+| **Migration** from any `lookup`, `reserve` or snapshot. The HTTP point lookup runs outside both locks. The owner-requirements and baseline reads run under the endpoint adapter's project lock. | no for the HTTP lookup; yes (project lock) for the others | the same | **K4** only. It imports rows already in the legacy document, with the marker, in one transaction. | Nothing new, when the captured document validated: the window read that document or saw the marker. |
+| **Operator maintenance:** `admin.py journal`, and every host guarded write under the project hold. | yes (project lock) | yes (project lock) | **K2**, **K3**, prune and reset. | None: serialized with both acquires. |
+
+Any other guarded write that holds neither lock falls into one of these rows by the kind of change it makes, K1 to K4. Its outcome follows from the kind, not from the route.
+
 ## Regression evidence
 
 `tests/test_project_receipt_durability.py` uses actual loopback HTTP, SQLite receipts, subprocess termination and a fresh service restart. Its canonical existence check uses the synthetic endpoint stub, not a live database. It covers both project effects before their JSON save, before receipt commit and after receipt commit, as well as failed confirmation persistence and conflicting retries. No private review evidence is required to run these probes.

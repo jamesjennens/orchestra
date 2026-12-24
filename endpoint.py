@@ -77,6 +77,18 @@ def owner_loader(path,rule):
     return load
 
 
+def gate_marker(error):
+    """The ``coordinator-rule`` marker of a merge-acquire refusal, with its merge-gate code if any.
+
+    kittrial-5bb.750: ``merge_gate_refusal`` names the gate's code (``held``, ``task-row``,
+    ``not-approved``, ``installation-rule``, ...), beside the existing marker.
+    """
+    marker={'refused':'coordinator-rule'}
+    code=getattr(error,'merge_gate_code',None)
+    if isinstance(code,str) and code:marker['merge_gate_refusal']=code
+    return marker
+
+
 def comment_contact_authority(root, path, operators, authority_config=None, state=None):
     """A lazy, per-read current membership/operator view for comment attention. ``state``: the authority document the
     caller already parsed for this read (kittrial-5bb.592 r5), used instead of reading it again."""
@@ -379,6 +391,16 @@ def _may_assign_work(root, path, actor, authority_config=None, request=None):
                                            CAP_COORDINATE, path.name))
     except Exception:                      # a refused or unreadable descriptor is no authority
         return False
+
+
+def _merge_acquire_fields_complete(payload):
+    """Whether a merge-acquire payload has exactly its field set (operation, task, target, optional head)."""
+    from coordination import validate_merge_acquire_fields
+    try:
+        validate_merge_acquire_fields(payload)
+    except ValueError:
+        return False
+    return True
 
 
 def _guard_claiming_on_assignment(root, path, actor, authority_config, request, args):
@@ -1391,7 +1413,8 @@ READ_ONLY_ACTIONS={
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
     'web-lifecycle':lambda args,operation:operation in ('read','check'),
-    'web-merge-slot':lambda args,operation:operation=='check',
+    # The merge gate's replay check (kittrial-5bb.750) is a read with no identity, too.
+    'web-merge-slot':lambda args,operation:operation in ('check','gate-check'),
     # The release query writes nothing (kittrial-5bb.378); a deploy reserves an
     # operation identity and stays exclusive.
     'web-release':lambda args,operation:operation=='query',
@@ -3813,6 +3836,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         from http_authority import CAP_READ, CAP_COORDINATE, file_lock
         from web_merge_slot import SlotError, validate as slot_validate, apply as slot_apply
         from review_workflow import CoordinatorRuleRefusal
+        import merge_gate
         args=request.get('args',[])
         run_warnings=[]
         def slot_run(argv):
@@ -3827,10 +3851,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             capability=required_capability(request)
             if capability is None:raise SlotError(403,'This merge-slot operation has no endpoint capability binding')
             denied_status=[]
+            # kittrial-5bb.750: the merge-gate refusals recorded by the identity check, so the
+            # answer carries the same `refused` shape whichever path refused (r4 item 1).
+            gate_refusals=[]
+            decisions=[]
             def slot_authority():
                 descriptor=request.get('authority') or {}
                 if (not verified_web_authority(request,authority_config,capability,name)
-                        or (operation in ('create','force-release') and descriptor.get('via')!='session')):
+                        or (operation in ('create','force-release','gate-set') and descriptor.get('via')!='session')):
                     denied_status.append(403)
                     raise SlotError(403,'Verified web authority required for this merge-slot operation in this project')
             def hold_slot_operators(root, warnings):
@@ -3844,35 +3872,56 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     warnings.append('deployment operators unreadable, so operator voids are not '
                                     'applied: '+str(error)[:160])
                     return None
+            def gate_decision():
+                # kittrial-5bb.750: the ONE merge-gate decision, under the project lock and the
+                # authority lock, before any slot or context read. The inputs are loaded here,
+                # under the locks (`locked_inputs`), so a rule tightened while this request
+                # queued is judged; the owner registry stays a lazy loader.
+                inputs=merge_gate.locked_inputs(root,path,run_warnings,'independent_approval')
+                try:
+                    return merge_gate.decide(dict(payload,operation='merge-acquire'),actor,runner,path,
+                                             inputs=inputs,verified_web_authority=True)
+                except CoordinatorRuleRefusal as error:
+                    denied_status.append(409)
+                    gate_refusals.append(error)
+                    raise
             def slot_identity():
                 slot_authority()
                 if operation=='acquire':
-                    from lifecycle import read_event_rows
-                    from coordination import merge_task_row, require_unheld_merge_task
-                    rows=read_event_rows(runner)
+                    # kittrial-5bb.750 (R5-01): a changed request under a journaled operation id
+                    # is a conflict BEFORE the gate, read without writing (W1); a journal that
+                    # cannot be read reliably refuses (W2). Only this call is caught here.
+                    from http_authority import journal_request_conflict, OperationJournalUnknown
                     try:
-                        # kittrial-jszp: exactly one row with the exact id, or refused;
-                        # a missing row used to give issue=None and pass the hold check.
-                        issue=merge_task_row(rows,payload['task'])
-                        # kittrial-5bb.297 review item 'operators-on-every-surface':
-                        # the configured operators ALWAYS, not only when
-                        # independent_approval is on - an operator void that repairs
-                        # the chain must be seen here exactly as the canonical
-                        # readers see it, or the acquire stays refused while the
-                        # coordinate route and the release accept.
-                        require_unheld_merge_task(issue,payload['task'],
-                                                  hold_slot_operators(root,run_warnings),path)
-                    except CoordinatorRuleRefusal:
+                        sentence=journal_request_conflict(request,journal_path(path),authority_config,
+                                                          same_account=True)
+                    except OperationJournalUnknown:
                         denied_status.append(409)
                         raise
-            rules=configured_coordinator_rules(root,warnings=run_warnings)
+                    if sentence:
+                        denied_status.append(409)
+                        raise SlotError(409,sentence)
+                    decisions.append(gate_decision())
+            if operation not in ('acquire','gate-check'):
+                # Other operations keep their loading point; an acquire and a gate-check load
+                # the rules under the lock instead (`locked_inputs`), once.
+                rules=configured_coordinator_rules(root,warnings=run_warnings)
             def slot_effect():
-                result=slot_apply(payload,actor,runner,path,request.get('operation_id'),
-                                  operators=hold_slot_operators(root,run_warnings),
-                                  coordinator_writes=rules['coordinator_writes'],
-                                  independent_approval=rules['independent_approval'],
-                                  owners=owner_loader(path,'independent_approval'),
-                                  review_writes=configured_review_writes(root,warnings=run_warnings))
+                if operation=='acquire':
+                    decision=decisions[-1]
+                    result=slot_apply(payload,actor,runner,path,request.get('operation_id'),
+                                      operators=decision.rules.operators,
+                                      coordinator_writes=decision.rules.coordinator_writes,
+                                      independent_approval=decision.rules.independent_approval,
+                                      owners=decision.rules.owners,decision=decision,
+                                      review_writes=configured_review_writes(root,warnings=run_warnings))
+                else:
+                    result=slot_apply(payload,actor,runner,path,request.get('operation_id'),
+                                      operators=hold_slot_operators(root,run_warnings),
+                                      coordinator_writes=rules['coordinator_writes'],
+                                      independent_approval=rules['independent_approval'],
+                                      owners=owner_loader(path,'independent_approval'),
+                                      review_writes=configured_review_writes(root,warnings=run_warnings))
                 return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False)+'\n','stderr':warning_text(run_warnings)}
             with held_coordination_lock(path,shared=coordination_lock_shared(request,'web-merge-slot',args,operation)):
                 if operation=='check':
@@ -3880,17 +3929,30 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     with file_lock(authority_config.lock):
                         slot_authority()
                         return slot_effect()
+                if operation=='gate-check':
+                    # kittrial-5bb.750: the replay guard's read. No identity, no reservation and
+                    # no slot read: the decision a fresh web acquire gets, under the locks.
+                    if authority_config is None:raise SlotError(403,'Verified web authority required for the merge-gate check')
+                    with file_lock(authority_config.lock):
+                        slot_authority()
+                        decision=gate_decision()
+                    return {'returncode':0,'stderr':warning_text(run_warnings),
+                            'stdout':json.dumps({'allowed':True,'head':decision.head,
+                                                 'approved_head':decision.approved_head})+'\n'}
                 if not request.get('operation_id'):
                     raise SlotError(422,'A stable operation identity is required for a merge-slot write')
                 answer=guarded_write(root,request,journal_path(path),slot_effect,
                                      authority_config=authority_config,require_authority=True,
                                      runner=runner,identity_check=slot_identity)
-                if denied_status and answer.get('returncode')==2:answer['merge_slot_status']=denied_status[-1]
+                if denied_status and answer.get('returncode')==2:
+                    answer['merge_slot_status']=denied_status[-1]
+                    if gate_refusals:
+                        answer.update(gate_marker(gate_refusals[-1]))
                 return answer
         except CoordinatorRuleRefusal as error:
             # Preserve the slot's conflict status and identify the native rule refusal.
-            return {'returncode':2,'stdout':'','stderr':str(error)+'\n',
-                    'merge_slot_status':409,'refused':'coordinator-rule'}
+            return dict({'returncode':2,'stdout':'','stderr':str(error)+'\n','merge_slot_status':409},
+                        **gate_marker(error))
         except SlotError as error:
             return {'returncode':2,'stdout':'','stderr':str(error)+'\n','merge_slot_status':error.status}
     if action=='delegation':
@@ -4327,7 +4389,17 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # them all as OFF. A malformed value reads as OFF with a warning, as
         # review_workflow_writes does, rather than failing every lifecycle write.
         switch_warnings=[]
-        rules=configured_coordinator_rules(root,warnings=switch_warnings)
+        # kittrial-5bb.750: a host merge-acquire loads its rules and operators UNDER the
+        # project lock, immediately before its decision (`merge_gate.locked_inputs`), so a
+        # rule tightened while it queued is judged and the warning is given once.
+        # r2 addendum 1 (MUST 13a): only a payload with merge-acquire's complete field set takes this
+        # path (validated before guarded_write, decided in the identity check). Any other
+        # merge-acquire payload keeps base's path: one dispatch to coordination.apply_native, which
+        # refuses its field set with base's own ValueError before any decision or slot read
+        # (coordination.py, MERGE_FIELDS_SENTENCE), exactly as base answered it.
+        merge_acquire=(action=='coordinate' and isinstance(payload,dict) and payload.get('operation')=='merge-acquire'
+                       and _merge_acquire_fields_complete(payload))
+        rules=None if merge_acquire else configured_coordinator_rules(root,warnings=switch_warnings)
         run_warnings.extend(switch_warnings)
         # The registry is read only when a rule that needs it is on, and for the
         # lifecycle write only when `lifecycle_authors` is on: with the rules OFF a
@@ -4342,10 +4414,30 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # WITH a warning, exactly as a malformed rules value does, so a broken
         # setting never refuses a coordinate write that answered 200 before.
         coordinate_operators=None
-        try:coordinate_operators=configured_operators(root)
-        except ConfigurationUnreadable as error:
-            run_warnings.append('deployment operators unreadable, so operator voids are not applied: '
-                               +str(error)[:160])
+        if not merge_acquire:
+            try:coordinate_operators=configured_operators(root)
+            except ConfigurationUnreadable as error:
+                run_warnings.append('deployment operators unreadable, so operator voids are not applied: '
+                                   +str(error)[:160])
+        acquire_decisions=[]
+        acquire_refusals=[]
+        def acquire_identity():
+            # kittrial-5bb.750: the host merge-acquire's identity check, under the exclusive
+            # project lock and before the journal lookup. First the journal's own answer for
+            # a changed request under the same operation id (read-only; the stock CLI sends no
+            # id, so it opens nothing), then the one merge-gate decision.
+            from http_authority import journal_request_conflict
+            sentence=journal_request_conflict(request,journal_path(path),authority_config)
+            if sentence:raise ValueError(sentence)
+            import merge_gate
+            from review_workflow import CoordinatorRuleRefusal
+            inputs=merge_gate.locked_inputs(root,path,run_warnings,'coordinator_writes')
+            try:
+                acquire_decisions.append(merge_gate.decide(payload,actor,runner,path,inputs=inputs,
+                                                           verified_web_authority=False))
+            except CoordinatorRuleRefusal as error:
+                acquire_refusals.append(error)
+                raise
         def lifecycle_effect():
             if action=='lifecycle':
                 lifecycle_operators=configured_operators(root)
@@ -4369,12 +4461,22 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         raise ValueError('Invalid child assignee: '+str(error)) from None
                     if note:run_warnings.append(note)
                     return resolved
-                result=coordinate(payload,actor,runner,path,operators=coordinate_operators,
-                                  coordinator_writes=rules['coordinator_writes'],
-                                  independent_approval=rules['independent_approval'],
-                                  owners=owner_loader(path,'coordinator_writes'),
-                                  review_writes=configured_review_writes(root,warnings=switch_warnings),
-                                  create_assignment=create_assignment)
+                if merge_acquire:
+                    # The decision made under this lock, and the inputs it judged: never reloaded.
+                    decision=acquire_decisions[-1]
+                    result=coordinate(payload,actor,runner,path,operators=decision.rules.operators,
+                                      coordinator_writes=decision.rules.coordinator_writes,
+                                      independent_approval=decision.rules.independent_approval,
+                                      owners=decision.rules.owners,
+                                      review_writes=configured_review_writes(root,warnings=switch_warnings),
+                                      create_assignment=create_assignment,decision=decision)
+                else:
+                    result=coordinate(payload,actor,runner,path,operators=coordinate_operators,
+                                      coordinator_writes=rules['coordinator_writes'],
+                                      independent_approval=rules['independent_approval'],
+                                      owners=owner_loader(path,'coordinator_writes'),
+                                      review_writes=configured_review_writes(root,warnings=switch_warnings),
+                                      create_assignment=create_assignment)
             else:
                 from requirement_records import apply_native as requirement_apply
                 result=requirement_apply(payload,actor,runner,path)
@@ -4384,15 +4486,39 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # route returns). Every other CoordinatorRuleRefusal - a lifecycle write's
         # rule refusal included - keeps raising exactly as before: no contract
         # change beyond the one the item asked for.
-        from review_workflow import MergeHoldRefusal
+        # kittrial-5bb.750 (r4 item 1, Q13 default): the gate's own refusals of a host
+        # merge-acquire (held, chain-unreadable, task-row, task-closed, head-required,
+        # not-approved, and an uncoded hold) answer rc 2 with the marker, from the identity
+        # check or from the effect. The two installation rules keep base's raise, fresh and
+        # replayed. A plain validation error is never marked.
+        from review_workflow import CoordinatorRuleRefusal
+        import merge_gate
         try:
             with (path/'.coordination.lock').open('a') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX)
-                return guarded_write(root,request,journal_path(path),lifecycle_effect,
+                if not merge_acquire:
+                    # Base's route for every other host write, unchanged (r2 addendum 1, MUST 13b).
+                    return guarded_write(root,request,journal_path(path),lifecycle_effect,
                                    authority_config=authority_config,
                                    require_authority=require_authority,runner=runner)
-        except MergeHoldRefusal as error:
-            return {'returncode':2,'stdout':'','stderr':str(error)+'\n','refused':'coordinator-rule'}
+                from coordination import validate_merge_acquire
+                validate_merge_acquire(payload)
+                # The host merge-acquire: the same guarded write, with the decision as its identity
+                # check, and the gate's refusals marked on the answer (Q13).
+                answer=guarded_write(root,request,journal_path(path),lifecycle_effect,
+                                     authority_config=authority_config,
+                                     require_authority=require_authority,runner=runner,
+                                     identity_check=acquire_identity)
+                if acquire_refusals and isinstance(answer,dict) and answer.get('returncode')==2:
+                    refusal=acquire_refusals[-1]
+                    if not merge_gate.is_marked(refusal):
+                        raise refusal
+                    answer.update(gate_marker(refusal))
+                return answer
+        except CoordinatorRuleRefusal as error:
+            if not (merge_acquire and merge_gate.is_marked(error)):
+                raise
+            return dict({'returncode':2,'stdout':'','stderr':str(error)+'\n'},**gate_marker(error))
     if action == 'feedback':
         from feedback import execute as feedback_execute
         args=request.get('args',[])

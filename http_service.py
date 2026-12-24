@@ -87,7 +87,7 @@ from http_auth import (Principal, AGENT_CREDENTIAL_POLICY_FIELDS, AGENT_CREDENTI
                        address_group, authority_request, busy, canonical_json, conflict, forbidden, invalid, not_found,
                        not_implemented, now_iso, request_hash, session_limit_seconds, unauthenticated,
                        uncertain, unsupported, validate_agent_credential_days, validate_agent_role,
-                       validate_claim_limit, validate_password_min_length)
+                       validate_claim_limit, validate_password_min_length, _RESULT_MISSING)
 from version import report as version_report
 import invites
 import interview_links
@@ -695,6 +695,34 @@ def approval_basis_listed(help_payload):
     fields = help_payload.get('optional_fields') if isinstance(help_payload, dict) else None
     approve = fields.get('approve') if isinstance(fields, dict) else None
     return isinstance(approve, list) and 'approval_basis' in approve
+
+
+#: kittrial-5bb.750 r2 (C-R750S2-01): a stored merge-slot acquire answer is replayed only after
+#: the merge gate allows it again. These are the two refusals when it cannot be judged.
+MERGE_REPLAY_NO_GUARD = ('The merge gate cannot be judged on this server, so a stored merge-slot acquire '
+                         'answer is not replayed. Nothing was done.')
+MERGE_REPLAY_UNDECIDED = ('The merge gate gave no affirmative decision for %s, so the stored merge-slot acquire '
+                          'answer is not replayed. Nothing was done; retry.')
+
+
+def merge_acquire_decision_allows(decision, head):
+    """Whether a decoded ``gate-check`` reply ALLOWS the acquire of ``head`` (fail closed).
+
+    The reply must be an object with ``allowed`` exactly ``True`` and both ``head`` and
+    ``approved_head`` members. For a headless request both are ``None``; for a headed one
+    both are the requested head, lowercased, as the gate pins it. Anything else is no
+    decision.
+    """
+    if not isinstance(decision, dict) or decision.get('allowed') is not True:
+        return False
+    if 'head' not in decision or 'approved_head' not in decision:
+        return False
+    if head is None:
+        return decision['head'] is None and decision['approved_head'] is None
+    if not isinstance(head, str):
+        return False
+    wanted = head.lower()
+    return decision['head'] == wanted and decision['approved_head'] == wanted
 
 
 class InProcessBackend:
@@ -3285,6 +3313,9 @@ class InProcessBackend:
                           # every item, so the shown list is the whole list, with no note.
                           'open_items_shown': len(items), 'open_items_total': len(items)}
         review_block = self._review_view(task)
+        # kittrial-5bb.750 (D06): this backend has no merge slot and not the canonical review
+        # vocabulary, so it gives no merge-gate answer; readers treat null as not approved.
+        review_block['merge_gate'] = None
         std_extra = {}
         std_ro = self._standards_store(project_id, writable=False) if include_standards else None
         if std_ro is not None and std_ro.inspect_register_raw()[0] != 'none':
@@ -4833,6 +4864,8 @@ class EndpointBackend:
         'tasks.create-child',
         'tasks.assign', 'tasks.release', 'merge-slot.acquire',
         'merge-slot.release', 'merge-slot.force-release', 'merge-slot.create',
+        # The project's merge-gate setting (kittrial-5bb.750): a session project admin's write.
+        'merge-slot.gate-set',
         # The release routes (kittrial-5bb.378): one canonical release-query or one
         # release-deploy group per request. The endpoint holds the host tracker.
         'release.query', 'release.deploy',
@@ -4992,6 +5025,37 @@ class EndpointBackend:
         sentence = (state.get('hold_refusals') or {}).get(dimension)
         if sentence:
             raise conflict(sentence)
+
+    def merge_acquire_replay_guard(self, principal, project_id, task_id, head=None):
+        """The merge gate, judged again before a stored acquire answer is replayed (kittrial-5bb.750).
+
+        One read-only ``gate-check`` through the endpoint: the decision a fresh web acquire
+        gets (the installation rules, the exact task, the setting, the hold, closure and the
+        approval of ``head``, sent as the original spelled it), under the project lock, with
+        no slot or context read. A refusal is the endpoint's ``merge_slot_status: 409``,
+        which ``_run`` raises as ``conflict`` with the sentence; nothing is returned.
+        """
+        body = {'operation': 'gate-check', 'task': task_id}
+        if head is not None:
+            body['head'] = head
+        decision = self._run('web-merge-slot', project_id, self._actor(principal), [json.dumps(body)],
+                             authority=authority_request(principal, project_id, CAP_COORDINATE,
+                                                         now=self.service._expiry_now()),
+                             require_authority=True)
+        # r2 (C-R750S2-01): the decoded reply is the decision. Only a well-formed ALLOW for
+        # exactly this request's head (None for a headless one) releases the stored answer;
+        # anything else, a non-object, a missing or non-true ``allowed``, another head, fails
+        # closed. The endpoint answers {'allowed': True, 'head', 'approved_head'} (endpoint.py).
+        if not merge_acquire_decision_allows(decision, head):
+            failure = HttpError(503, 'unavailable', MERGE_REPLAY_UNDECIDED % task_id)
+            failure.nothing_done = True
+            raise failure
+
+    @staticmethod
+    def merge_acquire_binding(payload):
+        """The request a stored merge-slot acquire result answers: exact strings, head as submitted."""
+        return {'v': 1, 'task_id': payload.get('task_id'), 'target': payload.get('target'),
+                'has_head': 'head' in payload, 'head': payload.get('head')}
 
     # -- transport -------------------------------------------------------------
     # A project's tasks live in a canonical Beads project that only an operator creates on
@@ -5690,16 +5754,33 @@ class EndpointBackend:
                                   % (route, self.UNRESOLVED[route]))
         result_key = self._result_key(principal, project_id, route, key, target) if key else None
         cached = None
+        stored = None
         with self.service.store.lock:
             if authorize is not None:
                 authorize()
-            if result_key is not None and self.service.has_result(result_key):
+            if result_key is not None and route == 'merge-slot.acquire':
+                # kittrial-5bb.750 (r6 item 3): ONE read of the row, so the result, its time and
+                # its binding come from one row, and a miss is told apart from an unbound row.
+                stored = self.service.result_record(result_key)
+                if stored is not _RESULT_MISSING:
+                    kept = stored.get('written_at')
+                    cached = (stored.get('result'), kept if isinstance(kept, str) else None)
+            elif result_key is not None and self.service.has_result(result_key):
                 cached = (self.service.result_get(result_key), self.service.result_written_at(result_key))
         if cached is not None:
             if route == 'lifecycle.fact' and payload.get('dimension') in ('reviewed','integrated'):
                 self.lifecycle_replay_guard(principal, project_id, payload['task_id'], payload['dimension'])
             elif route == 'merge-slot.acquire':
-                self.lifecycle_replay_guard(principal, project_id, payload['task_id'], 'merge-acquire')
+                # The stored answer belongs to its own request: compared exactly, BEFORE the gate
+                # (R3-02). A row from before the binding is never replayed unbound. Then the
+                # merge gate is judged again for the binding's task and head (D01).
+                if 'binding' not in stored:
+                    raise conflict('This merge-slot acquire result was stored before its request was recorded; '
+                                   'reconcile the slot and retry with a fresh Idempotency-Key.')
+                binding = stored['binding']
+                if binding != self.merge_acquire_binding(payload):
+                    raise conflict('Idempotency key reused with a different request payload')
+                self.merge_acquire_replay_guard(principal, project_id, binding['task_id'], binding['head'])
             elif route in ('interfaces.verify','interfaces.report'):
                 body=dict(payload['body']);body['operation_id']=body.get('operation_id') or result_key
                 self.interface_verification_replay_guard(principal,project_id,body,trusted=route=='interfaces.verify')
@@ -5754,7 +5835,9 @@ class EndpointBackend:
         if result_key is not None:
             with self.service.store.lock:
                 # With the endpoint's time of the write (``_checked`` left it for this thread).
-                self.service.result_put(result_key, result, written_at=getattr(WRITTEN, 'at', None))
+                self.service.result_put(result_key, result, written_at=getattr(WRITTEN, 'at', None),
+                                        **({'binding': self.merge_acquire_binding(payload)}
+                                           if route == 'merge-slot.acquire' else {}))
                 self.service.store.save()
         if self.faults.get(route, 0) > 0:
             self.faults[route] -= 1
@@ -5905,6 +5988,10 @@ class EndpointBackend:
             operation = route.split('.', 1)[1]
             fields = {'operation': operation}
             if operation == 'acquire':fields.update(task=payload['task_id'], target=payload['target'])
+            # kittrial-5bb.750: the head exactly as submitted, so the endpoint's operation hash
+            # tells a case-only change apart, as the HTTP body hash does.
+            if operation == 'acquire' and 'head' in payload:fields['head'] = payload['head']
+            if operation == 'gate-set':fields['premerge_requires_head'] = payload['premerge_requires_head']
             if operation == 'force-release':
                 fields.update(expected_holder=payload['expected_holder'], reason=payload['reason'])
                 if 'expected_task' in payload:fields['expected_task'] = payload['expected_task']
@@ -7184,6 +7271,9 @@ class EndpointBackend:
                            'pending_review_requests': pending_review_requests,
                            'declined_review_requests': declined_review_requests,
                            'withdrawal': withdrawal,
+                           # Additive (kittrial-5bb.750, D06): the merge gate's answer, copied as the
+                           # canonical brief gave it; absent from an older endpoint's brief.
+                           **({'merge_gate': review['merge_gate']} if 'merge_gate' in review else {}),
                            # Additive (kittrial-5bb.515): why the server let the approval through, from the
                            # record's own field and present only when it has one. An older endpoint, or an
                            # approval written before the field, has none, and its summary is only a summary.
@@ -13475,12 +13565,19 @@ class ApiHandler(BaseHTTPRequestHandler):
         return 200, result
 
     def _merge_slot_write(self, ctx, operation):
-        capability = CAP_PROJECT_ADMIN if operation in ('create', 'force-release') else CAP_COORDINATE
+        capability = CAP_PROJECT_ADMIN if operation in ('create', 'force-release', 'gate-set') else CAP_COORDINATE
         metadata = {}
         fields = {'acquire': ('task_id', 'target'), 'release': (),
-                  'force-release': ('expected_holder', 'reason'), 'create': ()}[operation]
+                  'force-release': ('expected_holder', 'reason'), 'create': (),
+                  'gate-set': ('premerge_requires_head',)}[operation]
         # expected_task: the task the page saw held (kittrial-5bb.268 item 4); optional.
-        optional = ('expected_task',) if operation == 'force-release' else ()
+        # head: the full commit id being merged (kittrial-5bb.750); optional.
+        optional = {'force-release': ('expected_task',), 'acquire': ('head',)}.get(operation, ())
+        if operation == 'gate-set' and getattr(ctx.principal, 'via', None) != 'session':
+            # kittrial-5bb.750 (D05): the setting can remove the head requirement, so only a
+            # signed-in project admin's own session may change it. Refused before the
+            # idempotency store is touched.
+            raise forbidden('Only a signed-in project administrator may change the merge-gate setting')
         def write():
             self._merge_slot_backend()
             if ctx.idempotency_key is None:
@@ -13503,6 +13600,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                                          authorize=ctx.authorize, capability=capability)
             metadata.update({key: result.get(key) for key in
                              ('operation_id', 'actor', 'task_id', 'holder_before', 'holder_after', 'reason')})
+            if operation == 'acquire':
+                metadata['head'] = result.get('head')   # kittrial-5bb.750: the head judged, or null
+            if operation == 'gate-set':
+                metadata.update({'old_value': result.get('old_value'),
+                                 'new_value': result.get('premerge_requires_head'),
+                                 'previous_trimmed': bool(result.get('previous_trimmed'))})
             with self.service.store.lock:
                 # A crash after the audit save but before the HTTP receipt leaves
                 # the canonical identity reconcilable. Do not append another
@@ -13525,9 +13628,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         # reconciles through the existing guarded receipt, with its original
         # before/after holder metadata, without releasing a later holder.
         def replay_check():
-            if operation == 'acquire' and hasattr(self.backend, 'lifecycle_replay_guard'):
-                self.backend.lifecycle_replay_guard(ctx.principal, ctx.params['pid'],
-                    ctx.payload['task_id'], 'merge-acquire')
+            # kittrial-5bb.750 (D01): an HTTP receipt replay of an acquire is judged by the merge
+            # gate again (its original task and head), never by a slot read. r2 (C-R750S2-01):
+            # a backend that cannot judge it (no guard) refuses; the stored success is never
+            # returned without a current affirmative decision.
+            if operation == 'acquire':
+                guard = getattr(self.backend, 'merge_acquire_replay_guard', None)
+                if not callable(guard):
+                    raise not_implemented(MERGE_REPLAY_NO_GUARD)
+                guard(ctx.principal, ctx.params['pid'], ctx.payload['task_id'], ctx.payload.get('head'))
         return self._mutate(ctx, 'merge-slot.' + operation, ctx.params['pid'], write,
                             capability=capability, serialize=False, canonical=True,
                             audit_success=False, replay_check=replay_check)
@@ -13592,6 +13701,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/merge-slot/acquire')
     def merge_slot_acquire(self, ctx):
         return self._merge_slot_write(ctx, 'acquire')
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/merge-gate')
+    def merge_gate_set(self, ctx):
+        """Set the project's ``premerge_requires_head`` (kittrial-5bb.750): a session project admin."""
+        return self._merge_slot_write(ctx, 'gate-set')
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/merge-slot/release')
     def merge_slot_release(self, ctx):

@@ -699,11 +699,11 @@ class ClockShiftGuardTests(unittest.TestCase):
         errors, summary = csr.validate_manifest(REPO_ROOT)
         self.assertEqual(errors, [], 'manifest drift errors: %s' % errors)
 
-        # Pin exact inventory counts derived from PLAN-681-r2 §3.1 table + R3/R9 updates (+1 agent_scores.py in .650.4, +1 wake_status.py in .637).
-        self.assertEqual(summary['ast_wall_clock_readers'], 49)
+        # Pin exact inventory counts derived from PLAN-681-r2 §3.1 table + R3/R9 updates (+1 agent_scores.py in .650.4, +1 wake_status.py in .637, +1 merge_gate.py in .750).
+        self.assertEqual(summary['ast_wall_clock_readers'], 50)
         self.assertEqual(summary['direct_compare_covered'], 30)
         self.assertEqual(summary['direct_stamp_with_indirect_compare'], 1)
-        self.assertEqual(summary['stamp_only_wall_clock'], 16)
+        self.assertEqual(summary['stamp_only_wall_clock'], 17)
         self.assertEqual(summary['manual_probes'], 2)
         self.assertEqual(summary['indirect_compare_covered'], 4)
         self.assertEqual(summary['excluded_flag_paths'], 3)

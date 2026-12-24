@@ -58,6 +58,7 @@ MODULES = ('actor_names.py',
            'capability_misses.py', 'capability_records.py', 'capability_verification.py', 'credential_store.py',
            'endpoint_process.py', 'feedback.py', 'field_history.py',  # kittrial-5bb.354: library-only; imported by briefing and http_service
            'field_limits.py',
+           'merge_gate.py',  # kittrial-5bb.750: library-only (no __main__ block); imported by coordination/endpoint/web_merge_slot/work/briefing/admin
            'delegations.py',  # kittrial-5bb.407: library-only (no __main__ block); imported by endpoint/admin/http_service
            'design_documents.py',  # kittrial-5bb.418: library-only (no __main__ block); imported by reference_records
            'fault_clear.py',  # kittrial-5bb.398: library-only (no __main__ block); imported by endpoint/admin

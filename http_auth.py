@@ -8460,17 +8460,31 @@ class Service:
         """Whether the record store holds a result for ``key`` (a stored ``None`` counts)."""
         return self.store.records.get('result', key) is not None
 
-    def result_put(self, key, value, written_at=None):
+    def result_put(self, key, value, written_at=None, binding=None):
         """Record one committed canonical result with time-only retention.
 
         ``written_at`` is the server's time of the write, kept with the result: a retry
         that is answered from this row (its idempotency row gone, or never committed) must
         carry the time of the write and not the time of the retry (kittrial-5bb.97).
+        ``binding`` (kittrial-5bb.750) is the request a merge-slot acquire result answers,
+        kept in the same row; the other routes pass none and their rows are unchanged.
         """
         record = {'result': value}
         if isinstance(written_at, str):
             record['written_at'] = written_at
+        if binding is not None:
+            record['binding'] = binding
         self.store.records.put('result', key, record, ttl=self.result_retention)
+
+    def result_record(self, key):
+        """The whole stored result row for ``key``, read ONCE, or ``_RESULT_MISSING``.
+
+        kittrial-5bb.750 (r6 item 3): each accessor above does its own ``records.get``, and
+        each samples the clock, so a row present at one read can expire before the next. A
+        merge-slot acquire hit reads its result, time and binding from this one read.
+        """
+        record = self.store.records.get('result', key)
+        return _RESULT_MISSING if record is None else record
 
     def result_written_at(self, key):
         """The server's time kept with the result for ``key``; None when there is no row or it kept none."""

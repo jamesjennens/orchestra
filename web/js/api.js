@@ -567,7 +567,9 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     programView: (pid, cursor, interfaces_offset) => call('GET', `/v1/projects/${pid}/program`,
       { params: Object.assign(cursor ? { cursor } : {}, interfaces_offset ? { interfaces_offset } : {}) }),
     mergeSlot: (pid) => call('GET', `/v1/projects/${pid}/merge-slot`),
-    acquireMergeSlot: (pid, task_id, target) => mutate('POST', `/v1/projects/${pid}/merge-slot/acquire`, { task_id, target }),
+    // kittrial-5bb.750: the head being merged travels only when non-empty; the server decides approval.
+    acquireMergeSlot: (pid, task_id, target, head) => mutate('POST', `/v1/projects/${pid}/merge-slot/acquire`,
+      head ? { task_id, target, head } : { task_id, target }),
     releaseMergeSlot: (pid) => mutate('POST', `/v1/projects/${pid}/merge-slot/release`, {}),
     forceReleaseMergeSlot: (pid, expected_holder, reason, expected_task) => mutate('POST', `/v1/projects/${pid}/merge-slot/force-release`,
       expected_task ? { expected_holder, reason, expected_task } : { expected_holder, reason }),

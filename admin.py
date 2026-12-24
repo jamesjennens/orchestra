@@ -6677,7 +6677,7 @@ def validate_coordination_files(files):
         if isinstance(name,str) and name.startswith(INTERFACE_SSH_PROVENANCE+'/'):
             journal = re.fullmatch(r'[a-f0-9]{64}\.json',name.partition('/')[2])
         baseline = isinstance(name,str) and name.startswith('.requirements-baselines/')
-        if name not in ('.merge-context.json','.claiming.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
+        if name not in ('.merge-context.json','.claiming.json','.merge-gate.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
         if not isinstance(record,dict):raise ValueError('Invalid coordination record')
         if name=='.sessions.json':
             from sessions import validate
@@ -6757,6 +6757,9 @@ def validate_coordination_files(files):
             # (restrictive) after a restore, never as the permissive default.
             from claiming import restore_record as validate_claiming_backup
             validate_claiming_backup(record)
+        if name=='.merge-gate.json':
+            from merge_gate import restore_record as validate_gate_backup
+            validate_gate_backup(record)
         if quarantine:
             from feedback import validate_quarantine_record
             validate_quarantine_record(name,record)
@@ -7287,6 +7290,13 @@ def backup_project(root,name):
         from claiming import backup_record as claiming_backup_record
         claiming_record=claiming_backup_record(path)
         if claiming_record is not None:files['.claiming.json']=claiming_record
+        # The merge-gate setting (kittrial-5bb.750): carried like the claiming setting;
+        # a damaged file is carried byte for byte and reads back ON after a restore.
+        gate_file=path/'.merge-gate.json'
+        if gate_file.is_symlink():raise ValueError('Merge-gate setting must not be a symlink')
+        from merge_gate import backup_record as gate_backup_record
+        gate_record=gate_backup_record(path)
+        if gate_record is not None:files['.merge-gate.json']=gate_record
         # The owner answers journal (kittrial-5bb.126): written by no kit yet, collected
         # only when present, so a backup of a runtime with open-item writes off is
         # byte-for-byte what the previous kit takes.
@@ -10846,6 +10856,9 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
             # first write, so a bad entry refuses the whole restore.
             from claiming import restore_record as validate_claiming_backup
             validate_claiming_backup(record)
+        elif name=='.merge-gate.json':
+            from merge_gate import restore_record as validate_gate_backup
+            validate_gate_backup(record)
     # The guidance text and its audit record are one generation: refuse to restore a
     # mismatched pair rather than installing text that cannot be attributed.
     if 'GUIDANCE.md' in files or '.guidance.json' in files:
@@ -10903,6 +10916,9 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
                 os.replace(temporary,target)
             else:
                 atomic(target,record)
+        elif name=='.merge-gate.json':
+            from merge_gate import restore_write as gate_restore_write
+            gate_restore_write(target.parent,record)
         elif name=='.feedback.jsonl':
             temporary=target.with_suffix('.tmp')
             temporary.write_text(record['text'],encoding='utf-8',newline='\n')
@@ -14068,6 +14084,10 @@ def _main():
     a.add_argument('project')
     a.add_argument('--claiming',choices=['open','assigned'],default=None)
     a.add_argument('--actor')
+    a=sub.add_parser('merge-gate',help='set whether merge-acquire requires the task\'s approved head (on/off) in one project; needs --actor on the operator allowlist (kittrial-5bb.750)')
+    a.add_argument('--project',required=True)
+    a.add_argument('--requires-head',choices=['on','off'],required=True)
+    a.add_argument('--actor',required=True)
     a=sub.add_parser('set-guidance',help='set the standing coordinator guidance every actor reads each run (operator allowlist, audited)')
     a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
     a=sub.add_parser('guidance-status',help='which actors have acknowledged which guidance version (operator allowlist)')
@@ -14562,6 +14582,12 @@ def _main():
     # kittrial-5bb.454 (the trust boundary): no host command acts under an HTTP-shaped actor or a look-alike. Asked
     # first, before the root or anything else is looked at, of the value of the command's own --actor option however
     # it was spelled (a command's positional name, such as the verifier that `verifiers add` names, is not its actor).
+    if args.command=='merge-gate':
+        # kittrial-5bb.750 (r6 item 8): an actor that cannot be stored is an invalid request with
+        # its own sentence. Asked before the trust boundary below, which would refuse the same
+        # name in other words; either way nothing is read or written.
+        try:args.actor.encode('utf-8')
+        except UnicodeError:raise ValueError('the actor name cannot be stored as UTF-8') from None
     from reserved_comments import refuse_http_actor
     chosen=p._subparsers._group_actions[0].choices.get(args.command)
     for action in (chosen._actions if chosen is not None else []):
@@ -14667,6 +14693,27 @@ def _main():
             print('Project claiming setting set to %s; back up the project after changes.'
                   %result['claiming'])
             print(json.dumps(result,sort_keys=True))
+    elif args.command=='merge-gate':
+        import fcntl
+        import merge_gate
+        path=project_dir(root,args.project)
+        if not (path/'.beads/metadata.json').is_file():raise ValueError('Unknown/uninitialized project')
+        # The full actor name must be storable before the allowlist is consulted, so an
+        # unstorable name is refused with its own sentence and no write (kittrial-5bb.750).
+        try:
+            args.actor.encode('utf-8')
+        except UnicodeError:
+            raise ValueError('the actor name cannot be stored as UTF-8') from None
+        from keyed_records import require_configured_operator
+        require_configured_operator(args.actor,operators(root,strict=True),
+                                    'set the project merge-gate setting')
+        with (path/'.coordination.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            result=merge_gate.write(path,args.requires_head=='on',args.actor,'host')
+        if result.get('warning'):print(result['warning'],file=sys.stderr)
+        print('Project merge-gate setting set to premerge_requires_head=%s; back up the project after changes.'
+              %('on' if result['premerge_requires_head'] else 'off'))
+        print(json.dumps(result,sort_keys=True))
     elif args.command=='standards':
         import review_standards
         path=project_dir(root,args.project)

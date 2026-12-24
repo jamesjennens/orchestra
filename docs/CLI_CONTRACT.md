@@ -233,6 +233,39 @@ as JSON on stdout, exactly as the usage line and option list say. The `checkpoin
 usage line is `checkpoint TASK --file checkpoint.json [--json]`. Help is data, not a
 `SystemExit`, so it survives the endpoint envelope.
 
+### The `merge_gate` block and `premerge` (kittrial-5bb.750)
+
+The single-task reads carry the server's answer to "may this task's head be merged?":
+
+- the host `review TASK` read, always, with its refusal;
+- the canonical `brief`, copied into `brief_review`, and the HTTP brief, `GET /v1/projects/{project}/tasks/{task}/brief`, as `review.merge_gate`: these two carry it **only when it approves a head** (an explicit null `refusal` and an `approved_head`). The brief has a size bound, so a refusing block is left out of it (kittrial-5bb.750 r2). An absent block means "cannot approve"; read `review TASK` for the refusal.
+
+The `work` queue does not carry it. The block is:
+
+```json
+"merge_gate": {"approved_head": "<lowercase commit or null>",
+               "refusal": null,
+               "contribution": "<comment id or null>",
+               "premerge_requires_head": false}
+```
+
+`refusal`, when it is not null, is `{"code", "sentence"}`, and the code is one of `held`, `chain-unreadable`, `task-closed`, `not-approved`, or `not-independent` (with `independent_approval` on). The block is computed by the same function the `merge-acquire` gate calls, so the two agree. It leaves out the actor-dependent `coordinator_writes` rule, because a read has no acquiring actor; `merge-acquire` stays the authoritative gate.
+
+**Fail closed.** None of the following approves a merge:
+
+- a missing key (an older server);
+- `null` (the in-process backend, which has no merge slot);
+- a block that is not an object;
+- a block with no `refusal` member: an omitted refusal is not a clearance, only an explicit `null` is;
+- a `refusal` that is not null;
+- an `approved_head` that is not canonical, lower-case 40 or 64 hex digits, and exactly the head being merged lowercased (the head you give may be in any case; an upper- or mixed-case `approved_head` never approves, in `premerge` and in the server's own reader alike).
+
+Any HTTP consumer, such as a forge CI job, must apply the same rule.
+
+`client.py premerge TASK --head COMMIT [--json]` applies it. It reads `review TASK` and uses only this block. It exits 0 when the block approves exactly `COMMIT`. It exits 3, with no git run, on each case above, and also when the read fails or its answer has no `stdout`. A head that is not 40 or 64 hex characters is a usage error (exit 2), and nothing is read. With `--json`, the answer goes to stdout either way as `{"task", "head", "approved", "message"}`, plus `refusal` when the block carried a recognised one. That includes a failed read (a transport error, a malformed answer or a nonzero read status): `approved` is false and `message` is the fixed sentence, while stderr keeps the one-line diagnostic below. With `--out FILE`, the answer is written to FILE only when premerge exits 0; on exit 3 (a failed read or a refusal) FILE is neither created nor truncated, as for every `--out` command, and the `--json` answer goes to stdout.
+
+**What premerge prints (kittrial-5bb.750 r2).** Only documented fields, type-checked. A refusal's `code` is shown only when it is one of the codes above (or `task-row` and `head-required`, the acquire's codes); its `sentence` only for such a code, on one line, at most 600 characters, with terminal controls escaped. `--json`'s `refusal` is `{"code"}` or `{"code", "sentence"}`, nothing else. An unrecognised refusal prints a fixed sentence. `approved_head` is named only when it is 40 or 64 hex digits, otherwise as `none`. A failed read prints a fixed sentence and at most the first line of its error, cut to 200 characters and escaped. `premerge` is dispatched by the client itself; it is not a native command.
+
 ### `help`: the commands a contributor may run
 
 `client.py help` (and `client.py --help`) prints every command a contributor may run,
