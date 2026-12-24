@@ -347,6 +347,12 @@ entries() { [ -f "$loaded/$2" ] && awk -v k="$1" 'index($0, k "=") == 1 { v = su
 case "$1" in
   is-active)
     [ -f "$HOME/.fake-systemd-unknown" ] && exit 4
+    # r3, after the mutant run: is-active-seq scripts the next answers, one line each (then the state as usual).
+    if [ -s "$FAKE_DIR/is-active-seq" ]; then
+      next=$(sed -n 1p "$FAKE_DIR/is-active-seq"); tail -n +2 "$FAKE_DIR/is-active-seq" > "$FAKE_DIR/is-active-seq.t"
+      mv "$FAKE_DIR/is-active-seq.t" "$FAKE_DIR/is-active-seq"
+      [ "$2" = --quiet ] || echo "$next"; [ "$next" = active ] && exit 0; exit 3
+    fi
     if [ -f "$state" ]; then [ "$2" = --quiet ] || echo active; exit 0; fi
     [ "$2" = --quiet ] || echo inactive; exit 3 ;;
   daemon-reload)
@@ -371,6 +377,7 @@ case "$1" in
     esac
     exit 0 ;;
   start)
+    [ -f "$FAKE_DIR/start-fail-before-pre" ] && exit 1    # r3: systemd refuses before any ExecStartPre runs
     unit=$units/$2; [ -f "$loaded/$2" ] && unit=$loaded/$2
     if [ -f "$unit" ]; then
       # Run as systemd runs them: the effective entries, a fresh environment, no descriptor of the caller's
@@ -2456,6 +2463,36 @@ class TransitionRecordR3(TakeOverBase):
         self.assertFalse((self.s.base / 'runtime' / 'impostor').exists(), 'another folder was put back as the runtime')
         self.assertTrue(journal.exists())
 
+    # r3, after the mutant run: r3-2-archive-not-confined survived, as the identity check also refuses the folder
+    # above. Here the journal names a folder outside with ITS identity, so only the confinement can refuse it.
+    def test_recover_refuses_an_archive_outside_even_with_its_identity_recorded(self):
+        journal = self.killed()
+        outside = self.rig.top / 'outside'
+        (outside / 'data').mkdir(parents=True)
+        (outside / 'data' / 'keep').write_text('not ours')
+        st = os.lstat(str(outside))
+        self.set_journal(journal, 'J_ASIDE', str(outside))
+        self.set_journal(journal, 'J_ASIDE_ID', '%d:%d' % (st.st_dev, st.st_ino))
+        result = self.s.run('recover')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('names an archive that is not the runtime this take-over set aside', text(result))
+        self.assertEqual(read(outside / 'data' / 'keep'), 'not ours')
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['data'])
+        self.assertTrue(journal.exists())
+
+    # r3, after the mutant run: r2-O2-stop-unconfirmed survived (codex C-R2-02 shows it is not equivalent). Here
+    # systemd says stopped at the first look and running at the second: putting back must stop, not move folders.
+    def test_put_back_looks_again_and_stops_when_the_service_is_then_running(self):
+        journal = self.killed()
+        aside = self.aside()
+        (self.rig.fake / 'is-active-seq').write_text('inactive\nactive\n')
+        result = self.s.run('recover')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('could not put things back', text(result))
+        self.assertNotIn('RECOVERED', text(result))
+        self.assertTrue(aside.is_dir(), 'the runtime set aside was moved although the service was seen running')
+        self.assertTrue(journal.exists())
+
     def test_recover_refuses_a_journal_step_it_does_not_know(self):
         journal = self.killed()
         self.set_journal(journal, 'J_STEP', 'sideways')
@@ -2770,6 +2807,15 @@ class WebStateGenerationR3(ShipRig):
         self.assertNotEqual(result.returncode, 0, text(result))
         self.assertEqual(self.copies(), [])
 
+    # r3, after the mutant run: r3-7-generation-unchecked survived, as a later check also stops this ship. The
+    # generation check must be the one that stops it, and say why.
+    def test_a_backup_during_the_ship_is_named_as_the_reason(self):
+        (self.rig.fake / 'backup-during-copy').write_text('')
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('changed while this ship copied it (another backup ran)', text(result))
+        self.assertEqual(self.copies(), [])
+
     def test_receive_refuses_a_web_state_file_that_is_not_the_one_ship_recorded(self):
         stamp = '20261222T120000Z'
 
@@ -2896,6 +2942,32 @@ class AdmissionRecordR3(TwoMachines):
         result = self.p.run('start', '--spare-is-stopped', 'spare off for a disk swap')
         self.assertEqual(result.returncode, 0, text(result))
         self.assertEqual(sorted(n for n in os.listdir(str(self.p.base)) if n.startswith('gate.admit')), [])
+
+    # r3, after the mutant run: r2-O7-override-kept survived, as the gate uses the record up. Here systemd refuses
+    # before the gate runs: the start must still remove its record.
+    def test_a_start_that_systemd_refuses_leaves_no_admission_record(self):
+        self.service_on(self.p)
+        (self.rig.fake / 'start-fail-before-pre').write_text('')
+        result = self.p.run('start', '--spare-is-stopped', 'spare off for a disk swap')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(sorted(n for n in os.listdir(str(self.p.base)) if n.startswith('gate.admit')), [])
+
+
+class RuntimeKeptR3(TakeOverBase):
+    """r3, after the mutant run: takeover-runtime-dropped survived (the r1 check only counted the folder). The spare's
+    own runtime is kept whole under its new name."""
+
+    def test_the_spares_own_runtime_is_kept_whole_under_its_new_name(self):
+        own = self.s.base / 'runtime' / 'projects' / 'spare-own'
+        own.mkdir(parents=True, exist_ok=True)
+        (own / 'note').write_text('the spare kept this')
+        before = tree(self.s.base / 'runtime')
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        kept = [p for p in self.s.base.iterdir() if p.name.startswith('runtime.spare-')]
+        self.assertEqual(len(kept), 1, kept)
+        self.assertEqual(tree(kept[0]), before)
+        self.assertEqual(read(kept[0] / 'projects' / 'spare-own' / 'note'), 'the spare kept this')
 
 
 # CI addendum W-03: the module is imported on Windows, where os.getuid and the rest do not exist. The import must not
