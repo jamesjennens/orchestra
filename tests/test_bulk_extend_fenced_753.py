@@ -3,7 +3,7 @@
 The stopped-service command ``agent-credentials-extend-all`` took every live agent key, so a flagged interviewer's
 one-hour interview credential came back at +90 days. A key whose agent is a flagged interviewer, and a key with a
 fenced scope (rooms, interview), is now refused 'ineligible'. Each condition stands alone, in the dry run and in the
-apply, and neither holds back an ordinary key.
+apply, and neither holds back an ordinary key. The HTTP extension refuses a fenced key too, on any agent (part B).
 """
 import sys
 import unittest
@@ -15,6 +15,7 @@ sys.path[:0] = [str(KIT), str(KIT / 'tests')]
 import http_auth  # noqa: E402
 import http_authority  # noqa: E402
 from http_auth import token_hash  # noqa: E402
+import test_agent_credential_followups_294_r2 as followups  # noqa: E402
 import test_http_state_restore_truth as truth  # noqa: E402
 
 HOUR = 3600
@@ -171,6 +172,29 @@ class BulkFencedTests(BulkFencedCase):
         self.assertNotEqual(0, code)
         self.assertIn('The credential targets changed.', error)
         self.assertEqual(before, self.path.read_bytes())
+
+
+class HttpFencedTests(followups.ExtensionRouteBase):
+    def refused(self, answer, credential_id, before):
+        self.assertEqual(409, answer.status, answer.data)
+        self.assertEqual(http_auth.Service.FENCED_NO_EXTENSION, answer.data['error']['message'])
+        self.assertEqual(before, self.service.state['credentials'][credential_id])
+
+    def test_a_fenced_key_is_refused_to_everyone_and_the_ordinary_key_still_extends(self):
+        admin, _uid, token, pid, aid, _secret, ordinary = self.setup_target()
+        rooms_agent, _secret, made = self.agent_secret(token, name='Room poster', projects=[pid], scopes=[ROOMS])
+        self.assertFalse(http_authority.is_interviewer_agent(self.service.state['agents'][rooms_agent]))
+        fenced = made['credential']['id']
+        before = dict(self.service.state['credentials'][fenced])
+        self.tick[0] += 60
+        for label, caller, project in (('its owner', token, None), ('a superuser', admin, None),
+                                       ('the project route', admin, pid)):
+            with self.subTest(caller=label):
+                self.refused(self.extend(caller, rooms_agent, fenced, project), fenced, before)
+        allowed = self.extend(token, aid, ordinary)
+        self.assertEqual(200, allowed.status, allowed.data)
+        self.assertEqual(self.tick[0] + 30 * followups.DAY,
+                         self.service.state['credentials'][ordinary]['expires_at'])
 
 
 # The fixture class brings its own tests along; they run in their own module.

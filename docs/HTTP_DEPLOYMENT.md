@@ -4989,6 +4989,8 @@ viewers, personal agents and worker credentials have no extension authority.
 A completed retry rechecks current authority, the grant, the target account and
 agent, key binding, revocation and expiry; losing any of these refuses the retry.
 No expired or revoked key is revived. A disabled account or agent cannot extend.
+A key with a fenced scope (`rooms`, `interview`) is never extended, not even by its own account:
+the answer is `409` (kittrial-5bb.753).
 
 The same credential keeps its ID, hash/secret, issuer, actor, scopes and grants.
 Its expiry becomes `max(existing expiry, now + configured agent lifetime)`;

@@ -6546,6 +6546,8 @@ class Service:
     INTERVIEWER_NO_PROJECTS = 'An interviewer agent is in no project; its projects cannot be changed.'
     INTERVIEWER_NO_GRANT = 'An interviewer agent takes no coordinator or release grant.'
     INTERVIEWER_NO_EXTENSION = 'An interviewer agent\'s credentials are not extended.'
+    #: kittrial-5bb.753: a fenced key (FENCED_SCOPES) on any agent, whoever asks, its owner included.
+    FENCED_NO_EXTENSION = 'A credential with a fenced scope is never extended; it ends at its expiry.'
     INTERVIEWER_CREATION = 'An interviewer agent is made with no projects and no scopes.'
 
     NOT_A_COORDINATOR = ('This agent\'s account is not a coordinator or an owner of this project, so the grant would '
@@ -8352,6 +8354,8 @@ class Service:
                 raise conflict(CREDENTIAL_SUSPENDED_MESSAGE)
             if not self._credential_live(credential):
                 raise conflict('An expired or revoked credential cannot be extended; issue a new secret')
+            if is_fenced(credential):
+                raise conflict(self.FENCED_NO_EXTENSION)              # kittrial-5bb.753
             return agent, credential
 
     def extend_agent_credential(self, principal, agent_id, credential_id, *, project_id=None,
