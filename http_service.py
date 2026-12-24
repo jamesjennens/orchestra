@@ -2025,7 +2025,7 @@ class InProcessBackend:
             try:
                 check_ci_gate('contribute', payload, {}, self._acceptance_gate(project_id)[0])
             except ValueError as error:
-                raise invalid(str(error)) from None
+                raise review_gate_refusal(error) from None
             if 'attachment' in delivery_block:
                 from review_workflow import verify_bundle_attachment
                 try:
@@ -2281,7 +2281,7 @@ class InProcessBackend:
                         accepted_sha=current[-1].get('commit', ''), actor=actor, assignee=task.get('assignee'), files=_files,
                         task=task['id'], operators=(), owners={}, no_store=self.NO_FILE_STORE)
             except ValueError as _ci_err:
-                raise invalid(str(_ci_err)) from None
+                raise review_gate_refusal(_ci_err) from None
         if operation == 'approve' and reg_status != 'none':
             try:
                 std_w = self._standards_store(project_id, writable=True)
@@ -4892,6 +4892,12 @@ def check_review_evidence(payload):
         raise invalid(str(error)) from None
 
 
+def review_gate_refusal(error):
+    """The 422 of a review write that a gate refused: its sentence and, where run evidence is the reason, the
+    type that the lifecycle route gives with its 409 (kittrial-x6yr)."""
+    return invalid(str(error), {'refused': 'run-evidence'} if isinstance(error, run_evidence.RunEvidenceRefusal) else None)
+
+
 def refuse_unknown_fields(payload, allowed, where, takes=None):
     """Refuse a body field the route does not take, in the task-change shape (kittrial-5bb.183).
 
@@ -5886,6 +5892,9 @@ class EndpointBackend:
                     state = bd_refusals.status(detail)
                     raise conflict('Task is not open%s' % (' (it is %s)' % state.replace('_', ' ') if state else ''),
                                    {'status': state})
+                if action == 'review' and reply.get('refused') == 'run-evidence' and isinstance(detail, str):
+                    # As ``_run`` answers it for web-lifecycle: the sentence is the message, the type the detail.
+                    raise invalid(detail.removeprefix('ValueError: '), {'refused': 'run-evidence'})
                 raise invalid('Canonical command rejected the request', detail)
             if reading:
                 raise cls._unread()
