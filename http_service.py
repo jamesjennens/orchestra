@@ -2125,6 +2125,11 @@ class InProcessBackend:
                     and stored.get('run_evidence') == payload.get('run_evidence')
                 ):
                     ans = {'review': stored, 'task_version': task['version']}
+                    # What the first answer said of the acceptance (kittrial-x6yr), kept beside the record and not
+                    # judged again: readers do that. An approval from before it was kept is judged here.
+                    told = self.state.get('approve_answers', {}).get(stored['id'])
+                    ans.update(told if told is not None else self._acceptance_answer(
+                        project_id, self._approve_acceptance(project_id, task, stored)))
                     if reg_status == 'none':
                         return ans
                     std_w = self._standards_store(project_id, writable=True)
@@ -2146,7 +2151,7 @@ class InProcessBackend:
                                 ) from None
                         ans['sign_off'] = so
                         if so.get('would_have_refused'):
-                            ans['warnings'] = [
+                            ans['warnings'] = ans.get('warnings', []) + [
                                 'Standards gate (warn mode) would have refused in block mode: '
                                 + '; '.join(so['would_have_refused'])
                             ]
@@ -2385,7 +2390,10 @@ class InProcessBackend:
         self._event(project_id, task['id'], operation, principal, record['actor'])
         answer = {'review': record, 'task_version': task['version']}
         if operation == 'approve':
-            answer.update(self._acceptance_answer(project_id, self._approve_acceptance(project_id, task, record)))
+            told = self._acceptance_answer(project_id, self._approve_acceptance(project_id, task, record))
+            answer.update(told)
+            if 'operation_id' in record:            # an exact retry can find it, and answers the same
+                self.state.setdefault('approve_answers', {})[record['id']] = told
         if staged_signoff is not None:
             std_w = self._standards_store(project_id, writable=True)
             final_so = dict(staged_signoff, status='committed', approval_comment_id=record['id'])
