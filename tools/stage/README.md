@@ -55,7 +55,8 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
 
 An exit code is lost under `;`, in a pipe into `tail`, and where the shell suspends `set -e`. So a stage also
 writes a **receipt** at R, last of all. An older one is renamed to `R.void` first of all, before any other
-check, so a run that is refused for whatever reason (a mistyped task name, say) leaves no R. The gate runs TYPER only if R is there, names this user and this folder, and the folder still has
+check, so a run that is refused for whatever reason (a bad task name, say) leaves no R. Only a usage error
+(exit 2) or a `--receipt` that is itself refused leaves an older R as it was: see below. The gate runs TYPER only if R is there, names this user and this folder, and the folder still has
 exactly the staged files, read as the lane. IN must lie below U's home folder, neither it nor a folder on the way
 may be a symbolic link (a home folder that is itself reached through one is fine), and its physical path must
 be the one in the receipt. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on. It takes neither `R.used` nor `R.void` as its
@@ -76,15 +77,22 @@ runs. The same holds for `--keep-stage`, and the receipt may not lie inside that
 
 `stage.py` checks `--receipt` first. If that argument is itself refused (empty, inside SRC, not a receipt, in a
 folder that cannot be written, `.` or `..`, or a name that ends in `/`, `.used` or `.void`), nothing changes, and a receipt that
-is there stays. Otherwise an older receipt there becomes `R.void`, and only then is anything else checked. This
-also holds for a command line that is refused with exit 2, such as a misspelled command (`tsak`) or option:
-every `--receipt` value on it is taken, also one that a later `--receipt` overrides. Nothing is renamed inside
-a folder that may have been meant as SRC, so a receipt in there stays usable. A refused `type` voids nothing. If
+is there stays. Otherwise an older receipt there becomes `R.void`, and only then is anything else checked. If
 `R.void` is there and is no receipt, it is left alone and the older R is removed. R is also removed when it cannot
 be renamed (a full disk, say). If that fails too, the run is refused and says that R may still be usable. Every argument is checked
 before any folder is made, and a run refused later removes every folder it made on this side. A refusal by
 `stagein` itself (the count of arguments, S, `KIT_STAGE_DIR`) comes before `stage.py` runs, so it leaves an
-older `S.receipt` as it is: join the gate with `&&`, as above. Source the file by its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first: without it the
+older `S.receipt` as it is: join the gate with `&&`, as above.
+
+**A usage error touches nothing.** When the command line itself is refused (exit 2: a misspelled command such as
+`tsak`, a misspelled option, a missing value), `stage.py` changes no file, calls no sudo and says:
+
+    stage.py: usage error: nothing was changed. A receipt that was already at --receipt is still usable; run stage and type joined with &&.
+
+That older receipt can still type only the folder it was made for, with the content it was checked with, and
+once. So **join stage and type with `&&`**, never with `;`: then nothing is typed after any refusal.
+
+Source the file by its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first: without it the
 function says so and runs nothing. Any count of arguments but 4 is refused with exit 2, so a name with a
 space that was not quoted cannot slip by.
 
