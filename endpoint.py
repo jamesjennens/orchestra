@@ -1843,8 +1843,28 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
 
 
 def _raised_within(error, function):
-    """Whether ``error`` was raised while ``function`` (or anything it called) was running."""
-    code = getattr(function, '__code__', None)
+    """Whether ``error`` was raised while ``function`` (or anything it called) was running.
+
+    A wrapper counts as what it wraps at the end of its ``__wrapped__`` chain, and only as that. The
+    links before the end are not looked for: all wrappers of one decorator share one code object, so
+    a fault in another function behind the same decorator would pass for this one's (kittrial-gd13).
+    Where the end or its code cannot be told (a partial, a mock, a loop, more than 100 links, an
+    attribute that raises) the answer is False and ``error`` surfaces. Nothing is raised here, as
+    ``inspect.unwrap`` does for a loop: that would hide ``error``.
+    """
+    try:
+        for _link in range(101):  # 100 links, and the read that finds no further one
+            wrapped = getattr(function, '__wrapped__', None)
+            if wrapped is None:
+                break
+            function = wrapped
+        else:
+            return False
+        code = getattr(function, '__code__', None)
+    except Exception:  # noqa: BLE001 - it must not take the place of ``error``
+        return False
+    if code is None:
+        return False
     frame = error.__traceback__
     while frame is not None:
         if frame.tb_frame.f_code is code:
