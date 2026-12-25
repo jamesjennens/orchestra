@@ -1,11 +1,13 @@
 """helper/heavy-run.sh, the last round of review (kittrial-5bb.687.2 r4): how the command is launched, the time in
 the log, and a hold that ends. tests/test_heavy_run_gate.py has the rest of the gate's tests.
+Also which runs of tests/run_ci.py warn that they are outside a slot (r5); test_heavy_run_guidance.py has the line itself.
 """
 import calendar
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -124,6 +126,55 @@ class HeavyRunLaunchTests(unittest.TestCase):
         done = self.run_gate('echo', 'ran', BASH_ENV=str(probe), HEAVY_RUN_MAX_LOAD='60')
         self.assertEqual((done.returncode, done.stdout), (0, 'ran\n'), done.stderr)
         self.assertEqual(done.stderr.count('waiting to start: load 99, limit 60\n'), 1, done.stderr)
+
+
+#: A stand-in for bootstrap.py that "provisions" two scripts and their receipts.
+BOOTSTRAP = """import sys
+from pathlib import Path
+folder = Path(sys.argv[sys.argv.index('--root') + 1]) / 'bin'
+folder.mkdir(parents=True)
+for name in ('bd', 'dolt'):
+    (folder / name).write_bytes(b'#!/bin/sh\\nexit 0\\n')
+    (folder / name).chmod(0o755)
+    (folder / (name + '.receipt.json')).write_text('{}')
+"""
+
+
+class WhichRunsWarnTests(unittest.TestCase):
+
+    def test_only_a_whole_suite_warns(self):
+        """The real runner over a suite of one test, never the kit's own."""
+        scratch = TemporaryDirectory(prefix='heavy-run-ci-')
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name).resolve() / 'kit'
+        for part in ('tests/run_ci.py', 'tests/native_shard_weights.json', 'tools/junit_results.py'):
+            (root / part).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(KIT / part, root / part)
+        (root / 'tests' / 'test_one.py').write_text(
+            'import unittest\nclass One(unittest.TestCase):\n    def test_one(self): pass\n', encoding='utf-8')
+        stub = root.parent / 'stub.py'
+        stub.write_text(BOOTSTRAP, encoding='utf-8')
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in ('CI', 'HEAVY_RUN_SLOT', 'PYTHONPATH') and not key.startswith(('GITHUB_', 'GIT_'))}
+        # Each with a line that only this kind of run prints: it did what the option says, and did not just stop early.
+        for warns, options, proof in (
+                (True, (), 'Ran 1 test'),
+                (True, ('--result-file', 'own.json'), 'Ran 1 test'),
+                (False, ('--provision', str(root.parent / 'fresh'), '--bootstrap-script', str(stub), '--provision-only'),
+                 'Verified native binaries: '),
+                (False, ('--list-shards',), 'shard 1/1: modules=1 '),
+                (False, ('--start-dir', 'tests'), 'Ran 1 test'),
+                (False, ('--shard', '1', '--shards', '1'), 'shard=1/1 modules=1 ')):
+            with self.subTest(options=options):
+                done = subprocess.run([sys.executable, '-X', 'utf8', 'tests/run_ci.py', *options], cwd=str(root),
+                                      env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                      encoding='utf-8', timeout=120)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(proof, done.stdout + done.stderr)
+                warnings = [line for line in done.stderr.splitlines() if line.startswith('WARN: whole suite ')]
+                self.assertEqual(len(warnings), 1 if warns else 0, done.stderr)
+                if warns:
+                    self.assertEqual(done.stderr.splitlines()[0], warnings[0], 'something ran before the warning')
 
 
 if __name__ == '__main__':
