@@ -5,6 +5,7 @@ tests call ``listing()`` in this process, with the real system calls behind a re
 (arguments, exit codes, the alarm) runs the program from the tree.
 """
 import ast
+import contextlib
 import errno
 import os
 import re
@@ -363,6 +364,12 @@ class PathTests(Tree):
         self.look(*folders, calls=calls)
         total = len(calls.made)
         self.assertGreater(total, 20)
+        # The closes that follow the look at the link: the link has been found by then, and stays the answer.
+        found_link = calls.made.index(('stat', ('link', False))) + 1
+        after_link = set()
+        while calls.made[found_link + len(after_link)][0] == 'close':
+            after_link.add(found_link + len(after_link) + 1)
+        self.assertTrue(after_link)
         before = sorted(os.listdir('/proc/self/fd')) if os.path.isdir('/proc/self/fd') else None
         for bad in range(1, total + 1):
             with self.subTest(bad=calls.made[bad - 1]):
@@ -371,12 +378,12 @@ class PathTests(Tree):
                         raise OSError(errno.EIO, 'refused')
                 found = self.look(*folders, calls=Calls(before=fail))  # it asserts that nothing is held
                 words = [f.error for f in found]
-                if words != [None, 'LINK', None]:  # a close that fails after the link was found does not hide it
-                    self.assertEqual(1, words.count('EIO'), words)
-                    words[words.index('EIO')] = None
-                    self.assertIn(words, ([None, 'LINK', None], [None, None, None]))
-                else:
-                    self.assertEqual('close', calls.made[bad - 1][0])
+                if bad in after_link:
+                    self.assertEqual([None, 'LINK', None], words)
+                    continue
+                self.assertEqual(1, words.count('EIO'), words)
+                words[words.index('EIO')] = None
+                self.assertIn(words, ([None, 'LINK', None], [None, None, None]))
         if before is not None:
             self.assertEqual(before, sorted(os.listdir('/proc/self/fd')))
 
@@ -520,6 +527,30 @@ class DeadlineTests(Tree):
         self.assertEqual('deadline', self.look(folder, calls=calls)[0].error)
         self.assertEqual(('task', []), (calls.names('open')[-1][0], calls.names('scandir')))
 
+    def test_no_call_is_made_once_the_deadline_has_passed(self):
+        """The clock passes it during one call; the next one, which this names, is not made any more."""
+        folder = self.folder('out', names=['DONE-a'])
+        os.symlink('nowhere', self.base / 'link')
+        for path, last, never in ((folder, ('open', 'out'), ('stat', ('descriptor', True))),
+                                  (folder, ('stat', 'descriptor'), ('scandir', True)),
+                                  (self.base / 'link', ('open', 'link'), ('stat', ('link', False)))):
+            with self.subTest(never=never):
+                calls = Calls()
+
+                def slow(number, name, what):
+                    if name == last[0] and what[0] == last[1]:
+                        calls.now += 8
+                calls.before = slow
+                self.assertEqual('deadline', self.look(path, calls=calls)[0].error)
+                self.assertIn(last, [(name, what[0]) for name, what in calls.made if name in ('open', 'stat')])
+                self.assertNotIn(never, calls.made)
+
+    def test_the_folders_own_record_is_read_before_its_names(self):
+        calls = Calls()
+        self.look(self.folder('out', names=['DONE-a']), calls=calls)
+        order = [call for call in calls.made if call in (('stat', ('descriptor', True)), ('scandir', True))]
+        self.assertEqual([('stat', ('descriptor', True)), ('scandir', True)], order)
+
     def test_the_deadline_is_8_seconds_after_the_start(self):
         folder = self.folder('out')
         for passed, word in ((7.99, None), (8, 'deadline')):
@@ -551,6 +582,27 @@ class DeadlineTests(Tree):
         except subprocess.TimeoutExpired:
             self.fail('the helper did not end')
         self.assertEqual((-signal.SIGALRM, b'', b'blocked'), (done.returncode, done.stdout, done.stderr))
+
+    def test_a_refusal_into_a_full_pipe_ends_itself(self):
+        """As above, about 10 s: nobody reads the pipe, so the one line of the refusal waits for ever."""
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        for size in (4096, 1):
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(writer, b'x' * size)
+        os.set_blocking(writer, True)  # the helper shares this setting
+        process = subprocess.Popen([sys.executable, '-I', '-B', str(PROGRAM), 'relative'], stdin=subprocess.DEVNULL,
+                                   stdout=writer, stderr=subprocess.DEVNULL)
+        os.close(writer)
+        try:
+            code = process.wait(donewatch_list.ALARM + 10)
+        except subprocess.TimeoutExpired:
+            code = 'it did not end'
+            process.kill()
+            process.wait()
+        self.assertEqual(-signal.SIGALRM, code)
 
 
 @NEEDS_LINUX
@@ -584,6 +636,15 @@ class ProgramTests(Tree):
 
     def test_a_path_has_the_rule_of_donewatch(self):
         import donewatch
+        self.assertEqual((donewatch.SEGMENT.pattern, donewatch.SEGMENT.flags, donewatch.ROOT_MAX_BYTES * 2),
+                         (donewatch_list.SEGMENT.pattern, donewatch_list.SEGMENT.flags, donewatch_list.MAX_PATH))
+        for thing in (None, 5, b'/a', ['/a'], ('/', 'a')):
+            with self.subTest(thing=thing):
+                try:
+                    answer = donewatch_list.closed_path(thing)
+                except Exception as error:  # the failure under test: FAIL, not ERROR
+                    answer = repr(error)
+                self.assertEqual((False, False), (donewatch.closed_path(thing), answer))
         for path in ('/a', '/a/b.c/d_e-f', '/' + 'a' * 64, '/' + 'a' * 65, '/a' * 256, '/a' * 257, '/', '', 'a', '/a/',
                      '//a', '/a/..', '/.a', '/-a', '/a\n', '/\u00e9', '/a b', '/\udcff'):
             with self.subTest(path=path):
@@ -617,6 +678,30 @@ class ProgramTests(Tree):
         done = subprocess.run([sys.executable, '-I', '-c', code, str(PROGRAM), folder], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=LIMIT)
         self.assertEqual((1, b'', b''), (done.returncode, done.stdout, done.stderr))
+
+    def test_an_output_that_takes_it_in_pieces_gets_all_of_it(self):
+        taken = []
+
+        def write(fd, data):
+            taken.append((fd, bytes(data[:3])))
+            return len(data[:3])
+        with mock.patch.object(donewatch_list.os, 'write', write):
+            self.assertIs(True, donewatch_list.write_all(b'refused: x\n'))
+        self.assertEqual([(1, b'ref'), (1, b'use'), (1, b'd: '), (1, b'x\n')], taken)
+
+    def test_an_output_that_takes_nothing_is_exit_1(self):
+        folder, asked = self.folder('out'), []
+
+        def write(fd, data):
+            asked.append(fd)
+            if len(asked) > 3:
+                raise AssertionError('it asks again and again')
+            return 0
+        # main() arms the alarm. Here it would end the whole test run 10 seconds later, so it is not the real one.
+        with mock.patch.multiple(signal, alarm=mock.DEFAULT, signal=mock.DEFAULT, pthread_sigmask=mock.DEFAULT), \
+                mock.patch.object(donewatch_list.os, 'write', write):
+            self.assertEqual(1, donewatch_list.main([folder]))
+        self.assertEqual([1], asked)
 
     def test_listing_sets_no_alarm_and_reads_no_argument(self):
         folder, used = self.folder('out', names=['DONE-a']), []
@@ -664,6 +749,21 @@ class PlatformTests(unittest.TestCase):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=LIMIT)
         self.assertEqual((2, b'refused: this system lacks what the look needs\n', b''),
                          (done.returncode, done.stdout, done.stderr))
+
+    @NEEDS_LINUX
+    def test_a_system_that_lacks_one_part_is_refused(self):
+        code = ('import os, signal, sys\n'
+                'delattr(signal if sys.argv[1] in dir(signal) else os, sys.argv[1])\n'
+                'sys.path.insert(0, %r)\n'
+                'import donewatch_list\n'
+                'sys.exit(donewatch_list.main(sys.argv[2:]))\n' % str(PROGRAM.parent))
+        for name in ('alarm', 'SIGALRM', 'pthread_sigmask', 'O_PATH', 'O_NOFOLLOW'):
+            for arguments in (['/a'], ['relative'], []):
+                with self.subTest(lacks=name, arguments=arguments):
+                    done = subprocess.run([sys.executable, '-I', '-B', '-c', code, name] + arguments, timeout=LIMIT,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual((2, b'refused: this system lacks what the look needs\n', b''),
+                                     (done.returncode, done.stdout, done.stderr))
 
 
 if __name__ == '__main__':
