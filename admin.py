@@ -9205,6 +9205,10 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
             record['revoked_by']='(restore)'
     stored=document.get('credentials',{})
     revoked_before=sum(1 for record in stored.values() if record.get('revoked'))
+    # kittrial-5bb.673 (GLM SHOULD-1 on .672 r7): the fenced ones revoked IN THE BACKUP, counted before
+    # revoke_unfinished below revokes the interview credentials (those are listed on their own line).
+    fenced_revoked_before=sum(1 for record in (document.get('fenced_credentials') or {}).values()
+                              if record.get('revoked'))
     if credentials=='revoke':
         import http_authority,math,wake_status
         revoked_iso=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(now))
@@ -9252,7 +9256,7 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     try:
         return _write_restored_http_state(root,live,records,records_live,document,aside,changes,degraded,
                                           when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials,
-                                          interviews)
+                                          interviews,fenced_revoked_before)
     except BaseException as error:
         # The notice of restore-new names the copies kept and what was written (r3, review N4, N5).
         error.http_state_kept=aside
@@ -9269,7 +9273,8 @@ def http_state_recorded_degraded(root):
     return None
 
 def _write_restored_http_state(root,live,records,records_live,document,aside,changes,degraded,
-                               when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials,interviews):
+                               when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials,interviews,
+                               fenced_revoked_before):
     import shutil
     import tempfile
     from http_auth import write_state_bytes
@@ -9337,7 +9342,7 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
             # kittrial-5bb.607 r2 (Neon NOTE-1c): the fenced ones are counted on their own line.
             lines.append('Fenced credentials in it: %d (%d revoked in the backup and stay revoked); this kit wrote '
                          'the restored file, so they are not suspended.'
-                         %(len(fenced),sum(1 for record in fenced.values() if record.get('revoked'))))
+                         %(len(fenced),fenced_revoked_before))
     if unused:lines.append('Unused password-reset values in it were revoked (%d).'%len(unused))
     if interviews['links']:
         lines.append('Unfinished interview links revoked: %s.'%', '.join(interviews['links']))
@@ -9356,7 +9361,8 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
 def interview_link_maintenance(root,named,action,*,reason=None,now=None):
     """Perform an interview state migration under the stopped office's lock."""
     import interview_links
-    from http_auth import SCHEMA_VERSION
+    from http_auth import SCHEMA_VERSION,write_state_bytes
+    from http_authority import writer_entry,writer_trusted_entry
     if action=='revoke-unfinished' and reason!='upgrade after rollback':
         raise ValueError('revoke-unfinished requires --reason "upgrade after rollback"')
     if action not in ('prepare-downgrade','revoke-unfinished') or (action=='prepare-downgrade' and reason is not None):
@@ -9369,7 +9375,12 @@ def interview_link_maintenance(root,named,action,*,reason=None,now=None):
             if live is None or not live.is_file() or live.is_symlink():
                 raise ValueError('An existing regular HTTP state file is required. Nothing was changed.')
             refuse_running_http_service(root,live,again='',command=command)
-            document=record_json.loads(read_regular_text(live))
+            # kittrial-5bb.673 (GLM SHOULD-2 on .672 r7): read the bytes once, with their identity, and see whether
+            # .607's writer record trusts them; only a trusted file is written as trusted (below).
+            seen=[]
+            raw=read_regular_text(live,raw=True,validate=seen.append)
+            trusted=writer_trusted_entry(live,writer_entry(raw,seen[0])) if seen else None
+            document=record_json.loads(raw.decode('utf-8'))
             if not isinstance(document,dict) or document.get('schema_version')!=SCHEMA_VERSION:
                 raise ValueError('The file is not a supported HTTP state document. Nothing was changed.')
             if action=='prepare-downgrade':
@@ -9378,8 +9389,16 @@ def interview_link_maintenance(root,named,action,*,reason=None,now=None):
                 result=interview_links.revoke_unfinished(document,now=time.time() if now is None else now,
                                                           reason=interview_links.ROLLBACK)
             if any(result.values()):
-                refuse_running_http_service(root,live,again='',command=command)
-                atomic_private_write(live,json.dumps(document,ensure_ascii=False,indent=2)+'\n')
+                def replace(temporary):
+                    os.chmod(str(temporary),0o600)
+                    refuse_running_http_service(root,live,again='',command=command)
+                    os.replace(str(temporary),str(live))
+                # The same writer as the service's Store. A trusted file keeps the writer record (it then names the
+                # new file); an untrusted one gets no record entry at all, so the next load still suspends its
+                # fenced credentials until an operator confirms or revokes them (admin.py fenced-credentials).
+                data=(json.dumps(document,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+                write_state_bytes(live,data,trusted,
+                                  trusted is not None and bool(document.get('fenced_credentials')),replace=replace)
             return result
         finally:
             os.close(lock)

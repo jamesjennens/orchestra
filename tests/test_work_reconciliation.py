@@ -773,7 +773,10 @@ class ClaimableHttpTests(AgentHarness):
 
     def test_the_endpoint_raw_claim_is_refused_for_an_open_dependency(self):
         """kittrial-5bb.293 item 3a / mutant g6: the endpoint's own bd claim is gated."""
-        import endpoint as ep
+        try:
+            import endpoint as ep
+        except ImportError:
+            self.skipTest('endpoint imports fcntl (POSIX-only)')
         blocked = self.new('blocked work')
         opener = self.new('open dependency')
         self.backend.state['tasks'][blocked]['dependencies'] = [

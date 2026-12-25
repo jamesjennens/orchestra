@@ -31,7 +31,7 @@ def tar_bytes(name, content, mode=0o644):
         item.mtime = 0
         archive.addfile(item, io.BytesIO(content))
     output = io.BytesIO()
-    with gzip.GzipFile(fileobj=output, mode='wb', mtime=0) as compressed:   # 'w:gz' stamps the clock
+    with gzip.GzipFile(filename='', fileobj=output, mode='wb', mtime=0) as compressed:   # 'w:gz' stamps the clock
         compressed.write(tar.getvalue())
     return output.getvalue()
 

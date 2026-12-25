@@ -55,12 +55,24 @@ account leaving or being disabled after the end. A carrier first heard after the
 
 ## The reference supervisor
 
-`tools/nudge/supervisor.py` (README beside it): types only when the pane's foreground process is the lane's
-harness at its prompt (not in tmux copy or scroll mode, not a dead pane), never sends the token anywhere a
-redirect points, checks the pane and types in ONE tmux command (`if-shell -F` on
-`pane_in_mode`/`pane_dead`) and reports `delivered` only when that command printed that the typing branch ran (a pane
-that turned blocked in between is `failed not-at-prompt`, nothing typed), and refuses to start when its config (which holds the token) is a symlink or readable by
-group or others.
+`tools/nudge/supervisor.py` (README beside it): when a request goes on to terminal work (not `unsupported`, not
+`coalesced`, not a `restart` with no `start_command`), finds the pane once, with the tmux server's pid and start time,
+and checks, restarts and types in that pane on that server only. What it checks, and when:
+
+- **before the send**, in separate tmux calls: the pane is not blocked, its foreground process is the lane's harness,
+  and its last screen line is the prompt. This is an observation; the foreground and the prompt can change after it
+  and are not checked again;
+- **in the same tmux command as the send** (`if-shell -F`): the server is the one the pane was found on, and the pane
+  is not blocked (`pane_in_mode`/`pane_dead`/`pane_input_off`/`pane_synchronized`: copy or scroll mode, a dead pane,
+  input off, a window with `synchronize-panes` on);
+- **the acknowledgement:** `delivered` only when that command printed that the typing branch ran, which says that tmux
+  ran the `send-keys`, not that the harness read the line. A pane that turned blocked in between is
+  `failed not-at-prompt`, one on a replaced server `failed no-session`; nothing is typed in either. A replacement
+  server that got the old pid within the same second (the start time is in whole seconds) is not told apart.
+
+The respawn of a `restart` runs only in the branch of the same server check. The coalescing five minutes count from
+the typing. It never sends the token anywhere a redirect points, and refuses to start when its config (which holds
+the token) is a symlink or readable by group or others.
 
 Its sibling `tools/donewatch/` (kittrial-5bb.754, README beside it) is the reference DONE watch a PM runs: one
 `sudo -n -u USER -- stat` per lane user per pass for any number of DONE and BLOCKED markers, with caps that refuse.
