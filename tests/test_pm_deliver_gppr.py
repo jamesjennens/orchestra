@@ -273,7 +273,8 @@ class PullTests(PullCase):
                 (self.out / 'SHA256SUMS').write_text(good + extra, encoding='utf-8')
                 check = subprocess.run(['sha256sum', '-c', '--strict', '--quiet', 'SHA256SUMS'], cwd=str(self.out),
                                        stdin=subprocess.DEVNULL, capture_output=True)
-                self.assertEqual(check.returncode, 0, 'the line must verify, or call A refused it before too')
+                if name != 'escaped with a backslash':      # uutils sha256sum does not verify GNU's escaped form
+                    self.assertEqual(check.returncode, 0, 'the line must verify, or call A refused it before too')
                 self.assertRefusedByCallA(self.pull(), 'SHA256SUMS')
         self.assertEqual(outside.read_text(encoding='utf-8'), 'not the lane\'s delivery\n')
 
