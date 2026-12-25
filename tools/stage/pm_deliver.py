@@ -211,7 +211,8 @@ def main(argv=None):
     one.add_argument('--host', required=True, metavar='H', help='the ssh name of that host')
     one.add_argument('--from', required=True, dest='source', metavar='FOLDER',
                      help='a folder whose SHA256SUMS lists every other file in it, as pull leaves it')
-    one.add_argument('--to', required=True, help='the folder to make there, below the home folder (relative to it, or absolute)')
+    one.add_argument('--to', required=True,
+                     help='the folder to make there, below the home folder (relative to it, or absolute)')
     one.set_defaults(run=push)
     args = parser.parse_args(argv)
     try:
