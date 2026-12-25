@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / '.github' / 'workflows' / 'tests.yml'
@@ -307,6 +308,85 @@ class NoFalsePassTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('\nCI summary: mode=portable ', done.stdout)
         self.assertNotIn('CI summary:', done.stderr)
+
+
+#: Cases whose attribute ``id`` is a string, as tests that keep a task id in ``self.id`` have it.
+NAMED = {'test_named.py': """import unittest
+class Own(unittest.TestCase):
+    def setUp(self): self.id = 'x'
+    def test_a_pass(self): pass
+    def test_b_fail(self): self.fail('told')
+    def test_c_skip(self): self.skipTest('no reason listed')
+    def test_d_subtests(self):
+        with self.subTest(n=1): self.fail('in a part')
+        with self.subTest(n=2): self.skipTest('a part skips')
+class After(unittest.TestCase):
+    def test_e_pass(self): pass
+"""}
+NAMED_BY_CLASS = {'test_named.py': "import unittest\nclass T(unittest.TestCase):\n    id = 'x'\n    def test_a(self): pass\n"}
+OLD_GIT = 'needs an installed git older than 2.38 (goomba and koopa have 2.34.1)'
+
+
+class NativeShardFaultTests(unittest.TestCase):
+    """CI-2 and CI-3 of RULING-k675-r8-add1: what stopped the native shards 1 and 6 of r7."""
+    kit = NativeResultFileTests.kit
+    git = NativeResultFileTests.git
+    environment = NativeResultFileTests.environment
+    checkout = NoFalsePassTests.checkout
+    run_ci = NoFalsePassTests.run_ci
+
+    def test_a_case_with_an_id_of_its_own_is_recorded_under_its_real_name(self):
+        for options in ((), ('--native',)):
+            with self.subTest(options=options):
+                folder, result = self.checkout(NAMED)
+                done = self.run_ci(folder, *options)
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertNotIn('TypeError', done.stderr)
+                self.assertIn('\nRan 5 tests', done.stderr)
+                outcomes = {name: entry['outcome'] for name, entry in json.loads(result.read_bytes())['tests'].items()}
+                self.assertEqual(outcomes, {
+                    'test_named.Own.test_a_pass': 'passed', 'test_named.Own.test_b_fail': 'failed',
+                    'test_named.Own.test_c_skip': 'skipped', 'test_named.Own.test_d_subtests': 'failed',
+                    'test_named.After.test_e_pass': 'passed'})
+                if options:      # the refusal names the skipped test, and the part of one, as well
+                    self.assertIn('test_named.Own.test_c_skip: no reason listed', done.stderr)
+                    self.assertIn('test_named.Own.test_d_subtests (n=2): a part skips', done.stderr)
+
+    def test_a_class_with_an_attribute_id_is_recorded_under_its_real_name(self):
+        for options in ((), ('--native',)):
+            with self.subTest(options=options):
+                folder, result = self.checkout(NAMED_BY_CLASS)
+                self.assertEqual(self.run_ci(folder, *options).returncode, 0)
+                self.assertEqual(json.loads(result.read_bytes())['tests'], {'test_named.T.test_a': {'outcome': 'passed'}})
+
+    def test_a_listed_skip_is_allowed_for_that_test_and_that_reason_only(self):
+        source = ('import unittest\nclass %s(unittest.TestCase):\n    def test_ok(self): pass\n'
+                  '    def test_real_old_git_is_refused(self): self.skipTest(%r)\n')
+        for kind, reason, code in (('VersionGate', OLD_GIT, 0), ('Another', OLD_GIT, 1), ('VersionGate', OLD_GIT + '.', 1)):
+            with self.subTest(kind=kind, reason=reason):
+                folder, _ = self.checkout({'test_stack_trial.py': source % (kind, reason)})
+                done = self.run_ci(folder, '--native')
+                self.assertEqual(done.returncode, code, done.stderr)
+                self.assertIn('unlisted_skips=%d' % code, done.stdout)
+                self.assertEqual('skip_rules=exact-test-id:1' in done.stdout, not code)
+
+    def test_every_listed_skip_is_a_test_of_the_suite_and_its_reason(self):
+        with mock.patch.object(sys, 'path', [str(ROOT / 'tests'), str(ROOT), *sys.path]):
+            self.listed_skips()
+
+    def listed_skips(self):
+        import run_ci
+        self.assertEqual(sorted(name.split('.', 1)[0] for name in run_ci.NATIVE_TEST_SKIP_ALLOWLIST),
+                         ['test_interview_links_step4', 'test_jjbp_interface_drafts', 'test_jjbp_interface_drafts',
+                          'test_stack_trial', 'test_stack_trial'])
+        for name, reason in run_ci.NATIVE_TEST_SKIP_ALLOWLIST.items():
+            with self.subTest(name=name):
+                (case,) = unittest.defaultTestLoader.loadTestsFromName(name)
+                self.assertEqual(case.id(), name)
+                self.assertIn(reason, (ROOT / 'tests' / (name.split('.')[0] + '.py')).read_text(encoding='utf-8'))
+                self.assertFalse(run_ci.is_real_bd_skip(reason))
+                self.assertTrue(run_ci.is_allowed_native_skip(reason, test=name))
+                self.assertFalse(run_ci.is_allowed_native_skip(reason))
 
 
 if __name__ == '__main__':
