@@ -53,7 +53,7 @@ def prepare(source, copy, require_sums):
             files.remove(name)
     if not files:
         raise Refused('the source has no files')
-    return stagelib.write_sums(copy, STAGE_SUMS, files, prefix='./'), len(files)
+    return stagelib.write_sums(copy, STAGE_SUMS, files), len(files)
 
 
 def clear_receipt(args):

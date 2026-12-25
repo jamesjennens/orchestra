@@ -159,9 +159,13 @@ def digest_of(path):
     return found.hexdigest()
 
 
-def write_sums(root, name, files, prefix=''):
-    """Write root/name over files, a list made before that file exists, so it never lists itself. Its digest."""
-    text = ''.join('%s  %s%s\n' % (digest_of(os.path.join(root, rel)), prefix, rel) for rel in files)
+def write_sums(root, name, files):
+    """Write root/name over files, a list made before that file exists, so it never lists itself. Its digest.
+
+    Every line names its file as ./REL: sha256sum reads a bare - from stdin, and a name that starts with a dash
+    or a space stays a name.
+    """
+    text = ''.join('%s  ./%s\n' % (digest_of(os.path.join(root, rel)), rel) for rel in files)
     with open(os.path.join(root, name), 'x', encoding='utf-8', newline='\n') as handle:
         handle.write(text)
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
