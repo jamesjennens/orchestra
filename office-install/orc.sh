@@ -524,9 +524,21 @@ rt_lock() {
   flock -n -E 75 "$rl" true 2>/dev/null 9>&-
   case $? in 0) echo free ;; 75) echo held ;; *) echo unknown ;; esac
 }
+# kittrial-kmzx r4c A-R4-01: the lock of the background child, $BASE/child.lock: an unmanaged start takes it (descriptor
+# 8) before the child exists, the child inherits it and holds it until it ends, and start closes its own copy. So a
+# child is seen from its first moment, however its start ended (a KILL runs no trap), and before it is the service.
+# free, held, or unknown (a link, not a regular file, or it cannot be tried). Looked at with a shared lock, so two
+# commands that look at once never take each other for a child.
+CHILDF=$BASE/child.lock
+child_lock() {
+  if [ ! -e "$CHILDF" ] && [ ! -L "$CHILDF" ]; then echo free; return 0; fi
+  [ -f "$CHILDF" ] && [ ! -L "$CHILDF" ] || { echo unknown; return 0; }
+  flock -n -s -E 75 "$CHILDF" true 2>/dev/null 8>&- 9>&-
+  case $? in 0) echo free ;; 75) echo held ;; *) echo unknown ;; esac
+}
 # kittrial-kmzx r2 O8, r3 item 4: running, stopped, or unknown. "stopped" needs positive evidence: systemd says inactive
-# (or no unit and no process of this service), AND the runtime lock is free. Missing or unreadable information is
-# unknown, never stopped.
+# (or no unit and no process of this service), AND no background child holds its lock (r4c), AND the runtime lock is
+# free. Missing or unreadable information is unknown, never stopped.
 svc_state() {
   rlk=$(rt_lock)
   if managed; then
@@ -539,6 +551,7 @@ svc_state() {
   elif svc_pid > /dev/null; then
     echo running; return 0
   fi
+  case "$(child_lock)" in free) ;; held) echo running; return 0 ;; *) echo unknown; return 0 ;; esac
   case "$rlk" in free) echo stopped ;; held) echo running ;; *) echo unknown ;; esac
 }
 running() { [ "$(svc_state)" = running ]; }
@@ -557,6 +570,14 @@ child_up() {
   done
   return 2
 }
+# kittrial-kmzx r4c A-R4-01: end the background child $1 of this start: TERM, 5 seconds, KILL, and collect it, so it is
+# gone when this returns.
+child_stop() {
+  kill -TERM "$1" 2>/dev/null; ki=0
+  while [ $ki -lt 50 ] && pid_live "$1"; do sleep 0.1; ki=$((ki+1)); done
+  if pid_live "$1"; then kill -KILL "$1" 2>/dev/null; fi
+  wait "$1" 2>/dev/null
+}
 must_be_stopped() {
   ms=$(svc_state)
   [ "$ms" = stopped ] && return 0
@@ -564,11 +585,16 @@ must_be_stopped() {
   die "cannot tell whether the service runs here (systemd did not answer): $1"
 }
 # Stop the service; 0 only when it is then CONFIRMED stopped (O8). Without systemd, only a pid that svc_pid confirms is
-# this service is ever signalled (r3 item 4); a service this script cannot name is not stopped here.
+# this service is ever signalled (r3 item 4); a service this script cannot name is not stopped here. r4c: a child whose
+# start was killed is not the service yet: wait until it is (svc_pid names it) or is gone, about CHILD_UP_SECONDS.
 stop_service() {
   if managed; then systemctl --user stop "$UNITNAME.service" || return 1
-  elif sp=$(svc_pid); then kill -TERM "$sp" 2>/dev/null
-  else [ "$(svc_state)" = stopped ]; return
+  else
+    ci=0
+    while ! sp=$(svc_pid) && [ "$(child_lock)" = held ] && [ $ci -lt $CHILD_UP_SECONDS ]; do sleep 1; ci=$((ci+1)); done
+    # (never a bare return: in a trap, as the rollback of take-over is, bash gives it the status from before the trap)
+    if [ -z "$sp" ]; then [ "$(svc_state)" = stopped ] && return 0; return 1; fi
+    kill -TERM "$sp" 2>/dev/null
   fi
   si=0; while [ "$(svc_state)" = running ] && [ $si -lt 30 ]; do sleep 1; si=$((si+1)); done
   [ "$(svc_state)" = stopped ]
@@ -1309,6 +1335,8 @@ start)
   # kittrial-kmzx r3 item 1: under the lock from the first read to the registration of the service. start makes the
   # admission itself (gate_check); systemd's ExecStartPre gate then takes the one-use record start leaves (admit_take).
   lock_take
+  rm -f "$BASE/gate.admit"   # r4c A-R4-02: a stale record (its start was killed) must not count for this start's pid
+  [ -L "$CHILDF" ] && die "$CHILDF is a symbolic link: refused (it is never followed)"
   journal_blocks && die "a take-over did not finish here (its record is $JOURNAL): run  sh orc.sh recover  first"
   sst0=$(svc_state)
   [ "$sst0" = running ] && die "already running"
@@ -1330,18 +1358,26 @@ start)
     systemctl --user start "$UNITNAME.service" || die "systemd could not start it; see  systemctl --user status $UNITNAME.service"
     rm -f "$BASE/gate.admit"
   else
-    nohup "$PY" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port "$PORT" --stop-seconds 5 > "$LOGS/run.out" 2>&1 9>&- &
+    # kittrial-kmzx r4c A-R4-01: the child's lock, before the child exists. svc_state has just seen it free, under
+    # orc.lock, so only a command that looks at it (role, status) can hold it now, for a moment: hence 5 seconds.
+    exec 8>>"$CHILDF" || die "cannot open $CHILDF"
+    flock -w 5 8 || die "a service child of an earlier start holds $CHILDF: nothing started"
+    # An interrupted start ends its child, and only then gives orc.lock back. $! names it before cpid does.
+    cpid=
+    trap 'trap "" INT TERM HUP; cpid=${cpid:-$!}; [ -z "$cpid" ] || child_stop "$cpid"; die "interrupted: the service was not started"' INT TERM HUP
+    # The child writes its own pid to $PIDF first, so a start killed at any point leaves a child that can be named.
+    sh -c 'echo "$$" > "$1" || exit 1; shift; exec "$@"' sh "$PIDF" \
+      nohup "$PY" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port "$PORT" --stop-seconds 5 > "$LOGS/run.out" 2>&1 9>&- &
     cpid=$!
-    echo "$cpid" > "$PIDF"
+    exec 8>&-
     # kittrial-kmzx r4 A-R3-04: orc.lock is kept until the child runs the service and holds the runtime lock (or has
     # stopped), so a fence or a second start never finds it half started and takes it for stopped.
     child_up "$cpid"; cu=$?
     if [ $cu -eq 2 ]; then
-      kill -TERM "$cpid" 2>/dev/null; i=0
-      while [ $i -lt 50 ] && pid_live "$cpid"; do sleep 0.1; i=$((i+1)); done
-      kill -KILL "$cpid" 2>/dev/null
+      child_stop "$cpid"
       die "the service did not take $RT/office-service.lock within $CHILD_UP_SECONDS seconds, so it was stopped (see $LOGS/run.out)"
     fi
+    trap - INT TERM HUP
   fi
   lock_release
   i=0; while [ $i -lt 30 ]; do
