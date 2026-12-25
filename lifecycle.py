@@ -2264,7 +2264,9 @@ def apply_native(payload, actor, run, operators=None, journal=None, lifecycle_au
             and issue is not None and issue.get('issue_type')!='event' and current_scope==payload['scope']
             and (payload['dimension'],payload['value'])==('tested','passed')):
         run_evidence.require_fact_writes(payload,review_writes)
-        run_evidence.check_tested(payload,ci_gate,lambda:run_evidence.review_chain(issue,operators,journal),
+        # A chain judged with operators None takes them from the environment; no list names nobody (kittrial-x6yr).
+        voiders=() if operators is None else operators
+        run_evidence.check_tested(payload,ci_gate,lambda:run_evidence.review_chain(issue,voiders,journal),
                                   actor=actor,assignee=issue.get('assignee'),files=journal,task=payload['task'],
                                   operators=operators,owners=owners)
     # A SINGLE fact must name the task's CURRENT scope: a fact recorded under an

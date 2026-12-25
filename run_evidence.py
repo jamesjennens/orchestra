@@ -510,7 +510,8 @@ def check_tested(payload, gate, chain, *, actor, assignee, files, task, operator
 
     ``operators`` of None is a list that was not read: this refuses with ``the operator list is unreadable``
     and calls no ``chain()``, which would take the operators of its voids from the environment. An empty list
-    was read, and names nobody. Only a caller that passes no gate either, and no field, is judged as before.
+    was read, and names nobody. A caller that passes no gate either, and no field, is not refused for it: its
+    ``chain`` is called, and must itself judge the voids by a list (``lifecycle.apply_native`` by an empty one).
     """
     lead = TESTED + ' refused: '
     as_before = gate is _NOT_PASSED and fact_field(payload) is None
