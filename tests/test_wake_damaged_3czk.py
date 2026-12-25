@@ -4,17 +4,26 @@ Two people hold a parked enrollment and one offered wake each: carl, who calls, 
 one damage into the stored state, makes one request as carl or his carrier, and compares the stored block and the
 stored requests, in memory and in the file, before and after.
 """
+import contextlib
 import copy
+import io
 import json
+import os
+import subprocess
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
+import http_auth
 import http_authority
 import test_inbox_switch_on_p1oo as p1oo
 import test_owed_r2_664 as native
 import test_wake_followups as followups
 import wake_delivery
+from http_client import HttpApiError
+from tools import wake_carrier
 
 endpoint = native.endpoint     # None on Windows, where the class that uses it is skipped with its parent
 DAY = wake_delivery.RECEIPT_RETENTION_SECONDS
@@ -49,13 +58,22 @@ class DamagedStore(followups.FollowUpCase):
         """name, stored block, whether carl's own enrollment can still be read."""
         both = self.sound['wake_enrollments']
         self.assertEqual({self.own_key, self.her_key}, set(both))
-        no_uid = dict(both[self.own_key], kind='inbox')
+        own = both[self.own_key]
+        no_uid = dict(own, kind='inbox')
         return [(repr(block), block, False) for block in ([1], 'x', 5, [], '', 0, None)] + [
             ('own entry {}', {self.own_key: {}}, False),
             ('own entry 5', {self.own_key: 5}, False),
             ('own inbox entry without unix_uid', {self.own_key: no_uid}, False),
             ('own entry {} beside a sound one of another owner', dict(both, **{self.own_key: {}}), False),
-            ("another owner's entry {} beside the own sound one", dict(both, **{self.her_key: {}}), True)]
+            ("another owner's entry {} beside the own sound one", dict(both, **{self.her_key: {}}), True),
+            ('two entries for the own agent', dict(both, second=own), True),
+            ('own entry under a wrong key', {'wrong': own}, False),
+            ("own entry under the other's key", {self.her_key: own}, False),
+            ('own entry of a kind that is none', {self.own_key: dict(own, kind='parkd')}, False)] + [
+            ('own inbox entry with unix_uid %r' % uid, {self.own_key: dict(no_uid, unix_uid=uid)}, False)
+            for uid in (0, -1, 10**100, True)] + [
+            ('own entry with an empty ' + field, {self.own_key: dict(own, **{field: ''})}, False)
+            for field in ('project', 'recipient', 'carrier', 'owner', 'kind')]
 
     def restore(self, state=None):
         self.service.state.clear()
@@ -264,9 +282,11 @@ class NothingIsLost(DamagedStore):
 
     def test_a_sound_enrollment_that_is_not_live_is_kept_while_the_block_is_damaged(self):
         gone = dict(self.sound['wake_enrollments'][self.her_key], owner='nobody', recipient='nobody')
-        self.damage(dict(self.beside(), gone=gone))
+        key = wake_delivery.identity(self.project, 'nobody', 'enrollment', None, 'recipient')
+        block = dict(self.beside(), **{key: gone})
+        self.damage(block)
         self.assert_incomplete(self.read())
-        self.assertEqual(dict(self.beside(), gone=gone), self.saved(('wake_enrollments',))['wake_enrollments'])
+        self.assertEqual(block, self.saved(('wake_enrollments',))['wake_enrollments'])
 
     def during(self, first, then):
         """The feed when the stored block changes while the project is read outside the lock."""
@@ -292,6 +312,40 @@ class NothingIsLost(DamagedStore):
 
     def test_damage_that_is_repaired_during_the_read(self):
         self.assert_incomplete(self.during(self.beside(), self.sound['wake_enrollments']))
+
+    def test_a_block_repaired_during_the_read_is_not_yet_written_or_judged(self):
+        """Its entry that is not live stays, and so does the request whose enrollment is gone, until the next read."""
+        key = wake_delivery.identity(self.project, 'nobody', 'enrollment', None, 'recipient')
+        gone = dict(self.sound['wake_enrollments'][self.her_key], owner='nobody', recipient='nobody')
+        then = {self.own_key: self.sound['wake_enrollments'][self.own_key], key: gone}
+        before = self.saved(REQUESTS)
+        self.assert_incomplete(self.during(self.beside(), then))
+        self.assertEqual(before, self.saved(REQUESTS))
+        self.assertIs(True, self.read().data['complete'])
+        self.assertEqual([self.own_key], list(self.saved(('wake_enrollments',))['wake_enrollments']))
+        self.assertEqual('withdrawn', self.service.state['wake_requests'][self.her_wake]['state'])
+
+    def test_a_step_during_which_the_own_entry_is_damaged_says_so(self):
+        lease = None
+        for step in ('claim', 'begin', 'outcome'):
+            payload = {'claim': {}, 'begin': {'lease': lease}, 'outcome': {'lease': lease, 'result': 'accepted'}}[step]
+            with self.subTest(step=step):
+                self.damage(self.sound['wake_enrollments'])
+                before = self.saved(REQUESTS)
+                original = self.backend.wake_snapshot
+
+                def changing(*args, **options):
+                    view = original(*args, **options)
+                    self.damage(dict(self.sound['wake_enrollments'], **{self.own_key: {}}))
+                    return view
+                with mock.patch.object(self.backend, 'wake_snapshot', side_effect=changing):
+                    answer = self.step(self.wake, step, **payload)
+                self.assertEqual((503, 'unavailable', ERROR), self.refusal(answer), answer.data)
+                self.assertEqual(before, self.saved(REQUESTS))
+            self.damage(self.sound['wake_enrollments'])
+            answer = self.step(self.wake, step, **payload)
+            self.assertEqual(200, answer.status, answer.data)
+            lease = answer.data.get('lease', lease)
 
     def test_the_reused_idle_reply_is_not_given_while_damaged(self):
         empty = {'items': [], 'complete': True}
@@ -328,6 +382,27 @@ class NothingIsLost(DamagedStore):
 
         self.cells(check, prepared)
 
+
+    def test_attention_reports_damage_that_comes_during_the_read_to_everyone(self):
+        """Also to a reader of the whole program, and to one who has no wakes."""
+        original = self.backend.deadline_snapshot
+        for name, query, token in (('own wakes', '', self.carl), ('no wakes', '', self.vera),
+                                   ('the program', '?scope=program', self.olive)):
+            for block in ([1], self.beside()):
+                with self.subTest(reader=name, block=block):
+                    self.restore()
+                    path = '/v1/projects/%s/attention%s' % (self.project, query)
+                    healthy = self.request('GET', path, token=token)
+                    self.assertEqual((200, True), (healthy.status, healthy.data['complete']), healthy.data)
+
+                    def damaging(*args, **options):
+                        view = original(*args, **options)
+                        self.damage(block)
+                        return view
+                    with mock.patch.object(self.backend, 'deadline_snapshot', side_effect=damaging):
+                        answer = self.request('GET', path, token=token)
+                    self.assert_incomplete(answer)
+                    self.assertEqual(healthy.data['items'], answer.data['items'])
 
     def reads(self):
         return (('owed', lambda: self.owed(self.carl)),
@@ -439,7 +514,129 @@ class RightsComeFirst(DamagedStore):
                     self.assertEqual(block, self.saved(('wake_enrollments',))['wake_enrollments'])
 
 
+    def test_an_owner_that_is_no_name_is_damage_and_not_another_owner(self):
+        for owner in (123, '', None, ['x'], True):
+            with self.subTest(owner=owner):
+                self.restore()
+                block = {self.own_key: dict(self.sound['wake_enrollments'][self.own_key], owner=owner)}
+                self.damage(block)
+                status, code, message = self.refusal(self.put('off'))
+                self.assertEqual((503, 'unavailable'), (status, code))
+                self.assertTrue(message.startswith(ERROR), message)
+                self.assertEqual(block, self.saved(('wake_enrollments',))['wake_enrollments'])
+
+
+class ReconcileKeepsTheDamage(DamagedStore):
+    """H1: this process could not save an ``off``, and meanwhile another writer left a damaged block in the file."""
+    WAKE = ('wake_enrollments',) + ALL
+
+    def stored(self):
+        with open(self.service.store.path, encoding='utf-8') as handle:
+            return json.load(handle)
+
+    def reconcile(self, damaged):
+        """carl's ``off`` and olive's logout stay unsaved behind the busy lock; ``damaged`` is put into the file."""
+        real = http_auth.file_lock
+
+        def held(path, *args, **options):
+            if not options.get('shared'):
+                raise TimeoutError('held by the test')
+            return real(path, *args, **options)
+        self.restore()
+        theirs = self.stored()
+        theirs['wake_enrollments'] = copy.deepcopy(damaged)
+        digests = {digest for digest, session in theirs['sessions'].items()
+                   if session['user_id'] == self.ids['olive'] and not session.get('revoked')}
+        self.assertTrue(digests)
+        with mock.patch.object(http_auth, 'file_lock', held):
+            answer = self.put('off')
+            self.assertEqual((503, 'uncertain'), self.refusal(answer)[:2], answer.data)
+            for digest in digests:
+                with self.assertRaises(http_auth.StateLockBusy):
+                    self.service.revoke_session(digest)
+        self.assertIsNotNone(self.service.store.unsaved_since)
+        self.assertNotIn(self.own_key, self.service.state['wake_enrollments'])
+        temporary = Path(str(self.service.store.path) + '.other')
+        temporary.write_text(json.dumps(theirs), encoding='utf-8')
+        os.replace(temporary, self.service.store.path)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.service.store.refresh_authority(reload=True)
+        self.assertIsNone(self.service.store.unsaved_since)
+        after = self.stored()
+        for digest in digests:
+            for state in (after, self.service.state):
+                self.assertIs(True, state['sessions'].get(digest, {'revoked': True}).get('revoked'))
+        [event] = [event for event in after['audit'] if event['action'] == 'state.reconcile']
+        return theirs, after, event['reason']
+
+    def test_a_damaged_block_in_the_newer_file_takes_nothing_of_the_wake_fields(self):
+        sound = self.sound['wake_enrollments']
+        for name, damaged in (
+                ('own entry', dict(sound, **{self.own_key: {}})), ('her entry', dict(sound, **{self.her_key: {}})),
+                ('a wrong key', dict(sound, wrong=sound[self.own_key])), ('no object', [1]), ('null', None)):
+            with self.subTest(damage=name):
+                theirs, after, reason = self.reconcile(damaged)
+                for field in self.WAKE:
+                    self.assertEqual(theirs.get(field, 'absent'), after.get(field, 'absent'), field)
+                    self.assertEqual(theirs.get(field, 'absent'), self.service.state.get(field, 'absent'), field)
+                self.assertEqual('pending', after['wake_requests'][self.wake]['state'])
+                dropped = reason.split(';')[0]
+                for field in ('wake_enrollments', 'wake_requests', 'wake_ended_enrollments'):
+                    self.assertRegex(dropped, r'[ :]%s(,|$)' % field)
+
+    def test_a_sound_block_is_reconciled_as_ever(self):
+        theirs, after, _reason = self.reconcile(self.sound['wake_enrollments'])
+        self.assertEqual([self.her_key], list(after['wake_enrollments']))
+        self.assertEqual(after['wake_enrollments'], self.service.state['wake_enrollments'])
+
+    def test_the_function_leaves_every_wake_field_and_carries_the_rest(self):
+        def state(entry, credential, **wakes):
+            fields = {field: {'x': {'state': 'old'}, 'y': {}} for field in ALL}
+            fields.update(wakes, wake_enrollments=entry, credentials=credential, audit=[])
+            return fields
+        sound = self.sound['wake_enrollments']
+        less = {field: {'y': {}} for field in ALL}
+        mine = state({self.her_key: sound[self.her_key]}, {}, **less)
+        for block in ({self.own_key: {}, self.her_key: sound[self.her_key]}, 'x', None):
+            with self.subTest(block=block):
+                theirs = state(block, {'c': {'id': 'c'}})
+                before = copy.deepcopy(theirs)
+                carried, dropped = http_auth.reconcile_states(state(sound, {'c': {'id': 'c'}}), mine, theirs)
+                self.assertEqual(dict(before, credentials={}), theirs)
+                self.assertEqual(['credentials/c'], carried)
+                self.assertEqual(sorted(self.WAKE), sorted(dropped))
+        theirs = state(sound, {'c': {'id': 'c'}})
+        _carried, dropped = http_auth.reconcile_states(state(sound, {'c': {'id': 'c'}}), mine, theirs)
+        self.assertEqual(({}, [self.her_key], []), (theirs['credentials'], list(theirs['wake_enrollments']), dropped))
+        self.assertTrue(all(list(theirs[field]) == ['y'] for field in ALL))
+
+
 class SoundStoreIsUnchanged(DamagedStore):
+    def test_the_route_writes_every_kind_as_a_sound_entry(self):
+        for kind in ('desktop', 'parked', 'inbox'):
+            with self.subTest(kind=kind):
+                self.restore()
+                self.assertEqual(200, self.put(kind).status)
+                block = self.saved(('wake_enrollments',))['wake_enrollments']
+                self.assertEqual({self.own_key, self.her_key}, set(block))
+                self.assertEqual(kind, block[self.own_key]['kind'])
+                self.assertIs(False, wake_delivery.enrollments_damaged(block))
+                self.assertEqual(block, wake_delivery.sound_enrollments(block))
+                self.assertIs(True, self.read().data['complete'])
+
+    def test_the_route_and_the_rule_take_the_same_unix_uids(self):
+        for uid, sound in ((1, True), (2147483647, True), (0, False), (-1, False), (2147483648, False), (True, False),
+                           (1.0, False), ('1', False), (None, False)):
+            with self.subTest(uid=uid):
+                self.restore()
+                self.assertEqual(200 if sound else 422, self.put('inbox', unix_uid=uid).status)
+                entry = dict(self.sound['wake_enrollments'][self.own_key], kind='inbox', unix_uid=uid)
+                self.assertIs(not sound, wake_delivery.enrollments_damaged({self.own_key: entry}))
+
+    def test_an_extra_member_is_no_damage(self):
+        entry = dict(self.sound['wake_enrollments'][self.own_key], note='x')
+        self.assertIs(False, wake_delivery.enrollments_damaged({self.own_key: entry}))
+
     def test_absent_and_empty_blocks_are_sound(self):
         for name, block in (('absent', ABSENT), ('{}', {})):
             with self.subTest(block=name):
@@ -469,7 +666,29 @@ class SoundStoreIsUnchanged(DamagedStore):
 
 
 class OneRule(DamagedStore):
-    """Every reader of the block judges it with ``wake_delivery.sound_enrollment``."""
+    """Every reader of the block judges it with ``wake_delivery.sound_enrollment``, an entry with its key."""
+
+    def test_a_key_counts_with_its_entry(self):
+        own = self.sound['wake_enrollments'][self.own_key]
+        for key in ('x', '', 1, None, (1, 2), self.own_key.upper(), self.her_key):
+            for block in ({key: own}, {self.own_key: own, key: own}):
+                with self.subTest(key=key, entries=len(block)):
+                    self.assertIs(True, wake_delivery.enrollments_damaged(block))
+                    self.assertEqual({self.own_key: own} if len(block) == 2 else {},
+                                     wake_delivery.sound_enrollments(block))
+
+    def test_the_own_bindings_need_the_right_key(self):
+        own = self.sound['wake_enrollments'][self.own_key]
+        self.assertEqual([self.wake], [item['id'] for item in self.read().data['items']])
+        lease = self.leased()
+        self.step(self.wake, 'begin', lease=lease)
+        self.step(self.wake, 'outcome', lease=lease, result='accepted')
+        path = '/v1/projects/%s/attention' % self.project
+        self.assertTrue(self.request('GET', path, token=self.carl).data.get('wake_receipts'))
+        self.damage({'wrong': own})
+        answer = self.request('GET', path, token=self.carl)
+        self.assert_incomplete(answer)
+        self.assertFalse(answer.data.get('wake_receipts'), answer.data)
 
     def attempt(self, call):
         try:
@@ -481,7 +700,8 @@ class OneRule(DamagedStore):
         def check(block, readable):
             live = self.attempt(self.service.live_wake_enrollments)
             sound = {key: entry for key, entry in (block.items() if isinstance(block, dict) else ())
-                     if wake_delivery.sound_enrollment(entry)}
+                     if (key, entry) in ((self.own_key, self.sound['wake_enrollments'][self.own_key]),
+                                         (self.her_key, self.sound['wake_enrollments'][self.her_key]))}
             self.assertEqual(sound, live)
 
         self.cells(check)
@@ -529,7 +749,10 @@ class EndpointReader(native.EndpointBackendMeOwedTests):
 
     def test_a_damaged_block_is_named_and_a_sound_entry_beside_damage_is_served(self):
         no_uid = dict(self.sound[self.key], kind='inbox')
-        for block in ([1], 'x', 5, [], '', 0, None, {self.key: {}}, {self.key: 5}, {self.key: no_uid}):
+        own = self.sound[self.key]
+        for block in ([1], 'x', 5, [], '', 0, None, {self.key: {}}, {self.key: 5}, {self.key: no_uid}, {'wrong': own},
+                      {self.key: dict(own, kind='parkd')}, {self.key: dict(no_uid, unix_uid=0)},
+                      {self.key: dict(own, carrier='')}):
             with self.subTest(block=block):
                 try:
                     self.view(block)
@@ -544,7 +767,10 @@ class EndpointReader(native.EndpointBackendMeOwedTests):
                 self.service.state['wake_enrollments'] = copy.deepcopy(block)
                 self.service.store.save()
                 now = datetime.fromtimestamp(self.clock[0], tz=timezone.utc)
-                view = self.backend.owed_for_wake('alpha', now, self.ids['carl'], self.sound[self.key])
+                try:
+                    view = self.backend.owed_for_wake('alpha', now, self.ids['carl'], self.sound[self.key])
+                except Exception as error:
+                    self.fail('raised %r' % error)
                 self.assertEqual(['alpha-3czk'], [item['task'] for item in view['items']])
         with self.assertRaisesRegex(ValueError, 'no longer current'):
             self.view({})
@@ -557,6 +783,245 @@ class EndpointReader(native.EndpointBackendMeOwedTests):
                                                answer.data.get('wake_error')), answer.data)
         self.assertEqual(['alpha-3czk'], [item['task'] for item in answer.data['items']])
         self.assertEqual(dict(self.sound, damaged={}), self.service.state['wake_enrollments'])
+
+
+def wake_id(number):
+    return 'wake-%064x' % number
+
+
+class CarrierGoesOn(unittest.TestCase):
+    """M2: one outcome that the service cannot take stops nothing else, and the operator reads it once."""
+    DAMAGED = HttpApiError(503, 'unavailable', ERROR, None, 'req_1')
+
+    def carrier(self, offers=(), refused=None, feeds=()):
+        """A carrier over a service in memory. ``refused``: {id: the error its outcome gets}. ``feeds``: what each
+        feed holds beyond its items, or an error to raise."""
+        self.calls, self.delivered, feeds, done = [], [], list(feeds), set()
+        self.refused, self.offers = dict(refused or {}), list(offers)
+
+        def request(method, path, body=None):
+            if method == 'GET':
+                self.calls.append('feed')
+                more = feeds.pop(0) if feeds else {}
+                if isinstance(more, Exception):
+                    raise more
+                return dict({'items': [{'id': key, 'kind': 'parked', 'recipient': 'a'} for key in self.offers],
+                             'cursor': 'c', 'poll_after': 15}, **more)
+            key, step = path.split('/')[-2:]
+            self.calls.append((step, key))
+            if step == 'claim':
+                if key in done:
+                    raise HttpApiError(409, 'conflict', 'Wake request lease is unavailable')
+                return {'lease': 'l' * 32}
+            if step == 'begin':
+                return {'deliver': True}
+            if key in self.refused:
+                raise self.refused[key]
+            done.add(key)
+            return {'recorded': True}
+        adapter = mock.Mock(deliver=lambda recipient, key: self.delivered.append(key) or 'accepted')
+        return wake_delivery.Carrier(request, 'p', {'parked': adapter})
+
+    def test_the_rest_goes_on_beside_an_outcome_that_is_refused_with_503(self):
+        first, second, third, offer = (wake_id(number) for number in range(4))
+        carrier = self.carrier([offer], {first: self.DAMAGED, third: self.DAMAGED})
+        receipts = {key: {'lease': 'x', 'result': 'accepted'} for key in (first, second, third)}
+        carrier.unreported.update(receipts)
+        try:
+            self.assertEqual(15, carrier.pass_once())
+        except HttpApiError as error:
+            self.fail('raised %r' % error)
+        self.assertEqual([offer], self.delivered)
+        self.assertEqual({first: receipts[first], third: receipts[third]}, carrier.unreported)
+        self.assertEqual([('outcome', key) for key in (first, second, third)], self.calls[1:4])
+        self.refused.clear()
+        self.offers.clear()
+        carrier.pass_once()
+        self.assertEqual({}, carrier.unreported)
+
+    def test_an_offer_whose_outcome_is_still_unreported_is_not_delivered_again(self):
+        owed, other = wake_id(1), wake_id(2)
+        carrier = self.carrier([owed, other], {owed: self.DAMAGED})
+        carrier.unreported[owed] = {'lease': 'x', 'result': 'accepted'}
+        try:
+            carrier.pass_once()
+        except HttpApiError as error:
+            self.fail('raised %r' % error)
+        self.assertEqual([other], self.delivered)
+        self.assertNotIn(('claim', owed), self.calls)
+        self.assertEqual([owed], list(carrier.unreported))
+
+    def test_every_other_status_is_as_before(self):
+        owed, offer = wake_id(1), wake_id(2)
+        for status in (400, 401, 403, 429, 500, 502, 504):
+            with self.subTest(status=status):
+                carrier = self.carrier([offer], {owed: HttpApiError(status, 'x', 'x')})
+                carrier.unreported[owed] = {}
+                with self.assertRaises(HttpApiError):
+                    carrier.pass_once()
+                self.assertEqual(([], [owed]), (self.delivered, list(carrier.unreported)))
+        for status in (404, 409):
+            with self.subTest(status=status):
+                carrier = self.carrier([offer], {owed: HttpApiError(status, 'x', 'x')})
+                carrier.unreported[owed] = {}
+                carrier.pass_once()
+                self.assertEqual(([offer], []), (self.delivered, list(carrier.unreported)))
+
+    def lines(self, carrier, passes, before=None):
+        """What the foreground carrier writes on stderr in that many passes, by pass."""
+        class Enough(Exception):
+            pass
+        said, err = [], io.StringIO()
+
+        def sleep(_delay):
+            said.append(err.getvalue().splitlines()[sum(map(len, said)):])
+            if len(said) == passes:
+                raise Enough()
+            if before:
+                before(len(said))
+        with contextlib.redirect_stderr(err), self.assertRaises(Enough):
+            wake_carrier.foreground(carrier, sleep=sleep)
+        return said
+
+    def test_a_feed_with_an_error_is_said_once_and_so_is_its_end(self):
+        wrong = {'wake_error': ERROR, 'complete': False}
+        carrier = self.carrier(feeds=[{}, wrong, wrong, OSError('down'), HttpApiError(503, 'x', 'x'), wrong, {}, {},
+                                      wrong])
+        said = self.lines(carrier, 9)
+        self.assertEqual([0, 1, 0, 0, 0, 0, 1, 0, 1], [len(some) for some in said], said)
+        self.assertIn(ERROR, said[1][0])
+        self.assertNotIn(ERROR, said[6][0])
+        self.assertEqual(said[1], said[8])
+
+    def test_a_refused_outcome_is_said_once_and_so_is_its_end(self):
+        first, second = wake_id(1), wake_id(2)
+        carrier = self.carrier([first], {first: self.DAMAGED, second: self.DAMAGED})
+
+        def before(number):
+            if number == 1:
+                self.offers.append(second)
+            elif number == 3:
+                del self.refused[first]
+            elif number == 4:
+                self.refused.clear()
+                self.offers.clear()
+        said = self.lines(carrier, 7, before)
+        self.assertEqual([1, 0, 0, 0, 1, 0, 0], [len(some) for some in said], said)
+        self.assertIn(ERROR, said[0][0])
+        self.assertEqual([first, second], self.delivered)
+
+    def test_the_two_are_told_apart(self):
+        owed = wake_id(1)
+        carrier = self.carrier([], {owed: self.DAMAGED}, [{'wake_error': 'feed text'}, {'wake_error': 'feed text'}, {}])
+        carrier.unreported[owed] = {}
+        said = self.lines(carrier, 3)
+        self.assertEqual([2, 0, 1], [len(some) for some in said], said)
+        self.assertEqual(1, sum('feed text' in line for line in said[0]))
+        self.assertEqual(1, sum(ERROR in line for line in said[0]))
+
+    def test_the_text_is_one_clean_bounded_line_without_the_credential(self):
+        secret = 'synthetic-3czk-credential'
+        text = 'a\nb\x1b[31m\u202e ' + secret + ' ' + 'x' * 5000
+        owed = wake_id(1)
+        carrier = self.carrier([], {owed: HttpApiError(503, 'unavailable', text)}, [{'wake_error': text}])
+        carrier.unreported[owed] = {}
+
+        @contextlib.contextmanager
+        def config(_path):
+            yield io.StringIO(json.dumps({'server': 'unused', 'token': secret, 'project': 'p'}))
+        err = io.StringIO()
+        with mock.patch.object(wake_carrier, 'open_config', config), \
+             mock.patch.object(wake_carrier, 'carrier_lock', lambda path: contextlib.nullcontext()), \
+             mock.patch.object(wake_carrier, 'Client'), \
+             mock.patch.object(wake_carrier, 'Carrier', return_value=carrier), \
+             mock.patch.dict(wake_carrier.foreground.__kwdefaults__, sleep=mock.Mock(side_effect=KeyboardInterrupt)), \
+             contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            wake_carrier.main(['--config', 'unused'])
+        written = err.getvalue()
+        self.assertEqual(2, len(written.splitlines()), written)
+        self.assertNotIn(secret, written)
+        self.assertTrue(all(ch == '\n' or ' ' <= ch <= '~' for ch in written), ascii(written))
+        self.assertLess(max(map(len, written.splitlines())), 400)
+
+    def test_a_closed_stderr_does_not_stop_the_carrier(self):
+        carrier = self.carrier(feeds=[{'wake_error': ERROR}] * 3)
+        passes = []
+
+        def sleep(_delay):
+            passes.append(1)
+            if len(passes) == 3:
+                raise KeyboardInterrupt
+        broken = mock.Mock(write=mock.Mock(side_effect=BrokenPipeError()), flush=mock.Mock())
+        with mock.patch.object(sys, 'stderr', broken):
+            with self.assertRaises(KeyboardInterrupt):
+                wake_carrier.foreground(carrier, sleep=sleep)
+        self.assertEqual(3, len(passes))
+        self.assertTrue(broken.write.called)
+
+
+class CarrierBesideTheDamage(DamagedStore):
+    def test_the_own_wake_is_delivered_beside_an_outcome_that_cannot_be_judged(self):
+        def request(method, path, body=None):
+            answer = self.request(method, path, body, token=self.secret)
+            if answer.status >= 400:
+                status, code, message = self.refusal(answer)
+                raise HttpApiError(status, code, message)
+            return answer.data
+        self.damage(dict(self.sound['wake_enrollments'], **{self.her_key: {}}))
+        delivered = []
+        adapter = mock.Mock(deliver=lambda recipient, key: delivered.append(key) or 'accepted')
+        carrier = wake_delivery.Carrier(request, self.project, {'parked': adapter})
+        gone = wake_id(0)
+        carrier.unreported[gone] = {'lease': '0' * 32, 'result': 'accepted'}
+        try:
+            carrier.pass_once()
+        except HttpApiError as error:
+            self.fail('raised %r' % error)
+        self.assertEqual([self.wake], delivered)
+        self.assertEqual([gone], list(carrier.unreported))
+        self.damage(self.sound['wake_enrollments'])
+        carrier.pass_once()
+        self.assertEqual({}, carrier.unreported)
+
+
+class OnlyAMissingFcntlSkips(unittest.TestCase):
+    """L3: tests/test_owed_r2_664.py loads without the endpoint only where ``fcntl`` is missing."""
+
+    def load(self, name):
+        kit = Path(__file__).resolve().parents[1]
+        code = ('import builtins, sys\n'
+                'sys.path[:0] = [%r, %r]\n'
+                'import client, http_auth, http_service, work\n'
+                'sys.modules.pop("endpoint", None)\n'
+                'real = builtins.__import__\n'
+                'def broken(name, *args, **more):\n'
+                '    if name == "endpoint":\n'
+                '        raise ModuleNotFoundError("No module named " + %r, name=%r)\n'
+                '    return real(name, *args, **more)\n'
+                'builtins.__import__ = broken\n'
+                'import test_owed_r2_664 as module\n'
+                'print(module.endpoint)\n' % (str(kit), str(kit / 'tests'), name, name))
+        return subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=120)
+
+    def test_another_missing_module_is_not_hidden(self):
+        ran = self.load('fcntl')
+        self.assertEqual((0, 'None'), (ran.returncode, ran.stdout.strip()), ran.stderr[-400:])
+        ran = self.load('waits_that_is_missing')
+        self.assertNotEqual(0, ran.returncode, ran.stdout)
+        self.assertIn('waits_that_is_missing', ran.stderr)
+        ran = self.load('endpoint')
+        self.assertNotEqual(0, ran.returncode, ran.stdout)
+        self.assertIn("No module named endpoint", ran.stderr)
+
+    def test_an_endpoint_that_a_test_blocks_is_no_missing_one(self):
+        kit = Path(__file__).resolve().parents[1]
+        code = ('import sys\n'
+                'sys.path[:0] = [%r, %r]\n'
+                'sys.modules["endpoint"] = None\n'
+                'import test_owed_r2_664 as module\n'
+                'print(module.endpoint)\n' % (str(kit), str(kit / 'tests')))
+        ran = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=120)
+        self.assertEqual((0, 'None'), (ran.returncode, ran.stdout.strip()), ran.stderr[-400:])
 
 
 class AMarkIsClearedOnlyByItsOwnDelivery(followups.FollowUpCase):

@@ -40,7 +40,9 @@ from test_http_web import TeamHarness
 
 try:
     import endpoint
-except ImportError:  # fcntl: the endpoint is POSIX only (Windows skips endpoint classes)
+except ModuleNotFoundError as error:  # fcntl: the endpoint is POSIX only (Windows skips endpoint classes)
+    if error.name != 'fcntl' and sys.modules.get('endpoint', error) is not None:  # None: a test blocks it
+        raise
     endpoint = None
 
 POSIX = unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
