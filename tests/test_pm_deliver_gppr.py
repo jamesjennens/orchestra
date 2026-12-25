@@ -297,6 +297,14 @@ class PullTests(PullCase):
                 self.assertNoDelivery(self.pull(**options))
         self.assertEqual(self.calls('ssh'), [])
 
+    def test_a_marker_of_dot_or_dot_dot_never_reaches_ssh(self):
+        """Item 7 (N3): . and .. are folders, never the file a lane writes last."""
+        for marker in ('.', '..'):
+            with self.subTest(marker=marker):
+                self.forget_calls()
+                self.assertNoDelivery(self.pull(marker=marker), 'marker')
+                self.assertEqual(self.calls('ssh'), [])
+
     def test_the_out_folder_is_an_argument_and_never_shell_text(self):
         strange = self.out.parent / "o'ut $(touch hit); x"
         self.out.rename(strange)
