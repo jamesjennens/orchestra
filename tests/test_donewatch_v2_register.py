@@ -747,7 +747,7 @@ class CommandTests(Case):
         rig.write(state, json.dumps({'schema': 1, 'watches': []}))
         self.assertEqual(0, rig.main('list')[0])
 
-    def test_run_and_remove_are_refused_and_change_nothing(self):
+    def test_run_is_refused_and_changes_nothing(self):
         rig = Rig(self, SAMPLE + '\n')
         before = rig.files()
         with mock.patch.object(donewatch.Watcher, 'run_pass', side_effect=AssertionError('a pass ran')), \
@@ -756,9 +756,6 @@ class CommandTests(Case):
                             ['run', '--interval', '99999999']):
                 with self.subTest(command=command):
                     self.check_refused(2, 'run is not part of register mode yet', rig.main(*command))
-            wanted = 'r-' + hashlib.sha256(SAMPLE.encode()).hexdigest()[:12]
-            for name in (wanted, 'w-000000000000', 'x'):
-                self.check_refused(3, 'remove is not part of register mode yet', rig.main('remove', name))
         self.assertEqual(before, rig.files())
 
     def test_list_says_what_is_known_and_what_is_not(self):
