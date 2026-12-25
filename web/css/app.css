@@ -224,7 +224,7 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
 .toolbar select { width: auto; }
 /* A row of filters (Reviews' "Show" select); wraps on the phone. */
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.filters select { width: auto; }
+.filters select { width: auto; max-width: 100%; min-width: 0; }
 /* A labelled filter in that row (kittrial-5bb.522 slice 3, the Agents tab): label and select side by side, so the
    phone rule below sizes the select's width, never its height. */
 .filters .filter-choice { display: inline-flex; align-items: center; gap: var(--s-1); }
@@ -232,6 +232,7 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
 .seg button { border: 0; border-radius: 0; min-height: 30px; font-weight: 500; }
 .seg button + button { border-left: 1px solid var(--line-strong); }
 .seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); font-weight: 600; }
+.filters button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); }
 
 /* ---------- panels & tables ---------- */
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
