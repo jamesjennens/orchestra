@@ -252,6 +252,9 @@ def host(name):
 
 
 #: Begins every far-side script. place: the path $1, absolute or below the home folder there.
+#: below: $1 must lie below the home folder there, and no folder between the two may be a symbolic link;
+#: d = $1 by its physical path, parent = the folder that holds it (cd -P, so a home folder that is reached
+#: through a link is fine). A folder that does not exist yet is made later, by mkdir, and is no link.
 #: inspect: every sum of $2 in the folder $1 verifies; got = the digest of $2, n = the number of files.
 PRELUDE = r'''
 LC_ALL=C; export LC_ALL
@@ -261,6 +264,30 @@ place() {
     /*) d=$1 ;;
     *) case ${HOME-} in /*) d=${HOME%/}/$1 ;; *) no 'there is no home folder there' ;; esac ;;
   esac
+}
+below() {
+  case ${HOME-} in /*) ;; *) no 'there is no home folder there' ;; esac
+  home=$(cd -P -- "$HOME" && pwd -P) || no "the home folder $HOME cannot be entered"
+  [ "$home" != / ] || no 'the home folder there is /'
+  case $1 in
+    "${HOME%/}"/?*) rest=${1#"${HOME%/}"/} ;;
+    "$home"/?*) rest=${1#"$home"/} ;;
+    *) no "$1 is not below the home folder $HOME there: refused" ;;
+  esac
+  d=$home/$rest
+  parent=${d%/*}
+  at=$home
+  left=$rest
+  while :; do
+    case $left in */*) ;; *) break ;; esac
+    at=$at/${left%%/*}
+    left=${left#*/}
+    if [ -L "$at" ]; then no "$at is a symbolic link: refused, as nothing may land outside $home"; fi
+    if [ -e "$at" ] && [ ! -d "$at" ]; then no "$at is not a folder"; fi
+  done
+}
+physical() {
+  [ "$(cd -P -- "$1" && pwd -P)" = "$1" ] || no "$1 is not where it was looked at (a symbolic link?): refused"
 }
 inspect() {
   cd -- "$1" || exit 1
@@ -277,9 +304,10 @@ inspect() {
 #: dest, token, folders to make: answer absent (and make the partial folder beside dest) or present.
 OPEN = r'''
 place "$1"
+below "$d"
 if [ -e "$d" ] || [ -L "$d" ]; then printf 'present\n%s\nend\n' "$d"; exit 0; fi
-parent=${d%/*}
-mkdir -p -- "${parent:-/}" || exit 1
+mkdir -p -- "$parent" || exit 1
+physical "$parent"
 p=$parent/.${d##*/}.partial-$2
 mkdir -- "$p" || exit 1
 shift 2
@@ -295,16 +323,19 @@ inspect "$1/$2" "$4"
 [ "$n" -eq "$6" ] || no "$n files arrived, $6 were sent"
 chmod -R a-w . || exit 1
 cd / || exit 1
+physical "${3%/*}"
 if [ -e "$3" ] || [ -L "$3" ]; then no "CLASH: $3 appeared meanwhile"; fi
 mv -T -- "$1" "$3" || exit 1
 printf 'sealed\n%s\nend\n' "$got"
 '''
 
-#: dest, sums name: what stands there now.
+#: dest, sums name: what stands there now, and its physical path, which must be the one in the receipt.
 LOOK = r'''
 place "$1"
-inspect "$d" "$2"
-printf 'verified\n%s\n%s\n%s\nend\n' "$got" "$n" "$d"
+[ ! -L "$d" ] || no "$d is a symbolic link: refused"
+there=$(cd -P -- "$d" && pwd -P) || no "$d cannot be entered"
+inspect "$there" "$2"
+printf 'verified\n%s\n%s\n%s\nend\n' "$got" "$n" "$there"
 '''
 
 

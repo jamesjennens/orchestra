@@ -10,7 +10,8 @@ side must be Linux with GNU coreutils, findutils and tar.
     python3 stage.py into --user U --dest D --receipt R [--keep-stage S] SRC
 
 `task` makes `work/N` in U's home folder, with `in/` (the staged files, read-only), `work/tmp/` and `out/`.
-`into` makes the one folder D. Both reach the lane through `sudo -n -H -u U`, which finds its home folder.
+`into` makes the one folder D, which must lie below U's home folder (relative to it, or absolute). Both reach
+the lane through `sudo -n -H -u U`, which finds its home folder.
 
 - **SRC is only read.** The program works on its own copy, so a read-only source is fine.
 - **One sums file arrives:** `SHA256SUMS.stage`, over every file. SRC's own top-level `SHA256SUMS` stays
@@ -24,6 +25,10 @@ side must be Linux with GNU coreutils, findutils and tar.
   retry does not need that, as it uses a new partial name.
 - **Refused:** symbolic links, devices and the like, names with a control character or a backslash,
   unreadable files, and a source with no files.
+- **Nothing lands outside the home folder.** On the lane side, a destination outside the home folder (by
+  physical path, `cd -P`), or one with a symbolic link anywhere between the home folder and it, is refused at
+  the first call, before anything is made or unpacked. A home folder that is itself reached through a link is
+  fine: paths are taken by their physical form, and that is what the output line and the receipt name.
 
 ## `stage.py type`: the gate before the typing step
 
@@ -32,7 +37,8 @@ side must be Linux with GNU coreutils, findutils and tar.
 An exit code is lost under `;`, in a pipe into `tail`, and where the shell suspends `set -e`. So a stage also
 writes a **receipt** at R, last of all, and removes an older one first of all. The gate runs TYPER only if R
 is there, names this user and this folder, and the folder still has exactly the staged files, read as the
-lane. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on. Otherwise
+lane. IN may not be a symbolic link, and its physical path must be the one in the receipt. It then renames
+R to `R.used`, so a receipt works once, and passes TYPER's exit code on. Otherwise
 TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
 
 A typer that is called directly skips the gate. R is never written over a file that is not a receipt.
@@ -64,7 +70,8 @@ its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folde
 5. The lane's sums become `SHA256SUMS.lane`, a new `SHA256SUMS` covers every file at every depth, the folder
    is made read-only and gets its final name. The one line on stdout gives the first 8 characters of its digest.
 
-On failure there is no NAME, stdout is empty and the reason is on stderr. A partial folder that is left beside
+The folder that holds NAME may not be, or pass through, a symbolic link. On failure there is no NAME,
+stdout is empty and the reason is on stderr. A partial folder that is left beside
 it is named there, for you to remove. Links are refused, also hard links: a lane delivers plain files.
 
 ## `pm_deliver.py push`: copy a locked delivery to another host
@@ -72,7 +79,8 @@ it is named there, for you to remove. Links are refused, also hard links: a lane
     python3 pm_deliver.py push --host H --from deliveries/NAME --to inbox/NAME
 
 The folder's `SHA256SUMS` must verify and list every other file, as `pull` leaves it. Three ssh calls, as the
-ssh account itself, without sudo: is `--to` free (it may be relative to the home folder there), `tar -xf -`
+ssh account itself, without sudo: is `--to` free (below the home folder there, with no link on the way, as
+for `stage.py`), `tar -xf -`
 and nothing else, then check, make read-only and rename. A failed partial folder stays on that host and is
 named on stderr.
 

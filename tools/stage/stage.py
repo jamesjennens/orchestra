@@ -132,7 +132,7 @@ def type_(args):
         stagelib.ask(far(stagelib.script(stagelib.LOOK, dest, STAGE_SUMS)), what),
         rb'verified\n([0-9a-f]{64})\n *([0-9]+)\n(/[^\n]*)\nend\n', what)
     if there != receipt['dest']:
-        raise Refused('the receipt is for %s, not for %s. Nothing is typed' % (receipt['dest'], there))
+        raise Refused('the receipt is for %s, not for %s (physical paths). Nothing is typed' % (receipt['dest'], there))
     if sums != receipt['sums'] or int(count) != receipt['files'] + 1:       # + 1: the sums file itself
         raise Refused('%s is not what was staged any more. Nothing is typed' % there)
     if shutil.which(args.typer[0]) is None:

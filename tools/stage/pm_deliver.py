@@ -23,6 +23,7 @@ import secrets
 import shutil
 import subprocess
 import tarfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stagelib  # noqa: E402
@@ -134,6 +135,9 @@ def pull(args):
     if os.path.lexists(target):
         raise Refused('%s is already there' % target)
     parent, name = os.path.split(target)
+    for folder in [Path(parent)] + list(Path(parent).parents):
+        if folder.is_symlink():
+            raise Refused('%s is a symbolic link: give --to a folder whose way there has no link' % folder)
     if not os.path.isdir(parent):
         raise Refused('there is no folder %s' % parent)
     sudo = ['sudo', '-n', '-u', stagelib.account(args.user)]
