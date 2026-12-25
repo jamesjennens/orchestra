@@ -104,15 +104,18 @@ class ReceiptTests(GateCase):
         self.assertEqual(self.calls('sudo'), [])
 
     def test_a_receipt_that_could_not_be_written_is_refused_before_the_stage(self):
-        closed = self.tmp / 'closed'
-        closed.mkdir()
-        closed.chmod(0o500)
-        places = ['', closed / 'r']
-        if os.geteuid() == 0:
-            places.pop()                            # root writes there
-        for place in places:
-            with self.subTest(str(place)):
+        for number, place in enumerate(('', 'closed')):
+            with self.subTest(place):
                 self.receipt = place
+                if place == 'closed':
+                    if not hasattr(os, 'geteuid'):
+                        self.skipTest('this platform has no os.geteuid, so it cannot tell whether root runs this')
+                    if os.geteuid() == 0:
+                        self.skipTest('root writes into a read-only folder')
+                    closed = self.tmp / ('closed-%d' % number)  # a fresh folder: no failure can cascade
+                    closed.mkdir()
+                    closed.chmod(0o500)
+                    self.receipt = closed / 'r'
                 self.assertRefused(self.task(), 'receipt')
         self.assertEqual(self.calls('sudo'), [])
 

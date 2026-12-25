@@ -374,6 +374,8 @@ class StageTests(StageCase):
 
     def test_sources_that_cannot_travel_checked_are_refused(self):
         def fifo(root):
+            if not hasattr(os, 'mkfifo'):
+                self.skipTest('this platform has no os.mkfifo')
             os.mkfifo(root / 'pipe')
 
         def unreadable(root):
@@ -389,12 +391,13 @@ class StageTests(StageCase):
         }
         if hasattr(os, 'geteuid') and os.geteuid() == 0:
             del cases['closed']                     # root reads every file
-        for word, spoil in cases.items():
+        for number, (word, spoil) in enumerate(cases.items()):
             with self.subTest(word):
+                self.source = self.tmp / ('source-%d' % number)     # a fresh folder: no failure can cascade
                 self.fill(sums=False)
                 spoil(self.source)
                 self.assertRefused(self.task(), word)
-                shutil.rmtree(self.source)
+        self.source = self.tmp / 'source-empty'
         self.source.mkdir()
         self.assertRefused(self.task(), 'no files')
         write_sums(self.source, [])
