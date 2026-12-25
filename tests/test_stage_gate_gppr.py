@@ -462,6 +462,27 @@ class GateTests(GateCase):
         self.assertTrue(self.receipt.exists())
         self.assertEqual(self.gate(dest=self.job / 'in').returncode, 7)
 
+    def test_a_receipt_for_another_user_with_a_home_of_its_own_is_refused(self):
+        """r4 T1: two accounts, two home folders, each with the same task staged. The user check refuses lane2,
+        before anything is asked there."""
+        (self.home.parent / 'lane2').mkdir()
+        self.assertRan(self.task(user='lane2'))
+        self.assertRan(self.task())
+        for path in (self.home, self.home.parent / 'lane2'):
+            self.assertFalse(path.is_symlink())
+            self.assertTrue((path / 'work' / 'job' / 'in' / 'TASK-x.md').is_file())
+        before = shared.snapshot(self.receipt)
+        self.forget_calls()
+        for dest in ('work/job/in', self.home.parent / 'lane2' / 'work' / 'job' / 'in', self.job / 'in'):
+            with self.subTest(str(dest)):
+                ran = self.gate(user='lane2', dest=dest)
+                self.assertNotTyped(ran, 'the receipt is for %s, not for lane2. Nothing is typed' % LANE)
+                self.assertEqual(ran.returncode, 1)
+                self.assertEqual(shared.snapshot(self.receipt), before)
+                self.assertFalse(os.path.lexists(str(self.receipt) + '.used'))
+        self.assertEqual(self.calls('sudo'), [])
+        self.assertEqual(self.gate().returncode, 7)
+
     def test_a_folder_that_changed_after_the_stage_is_refused(self):
         inside = self.job / 'in'
 
