@@ -300,7 +300,7 @@ if (mode === 'all') {
   const many = Array.from({ length: 55 }, (_, i) => project(`p${i + 1}`, `Project ${i + 1}`, 'contributor'));
   const CASES = {
     nonmember: { pid: 'zeta', role: 'superuser', projects: [...projectsFor('superuser'), project('zeta', 'Zeta', 'superuser', { members: ['usr_sam'] })] },
-    pastBound: { pid: 'p51', role: 'contributor', projects: many },
+    pastBound: { pid: 'p51', role: 'contributor', projects: many, work: { assigned: [], to_review: [] } },
     unavailable: { pid: 'gamma', work: INCOMPLETE },
     archived: { pid: 'omega' },
     unknown: { pid: 'ghost' },

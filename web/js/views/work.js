@@ -99,7 +99,12 @@ function askedProjects(ctx) {
 }
 function readProjects(ctx, data) {
   const failed = new Set((data.unavailable || []).map((u) => u && u.project));
-  return askedProjects(ctx).filter((p) => !failed.has(p.id));
+  const read = askedProjects(ctx).filter((p) => !failed.has(p.id));
+  // The project list can be older than this answer (a project joined since): rows prove their project was read.
+  for (const t of data.assigned.concat(data.to_review)) {
+    if (t.project_id && !read.some((p) => p.id === t.project_id)) read.push({ id: t.project_id, name: t.project_name });
+  }
+  return read;
 }
 // Why My work holds nothing of project `pid`, which it did not read. One true reason per case.
 function unreadReason(ctx, pid) {
@@ -178,8 +183,8 @@ export async function home(ctx) {
   const readable = readProjects(ctx, data);
   const filterOn = (pid) => {
     if (!pid) return null;
-    const read = readable.some((p) => p.id === pid);
-    return { pid, read, name: (ctx.projects.find((p) => p.id === pid) || {}).name || pid };
+    const found = readable.find((p) => p.id === pid);
+    return { pid, read: Boolean(found), name: (found || ctx.projects.find((p) => p.id === pid) || {}).name || pid };
   };
   let filter = filterOn(asked);
   let open = false;
@@ -204,13 +209,17 @@ export async function home(ctx) {
     const shown = filter ? rows.filter((t) => t.project_id === filter.pid) : rows;
     const count = filter ? `${shown.length} in ${filter.name}` : shown.length;
     if (shown.length) return panel(title, count, workTable(ctx, shown, words), note);
-    return filter ? h('p', { class: 'empty-line' }, `${none} in ${filter.name}. `, h('span', { class: 'nav-count' }, count))
+    return filter ? h('p', { class: 'empty-line' }, `${none} in ${filter.name}${data.truncated ? ' among the tasks read' : ''}. `, h('span', { class: 'nav-count' }, count))
       : h('p', { class: 'empty-line' }, none + '.');
   };
   const reviewNote = data.to_review_note ? h('p', { class: 'small muted', 'data-to-review-note': 'true' }, data.to_review_note) : null;
+  // The server lists at most 100 rows and says when it cut them: a filtered list may then lack rows of its project.
+  const cutNote = () => (filter && data.truncated ? h('p', { class: 'small', 'data-work-cut': '' },
+    `My work could not list everything, so ${filter.name} may have more than is shown here. `,
+    h('a', { href: ctx.href('/p/' + filter.pid) }, `Open ${filter.name}'s Tasks page.`)) : null);
   const taskLists = () => (filter && !filter.read
     ? [h('div', { class: 'banner', 'data-work-unread': filter.pid }, unreadReason(ctx, filter.pid)), reviewNote]
-    : [slot(revisions, 'Revisions requested', 'No revisions requested', { emptyTitle: 'No revisions requested', emptyBody: 'When a reviewer asks for changes to your work, it appears here first.' }),
+    : [cutNote(), slot(revisions, 'Revisions requested', 'No revisions requested', { emptyTitle: 'No revisions requested', emptyBody: 'When a reviewer asks for changes to your work, it appears here first.' }),
       reviewNote,
       slot(data.to_review, 'Waiting for your review', 'Nothing to review', { emptyTitle: 'Nothing to review', emptyBody: 'Contributions to projects you own appear here until you approve them or request changes.' }, 'Stays here until you act — no reminder needed'),
       slot(assigned, 'Assigned to you', 'Nothing assigned', { emptyTitle: 'Nothing assigned', emptyBody: 'Claim a task from a project to start work on it.' })]).filter(Boolean);

@@ -20,14 +20,15 @@ export function programsOf(projects) {
 // /programs, for a person who can read several programs. Its one read is the project list, read again as the Projects
 // page does; the program page each card opens checks for itself.
 export async function list(ctx) {
+  const view = ctx.currentView();
   await ctx.refreshProjects();
   const head = pageHead({ title: 'Programs', lede: 'Program projects you can read. A program shows only the areas you may read.' });
   // A list that could not be read says nothing about access, so it is never shown as "none".
   if (ctx.projectsRead === false) {
     return h('div', { class: 'stack' }, head, h('div', { class: 'panel' }, h('div', { class: 'panel-body stack', role: 'alert' },
       h('p', null, 'The project list could not be read just now.'),
-      // The list first, so that the rail render() draws shows the entry again too.
-      h('div', null, h('button', { type: 'button', onclick: async () => { await ctx.refreshProjects(); await ctx.render(); } }, 'Try again')))));
+      // Only while this page is still the one shown. The list first, so that the rail render() draws shows the entry again too.
+      h('div', null, h('button', { type: 'button', onclick: async () => { await ctx.refreshProjects(); if (ctx.currentView() === view) await ctx.render(); } }, 'Try again')))));
   }
   const programs = programsOf(ctx.projects);
   return h('div', { class: 'stack' }, head, programs.length
