@@ -49,6 +49,7 @@ class SymlinkWordingTests(unittest.TestCase):
     def setUp(self):
         self.case = harness(self, agreement.RestoreNewOutcomeTests)
 
+    @unittest.skipIf(sys.platform == 'win32', 'admin.py host commands take the POSIX lock')
     def test_the_refusal_keeps_the_symlink_sentence(self):
         for index, (canonical, fallback) in enumerate((('symlink', 'absent'), ('absent', 'symlink'),
                                                        ('pending', 'symlink'), ('symlink', 'good'))):
@@ -60,6 +61,7 @@ class SymlinkWordingTests(unittest.TestCase):
                 self.assertEqual((code, calls), (1, []), output)
                 self.assertIn('A coordination backup must not be a symlink.', output)
 
+    @unittest.skipIf(sys.platform == 'win32', 'admin.py host commands take the POSIX lock')
     def test_the_refusal_without_a_symlink_does_not_say_it(self):
         root = self.case.combination(810, 'absent', 'pending')
         code, output, _ = self.case.run_restore(root)

@@ -566,6 +566,13 @@ def clip(value,limit):
     value=str(value or '')
     return {'text':value[:limit],'omitted_chars':max(0,len(value)-limit)}
 
+def guest_interview_source(text):
+    """'guest interview' when a record opens with the fixed ``Source: guest interview (...)`` line
+    (design 1.8; kittrial-5bb.673), else None."""
+    import rooms
+    return 'guest interview' if rooms.parse_guest_interview_source(text) is not None else None
+
+
 def plain_text(value):
     """Terminal-safe text: C0/C1 controls (DEL included) other than tab and newline, the
     Unicode line/paragraph separators and the bidi controls become the same \\uXXXX escape
@@ -831,6 +838,9 @@ class ContextPointers:
         entry['state']='superseded' if {'superseded','withdrawn'} & set(flags) else 'live'
         entry['flags']=flags
         entry['reference']={'id':row['id'],'revision':number,'sha256':record['sha256']}
+        source=guest_interview_source(record.get('description')) or guest_interview_source(row.get('description'))
+        if source:
+            entry['source']=source
         return record.get('title'),'requirements get '+str(row['id'])
 
     def _design(self,entry,scope,section):
@@ -1830,10 +1840,135 @@ def compact_integration(value):
     return {key:item for key,item in value.items() if key not in ('record_id','order')}
 
 
+#: Compact brief size ceiling held by the long-chain test (kittrial-5bb.293 r6 item 2).
+#: Optional score blocks are dropped first whenever adding them would reach this bound.
+BRIEF_SCORE_SIZE_CAP = 6000
+
+
+def brief_reviewer(named_requests, requests):
+    """The reviewer a brief's optional ``reviewer_score`` is for, or ``None`` when there is none.
+
+    The reviewer named by the first pending named review request, else the author of the newest
+    review request. Both the kit brief and the HTTP brief route name the reviewer this one way.
+    """
+    for req_entry in named_requests or ():
+        if isinstance(req_entry, dict) and isinstance(req_entry.get('reviewer'), str) and req_entry['reviewer']:
+            return req_entry['reviewer']
+    if requests:
+        last_req = requests[-1]
+        if isinstance(last_req, dict) and isinstance(last_req.get('author'), str) and last_req['author']:
+            return last_req['author']
+    return None
+
+
+def attach_brief_scores(result, *, warm_scores=None, scope='own', actor=None, own_actors=None,
+                        assignee=None, reviewer=None, size_cap=None, full=False,
+                        render=True):
+    """Attach optional compact ``assignee_score`` (and ``reviewer_score``) blocks from a warm snapshot.
+
+    Never exports. ``warm_scores`` is a snapshot already read, ``None`` for a cold one, or a
+    zero-argument callable returning either; a callable is read at most once, and only once
+    some lane is authorized, so a caller that may see no lane costs no read. Authorization:
+    ``scope == 'all'``, or ``scope == 'own'`` and the target lane is one of the caller's own
+    actors; a caller authorized for neither lane gets no key at all. An authorized caller of a
+    cold cache gets ``score_state='cold'`` and ``assignee_score=None``; of a warm cache with no
+    row for the lane, ``score_state='warm'`` and ``assignee_score=None`` (the lane has no scored
+    activity). ``reviewer_score`` is attached only for a named reviewer with a row who is not
+    the assignee. Unless ``full``, score keys are dropped first, in this order, whenever
+    adding one would bring the JSON (and, unless ``render`` is false, the rendered kit brief,
+    which the web envelope has no counterpart of) to ``size_cap``.
+    """
+    if not isinstance(result, dict):
+        return result
+    if size_cap is None:
+        size_cap = BRIEF_SCORE_SIZE_CAP
+    import agent_scores
+    own_set = _own_score_keys(actor, own_actors)
+
+    def allowed(target):
+        return lane_scoreable(target, scope, own_set)
+
+    def fits(candidate):
+        if full:
+            return True
+        if render:
+            encoded = (json.dumps(candidate, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+            if len(encoded) >= size_cap:
+                return False
+            return len(format_brief(candidate).encode('utf-8')) < size_cap
+        encoded = (json.dumps(candidate, ensure_ascii=False) + '\n').encode('utf-8')
+        return len(encoded) < size_cap
+
+    assignee_allowed = allowed(assignee)
+    reviewer_allowed = (allowed(reviewer)
+                        and (not isinstance(assignee, str) or not same_lane(reviewer, assignee)))
+    if not assignee_allowed and not reviewer_allowed:
+        return result
+
+    if callable(warm_scores):
+        warm_scores = warm_scores()
+    if not isinstance(warm_scores, dict):
+        trial = dict(result, score_state='cold')
+        if assignee_allowed:
+            trial['assignee_score'] = None
+        if fits(trial):
+            result['score_state'] = 'cold'
+            if assignee_allowed:
+                result['assignee_score'] = None
+        return result
+
+    if fits(dict(result, score_state='warm')):
+        result['score_state'] = 'warm'
+    if assignee_allowed:
+        summary = agent_scores.compact_lane_summary(warm_scores, assignee)
+        trial = dict(result, assignee_score=summary)
+        if fits(trial):
+            result['assignee_score'] = summary
+    if reviewer_allowed:
+        rev_summary = agent_scores.compact_lane_summary(warm_scores, reviewer)
+        if rev_summary is not None:
+            trial = dict(result, reviewer_score=rev_summary)
+            if fits(trial):
+                result['reviewer_score'] = rev_summary
+    return result
+
+
+def _own_score_keys(actor, own_actors):
+    """The caller's own actors as the comparison key, for the own-lane rule."""
+    import review_workflow
+    return {review_workflow.author_key(name)
+            for name in list(own_actors or ()) + ([actor] if isinstance(actor, str) and actor else [])
+            if isinstance(name, str) and name}
+
+
+def same_lane(one, other):
+    """Whether two labels name the same attributing lane (``review_workflow.author_key``)."""
+    import review_workflow
+    return review_workflow.author_key(one) == review_workflow.author_key(other)
+
+
+def lane_scoreable(target, scope, own_actors=None):
+    """Whether a caller with this lanes ``scope`` may be shown ``target``'s score: every lane
+    under ``'all'``, an own lane under ``'own'``, no lane under anything else.
+
+    ``own_actors`` are the caller's own actors, in any spelling ``review_workflow.author_key``
+    equates (``'own'`` also takes the caller's own ``actor``). The service asks this before it
+    reads a warm snapshot for a brief, so a caller who may see neither lane's score costs no
+    read; :func:`attach_brief_scores` asks it again, under the scope in force after the read.
+    """
+    import review_workflow
+    if not isinstance(target, str) or not target.strip():
+        return False
+    if scope == 'all':
+        return True
+    normalized = {review_workflow.author_key(n) for n in (own_actors or ()) if isinstance(n, str) and n}
+    return scope == 'own' and review_workflow.author_key(target) in normalized
+
 def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifiers=None,actor=None,full=False,
           independent_approval=False,owners=None,provenance_writes=True,identity_names=None,
           field_history=None,git_observation=None,standards_same_party_pair=None,
-          standards_active_person=None,include_standards=True,include_lookup_hint=False):
+          standards_active_person=None,include_standards=True,include_lookup_hint=False,
+          warm_scores=None,score_scope=None,score_own_actors=None):
     if type(offset) is not int or offset<BRIEF_ITEM_OFFSET_MIN or type(limit) is not int or not BRIEF_ITEM_LIMIT_MIN<=limit<=BRIEF_ITEM_LIMIT_MAX:
         raise ValueError('Invalid unresolved-item page: --items-offset must be >= %d and --items-limit must be %d..%d' % (BRIEF_ITEM_OFFSET_MIN,BRIEF_ITEM_LIMIT_MIN,BRIEF_ITEM_LIMIT_MAX))
     issue=task_row(rows,task);state=checkpoint_state(issue);current=state['current'];invalid=state['invalid']
@@ -1854,6 +1989,16 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
     review=workflow(issue,scopes_for(rows,task),operators=operators,journal=journal,
                     actor=actor,independent_approval=independent_approval,owners=owners,
                     provenance_writes=provenance_writes)
+    # kittrial-5bb.750 (D06): the merge gate's answer, as `review TASK` gives it. r2 addendum 1
+    # (MUST 13c): the brief keeps its size bound, so it carries the block ONLY when the block
+    # approves a head (refusal null, an approved_head). Otherwise the brief has no block, which
+    # every consumer already reads as "cannot approve" (fail closed); `review TASK`, which
+    # premerge reads, always carries the whole block with its refusal.
+    import merge_gate
+    gate_block=merge_gate.read_block(issue,operators,journal,
+                                     independent_approval=independent_approval,owners=owners)
+    if merge_gate.brief_carries(gate_block):
+        review['merge_gate']=gate_block
     # ORIGINAL meaning: does the scope currently shown in `lifecycle`/`lifecycle_scope`
     # (the newest recorded scope) belong to the current contribution? The ANY-scope
     # answer is additive as `review.integration.matches_contribution`.
@@ -2208,6 +2353,13 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
             (result.get('acceptance') or {}).get('omitted_chars'):
         result['read_whole'] = {'route': 'show %s' % task,
                                 'note': 'The complete text: show %s.' % task}
+    if score_scope is not None or isinstance(warm_scores, dict):
+        # kittrial-5bb.650.4 Slice 2: optional compact score block from an already-warm snapshot,
+        # gated on caller scope and strictly bounded below BRIEF_SCORE_SIZE_CAP (dropped first).
+        attach_brief_scores(result, warm_scores=warm_scores, scope=score_scope or 'own', actor=actor,
+                            own_actors=score_own_actors, assignee=owner_raw,
+                            reviewer=brief_reviewer(review.get('pending_review_requests'), pending),
+                            full=full)
     if full:
         # The explicit fuller-context read (kittrial-5bb.8): the compact brief stays
         # compact, and a caller that needs the whole text asks for it and is told how
@@ -3134,6 +3286,7 @@ def parse_args(action,args):
         parser.add_argument('--items-offset',type=int,default=0);parser.add_argument('--items-limit',type=int,default=5)
         parser.add_argument('--full',action='store_true')
         parser.add_argument('--no-standards',action='store_true')
+        parser.add_argument('--no-scores',action='store_true')
     elif action=='history':
         parser.add_argument('--limit',type=int);parser.add_argument('--since');parser.add_argument('--cursor');parser.add_argument('--body-budget',type=int,default=4000)
         parser.add_argument('--recent',type=int);parser.add_argument('--last',type=int)
@@ -3335,6 +3488,12 @@ def format_brief(result):
         from reference_records import DRAFTS_SHOWN_MAX
         count=result['reference_drafts_matching']
         lines.append('Draft reference entries that match this task: %s (not accepted, not authoritative)'%('%d or more'%count if count>=DRAFTS_SHOWN_MAX else count))
+    if isinstance(result.get('assignee_score'), dict) or isinstance(result.get('reviewer_score'), dict):
+        import agent_scores
+        if isinstance(result.get('assignee_score'), dict):
+            lines.append(continued(agent_scores.format_compact_score_line('Assignee score', result['assignee_score'])))
+        if isinstance(result.get('reviewer_score'), dict):
+            lines.append(continued(agent_scores.format_compact_score_line('Reviewer score', result['reviewer_score'])))
     full=result.get('full_context')
     if full:
         lines += ['Full context (bounded; omission_counts are characters the compact read clipped, full_omitted_chars what this cap removed):',
@@ -3604,8 +3763,22 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
 
 def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
-            standards_same_party_pair=None,standards_active_person=None,authority_state=None):
-    """Endpoint holds project coordination lock. History caches are disposable."""
+            standards_same_party_pair=None,standards_active_person=None,authority_state=None,score_scope=None,
+            score_context=None,score_own_actors=None):
+    """Endpoint holds project coordination lock. History caches are disposable.
+
+    ``score_scope`` is the lanes scope the transport decided for this caller (``'all'`` or
+    ``'own'``), which bounds the brief's optional score block; a caller that names none gets
+    the kit's one operator rule, which is never wider.
+
+    ``score_context`` (kittrial-5bb.650.4 Slice 2) is a zero-argument callable the transport
+    supplies with the fold's non-tracker inputs (``authority_state``, the project's ``nudges``
+    and the ``coordinators``), as it hands them to a scores read; it is asked at most once and
+    only once some lane may be scored, so a brief that shows no score reads nothing. A caller
+    that names none is shown a snapshot computed under no authority context. ``--no-scores``
+    names no score at all: a transport that attaches the block for its own caller itself reads
+    the brief with it, and nothing is read here.
+    """
     from work import help_payload,help_requested
     if help_requested(args):
         return json.dumps(help_payload(action),ensure_ascii=False,indent=2)+'\n'
@@ -3713,6 +3886,35 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                     except field_versions.TooLarge:
                         return bounded(field_versions.RETRY_LIMIT)
                 return cached_task_history(root,path,task_id,fetch,name=project)
+            import agent_scores
+            # kittrial-5bb.650.4 Slice 2: the brief carries scores only from a WARM snapshot (a cold
+            # one is never computed during a brief), read under the caller's lanes scope as the
+            # transport decided it (the endpoint's `lanes_scope_for`, the rule of its lanes and scores
+            # reads). A library caller that names none is held to the kit's one operator rule, with
+            # the same inputs ``comment_author_allowed`` uses: an operator reads every lane, anybody
+            # else only their own actor's lane. The snapshot is picked up lazily (``brief`` asks for
+            # it once, and only once some lane may be scored) and is served only while it is exactly
+            # what this caller's scores read would answer from the cache (``read_warm_project_scores``).
+            if a.no_scores:
+                # The transport attaches the block for its own caller itself: nothing is read or named.
+                score_scope='none'
+            elif score_scope not in ('all','own'):
+                from review_workflow import listed_operator_actor
+                _owners_map=owners() if callable(owners) else owners
+                if _owners_map is None:
+                    try:
+                        import sessions as _score_sessions
+                        _owners_map=_score_sessions.owners(path)
+                    except Exception:
+                        _owners_map={}
+                try:
+                    score_scope='all' if listed_operator_actor(actor,operators,_owners_map) else 'own'
+                except (ValueError,OSError):
+                    score_scope='own'
+            warm_scores=(None if score_scope=='none' else
+                         (lambda: agent_scores.read_warm_project_scores(
+                             root,path,days=30,
+                             **(score_context() if callable(score_context) else {}))))
             result=brief(rows,project,a.task,a.items_offset,a.items_limit,operators=operators,journal=path,
                          verifiers=verifiers,actor=actor,full=a.full,
                          independent_approval=independent_approval,owners=owners,
@@ -3721,7 +3923,8 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          git_observation=git_observation,
                          standards_same_party_pair=standards_same_party_pair,
                          standards_active_person=standards_active_person,
-                         include_standards=not a.no_standards)
+                         include_standards=not a.no_standards,
+                         warm_scores=warm_scores,score_scope=score_scope,score_own_actors=score_own_actors)
             return json.dumps(result,ensure_ascii=False,indent=2)+'\n' if a.json else format_brief(result)
         if action=='history':
             # Anchor flips on cursor continuations are gated on the live row in HTTP; anchors are one-way (reserved_comments.py:1020-1022).

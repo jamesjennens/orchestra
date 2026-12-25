@@ -373,9 +373,10 @@ class Client:
     def get_project(self, project):
         return self.request('GET', '/v1/projects/%s' % quote(project, safe=''))
 
-    def assignment_roster(self, project, limit=100, cursor=None):
+    def assignment_roster(self, project, limit=100, cursor=None, include_scores=False):
         query={'limit':limit}
         if cursor is not None:query['cursor']=cursor
+        if include_scores:query['include_scores']='true'
         return self.request('GET','/v1/projects/%s/assignment-roster' % quote(project,safe='') + '?' + urlencode(query))
 
     def decision_attestation(self, project, decision):
@@ -492,8 +493,13 @@ class Client:
             raise UncertainOutcome(0, 'uncertain', 'Connection lost; reconcile the identical merge-slot request',
                                    None, None, identity) from None
 
-    def acquire_merge_slot(self, project, task, target, key=None):
-        return self._write_merge_slot(project, 'acquire', {'task_id': task, 'target': target}, key)
+    def acquire_merge_slot(self, project, task, target, key=None, head=None):
+        # kittrial-5bb.750: the head being merged travels only when given; a project whose
+        # premerge_requires_head is on answers its head-required refusal as it comes back.
+        body = {'task_id': task, 'target': target}
+        if head is not None:
+            body['head'] = head
+        return self._write_merge_slot(project, 'acquire', body, key)
 
     def release_merge_slot(self, project, key=None):
         return self._write_merge_slot(project, 'release', {}, key)
@@ -1270,6 +1276,7 @@ def _build_parser():
     slot.add_argument('operation', choices=('read', 'acquire', 'release', 'force-release', 'create'))
     slot.add_argument('--task')
     slot.add_argument('--target')
+    slot.add_argument('--head', help='acquire: the full commit id being merged (the approved head)')
     slot.add_argument('--expected-holder')
     slot.add_argument('--reason')
     slot.add_argument('--idempotency-key', help='reuse exactly this key and request after an uncertain result')
@@ -1277,6 +1284,8 @@ def _build_parser():
     roster.add_argument('project')
     roster.add_argument('--limit', type=int, default=100)
     roster.add_argument('--cursor')
+    roster.add_argument('--with-scores', action='store_true',
+                        help='attach compact 30-day score_summary per eligible candidate')
     attestation = sub.add_parser('decision-attestation', help="a decision's exact text, its digest and how it reads now")
     attestation.add_argument('project')
     attestation.add_argument('decision')
@@ -1519,7 +1528,8 @@ def main(argv=None):
             print(json.dumps(result, indent=2))
             return 0
         if args.command == 'assignment-roster':
-            print(json.dumps(client.assignment_roster(args.project,args.limit,args.cursor),indent=2))
+            print(json.dumps(client.assignment_roster(args.project,args.limit,args.cursor,
+                                                      include_scores=args.with_scores),indent=2))
             return 0
         if args.command == 'decision-attestation':
             print(json.dumps(client.decision_attestation(args.project,args.decision),indent=2))
@@ -1541,7 +1551,8 @@ def main(argv=None):
             if args.operation == 'read':result = client.merge_slot(args.project)
             elif args.operation == 'acquire':
                 if not args.task or not args.target:parser.error('acquire requires --task and --target')
-                result = client.acquire_merge_slot(args.project, args.task, args.target, args.idempotency_key)
+                result = client.acquire_merge_slot(args.project, args.task, args.target, args.idempotency_key,
+                                                   head=args.head)
             elif args.operation == 'release':result = client.release_merge_slot(args.project, args.idempotency_key)
             elif args.operation == 'create':result = client.create_merge_slot(args.project, args.idempotency_key)
             else:

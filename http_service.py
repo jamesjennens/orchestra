@@ -36,6 +36,7 @@ from server_address import ps_quote, sh_quote
 import record_json
 import regular_file
 import re
+import run_evidence
 import secrets
 import socket
 import ssl
@@ -51,6 +52,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 import actor_names
 import agent_prompts
 import bd_refusals
+import recovery
 from field_limits import DESCRIPTION_MAX, DESCRIPTION_TOO_LONG, MAX_ATTACHMENT_BYTES
 from review_workflow import TEXT_LIMITS, limited
 
@@ -87,7 +89,7 @@ from http_auth import (Principal, AGENT_CREDENTIAL_POLICY_FIELDS, AGENT_CREDENTI
                        address_group, authority_request, busy, canonical_json, conflict, forbidden, invalid, not_found,
                        not_implemented, now_iso, request_hash, session_limit_seconds, unauthenticated,
                        uncertain, unsupported, validate_agent_credential_days, validate_agent_role,
-                       validate_claim_limit, validate_password_min_length)
+                       validate_claim_limit, validate_password_min_length, _RESULT_MISSING)
 from version import report as version_report
 import invites
 import interview_links
@@ -564,10 +566,11 @@ def _redact_agent_secret(result):
     never re-deliver a credential.
     """
     stored = dict(result)
-    credential = dict(stored.get('credential') or {})
-    credential.pop('secret', None)
-    credential['secret_available'] = False
-    stored['credential'] = credential
+    if stored.get('credential') is not None:        # an interviewer agent is made with none (kittrial-5bb.674)
+        credential = dict(stored['credential'])
+        credential.pop('secret', None)
+        credential['secret_available'] = False
+        stored['credential'] = credential
     stored['secret_available'] = False
     return stored
 
@@ -697,6 +700,34 @@ def approval_basis_listed(help_payload):
     return isinstance(approve, list) and 'approval_basis' in approve
 
 
+#: kittrial-5bb.750 r2 (C-R750S2-01): a stored merge-slot acquire answer is replayed only after
+#: the merge gate allows it again. These are the two refusals when it cannot be judged.
+MERGE_REPLAY_NO_GUARD = ('The merge gate cannot be judged on this server, so a stored merge-slot acquire '
+                         'answer is not replayed. Nothing was done.')
+MERGE_REPLAY_UNDECIDED = ('The merge gate gave no affirmative decision for %s, so the stored merge-slot acquire '
+                          'answer is not replayed. Nothing was done; retry.')
+
+
+def merge_acquire_decision_allows(decision, head):
+    """Whether a decoded ``gate-check`` reply ALLOWS the acquire of ``head`` (fail closed).
+
+    The reply must be an object with ``allowed`` exactly ``True`` and both ``head`` and
+    ``approved_head`` members. For a headless request both are ``None``; for a headed one
+    both are the requested head, lowercased, as the gate pins it. Anything else is no
+    decision.
+    """
+    if not isinstance(decision, dict) or decision.get('allowed') is not True:
+        return False
+    if 'head' not in decision or 'approved_head' not in decision:
+        return False
+    if head is None:
+        return decision['head'] is None and decision['approved_head'] is None
+    if not isinstance(head, str):
+        return False
+    wanted = head.lower()
+    return decision['head'] == wanted and decision['approved_head'] == wanted
+
+
 class InProcessBackend:
     """Disposable canonical operations used for local validation.
 
@@ -761,6 +792,7 @@ class InProcessBackend:
         )
         self.serving_repos = dict(serving_repos or {})
         self.serving_target_ref = dict(serving_target_ref or {})
+        self._warm_scores = {}
 
     @staticmethod
     def _standards_error(err):
@@ -1009,6 +1041,9 @@ class InProcessBackend:
             facts = {d: dict(value='unknown', event_id=None, evidence=[], provenance=None)
                      for d in lifecycle.DIMENSIONS}
             facts.update((memory.get('scopes', {}).get(token) or {}).get('facts') or {})
+            tested = self._tested_acceptance(project_id, task)
+            if tested is not None:
+                facts['tested'] = dict(facts['tested'], acceptance=tested)
             contributions = self.state.get('contributions', {}).get(task_id, [])
             contribution = next((r for r in reversed(contributions) if r.get('kind') == 'contribution'), None)
             try:
@@ -1123,6 +1158,12 @@ class InProcessBackend:
         import web_lifecycle
         from requirements import content_hash
         self.service.check_authority(principal, project_id, CAP_COORDINATE)
+        # The filter below would drop these fields and write the rest.
+        try:
+            run_evidence.refuse_override_here(payload)
+            run_evidence.check_fact_fields(payload)
+        except run_evidence.RunEvidenceRefusal as error:
+            raise invalid(str(error)) from None
         task = self._task(project_id, payload['task_id'])
         operation = route.split('.', 1)[1]
         body = {key: payload[key] for key in web_lifecycle.FIELDS[operation] | web_lifecycle.OPTIONAL[operation]
@@ -1147,6 +1188,20 @@ class InProcessBackend:
                                 'its current approved contribution and task-held merge slot')
             failure.nothing_done = True
             raise failure
+        accepted = None
+        if (native['dimension'], native['value']) == ('tested', 'passed'):
+            # Before the stored task changes below. This backend refuses an override, so it needs no operator list.
+            gate, files, bare = self._acceptance_gate(project_id)
+            contributions = self._contribution_views(task['id'])
+            try:
+                run_evidence.require_fact_writes(native, self.review_workflow_writes)
+                run_evidence.check_tested(native, gate, lambda: contributions, actor=actor, assignee=task.get('assignee'),
+                                          files=files, task=task['id'], operators=(), owners={}, no_store=self.NO_FILE_STORE)
+            except run_evidence.RunEvidenceRefusal as error:
+                failure = HttpError(409, 'conflict', str(error), {'refused': 'run-evidence'})
+                failure.nothing_done = True
+                raise failure from None
+            accepted = self._acceptance(project_id, task, dict(native, author=actor))
         token = content_hash(native['scope'])
         record = memory['scopes'].setdefault(token, dict(scope=native['scope'], facts={}))
         event_id = 'lif_' + operation_id
@@ -1156,14 +1211,67 @@ class InProcessBackend:
         else:
             fact = dict(value=native['value'], event_id=event_id, evidence=native['evidence'],
                         provenance=native['provenance'])
-            for key in ('note', 'trigger'):
+            for key in ('note', 'trigger', 'run_evidence'):
                 if key in native:fact[key] = native[key]
+            if native['dimension'] == 'tested':
+                fact['actor'] = actor
             record['facts'][native['dimension']] = fact
         task['web_lifecycle'] = memory
         task['version'] += 1
         self._event(project_id, task['id'], route, principal, actor)
         return dict(event_id=event_id, task=task['id'], dimension=native['dimension'], value=native['value'],
-                    operation_id=operation_id, actor=actor, scope_token=token)
+                    operation_id=operation_id, actor=actor, scope_token=token, **self._acceptance_answer(project_id, accepted))
+
+    #: Why nothing can be checked here (kittrial-2lqz): the two settings a disposable backend may lack.
+    NO_FILE_STORE = 'run_evidence cannot be checked: this in-process backend has no file store (files_root is not set)'
+    NO_GATE = 'in-process backend: no CI gate configured'
+    NO_STORE_READ = 'in-process backend: no file store, so run evidence cannot be checked'
+
+    def _acceptance_gate(self, project_id):
+        """``(gate, folder of the project's files or None, why a bare acceptance has no evidence or None)``.
+
+        One reading for every writer and reader of this backend. The gate carries its ``source``, so that a
+        missing gate root never passes for a gate somebody turned off. The folder is named, not created.
+        """
+        import admin
+        root = self.ci_gate_root if self.ci_gate_root is not None else self.files_root
+        gate = ({'mode': 'off', 'source': 'in-process: no gate root'} if root is None
+                else dict(admin.ci_gate_config(Path(root) / project_id), source='file'))
+        files = None if self.files_root is None else Path(self.files_root) / project_id
+        bare = self.NO_GATE if root is None else (
+            self.NO_STORE_READ if files is None and gate.get('mode') == 'required' else None)
+        return gate, files, bare
+
+    def _contribution_views(self, task_id):
+        """The task's contributions as ``run_evidence.review_chain`` answers them. None is ever withdrawn here."""
+        found = [r for r in self.state.get('contributions', {}).get(task_id, []) if r.get('kind') == 'contribution']
+        return [dict({key: r[key] for key in ('accepted_tests',) if key in r}, commit=r.get('commit', ''), comment_id=r['id'],
+                     author=r.get('actor'), state='live' if r is found[-1] else 'superseded') for r in found]
+
+    def _acceptance(self, project_id, task, record):
+        gate, files, bare = self._acceptance_gate(project_id)
+        return run_evidence.acceptance_state(record, gate, {
+            'operators': (), 'owners': {}, 'files': files, 'task': task['id'], 'assignee': task.get('assignee'),
+            'chain': lambda: self._contribution_views(task['id']), 'no_evidence': bare})
+
+    def _acceptance_answer(self, project_id, accepted):
+        """The answer's part: the block, and a warning where the backend itself is why there is no evidence."""
+        if accepted is None:
+            return {}
+        bare = self._acceptance_gate(project_id)[2]
+        return dict({'acceptance': accepted}, **({'warnings': [bare]} if bare and accepted.get('reason') == bare else {}))
+
+    def _tested_acceptance(self, project_id, task):
+        """The block of the current scope's ``tested=passed``, or None when it has none."""
+        from requirements import content_hash
+        memory = task.get('web_lifecycle') or {}
+        scope = memory.get('scope')
+        fact = ((memory.get('scopes', {}).get(content_hash(scope) if scope is not None else None) or {})
+                .get('facts') or {}).get('tested') or {}
+        if fact.get('value') != 'passed':
+            return None
+        return self._acceptance(project_id, task, dict(
+            {key: fact[key] for key in ('run_evidence',) if key in fact}, scope=scope, author=fact.get('actor')))
 
     def _dispatch(self, route, principal, project_id, payload):
         handler = {
@@ -1622,6 +1730,13 @@ class InProcessBackend:
 
     def _task_comment(self, principal, project_id, payload):
         task = self._task(project_id, payload['task_id'])
+        # The guard of the HTTP route and of the endpoint: _score_rows hands these comments to the readers of
+        # review records, so a caller in this process may not type one either (kittrial-2lqz).
+        from reserved_comments import check_comment_body
+        try:
+            check_comment_body(payload['text'], 'attachment', actor=principal.actor, task=task['id'])
+        except ValueError as error:
+            raise invalid(str(error)) from None
         # The disposable backend uses the task's existing native-shaped comments.
         record = dict(id='comment_' + secrets.token_hex(8), issue_id=task['id'],
                       author=principal.actor, text=payload['text'],
@@ -1738,6 +1853,8 @@ class InProcessBackend:
     def _review_add(self, principal, project_id, payload, *, prelock_git=None, operation_key=None):
         import agent_scores
         import review_standards
+        # This writer stores the fields it knows; a caller in this process has passed no field check.
+        check_review_evidence(payload)
         if any(payload.get(name) is not None for name in ('carried_for', 'reviewer_lane')):
             # kittrial-5bb.668: carried contributions are recorded by the tracker backend only, where the lane list,
             # the vendor rule and independent approval are judged; this store refuses them rather than half-record.
@@ -1825,7 +1942,7 @@ class InProcessBackend:
                 canonical = {key: value for key, value in payload.items() if key in {
                     'schema_version', 'operation', 'operation_id', 'task', 'previous',
                     'repository', 'commit', 'base_commit', 'delivery', 'summary',
-                    'supersedes', 'follows'}}
+                    'supersedes', 'follows', 'accepted_tests'}}
                 canonical['task'] = task['id']
                 canonical['operation_id'] = payload.get('operation_id') or operation_key or 'inproc-pending'
                 try:
@@ -1888,7 +2005,8 @@ class InProcessBackend:
                             and stored.get('delivery') == delivery_block
                             and stored.get('bundle_sha256') == digest
                             and stored.get('branch') == branch
-                            and stored.get('summary') == summary.strip()):
+                            and stored.get('summary') == summary.strip()
+                            and stored.get('accepted_tests') == payload.get('accepted_tests')):
                         still_open = self._requests(contributions, True)
                         from review_state import OPEN_ITEMS_MAX, open_items_warnings
                         every = [{'request': r['request'], 'item': r['id'], 'contribution': r['contribution']}
@@ -1901,6 +2019,14 @@ class InProcessBackend:
                                 every, task['id'], '/v1/projects/%s/tasks/%s' % (project_id, task['id']))
                         return answer
                     raise invalid('Operation ID already used with different payload or actor')
+            if 'accepted_tests' in payload and not self.review_workflow_writes:
+                from review_workflow import new_write_refusal
+                raise invalid(new_write_refusal(payload))
+            from review_workflow import check_ci_gate
+            try:
+                check_ci_gate('contribute', payload, {}, self._acceptance_gate(project_id)[0])
+            except ValueError as error:
+                raise invalid(str(error)) from None
             if 'attachment' in delivery_block:
                 from review_workflow import verify_bundle_attachment
                 try:
@@ -1936,6 +2062,8 @@ class InProcessBackend:
                       'created_at': now_iso(self.service._now())}
             if isinstance(operation_id, str) and operation_id:
                 record['operation_id'] = operation_id
+            if 'accepted_tests' in payload:
+                record['accepted_tests'] = payload['accepted_tests']
             contributions.append(record)
             # Like the canonical projection, a new revision does not resolve requests
             # that need a respond record: they stay open until the contributor responds.
@@ -1986,7 +2114,8 @@ class InProcessBackend:
                 if stored.get('kind') != 'approve' or stored.get('operation_id') != operation_id:
                     continue
                 stored_move = read_move_fields(stored)
-                if reg_status == 'none' and not (move_fields or stored_move):
+                if reg_status == 'none' and not (move_fields or stored_move or 'run_evidence' in payload
+                                                 or 'run_evidence' in stored):
                     continue
                 if (
                     stored.get('actor') == actor
@@ -1994,6 +2123,7 @@ class InProcessBackend:
                     and stored.get('summary') == summary
                     and stored_move == move_fields
                     and stored.get('ci') == payload.get('ci')
+                    and stored.get('run_evidence') == payload.get('run_evidence')
                 ):
                     ans = {'review': stored, 'task_version': task['version']}
                     if reg_status == 'none':
@@ -2023,7 +2153,8 @@ class InProcessBackend:
                             ]
                     return ans
                 raise invalid('Operation ID already used with different payload or actor')
-        if operation == 'approve' and (move_fields or (payload.get('ci') is not None)) and not self.review_workflow_writes:
+        if operation == 'approve' and (move_fields or (payload.get('ci') is not None) or 'run_evidence' in payload) \
+                and not self.review_workflow_writes:
             raise invalid(new_write_refusal(payload))
         # A review names the revision it judges (canonical ``contribution``); a stale
         # reviewer who read an older revision is refused instead of judging new work.
@@ -2130,13 +2261,8 @@ class InProcessBackend:
             from review_workflow import unresolved_changes_approval_refusal
             raise conflict(unresolved_changes_approval_refusal(task.get('assignee')))
         if operation in ('approve', 'request-changes'):
-            import admin as _admin
             from review_workflow import check_ci_gate as _check_ci_gate
-            _gate_root = self.ci_gate_root if self.ci_gate_root is not None else self.files_root
-            if _gate_root is not None:
-                _ci_gate = _admin.ci_gate_config(Path(_gate_root) / project_id)
-            else:
-                _ci_gate = {'mode': 'off'}
+            _ci_gate, _files, _ = self._acceptance_gate(project_id)
             _contrib_view = {
                 'id': current[-1].get('id', ''),
                 'commit': current[-1].get('commit', ''),
@@ -2144,6 +2270,12 @@ class InProcessBackend:
             }
             try:
                 _check_ci_gate(operation, payload, _contrib_view, _ci_gate)
+                if operation == 'approve':
+                    # Before the sign-off below is staged. Nobody overrides here, so no operator list is needed.
+                    evidence_found = run_evidence.check(
+                        'approve', payload, self._contribution_views(task['id'])[-1], _ci_gate,
+                        accepted_sha=current[-1].get('commit', ''), actor=actor, assignee=task.get('assignee'), files=_files,
+                        task=task['id'], operators=(), owners={}, no_store=self.NO_FILE_STORE)
             except ValueError as _ci_err:
                 raise invalid(str(_ci_err)) from None
         if operation == 'approve' and reg_status != 'none':
@@ -2216,6 +2348,8 @@ class InProcessBackend:
                   'created_at': now_iso(self.service._now()), **move_fields}
         if operation in ('approve', 'request-changes') and payload.get('ci') is not None:
             record['ci'] = payload['ci']
+        if operation == 'approve' and 'run_evidence' in payload:
+            record['run_evidence'] = payload['run_evidence']
         if operation == 'approve' and payload.get(SERVER_APPROVAL_BASIS) is not None:
             # kittrial-5bb.515: the server's own statement, from the route (never a caller's key); the canonical
             # vocabulary.
@@ -2232,10 +2366,16 @@ class InProcessBackend:
             record['needs_respond'] = True
             if isinstance(operation_id, str) and operation_id:
                 record['operation_id'] = operation_id
-        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and (reg_status != 'none' or move_fields):
+        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and (reg_status != 'none' or move_fields
+                                                                                          or 'run_evidence' in payload):
             record['operation_id'] = eff_op_id
         if operation == 'respond':
             record['resolutions'] = resolutions
+        if operation == 'approve' and self.review_workflow_writes:
+            # No size to keep to: this store writes no native record, and the scope here is one short sentence.
+            record = run_evidence.stamped(record, accepted_sha=current[-1].get('commit', ''), gate=_ci_gate, found=evidence_found,
+                                          scope={'state': 'UNKNOWN', 'reason': 'this in-process backend runs no git'},
+                                          limit=float('inf'))
         contributions.append(record)
         if operation == 'approve':
             task['review_state'] = 'approved'
@@ -2245,6 +2385,8 @@ class InProcessBackend:
         task['version'] += 1
         self._event(project_id, task['id'], operation, principal, record['actor'])
         answer = {'review': record, 'task_version': task['version']}
+        if operation == 'approve':
+            answer.update(self._acceptance_answer(project_id, self._approve_acceptance(project_id, task, record)))
         if staged_signoff is not None:
             std_w = self._standards_store(project_id, writable=True)
             final_so = dict(staged_signoff, status='committed', approval_comment_id=record['id'])
@@ -2257,7 +2399,7 @@ class InProcessBackend:
                 ) from None
             answer['sign_off'] = final_so
             if final_so.get('would_have_refused'):
-                answer['warnings'] = [
+                answer['warnings'] = answer.get('warnings', []) + [
                     'Standards gate (warn mode) would have refused in block mode: '
                     + '; '.join(final_so['would_have_refused'])
                 ]
@@ -2587,8 +2729,20 @@ class InProcessBackend:
         return {'schema_version': 1, 'items': [],
                 'coverage': 'the in-process backend holds no native reference records'}
 
+    def _glance_waiting(self, area, actor, scope, area_rows):
+        """kittrial-5bb.650.5: the waiting read of one area for the glance view, over the rows the area's lanes
+        were read from, at the same scope and actor, as ``waiting_read`` reads it."""
+        from datetime import datetime, timezone
+        import program_view
+        import waits as waits_mod
+        rows, registry, operators, pdir = self._memory_wait_inputs(area, project_rows=area_rows)
+        return waits_mod.read(rows, actor, registry, list(program_view.GLANCE_WAITS_ARGS),
+                              now=datetime.fromtimestamp(self.service._now(), tz=timezone.utc), operators=operators,
+                              journal=pdir, scope=scope, project=area, authority_state=self.service.state)
+
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
-                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None):
+                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full',
+                releases_days=None):
         """kittrial-5bb.453: the program view from this backend's own link reads. It holds no native rows (a test may
         give some in ``native_rows``, {project: rows}), so a readable area has no open task and the program no
         requirement; the rules are the endpoint's (program_view, program_decisions), over the same link facts and
@@ -2602,6 +2756,18 @@ class InProcessBackend:
         page = entries[offset:offset + limit]
         memberships, users = self.service.program_link_people({project_id} | {area for area, _ in page})
         areas = []
+        expected, link_states = None, {}
+        if view == 'glance':
+            # kittrial-5bb.650.5: as the endpoint, from the program's own rows (here only what a test gives).
+            expected = program_view.expected_areas(native.get(project_id) or [],
+                                                   list(getattr(self, 'operators', ()) or ()))
+            page = program_view.order_by_expected(page, expected)
+            from copy import deepcopy
+            with self.service.store.lock:
+                glance_state = deepcopy(self.service.state)
+            glance_operators = list(getattr(self, 'operators', ()) or ())
+            decided = program_view.program_decisions_of(native.get(project_id) or [], project_id, glance_state,
+                                                        glance_operators, getattr(self, 'journals', None))
         for area, own in page:
             side = program_view.program_side(project_id, area, own, memberships, users)
             if side != 'in':
@@ -2616,6 +2782,7 @@ class InProcessBackend:
             with self.service.store.lock:
                 exists = area in self.service.state['projects']
             state = program_view.link_state(project_id, area, own, member, memberships, users)
+            link_states[area] = state
             if not exists or area not in set(readable or ()):
                 areas.append(program_view.area_row(area, state))
             else:
@@ -2625,8 +2792,30 @@ class InProcessBackend:
                 lane_page = self.lanes_read(
                     area, None, ['--idle-minutes', str(idle_minutes), '--limit', str(program_view.LANE_ROWS_MAX)],
                     lane_actor, scope=scope, project_rows=area_rows)
+                if view == 'glance':
+                    from datetime import datetime, timezone
+                    waiting = self._glance_waiting(area, lane_actor, scope, area_rows)
+                    releases = program_view.glance_releases(
+                        list(area_rows or []), datetime.fromtimestamp(self.service._now(), tz=timezone.utc),
+                        releases_days or program_view.RELEASES_DAYS)
+                    decisions = program_view.glance_decisions(decided, project_id, area, list(area_rows or []),
+                                                              glance_state, glance_operators,
+                                                              getattr(self, 'journals', None))
+                    milestones = program_view.glance_milestones(
+                        list(area_rows or []), datetime.fromtimestamp(self.service._now(), tz=timezone.utc))
+                    areas.append(program_view.glance_area_row(
+                        area, state, [], lane_page,
+                        program_view.glance_block(waiting, lane_page, releases, decisions, milestones)))
+                    continue
                 areas.append(program_view.area_row(
                     area, state, program_view.area_details([], lane_page['flags'], lane_page)))
+        if view == 'glance':
+            sides = {area: program_view.program_side(project_id, area, own, memberships, users)
+                     for area, own in entries}
+            result = program_view.glance_answer(project_id, areas, len(entries), offset, limit, expected,
+                                                program_view.not_linked(expected, sides, link_states))
+            result['is_program'] = program_view.accepted_area(items, project_id, memberships, users)
+            return result
         requirements = {'items': [], 'total': 0, 'next_offset': None, 'scope': program_view.REQUIREMENTS_SCOPE}
         import copy
         import program_decisions
@@ -3163,6 +3352,10 @@ class InProcessBackend:
         items = self.state.get('feedback', {}).get(project_id, [])
         return {'items': items[offset:offset + limit], 'total': len(items)}
 
+    def _approve_acceptance(self, project_id, task, record):
+        return self._acceptance(project_id, task, dict(record, operation='approve', author=record.get('actor'),
+                                                       contribution=record.get('contribution_id')))
+
     def _review_view(self, task):
         """The task's review chain, projected like ``review_workflow.projection``.
 
@@ -3188,7 +3381,13 @@ class InProcessBackend:
                     if task.get('review_state') == 'approved' else [])
         basis = approved[0].get('approval_basis') if approved else None
         import review_workflow
+        tested = self._tested_acceptance(project_id, task) if project_id is not None else None
         view = {'state': task.get('review_state') or 'none', 'contribution': contribution,
+                # Additive (kittrial-2lqz): what evidence stands behind the approval and the tested=passed fact,
+                # judged again on every read. Absent where there is neither.
+                **({'acceptance': self._approve_acceptance(project_id, task, approved[0])}
+                   if approved and project_id is not None else {}),
+                **({'tested_acceptance': tested} if tested is not None else {}),
                 # Additive (kittrial-5bb.515): why the server let the standing approval through, only when it
                 # carries the field (an approval written before it has none).
                 **({'approval_basis': {'basis': basis, 'text': review_workflow.APPROVAL_BASES.get(basis, basis),
@@ -3285,6 +3484,9 @@ class InProcessBackend:
                           # every item, so the shown list is the whole list, with no note.
                           'open_items_shown': len(items), 'open_items_total': len(items)}
         review_block = self._review_view(task)
+        # kittrial-5bb.750 (D06): this backend has no merge slot and not the canonical review
+        # vocabulary, so it gives no merge-gate answer; readers treat null as not approved.
+        review_block['merge_gate'] = None
         std_extra = {}
         std_ro = self._standards_store(project_id, writable=False) if include_standards else None
         if std_ro is not None and std_ro.inspect_register_raw()[0] != 'none':
@@ -3667,12 +3869,12 @@ class InProcessBackend:
                           project=project_id, authority_state=self.service.state,
                           extra_live_sessions=extra_live_sessions, comment_caller=comment_caller)
 
-    def _memory_wait_inputs(self, project_id):
+    def _memory_wait_inputs(self, project_id, project_rows=None):
         from sessions import read_registry
         rows = [dict(task, issue_type=task.get('issue_type') or 'task',
                      labels=task.get('labels') or [], dependencies=task.get('dependencies') or [],
                      comments=list(task.get('comments') or []))
-                for task in self._project_rows(project_id)]
+                for task in (self._project_rows(project_id) if project_rows is None else project_rows)]
         registry = getattr(self, 'session_registry', None)
         pdir = None
         root = getattr(self, 'root', None)
@@ -4002,15 +4204,17 @@ class InProcessBackend:
             raise invalid(str(err)) from None
 
     def _score_coordinators(self, project_id):
-        """Who may void any assessment in ``project_id`` on this backend: the project's owners
+        """Who holds ``coordinate`` in ``project_id`` now, on this backend: the project's owners
         and coordinators by role, superusers, and the agents whose coordinator grant is in
-        effect now (Slice 1 r5, review item 1). The grant lives in ``coordinator_grants`` and
+        effect (Slice 1 r5, review items 1 and 2). The grant lives in ``coordinator_grants`` and
         is judged live on both service clocks, as :func:`http_authority.agent_grant_effective`
-        judges a by-agent approval, so a revoked grant, a lowered account or a lapsed
-        credential ends the standing at the next read. A person's standing is judged live the
-        same way, by :func:`http_authority.still_coordinates`: a disabled owner, coordinator or
-        superuser is in no fold (Slice 1 r5 review, item 2). The write path and every read draw
-        the same rule."""
+        judges a by-agent approval; a person's standing by :func:`http_authority.still_coordinates`,
+        so a disabled owner, coordinator or superuser holds nothing. This is the WRITE's may-void
+        set: a void by standing is written only while its author is in it, with the evidence of
+        that moment on the record (kittrial-5bb.669). The fold asks for it for one thing alone,
+        a void record of an older kit that carries no evidence, which is judged live as it was;
+        a record with its evidence keeps the validity it had when it was written, whatever became
+        of the grant, the role, the account or the key since."""
         import http_authority
         with self.service.store.lock:
             state = self.service.state
@@ -4036,22 +4240,40 @@ class InProcessBackend:
         body['task'] = task['id']
         if body.get('operation') == agent_scores.VOID_OPERATION:
             # A void by a caller who is not the assessor is written only when the LIVE caller
-            # holds ``coordinate`` now (Slice 1 r5 review, item 1): the one admitted is the
-            # account of the session or the agent of the credential, never the actor the
-            # request names. So a worker credential of an owner's, whose actor reads as the
-            # owner's, voids nobody's assessment; and an owner sending a labelled actor of
-            # their own is refused the same way (the fold never reads ``usr_.../label`` as the
-            # account). What the fold honours at read is judged there, live, per record.
-            holder = None
+            # holds ``coordinate`` now (Slice 1 r5 review, item 1), and it is written with the
+            # authority evidence of that moment (kittrial-5bb.669): the one admitted is the
+            # account of the session, by role, or the agent of the credential, by its grant
+            # through that credential, never the actor the request names. So a worker credential
+            # of an owner's, whose actor reads as the owner's, voids nobody's assessment; and an
+            # owner sending a labelled actor of their own is refused the same way (the fold never
+            # reads ``usr_.../label`` as the account). What the fold honours at read is the
+            # evidence, fixed here: no later grant, role or key moves it.
+            authority = None
+            coordinators = set()
             try:
                 self.service.check_authority(principal, project_id, CAP_COORDINATE)
-                holder = principal.user_id if principal.via == 'session' else principal.agent_id
-            except HttpError:
-                pass
+                if principal.via == 'session':
+                    authority = agent_scores.void_authority(
+                        'role', principal.user_id, project=project_id, at=self.service._now())
+                    coordinators = {authority['holder']}
+                elif principal.agent_id:
+                    authority = agent_scores.void_authority(
+                        'agent-grant', principal.agent_id, credential_id=principal.credential_id,
+                        project=project_id, at=self.service._now())
+                    coordinators = {authority['holder']}
+            except (HttpError, ValueError):
+                if principal.agent_id and principal.credential_id:
+                    try:
+                        authority = agent_scores.void_authority(
+                            'agent-self', principal.agent_id, credential_id=principal.credential_id,
+                            project=project_id, at=self.service._now())
+                    except ValueError:
+                        authority = None
             return self._run_score_comment_write(
                 principal, project_id, task, actor,
-                lambda rows, run: agent_scores.execute_void(rows, task['id'], actor, body, run,
-                                                            coordinators={holder} if holder else set()))
+                lambda rows, run: agent_scores.execute_void(
+                    rows, task['id'], actor, body, run,
+                    coordinators=coordinators, authority=authority))
         body.setdefault('operation', agent_scores.ASSESSMENT_OPERATION)
         return self._run_score_comment_write(
             principal, project_id, task, actor,
@@ -4080,20 +4302,20 @@ class InProcessBackend:
                 'The scores read ran out of its work budget before the project was read')
         parsed = agent_scores.parse_read_args(list(args))
         rows = self._score_rows(project_id)
-        raw_nudges = []
+        signature = None
         with self.service.store.lock:
-            try:
-                nudge_list = self.service._nudge_records(project_id)
-            except HttpError:
-                nudge_list = []
-            for n in nudge_list:
-                if isinstance(n, dict):
-                    raw_nudges.append({
-                        'id': n.get('id'), 'actor': n.get('lane') or n.get('actor'),
-                        'reason': n.get('reason'), 'created_at': n.get('created_at'),
-                        'project_id': n.get('project_id', project_id),
-                    })
-            coordinators = self._score_coordinators(project_id)
+            raw_nudges, coordinators = self._score_nudges_and_coordinators(project_id)
+            # The host's operators, as ``recovery.records`` reads them on this backend (the host's
+            # ORCHESTRA_OPERATORS): a recorded operator un-void of a void record reverses it for a
+            # read under them alone (kittrial-5bb.669), so they are an input of the fold and of the
+            # warm signature alike.
+            operators = recovery.configured_operators()
+            if scope == 'all':
+                # Kept for the brief (kittrial-5bb.650.4 Slice 2): taken here, under the lock and
+                # BEFORE the fold, so the signature describes the document the fold is about to
+                # read, never one newer than the one it did (``warm_scores_read``).
+                signature = agent_scores.memory_signature(
+                    rows, self.service.state, raw_nudges, coordinators, project_id, operators)
         if agent_scores.budget_spent(deadline):
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget materializing the project')
@@ -4101,7 +4323,7 @@ class InProcessBackend:
         report = agent_scores.compute_scores(
             rows, now=now, days=parsed['days'], scope=scope, actor=actor, own_actors=own_actors,
             authority_state=self.service.state, nudges=raw_nudges, project=project_id,
-            coordinators=coordinators, deadline=deadline)
+            coordinators=coordinators, deadline=deadline, operators=operators)
         page = agent_scores.filter_scores(
             report, lane=parsed['lane'], model=parsed['model'],
             limit=parsed['limit'], offset=parsed['offset'], full=full)
@@ -4110,7 +4332,79 @@ class InProcessBackend:
             # review, item 2): the read is not done by the deadline.
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget before the report was answered')
+        if signature is not None:
+            # Only a read that answered in time warms the brief (Slice 2).
+            self._warm_scores[(project_id, parsed['days'])] = (signature, report)
         return page
+
+    def _score_nudges_and_coordinators(self, project_id):
+        """The fold's nudges and coordinator set for ``project_id``, read under the store lock the
+        caller holds (the same two inputs for a fold and for judging a snapshot kept from one)."""
+        raw_nudges = []
+        try:
+            nudge_list = self.service._nudge_records(project_id)
+        except HttpError:
+            nudge_list = []
+        for n in nudge_list:
+            if isinstance(n, dict):
+                raw_nudges.append({
+                    'id': n.get('id'), 'actor': n.get('lane') or n.get('actor'),
+                    'reason': n.get('reason'), 'created_at': n.get('created_at'),
+                    'project_id': n.get('project_id', project_id),
+                })
+        return raw_nudges, self._score_coordinators(project_id)
+
+    def warm_scores_read(self, project_id, days=30):
+        """A snapshot a scores read left in memory while it is still exactly what that read would
+        answer now, or ``None``: never a fold (kittrial-5bb.650.4 Slice 2, on Slice 1 r8's rule).
+
+        This backend has no tracker generation to key a snapshot on and no cache file to pin, so
+        the whole project's report is kept with ``agent_scores.memory_signature``: a digest of the
+        project's rows as the fold reads them and the authority-context digest the file cache is
+        keyed by. The snapshot is served only while both still hold and it was computed inside the
+        time bucket, so anything that would move a score (a comment, an assessment, a lane state,
+        a nudge, a membership, a grant, a credential, time alone) is the cold answer; nothing is
+        ever served stale. The bucket is asked first, so a brief outside the warm minute costs
+        nothing; inside it the project is materialized once, which is this disposable backend's
+        own cost and never an export.
+        """
+        import agent_scores
+        from datetime import datetime, timezone
+        entry = self._warm_scores.get((project_id, days))
+        if entry is None:
+            return None
+        signature, report = entry
+        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        if not agent_scores.in_time_bucket(report.get('generated_at'), now):
+            return None
+        rows = self._score_rows(project_id)
+        with self.service.store.lock:
+            raw_nudges, coordinators = self._score_nudges_and_coordinators(project_id)
+            if signature != agent_scores.memory_signature(
+                    rows, self.service.state, raw_nudges, coordinators, project_id,
+                    recovery.configured_operators()):
+                return None
+        out = dict(report)
+        out['coverage'] = dict(report.get('coverage') or {}, cache_hit=True)
+        return out
+
+    def assignment_roster(self, principal, project_id, offset=0, limit=200):
+        """Eligible project identities from the in-process service state."""
+        from task_assignment import AssignmentError, eligible_roster
+        try:
+            with self.service.store.lock:
+                actors = eligible_roster(self.service.state, project_id, {'records': {}},
+                                         now=self.service._expiry_now())
+        except AssignmentError as error:
+            raise HttpError(error.status, 'unavailable' if error.status >= 500 else 'invalid', str(error)) from None
+        return {
+            'schema_version': 1,
+            'items': actors[offset:offset + limit],
+            'total': len(actors),
+            'more': offset + limit < len(actors),
+            'offset': offset,
+            'note': 'Existing project identities only. Assignment grants no access; target eligibility is checked again at the effect.',
+        }
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
@@ -4341,7 +4635,7 @@ class InProcessBackend:
                                            **verdict_move_fields(approval))
         return review, state, active
 
-    def _task_move_facts(self, project_id, now, unreadable, owed=False):
+    def _task_move_facts(self, project_id, now, unreadable, owed=False, skipped=None):
         """The per-task facts the deadline, wake and owed reads share (kittrial-5bb.664, Q12).
 
         ``owed`` (kittrial-5bb.664 r4) reads the checkpoint chain and the review's ``last_response``
@@ -4380,6 +4674,10 @@ class InProcessBackend:
                 waits, episodes, damaged = task_waits_recovering(row, project_id, now, authority, review=review,
                                                                  checkpoint_data=checkpoint_data)
             except ValueError:
+                # kittrial-5bb.748 (F7): a caller that passes ``skipped`` still sees the row, so its decision
+                # due-date item stays on the list as on the canonical read; it yields no move, wake or wait.
+                if skipped is not None:
+                    skipped.append(row)
                 unreadable.append({'task': str(row['id']), 'reason': unreadable_wait_reason(row, str(row['id']))})
                 continue
             plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
@@ -4439,11 +4737,13 @@ class InProcessBackend:
     def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
         from work import deadline_attention, deadline_order
         from wake_delivery import task_move
+        import decision_due
         with self.service.store.lock:
             found = []
             candidates = []
             unreadable = []
-            for facts in self._task_move_facts(project_id, now, unreadable):
+            skipped = []
+            for facts in self._task_move_facts(project_id, now, unreadable, skipped=skipped):
                 row = facts['row']
                 review = facts['review']
                 role = facts['role']
@@ -4453,10 +4753,21 @@ class InProcessBackend:
                     if move:
                         candidates.append(move)
                 if not waking:
+                    # kittrial-5bb.748: a decision's own due-date item, beside any move or wait item. It is
+                    # appended FIRST, as on the canonical read (work.queue), so a tie on deadline_order keeps one
+                    # order on both backends and the same item falls past the 1,000 bound (r2 BR-1).
+                    decision_item = decision_due.attention(row, now)
+                    if decision_item:
+                        found.append(decision_item)
                     item = deadline_attention(row, review, role, named, facts['waits'], facts['authority'], now,
                                               facts['checkpoint_data'])
                     if item:
                         found.append(item)
+            if not waking:
+                for row in skipped:
+                    decision_item = decision_due.attention(row, now)
+                    if decision_item:
+                        found.append(decision_item)
             reported = {'unreadable_tasks': unreadable} if unreadable else {}
             wake = {'items': candidates[:1000], 'complete': len(candidates) <= 1000 and not unreadable, **reported}
             if waking:
@@ -4467,6 +4778,20 @@ class InProcessBackend:
 
     def wake_snapshot(self, project_id, now):
         return self.deadline_snapshot(project_id, now, waking=True)
+
+    def owed_for_wake(self, project_id, now, actor, binding=None):
+        """The owed projection, for a recipient already checked by the carrier gate."""
+        from work import merge_owed_project, owed_wait_pages, owed_wait_page_problems
+        marker = OWED_WAIT_FACTS.set(True)
+        try:
+            waits = owed_wait_pages(lambda args: self.waiting_read(project_id, None, args, actor, 'all'))
+        finally:
+            OWED_WAIT_FACTS.reset(marker)
+        if owed_wait_page_problems(waits):
+            return {'items': [], 'complete': False}
+        named = self.owed_snapshot(project_id, now, None, actor)
+        items, unreadable, truncated = merge_owed_project(project_id, now, waits, named, actor=actor)
+        return {'items': items, 'complete': not unreadable and not truncated}
 
 
 #: Review-state filter vocabulary, including open tasks awaiting integration.
@@ -4562,6 +4887,19 @@ def refuse_ambiguous_query(raw_query, names):
             raise HttpError(400, 'invalid_request', 'Use %s only once' % name)
         if values[0] == '':
             raise HttpError(400, 'invalid_request', '%s must not be blank' % name)
+
+
+def check_review_evidence(payload):
+    """The run-evidence fields (kittrial-2lqz) of a review the web service carries: their shape, and no override.
+
+    Presence decides, not truth: a null is absent for the fields the released clients send as null
+    (kittrial-5bb.110), and no released client sends these.
+    """
+    try:
+        run_evidence.refuse_override_here(payload)
+        run_evidence.check_review_fields(payload)
+    except run_evidence.RunEvidenceRefusal as error:
+        raise invalid(str(error)) from None
 
 
 def refuse_unknown_fields(payload, allowed, where, takes=None):
@@ -4833,6 +5171,8 @@ class EndpointBackend:
         'tasks.create-child',
         'tasks.assign', 'tasks.release', 'merge-slot.acquire',
         'merge-slot.release', 'merge-slot.force-release', 'merge-slot.create',
+        # The project's merge-gate setting (kittrial-5bb.750): a session project admin's write.
+        'merge-slot.gate-set',
         # The release routes (kittrial-5bb.378): one canonical release-query or one
         # release-deploy group per request. The endpoint holds the host tracker.
         'release.query', 'release.deploy',
@@ -4992,6 +5332,37 @@ class EndpointBackend:
         sentence = (state.get('hold_refusals') or {}).get(dimension)
         if sentence:
             raise conflict(sentence)
+
+    def merge_acquire_replay_guard(self, principal, project_id, task_id, head=None):
+        """The merge gate, judged again before a stored acquire answer is replayed (kittrial-5bb.750).
+
+        One read-only ``gate-check`` through the endpoint: the decision a fresh web acquire
+        gets (the installation rules, the exact task, the setting, the hold, closure and the
+        approval of ``head``, sent as the original spelled it), under the project lock, with
+        no slot or context read. A refusal is the endpoint's ``merge_slot_status: 409``,
+        which ``_run`` raises as ``conflict`` with the sentence; nothing is returned.
+        """
+        body = {'operation': 'gate-check', 'task': task_id}
+        if head is not None:
+            body['head'] = head
+        decision = self._run('web-merge-slot', project_id, self._actor(principal), [json.dumps(body)],
+                             authority=authority_request(principal, project_id, CAP_COORDINATE,
+                                                         now=self.service._expiry_now()),
+                             require_authority=True)
+        # r2 (C-R750S2-01): the decoded reply is the decision. Only a well-formed ALLOW for
+        # exactly this request's head (None for a headless one) releases the stored answer;
+        # anything else, a non-object, a missing or non-true ``allowed``, another head, fails
+        # closed. The endpoint answers {'allowed': True, 'head', 'approved_head'} (endpoint.py).
+        if not merge_acquire_decision_allows(decision, head):
+            failure = HttpError(503, 'unavailable', MERGE_REPLAY_UNDECIDED % task_id)
+            failure.nothing_done = True
+            raise failure
+
+    @staticmethod
+    def merge_acquire_binding(payload):
+        """The request a stored merge-slot acquire result answers: exact strings, head as submitted."""
+        return {'v': 1, 'task_id': payload.get('task_id'), 'target': payload.get('target'),
+                'has_head': 'head' in payload, 'head': payload.get('head')}
 
     # -- transport -------------------------------------------------------------
     # A project's tasks live in a canonical Beads project that only an operator creates on
@@ -5230,7 +5601,8 @@ class EndpointBackend:
             status = reply['lifecycle_status']
             error = HttpError(status, {403: 'forbidden', 404: 'not_found', 409: 'conflict',
                                       422: 'invalid'}.get(status, 'unavailable'),
-                              (reply.get('stderr') or 'Lifecycle state cannot be read').strip())
+                              (reply.get('stderr') or 'Lifecycle state cannot be read').strip(),
+                              {'refused': reply['refused']} if reply.get('refused') == 'run-evidence' else None)
             error.nothing_done = True
             raise error
         if action == 'review' and isinstance(reply, dict) and reply.get('returncode') == 2 and \
@@ -5322,6 +5694,9 @@ class EndpointBackend:
     #: is bounded well below 800 chars, and only typed `refused == 'ci-gate'` or exact fixed kit
     #: refusal sentences receive this limit so unrelated review diagnostics keep DETAIL_LIMIT.
     CI_GATE_REFUSAL_LIMIT = 800
+    #: A run-evidence refusal lists every named test that did not pass, with its reason (kittrial-2lqz): fifty
+    #: ids of 200 characters with 160 characters of reason each.
+    RUN_EVIDENCE_REFUSAL_LIMIT = 24000
     _CI_GATE_REFUSAL_RE = re.compile(
         r'^ValueError: (?:'
         r'approve refused: project CI gate configuration '
@@ -5354,6 +5729,8 @@ class EndpointBackend:
             return cls.BASE_REFUSAL_LIMIT            # the longest form of the sentence is well below it
         if action == 'review' and (refused == 'ci-gate' or cls.ci_gate_refusal(said)):
             return cls.CI_GATE_REFUSAL_LIMIT
+        if refused == 'run-evidence':
+            return cls.RUN_EVIDENCE_REFUSAL_LIMIT
         if refused == 'coordinator-rule':
             return cls.RULE_REFUSAL_LIMIT
         return cls.DETAIL_LIMITS.get(action, cls.DETAIL_LIMIT)
@@ -5690,16 +6067,33 @@ class EndpointBackend:
                                   % (route, self.UNRESOLVED[route]))
         result_key = self._result_key(principal, project_id, route, key, target) if key else None
         cached = None
+        stored = None
         with self.service.store.lock:
             if authorize is not None:
                 authorize()
-            if result_key is not None and self.service.has_result(result_key):
+            if result_key is not None and route == 'merge-slot.acquire':
+                # kittrial-5bb.750 (r6 item 3): ONE read of the row, so the result, its time and
+                # its binding come from one row, and a miss is told apart from an unbound row.
+                stored = self.service.result_record(result_key)
+                if stored is not _RESULT_MISSING:
+                    kept = stored.get('written_at')
+                    cached = (stored.get('result'), kept if isinstance(kept, str) else None)
+            elif result_key is not None and self.service.has_result(result_key):
                 cached = (self.service.result_get(result_key), self.service.result_written_at(result_key))
         if cached is not None:
             if route == 'lifecycle.fact' and payload.get('dimension') in ('reviewed','integrated'):
                 self.lifecycle_replay_guard(principal, project_id, payload['task_id'], payload['dimension'])
             elif route == 'merge-slot.acquire':
-                self.lifecycle_replay_guard(principal, project_id, payload['task_id'], 'merge-acquire')
+                # The stored answer belongs to its own request: compared exactly, BEFORE the gate
+                # (R3-02). A row from before the binding is never replayed unbound. Then the
+                # merge gate is judged again for the binding's task and head (D01).
+                if 'binding' not in stored:
+                    raise conflict('This merge-slot acquire result was stored before its request was recorded; '
+                                   'reconcile the slot and retry with a fresh Idempotency-Key.')
+                binding = stored['binding']
+                if binding != self.merge_acquire_binding(payload):
+                    raise conflict('Idempotency key reused with a different request payload')
+                self.merge_acquire_replay_guard(principal, project_id, binding['task_id'], binding['head'])
             elif route in ('interfaces.verify','interfaces.report'):
                 body=dict(payload['body']);body['operation_id']=body.get('operation_id') or result_key
                 self.interface_verification_replay_guard(principal,project_id,body,trusted=route=='interfaces.verify')
@@ -5754,7 +6148,9 @@ class EndpointBackend:
         if result_key is not None:
             with self.service.store.lock:
                 # With the endpoint's time of the write (``_checked`` left it for this thread).
-                self.service.result_put(result_key, result, written_at=getattr(WRITTEN, 'at', None))
+                self.service.result_put(result_key, result, written_at=getattr(WRITTEN, 'at', None),
+                                        **({'binding': self.merge_acquire_binding(payload)}
+                                           if route == 'merge-slot.acquire' else {}))
                 self.service.store.save()
         if self.faults.get(route, 0) > 0:
             self.faults[route] -= 1
@@ -5795,11 +6191,12 @@ class EndpointBackend:
     #: of additive field (kittrial-5bb.94 items 3 and 5).
     REVIEW_OPTIONAL_FIELDS = {
         # carried_for / reviewer_lane: kittrial-5bb.668 (carried contributions; the canonical backend judges them).
-        'contribute': ('follows', 'declared_tool', 'declared_model', 'carried_for'),
+        # accepted_tests / run_evidence: kittrial-2lqz. acceptance_stamp is NOT here: only the canonical writer sets it.
+        'contribute': ('follows', 'declared_tool', 'declared_model', 'carried_for', 'accepted_tests'),
         'request-changes': ('summary', 'ci', 'checks', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at', 'reviewer_lane',
                             'claims_held', 'claims_refuted', 'refuted_items',
                             'subject_model', 'assessor_model'),
-        'approve': ('ci', 'checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at', 'reviewer_lane',
+        'approve': ('ci', 'run_evidence', 'checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at', 'reviewer_lane',
                     'claims_held', 'claims_refuted', 'refuted_items',
                     'subject_model', 'assessor_model'),
         'recommend': ('checks', 'declared_tool', 'declared_model',
@@ -5905,6 +6302,10 @@ class EndpointBackend:
             operation = route.split('.', 1)[1]
             fields = {'operation': operation}
             if operation == 'acquire':fields.update(task=payload['task_id'], target=payload['target'])
+            # kittrial-5bb.750: the head exactly as submitted, so the endpoint's operation hash
+            # tells a case-only change apart, as the HTTP body hash does.
+            if operation == 'acquire' and 'head' in payload:fields['head'] = payload['head']
+            if operation == 'gate-set':fields['premerge_requires_head'] = payload['premerge_requires_head']
             if operation == 'force-release':
                 fields.update(expected_holder=payload['expected_holder'], reason=payload['reason'])
                 if 'expected_task' in payload:fields['expected_task'] = payload['expected_task']
@@ -6020,6 +6421,9 @@ class EndpointBackend:
             if operation not in self.REVIEW_FIELDS:
                 raise invalid('Unsupported review operation; expected one of: %s'
                               % ', '.join(sorted(self.REVIEW_FIELDS)))
+            # Fields this builder does not know are dropped below; these must not be (kittrial-2lqz). The HTTP route
+            # has checked them already, a caller in this process has not.
+            check_review_evidence(payload)
             common = tuple(field for field in self.REVIEW_COMMON
                            if not (field == 'previous' and operation in self.REVIEW_NO_PREVIOUS))
             if operation == 'recommend' and payload.get('items') is None:
@@ -6178,7 +6582,8 @@ class EndpointBackend:
         return payload
 
     def program(self, project_id, offset=0, limit=50, idle_minutes=15, requirements_offset=0, readable=(),
-                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None):
+                decisions_offset=0, suggestions_offset=0, interfaces_offset=0, lanes_as=None, view='full',
+                releases_days=None):
         """kittrial-5bb.453: one page of the program view through the endpoint's read-only `program` action, with the
         caller's readable projects as the service's own --readable arguments (the .449 rule). ``lanes_as`` is
         {area: [scope, elevated, actor]}, the Lanes scope of the caller for each area (kittrial-5bb.507); an area it
@@ -6190,6 +6595,11 @@ class EndpointBackend:
             if readable else ['--readable']
         for area, (scope, elevated, lane_actor) in sorted((lanes_as or {}).items()):
             args += ['--lanes-as', '%s|%s|%d|%s' % (area, scope, 1 if elevated else 0, lane_actor)]
+        if view != 'full':
+            # kittrial-5bb.650.5: the full view's arguments stay exactly what they were.
+            args += ['--view', caller_arg(view, 'view')]
+        if releases_days is not None:
+            args += ['--releases-days', str(int(releases_days))]
         reply = self._endpoint('program', project_id, self.actor_namespace + '/read', args)
         payload = self._checked(reply, 'program', reading=True)
         if not isinstance(payload, dict):
@@ -6405,6 +6815,38 @@ class EndpointBackend:
             raise uncertain('The canonical scores read returned an unexpected shape')
         return payload
 
+    def warm_scores_read(self, project_id, days=30):
+        """A warm ``.read-cache/scores-v1.json`` snapshot of the project, or ``None``: never a fold
+        and never an export (kittrial-5bb.650.4 Slice 2).
+
+        The brief route attaches its caller's score from a snapshot that is still exactly what
+        the caller's own scores read would answer from the cache, so the snapshot is judged as
+        that read judges a file (``agent_scores.read_warm_project_scores``): the tracker's
+        generation, the authority context and the time bucket. The context is built here from the
+        same sources the endpoint's scores read hands its fold: this service's own authority
+        document (the one the endpoint reads back from the file it saves), the host's operators
+        (``admin.operators`` of the root, as the endpoint reads them) and the clock the read
+        descriptor carries (this service's monotone clock; a credential's raw lifetime the fold
+        judged on the endpoint's host clock, so no raw clock is named). A difference anywhere is
+        the cold answer, and a configuration that cannot be read is no operator list: the brief
+        never fails on a score.
+        """
+        import admin
+        import agent_scores
+        import work
+        try:
+            project_dir = self.files_project(project_id)
+        except HttpError:
+            return None
+        try:
+            operators = admin.operators(Path(self.root))
+        except Exception:
+            operators = ()
+        with self.service.store.lock:
+            context = work.scores_fold_context(self.service.state, project_id, operators,
+                                                (self.service._expiry_now(), None))
+        return agent_scores.read_warm_project_scores(Path(self.root), project_dir, days=days, **context)
+
     def wake_project_dir(self, project_id):
         """The project directory the empty-wake host log lives under (kittrial-5bb.397).
 
@@ -6513,7 +6955,10 @@ class EndpointBackend:
             text = detail.split('\n')[-1] if detail else 'The room decision was refused.'
             if text.startswith('ValueError: '):
                 text = text[len('ValueError: '):]
-            if 'changed' in text:
+            # An interview decision item (kittrial-5bb.673 step 3b) is also refused 409 while its
+            # binding is unconfirmed (G12) or its items are still being written.
+            if ('changed' in text or interview_store.BINDING_UNCONFIRMED in text
+                    or interview_store.PREPARING_MESSAGE in text):
                 raise conflict(text)
             raise forbidden(text) if 'Only the project owner' in text or 'signed-in' in text \
                 else invalid(text)
@@ -6985,8 +7430,10 @@ class EndpointBackend:
         current revision number and ``blocked`` (the latest checkpoint lists
         unresolved items).
         """
+        # The service's own reads name no score (kittrial-5bb.650.4 Slice 2): the task brief route
+        # attaches its caller's itself, from the snapshot rule (``warm_scores_read``).
         data = self._run('brief', project_id, self.actor_namespace + '/read',
-                         [str(task_id), '--json', '--items-limit', '1'])
+                         [str(task_id), '--json', '--no-scores', '--items-limit', '1'])
         if not isinstance(data, dict):
             raise uncertain('Canonical brief returned an unexpected shape')
         review = data.get('review') or {}
@@ -7040,7 +7487,10 @@ class EndpointBackend:
         lifecycle facts and dependencies. Nothing is inferred beyond what they say.
         """
         task = self.get_task(project_id, task_id)
-        brief_args = [str(task_id), '--json', '--items-limit', str(self.BRIEF_ITEMS)]
+        # Read with ``--no-scores`` (kittrial-5bb.650.4 Slice 2): the brief route attaches its
+        # caller's score itself, under its own lanes rule, from the snapshot the backend vouches
+        # for; the endpoint then reads no snapshot for a read the route would answer again.
+        brief_args = [str(task_id), '--json', '--no-scores', '--items-limit', str(self.BRIEF_ITEMS)]
         if not include_standards:
             brief_args.append('--no-standards')
         data = self._run('brief', project_id, self.actor_namespace + '/read', brief_args)
@@ -7184,6 +7634,9 @@ class EndpointBackend:
                            'pending_review_requests': pending_review_requests,
                            'declined_review_requests': declined_review_requests,
                            'withdrawal': withdrawal,
+                           # Additive (kittrial-5bb.750, D06): the merge gate's answer, copied as the
+                           # canonical brief gave it; absent from an older endpoint's brief.
+                           **({'merge_gate': review['merge_gate']} if 'merge_gate' in review else {}),
                            # Additive (kittrial-5bb.515): why the server let the approval through, from the
                            # record's own field and present only when it has one. An older endpoint, or an
                            # approval written before the field, has none, and its summary is only a summary.
@@ -7278,7 +7731,8 @@ class EndpointBackend:
             return items
         try:
             whole = self._run('brief', project_id, self.actor_namespace + '/read',
-                              [str(task_id), '--json', '--items-limit', str(self.OPEN_ITEMS_MAX), '--items-offset', '0'])
+                              [str(task_id), '--json', '--no-scores', '--items-limit', str(self.OPEN_ITEMS_MAX),
+                               '--items-offset', '0'])
         except HttpError as refusal:
             if refusal.status != 422:
                 raise
@@ -7297,7 +7751,7 @@ class EndpointBackend:
             if offset is None:
                 return items
             page = self._run('brief', project_id, self.actor_namespace + '/read',
-                             [str(task_id), '--json', '--items-limit', str(self.BRIEF_ITEMS),
+                             [str(task_id), '--json', '--no-scores', '--items-limit', str(self.BRIEF_ITEMS),
                               '--items-offset', str(offset)])
             if not isinstance(page, dict) or (page.get('checkpoint') or {}).get('comment_id') != checkpoint_id:
                 return None
@@ -8199,6 +8653,19 @@ class EndpointBackend:
             raise uncertain('Canonical wake candidates are unavailable')
         return block
 
+    def owed_for_wake(self, project_id, now, actor, binding=None):
+        # This private service-to-endpoint read is only reached after enrollment and
+        # authority checks. The endpoint reports incomplete when its page is capped.
+        if not isinstance(binding, dict):
+            raise uncertain('Wake enrollment is unavailable')
+        result = self._run('work', project_id, self.actor_namespace + '/read',
+                           ['--limit', '100', '--json'],
+                           extra={'wake_owed_recipient': actor, 'carrier': binding.get('carrier'),
+                                  'owner': binding.get('owner'), 'attention_now': now.isoformat()})
+        if not isinstance(result, dict) or not isinstance(result.get('items'), list):
+            raise uncertain('Canonical owed snapshot is unavailable')
+        return result
+
 
 #: What a row that cannot be read is called, in the words of the endpoint's readers
 #: (kittrial-5bb.141): the row is named, marked, and nothing of it is trusted.
@@ -8594,6 +9061,35 @@ VERIFY_ROUTES = set()
 #: dispatcher refuses it everywhere else before the route runs, so a route written later is closed to it by
 #: default; ``tests/test_fenced_credentials_607.py`` sweeps every route to prove it.
 FENCED_ROUTES = set()
+#: kittrial-5bb.674 (Q2): the routes of each fenced scope. A fenced credential passes only the routes of ALL its fenced
+#: scopes at once, so the two sets must never overlap and a record carrying both scopes passes nothing. ``rooms`` is
+#: FENCED_ROUTES itself (.607); ``interview`` holds the three interview-agent routes (part 2).
+from http_authority import INTERVIEW_SCOPE, ROOMS_SCOPE  # noqa: E402
+FENCED_ROUTES_BY_SCOPE = {ROOMS_SCOPE: FENCED_ROUTES, INTERVIEW_SCOPE: set()}
+
+
+def fenced_route_allowed(principal, name):
+    """Whether a credential principal may reach route ``name`` past the fences (kittrial-5bb.607, .674).
+
+    - A flagged interviewer agent's credential passes only as an ``interview`` credential: its ordinary credential, if
+      one exists at all (a restore, a hand edit), passes NO protected route (I6).
+    - An ``interview`` credential of an agent that is not flagged (it lost the flag) passes nothing.
+    - A fenced credential passes only the routes of ALL its fenced scopes at once; the sets never overlap, so a
+      record carrying two fenced scopes passes nothing.
+    """
+    fenced = FENCED_SCOPES.intersection(principal.scopes or ())
+    interviewer = getattr(principal, 'interviewer', False) is True
+    if interviewer and fenced != {INTERVIEW_SCOPE}:
+        return False
+    if INTERVIEW_SCOPE in fenced and not interviewer:
+        return False
+    if not fenced:
+        return True
+    allowed = None
+    for scope in fenced:
+        routes = FENCED_ROUTES_BY_SCOPE.get(scope, set())
+        allowed = set(routes) if allowed is None else allowed & routes
+    return name in allowed
 #: kittrial-5bb.418: the routes whose JSON body is read by the route itself, after its own
 #: authority checks, so the larger DESIGN_BODY_BYTES is never read for a caller who may not use it:
 #: the reference propose and revise (a design.<scope> revision carries its document).
@@ -8611,7 +9107,7 @@ def route(method, pattern, *, anonymous=False, csrf=True, stream=False, carrier=
         if verify:
             VERIFY_ROUTES.add(handler.__name__)
         if fenced:
-            FENCED_ROUTES.add(handler.__name__)
+            FENCED_ROUTES_BY_SCOPE[ROOMS_SCOPE if fenced is True else fenced].add(handler.__name__)
         if stream:
             STREAMED.add(handler.__name__)
         return handler
@@ -8982,7 +9478,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     and VERIFY_SCOPE in self._principal.scopes and name not in VERIFY_ROUTES:
                 raise forbidden('Credential scope does not permit this operation')
             if self._principal is not None and self._principal.via == 'credential' \
-                    and FENCED_SCOPES.intersection(self._principal.scopes or ()) and name not in FENCED_ROUTES:
+                    and not fenced_route_allowed(self._principal, name):
                 raise forbidden('Credential scope does not permit this operation')
             status, response = getattr(self, name)(ctx)
             if status is not None:              # None: the route sent its own answer (a file download)
@@ -10132,7 +10628,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     MEMBER_FIELDS = ('role',)
     CREDENTIAL_ISSUE_FIELDS = ('label', 'scopes', 'actor', 'allow_actor', 'allow_actor_reason')
     AGENT_CREATE_FIELDS = ('name', 'tool', 'model', 'working_directory', 'machine', 'notes',
-                           'projects', 'scopes', 'owner', 'claim_limit', 'role')
+                           'projects', 'scopes', 'owner', 'claim_limit', 'role', 'interviews')
     AGENT_UPDATE_FIELDS = ('name', 'tool', 'model', 'working_directory', 'machine', 'notes',
                            'projects', 'enabled', 'claim_limit', 'role')
     #: The agent's OWN route (``PATCH /v1/agents/me``, kittrial-5bb.302, .329, .650.4) takes the
@@ -11284,8 +11780,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         return outcomes.get((pending['identity'], authors), ((), True))
 
     def _room_item_record(self, ctx, pid, item, evidence, parent=None, base=None,
-                          record_kind=None, earlier=(), intent=None, log_attempt=None):
+                          record_kind=None, earlier=(), intent=None, log_attempt=None, interview=None):
         """The record an accepted requirement/decision item becomes (round 5, b1).
+
+        ``interview`` names the interview of an interview item (kittrial-5bb.673 step 3b): its
+        requirement or proposal text opens with the fixed ``Source: guest interview (...)`` line
+        (design 1.8), and its decision is the endpoint's ``room-decision`` with ``source:
+        interview``, which reads the item from the interview's folder.
 
         ``record_kind`` and ``parent`` come from the intent, never from the caller's role
         now. ``earlier`` lists everyone who tried this intent before the caller: each of
@@ -11299,6 +11800,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         if base is None:
             base = rooms.item_decision_operation(ctx.params['rid'], item['sequence'], 'accept')
+        source = '' if interview is None else rooms.guest_interview_source_line(evidence) + '\n\n'
         if record_kind is None:
             if item['item_kind'] == 'decision':
                 record_kind = 'decision'
@@ -11328,7 +11830,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             body = {'schema_version': 1, 'operation': 'submit',
                     'submitter': 'account:' + ctx.principal.user_id,
                     'target': {'kind': 'requirement-new'},
-                    'text': item['text'], 'rationale': item['title'],
+                    'text': (source + item['text']), 'rationale': item['title'],
                     'evidence': [evidence], 'operation_id': base + '-proposal'}
             result = self.backend.invoke(
                 'proposals.submit', ctx.principal, pid,
@@ -11363,7 +11865,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                             'decision_id': acceptance['decision'].get('decision_id'),
                             'evidence': evidence}
             else:
-                description = item['text'] + '\n\n' + evidence
+                description = source + item['text'] + '\n\n' + evidence
                 fields = {'kind': 'requirement', 'title': item['title'], 'description': description}
                 if parent is not None:
                     fields['parent'] = parent
@@ -11383,12 +11885,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not hasattr(self.backend, 'room_decision'):
             raise not_implemented('Room decisions need the canonical tracker backend')
         operation = self._room_decision_operation(base, ctx.principal.user_id)
-        result = self.backend.room_decision(
-            ctx.principal, pid,
-            {'operation': 'issue', 'room': ctx.params['rid'], 'sequence': item['sequence'],
-             'title': item['title'], 'text': item['text'], 'evidence': evidence,
-             'operation_id': operation},
-            operation)
+        fields = ({'operation': 'issue', 'source': 'interview', 'interview_id': interview}
+                  if interview is not None else {'operation': 'issue', 'room': ctx.params['rid']})
+        fields.update(sequence=item['sequence'], title=item['title'], text=item['text'],
+                      evidence=evidence, operation_id=operation)
+        result = self.backend.room_decision(ctx.principal, pid, fields, operation)
         decision_id = (result or {}).get('decision_id') if isinstance(result, dict) else None
         if not isinstance(decision_id, str) or not decision_id:
             raise uncertain('The canonical decision write named no decision; reconcile it')
@@ -12310,12 +12811,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                                          ctx.params['ivid'], since, limit,
                                          enabled=self._interview_links_enabled())
 
-    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
-    def interviews_post(self, ctx):
-        """A member asks the interview's next question using the member's own authority."""
-        self._interviews_key(ctx)
+    #: The fields each kind of member post takes (kittrial-5bb.673 step 3a): a question and an ack are a
+    #: text; a note maps the brief's points; a summary is a text with its draft items.
+    INTERVIEW_POST_FIELDS = {'question': {'kind', 'text'}, 'ack': {'kind', 'text'},
+                             'note': {'kind', 'points'}, 'summary': {'kind', 'text', 'drafts'}}
+
+    def _interview_writer(self, ctx, kind):
+        """The authority of every member write to an interview's folder (a post, the brief): a person,
+        the switch, ``interviews.invite`` in an open project, a reader of the interview, and no finished
+        link. An interviewer post (any kind but S1's question) also re-checks, in the same
+        ``store.lock`` section as its append, that the interview is open and has a live link (C3).
+        Returns ``authorize(folder)``, called with ``store.lock`` held; it answers ``(role, link)``:
+        the caller's role, and for an interviewer post the live link decided at that one check
+        (None for a question or the brief). An ack or a summary is written in that link's session."""
         pid, iid = ctx.params['pid'], ctx.params['ivid']
-        payload = ctx.payload or {}
 
         def authorize(folder):
             interview_links._person(self.service, ctx.principal)
@@ -12328,24 +12837,50 @@ class ApiHandler(BaseHTTPRequestHandler):
             if any(interview_links.status(self.service, rec) == 'finished'
                    for rec in interview_links._of_interview(interview_links.links(self.service), pid, iid)):
                 raise conflict(interview_links.FINISHED_LINK)
-            return role
+            link = None
+            if kind not in ('question', 'brief'):
+                link = interview_links.check_post_target(self.service, pid, interview)
+            return role, link
+        return authorize
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
+    def interviews_post(self, ctx):
+        """A member posts the interview's next line by hand, under the member's own authority: a
+        question, or the interviewer's ack, note or summary (design 2.2-2.5; Q2 of kittrial-5bb.673)."""
+        self._interviews_key(ctx)
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+        payload = ctx.payload or {}
 
         def post():
             interview_links._person(self.service, ctx.principal)
             interview_links.require_enabled(self._interview_links_enabled())
-            refuse_unknown_fields(payload, {'kind', 'text'}, 'An interview question')
-            if payload.get('kind') != 'question':
-                raise invalid('A hand-run interview post must be a question.')
+            kind = payload.get('kind')
+            if kind not in self.INTERVIEW_POST_FIELDS:
+                raise invalid('A hand-run interview post is a question, an ack, a note or a summary.')
+            refuse_unknown_fields(payload, self.INTERVIEW_POST_FIELDS[kind], 'An interview %s' % kind)
+            authorize = self._interview_writer(ctx, kind)
             folder = self._interviews_project(ctx)
             with self.service.store.lock:
                 authorize(folder)
             with interview_links.interview_lock(folder, iid):
                 with self.service.store.lock:
-                    role = authorize(folder)
+                    role, link = authorize(folder)
+                    if kind in ('ack', 'summary') and link is None:
+                        raise conflict(interview_links.NO_LIVE_LINK)
                     actor = self._rooms_actor(ctx, role)
+                    key = ctx.idempotency_key
                     try:
-                        line = interview_store.post_question(folder, iid, payload.get('text'),
-                                                             ctx.idempotency_key, actor)
+                        if kind == 'question':
+                            line = interview_store.post_question(folder, iid, payload.get('text'), key, actor)
+                        elif kind == 'ack':
+                            line = interview_store.post_ack(
+                                folder, iid, payload.get('text'), key, actor, session_link=link)
+                        elif kind == 'note':
+                            line = interview_store.post_note(folder, iid, payload.get('points'), key, actor)
+                        else:
+                            line = interview_store.post_summary(
+                                folder, iid, payload.get('text'), payload.get('drafts', []), key, actor,
+                                session_link=link)
                     except interview_store.Refusal as error:
                         raise interview_links._refused(error) from None
             result = {'line': line}
@@ -12360,6 +12895,387 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'interviews.post', pid, post, capability=CAP_INTERVIEWS_INVITE,
                             serialize=False, status=201, replay_status=200, replay_check=replay,
                             reason='interview=' + iid[:40])
+
+    #: Shown beside the brief editor (design 2.2).
+    BRIEF_EDITOR_WARNING = interview_links.BRIEF_EDITOR_WARNING
+
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/brief')
+    def interviews_brief(self, ctx):
+        """Set the interview's brief and its checklist of points (design 2.2), as a post is made:
+        ``interviews.invite``, a reader, an open interview with no finished link."""
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+        payload = ctx.payload or {}
+
+        def write():
+            interview_links._person(self.service, ctx.principal)
+            interview_links.require_enabled(self._interview_links_enabled())
+            refuse_unknown_fields(payload, {'brief', 'points'}, 'An interview brief')
+            if 'brief' not in payload or 'points' not in payload:
+                raise invalid('Send the brief and its points.')
+            authorize = self._interview_writer(ctx, 'brief')
+            folder = self._interviews_project(ctx)
+            with self.service.store.lock:
+                authorize(folder)
+            with interview_links.interview_lock(folder, iid):
+                with self.service.store.lock:
+                    authorize(folder)
+                    try:
+                        record = interview_store.set_brief(folder, iid, payload['brief'], payload['points'])
+                    except interview_store.Refusal as error:
+                        raise interview_links._refused(error) from None
+            result = {'brief': record['brief'], 'points': record['points'], 'warning': self.BRIEF_EDITOR_WARNING}
+            return result, result
+
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
+
+        return self._mutate(ctx, 'interviews.brief', pid, write, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, replay_check=replay, reason='interview=' + iid[:40])
+
+    # -- interview items and decisions (kittrial-5bb.673 step 3b; plan section 7, C4) ------------------
+    # An item is a room item's twin: the same decisions, intents and records (the room routes above),
+    # with the interview's authority and locks. Items exist only once a guest's confirm finished the
+    # link and wrote the completion marker (step 3c), and S1 refuses a revoke, a "Not them" or a
+    # re-issue of a finished link, so no revoke can land between an intent and its tracker write
+    # (C4); every decision still re-checks the closed interview and its marker under store.lock in
+    # the section of its append (interview_store._decisions_open).
+
+    def _interview_items_reader(self, ctx):
+        """``(folder, interview, lines)`` for an items read or an export, through the read's one gate."""
+        interview_links._person(self.service, ctx.principal)
+        self._project(ctx, CAP_READ)
+        folder = self._interviews_project(ctx)
+        _records, matching, interview, lines = interview_links.reader_lines(
+            self.service, ctx.principal, ctx.params['pid'], folder, ctx.params['ivid'])
+        return folder, interview, lines, matching
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items')
+    def interviews_items(self, ctx):
+        """The interview's items (design 2.5 step 6): None until the completion marker."""
+        _folder, interview, lines, matching = self._interview_items_reader(ctx)
+        with self.service.store.lock:
+            moment = self.service._expiry_now()
+            states = [dict(rec, state=interview_links.status(self.service, rec, moment)) for rec in matching]
+        return 200, interview_links.items_view(interview, lines, states)
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})')
+    def interviews_item(self, ctx):
+        _folder, _interview, lines, _matching = self._interview_items_reader(ctx)
+        if interview_store.completion_marker(lines) is None:
+            # Design 2.5 step 6 and I12: no item is served before the marker, so none exists to a
+            # reader; the decisions keep 409 ``preparing`` (r3, Codex R2-03).
+            raise HttpError(404, 'not_found', 'No such item in this interview.')
+        try:
+            return 200, interview_store.current_item(lines, int(ctx.params['seq']))
+        except rooms.Refusal as refusal:
+            raise self._rooms_refusal(refusal) from None
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/export')
+    def interviews_export(self, ctx):
+        """The interview as Markdown or as its stored lines (``member_line``: no intent nonce)."""
+        pairs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if set(pairs) - {'format'} or any(len(values) != 1 for values in pairs.values()):
+            raise invalid('Use only one format')
+        wanted = pairs.get('format', ['markdown'])[0]
+        if wanted not in ('markdown', 'jsonl'):
+            raise invalid('format must be markdown or jsonl')
+        _folder, interview, lines, _matching = self._interview_items_reader(ctx)
+        text = (interview_store.export_markdown(interview, lines) if wanted == 'markdown'
+                else interview_store.export_jsonl([interview_links.member_line(line)
+                                                   for line in interview_links.batch_lines(lines, lines)]))
+        return 200, {'interview_id': interview['id'], 'format': wanted, 'text': text}
+
+    def _interview_decider(self, ctx):
+        """The authority of every item decision: a person, the switch, ``interviews.invite`` in an
+        open project and a reader of the interview, as a post (Q2), with no link check (C4: a decided
+        item's link is finished, and may be pruned). ``authorize(folder)`` is called with
+        ``store.lock`` held and answers ``(role, interview)``."""
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+
+        def authorize(folder):
+            interview_links._person(self.service, ctx.principal)
+            interview_links.require_enabled(self._interview_links_enabled())
+            project, role = self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
+            interview_links._check_open_project(project)
+            interview = interview_links._meta(folder, iid)
+            if not interview_links.can_read_interview(self.service, ctx.principal, pid, interview):
+                raise forbidden(interview_links.NOT_A_READER)
+            return role, interview
+        return authorize
+
+    @staticmethod
+    def _interview_binding_confirmed(interview):
+        """G12: an item is accepted or answered only after a member confirmed who bound the link."""
+        if not interview['binding_confirmed_at']:
+            raise HttpError(409, 'binding_unconfirmed', interview_store.BINDING_UNCONFIRMED)
+
+    def _interview_decision_replay(self, ctx):
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, ctx.params['pid'], CAP_INTERVIEWS_INVITE)
+        return replay
+
+    def _interview_jobs(self, pid):
+        if not hasattr(self.backend, 'requirements_read'):
+            return []
+        return (self.backend.requirements_read(pid, ['list']) or {}).get('jobs') or []
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/accept')
+    def interviews_item_accept(self, ctx):
+        """Accept an item: the room's accept (``rooms_item_accept``) on the interview's seams. The intent
+        is written under interview_lock and then store.lock; the tracker write runs under
+        interview_lock only (the endpoint is not called with store.lock held); the accepted event is
+        appended under store.lock after the authority and the item are checked again."""
+        self._interviews_key(ctx)
+        pid, iid, sequence = ctx.params['pid'], ctx.params['ivid'], int(ctx.params['seq'])
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        if set(payload) - {'note', 'parent'} or not isinstance(payload.get('note', ''), str):
+            raise invalid('An interview item accept takes only an optional note or parent')
+        interview_links._person(self.service, ctx.principal)
+        authorize = self._interview_decider(ctx)
+        folder = self._interviews_project(ctx)
+        try:
+            with self.service.store.lock:
+                role, interview = authorize(folder)
+                item = interview_store.read_item(folder, iid, sequence)
+                self._interview_binding_confirmed(interview)
+            if item['item_kind'] == 'question':
+                raise HttpError(400, 'invalid', 'A question is answered, not accepted.')
+        except rooms.Refusal as refusal:
+            raise self._rooms_refusal(refusal) from None
+        capability = self._rooms_item_capability(ctx, pid, item)
+        actor = self._rooms_actor(ctx, role)
+        note = (payload.get('note') or '').strip()
+        payload_parent = payload.get('parent')
+        editor = self._requirement_editor_here(ctx, pid) is not None
+
+        def write():
+            try:
+                with interview_links.interview_lock(folder, iid):
+                    with self.service.store.lock:
+                        _role, live = authorize(folder)
+                        self._interview_binding_confirmed(live)
+                        current = interview_store.decidable_item(folder, iid, sequence, 'accept')
+                        pending = rooms.pending_accept_intent(interview_store.load_lines(folder, iid), sequence)
+                    fresh = pending is None
+                    if pending is None:
+                        record_kind = ('decision' if current['item_kind'] == 'decision'
+                                       else 'requirement' if editor else 'proposal')
+                        chosen = (payload_parent or current['parent']) if editor else current['parent']
+                        if record_kind == 'requirement':
+                            jobs = self._interview_jobs(pid)
+                            ids = [job.get('id') for job in jobs]
+                            if chosen is None and len(jobs) == 1:
+                                chosen = jobs[0].get('id')
+                            if chosen is None:
+                                raise invalid('A requirement item needs an existing job to hang under; name one '
+                                              'with the item (or accept it while the project has exactly one job).')
+                            if chosen not in ids:
+                                raise invalid('That parent is not a job of this project; a requirement hangs '
+                                              'under an existing job.')
+                        else:
+                            chosen = None
+                        with self.service.store.lock:
+                            authorize(folder)
+                            lines = interview_store.load_lines(folder, iid)
+                            identity = interview_store.accept_identity(lines, iid, current)
+                            intent = interview_store.intend_accept(
+                                folder, iid, sequence, identity, actor, record_kind,
+                                rooms.item_content_digest(current['title'], current['text']), chosen)
+                    else:
+                        intent = pending
+                        identity = pending['identity']
+                        record_kind = pending['record_kind']
+                        chosen = pending.get('parent')
+                        if payload_parent is not None and payload_parent != chosen:
+                            raise conflict('This acceptance was started under parent %s; retry without a parent, '
+                                           'or a project owner or coordinator cancels it first.'
+                                           % (chosen or '(none)'))
+                    if record_kind in ('requirement', 'decision'):
+                        if not editor:
+                            raise forbidden('Only a current project owner or coordinator can complete this '
+                                            'acceptance.')
+                    elif intent['author']['id'] != ctx.principal.user_id:
+                        raise conflict('This acceptance is a proposal by %s; only they can finish it, or a '
+                                       'project owner or coordinator cancels it.' % intent['author']['name'])
+                    with self.service.store.lock:
+                        earlier = [author for author in rooms.intent_authors(
+                            interview_store.load_lines(folder, iid), identity)
+                            if not (fresh and author['id'] == actor['id'])]
+
+                    def log_attempt():
+                        with self.service.store.lock:
+                            authorize(folder)
+                            interview_store.record_attempt(folder, iid, sequence, identity, actor)
+
+                    record = self._room_item_record(ctx, pid, current, current['evidence'], chosen,
+                                                    base=rooms.intent_base(intent), record_kind=record_kind,
+                                                    earlier=earlier, intent=intent, log_attempt=log_attempt,
+                                                    interview=iid)
+                    with self.service.store.lock:
+                        authorize(folder)
+                        result = interview_store.accept_item(folder, iid, sequence, identity, actor, record,
+                                                             text=note)
+            except rooms.Refusal as refusal:
+                raise self._rooms_refusal(refusal) from None
+            return result, {key: result.get(key) for key in
+                            ('sequence', 'kind', 'item_kind', 'state', 'accepted_at')}
+        return self._mutate(ctx, 'interviews.item.accept', pid, write, capability=capability,
+                            serialize=False, replay_check=self._interview_decision_replay(ctx),
+                            reason='interview=%s item=%d' % (iid[:40], sequence))
+
+    def _interview_attempt_outcomes(self, pid, pending, lines, evidence):
+        """The records an intent's attempts wrote, and whether any outcome is unknown (as
+        ``_room_attempt_outcomes``): read from the endpoint's journal with store.lock NOT held."""
+        records, unknown = [], False
+        for author in rooms.intent_authors(lines, pending['identity']):
+            try:
+                state, value = self._room_prior_record(pid, pending, author['id'], rooms.intent_base(pending),
+                                                       evidence)
+            except (HttpError, ValueError, OSError):
+                state, value = 'uncertain', None
+            if state in ('record', 'created'):
+                records.append(value['id'])
+            elif state != 'none':
+                unknown = True
+        return records, unknown
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/intent/cancel')
+    def interviews_item_intent_cancel(self, ctx):
+        """Cancel a pending accept intent (``rooms_item_intent_cancel``): an owner or coordinator any,
+        the intent's author only their own proposal while they still hold the proposal authority."""
+        self._interviews_key(ctx)
+        pid, iid, sequence = ctx.params['pid'], ctx.params['ivid'], int(ctx.params['seq'])
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        if set(payload) != {'reason'}:
+            raise invalid('Send exactly: reason')
+        interview_links._person(self.service, ctx.principal)
+        authorize = self._interview_decider(ctx)
+        folder = self._interviews_project(ctx)
+        with self.service.store.lock:
+            role, _interview = authorize(folder)
+        actor = self._rooms_actor(ctx, role)
+
+        def write():
+            try:
+                with interview_links.interview_lock(folder, iid):
+                    with self.service.store.lock:
+                        role, _interview = authorize(folder)
+                        lines = interview_store.load_lines(folder, iid)
+                        pending = rooms.pending_accept_intent(lines, sequence)
+                        if pending is None:
+                            raise rooms.Refusal(409, 'not_accepting', 'That item has no acceptance in progress.')
+                        item = interview_store.current_item(lines, sequence)
+                    if role not in ('owner', 'coordinator', 'superuser'):
+                        if not (pending.get('record_kind') == 'proposal'
+                                and pending['author']['id'] == ctx.principal.user_id
+                                and CAP_PROPOSALS in self.service.capabilities_for(ctx.principal, pid)):
+                            raise forbidden('Only a project owner or coordinator can cancel this acceptance; its '
+                                            'author can cancel only their own proposal.')
+                    records, unknown = self._interview_attempt_outcomes(pid, pending, lines, item['evidence'])
+                    with self.service.store.lock:
+                        authorize(folder)
+                        if interview_store.load_lines(folder, iid) != lines:
+                            unknown = True          # something changed meanwhile: a record may exist
+                        result = interview_store.cancel_intent(folder, iid, sequence, payload['reason'], actor,
+                                                               records, unknown)
+            except rooms.Refusal as refusal:
+                raise self._rooms_refusal(refusal) from None
+            return result, {key: result.get(key) for key in
+                            ('sequence', 'kind', 'target_sequence', 'identity', 'records', 'record_may_exist')}
+        return self._mutate(ctx, 'interviews.item.intent.cancel', pid, write, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, replay_check=self._interview_decision_replay(ctx),
+                            reason='interview=%s item=%d intent' % (iid[:40], sequence))
+
+    def _interview_item_event(self, ctx, event):
+        """Reject, amend or answer an item (``_rooms_item_event``): only an owner or coordinator
+        amends or rejects (the author of every item is the service); answering a question is any
+        decider's, after the binding was confirmed (G12)."""
+        self._interviews_key(ctx)
+        pid, iid, sequence = ctx.params['pid'], ctx.params['ivid'], int(ctx.params['seq'])
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        interview_links._person(self.service, ctx.principal)
+        authorize = self._interview_decider(ctx)
+        folder = self._interviews_project(ctx)
+
+        def check(folder, decidable=True):
+            role, interview = authorize(folder)
+            current = (interview_store.decidable_item(folder, iid, sequence, event) if decidable
+                       else interview_store.read_item(folder, iid, sequence))
+            self._rooms_item_rights(ctx, current, role, event)
+            if event == 'answer':
+                self._interview_binding_confirmed(interview)
+            return role, current
+
+        try:
+            with self.service.store.lock:      # before the key's replay: the state is checked in write()
+                role, _current = check(folder, decidable=False)
+        except rooms.Refusal as refusal:
+            raise self._rooms_refusal(refusal) from None
+        actor = self._rooms_actor(ctx, role)
+
+        def write():
+            try:
+                with interview_links.interview_lock(folder, iid):
+                    with self.service.store.lock:
+                        _role, current = check(folder)
+                    parent = title = None
+                    if event == 'amend':
+                        parent = payload.get('parent')
+                        title = (payload.get('title') or '').strip()
+                        text = payload.get('text')
+                        previous = current['history'][-1]['sequence'] if current['history'] else current['sequence']
+                        operation_id = interview_store.item_decision_operation(
+                            iid, sequence, event,
+                            content=rooms.item_content_digest(title, text, parent, 'after-%d' % previous))
+                        if parent is not None:
+                            if current['item_kind'] != 'requirement':
+                                raise invalid('Only a requirement item names a parent job')
+                            if parent not in [job.get('id') for job in self._interview_jobs(pid)]:
+                                raise invalid('That parent is not a job of this project; a requirement hangs '
+                                              'under an existing job.')
+                    else:
+                        text = payload.get('text') if event == 'answer' else payload.get('reason')
+                        operation_id = interview_store.item_decision_operation(iid, sequence, event)
+                    with self.service.store.lock:
+                        check(folder)
+                        if event == 'answer':
+                            result = interview_store.answer_item(folder, iid, sequence, operation_id, actor, text)
+                        elif event == 'reject':
+                            result = interview_store.reject_item(folder, iid, sequence, operation_id, actor, text)
+                        else:
+                            result = interview_store.amend_item(folder, iid, sequence, operation_id, actor, title,
+                                                                text, parent=parent)
+            except rooms.Refusal as refusal:
+                raise self._rooms_refusal(refusal) from None
+            return result, {key: result.get(key) for key in ('sequence', 'kind', 'item_kind', 'state')}
+        return self._mutate(ctx, 'interviews.item.' + event, pid, write, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, replay_check=self._interview_decision_replay(ctx),
+                            reason='interview=%s item=%d' % (iid[:40], sequence))
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/reject')
+    def interviews_item_reject(self, ctx):
+        if set(ctx.payload if isinstance(ctx.payload, dict) else {}) != {'reason'}:
+            raise invalid('Send exactly: reason')
+        return self._interview_item_event(ctx, 'reject')
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/amend')
+    def interviews_item_amend(self, ctx):
+        if set(ctx.payload if isinstance(ctx.payload, dict) else {}) not in ({'title', 'text'},
+                                                                            {'title', 'text', 'parent'}):
+            raise invalid('Send exactly: title and text, and optionally a parent job')
+        return self._interview_item_event(ctx, 'amend')
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/items/(?P<seq>[0-9]{1,12})/answer')
+    def interviews_item_answer(self, ctx):
+        if set(ctx.payload if isinstance(ctx.payload, dict) else {}) != {'text'}:
+            raise invalid('Send exactly: text')
+        return self._interview_item_event(ctx, 'answer')
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/revoke')
     def interviews_revoke(self, ctx):
@@ -12656,6 +13572,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         and the link's cookie ends. To go on, the inviter re-issues the link (1.6): a link that is
         bound binds no more."""
         return self._guest_route(ctx, 'forget')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/confirm', anonymous=True, csrf=False)
+    def interview_confirm(self, ctx):
+        """The guest confirms the end summary they read (design 2.5, kittrial-5bb.673 step 3c): the link
+        is finished, its items are written and the interview closes; the link's cookie ends."""
+        return self._guest_route(ctx, 'confirm')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/correct', anonymous=True, csrf=False)
+    def interview_correct(self, ctx):
+        """"Fix something": the guest's correction of the end summary, a line in the folder (at most 3)."""
+        return self._guest_route(ctx, 'correct')
 
     def _guest_route(self, ctx, action):
         """The guest route family's one way in (1.5): the fields the action takes, then
@@ -13475,12 +14402,19 @@ class ApiHandler(BaseHTTPRequestHandler):
         return 200, result
 
     def _merge_slot_write(self, ctx, operation):
-        capability = CAP_PROJECT_ADMIN if operation in ('create', 'force-release') else CAP_COORDINATE
+        capability = CAP_PROJECT_ADMIN if operation in ('create', 'force-release', 'gate-set') else CAP_COORDINATE
         metadata = {}
         fields = {'acquire': ('task_id', 'target'), 'release': (),
-                  'force-release': ('expected_holder', 'reason'), 'create': ()}[operation]
+                  'force-release': ('expected_holder', 'reason'), 'create': (),
+                  'gate-set': ('premerge_requires_head',)}[operation]
         # expected_task: the task the page saw held (kittrial-5bb.268 item 4); optional.
-        optional = ('expected_task',) if operation == 'force-release' else ()
+        # head: the full commit id being merged (kittrial-5bb.750); optional.
+        optional = {'force-release': ('expected_task',), 'acquire': ('head',)}.get(operation, ())
+        if operation == 'gate-set' and getattr(ctx.principal, 'via', None) != 'session':
+            # kittrial-5bb.750 (D05): the setting can remove the head requirement, so only a
+            # signed-in project admin's own session may change it. Refused before the
+            # idempotency store is touched.
+            raise forbidden('Only a signed-in project administrator may change the merge-gate setting')
         def write():
             self._merge_slot_backend()
             if ctx.idempotency_key is None:
@@ -13503,6 +14437,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                                          authorize=ctx.authorize, capability=capability)
             metadata.update({key: result.get(key) for key in
                              ('operation_id', 'actor', 'task_id', 'holder_before', 'holder_after', 'reason')})
+            if operation == 'acquire':
+                metadata['head'] = result.get('head')   # kittrial-5bb.750: the head judged, or null
+            if operation == 'gate-set':
+                metadata.update({'old_value': result.get('old_value'),
+                                 'new_value': result.get('premerge_requires_head'),
+                                 'previous_trimmed': bool(result.get('previous_trimmed'))})
             with self.service.store.lock:
                 # A crash after the audit save but before the HTTP receipt leaves
                 # the canonical identity reconcilable. Do not append another
@@ -13525,9 +14465,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         # reconciles through the existing guarded receipt, with its original
         # before/after holder metadata, without releasing a later holder.
         def replay_check():
-            if operation == 'acquire' and hasattr(self.backend, 'lifecycle_replay_guard'):
-                self.backend.lifecycle_replay_guard(ctx.principal, ctx.params['pid'],
-                    ctx.payload['task_id'], 'merge-acquire')
+            # kittrial-5bb.750 (D01): an HTTP receipt replay of an acquire is judged by the merge
+            # gate again (its original task and head), never by a slot read. r2 (C-R750S2-01):
+            # a backend that cannot judge it (no guard) refuses; the stored success is never
+            # returned without a current affirmative decision.
+            if operation == 'acquire':
+                guard = getattr(self.backend, 'merge_acquire_replay_guard', None)
+                if not callable(guard):
+                    raise not_implemented(MERGE_REPLAY_NO_GUARD)
+                guard(ctx.principal, ctx.params['pid'], ctx.payload['task_id'], ctx.payload.get('head'))
         return self._mutate(ctx, 'merge-slot.' + operation, ctx.params['pid'], write,
                             capability=capability, serialize=False, canonical=True,
                             audit_success=False, replay_check=replay_check)
@@ -13592,6 +14538,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/merge-slot/acquire')
     def merge_slot_acquire(self, ctx):
         return self._merge_slot_write(ctx, 'acquire')
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/merge-gate')
+    def merge_gate_set(self, ctx):
+        """Set the project's ``premerge_requires_head`` (kittrial-5bb.750): a session project admin."""
+        return self._merge_slot_write(ctx, 'gate-set')
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/merge-slot/release')
     def merge_slot_release(self, ctx):
@@ -13744,6 +14695,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             return result, result
         return self._mutate(ctx, 'projects.auto_nudge', ctx.params['pid'], update,
                             capability=CAP_PROJECT_ADMIN, audit_metadata={'auto_nudge': value})
+
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/wake-threshold')
+    def project_wake_threshold(self, ctx):
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        if set(payload) != {'minutes'}:
+            raise invalid('Send exactly the field minutes')
+        value = payload['minutes']
+        if type(value) is not int or not 1 <= value <= 10080:
+            raise invalid('minutes must be a whole number from 1 to 10080')
+        def update():
+            result = self.service.set_wake_threshold(ctx.principal, ctx.params['pid'], value)
+            return result, result
+        return self._mutate(ctx, 'projects.wake_threshold', ctx.params['pid'], update,
+                            capability=CAP_PROJECT_ADMIN, audit_metadata={'minutes': value})
 
     @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/claiming')
     def project_claiming(self, ctx):
@@ -15539,21 +16504,29 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if bindings:
                     state = {field: copy.deepcopy(self.service.state.get(field, {}))
                              for field in wake_delivery.STORE_FIELDS}
-                    queue = wake_delivery.Queue(state, self.service._expiry_now())
-                    if isinstance(wake_view, dict):
-                        candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
-                        try:
-                            queue.observe(pid, set(bindings), candidates, allowed=live,
-                                          complete=wake_view.get('complete') is True)
-                            self._save_wake_queue(state, queue)
-                        except ValueError:
-                            body['wake_error'] = 'Wake receipt store is unavailable'
-                        else:
-                            if queue.limited:
-                                body['wake_error'] = 'Wake receipt quota exhausted'
-                    issues = queue.attention(pid, bindings)
-                    body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50,
-                                wake_receipts=queue.receipts(pid, bindings))
+                    try:
+                        queue = wake_delivery.Queue(state, self.service._expiry_now())
+                        if isinstance(wake_view, dict):
+                            candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
+                            try:
+                                queue.observe(pid, set(bindings), candidates, allowed=live,
+                                              complete=wake_view.get('complete') is True,
+                                              preserve_owed_for=set(bindings))
+                                self._save_wake_queue(state, queue)
+                            except ValueError:
+                                body['wake_error'] = 'Wake receipt store is unavailable'
+                            else:
+                                if queue.limited:
+                                    body['wake_error'] = 'Wake receipt quota exhausted'
+                        issues = queue.attention(pid, bindings)
+                        body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50,
+                                    wake_receipts=queue.receipts(pid, bindings))
+                    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+                        body['wake_error'] = 'Wake receipt store is unavailable'
+        for project in projects:
+            if project_complete.get(project) is True:
+                if not self._reconcile_attention_owed(ctx.principal, project, now):
+                    body['wake_error'] = 'Owed reconciliation is incomplete'
         return 200, body
 
     def _fold_notes(self, view, notes, since):
@@ -15820,7 +16793,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 machine=payload.get('machine'), notes=payload.get('notes'),
                 projects=payload.get('projects'), scopes=payload.get('scopes'),
                 request_id=ctx.request_id, owner=owner, claim_limit=claim_limit_value,
-                role=role_value)
+                role=role_value, interviews=payload.get('interviews', False))
             return result, _redact_agent_secret(result)
         def replay_check():
             owner = self.service.agent_creation_owner(ctx.principal, payload.get('owner', ctx.principal.user_id))
@@ -16334,8 +17307,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     def agents_credential_revoke(self, ctx):
         # kittrial-5bb.630 r2 (codexrev M4): the one field this route takes is the optional ``keep``, the newer key a
         # superseded-key revoke keeps; the service verifies it under the lock. Anything else is refused, not dropped.
+        # kittrial-5bb.669: a revoke may also state that the key was COMPROMISED, and when (``compromised_at``); the
+        # service judges the time under the lock before anything changes.
         payload = dict(ctx.payload or {})
-        refuse_unknown_fields(payload, {'keep'}, 'A credential revoke')
+        refuse_unknown_fields(payload, {'keep', 'compromised_at'}, 'A credential revoke')
         # codexrev M1 (r2 review): a SUPPLIED keep must be a credential id, null and empty included; only an ABSENT
         # keep is a manual revoke.
         keep = None
@@ -16353,11 +17328,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             keep = payload['keep']
             if not isinstance(keep, str) or not keep:
                 raise invalid('keep must be a credential id')
+        # A SUPPLIED compromised_at must be text, null and empty included; only an ABSENT one is a plain revoke.
+        compromised_at = None
+        if 'compromised_at' in payload:
+            compromised_at = payload['compromised_at']
+            if not isinstance(compromised_at, str):
+                raise invalid('compromised_at must be an ISO-8601 moment')
 
         def revoke():
             result = self.service.revoke_agent_credential(
                 ctx.principal, ctx.params['aid'], ctx.params['cid'],
-                request_id=ctx.request_id, keep=keep)
+                request_id=ctx.request_id, keep=keep, compromised_at=compromised_at)
             return result, result
         return self._mutate_agent_credential(ctx, 'agents.credentials.revoke', revoke, status=204)
 
@@ -17621,14 +18602,77 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'tasks.update', ctx.params['pid'], update,
                             capability=CAP_TASKS, serialize=False, canonical=True)
 
+    def _attach_roster_scores(self, principal, pid, result):
+        """Attach compact 30-day ``score_summary`` per eligible candidate (kittrial-5bb.650.4 Slice 2).
+
+        ONE scores read of the whole project, scoped for THIS caller by the lanes rule (an
+        own-scoped caller never learns another lane's numbers); a candidate with no row in that
+        read carries ``score_summary: null`` (no scored activity in the window). The read is asked
+        for by ``include_scores=true`` only, and is decided like the scores route decides its own
+        (Slice 1 review, item 2): the report is read under the scope in force before the read,
+        the summaries are cut from the scope in force AFTER it, never wider than the one read,
+        and the caller's standing (``CAP_COORDINATE``, the roster's own gate) is asked again
+        under the lock the answer is fixed in.
+        """
+        import agent_scores
+        items = list(result.get('items') or [])
+        out = dict(result, scores_window_days=30)
+        if not items or not hasattr(self.backend, 'scores_read'):
+            out['items'] = [dict(item, score_summary=None) for item in items]
+            return out
+        read_scope, read_basis, _role = self._lanes_scope(principal, pid)
+        own_actors = self.service.agent_own_actors(principal, pid) if read_scope == 'own' else None
+        degraded = None
+        try:
+            report = self.backend.scores_read(
+                pid, principal, self._scores_args(30, 100, 0), self._lanes_actor(principal),
+                read_scope, own_actors=own_actors, full=True)
+        except (agent_scores.ScoresBudgetExceeded, HttpError) as exc:
+            report = None
+            degraded = (
+                'budget_exceeded' if isinstance(exc, agent_scores.ScoresBudgetExceeded)
+                else 'read_failed')
+        operator_now = (self._lanes_scope(principal, pid, fresh=True, host_only=True)
+                        if read_basis == 'operator' else None)
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            self.service._refresh_authority(principal, moment=moment_after)
+            self.service._check_authority_locked(principal, pid, CAP_COORDINATE, moment=moment_after)
+            if degraded is None:
+                scope, _basis, _role = operator_now or self._service_lanes_scope(principal, pid, moment=moment_after)
+                if read_scope == 'own' and scope == 'all':
+                    # Read under 'own': the answer cannot be wider than the read.
+                    scope = 'own'
+                if scope == 'own':
+                    report = agent_scores.rescope_report_own(report, self._own_actors_locked(principal, pid))
+        if degraded is not None:
+            out['items'] = [dict(item, score_summary=None) for item in items]
+            out['scores_unavailable'] = degraded
+            return out
+        summary_index = agent_scores.index_lane_summaries(report)
+        out['items'] = [dict(item, score_summary=agent_scores.compact_lane_summary(report, item.get('actor'),
+                                                                                    index=summary_index))
+                        for item in items]
+        return out
+
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/assignment-roster')
     def task_assignment_roster(self, ctx):
         self._project(ctx,CAP_COORDINATE)
         if not hasattr(self.backend,'assignment_roster'):
             raise not_implemented('Canonical assignment roster is unavailable on this server')
-        refuse_unknown_fields(ctx.query,('limit','cursor'),'Assignment roster query')
+        refuse_ambiguous_query(urlsplit(self.path).query,('include_scores',))
+        refuse_unknown_fields(ctx.query,('limit','cursor','include_scores'),'Assignment roster query')
+        raw_inc = ctx.query.get('include_scores')
+        if raw_inc is None or raw_inc in ('false', '0'):
+            include_scores = False
+        elif raw_inc in ('true', '1'):
+            include_scores = True
+        else:
+            raise invalid('include_scores must be true or false')
         limit,state=self._page(ctx,ctx.query)
         result=self.backend.assignment_roster(ctx.principal,ctx.params['pid'],state['o'],limit)
+        if include_scores:
+            result = self._attach_roster_scores(ctx.principal, ctx.params['pid'], result)
         result['next_cursor']=(make_cursor(ctx.principal,ctx.params['pid'],ctx.query,state['o']+limit,
                                            key=self.service.cursor_key())
                                if result['more'] else None)
@@ -18867,20 +19911,25 @@ class ApiHandler(BaseHTTPRequestHandler):
                                    coordinator=True, key_param=True, status=200)
 
     PROGRAM_QUERY = ('cursor', 'limit', 'idle_minutes', 'requirements_offset', 'decisions_offset', 'suggestions_offset',
-                     'interfaces_offset')
+                     'interfaces_offset', 'view', 'releases_days')
     #: Reads of one page when rights change under it (review of .453, B2): each re-read leaves out the areas lost.
     PROGRAM_READS_MAX = 3
 
     def _program_coordinates(self, principal, program):
-        """Whether the caller coordinates or owns the PROGRAM project now (a live check, nothing cached)."""
+        """Whether the caller coordinates or owns the PROGRAM project now (a live check, nothing cached). A lost
+        session (401) is the caller's error, never a mere "no" (kittrial-5bb.650.5 r2, review A-03)."""
         try:
             self.service.check_authority(principal, program, CAP_COORDINATE)
-        except HttpError:
+        except HttpError as error:
+            if error.status == 401:
+                raise
             return False
         return True
 
     def _program_lanes_as(self, principal, program, readable, offset, limit):
-        """``({area: [scope, elevated, actor]}, {area: elevated})`` for the areas on this page that the caller reads.
+        """``({area: [scope, elevated, actor]}, {area: elevated}, {area: basis})`` for the areas on this page that the
+        caller reads. ``basis`` is :meth:`_lanes_scope`'s (``operator`` when the host's operator list gave ``all``), kept
+        for the recheck (kittrial-5bb.650.5 r3, r3-02). A 401 met deciding a scope is the caller's 401 (r3-03).
 
         Each readable area is read with the scope the caller's OWN Lanes page for it has (``_lanes_scope``), so the
         program never shows more of an area than that area's Lanes page does, with ONE exception (PROGRAM_DESIGN.md
@@ -18895,14 +19944,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         on_page = [area for area, _ in program_view.area_keys(items)[offset:offset + limit]]
         coordinates = self._program_coordinates(principal, program)
         actor = self._lanes_actor(principal)
-        found, wide = {}, {}
+        found, wide, bases = {}, {}, {}
         for area in on_page:
             if area not in readable:
                 continue
-            scope, _basis, _role = self._lanes_scope(principal, area)
+            scope, basis, _role = self._lanes_scope(principal, area, raise_401=True)
             found[area] = [scope, coordinates and scope == 'own', actor]
             wide[area] = coordinates and scope == 'own'
-        return found, wide
+            bases[area] = basis
+        return found, wide, bases
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/program')
     def program_view_read(self, ctx):
@@ -18939,15 +19989,33 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not isinstance(value, str) or not value.isdigit() or len(value) > 6:
                 raise invalid('%s must be a whole number from 0 to 999999' % name)
             offsets[name] = int(value)
+        # kittrial-5bb.650.5: view=full (the default, today's answer) or view=glance. The cursor below is bound to
+        # the whole query, so a cursor of one view is refused for the other.
+        view = ctx.query.get('view', 'full')
+        if view not in program_view.VIEWS:
+            raise invalid('view must be one of %s' % ', '.join(program_view.VIEWS))
+        try:
+            program_view.check_view(view, {name: value for name, value in offsets.items() if name in ctx.query})
+        except ValueError as error:
+            raise invalid(str(error).replace('Invalid program read: ', '')) from None
+        viewed = {} if view == 'full' else {'view': view}
+        if 'releases_days' in ctx.query:
+            days = ctx.query.get('releases_days')
+            if view != 'glance':
+                raise invalid('releases_days is an argument of view=glance')
+            if not isinstance(days, str) or not days.isdigit() or len(days) > 3 \
+                    or not 1 <= int(days) <= program_view.RELEASES_DAYS_MAX:
+                raise invalid('releases_days must be a whole number from 1 to %d' % program_view.RELEASES_DAYS_MAX)
+            viewed['releases_days'] = int(days)
         raw = str(offsets['requirements_offset'])
         pid = ctx.params['pid']
         readable = list(self._readable_projects(ctx.principal))
         for attempt in range(self.PROGRAM_READS_MAX):
-            lanes_as, wide = self._program_lanes_as(ctx.principal, pid, readable, state['o'], limit)
+            lanes_as, wide, bases = self._program_lanes_as(ctx.principal, pid, readable, state['o'], limit)
             result = dict(reader(pid, state['o'], limit, idle_minutes, int(raw), readable=readable,
                                  decisions_offset=offsets['decisions_offset'],
                                  suggestions_offset=offsets['suggestions_offset'],
-                                 interfaces_offset=offsets['interfaces_offset'], lanes_as=lanes_as))
+                                 interfaces_offset=offsets['interfaces_offset'], lanes_as=lanes_as, **viewed))
             lost = []
             for row in (result.get('areas') or {}).get('items') or []:
                 if not isinstance(row, dict) or not row.get('visible'):
@@ -18957,7 +20025,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if wide.get(row['area']) and not self._program_coordinates(ctx.principal, pid):
                         # The program role that widened this area's lanes is gone since the read.
                         raise forbidden('no longer coordinating the program')
-                except HttpError:
+                    if (lanes_as.get(row['area']) or ['own'])[0] == 'all' \
+                            and self._lanes_scope(ctx.principal, row['area'],
+                                                  fresh=bases.get(row['area']) == 'operator',
+                                                  raise_401=True)[0] != 'all':
+                        # kittrial-5bb.650.5 r2 (review A-02): the area's own role gave the read "all" and is gone
+                        # since (a coordinator demoted to viewer, say): the rows read area-wide are not this
+                        # caller's any more. The area is lost, as a lost read right is. r3 (r3-02): an "all" the
+                        # host's operator list gave is asked of the host again NOW (``fresh``), never of the answer
+                        # the backend keeps for HOST_NAMES_SECONDS, so an operator withdrawn during the read is
+                        # seen. r3 (r3-03): a 401 anywhere in this check is the page's 401 (below).
+                        raise forbidden('no longer reading the area whole')
+                except HttpError as error:
+                    if error.status == 401:
+                        raise                   # r2 (review A-03): a lost session is the page's 401, not a lost area
                     lost.append(row['area'])
                     hidden = program_view.area_row(row['area'], row['state'])
                     row.clear()
@@ -18966,6 +20047,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # The lane rows name their holders as the Lanes page does; the id the endpoint read them by is
                 # dropped, so an id is never shown.
                 self._lane_display_names(row.get('lanes_rows') or [], row['area'])
+                if isinstance(row.get('glance'), dict):
+                    self._glance_display_names(row['glance'], row['area'])
                 for lane in row.get('lanes_rows') or []:
                     lane.pop('actor', None)
                     lane['lane'] = lane.get('display_name', lane.get('lane'))
@@ -18992,7 +20075,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             for area in sorted((set(readable) | named) - rechecked - {pid}):
                 try:
                     self.service.coordinators_of(ctx.principal, area)
-                except HttpError:
+                except HttpError as error:
+                    if error.status == 401:
+                        raise                   # r2 (review A-03)
                     lost.append(area)
             if lost and isinstance(result.get('interfaces'), dict) and result['interfaces'].get('state') == 'ok':
                 # Never left in an answer, even for a moment: the re-read below replaces it, and the last attempt's
@@ -19008,10 +20093,25 @@ class ApiHandler(BaseHTTPRequestHandler):
             result['requirements'] = program_view.unsettled()
             if (result.get('interfaces') or {}).get('state') == 'ok':
                 result['interfaces'] = program_view.interfaces_unsettled()
+        if view == 'glance':
+            # kittrial-5bb.650.5 slice S4 (A10): the owner to-dos are attached only now, after the last check, and
+            # only to rows still visible; each is the caller's own to-do list of that area.
+            for row in (result.get('areas') or {}).get('items') or []:
+                if isinstance(row, dict) and row.get('visible') and isinstance(row.get('glance'), dict):
+                    row['glance']['owner_todos'] = self._glance_owner_todos(ctx.principal, row['area'])
+        # kittrial-5bb.650.5 r2 (review A-03): the program's own read right, checked again before anything of the
+        # program is answered, with the first gate's answers: its 401, else the one 404.
+        try:
+            self._project(ctx, CAP_READ)
+        except HttpError as error:
+            if error.status == 401:
+                raise
+            raise absent from None
         result['coverage'] = program_view.coverage(result['areas']['items'], result['areas']['total'], state['o'],
                                                    result['requirements'])
         self.service.set_program_flag(pid, bool(result.pop('is_program', False)))
         result.pop('coordinators', None)        # the host route's sentence; here they are on each readable row
+        result.pop('owner_todos', None)         # the same for owner to-dos (kittrial-5bb.650.5)
         following = result['areas'].pop('next_offset', None)
         result['areas']['next_cursor'] = (make_cursor(ctx.principal, pid, ctx.query, following,
                                                       key=self.service.cursor_key())
@@ -20232,7 +21332,60 @@ class ApiHandler(BaseHTTPRequestHandler):
         brief['handover'] = self.service.handover_pointer(pid)
         if include_lookup_hint:
             brief['lookup'] = self._lookup_hint(ctx.principal, pid)
+        # kittrial-5bb.650.4 Slice 2: optional compact assignee_score / reviewer_score from an already-warm
+        # snapshot ONLY (0 exports and 0 folds on a cold miss; plan section 3 item 4, mutant M7), through the
+        # one attach function the kit brief uses (briefing.attach_brief_scores), under THIS caller's live
+        # _lanes_scope. The brief itself was read with --no-scores, so the endpoint named none and the pop
+        # below only guards an older endpoint: the snapshot is read exactly once, here, and only when the
+        # scope in force before the read lets this caller see some lane (a caller who may see neither
+        # costs no read). What the backend hands over is a snapshot a scores read left behind that is still
+        # exactly what that read would answer now (``warm_scores_read``), never a fold of its own. Which
+        # lane a caller is shown is decided like the scores route decides its own answer (Slice 1 review,
+        # item 2): under the lock, in the scope in force AFTER the read, never wider than the one before
+        # it. The same 6000-byte ceiling applies, to the JSON alone: the web envelope has no rendered kit
+        # brief, and it is not held under the ceiling by itself (a checkpoint alone carries it past), so
+        # the rule here is only that the score keys are the first thing dropped when adding them would
+        # reach it.
+        import briefing
+        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+            brief.pop(key, None)
+        reviewer = briefing.brief_reviewer(review.get('pending_review_requests'), review.get('requests'))
+        read_actor = self._lanes_actor(ctx.principal)
+        read_scope, read_basis, _role = self._lanes_scope(ctx.principal, pid)
+        read_own = (self.service.agent_own_actors(ctx.principal, pid) if read_scope == 'own' else ())
+        pre_own = (briefing._own_score_keys(read_actor, read_own) if read_scope == 'own' else None)
+        snapshot = None
+        if hasattr(self.backend, 'warm_scores_read') and any(
+                briefing.lane_scoreable(target, read_scope, pre_own)
+                for target in (assignee, reviewer)):
+            snapshot = self.backend.warm_scores_read(pid, days=30)
+            # An operator basis is the host's, kept by the backend for a while: ask the host again
+            # now, outside the lock (the read may reach a process); the rest is decided under the
+            # lock, at its own moment.
+            operator_now = (self._lanes_scope(ctx.principal, pid, fresh=True, host_only=True)
+                            if read_basis == 'operator' else None)
+            with self.service.store.lock:
+                moment_after = self.service._expiry_now()
+                self.service._refresh_authority(ctx.principal, moment=moment_after)
+                self.service._check_authority_locked(ctx.principal, pid, CAP_READ, moment=moment_after)
+                score_scope, _basis, _role = operator_now or self._service_lanes_scope(
+                    ctx.principal, pid, moment=moment_after)
+                if read_scope == 'own' and score_scope == 'all':
+                    # Seen under 'own' before the read: the answer cannot be wider than that.
+                    score_scope = 'own'
+                if score_scope == 'own':
+                    post_own = briefing._own_score_keys(read_actor, self._own_actors_locked(ctx.principal, pid))
+                    own_actors = sorted(pre_own & post_own) if pre_own is not None else sorted(post_own)
+                else:
+                    own_actors = None
+        else:
+            score_scope, own_actors = read_scope, (sorted(pre_own) if pre_own is not None else None)
         brief['generated_at'] = now_iso(self.service._now())
+        briefing.attach_brief_scores(brief, warm_scores=snapshot, scope=score_scope,
+                                     actor=read_actor if own_actors is None else None,
+                                     own_actors=own_actors,
+                                     assignee=assignee, reviewer=reviewer,
+                                     size_cap=briefing.BRIEF_SCORE_SIZE_CAP, render=False)
         return 200, brief
 
     #: The fields of a checkpoint that may be left out over HTTP, with what is sent for them.
@@ -20471,6 +21624,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         capability = CAP_APPROVE if payload.get('operation') == 'approve' else CAP_REVIEWS
         self._project(ctx, capability)
         self._refuse_caller_approval_basis(payload)
+        check_review_evidence(payload)
         recommending = payload.get('operation') == 'recommend'
         # With the installation's setting on, an approval is judged by whose work it is, which
         # needs the same read a recommendation makes (kittrial-5bb.199). Off: no read, no rule.
@@ -22140,7 +23294,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/wake-requests/enrollment')
     def wake_enrollment(self, ctx):
-        refuse_unknown_fields(ctx.payload, ('recipient', 'carrier', 'kind'), 'A wake enrollment')
+        refuse_unknown_fields(ctx.payload, ('recipient', 'carrier', 'kind', 'unix_uid'), 'A wake enrollment')
         project = ctx.params['pid']
 
         def write():
@@ -22163,7 +23317,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _owned_wake_bindings(self, ctx, project):
         return {entry['recipient']: entry for entry in (self.service.state.get('wake_enrollments') or {}).values()
-                if entry['project'] == project and entry['owner'] == ctx.principal.user_id
+                if isinstance(entry, dict) and entry['project'] == project and entry['owner'] == ctx.principal.user_id
                 and self.service.wake_transport_enabled(entry['kind'])
                 and self.service.wake_recipient_live(entry)
                 and (self.service._is_person_session(ctx.principal)
@@ -22203,7 +23357,131 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.service.state.update(previous)
             raise busy() from None
 
+    def _canonical_owed_for_reconciliation(self, project, actor, now, principal=None, binding=None):
+        """Use the carrier projection for wake state, never the display scope."""
+        from work import merge_owed_project, owed_wait_pages, owed_wait_page_problems
+        if binding is None:
+            with self.service.store.lock:
+                binding = next((b for b in self.service.live_wake_enrollments().values()
+                                if b['project'] == project and b['recipient'] == actor
+                                and self.service.wake_transport_enabled(b['kind'])), None)
+        if binding is not None:
+            return self.backend.owed_for_wake(project, now, actor, binding)
+        def read_page(args):
+            marker = OWED_WAIT_FACTS.set(True)
+            try:
+                return self.backend.waiting_read(project, principal, args, actor, 'all')
+            finally:
+                OWED_WAIT_FACTS.reset(marker)
+        waits = owed_wait_pages(read_page)
+        if owed_wait_page_problems(waits):
+            return {'items': [], 'complete': False}
+        named = self.backend.owed_snapshot(project, now, principal, actor)
+        items, unreadable, truncated = merge_owed_project(project, now, waits, named, actor=actor)
+        return {'items': items, 'complete': not unreadable and not truncated}
+
+    def _reconcile_attention_owed(self, principal, project, now):
+        """Reconcile the same recipient snapshot used by the carrier."""
+        import threading
+        actor = self._lanes_actor(principal)
+        with self.service.store.lock:
+            if not self._agent_may_read(principal, project):
+                return True
+            gate = self.service._wake_pass_locks.setdefault(project, threading.Lock())
+        with gate:
+            try:
+                view = self._canonical_owed_for_reconciliation(project, actor, now, principal)
+                with self.service.store.lock:
+                    if not self._agent_may_read(principal, project):
+                        return True
+                    complete = view.get('complete') is True
+                    self._reconcile_owed_snapshot(project, actor, view['items'], complete,
+                                                  observed_at=self.service._now())
+                    return complete
+            except (HttpError, ValueError, OSError, TypeError, KeyError, AttributeError, IndexError):
+                return False
+
+    def _reconcile_owed_snapshot(self, project, actor, entries, complete, *, observed_at=None):
+        """Reconcile a caller's complete owed snapshot while holding store.lock."""
+        if not complete:
+            return
+        import copy
+        import wake_delivery
+        from overdue_inbox import crossing_source, crossings, gaps, DEFAULT_THRESHOLD_MINUTES
+        unknown_tasks = {gap['task'] for gap in gaps(entries)}
+        bindings = self.service.live_wake_enrollments()
+        has_live = any(b['project'] == project and b['recipient'] == actor
+                       and self.service.wake_transport_enabled(b['kind']) for b in bindings.values())
+        state = {field: copy.deepcopy(self.service.state.get(field, {}))
+                 for field in wake_delivery.STORE_FIELDS}
+        if any(not isinstance(state[field], dict) for field in wake_delivery.STORE_FIELDS):
+            raise ValueError('Wake receipt store is unavailable')
+        if any(not isinstance(entry, dict) for field in ('wake_requests', 'wake_retired_requests',
+                                                            'wake_owed_crossings')
+               for entry in state[field].values()):
+            raise ValueError('Wake receipt store is damaged')
+        queue = wake_delivery.Queue(state, self.service._expiry_now())
+        settings = self.service.state.get('wake_threshold_minutes', {})
+        threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
+        try:
+            moves = crossings(state['wake_owed_crossings'], project, actor, entries, threshold,
+                              complete=True, now=queue.now, observed_at=observed_at,
+                              retained=lambda k, marker: wake_delivery.identity(
+                                  project, actor, crossing_source(k, marker), marker['task'],
+                                  'owed-threshold') in queue.rows or wake_delivery.identity(
+                                  project, actor, crossing_source(k, marker), marker['task'],
+                                  'owed-threshold') in queue.retired)
+        except ValueError:
+            return
+        enrollment_key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
+        ended = (self.service.state.get('wake_ended_enrollments') or {}).get(enrollment_key)
+        reason = 'enrollment-ended' if ended else 'no-live-carrier'
+        import json
+        tasks = {entry['task'] for entry in entries}
+        for key in list(state['wake_undelivered']):
+            try:
+                mark_project, mark_actor, mark_task = json.loads(key)
+            except (TypeError, ValueError):
+                continue
+            if mark_project == project and mark_actor == actor and mark_task not in tasks:
+                del state['wake_undelivered'][key]
+        for move in moves:
+            key = json.dumps([project, actor, move['task']], separators=(',', ':'))
+            crossing_key, _, _generation = move['source'].rpartition(':')
+            crossing = state['wake_owed_crossings'].get(crossing_key, {})
+            if has_live and state['wake_undelivered'].get(key) == 'no-live-carrier':
+                del state['wake_undelivered'][key]
+            if (not has_live and crossing and crossing_source(crossing_key, crossing) == move['source']
+                    and not crossing.get('appended')):
+                if reason == 'enrollment-ended' or key not in state['wake_undelivered']:
+                    state['wake_undelivered'][key] = reason
+        # Create the crossing's one ledger request even without a carrier. A
+        # partial observe preserves ordinary wake sources for this actor.
+        queue.observe(project, {actor}, moves, allowed={actor}, complete=False)
+        current = {wake_delivery.identity(project, actor, move['source'], move['task'], move['reason'])
+                   for move in moves}
+        for key, row in queue.rows.items():
+            if (row.get('project') == project and row.get('recipient') == actor
+                    and row.get('reason') == 'owed-threshold' and key not in current
+                    and row.get('state') == 'pending' and row.get('task') not in unknown_tasks):
+                queue.update(row, state='withdrawn', withdrawn_at=queue.now)
+        if any(state[field] != self.service.state.get(field, {}) for field in wake_delivery.STORE_FIELDS):
+            queue.changed = True
+        self._save_wake_queue(state, queue)
+
     def _wake_pass(self, ctx, step=None):
+        # Owed snapshots are read outside the store lock. Serialize them per project
+        # so an older snapshot cannot erase a crossing observed by a newer one.
+        import threading
+        project = ctx.params['pid']
+        self._carrier_gate(ctx)
+        with self.service.store.lock:
+            self._wake_bindings(ctx, project)
+            gate = self.service._wake_pass_locks.setdefault(project, threading.Lock())
+        with gate:
+            return self._wake_pass_serial(ctx, step)
+
+    def _wake_pass_serial(self, ctx, step=None):
         import copy
         import waiting
         import wake_delivery
@@ -22232,6 +23510,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                             'poll_after': ceil(wake_delivery.IDLE_POLL_SECONDS - elapsed)}
         snapshot = (self.backend.wake_snapshot(project, datetime.fromtimestamp(now, timezone.utc)) if start
                     else {'items': [], 'complete': True})
+        owed_views = {}
+        owed_now = datetime.fromtimestamp(self.service._now(), timezone.utc)
+        for actor in start:
+            try:
+                owed_views[actor] = self._canonical_owed_for_reconciliation(
+                    project, actor, owed_now, binding=start[actor])
+            except (HttpError, ValueError, OSError):
+                owed_views[actor] = {'items': [], 'complete': False}
         with self.service.store.lock:
             bindings = {actor: binding for actor, binding in self._wake_bindings(ctx, project).items()
                         if start.get(actor) == binding}
@@ -22239,6 +23525,49 @@ class ApiHandler(BaseHTTPRequestHandler):
             state = {field: copy.deepcopy(self.service.state.get(field, {}))
                      for field in wake_delivery.STORE_FIELDS}
             queue = wake_delivery.Queue(state, self.service._expiry_now())
+            from overdue_inbox import crossing_source, crossings, gaps, DEFAULT_THRESHOLD_MINUTES
+            settings = self.service.state.get('wake_threshold_minutes', {})
+            threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
+            owed_complete = True
+            owed_gaps = []
+            preserve_owed_for = {}
+            for actor in live:
+                view = owed_views.get(actor, {})
+                complete = view.get('complete') is True and isinstance(view.get('items'), list)
+                owed_complete = owed_complete and complete
+                try:
+                    if complete:
+                        actor_gaps = gaps(view['items'])
+                        owed_gaps.extend(dict(gap, recipient=actor) for gap in actor_gaps)
+                        if actor_gaps:
+                            # An unknown age cannot prove the episode disappeared;
+                            # retain its queue and retirement records until a good read.
+                            preserve_owed_for[actor] = {gap['task'] for gap in actor_gaps}
+                    candidates.extend(crossings(state['wake_owed_crossings'], project, actor,
+                                                view.get('items', []) if complete else [],
+                                                threshold, complete=complete, now=queue.now,
+                                                observed_at=self.service._now(),
+                                                retained=lambda k, marker: wake_delivery.identity(
+                                                    project, actor, crossing_source(k, marker),
+                                                    marker['task'], 'owed-threshold') in queue.rows
+                                                or wake_delivery.identity(
+                                                    project, actor, crossing_source(k, marker),
+                                                    marker['task'], 'owed-threshold') in queue.retired))
+                    if complete:
+                        owed_tasks = {item.get('task') for item in view['items'] if isinstance(item, dict)}
+                        for mark_key in list(state['wake_undelivered']):
+                            try:
+                                mark_project, mark_actor, mark_task = json.loads(mark_key)
+                            except (TypeError, ValueError):
+                                continue
+                            if mark_project == project and mark_actor == actor and mark_task not in owed_tasks:
+                                del state['wake_undelivered'][mark_key]
+                except ValueError:
+                    owed_complete = False
+            if state['wake_owed_crossings'] != self.service.state.get('wake_owed_crossings', {}):
+                queue.changed = True
+            if state['wake_undelivered'] != self.service.state.get('wake_undelivered', {}):
+                queue.changed = True
             if step is None:
                 for actor in live:
                     queue.heartbeat(project, actor)
@@ -22249,9 +23578,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                         queue.changed = True
                     bound = {(entry['project'], entry['recipient']) for entry in enrolled.values()}
                     queue.withdraw_unbound(bound)
+            candidates = [move for move in candidates if bindings[move['recipient']]['kind'] != 'inbox'
+                          or move['reason'] == 'owed-threshold']
+            delivered_keys = {wake_delivery.identity(project, marker['recipient'], crossing_source(key, marker),
+                                                    marker['task'], 'owed-threshold')
+                              for key, marker in state['wake_owed_crossings'].items()
+                              if isinstance(marker, dict) and marker.get('project') == project
+                              and marker.get('active') and marker.get('delivered')}
             try:
                 offers = queue.observe(project, set(bindings), candidates, allowed=live,
-                                       complete=snapshot.get('complete') is True)
+                                       complete=snapshot.get('complete') is True and owed_complete,
+                                       preserve_owed_for=preserve_owed_for, preserve_keys=delivered_keys)
             except ValueError:
                 raise HttpError(503, 'unavailable', 'Wake receipt store is unavailable') from None
             if key:
@@ -22260,7 +23597,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     raise not_found('Wake request not found')
                 if key not in queue.active:
                     self._save_wake_queue(state, queue)
-                    if not snapshot.get('complete') and row['state'] != 'withdrawn':
+                    if (not snapshot.get('complete') or not owed_complete
+                            or (row.get('reason') == 'owed-threshold' and row['task'] in preserve_owed_for.get(row['recipient'], ()))) and row['state'] != 'withdrawn':
                         raise HttpError(503, 'unavailable', 'Wake request coverage is incomplete')
                     raise conflict('Wake request is no longer current')
                 carrier = ctx.principal.credential_id
@@ -22270,29 +23608,56 @@ class ApiHandler(BaseHTTPRequestHandler):
                 elif step == 'begin':
                     lease = ctx.payload.get('lease')
                     response = {'deliver': True} if queue.begin(key, carrier, lease) else None
+                    if response and bindings[row['recipient']]['kind'] == 'inbox':
+                        response['unix_uid'] = bindings[row['recipient']]['unix_uid']
                 else:
                     try:
-                        recorded = queue.result(key, carrier, ctx.payload.get('lease'), ctx.payload.get('result'))
+                        result = ctx.payload.get('result')
+                        kind = bindings[row['recipient']]['kind']
+                        if result == 'appended' and kind != 'inbox':
+                            raise ValueError('Only inbox delivery can report an append')
+                        if kind == 'inbox' and result in ('accepted', 'inactive'):
+                            raise ValueError('Inbox delivery cannot assert a session wake or inactivity')
+                        recorded = queue.result(key, carrier, ctx.payload.get('lease'), result)
                     except ValueError as error:
                         raise invalid(str(error)) from None
+                    if recorded and bindings[row['recipient']]['kind'] == 'inbox' and row.get('task'):
+                        from overdue_inbox import delivery_result
+                        before = dict(state['wake_undelivered'])
+                        delivery_result(state['wake_undelivered'], project, row['recipient'], row['task'], result)
+                        queue.changed |= before != state['wake_undelivered']
+                    if recorded and result in ('appended', 'accepted') and row.get('reason') == 'owed-threshold':
+                        crossing_key, _, _generation = row['source'].rpartition(':')
+                        crossing = state['wake_owed_crossings'].get(crossing_key)
+                        if (isinstance(crossing, dict) and crossing.get('active')
+                                and crossing_source(crossing_key, crossing) == row['source']):
+                            crossing['delivered'] = result
+                            if result == 'appended':
+                                crossing['appended'] = True
+                            queue.changed = True
                     response = {'recorded': True} if recorded else None
                 self._save_wake_queue(state, queue)
                 if response is None:
                     raise conflict('Wake request lease is unavailable')
                 return response
             self._save_wake_queue(state, queue)
-            offers = [dict(offer, kind=bindings[offer['recipient']]['kind']) for offer in offers]
+            offers = [offer for offer in offers if bindings[offer['recipient']]['kind'] != 'inbox'
+                      or offer['reason'] == 'owed-threshold']
+            offers = [dict(offer, kind=bindings[offer['recipient']]['kind'],
+                           **({'unix_uid': bindings[offer['recipient']]['unix_uid']}
+                              if bindings[offer['recipient']]['kind'] == 'inbox' else {})) for offer in offers]
             cursor = waiting.digest([(offer['id'], offer['kind']) for offer in offers])
-            complete = snapshot.get('complete') is True and not queue.limited and len(offers) <= 50
+            complete = snapshot.get('complete') is True and owed_complete and not queue.limited and len(offers) <= 50
             pending = any(key in queue.rows and queue.rows[key]['state'] in wake_delivery.ACTIVE_STATES
                           for key in queue.active)
-            idle = complete and not offers and not pending
+            idle = complete and not offers and not pending and not owed_gaps
             idle_feeds.pop(idle_key, None)
             if idle and bindings:
                 if len(idle_feeds) >= wake_delivery.MAX_IDLE_FEEDS:
                     idle_feeds.pop(next(iter(idle_feeds)))
                 idle_feeds[idle_key] = (queue.now, cursor, bindings)
             return {'items': offers[:50], 'complete': complete, 'cursor': cursor,
+                    'owed_gaps': owed_gaps[:50], 'owed_gaps_more': len(owed_gaps) > 50,
                     'changed': cursor != ctx.query.get('since'),
                     'poll_after': wake_delivery.IDLE_POLL_SECONDS if idle else wake_delivery.ACTIVE_POLL_SECONDS}
 
@@ -22443,6 +23808,52 @@ class ApiHandler(BaseHTTPRequestHandler):
                 else:
                     entry['waiting_on_name'] = None
 
+    def _glance_owner_todos(self, principal, project_id):
+        """kittrial-5bb.650.5 slice S4: one area's owner to-dos for the glance block, from ONE call of
+        ``OwnerTodos.list_todos`` for this caller and this area, so the to-do's own audience decides every row (the
+        person it is for in their own session, their steward in the steward's session while coordinating, the
+        raiser while coordinating; ruling Q5). No ledger on this installation: no read, the empty block (the My
+        work count's test). A refusal (a superuser or agent who is no member of the area, say) is the same empty
+        block as an area with no to-do, and a damaged ledger is that block marked unavailable: neither fails the
+        page. A lost session (401) is still the page's own error."""
+        import program_view
+        if owner_todos.EXPECTED not in self.service.store.state:
+            return program_view.glance_owner_todos(None)
+        try:
+            page = owner_todos.OwnerTodos(self.service).list_todos(
+                principal, project_id, {'status': 'open', 'limit': str(program_view.TODO_READ_LIMIT)})
+        except HttpError as error:
+            if error.status == 401:
+                raise
+            return program_view.glance_owner_todos(None, unavailable=error.status == 503)
+        except (LookupError, ValueError, TypeError):
+            # kittrial-5bb.650.5 r2 (review A-05): a stored row that does not decode (a horizon out of range, say)
+            # is a damaged ledger: the block is unavailable and the page stays whole (T6). A 401 is still raised
+            # above; the decode in owner_todos itself is a follow-up.
+            return program_view.glance_owner_todos(None, unavailable=True)
+        return program_view.glance_owner_todos(page)
+
+    def _glance_display_names(self, block, project_id):
+        """kittrial-5bb.650.5: the glance block's rows name their lanes and whom they wait on as the Lanes page
+        does (``_lane_display_names``), in place; the actor id each row was read by is dropped, never shown."""
+        rows = [item for section in ('waits', 'stalls', 'signals')
+                for item in ((block.get(section) or {}).get('items') or []) if isinstance(item, dict)]
+        try:
+            wanted = [item['actor'] for item in rows if isinstance(item.get('actor'), str)]
+            wanted += [item['waiting_on'] for item in rows
+                       if isinstance(item.get('waiting_on'), str) and item['waiting_on'] not in ('', 'you')]
+            names = self._actor_names(wanted, project_id)
+        except Exception:
+            names = {}
+        for item in rows:
+            actor = item.pop('actor', None)
+            if isinstance(actor, str) and actor in names:
+                item['lane'] = names[actor]
+            waited = item.get('waiting_on')
+            named = item.pop('waiting_on_name', None)
+            if isinstance(waited, str) and waited and waited != 'you':
+                item['waiting_on'] = names.get(waited, named if isinstance(named, str) and named else waited)
+
     @staticmethod
     def _lanes_actor(principal):
         """The actor the board is read as: the caller's own canonical attribution label.
@@ -22452,7 +23863,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         return principal.actor or principal.user_id
 
-    def _lanes_scope(self, principal, project_id, fresh=False, host_only=False, deadline=None):
+    def _lanes_scope(self, principal, project_id, fresh=False, host_only=False, deadline=None, raise_401=False):
         """The lanes panel's own isolation of the read: ``(scope, basis, role)``.
 
         This service calls the endpoint WITHOUT a bound key, so the endpoint's own
@@ -22497,6 +23908,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         carries the host's decision to that lock this way and asks
         :meth:`_service_lanes_scope` there, so a role change between the question and the lock
         cannot keep the earlier scope (Slice 1 r3 review, item 1).
+
+        ``raise_401`` (the program read, kittrial-5bb.650.5 r3, r3-03): a 401 from the host's answer or from the
+        live check is raised, as the caller's lost session, and never read as the narrower scope. Every other
+        refusal still narrows.
         """
         from review_workflow import listed_operator_actor
         actor = self._lanes_actor(principal)
@@ -22510,7 +23925,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                         document = read(project_id, fresh=True, timeout=remaining) or {}
                 else:
                     document = (read(project_id, fresh=True) if fresh else read(project_id)) or {}
-            except HttpError:
+            except HttpError as error:
+                if raise_401 and error.status == 401:
+                    raise
                 document = {}
         operators = [name for name in (document.get('operators') or []) if isinstance(name, str)]
         owners = {item.get('actor'): item.get('principal')
@@ -22524,9 +23941,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             return 'all', 'operator', None
         if host_only:
             return None
-        return self._service_lanes_scope(principal, project_id)
+        return self._service_lanes_scope(principal, project_id, raise_401=raise_401)
 
-    def _service_lanes_scope(self, principal, project_id, moment=None):
+    def _service_lanes_scope(self, principal, project_id, moment=None, raise_401=False):
         """The service-based cases of :meth:`_lanes_scope` (``project-role``, ``superuser``,
         ``coordinator-grant``), or ``('own', 'own', None)``.
 
@@ -22534,11 +23951,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         caller's own moment, under the ``store.lock`` the caller holds (the lock an answer's
         scope is fixed in), never at a moment of its own: a demotion, a revoked grant or an
         expired credential narrows the scope decided there (Slice 1 r3 review, item 1).
+        With ``raise_401`` a 401 is raised, never read as ``own`` (kittrial-5bb.650.5 r3, r3-03).
         """
         try:
             _project, role = self.service.check_authority(principal, project_id, CAP_COORDINATE,
                                                           moment=moment)
-        except HttpError:
+        except HttpError as error:
+            if raise_401 and error.status == 401:
+                raise
             return 'own', 'own', None
         if principal.via == 'credential':
             return 'all', 'coordinator-grant', None
@@ -22749,60 +24169,98 @@ class ApiHandler(BaseHTTPRequestHandler):
         truncated = len(projects) > ME_WORK_MAX_PROJECTS
         found = []
         unavailable = []
+        wake_error = False
         for project in projects[:ME_WORK_MAX_PROJECTS]:
             pid = project['id']
             if not self._agent_may_read(principal, pid):
                 continue
-            # kittrial-5bb.664 (C3, F1): stage EVERY per-project outcome (rows, unreadable tasks,
-            # errors, shape failures, truncation) and publish any of them only after one
-            # _agent_may_read re-check under self.service.store.lock.
-            entries = []
-            project_unreadable = []
-            project_truncated = False
-            project_error = None
-            try:
-                wait_scope, _basis, _role = self._lanes_scope(principal, pid)
+            import threading
+            with self.service.store.lock:
+                gate = self.service._wake_pass_locks.setdefault(pid, threading.Lock())
+            with gate:
+                # kittrial-5bb.664 (C3, F1): stage EVERY per-project outcome (rows, unreadable tasks,
+                # errors, shape failures, truncation) and publish any of them only after one
+                # _agent_may_read re-check under self.service.store.lock.
+                entries = []
+                project_unreadable = []
+                project_truncated = False
+                project_error = None
+                try:
+                    wait_scope, _basis, _role = self._lanes_scope(principal, pid)
 
-                def read_page(page_args):
-                    # kittrial-5bb.664 r4 (a): only this read is shown the store's checkpoint and review facts.
-                    marker = OWED_WAIT_FACTS.set(True)
-                    try:
-                        return self.backend.waiting_read(pid, principal, page_args, actor, wait_scope)
-                    finally:
-                        OWED_WAIT_FACTS.reset(marker)
-                wread = owed_wait_pages(read_page)
-                if owed_wait_page_problems(wread):
-                    # kittrial-5bb.664 r6 (R5-2): keep the first detected page failure and skip
-                    # a redundant named read so its HttpError cannot overwrite unexpected_shape.
-                    project_error = 'unexpected_shape'
+                    def read_page(page_args):
+                        # kittrial-5bb.664 r4 (a): only this read is shown the store's checkpoint and review facts.
+                        marker = OWED_WAIT_FACTS.set(True)
+                        try:
+                            return self.backend.waiting_read(pid, principal, page_args, actor, wait_scope)
+                        finally:
+                            OWED_WAIT_FACTS.reset(marker)
+                    wread = owed_wait_pages(read_page)
+                    if owed_wait_page_problems(wread):
+                        # kittrial-5bb.664 r6 (R5-2): keep the first detected page failure and skip
+                        # a redundant named read so its HttpError cannot overwrite unexpected_shape.
+                        project_error = 'unexpected_shape'
+                    else:
+                        named = self.backend.owed_snapshot(pid, now, principal, actor)
+                except HttpError as error:
+                    project_error = error.code
                 else:
-                    named = self.backend.owed_snapshot(pid, now, principal, actor)
-            except HttpError as error:
-                project_error = error.code
-            else:
+                    if project_error is None:
+                        try:
+                            entries, project_unreadable, project_truncated = merge_owed_project(
+                                pid, now, wread, named, actor=actor)
+                        except ValueError:
+                            # kittrial-5bb.664 r4 (R3-1): a malformed field is one project's failure, staged like
+                            # any other, so the caller's other projects are still answered.
+                            project_error = 'unexpected_shape'
+                reconcile_view = None
+                reconcile_error = False
                 if project_error is None:
                     try:
-                        entries, project_unreadable, project_truncated = merge_owed_project(
-                            pid, now, wread, named, actor=actor)
-                    except ValueError:
-                        # kittrial-5bb.664 r4 (R3-1): a malformed field is one project's failure, staged like
-                        # any other, so the caller's other projects are still answered.
-                        project_error = 'unexpected_shape'
-            with self.service.store.lock:
-                if not self._agent_may_read(principal, pid):
-                    continue
-                if project_error is not None:
-                    unavailable.append({'project': pid, 'reason': project_error})
-                    continue
-                if project_truncated:
-                    truncated = True
-                if project_unreadable:
-                    unavailable.append({'project': pid, 'reason': 'unreadable_tasks',
-                                        'tasks': project_unreadable})
-                found.extend(entries)
+                        reconcile_view = self._canonical_owed_for_reconciliation(pid, actor, now, principal)
+                    except Exception:  # Reconciliation is best-effort; display remains independent.
+                        reconcile_error = True
+                with self.service.store.lock:
+                    if not self._agent_may_read(principal, pid):
+                        continue
+                    wake_error = wake_error or reconcile_error
+                    if project_error is not None:
+                        unavailable.append({'project': pid, 'reason': project_error})
+                        continue
+                    if project_truncated:
+                        truncated = True
+                    if project_unreadable:
+                        unavailable.append({'project': pid, 'reason': 'unreadable_tasks',
+                                            'tasks': project_unreadable})
+                    entries = list(entries)
+                    if reconcile_view is not None:
+                        try:
+                            if reconcile_view.get('complete') is not True:
+                                wake_error = True
+                            else:
+                                self._reconcile_owed_snapshot(pid, actor, reconcile_view['items'], True,
+                                                              observed_at=self.service._now())
+                        except (HttpError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+                            wake_error = True
+                    from overdue_inbox import inactive, undelivered
+                    marks = self.service.state.get('wake_undelivered') or {}
+                    wake_rows = self.service.state.get('wake_requests') or {}
+                    if not isinstance(marks, dict) or not isinstance(wake_rows, dict):
+                        marks, wake_rows = {}, {}
+                        wake_error = True
+                    for entry in entries:
+                        mark = undelivered(marks, pid, actor, entry['task'])
+                        if mark:
+                            entry['undelivered'] = mark
+                        if inactive(wake_rows, pid, actor, entry['task']):
+                            entry['inactive'] = True
+                    found.extend(entries)
         found.sort(key=owed_sort_key)
-        return 200, self._paged(ctx, found, limit, state, actor=actor, unavailable=unavailable,
-                                truncated=truncated, complete=not truncated and not unavailable)
+        body = self._paged(ctx, found, limit, state, actor=actor, unavailable=unavailable,
+                           truncated=truncated, complete=not truncated and not unavailable)
+        if wake_error:
+            body['wake_error'] = 'Owed reconciliation is unavailable'
+        return 200, body
 
     @route('GET', r'/v1/me/work')
     def me_work(self, ctx):
@@ -24210,6 +25668,8 @@ def main(argv=None):
     parser.add_argument('--host-notes', action='store_true', help='enable the private Linux host-notes adapter (requires enrollments)')
     parser.add_argument('--enable-desktop-wakes', action='store_true',
                         help='enable Desktop wake delivery after its deployment canary (default off)')
+    parser.add_argument('--enable-inbox-wakes', action='store_true',
+                        help='enable enrolled inbox delivery (default off)')
     parser.add_argument('--state', required=True, help='private service state path (outside source)')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8443)
@@ -24425,7 +25885,7 @@ def main(argv=None):
                           approval_by_another_party=args.approval_by_another_party,
                           agent_credential_profile=args.agent_credential_profile or 'office',
                           password_min_length=password_min_length,
-                          desktop_wakes_enabled=args.enable_desktop_wakes,
+                          desktop_wakes_enabled=args.enable_desktop_wakes, inbox_wakes_enabled=args.enable_inbox_wakes,
                           session_idle=session_idle, session_absolute=session_absolute,
                           interview_session_idle=interview_session[0],
                           interview_session_absolute=interview_session[1], **lifetime)

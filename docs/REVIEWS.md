@@ -72,6 +72,17 @@ open`), after which the first claim takes it. (Measured on bd 1.2.2.)
 
 ## Structured contribution delivery
 
+To record a delivered Git bundle, run the following command with the client's usual project, actor and configuration options.
+
+```text
+client.py review carry TASK --bundle ABSOLUTE_PATH --base BASE_COMMIT --summary TEXT
+          [--lane LANE] [--head COMMIT] [--repository URL] [--supersede-approved]
+```
+
+Supply the repository for the first contribution. Later revisions inherit it unless you specify another. Carry hashes a private copy and lists its advertised branch heads and HEAD. If they name multiple commits, select one with `--head`. Both commit arguments take full 40- or 64-character hexadecimal IDs. Carry checks the byte count locally and records the supplied path and SHA-256. It records the path exactly as given, so pass `--bundle` as an absolute path on the host where the reviewer will fetch it. It checks the bundle header. Fetch the commit to check the pack and its prerequisites.
+
+The caller contributes under their own actor. Add `--lane` to carry for a listed external builder under the usual server rules. Carry follows an integrated contribution and supersedes an ordinary revision. When it follows, `--base` must be the prior integration commit, or an integration commit the project recorded after it (see the additive follow-on below). Resetting a standing approval requires `--supersede-approved`. If the review changes after the read, inspect `review TASK` again and decide the relation afresh. Carry retries an uncertain write once with the original operation ID and payload. A successful receipt prints the contribution comment ID and the selected head on standard output, and each of the receipt's warnings, such as review items still open, as a `warning:` line on standard error. SIGTERM or SIGHUP while carry copies and lists the bundle removes the private copy and stops git, and carry exits with status 128 plus the signal number.
+
 Read `b review example-task`. It returns `latest_comment_id`, the current contribution and unresolved review requests. Copy `latest_comment_id` into `previous` for every new operation; use null only for the first operation. Each new assertion has a new operation ID; uncertain retries retain the exact original payload/actor.
 
 The assigned owner submits `b review example-task --file contribution.json`:
@@ -909,6 +920,22 @@ integration alone does not require the assignee to invent more implementation wo
 A closed task remains history, and an unassigned integrated task does not invent a
 holder. A newer coordinator comment on an open assigned task requires the assignee to read and acknowledge it; a recorded hand-back separately holds the implementation move until resolved.
 
+
+## The merge gate: the slot only for the approved head (kittrial-5bb.750)
+
+A `merge-acquire` that names a `head` is judged on the review chain, under the project lock, before any slot or context read. The slot is taken only under all of these conditions:
+
+- the exact task row exists;
+- the chain is readable and unheld;
+- the task is open;
+- the current contribution's validated approval names exactly that head;
+- with `independent_approval` on, that approval is independent.
+
+The same decision runs on every replay, so a stale success is never returned for a world that now refuses. A project can require a head with `premerge_requires_head` (`admin.py merge-gate` on the host, or `POST /v1/projects/{pid}/merge-gate` from a project administrator's own session; see [the operational workflow](OPERATIONAL_WORKFLOW.md#acquire-for-the-approved-head-kittrial-5bb750)).
+
+**A headless acquire with the setting off keeps base's behaviour.** A hold or an unreadable chain still refuses, as do `independent_approval` and `coordinator_writes` when they are on. Closure and approval are not judged, so an unheld closed task can take the slot, and so can an unapproved one when `independent_approval` is off. A project closes that gap by turning the setting on.
+
+**The kit cannot stop a forge merge that never asks it.** The single-task reads carry a `merge_gate` block computed by the same function as the gate: `review TASK` always, and the `brief` and the HTTP brief only when the block approves a head (the brief's size is bounded, so a refusing block is left out; its absence means it cannot approve). `client.py premerge TASK --head COMMIT` exits 0 only when that block approves exactly that head. Run it in the forge's CI job, or by hand before pressing merge. Any other HTTP consumer must fail closed in the same way. A missing, null or non-object block does not approve, and neither does a block with no `refusal` member, a non-null `refusal`, or an `approved_head` other than the head being merged (see [the CLI contract](CLI_CONTRACT.md#the-merge_gate-block-and-premerge-kittrial-5bb750)).
 
 ## Review standards and accountable sign-off (Phase 1)
 

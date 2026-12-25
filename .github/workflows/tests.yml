@@ -30,6 +30,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -X utf8 tests/run_ci.py
+      # The per-test result file (kittrial-2lqz), kept for a failed run too: an approval names it.
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: test-results-${{ matrix.os }}-${{ matrix.python }}
+          path: dist/test-results.json
+          if-no-files-found: error
   clock-shift:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -45,7 +52,7 @@ jobs:
       - run: python -X utf8 tools/clock_shift_run.py --days 30 --tier fast --portable --module-timeout 240 --total-budget 600
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [unit, clock-shift]
+    needs: [unit, native, clock-shift]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -62,3 +69,45 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" orchestra.zip orchestra.tar.gz SHA256SUMS --verify-tag --prerelease --title "Orchestra $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # Full history so the two pre-VOID compatibility tests can export the
+          # kit from the repository's own history (tests/test_lifecycle_voids_native.py)
+          # instead of skipping for want of ORCHESTRA_F0_REVIEW_BASE.
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22.22.1'
+          package-manager-cache: false
+      - name: Provision pinned bd and dolt
+        run: |
+          BD_ROOT="${RUNNER_TEMP}/orchestra-native-bd"
+          rm -rf "$BD_ROOT"
+          python -X utf8 tests/run_ci.py --provision "$BD_ROOT" --provision-only --github-env "$GITHUB_ENV"
+      - name: Export pinned checkpoint rollback checkout
+        run: |
+          ROLLBACK_KIT="${RUNNER_TEMP}/orchestra-checkpoint-rollback-cd980cd"
+          rm -rf "$ROLLBACK_KIT"
+          mkdir -p "$ROLLBACK_KIT"
+          git archive cd980cd57670d9c24f26b6b1b9e715c9ebc6fe3e | tar -x -C "$ROLLBACK_KIT"
+          echo "ORCHESTRA_CHECKPOINT_ROLLBACK_KIT=$ROLLBACK_KIT" >> "$GITHUB_ENV"
+      - name: Run native shard ${{ matrix.shard }} of 8
+        run: python -X utf8 tests/run_ci.py --native --shard "${{ matrix.shard }}" --shards 8
+      # The shard's own per-test result file; every test is in the file of exactly one shard.
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: test-results-native-${{ matrix.shard }}
+          path: dist/test-results.json
+          if-no-files-found: error

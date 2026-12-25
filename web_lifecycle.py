@@ -11,9 +11,10 @@ from requirements import content_hash
 
 
 class LifecycleError(ValueError):
-    def __init__(self, status, message):
+    def __init__(self, status, message, refused=None):
         super().__init__(message)
         self.status = status
+        self.refused = refused           # the refusal's type, where a caller acts on it (kittrial-2lqz)
 
 
 class LifecycleUncertain(RuntimeError):
@@ -26,7 +27,7 @@ FIELDS = {'read': {'task'},
           'check': {'task'},
           'scope': {'task', 'scope', 'expected_scope_token', 'evidence', 'provenance'},
           'fact': {'task', 'dimension', 'value', 'scope', 'evidence', 'provenance'}}
-OPTIONAL = {'check': {'target'}, 'scope': {'note'}, 'fact': {'note', 'trigger'}}
+OPTIONAL = {'check': {'target'}, 'scope': {'note'}, 'fact': {'note', 'trigger', 'run_evidence'}}
 
 #: The honest rows for what the server cannot see. They are never a pass.
 UNCHECKED = (
@@ -76,6 +77,7 @@ def validate(body, actor=None, operation_id=None):
             if key in body:
                 native[key] = body[key]
         lifecycle.validate_payload(native)
+        lifecycle.run_evidence.check_fact_fields(native)
         # Native compatibility permits historical pointer lists. Bound new HTTP
         # inputs here without changing how those old events validate or read.
         if len(native['evidence']) > 50:
@@ -265,9 +267,11 @@ def read(task, actor, run, project, *, coordinate=False, mark_writes=False,
             lifecycle.require_unheld_fact(issue, dimension, task, operators=operators, journal=project)
         except ValueError as error:
             hold_refusals[dimension] = str(error)
-    from coordination import require_unheld_merge_task
+    from coordination import merge_task_row, require_unheld_merge_task
     try:
-        require_unheld_merge_task(issue, task, operators, project)
+        # kittrial-jszp: the merge-acquire receipt replays read this; a duplicated row
+        # is refused as the acquire refuses it (task_state above takes the first row).
+        require_unheld_merge_task(merge_task_row(rows, task), task, operators, project)
     except ValueError as error:
         hold_refusals['merge-acquire'] = str(error)
     affordances = {}
@@ -515,7 +519,8 @@ def integration_check(task, actor, run, project, *, target=None, project_name=No
 
 
 def apply(body, actor, run, project, project_name, operation_id, *, authority,
-          parties, mark_writes=False, operators=None, owners=None, by_agent=None):
+          parties, mark_writes=False, operators=None, owners=None, by_agent=None,
+          ci_gate=lifecycle.run_evidence._NOT_PASSED, review_writes=lifecycle.run_evidence._NOT_PASSED):
     operation, payload = validate(body, actor, operation_id)
     if operation == 'read':
         raise LifecycleError(422, 'Use the lifecycle read path')
@@ -562,12 +567,14 @@ def apply(body, actor, run, project, project_name, operation_id, *, authority,
     # remain on this route too. Web authority/approval checks above are mandatory
     # regardless of the optional host author/independence switches.
     try:
-        result = lifecycle.apply_native(payload, actor, run, operators=operators, journal=project)
+        result = lifecycle.apply_native(payload, actor, run, operators=operators, journal=project, owners=owners,
+                                        ci_gate=ci_gate, review_writes=review_writes)
     except ValueError as error:
         if getattr(run, 'attempted_write', None) is False:
             # Preserve the shared native refusal sentence in full. A refusal
             # after a possible write must remain uncertain in the guarded path.
-            raise LifecycleError(409, str(error)) from None
+            raise LifecycleError(409, str(error), 'run-evidence' if isinstance(
+                error, lifecycle.run_evidence.RunEvidenceRefusal) else None) from None
         raise LifecycleUncertain('Native lifecycle effect is unconfirmed: ' + str(error)) from error
     if marked:
         try:

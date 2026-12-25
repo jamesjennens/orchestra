@@ -1,6 +1,7 @@
 """Review/contribution transport and bounded current work queues."""
 import external_lanes
 import argparse
+import functools
 import json
 from datetime import datetime, timezone
 import record_json
@@ -1095,6 +1096,15 @@ def owed(rows, actor, registry, args, *, operators=None, owners=None, authority_
                 'unavailable': [{'project': project, 'reason': 'unexpected_shape'}],
                 'truncated': False, 'complete': False, 'next_cursor': None}
     entries.sort(key=owed_sort_key)
+    from overdue_inbox import inactive, undelivered
+    marks = (authority_state or {}).get('wake_undelivered') or {}
+    wake_rows = (authority_state or {}).get('wake_requests') or {}
+    for entry in entries:
+        mark = undelivered(marks, project, actor, entry['task'])
+        if mark:
+            entry['undelivered'] = mark
+        if inactive(wake_rows, project, actor, entry['task']):
+            entry['inactive'] = True
     unavailable = ([{'project': project, 'reason': 'unreadable_tasks', 'tasks': project_unreadable}]
                    if project_unreadable else [])
     truncated = project_truncated or len(entries) > a.limit
@@ -1370,7 +1380,12 @@ def help_payload(action='work'):
                                  'contribute', 'request-changes', 'respond', 'approve',
                                  'withdraw', 'request-review', 'resolve-item', 'decline-review',
                                  'recommend', 'attest', 'hold', 'release-hold']
+        from run_evidence import REVIEW_FIELDS, STAMP
         payload['notes'] = [
+            'Run evidence (kittrial-2lqz), beside optional_fields: ' + '; '.join(
+                '%s takes %s' % (name, ', '.join(sorted(REVIEW_FIELDS[name] - {STAMP}))) for name in ('contribute', 'approve')) +
+            '. run_evidence is {run_id, tested_sha, file_sha256} of a test-results-v1 file attached to the task; '
+            'run_evidence_override is {record: OVERRIDE, reason}, for a listed operator, over SSH only.',
             'Contribution payloads use contribution = the contribution record comment_id, '
             'never a Git SHA and never latest_comment_id.',
             'A JSON file attachment is required for every operation except read and rounds.',
@@ -2241,6 +2256,16 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             named['plan_answer_pending'] = True
         own_coordinator_move = (a.mine and a.attention and role == 'coordinator'
                                 and coordinator_allowed(owner) and actor_holds(named.get('next_actor_id'), owner))
+        if a.attention:
+            # kittrial-5bb.748: a decision's own due-date item, a second item beside any move or wait item.
+            # Appended BEFORE the keep condition below, which stays unchanged: a coordinator's `--mine
+            # --attention` lists the item for a row it does not hold, and the row never pads its work items.
+            # It precedes the move or wait item appended below; InProcessBackend.deadline_snapshot keeps the
+            # same order, so a deadline_order tie cuts the same item at the 1,000 bound (r2 BR-1).
+            import decision_due
+            decision_item = decision_due.attention(row, now)
+            if decision_item and (attention_service or attention_for(decision_item, actor, coordinator_allowed(actor))):
+                deadlines.append(decision_item)
         if coordinator_candidate and not (plan_wait or own_coordinator_move
                                           or (a.attention and named.get('move_needs_triage'))):
             continue
@@ -2422,6 +2447,17 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         result['deadline_attention'] = {'items': deadlines[start:bound], 'total': len(deadlines),
                                         'complete': not attention_service or len(deadlines) <= bound,
                                         'next_offset': bound if not attention_service and bound < len(deadlines) else None}
+        if not attention_service:
+            from overdue_inbox import inactive, undelivered
+            marks = (authority_state or {}).get('wake_undelivered') or {}
+            wake_rows = (authority_state or {}).get('wake_requests') or {}
+            for entry in result['items'] + result['deadline_attention']['items']:
+                task = entry.get('task')
+                mark = undelivered(marks, project, actor, task)
+                if mark:
+                    entry['undelivered'] = mark
+                if inactive(wake_rows, project, actor, task):
+                    entry['inactive'] = True
     if a.wake_candidates:
         result['wake_candidates'] = {'items': candidates[:1000],
                                      'complete': wake_complete and not unparseable_count and len(candidates) <= 1000}
@@ -2522,7 +2558,11 @@ def _scores_coordinators(operators, authority_state, project_name, authority_clo
     as the service that sent the request judges, not on a clock of the endpoint's own), the
     host clock alone where the request carries none, as the endpoint's own ``decide`` does.
     The actor a request names is never in this set for being named: who may WRITE a void by
-    another party's standing is the live caller alone (``execute``, below).
+    another party's standing is the live caller alone (``execute``, below). The fold asks for this
+    set for one thing alone, a void record of an older kit that carries no evidence, which is
+    judged live as it was; a record written with its evidence keeps the validity it had when it
+    was written, whatever became of the grant, the role, the account or the key since
+    (kittrial-5bb.669).
     """
     import time
     from http_authority import coordinator_grant_holders, still_coordinates
@@ -2542,7 +2582,8 @@ def _scores_coordinators(operators, authority_state, project_name, authority_clo
                     coords.add(uid)
         # The grant lives with the project (``coordinator_grants``) and is judged live, as the
         # service judges it (Slice 1 r5, review item 1): a revoked grant, a lowered account or a
-        # lapsed credential ends the standing at the next read, as a membership does.
+        # lapsed credential ends the standing at the next WRITE, as a membership does (a void
+        # already written keeps the evidence of its moment, kittrial-5bb.669).
         now, raw_now = authority_clock if authority_clock is not None else (None, None)
         now = time.time() if now is None else now
         coords |= coordinator_grant_holders(authority_state, project_name, now,
@@ -2574,6 +2615,40 @@ def pin_tool_model(payload,std_extracted):
     if isinstance(carried,dict) and isinstance(carried.get('model_family'),str):
         return 'listed for lane %s'%carried['lane'],carried['model_family']
     return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
+
+
+def scores_nudges(authority_state, project_name):
+    """The project's stalled-prompt nudges as the fold and the cache's context digest read them
+    (kittrial-5bb.650.4): the five fields a nudge is judged and keyed by, and nothing else.
+
+    The ONE normalization of a nudge record for a scores read, on the endpoint and in the web
+    service alike, so a snapshot is cached under the same nudges it was folded with. A document
+    that holds no list for the project has none.
+    """
+    held = authority_state.get('nudges') if isinstance(authority_state, dict) else None
+    raw = held.get(project_name) if isinstance(held, dict) else None
+    return [
+        {'actor': n.get('lane') or n.get('actor'), 'reason': n.get('reason'),
+         'created_at': n.get('created_at'), 'project_id': n.get('project_id', project_name),
+         'id': n.get('id')}
+        for n in (raw if isinstance(raw, list) else ()) if isinstance(n, dict)
+    ]
+
+
+def scores_fold_context(authority_state, project_name, operators, authority_clock=None):
+    """The fold's non-tracker inputs for ``project_name``, as a scores read hands them to
+    ``agent_scores`` (kittrial-5bb.650.4 Slice 2): ``authority_state``, the project's ``nudges``,
+    the ``coordinators`` set and the host's ``operators`` (kittrial-5bb.669), in the shape
+    ``cached_project_scores`` and ``read_warm_project_scores`` take them.
+
+    The brief's warm read is judged by the same digest a scores read caches under, so it must be
+    handed the same inputs. Whoever asks builds them from the same sources as the fold: the
+    authority document the fold judged, the host's operators and the request's clock.
+    """
+    return {'authority_state': authority_state,
+            'nudges': scores_nudges(authority_state, project_name),
+            'coordinators': _scores_coordinators(operators, authority_state, project_name, authority_clock),
+            'operators': operators}
 
 
 def _wake_agent_id(actor, agents):
@@ -2710,14 +2785,26 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
     return dict(lanes_payload, items=enriched) if changed else lanes_payload
 
 
+def _gate_may_be_left_out(function):
+    """``ci_gate=None`` says that the gate could not be read; a caller that leaves the argument out says nothing
+    (kittrial-2lqz, B-4). The published signature keeps its default of None, so the two are told apart here."""
+    @functools.wraps(function)
+    def call(*args,**options):
+        from run_evidence import _NOT_PASSED
+        options.setdefault('ci_gate',_NOT_PASSED)
+        return function(*args,**options)
+    return call
+
+
+@_gate_may_be_left_out
 def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
             attention_bound=None, own_actors=None,nudges=None,
-            full=False,budget_seconds=None,coordinate_holder=None,authority_clock=None,
+            full=False,budget_seconds=None,coordinate_standing=None,authority_clock=None,
             attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None,
-            wake_status_root=None,wake_context=None):
+            wake_status_root=None,wake_context=None,owed_actor=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -2731,10 +2818,13 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
     is not a configured operator, so a lane sees only its own board row. It defaults to
     ``'all'``, so every existing caller is unchanged.
 
-    ``coordinate_holder`` (kittrial-5bb.650.4 Slice 1 r5 review, item 1) is the actor the LIVE
-    caller of a score-assessment void may stand as, decided by the endpoint from the request's
-    descriptor (``http_authority.coordinate_holder``), and ``authority_clock`` the clocks that
-    descriptor carries, ``(now, raw_now)``, for the fold's judgement of grants.
+    ``coordinate_standing`` (kittrial-5bb.650.4 Slice 1 r5 review, item 1; kittrial-5bb.669) is
+    the standing the LIVE caller of a score-assessment void writes its void under, decided by the
+    endpoint from the request's descriptor (``http_authority.coordinate_standing``:
+    ``{'kind', 'holder', 'credential_id'}``), and ``authority_clock`` the clocks that descriptor
+    carries, ``(now, raw_now)``, for the fold's judgement of grants and for the evidence's time.
+    ``operators`` (the host's) is an input of the scores read beside them: a recorded operator
+    un-void reverses a void for a read under the host's operators alone.
 
     ``waiting_now`` (kittrial-5bb.644 r3) is the clock of the ``waiting`` read when the
     caller has one: the 14-day cut that moves a wait to the stale group reads it, so a
@@ -2770,7 +2860,7 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
                     path.parent.parent, path, run, days=parsed['days'], scope=lanes_scope,
                     actor=actor, own_actors=own_actors, authority_state=authority_state,
                     nudges=nudges, coordinators=coordinators, rows_loader=_load_score_rows,
-                    budget_seconds=budget_seconds)
+                    budget_seconds=budget_seconds, operators=operators)
             except agent_scores.ScoresBudgetExceeded:
                 # The caller's work budget ran out before every task was folded: the project was
                 # NOT read within it, and the answer says so instead of a report that is short.
@@ -2814,7 +2904,7 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
                               now=waiting_now)
         if action=='owed':
             from sessions import read_registry
-            return owed(rows,actor,read_registry(path),args,operators=operators,owners=owners,
+            return owed(rows,owed_actor if owed_actor is not None else actor,read_registry(path),args,operators=operators,owners=owners,
                         authority_state=authority_state,journal=path,lanes_scope=lanes_scope,
                         project=path.name,comment_authority=comment_authority,
                         identity_names=identity_names,provenance_writes=provenance_writes,
@@ -2902,9 +2992,15 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
         if args[1:]==['--rounds']:
             from review_rounds import read
             return read(issue,scopes,operators=operators,journal=path)
-        return workflow(issue,scopes,operators=operators,journal=path,
+        result=workflow(issue,scopes,operators=operators,journal=path,
                         actor=actor,independent_approval=independent_approval,owners=owners,
                         provenance_writes=provenance_writes)
+        # kittrial-5bb.750 (C3 extended, D06): the merge gate's own answer for this task, from
+        # the function merge-acquire decides with, so this read and the gate cannot disagree.
+        import merge_gate
+        result['merge_gate']=merge_gate.read_block(issue,operators,path,
+                                                   independent_approval=independent_approval,owners=owners)
+        return result
     if len(args)!=2 or not args[1].startswith('@attachment:'):raise ValueError('A JSON file attachment is required')
     item=attachments.get(args[1].partition(':')[2],{})
     if not isinstance(item,dict) or item.get('flag') not in ('--file','-f') or not isinstance(item.get('text'),str):raise ValueError('Invalid attachment')
@@ -2942,16 +3038,36 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
             return agent_scores.execute_assessment(
                 rows, task, actor, payload, run, independent_check=_independent_pair, owners=None)
         # A void by a caller who is not the assessor is written only when the LIVE caller holds
-        # ``coordinate`` (Slice 1 r5 review, item 1): the host's operators, and the actor the
-        # endpoint decided the request's descriptor may stand as (``coordinate_holder``: the
-        # account of a session, the agent of a granted agent's credential). Nobody else's
-        # standing is lent to the write, and the actor the request names is credited for
-        # nothing: an owner's worker credential, whose actor reads as the owner's, voids by
-        # nobody's standing. What the fold honours is decided per record at read.
-        write_set={name for name in (operators or ()) if isinstance(name,str) and name}
-        if coordinate_holder:
-            write_set.add(coordinate_holder)
-        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=write_set)
+        # ``coordinate`` (Slice 1 r5 review, item 1), and it is written with the authority
+        # evidence of that moment (kittrial-5bb.669): the fold reads the evidence as it stands and
+        # never the live authority again, so a grant taken back, an account lowered or a key
+        # rotated afterwards moves no score, and a new key restores nothing. The evidence names
+        # the standing the endpoint decided the request's descriptor may stand as
+        # (``coordinate_standing``: the account of a session by role, the agent of a granted
+        # agent's credential through that credential), under the clock the descriptor carries, or
+        # else a host operator by the host's own standing, under the host clock. Nobody else's
+        # standing is lent to the write, and the actor the request names is credited for nothing:
+        # an owner's worker credential, whose actor reads as the owner's, voids by nobody's
+        # standing.
+        import time
+        _judged, raw = authority_clock if authority_clock is not None else (None, None)
+        at = raw if raw is not None else time.time()
+        if isinstance(coordinate_standing, dict):
+            write_set = set()
+            if coordinate_standing.get('holder'):
+                kind = coordinate_standing.get('kind')
+                if kind != 'agent-self':
+                    write_set.add(coordinate_standing['holder'])
+                authority = agent_scores.void_authority(
+                    kind, coordinate_standing['holder'],
+                    credential_id=coordinate_standing.get('credential_id'), project=path.name, at=at)
+            else:
+                authority = None
+        else:
+            write_set = {name for name in (operators or ()) if isinstance(name, str) and name}
+            authority = agent_scores.operator_authority(actor, operators, path.name, at=at)
+        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=write_set,
+                                         authority=authority)
     from lifecycle import read_event_rows
     rows=read_event_rows(run)
     from lifecycle import host_snapshot
@@ -2961,8 +3077,13 @@ def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=No
     payload_no_score,_=agent_scores.strip_score_fields(payload)
     cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload_no_score)
     # kittrial-5bb.680 (G2): missing/None ci_gate fails closed on approve; never means 'off'.
-    if cleaned_payload.get('operation')=='approve' and ci_gate is None:
-        raise ValueError('approve refused: project CI gate configuration was not supplied; a missing gate fails closed')
+    # kittrial-2lqz (B-4): and on contribute, which must name its tests where the gate is required.
+    # A gate argument that was left out refuses an approve as before; a contribute then has no gate to answer to.
+    from run_evidence import _NOT_PASSED
+    if ((cleaned_payload.get('operation')=='approve' and ci_gate in (None,_NOT_PASSED))
+            or (cleaned_payload.get('operation')=='contribute' and ci_gate is None)):
+        raise ValueError('%s refused: project CI gate configuration was not supplied; a missing gate fails closed'
+                         %cleaned_payload['operation'])
     std_store=review_standards.HostStandardsStore(path,path.name,shared_loader=review_standards.host_shared_loader_for(path))
     reg_status,_,_=std_store.inspect_register_raw()
     op=cleaned_payload.get('operation')

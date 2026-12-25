@@ -86,7 +86,16 @@ OPEN_ITEM_KIND_PREFIXES = {'open-item': 'Kind: open-item-v1\n',
                            'item-resolution': 'Kind: item-resolution-v1\n',
                            'owner-answer': 'Kind: owner-answer-v1\n',
                            'coordinator-decision': 'Kind: coordinator-decision-v1\n'}
-KIND_PREFIXES = dict(REVIEW_KIND_PREFIXES, **KEYED_KIND_PREFIXES, **PROPOSAL_KIND_PREFIXES)
+# The score records (kittrial-5bb.650.4) whose void a reader honours (kittrial-5bb.669): an
+# ASSESSMENT VOID, and only that, may be voided by a recorded operator un-void - the one way a
+# void made with a compromised credential is reversed. `agent_scores` is the owning module: it
+# drops every void record a valid operator void names from the fold (`_reversed_voids`). The
+# prefix is repeated rather than imported because agent_scores imports this module; test_recovery
+# pins it to reserved_comments. An assessment itself is not voidable this way: the void record
+# is the kit's own mechanism for that, and the assessment kind stays out.
+SCORE_KIND_PREFIXES = {'score-assessment-void': 'Kind: score-assessment-void-v1\n'}
+KIND_PREFIXES = dict(REVIEW_KIND_PREFIXES, **KEYED_KIND_PREFIXES, **PROPOSAL_KIND_PREFIXES,
+                     **SCORE_KIND_PREFIXES)
 FIELDS = {'schema_version', 'operation', 'operation_id', 'task', 'target', 'target_kind',
           'target_sha256', 'original', 'reason', 'disposition', 'operator'}
 ORIGINAL_LIMIT = 60000

@@ -233,6 +233,39 @@ as JSON on stdout, exactly as the usage line and option list say. The `checkpoin
 usage line is `checkpoint TASK --file checkpoint.json [--json]`. Help is data, not a
 `SystemExit`, so it survives the endpoint envelope.
 
+### The `merge_gate` block and `premerge` (kittrial-5bb.750)
+
+The single-task reads carry the server's answer to "may this task's head be merged?":
+
+- the host `review TASK` read, always, with its refusal;
+- the canonical `brief`, copied into `brief_review`, and the HTTP brief, `GET /v1/projects/{project}/tasks/{task}/brief`, as `review.merge_gate`: these two carry it **only when it approves a head** (an explicit null `refusal` and an `approved_head`). The brief has a size bound, so a refusing block is left out of it (kittrial-5bb.750 r2). An absent block means "cannot approve"; read `review TASK` for the refusal.
+
+The `work` queue does not carry it. The block is:
+
+```json
+"merge_gate": {"approved_head": "<lowercase commit or null>",
+               "refusal": null,
+               "contribution": "<comment id or null>",
+               "premerge_requires_head": false}
+```
+
+`refusal`, when it is not null, is `{"code", "sentence"}`, and the code is one of `held`, `chain-unreadable`, `task-closed`, `not-approved`, or `not-independent` (with `independent_approval` on). The block is computed by the same function the `merge-acquire` gate calls, so the two agree. It leaves out the actor-dependent `coordinator_writes` rule, because a read has no acquiring actor; `merge-acquire` stays the authoritative gate.
+
+**Fail closed.** None of the following approves a merge:
+
+- a missing key (an older server);
+- `null` (the in-process backend, which has no merge slot);
+- a block that is not an object;
+- a block with no `refusal` member: an omitted refusal is not a clearance, only an explicit `null` is;
+- a `refusal` that is not null;
+- an `approved_head` that is not canonical, lower-case 40 or 64 hex digits, and exactly the head being merged lowercased (the head you give may be in any case; an upper- or mixed-case `approved_head` never approves, in `premerge` and in the server's own reader alike).
+
+Any HTTP consumer, such as a forge CI job, must apply the same rule.
+
+`client.py premerge TASK --head COMMIT [--json]` applies it. It reads `review TASK` and uses only this block. It exits 0 when the block approves exactly `COMMIT`. It exits 3, with no git run, on each case above, and also when the read fails or its answer has no `stdout`. A head that is not 40 or 64 hex characters is a usage error (exit 2), and nothing is read. With `--json`, the answer goes to stdout either way as `{"task", "head", "approved", "message"}`, plus `refusal` when the block carried a recognised one. That includes a failed read (a transport error, a malformed answer or a nonzero read status): `approved` is false and `message` is the fixed sentence, while stderr keeps the one-line diagnostic below. With `--out FILE`, the answer is written to FILE only when premerge exits 0; on exit 3 (a failed read or a refusal) FILE is neither created nor truncated, as for every `--out` command, and the `--json` answer goes to stdout.
+
+**What premerge prints (kittrial-5bb.750 r2).** Only documented fields, type-checked. A refusal's `code` is shown only when it is one of the codes above (or `task-row` and `head-required`, the acquire's codes); its `sentence` only for such a code, on one line, at most 600 characters, with terminal controls escaped. `--json`'s `refusal` is `{"code"}` or `{"code", "sentence"}`, nothing else. An unrecognised refusal prints a fixed sentence. `approved_head` is named only when it is 40 or 64 hex digits, otherwise as `none`. A failed read prints a fixed sentence and at most the first line of its error, cut to 200 characters and escaped. `premerge` is dispatched by the client itself; it is not a native command.
+
 ### `help`: the commands a contributor may run
 
 `client.py help` (and `client.py --help`) prints every command a contributor may run,
@@ -605,6 +638,45 @@ The recipient, source and due time may be null. An active holder deferral adds
 `verdict-metadata-missing`, `move-overdue`, `wait-overdue` and
 `review-start-overdue`. A task may carry more than one reason.
 
+A decision record (a row of type `decision` or labelled `decision`, not an
+event or gate) gets its own item from its `due_at` and `assignee` fields
+(kittrial-5bb.748). A task may therefore have two items: one for its move or
+wait, one for its decision due date. When both are due at the same instant,
+the decision item comes first on every backend, so a bounded read keeps the
+same items. The decision item has the same fields,
+with `source` null, and one of these reason lists (codes exactly
+`decision-due-overdue`, `decision-due-missing`, `decision-owner-missing` and
+`decision-due-unreadable`):
+
+- `due_at` set but not an ISO-8601 time with seconds and an offset:
+  `decision-due-unreadable`, for the coordinators, with `due_at` null.
+- `due_at` passed, with an owner: `decision-due-overdue`, for the owner
+  (`role` `assignee`, `recipient` the owner).
+- `due_at` passed, with no owner: `decision-due-overdue` and
+  `decision-owner-missing`, for the coordinators.
+- `due_at` not yet passed, with no owner: `decision-owner-missing`, for the
+  coordinators. With an owner: no item.
+- No `due_at`, and the title or description names a date or a slot:
+  `decision-due-missing`, plus `decision-owner-missing` with no owner, for the
+  coordinators, with `due_at` null.
+
+The label `no-dated-action` silences only that last case (the text lint); it
+never hides a decision that has a `due_at`. The lint is advisory: it is read,
+never stored, and never blocks a write. Coordinator items have `role`
+`coordinator` and a null `recipient`. A closed decision has no item.
+
+The owner is the decision's `assignee`: the exact actor id of an agent or the
+`usr_` id of a person, as the reader is matched. A username or a display name
+matches no reader, so the item then reaches only `scope=program` and the
+service read. A parent actor id matches no reader that polls as one of its
+sub-labels: that sub-label reader does not see the item, while a reader
+polling as the parent itself does. A blank assignee
+is no owner. A viewer named as the owner sees their own item; it is read-only.
+Until a decision route exists, the decision's author or a project coordinator
+sets both fields by hand on the coordination host, with a full UTC time:
+`bd update DECISION --due 2026-12-26T14:00:00Z --assignee OWNER`. Neither
+field changes the decision's attestation; never edit its text to add a date.
+
 `GET /v1/projects/{project}/attention` adds `project` to each task item and
 includes overdue inbox notes with `note`, `project`, `due_at` and `reasons:
 ["note-overdue"]`. Program coordinators can pass `scope=program` to include
@@ -626,6 +698,22 @@ turn. Parked lanes and Desktop chats can opt into project
 the next delay in seconds. An empty, complete idle reply can be reused on an
 early retry with the same `since` cursor. Lease steps always read current work. See
 [the wake carrier runbook](../tools/wake/README.md).
+
+The overdue trigger uses an owed episode's start plus its per-project threshold
+(45 minutes by default). `crossed_at` is that computed instant; `observed_at`
+is when a complete snapshot first observed the crossing. A crossing is acted
+on at the next carrier pass or owed read; with neither running, nothing is
+delivered and nothing is marked until one runs. A complete attention read also
+reconciles the caller's owed set. `owed` can show `undelivered` as
+`no-live-carrier` or `enrollment-ended`, and `inactive` only for an inactive
+carrier receipt on that same task and recipient. These are recipient-scoped
+status, not proof that a process was started. The inbox transport is OFF by
+default and the runbook describes its explicit enrollment, limits and watcher.
+The configured inbox directory path must not pass through a symlinked ancestor;
+the writer checks the final directory component and its files without following symlinks.
+Host owed and attention reads show marks already reconciled by the HTTP service;
+they do not trigger reconciliation, so a project with no web service running
+reconciles nothing.
 
 Malformed/conflicting checkpoint history gives null counts. These fields do not
 set review state or lifecycle facts. See [BRIEFINGS.md](BRIEFINGS.md) for limits,

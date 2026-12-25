@@ -54,7 +54,7 @@ EXPECTED_KWONLY = (
     ('nudges', None),
     ('full', False),
     ('budget_seconds', None),
-    ('coordinate_holder', None),
+    ('coordinate_standing', None),
     ('authority_clock', None),
     ('attention_now', None),
     ('waiting_now', None),
@@ -63,6 +63,7 @@ EXPECTED_KWONLY = (
     ('known_names', None),
     ('wake_status_root', None),
     ('wake_context', None),
+    ('owed_actor', None),
 )
 
 

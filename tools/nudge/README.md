@@ -11,22 +11,84 @@ own user, on the host where the lane's terminal is. The contract is `docs/NUDGE_
 Each poll it sends a heartbeat (`POST /v1/me/carrier`, the lanes it reaches), reads its own open
 requests (`GET /v1/me/nudges`), and for each request for a lane in its config it claims it, then:
 
-1. `resume`: types the kit's fixed text and Enter, **only if** the terminal's foreground process is the
-   lane's configured `harness` and the last non-empty screen line matches its `prompt` **in full** (an empty pattern is refused at start), and
-   the pane is not in tmux copy or scroll mode and not dead. The check and the typing are one tmux `if-shell -F`
-   command that prints which branch ran; if the pane turned blocked after the earlier look, nothing is typed. Otherwise it types
-   nothing and answers `failed not-at-prompt`; no terminal at all is `failed no-session`.
+1. `resume`: types the kit's fixed text and Enter in the pane found for the request (see "The target must be
+   exact"). Exactly this is checked, and at these times:
+   - **Before the send**, in separate tmux calls: the pane is not blocked, its foreground process is the lane's
+     configured `harness`, and the last non-empty screen line matches its `prompt` **in full** (an empty pattern is
+     refused at start). This is an observation made before the send: the harness or the screen can change after it,
+     and the foreground and prompt are not looked at again.
+   - **In the same tmux command as the send** (one `if-shell -F`): the pane is on the tmux server it was found on (the
+     server's pid and start time) and is not blocked. Blocked is: in tmux copy or scroll mode, dead, its input turned
+     off (`select-pane -d`), or its window has `synchronize-panes` on (the keys would also go to every other pane of
+     the window). If either fails, nothing is typed.
+   - **The acknowledgement:** that command prints which branch ran, and `delivered` means tmux ran the `send-keys` of
+     the typing branch. It does not say that the harness has read the line; that happens later, in the harness.
+
+   The text is given to `send-keys -l` after `--`, so a text that starts with `-` is typed as it is. Not at the prompt
+   or blocked: nothing is typed and the answer is `failed not-at-prompt`; no terminal, or one that went away on the
+   way (a replaced tmux server included), is `failed no-session`. Only a line that was typed starts the five minutes
+   of point 4.
 2. `restart`: restarts the lane's own `start_command` in the terminal, waits up to a minute for the harness
-   at its prompt, then types the fixed `restart` text (`restarted`); no command or no prompt is
-   `failed start-failed`.
+   at its prompt, then types the fixed `restart` text (`restarted`), all in the one pane found at the beginning. The
+   respawn runs only in the branch of an `if-shell -F` that checks, in the same tmux command, that the server is the
+   one the pane was found on; the typing is checked as in point 1.
+   - `failed start-failed`: the lane has no `start_command`; or tmux refused the respawn and the pane is still there
+     (nothing was started, nothing is waited for); or the harness was not at its prompt within the minute. A pane whose
+     input is off, or whose window has `synchronize-panes` on, stays so through a restart, so it is restarted and then
+     ends here.
+   - `failed no-session`: there was no pane, or it went away or its tmux server was replaced before the respawn, and
+     nothing was started; or the pane went away, or its server was replaced, after the respawn: then the restart was
+     already carried out in it (for example, the command exited at once), and nothing is typed.
+   - `failed not-at-prompt`: the harness reached its prompt, and left it or was blocked before the typing.
 3. A terminal that fails under it (tmux timeout, tmux gone) is answered `failed no-session`; the supervisor does
    not die holding the claim. A request id that is not `nudge-` and 24 hex digits is skipped and never used in a
    URL or a log line.
 4. An unknown message key or message-set version is `unsupported` and nothing is typed. A lane that was
-   typed to in the last five minutes is `coalesced`.
+   typed to in the last five minutes is `coalesced`. The five minutes count from the moment the line was typed, so
+   the wait of a restart does not shorten them.
 
 The text typed is always from `nudge_messages.py` of this kit, never from the server. It never reads a
 task, a comment or the board: it calls those four routes and no others.
+
+## The target must be exact
+
+Each lane's `target` must have one of two forms:
+
+- `=SESSION:` (the active pane of the session with exactly this name). SESSION is 1 to 64 characters, each an ASCII
+  letter, a digit, `_` or `-`. Write the `=` and the `:`.
+- `%N` (a pane id, as `tmux display-message -p '#{pane_id}'` prints it in that pane).
+
+Anything else is **refused at start**: a name without the `=` or the `:` (`orc-x`, `=orc-x`), a window or pane number
+(`=orc-x:0.1`), a session id (`$0`), any other character in the name. The refusal states the two forms and names the
+lane by its position in the file ("lane 3"); it never repeats the lane's key, the target or any other text of the
+config. The program never rewrites a target. Rename a session whose name does not fit, or use its `%N`.
+
+Why (seen on tmux 3.2a): with only `orc-x2` running, `-t orc-x` reached `orc-x2`; and a target with a window or pane
+number that did not exist was answered with another pane of the session.
+
+When a request goes on to terminal work, the supervisor asks tmux once for the target's session name and pane id, and
+for the server that answers (its pid and start time). Requests answered before that do not look the target up: one
+that is `unsupported`, one that is `coalesced`, and a `restart` for a lane with no `start_command`
+(`failed start-failed`). The session name must be exactly SESSION, or the pane id exactly `%N`. Any other answer, or
+none, means there is no session: nothing is typed, nothing is restarted, and a `resume` or a `restart` is answered
+`failed no-session`. Everything after that, the checks, the restart, the wait for the prompt and the typing, goes to
+that one `%N` on that one server, and the name is not looked up again. Before each of these steps the pane is asked
+for by its id; if it is gone, nothing is typed and the answer is `failed no-session`, also when a restart was already
+carried out in it. (kittrial-5bb.755)
+
+A `%N` is unique only during one life of a tmux server: a server started again on the same socket numbers its panes
+from `%0` again. So every tmux command after the first checks the server together with its action, in the same
+command: `display-message` and `capture-pane` print the server's pid and start time with their answer, and the
+typing and the respawn run only in the branch of an `if-shell -F` that compares them. Another server counts as gone:
+nothing more is typed or respawned and the answer is `failed no-session`; but a replacement noticed after the respawn
+comes after a restart that was already carried out in the pane. One replacement is not noticed: tmux gives the start
+time in whole seconds, so a new server that got the old server's pid and started within the same second as it looks
+like the old one. That needs the pid to be reused within one second; it is an accepted residual.
+
+`start_command` is a list of one or more strings, or is left out (then a `restart` is `failed start-failed`). Each
+string must be strict UTF-8 text with no NUL (JSON's `\udcff`, a lone surrogate, is refused: tmux would get text that
+is not UTF-8). Anything else is refused at start in the same way, by the lane's position. The program (the first
+string) must not start with `-`, which tmux would read as an option: give it as a path (`./-x`).
 
 ## The config holds the credential
 
@@ -40,6 +102,6 @@ Get the credential from the account that owns the lane: make an agent for that a
 
 ## Limits of this reference
 
-It is tested with a fake terminal; the tmux adapter is a thin one (`display-message`, `capture-pane`,
-`if-shell` with `send-keys`, `respawn-pane`). Check your harness's prompt pattern by hand before you trust it, as the wake
+It is tested with a fake terminal and on a private tmux server; the tmux adapter is a thin one (`display-message`, `capture-pane`,
+`if-shell` with `send-keys`, `respawn-pane`); the target from the config is only looked up, and the pane id found, on the server found, is what it acts on. Check your harness's prompt pattern by hand before you trust it, as the wake
 README says of its own command. One instance per lane set: it keeps no lock file.

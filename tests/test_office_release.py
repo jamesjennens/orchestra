@@ -1,4 +1,5 @@
 """Offline release build and unprivileged install round trip."""
+import gzip
 import hashlib
 import io
 import json
@@ -21,12 +22,17 @@ def sha(data):
 
 
 def tar_bytes(name, content, mode=0o644):
-    output = io.BytesIO()
-    with tarfile.open(fileobj=output, mode='w:gz') as archive:
+    """A gzip tar of one file; the same arguments give the same bytes at any time (kittrial-5bb.692)."""
+    tar = io.BytesIO()
+    with tarfile.open(fileobj=tar, mode='w') as archive:
         item = tarfile.TarInfo(name)
         item.size = len(content)
         item.mode = mode
+        item.mtime = 0
         archive.addfile(item, io.BytesIO(content))
+    output = io.BytesIO()
+    with gzip.GzipFile(filename='', fileobj=output, mode='wb', mtime=0) as compressed:   # 'w:gz' stamps the clock
+        compressed.write(tar.getvalue())
     return output.getvalue()
 
 

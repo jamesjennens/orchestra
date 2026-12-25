@@ -1,0 +1,4 @@
+lane1 orc-lane1 host=HOST boot=yes bypass=no agent=AGENT launcher=/home/OWNER/.orchestra/lanes/launch/orc-lane1.sh run=/usr/local/share/orchestra/run-lane1.sh role=/usr/local/share/orchestra/prompts/lane1.role.txt a free note begins at the first word that is not key=value
+lane2 orc-lane2 host=HOST boot=yes bypass=yes agent=AGENT,OTHER_AGENT gap=120 launcher=/home/OWNER/.orchestra/lanes/launch/orc-lane2.sh run=/usr/local/share/orchestra/run-lane2.sh role=/usr/local/share/orchestra/prompts/lane2.role.txt
+lane2 orc-lane3 host=HOST boot=no bypass=no agent=none a session that runs no agent and is not expected after a boot
+lane4 orc-lane4 a row in the old form still works: it is expected after a boot and has no launcher

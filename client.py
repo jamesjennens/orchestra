@@ -324,7 +324,7 @@ def _design_document_args(args):
     rest[files[0]+1]=handle.name
     return rest,document,handle.name
 
-def _wire(project,actor,args,action,path,document=None):
+def _wire(project,actor,args,action,path,document=None,*,review_payload=None):
     # Same actor rule as the endpoint, enforced here too: a rejected actor must not
     # reach the transport layer, and never reaches the server as a shell word.
     registering=action=='session' and args[:1]==['register']
@@ -351,7 +351,10 @@ def _wire(project,actor,args,action,path,document=None):
             else:normalized.append(token)
             position+=1
         args=normalized
-    if action == 'find':
+    if review_payload is not None:
+        converted = [*args, '@attachment:0']
+        attachments = {'0': {'flag': '--file', 'text': json.dumps(review_payload, ensure_ascii=False)}}
+    elif action == 'find':
         # Find accepts literal arguments only. Unsupported file flags must reach
         # its closed parser without opening a local file in this standalone client.
         converted, attachments = list(args), {}
@@ -442,6 +445,10 @@ def _interpreter_refusal(returncode,stdout,stderr,config):
 def request(config,project,actor,args,action='bd',path=None):
     return _send(config,_wire(project,actor,args,action,path))
 
+class UncertainResponse(RuntimeError):
+    """The endpoint may already have applied the request."""
+
+
 def _send(config,wire):
     """One request already on the wire (request, and a design document's propose or revise)."""
     argv,label = _argv(config)
@@ -451,13 +458,13 @@ def _send(config,wire):
         p = subprocess.run(argv,shell=False,input=wire,text=True,encoding='utf-8',capture_output=True,timeout=TIMEOUT,
                            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f'{label} timed out; outcome may be uncertain. Inspect state; do not blindly retry mutations.') from None
+        raise UncertainResponse(f'{label} timed out; outcome may be uncertain. Inspect state; do not blindly retry mutations.') from None
     if p.returncode:
         too_old=_interpreter_refusal(p.returncode,p.stdout,p.stderr,config)
         if too_old:raise RuntimeError(f'{label}: {too_old}')
-        raise RuntimeError(f'{label} failed ({p.returncode}); outcome may be uncertain. {server_text(p.stderr[:1000])}')
+        raise UncertainResponse(f'{label} failed ({p.returncode}); outcome may be uncertain. {server_text(p.stderr[:1000])}')
     try:return json.loads(p.stdout)
-    except json.JSONDecodeError:raise RuntimeError('Invalid endpoint response; inspect state before retrying.') from None
+    except json.JSONDecodeError:raise UncertainResponse('Invalid endpoint response; inspect state before retrying.') from None
 
 # Capability subcommands answered by the coordination endpoint (.60 slices 1a/1b, and the
 # lookup-miss log `misses`, kittrial-5bb.77); lookup, resolve and index stay in the client
@@ -2076,8 +2083,16 @@ def contributor_command_help(command):
     listed_usage, description = next(item for item in CONTRIBUTOR_COMMANDS
                                      if item[0].split()[0] == command)
     usage = _COMMAND_HELP_USAGE.get(command, listed_usage)
-    return ('usage: %s\n\n%s\n\noptions:\n  -h, --help  show this help message and exit\n'
-            % (usage, description))
+    return ('usage: %s\n\n%s\n%s\noptions:\n  -h, --help  show this help message and exit\n'
+            % (usage, description, _COMMAND_HELP_MORE.get(command, '')))
+
+
+# Further forms a command's help names after its description (kittrial-5bb.750 r3, OR-14).
+_COMMAND_HELP_MORE = {
+    'review': ('\nreview carry TASK --bundle ABSOLUTE-PATH --base COMMIT --summary TEXT [--lane LANE]\n'
+               '             [--head COMMIT] [--repository URL] [--supersede-approved]\n'
+               '  record a delivered Git bundle as a contribution (docs REVIEWS, structured contribution delivery)\n'),
+}
 
 
 # -- task files over SSH (kittrial-5bb.384, docs/TASK_FILES_DESIGN.md 3b option B) ------------------------
@@ -2350,6 +2365,438 @@ def _standards_inspect_commit(args, out_path=None):
     return 0
 
 
+# The client ships standalone. Match the host observer’s bounds and bundle signature.
+BUNDLE_MAX_BYTES = 2 * 1024 ** 3
+BUNDLE_BLOCK_BYTES = 1024 * 1024
+BUNDLE_GIT_TIMEOUT = 60
+BUNDLE_SIGNATURE = re.compile(rb'# v[23] git bundle')
+CARRY_COMMIT = re.compile(r'(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})')
+CARRY_REFS_SHOWN = 10
+
+
+# Copy of record_json.nesting, check and loads (kittrial-5bb.108); client.py ships standalone.
+# The review read and the write receipt can carry record and comment text other people wrote.
+JSON_NESTING_MAX = 64
+JSON_NESTING_MESSAGE = 'JSON nested too deeply (more than %d levels)' % JSON_NESTING_MAX
+_JSON_NESTING_TOKEN = re.compile(r'\\.|["\[\]{}]', re.DOTALL)
+
+
+def guarded_json_loads(text):
+    """Parse text somebody else wrote: bounded nesting, and never a RecursionError."""
+    scan = text.decode('utf-8', 'replace') if isinstance(text, (bytes, bytearray)) else text
+    if isinstance(scan, str) and scan.count('[') + scan.count('{') > JSON_NESTING_MAX:
+        depth = 0
+        in_string = False
+        for match in _JSON_NESTING_TOKEN.finditer(scan):
+            token = match.group()
+            if token == '"':
+                in_string = not in_string
+            elif in_string or token[0] == '\\':
+                continue
+            elif token in '[{':
+                depth += 1
+                if depth > JSON_NESTING_MAX:
+                    raise ValueError(JSON_NESTING_MESSAGE)
+            elif depth:
+                depth -= 1
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError(JSON_NESTING_MESSAGE) from None
+
+
+def bundle_heads(raw):
+    heads = []
+    for line in str(raw or '').splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and CARRY_COMMIT.fullmatch(parts[0]):
+            heads.append({'commit': parts[0].lower(), 'ref': parts[1]})
+    return heads
+
+
+def _private_bundle_git(args):
+    directory = Path(args[-1]).parent
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='',
+               GIT_NO_LAZY_FETCH='1', GIT_PROTOCOL_FROM_USER='0', GIT_TERMINAL_PROMPT='0',
+               GIT_CEILING_DIRECTORIES=str(directory.parent))
+    argv = ['git', '--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
+            '-c', 'core.hooksPath=' + os.devnull, '-c', 'protocol.allow=never', '-c', 'diff.external=',
+            *args]
+    try:
+        result = subprocess.run(argv, cwd=directory, env=env, capture_output=True, timeout=BUNDLE_GIT_TIMEOUT,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired:
+        raise ValueError('git bundle list-heads timed out') from None
+    if result.returncode:
+        raise ValueError(result.stderr[:500].decode('utf-8', 'replace').strip() or 'git bundle list-heads failed')
+    return result.stdout.decode('utf-8', 'replace')
+
+
+def observe_bundle_private(path, git=None):
+    """Hash, count and list the same private copy, including for a concurrently replaced source."""
+    import stat
+    import tempfile
+    if os.path.islink(path):
+        raise ValueError('Delivered bundle must not be a symlink')
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+             | getattr(os, 'O_BINARY', 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError('Delivered bundle is not a readable file: %s' % path) from exc
+    # fstat precedes fdopen: even a directory that a buffered reader would refuse
+    # immediately has exactly one fd owner throughout.
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Delivered bundle is not a regular file: %s' % path)
+        limit_error = 'Delivered bundle exceeds the %d-byte observation limit' % BUNDLE_MAX_BYTES
+        if info.st_size > BUNDLE_MAX_BYTES:
+            raise ValueError(limit_error)
+        with os.fdopen(fd, 'rb', closefd=False) as source, tempfile.TemporaryDirectory() as directory:
+            first = source.readline(200)
+            if not BUNDLE_SIGNATURE.match(first):
+                raise ValueError('Delivered file has no git bundle signature')
+            copy = Path(directory).absolute() / 'delivery.bundle'
+            digest = hashlib.sha256()
+            size = 0
+            with copy.open('xb') as target:
+                block = first
+                while block:
+                    size += len(block)
+                    if size > BUNDLE_MAX_BYTES:
+                        raise ValueError(limit_error)
+                    target.write(block)
+                    digest.update(block)
+                    block = source.read(min(BUNDLE_BLOCK_BYTES, BUNDLE_MAX_BYTES - size + 1))
+                target.flush()
+                os.fsync(target.fileno())
+                if os.fstat(target.fileno()).st_size != size:
+                    raise ValueError('Private bundle size differs from the byte count copied')
+            runner = _private_bundle_git if git is None else git
+            raw = runner(['bundle', 'list-heads', '--', str(copy)])
+            return dict(path=os.fspath(path), bytes=size, sha256=digest.hexdigest(),
+                        heads=bundle_heads(raw), heads_error=None)
+    finally:
+        os.close(fd)
+
+
+class CarrySignal(BaseException):
+    """SIGTERM or SIGHUP during the bundle observation (kittrial-5bb.750 r3, OR-6).
+
+    A BaseException, so the private directory's ``with`` and subprocess.run's kill-on-exception
+    both run, as they do for KeyboardInterrupt."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _observe_with_signals(path):
+    """observe_bundle_private, with SIGTERM and SIGHUP raised as CarrySignal while it runs.
+
+    Only a signal left at its default action is mapped: one the caller ignores (nohup) stays ignored.
+    Each handler is restored afterwards."""
+    import signal
+    import threading
+    installed = {}
+    def interrupt(signum, frame):
+        raise CarrySignal(signum)
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ('SIGTERM', 'SIGHUP'):
+                signum = getattr(signal, name, None)
+                if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
+                    installed[signum] = signal.signal(signum, interrupt)
+        return observe_bundle_private(path)
+    finally:
+        for signum, previous in installed.items():
+            signal.signal(signum, previous)
+
+
+def _carry_commit(value):
+    if not CARRY_COMMIT.fullmatch(value):
+        raise argparse.ArgumentTypeError('expected a full 40- or 64-character hexadecimal commit')
+    return value.lower()
+
+
+def _carry_head(observation, explicit):
+    if observation['heads_error']:
+        raise ValueError(observation['heads_error'])
+    heads = observation['heads']
+    candidates = {head['commit'] for head in heads
+                  if head['ref'] == 'HEAD' or head['ref'].startswith('refs/heads/')}
+    if not candidates:
+        refs = _carry_listed([head['ref'] for head in heads]) or '(none)'
+        raise ValueError('Bundle advertises no branch head or HEAD. Advertised refs: ' + refs)
+    if explicit is not None:
+        if explicit not in candidates:
+            raise ValueError('The requested head %s is not an advertised branch head or HEAD' % explicit)
+        return explicit
+    if len(candidates) != 1:
+        raise ValueError('Supply --head to choose among ' + _carry_listed(sorted(candidates)))
+    return next(iter(candidates))
+
+
+def _carry_listed(names):
+    """The first CARRY_REFS_SHOWN names and the count: a crafted bundle may advertise any number of refs."""
+    text = ', '.join(name[:200] for name in names[:CARRY_REFS_SHOWN])
+    if len(names) > CARRY_REFS_SHOWN:
+        text += ' and %d more (%d in all)' % (len(names) - CARRY_REFS_SHOWN, len(names))
+    return text
+
+
+def _carry_record(options, observation, head, state):
+    import uuid
+    required = {'contribution', 'latest_comment_id', 'review_state', 'workflow_state'}
+    if not isinstance(state, dict) or not required.issubset(state):
+        raise ValueError('Incomplete review response. Read review %s again before carrying.' % options.task)
+    prior = state['contribution']
+    relation = {'supersedes': None}
+    if prior is not None:
+        if not isinstance(prior, dict) or not prior.get('comment_id'):
+            raise ValueError('Review response is missing the current contribution id')
+        if state['review_state'] == 'integrated':
+            relation['follows'] = prior['comment_id']
+        else:
+            if (state['workflow_state'] in ('awaiting-integration', 'held') and state.get('approval_move')
+                    and not options.supersede_approved):
+                raise ValueError('A new revision would reset the standing approval. Use --supersede-approved to proceed.')
+            relation['supersedes'] = prior['comment_id']
+    repository = options.repository if options.repository is not None else (prior or {}).get('repository')
+    if not repository:
+        raise ValueError('supply --repository; this task has no earlier contribution to take it from')
+    payload = dict(schema_version=1, task=options.task, operation='contribute', operation_id=str(uuid.uuid4()),
+                   previous=state['latest_comment_id'], repository=repository, summary=options.summary,
+                   commit=head, base_commit=options.base,
+                   delivery=dict(kind='bundle', path=options.bundle, sha256=observation['sha256']), **relation)
+    if options.lane is not None:
+        payload['carried_for'] = {'lane': options.lane}
+    return payload
+
+
+def _carry_post(config, wire, task):
+    advice = 'Read review %s again and decide the relation afresh.' % task
+    for attempt in range(2):
+        try:
+            response = _send(config, wire)
+            if not isinstance(response, dict) or type(response.get('returncode')) is not int:
+                raise UncertainResponse('Invalid endpoint response after the review write')
+            if response['returncode'] == 124:
+                raise UncertainResponse(response.get('stderr') or 'Review write outcome is uncertain')
+            if response['returncode']:
+                message = response.get('stderr') or 'Review write refused'
+                # endpoint.py serializes the exception and its canonical detail line.
+                if message.startswith('StaleReviewPrevious:'):
+                    message = message.rstrip() + '\n' + advice
+                raise ValueError(message)
+            try:
+                receipt = guarded_json_loads(response['stdout'])
+            except (KeyError, ValueError, TypeError):
+                receipt = None
+            if not isinstance(receipt, dict) or not isinstance(receipt.get('comment_id'), str) or not receipt['comment_id']:
+                raise UncertainResponse('Review write returned no comment id. Inspect review %s.' % task)
+            return receipt
+        except UncertainResponse:
+            if attempt:
+                raise
+
+
+#: kittrial-5bb.750: the sentence when a read carries no usable merge-gate answer. Fail closed:
+#: an older server, the in-process backend and anything not an object never approve.
+PREMERGE_NO_BLOCK = 'the server does not expose its merge-gate answer, so premerge cannot approve'
+
+
+def _local_config(path):
+    """The client's local configuration document (review carry and premerge read it alike)."""
+    return json.loads(Path(path).read_text())
+
+
+#: The refusal codes a merge_gate block may carry (merge_gate.MARKED_CODES and the read block's
+#: ``not-independent``). r2 (C-R750S2-07): any other code is not echoed.
+PREMERGE_REFUSAL_CODES = ('held', 'chain-unreadable', 'task-row', 'task-closed', 'head-required', 'not-approved',
+                          'not-independent')
+#: The longest refusal sentence premerge shows, and the longest line of a failed read's stderr.
+PREMERGE_SENTENCE_MAX = 600
+PREMERGE_STDERR_MAX = 200
+PREMERGE_HEAD = re.compile(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})')
+#: r3 (C-R750S2-20): the only approved_head that can approve, as merge_gate.CANONICAL_HEAD:
+#: lower-case, 40 or 64 hex, compared as the server sent it. PREMERGE_HEAD only decides
+#: whether a value is safe to print.
+PREMERGE_CANONICAL_HEAD = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
+PREMERGE_UNKNOWN_REFUSAL = 'the server refused with an answer premerge does not recognise, so premerge cannot approve'
+PREMERGE_READ_FAILED = 'the review read failed, so premerge cannot approve'
+
+
+def _one_line(text, limit):
+    """The first line of ``text``, cut to ``limit`` characters and escaped for a terminal."""
+    first = text.split('\n', 1)[0].split('\r', 1)[0]
+    if len(first) > limit:
+        first = first[:limit] + '...'
+    return server_text(first)
+
+
+def premerge_refusal(block):
+    """``(code, sentence)`` of a block's refusal, only as documented (r2, C-R750S2-07).
+
+    ``code`` is one of :data:`PREMERGE_REFUSAL_CODES`, or ``None`` when the refusal is not a
+    recognised object; ``sentence`` is the server's sentence for a recognised code when it is
+    a string (one line, cut, escaped), else ``None``. Nothing else of the refusal is used.
+    """
+    refusal = block.get('refusal') if isinstance(block, dict) else None
+    if not isinstance(refusal, dict):
+        return None, None
+    code = refusal.get('code')
+    if not isinstance(code, str) or code not in PREMERGE_REFUSAL_CODES:
+        return None, None
+    sentence = refusal.get('sentence')
+    return code, (_one_line(sentence, PREMERGE_SENTENCE_MAX) if isinstance(sentence, str) else None)
+
+
+def premerge_decision(block, head):
+    """``(exit_code, message)`` for one ``merge_gate`` block and a validated head (kittrial-5bb.750).
+
+    Fail closed: a block that is absent, null or not an object, a block WITHOUT a ``refusal``
+    member (r2, C-R750S2-02: only an explicit null clears), a refusal that is not null, or an
+    ``approved_head`` that is not canonical (lower-case 40 or 64 hex, r3) and exactly
+    ``head.lower()`` never approves (exit 3). The same
+    rule holds for any HTTP consumer of the brief's ``review.merge_gate``. The message holds
+    only documented fields (r2, C-R750S2-07): a known code and its sentence, and an
+    ``approved_head`` only when it is 40 or 64 hex digits.
+    """
+    if not isinstance(block, dict) or 'refusal' not in block:
+        return 3, PREMERGE_NO_BLOCK
+    if block['refusal'] is not None:
+        code, sentence = premerge_refusal(block)
+        if code is None:
+            return 3, PREMERGE_UNKNOWN_REFUSAL
+        return 3, '%s (%s)' % (sentence if sentence is not None else 'refused', code)
+    approved = block.get('approved_head')
+    if isinstance(approved, str) and PREMERGE_CANONICAL_HEAD.fullmatch(approved) and approved == head.lower():
+        return 0, 'head %s is the approved head of this task' % head.lower()
+    shown = approved if isinstance(approved, str) and PREMERGE_HEAD.fullmatch(approved) else 'none'
+    return 3, ('head %s is not the approved head of this task (approved: %s), so premerge cannot approve'
+               % (head.lower(), shown))
+
+
+def premerge(args, cli):
+    """``premerge TASK --head COMMIT [--json]``: the approval step (kittrial-5bb.750, slice 2).
+
+    It reads ``review TASK`` through the endpoint and uses only its ``merge_gate`` block.
+    Every refusal exits 3 before any git runs; the tests/ comparison is a later step.
+    r2: a success envelope without a string stdout is the documented refusal (RC item 12),
+    and a failed read shows only the first line of its stderr, cut and escaped (C-R750S2-07).
+    """
+    parser = argparse.ArgumentParser(prog='premerge', allow_abbrev=False)
+    parser.add_argument('task')
+    parser.add_argument('--head', required=True)
+    parser.add_argument('--json', action='store_true')
+    options = parser.parse_args(args)
+    if not CARRY_COMMIT.fullmatch(options.head):
+        parser.error('Invalid head: give the full commit id being merged (40 or 64 hex digits, nothing else)')
+    if not cli.config or not cli.project:
+        parser.error('--config and --project are required')
+    document = None
+
+    def read_failed(said):
+        # r3 (C-R750S2-22): the stderr line as before; with --json, also the documented object
+        # on stdout (approved false, the fixed sentence), so automation always gets an answer.
+        print(said, file=sys.stderr)
+        if options.json:
+            emit(json.dumps({'task': options.task, 'head': options.head.lower(), 'approved': False,
+                             'message': PREMERGE_READ_FAILED}, sort_keys=True) + '\n', sys.stdout, 3)
+        return 3
+
+    def emit(output, stream, code):
+        # r3a (C-R750S2-30): --out FILE is written ONLY on exit 0. On a nonzero exit (a failed
+        # read or a refusal) FILE is neither created nor truncated (CLI contract, --out), and the
+        # --json answer goes to stdout instead.
+        if cli.out and stream is sys.stdout and code == 0:
+            Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
+        else:
+            stream.write(output)
+    try:
+        config = _local_config(cli.config)
+        read = request(config, cli.project, cli.actor, [options.task], 'review')
+    except (ValueError, RuntimeError, OSError) as exc:
+        return read_failed(_one_line(str(exc), PREMERGE_STDERR_MAX))
+    if not isinstance(read, dict) or type(read.get('returncode')) is not int:
+        return read_failed(PREMERGE_READ_FAILED)
+    if read['returncode']:
+        said = read.get('stderr')
+        shown = _one_line(said, PREMERGE_STDERR_MAX) if isinstance(said, str) and said.strip() else ''
+        return read_failed(PREMERGE_READ_FAILED + (': ' + shown if shown else ''))
+    stdout = read.get('stdout')
+    if isinstance(stdout, str):
+        try:
+            document = guarded_json_loads(stdout)
+        except (ValueError, RecursionError):
+            document = None
+    block = document.get('merge_gate') if isinstance(document, dict) else None
+    code, message = premerge_decision(block, options.head)
+    if options.json:
+        answer = {'task': options.task, 'head': options.head.lower(), 'approved': code == 0, 'message': message}
+        refusal_code, sentence = premerge_refusal(block)
+        if refusal_code is not None:
+            answer['refusal'] = dict({'code': refusal_code}, **({'sentence': sentence} if sentence is not None else {}))
+        output = json.dumps(answer, sort_keys=True) + '\n'
+    else:
+        output = server_text(message) + '\n'
+    # --json answers on stdout either way; the plain text of a refusal goes to stderr.
+    stream = sys.stdout if code == 0 or options.json else sys.stderr
+    emit(output, stream, code)
+    return code
+
+
+def review_carry(args, cli):
+    parser = argparse.ArgumentParser(prog='review carry', allow_abbrev=False)
+    parser.add_argument('task')
+    parser.add_argument('--bundle', required=True)
+    parser.add_argument('--base', required=True, type=_carry_commit)
+    parser.add_argument('--summary', required=True)
+    parser.add_argument('--lane')
+    parser.add_argument('--head', type=_carry_commit)
+    parser.add_argument('--repository')
+    parser.add_argument('--supersede-approved', action='store_true')
+    options = parser.parse_args(args)
+    if not cli.config or not cli.project:
+        parser.error('--config and --project are required')
+    if not isinstance(cli.actor, str) or not ACTOR.fullmatch(cli.actor):
+        # The rule _wire applies, checked before a copy of up to BUNDLE_MAX_BYTES is made (OR-13).
+        print('Supply a short contributor/session actor', file=sys.stderr)
+        return 1
+    try:
+        config = _local_config(cli.config)
+        observation = _observe_with_signals(options.bundle)
+        head = _carry_head(observation, options.head)
+        read = request(config, cli.project, cli.actor, [options.task], 'review')
+        if not isinstance(read, dict) or type(read.get('returncode')) is not int:
+            raise ValueError('Invalid review read response')
+        if read['returncode']:
+            raise ValueError(read['stderr'] or 'Review read failed')
+        payload = _carry_record(options, observation, head, guarded_json_loads(read['stdout']))
+        wire = _wire(cli.project, cli.actor, [options.task], 'review', None, review_payload=payload)
+        receipt = _carry_post(config, wire, options.task)
+    except CarrySignal as exc:
+        print('review carry stopped by signal %d; its private bundle copy was removed' % exc.signum, file=sys.stderr)
+        return 128 + exc.signum
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(server_text(str(exc)), file=sys.stderr)
+        return 1
+    # The receipt's warnings, such as open review items, on stderr; stdout stays `id head` (QB).
+    warnings = receipt.get('warnings')
+    for warning in warnings if isinstance(warnings, list) else ():
+        if isinstance(warning, str):
+            print(server_text('warning: ' + warning), file=sys.stderr)
+    output = '%s %s\n' % (server_text(receipt['comment_id']), head)
+    if cli.out:
+        Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
 def main():
     p=argparse.ArgumentParser(epilog=contributor_help_text(),
                               formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2398,8 +2845,14 @@ def main():
                 return _capability_validate(args[2:],local_config,a.project,a.actor,a.out)
             return _capability_check(args[2:],local_config,a.project,a.actor,a.out)
         return _capability(args[1:],a.out)
+    if (args[:2] == ['review', 'carry'] and len(args) > 2
+            and args[2].split('=', 1)[0] not in ('--rounds', '--file', '-f', '--json')):
+        return review_carry(args[2:], a)
     if args[:2]==['standards','inspect-commit']:
         return _standards_inspect_commit(args[2:],a.out)
+    if args[:1]==['premerge']:
+        # kittrial-5bb.750: answered by the client from the review read; not a native command.
+        return premerge(args[1:],a)
     if ((not a.config or not a.project) and args[0] in contributor_command_names()
             and help_requested(args[1:])):
         sys.stdout.write(contributor_command_help(args[0]))

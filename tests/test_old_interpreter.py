@@ -27,12 +27,17 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'admin.py': SERVER, 'office_service.py': SERVER, 'http_service.py': SERVER, 'tools/office_verify.py': SERVER,
           'interview_links.py': OWN, 'interview_store.py': OWN,
           'capabilities.py': OWN, 'http_client.py': OWN, 'lifecycle.py': OWN, 'coordination.py': OWN,
+          'inbox_watch.py': OWN,
+          'overdue_inbox.py': OWN,
           'lookup_metrics.py': OWN,
           'requirement_records.py': OWN, 'setup_assistant.py': OWN, 'worker.py': OWN, 'worker_gate.py': OWN,
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,
           'tools/http_security_probe.py': OWN, 'tools/strict_canonical_endpoint.py': OWN,
           'tools/demonstrate_review_targeting.py': OWN, 'tools/read_timing.py': OWN,
+          'tools/program_glance_timing.py': OWN,      # kittrial-5bb.650.5
           'tools/fenced_rollback_rehearsal.py': OWN,
+          'tools/junit_results.py': OWN,  # kittrial-2lqz S3 (ruling OP2): run as a program by other projects
+          'tools/stage_lint.py': OWN,
           'tools/authority_audit_check.py': OWN, 'tools/clock_shift_run.py': OWN,
           'tools/wake_carrier.py': OWN, 'tools/stack_trial.py': OWN}
 ENTRY_POINTS = tuple(ADVICE)
@@ -58,6 +63,7 @@ MODULES = ('actor_names.py',
            'capability_misses.py', 'capability_records.py', 'capability_verification.py', 'credential_store.py',
            'endpoint_process.py', 'feedback.py', 'field_history.py',  # kittrial-5bb.354: library-only; imported by briefing and http_service
            'field_limits.py',
+           'merge_gate.py',  # kittrial-5bb.750: library-only (no __main__ block); imported by coordination/endpoint/web_merge_slot/work/briefing/admin
            'delegations.py',  # kittrial-5bb.407: library-only (no __main__ block); imported by endpoint/admin/http_service
            'design_documents.py',  # kittrial-5bb.418: library-only (no __main__ block); imported by reference_records
            'fault_clear.py',  # kittrial-5bb.398: library-only (no __main__ block); imported by endpoint/admin
@@ -77,6 +83,7 @@ MODULES = ('actor_names.py',
            'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py', 'owner_todos.py',
            'program_links.py',  # kittrial-5bb.446: library-only (no __main__ block); imported by reference_records and http_service
            'decision_attest.py',  # kittrial-5bb.454 r2: library-only
+           'decision_due.py',  # kittrial-5bb.748: library-only (no __main__ block); imported by work/http_service
            'program_decisions.py',  # kittrial-5bb.454: library-only (no __main__ block); imported by program_view's callers and trace_read
            'program_view.py',  # kittrial-5bb.453: library-only (no __main__ block); imported by endpoint and http_service
            'project_coordination.py', 'project_creation.py', 'project_setup.py', 'proposal_records.py', 'raw_lifecycle.py', 'read_cache.py', 'record_acceptance.py', 'record_json.py', 'recovery.py', 'regular_file.py',
@@ -84,6 +91,7 @@ MODULES = ('actor_names.py',
            'requirement_baselines.py', 'requirement_brd.py', 'requirement_governance.py', 'requirement_http.py',
            'requirement_owner_records.py', 'requirement_terminal.py', 'reserved_comments.py', 'review_recommendations.py',
            'review_rounds.py', 'review_standards.py', 'review_state.py', 'review_workflow.py',
+           'run_evidence.py',  # kittrial-2lqz S2: library-only (no __main__ block); imported by review_workflow and lifecycle
            'task_files.py',  # kittrial-5bb.370: library-only (no __main__ block); imported by http_service/endpoint
            'trace_read.py',  # kittrial-5bb.425: library-only (no __main__ block); imported by endpoint/http_service
            'rooms.py',  # kittrial-5bb.385: library-only (no __main__ block); imported by http_service/admin

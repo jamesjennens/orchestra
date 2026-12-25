@@ -29,7 +29,7 @@ The kit pins Beads 1.2.2 and Dolt 2.2.0, verifies release checksums, installs an
 - Unique worker identity: [session registration](docs/SESSIONS.md). `start --name NAME` allocates an actor and returns onboarding; names may repeat, actor IDs must not be shared.
 - Returning workers and review corrections: [resume, authorized handoff and structured contribution reviews](docs/REVIEWS.md), with `work --mine` and current review queues.
 - Project owners: copy [project entry point](templates/READ_ME_FIRST.md) into your repository and fill in its placeholders. Reference it from both the repository README and AGENTS.md (and other agent instruction files you use).
-- Job authors: [job](templates/JOB.md), [task](templates/TASK.md), [report](templates/REPORT.md), [annotation](templates/ANNOTATION.md).
+- Job authors: [job](templates/JOB.md), [task](templates/TASK.md), [report](templates/REPORT.md), [annotation](templates/ANNOTATION.md), and the coordinator's [brief template v2](templates/BRIEF.md), whose staged folder `tools/stage_lint.py` checks before it goes out.
 - Decision authors: [decision template](templates/DECISION.md).
 - Evidence: [validation](reports/VALIDATION.md) and [machine-readable integration results](reports/integration.json).
 - Project-owned datasets and long-running test outputs: [artifact manifests](docs/ARTIFACTS.md).

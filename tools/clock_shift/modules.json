@@ -188,6 +188,13 @@
       "timeout_seconds": 240
     },
     {
+      "module": "tests.test_donewatch",
+      "covers": [
+        "tools/donewatch/donewatch.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
       "module": "tests.test_read_cache",
       "covers": [
         "read_cache.py"
@@ -666,6 +673,7 @@
     "jjbp_interface_drafts.py": "staging configuration audit event at stamp (:105)",
     "keyed_records.py": "now() UTC stamp used for record at (:53, :693)",
     "lookup_metrics.py": "recorded_at default stamp when the caller omits it; week is caller-supplied (:81)",
+    "merge_gate.py": "_now() UTC stamp for the setting's set_at (:182, called at :222); never compared",
     "project_creation.py": "_stamp() and .damaged-<stamp> filename stamps (:98, :771)",
     "render.py": "Exported <stamp> banner stamp (:32)",
     "requirement_baseline_http.py": "cut(..., stamp) timestamp stamp (:83)",

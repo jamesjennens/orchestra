@@ -198,7 +198,7 @@ class NoUnguardedParseTests(unittest.TestCase):
         'claiming.py': (2, 'the project\'s own .claiming.json, with damaged or unreadable files failing closed'),
         # kittrial-5bb.592 r5: the Agents page index, the kit's own file (read_index answers no index on any failure).
         'agent_page_direct.py': (2, "the kit's own Agents page index file, and dolt's answer whose nesting is the query's own (the JSON-typed columns are read as text and parsed one by one with the guard)"),
-        'client.py': (18, "the endpoint's own answer and client-local configuration, state, attachment and trace answer records"),
+        'client.py': (20, "the endpoint's own answer and client-local configuration, state, attachment and trace answer records; kittrial-5bb.750 r2: review carry's local config, and the inlined nesting guard (client.py ships standalone) that review carry's read and receipt use"),
         'coordination.py': (7, 'bd output'),
         'endpoint.py': (6, 'bd output, host tracker metadata, and the fail-closed dependency guard'),
         'export_requirements.py': (3, 'offline native export rows use bounded parsing before duplicate-field refusal'),
@@ -207,7 +207,7 @@ class NoUnguardedParseTests(unittest.TestCase):
         'http_authority.py': (4, "the service's own store and journal, and its writer record (kittrial-5bb.607 r2)"),
         'http_client.py': (3, "the service's answer and caller-local input"),
         # The seventh (kittrial-5bb.592 r5): the endpoint's own work answer over the direct read's rows.
-        'http_service.py': (7, "the endpoint's answer and host configuration with bounded native parsing"),
+        'http_service.py': (9, "the endpoint's answer, host configuration with bounded native parsing, and two service-generated mark keys"),
         'keyed_records.py': (2, 'bd output'),
         'lane_state.py': (1, 'bd output'),
         'lifecycle.py': (4, "bd output, endpoint answers, and installed tracker metadata for a host journal"),
@@ -347,6 +347,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # kittrial-5bb.520 r2: office_dolt.py reads server.json for cfg_dir/data_dir (privileges.db)
             # and listener.socket (stale Unix socket cleanup) through the guard.
             'office_dolt.py': 1,
+            'overdue_inbox.py': 1,  # kittrial-5bb.665 r2-08: guarded inbox binding.
             'owner_ledger.py': 1,  # durable routing lists and operation outcomes
             'lookup.py': 2,  # signed lookup cursor and transported CLI query file
             'lookup_metrics.py': 1,  # durable project metrics ledger and CLI JSON payload
@@ -359,6 +360,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             'interface_compatibility.py': 1,
             'jjbp_interface_drafts.py': 2,  # operator-private setting and the signed draft binding
             'handoff.py': 2, 'http_authority.py': 1, 'http_service.py': 5, 'keyed_records.py': 1,
+            'merge_gate.py': 1,  # the project's .merge-gate.json setting: an operator can write it and a backup carries it (kittrial-5bb.750)
             'lane_state.py': 1, 'lifecycle.py': 2, 'project_creation.py': 1, 'proposal_records.py': 1,
             'recovery.py': 1, 'requirements.py': 1, 'requirement_governance.py': 1, 'requirement_records.py': 1,
             'reserved_comments.py': 1,
@@ -390,7 +392,11 @@ class NoUnguardedParseTests(unittest.TestCase):
             # agent_scores.py (kittrial-5bb.650.4): every record comment the fold reads (other
             # people's text, skipped when it does not parse), then the scores cache file's header
             # line and body: a planted or deeply nested one reads as no cache, never a traceback.
-            'agent_scores.py': 3,
+            # The fourth (Slice 2) is that header line read ALONE, by the warm read before it asks
+            # for the tracker's generation or the context digest (_computed_lately).
+            'agent_scores.py': 4,
+            # kittrial-2lqz: a per-test result file somebody attached to a task, with duplicate keys refused.
+            'run_evidence.py': 1,
             'work.py': 1, 'worker_gate.py': 1})
 
     def test_the_parsers_that_do_not_call_it_directly_reach_it(self):
@@ -900,7 +906,8 @@ class BdRowTests(unittest.TestCase):
             if cmd[:2] == ['show', 't-bad']:
                 return bad_task
             if cmd == ['export', '--all']:
-                return ''                   # the stored-hold read finds nothing
+                # kittrial-jszp: one exact, readable t-bad row (no hold); bd show's row is the malformed one.
+                return '{"id": "t-bad", "title": "Bad"}\n'   # no hold is stored: the stored-hold read finds no hold
             return '{"available": true}'
 
         p = {'operation': 'merge-acquire', 'task': 't-bad', 'target': 'origin/main'}

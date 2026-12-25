@@ -77,6 +77,7 @@ from http_authority import (ALL_CAPABILITIES, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF
                             actor_parties as full_actor_parties, namespace_holds)
 import http_authority
 from regular_file import open_regular
+import lanes
 
 # Password verifier policy. n=2**14, r=8 needs ~16 MiB per hash; scrypt is the
 # memory-hard scheme available in the standard library without third-party wheels.
@@ -639,7 +640,7 @@ class Principal:
 
     __slots__ = ('user_id', 'display_name', 'superuser', 'via', 'credential_id',
                  'credential_project', 'scopes', 'actor', 'csrf', 'session_hash',
-                 'agent_id', '_deferred_activity', '_private_activity')
+                 'agent_id', '_deferred_activity', '_private_activity', 'interviewer')
 
     def __init__(self, user_id, display_name, superuser, via, actor, *, credential_id=None,
                  credential_project=None, scopes=(), csrf=None, session_hash=None,
@@ -656,6 +657,9 @@ class Principal:
         self.session_hash = session_hash
         self.agent_id = agent_id
         self._deferred_activity = deferred_activity
+        #: kittrial-5bb.674: whether the credential's agent is a flagged interviewer, read live at each authentication
+        #: and refresh. The dispatcher's fence reads it (http_service.fenced_route_allowed).
+        self.interviewer = False
         #: kittrial-5bb.207 addendum 2 (MUST-1): the wait route's own use observation, (stamp, seq), private to this
         #: request until the wait is answered and sent; never in the service's shared activity indexes.
         self._private_activity = None
@@ -2031,7 +2035,7 @@ class Service:
                  lookup_max=LOOKUP_MAX_PER_WINDOW, lookup_window=LOOKUP_WINDOW_SECONDS,
                  approval_by_another_party=False, agent_credential_days=_AGENT_LIFETIME_DEFAULT,
                  agent_credential_profile='office',
-                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False):
+                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False, inbox_wakes_enabled=False):
         self.store = store
         self._pending_activity = OrderedDict()
         self._agent_activity = {}
@@ -2059,7 +2063,9 @@ class Service:
         #: on: with it off every review rule is exactly what it was.
         self.approval_by_another_party = approval_by_another_party is True
         self.desktop_wakes_enabled = desktop_wakes_enabled is True
+        self.inbox_wakes_enabled = inbox_wakes_enabled is True
         self._idle_wake_feeds = {}
+        self._wake_pass_locks = {}
         self.session_idle = session_idle
         self.session_absolute = session_absolute
         #: The installation's password minimum (kittrial-5bb.363), default 5 (kittrial-5bb.547). Every
@@ -2662,6 +2668,16 @@ class Service:
         return policy.get('profile') == 'home' and \
             policy.get('revoke_agent_credentials_on_account_change') is False
 
+    def _always_revoked_on_account_change(self, credential):
+        """kittrial-5bb.674 r6 (674r5-r01): an interview credential, and any credential of a flagged interviewer
+        agent, ends with every account change, whatever the .631 policy says about agent credentials. Interview
+        credentials end with the owner's account (INTERVIEW_LINKS_DESIGN 2.6); the policy's keep choice is for
+        ordinary agents."""
+        if http_authority.INTERVIEW_SCOPE in (credential.get('scopes') or ()):
+            return True
+        agent_id = credential.get('agent_id')
+        return bool(agent_id) and http_authority._agent_is_interviewer(self.state, agent_id)
+
     def _account_change_revocation(self, requested=None):
         keep_permitted = self._account_change_keep_permitted()
         if requested is None:
@@ -2685,9 +2701,10 @@ class Service:
             if credential.get('user_id') != user_id or not agent_id or credential.get('revoked'):
                 continue
             agent = self.state['agents'].get(agent_id) or {}
+            ends = revoke or self._always_revoked_on_account_change(credential)
             items.append({'agent_id': agent_id, 'agent_name': agent.get('name') or agent_id,
                           'credential_id': credential_id,
-                          'disposition': 'revoke' if revoke else 'keep'})
+                          'disposition': 'revoke' if ends else 'keep'})
         items.sort(key=lambda item: item['credential_id'])
         return {'revoke_agent_credentials_on_account_change': revoke, 'agent_credentials': items}
 
@@ -2699,7 +2716,7 @@ class Service:
             agent_id = credential.get('agent_id')
             if agent_id:
                 agent_ids.add(agent_id)
-            if agent_id and not revoke:
+            if agent_id and not revoke and not self._always_revoked_on_account_change(credential):
                 kept.append(credential_id)
             else:
                 target.append(credential_id)
@@ -2940,7 +2957,8 @@ class Service:
         agents = self.state.get('agents') or {}
         for credential in self.state['credentials'].values():
             if credential['user_id'] == user_id and (
-                    revoke_agent_credentials or not credential.get('agent_id')):
+                    revoke_agent_credentials or not credential.get('agent_id')
+                    or self._always_revoked_on_account_change(credential)):
                 if not credential.get('revoked'):
                     credential['revoked'] = True
                     credential['revoked_at'] = revoked_iso
@@ -3725,6 +3743,7 @@ class Service:
                                  'credential', actor, credential_id=credential['id'],
                                  credential_project=credential['project_id'],
                                  scopes=credential['scopes'], agent_id=agent_id, deferred_activity=deferred)
+                made.interviewer = bool(agent_id) and self.state['agents'][agent_id].get('interviews') is True
                 if private_activity:
                     made._private_activity = (stamp, next(self._activity_seq))
                 return made
@@ -3782,6 +3801,7 @@ class Service:
             principal.credential_project = credential['project_id']
             principal.actor = credential.get('actor') or principal.actor
             principal.agent_id = agent_id
+            principal.interviewer = bool(agent_id) and self.state['agents'][agent_id].get('interviews') is True
             return user
         raise unauthenticated()
 
@@ -4487,6 +4507,10 @@ class Service:
         if credential.get('agent_id'):
             view.update(self.agent_credential_expiry_view(
                 credential, moment=moment, working=working, raw_moment=raw_moment))
+        # A revoke that stated the key was compromised names when (kittrial-5bb.669): the one
+        # fact the scores fold lists voids by.
+        if credential.get('compromised_at'):
+            view['compromised_at'] = credential['compromised_at']
         # A waived name is shown as allowed, by whom and when (kittrial-5bb.188 item 4): it is
         # not colliding and it does write. Never actor_rows_checked: the two are distinct.
         if isinstance(credential.get('actor_waived'), dict):
@@ -5187,14 +5211,17 @@ class Service:
         renewal for good, and every read of the agent carried them all (kittrial-5bb.208
         review). What goes is the record (label, scopes, when made and last used); that it was
         issued and revoked, by whom and when, remains until the shared audit tail's
-        fixed AUDIT_LIMIT retention evicts it.
+        fixed AUDIT_LIMIT retention evicts it. A credential revoked AS COMPROMISED is never
+        pruned (kittrial-5bb.669): the scores fold lists the voids made with it by the time
+        its record states, for as long as those voids can be read.
         """
         moment = self._expiry_now() if moment is None else moment
         import wake_status
         now_dt = wake_status._now_dt(self._now())
         # A suspended credential is kept, however old, until an operator confirms or revokes it (r2, item 3c).
         dead = sorted((c for c in self._agent_credentials(agent)
-                       if not self._credential_live(c, moment) and not self._suspended_kept(c)),
+                       if not self._credential_live(c, moment) and not self._suspended_kept(c)
+                       and not c.get('compromised_at')),
                       key=self._credential_age)
         for credential in dead[:max(0, len(dead) - AGENT_DEAD_CREDENTIALS_KEPT)]:
             self._record_agent_credential_end(agent, credential, now_dt=now_dt)
@@ -5265,7 +5292,8 @@ class Service:
 
     def _agent_credentials_shown(self, agent, moment=None, *, credentials=None, wake_snapshots=None, raw_moment=None, liveness=None):
         """What an agent read carries: bounded whether or not anything was pruned yet (a
-        credential also stops working by expiry, with no write).
+        credential also stops working by expiry, with no write). A credential revoked AS
+        COMPROMISED is always carried, whatever its age (kittrial-5bb.669).
 
         Evaluates liveness ONCE per key at the page's clock snapshot and reuses that single
         decision for live/dead selection, card display, wake evaluation, and scope fields (r12).
@@ -5279,9 +5307,10 @@ class Service:
         live = [(c, is_live) for c, is_live in liveness if is_live]
         # kittrial-5bb.607 r2 (condition 4): a suspended credential is always shown, never cut by the dead tail.
         held = [(c, is_live) for c, is_live in liveness if not is_live and self._suspended_kept(c)]
-        dead = [(c, is_live) for c, is_live in liveness
-                if not is_live and not self._suspended_kept(c)][-AGENT_DEAD_CREDENTIALS_KEPT:]
-        shown = sorted(live + held + dead, key=lambda pair: self._credential_age(pair[0]))
+        dead = [(c, is_live) for c, is_live in liveness if not is_live and not self._suspended_kept(c)]
+        recent = [pair for pair in dead if not pair[0].get('compromised_at')][-AGENT_DEAD_CREDENTIALS_KEPT:]
+        compromised = [pair for pair in dead if pair[0].get('compromised_at')]
+        shown = sorted(live + held + recent + compromised, key=lambda pair: self._credential_age(pair[0]))
         views = []
         for credential, is_live in shown:
             view = dict(self.credential_view(credential, moment=moment, working=is_live, raw_moment=raw_now),
@@ -5298,6 +5327,7 @@ class Service:
         'agents.created': 'created',
         'agents.credentials.issued': 'credential issued',
         'agents.credentials.revoked': 'credential revoked',
+        'agents.credentials.compromised': 'credential stated compromised',
         'agents.credentials.extended': 'credential extended',
         'agents.disable': 'disabled',
         'agents.enable': 'enabled',
@@ -5530,8 +5560,8 @@ class Service:
             return []
         if not (principal.superuser or principal.user_id == agent.get('owner')):
             return []
-        if not agent.get('enabled'):
-            return []
+        if not agent.get('enabled') or http_authority.is_interviewer_agent(agent):
+            return []                     # kittrial-5bb.674 r3: a live interviewer is never offered a grant
         owner_id = agent.get('owner')
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
@@ -5667,7 +5697,9 @@ class Service:
             try:
                 self.check_authority(principal, project_id, CAP_PROJECT_ADMIN)
                 admin = True
-            except HttpError:
+            except HttpError as error:
+                if error.status == 401:
+                    raise               # a lost session is the caller's 401, never "not an admin" (kittrial-5bb.650.5 r3)
                 admin = False
             people = []
             for user_id, role in sorted(self.state['memberships'].get(project_id, {}).items()):
@@ -6508,6 +6540,14 @@ class Service:
         role = self.state.get('memberships', {}).get(project_id, {}).get(agent.get('owner'))
         return bool(owner.get('superuser')) or CAP_COORDINATE in ROLE_CAPABILITIES.get(role, frozenset())
 
+    #: kittrial-5bb.674 (INTERVIEW_LINKS_DESIGN 2.6, I6): what a flagged interviewer agent is refused.
+    INTERVIEWER_NO_CREDENTIAL = ('An interviewer agent holds no ordinary credential. Its only credentials are made for '
+                                 'one interview each, when its owner consents.')
+    INTERVIEWER_NO_PROJECTS = 'An interviewer agent is in no project; its projects cannot be changed.'
+    INTERVIEWER_NO_GRANT = 'An interviewer agent takes no coordinator or release grant.'
+    INTERVIEWER_NO_EXTENSION = 'An interviewer agent\'s credentials are not extended.'
+    INTERVIEWER_CREATION = 'An interviewer agent is made with no projects and no scopes.'
+
     NOT_A_COORDINATOR = ('This agent\'s account is not a coordinator or an owner of this project, so the grant would '
                          'have no effect. Make the account a coordinator first (Members), then grant the agent.')
 
@@ -6525,6 +6565,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent(agent_id)
+            if agent.get('interviews') is True:
+                raise conflict(self.INTERVIEWER_NO_GRANT)             # kittrial-5bb.674 (I6): even on a damaged record
             if project_id not in (agent.get('projects') or []):
                 raise not_found('Agent not found')
             if not agent.get('enabled'):
@@ -6613,6 +6655,23 @@ class Service:
             return {'enabled': entry['enabled'], 'set_by': set_by,
                     'set_at': entry.get('set_at') if isinstance(entry.get('set_at'), str) else None,
                     'set_by_display_name': self._owner_name(set_by) if set_by else None}
+
+    def set_wake_threshold(self, principal, project_id, minutes):
+        if principal is None or principal.via == 'credential':
+            raise forbidden('Session authority required to change the wake threshold')
+        if type(minutes) is not int or not 1 <= minutes <= 10080:
+            raise invalid('minutes must be a whole number from 1 to 10080')
+        with self.store.lock:
+            self._refresh_authority(principal)
+            stored = self.state.get('wake_threshold_minutes', {})
+            if not isinstance(stored, dict):
+                raise HttpError(503, 'unavailable', 'The wake threshold settings are damaged')
+            with self._widening() as change:
+                change.remember(self.state, 'wake_threshold_minutes')
+                self.state.setdefault('wake_threshold_minutes', {})[project_id] = minutes
+                change.save()
+            self._idle_wake_feeds.clear()
+        return {'minutes': minutes}
 
     def set_auto_nudge(self, principal, project_id, enabled):
         """Record the project's automatic lane nudge setting (kittrial-5bb.514): who set it and when.
@@ -6883,13 +6942,15 @@ class Service:
         """The enabled agent behind a carrier credential, for the caller who holds ``store.lock``."""
         self._refresh_authority(principal)
         agent = self.state['agents'].get(principal.agent_id) if principal.agent_id else None
-        if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled'):
+        if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled') \
+                or http_authority.is_interviewer_agent(agent):   # the live flag (kittrial-5bb.674 r2)
             raise forbidden('A carrier credential is required')
         return agent
 
     def wake_transport_enabled(self, kind):
         """Only the service operator can enable Desktop delivery after its canary."""
-        return kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
+        return (kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
+                or (kind == 'inbox' and self.inbox_wakes_enabled))
 
     def wake_recipient_live(self, enrollment, role=None):
         """A registered actor and carrier still held by their one live project member."""
@@ -6923,8 +6984,14 @@ class Service:
             raise forbidden('A signed-in person manages their own wake enrollment')
         actor, carrier, kind = (payload.get(key) for key in ('recipient', 'carrier', 'kind'))
         if (not isinstance(actor, str) or len(actor) > 160 or not isinstance(carrier, str)
-                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'off')):
-            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked or off')
+                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'inbox', 'off')):
+            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked, inbox or off')
+        uid = payload.get('unix_uid')
+        if kind == 'inbox':
+            if type(uid) is not int or not 1 <= uid <= 2147483647:
+                raise invalid('Inbox enrollment requires a non-root Unix user ID')
+        elif 'unix_uid' in payload:
+            raise invalid('unix_uid is only for inbox enrollment')
         self.check_authority(principal, project, CAP_READ)
         key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
         entry = {'project': project, 'recipient': actor, 'carrier': carrier, 'owner': principal.user_id, 'kind': kind}
@@ -6932,17 +6999,27 @@ class Service:
         if not self.wake_recipient_live(entry) or (old is not None and old['owner'] != principal.user_id):
             raise not_found('Wake enrollment not found')
         enrollments = self.live_wake_enrollments()
+        if kind == 'inbox':
+            if any(other.get('kind') == 'inbox' and other is not old and (
+                    (other.get('unix_uid') == uid and other.get('recipient') != actor)
+                    or (other.get('recipient') == actor and other.get('unix_uid') != uid))
+                   for other in enrollments.values()):
+                raise conflict('Inbox actors and Unix users must have one-to-one bindings')
+            entry['unix_uid'] = uid
         if kind == 'off':
             if old is not None:
                 queue = wake_delivery.Queue(self.state, self._expiry_now())
                 queue.observe(project, {actor}, [], allowed=set())
                 queue.heartbeats.pop(wake_delivery.identity(project, actor, 'heartbeat', None, 'carrier'), None)
                 enrollments.pop(key, None)
+                self.state.setdefault('wake_ended_enrollments', {})[key] = {
+                    'project': project, 'recipient': actor, 'owner': principal.user_id}
         else:
             project_size = sum(binding['project'] == project for binding in enrollments.values())
             if key not in enrollments and project_size >= wake_delivery.MAX_ENROLLMENTS:
                 raise HttpError(503, 'unavailable', 'Wake enrollment quota exhausted')
             enrollments[key] = entry
+            self.state.setdefault('wake_ended_enrollments', {}).pop(key, None)
         self.state['wake_enrollments'] = enrollments
         return {'project': project, 'recipient': actor, 'kind': kind}
 
@@ -7227,6 +7304,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent(agent_id)
+            if agent.get('interviews') is True:
+                raise conflict(self.INTERVIEWER_NO_GRANT)             # kittrial-5bb.674 (I6): even on a damaged record
             if project_id not in (agent.get('projects') or []):
                 raise not_found('Agent not found')
             if not agent.get('enabled'):
@@ -7508,7 +7587,8 @@ class Service:
                 del self.state['audit'][:len(self.state['audit']) - AUDIT_LIMIT]
 
     def _audit_agent_credential(self, principal, agent, credential, action, before, request_id):
-        """Metadata independent of credential pruning, within fixed audit retention."""
+        """Metadata independent of credential pruning, within fixed audit retention. The event is
+        returned, so a caller may name one more fact on it."""
         after = self.agent_scopes(agent)
         event = self.audit(request_id, principal, action, 'committed', actor=self.agent_actor(agent))
         event.update(agent_id=agent['id'], target_credential_id=credential['id'],
@@ -7516,6 +7596,7 @@ class Service:
                      scopes_before=None if before[0] is None else list(before[0]),
                      scopes_after=None if after[0] is None else list(after[0]),
                      scopes_source_before=before[1], scopes_source_after=after[1])
+        return event
 
     def _issue_agent_credential_locked(self, principal, agent, scopes=None, label=None, expiry=None, moment=None):
         """Create one agent credential. Caller holds ``store.lock`` and has authorized.
@@ -7526,6 +7607,10 @@ class Service:
         inferred or unknown scopes, with or without a list. Once confirmed, another
         authorized account may narrow them, but widening remains owner-only.
         """
+        if agent.get('interviews') is True:
+            # kittrial-5bb.674 (I6, rollback-claim): an interviewer agent never holds an ordinary credential. Its only
+            # credentials are per-interview fenced ones, made when its owner consents.
+            raise conflict(self.INTERVIEWER_NO_CREDENTIAL)
         moment = self._expiry_now() if moment is None else moment
         requested = self._scope_names(scopes)
         if requested and VERIFY_SCOPE in requested:
@@ -7655,10 +7740,16 @@ class Service:
 
     def create_agent(self, principal, *, name, tool=None, model=None, working_directory=None,
                      machine=None, notes=None, projects=None, scopes=None,
-                     request_id=None, owner=None, claim_limit=None, role=None):
-        """Create an owner-bound agent and its first (one-time) credential."""
+                     request_id=None, owner=None, claim_limit=None, role=None, interviews=False):
+        """Create an owner-bound agent and its first (one-time) credential.
+
+        ``interviews=True`` (kittrial-5bb.674, INTERVIEW_LINKS_DESIGN 2.6) makes a FLAGGED interviewer agent instead:
+        set only here, by a person's session, with no project, no scopes and NO credential (its only credentials are
+        per-interview ones, made when its owner consents to an assignment)."""
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to create an agent')
+        if not isinstance(interviews, bool):
+            raise invalid('interviews must be true or false')
         clean_name = self._agent_name(name)
         tool = self._agent_text(tool, 'tool', AGENT_TOOL_MAX)
         model = self._agent_text(model, 'model', AGENT_MODEL_MAX)
@@ -7675,6 +7766,10 @@ class Service:
             if len(owned) >= AGENT_MAX_PER_OWNER:
                 raise conflict('At most %d agents per account' % AGENT_MAX_PER_OWNER)
             self._check_agent_file_name(owner_id, clean_name)
+            if interviews:
+                return self._create_interviewer_agent(principal, owner_id, clean_name, tool, working_directory,
+                                                      machine, notes, projects, scopes, claim_limit, clean_role,
+                                                      request_id, moment, model=model)
             granted = self._agent_projects(principal, projects, owner_id=owner_id)
             # What the agent may do is kept on its record from here on (kittrial-5bb.208): the
             # list asked for, or the default. Judged before anything is written.
@@ -7728,6 +7823,37 @@ class Service:
                 'secret_available': True,
             }
         return public
+
+    def _create_interviewer_agent(self, principal, owner_id, clean_name, tool, working_directory, machine, notes,
+                                  projects, scopes, claim_limit, clean_role, request_id, moment, model=None):
+        """The credentialless creation branch (kittrial-5bb.674; INTERVIEW_LINKS_DESIGN 2.6 [should-1 (1)]). Caller holds
+        ``store.lock``. No credential is issued here or ever by an ordinary path (_issue_agent_credential_locked
+        refuses one), so ``credential`` and ``setup`` are null and no secret is available."""
+        if projects or scopes is not None:
+            raise invalid(self.INTERVIEWER_CREATION)
+        agent_id = 'agent_' + secrets.token_hex(8)
+        created_at = now_iso(self._now())
+        agent = {
+            'id': agent_id, 'name': clean_name, 'owner': owner_id, 'created_by': principal.user_id,
+            # rc 01a26f83 R4-01: the model fields an ordinary agent starts with, and the same initialisation.
+            'tool': tool, 'model': None, 'model_first_seen_at': None, 'model_history': [],
+            'working_directory': working_directory, 'machine': machine, 'notes': notes,
+            'enabled': True, 'projects': [], 'created_at': created_at,
+            'claim_limit': CLAIM_LIMIT_DEFAULT if claim_limit is None else validate_claim_limit(claim_limit),
+            'last_seen_at': None, 'scopes': [], 'scopes_source': 'set', 'interviews': True,
+        }
+        if model is not None:
+            self._apply_agent_model(agent, model, created_at, tool=tool)
+        if clean_role is not None:
+            agent['role'] = clean_role
+        with self._widening() as change:
+            change.created(self.state['agents'], agent_id)
+            self.state['agents'][agent_id] = agent
+            event = self.audit(request_id, principal, 'agents.created', 'committed', actor=self.agent_actor(agent))
+            event.update(agent_id=agent_id, owner_id=owner_id, created_by=principal.user_id, interviewer=True)
+            change.save()
+        return {'operation': 'agents.create', 'agent': self.agent_view(agent, principal, moment=moment),
+                'credential': None, 'setup': None, 'secret_available': False}
 
     def list_agents(self, principal, moment=None, *, wake_snapshots=None):
         """Agents the principal may administer: its own, or every agent for a superuser."""
@@ -7926,6 +8052,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent_owned(principal, agent_id)
+            if agent.get('interviews') is True and 'projects' in payload:
+                raise conflict(self.INTERVIEWER_NO_PROJECTS)          # kittrial-5bb.674 (I6): nothing widens it
             # The limit is judged with the other fields, before any of them is applied.
             if 'claim_limit' in payload:
                 validate_claim_limit(payload.get('claim_limit'))
@@ -8204,6 +8332,8 @@ class Service:
             self.check_authority(principal, project_id,
                                  CAP_AGENTS if project_id is None else CAP_PROJECT_ADMIN)
             agent = self._agent_owned(principal, agent_id) if project_id is None else self._agent(agent_id)
+            if agent.get('interviews') is True:
+                raise conflict(self.INTERVIEWER_NO_EXTENSION)         # kittrial-5bb.674 (I6)
             if project_id is not None:
                 if project_id not in (agent.get('projects') or []):
                     raise not_found('Agent not found')
@@ -8273,16 +8403,26 @@ class Service:
         return updated
 
     def revoke_agent_credential(self, principal, agent_id, credential_id,
-                                request_id=None, keep=None):
+                                request_id=None, keep=None, compromised_at=None):
         """Revoke in memory; the HTTP boundary saves without resurrecting access.
 
         ``keep`` (kittrial-5bb.630 r2, codexrev M4): a superseded-key revoke names the newer key it keeps, and it is
         verified here, under the store lock, before anything changes: this agent's, not this key, not revoked, working
         now, of the same scope set, and newer. Otherwise 409 and nothing is revoked or audited. Without ``keep`` the
         revoke is unchanged.
+
+        ``compromised_at`` (kittrial-5bb.669): the revoke states that the key was COMPROMISED, and when. It must
+        read as an ISO-8601 moment that is not in the future, else 400 and nothing changes. The time is kept on the
+        credential record (``compromised_at``, shown by :meth:`credential_view`, named on the revocation's audit
+        event) and is what the scores fold lists voids by: the voids made with the key strictly after it are listed for
+        review, and no score moves. It is stated ONCE: the same moment again is the retry of a revoke (nothing is
+        audited twice), another moment is a conflict (409), and a key already revoked plain takes the statement on
+        its record without a second revocation. The record of a compromised credential is never pruned
+        (:meth:`_prune_agent_credentials`): the listing reads it.
         """
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to revoke an agent credential')
+        stated = self._compromise_time(compromised_at)
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent_owned(principal, agent_id)
@@ -8296,16 +8436,63 @@ class Service:
                 self._require_kept_credential(agent, credential, keep)
             if credential.get('revoked'):
                 # A retry after a failed save can persist the pending revocation,
-                # without claiming another revocation or appending a second event.
+                # without claiming another revocation or appending a second event. A compromise
+                # stated on a key already revoked is kept on its record the same way, and is
+                # audited once on its own: the statement is a fact the scores listing reads, so
+                # who stated it and when is kept (the retry of a statement writes nothing).
+                if self._state_compromise(credential, compromised_at, stated):
+                    self._audit_compromise(request_id, principal, agent, credential)
                 return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
             before = self.agent_scopes(agent)
             credential['revoked'] = True
             credential['revoked_at'] = now_iso(self._now())
             self._record_agent_credential_end(agent, credential)
+            self._state_compromise(credential, compromised_at, stated)
             self._prune_agent_credentials(agent)
-            self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
-                                         before, request_id)
+            event = self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
+                                                 before, request_id)
+            if stated is not None:
+                event['compromised_at'] = credential['compromised_at']
         return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
+
+    def _compromise_time(self, value):
+        """The moment a revoke states a key was compromised at: ``None`` when it states none, an aware UTC
+        ``datetime`` that is not in the future, else 400 (kittrial-5bb.669)."""
+        if value is None:
+            return None
+        parsed = lanes.moment(value.strip()) if isinstance(value, str) else None
+        if parsed is None:
+            raise invalid('compromised_at must be an ISO-8601 moment')
+        if parsed.timestamp() > self._expiry_now():
+            raise invalid('compromised_at must not be in the future')
+        return parsed
+
+    def _state_compromise(self, credential, value, stated):
+        """Keep the stated compromise time on the credential record, once (kittrial-5bb.669).
+
+        The same moment again is a retry; another moment is a conflict and the first one stands.
+        The text is kept as it was stated, so the record quotes the statement. Answered: whether
+        the statement was written now (a retry and no statement answer ``False``).
+        """
+        if stated is None:
+            return False
+        held = lanes.moment(credential.get('compromised_at'))
+        if held is not None:
+            if held == stated:
+                return False
+            raise conflict('The credential already states a compromise time; another time is a conflict',
+                           {'compromised_at': credential['compromised_at']})
+        credential['compromised_at'] = value.strip()
+        return True
+
+    def _audit_compromise(self, request_id, principal, agent, credential):
+        """One ``agents.credentials.compromised`` event: a key already revoked is stated compromised
+        (kittrial-5bb.669). A revoke that states it carries the time on its own event instead."""
+        event = self.audit(request_id, principal, 'agents.credentials.compromised', 'committed',
+                           actor=self.agent_actor(agent))
+        event.update(agent_id=agent['id'], target_credential_id=credential['id'],
+                     compromised_at=credential['compromised_at'])
+        return event
 
     def _require_kept_credential(self, agent, credential, keep):
         """Refuse (409) unless ``keep`` names a newer working key of the same scopes on the same agent."""
@@ -8460,17 +8647,31 @@ class Service:
         """Whether the record store holds a result for ``key`` (a stored ``None`` counts)."""
         return self.store.records.get('result', key) is not None
 
-    def result_put(self, key, value, written_at=None):
+    def result_put(self, key, value, written_at=None, binding=None):
         """Record one committed canonical result with time-only retention.
 
         ``written_at`` is the server's time of the write, kept with the result: a retry
         that is answered from this row (its idempotency row gone, or never committed) must
         carry the time of the write and not the time of the retry (kittrial-5bb.97).
+        ``binding`` (kittrial-5bb.750) is the request a merge-slot acquire result answers,
+        kept in the same row; the other routes pass none and their rows are unchanged.
         """
         record = {'result': value}
         if isinstance(written_at, str):
             record['written_at'] = written_at
+        if binding is not None:
+            record['binding'] = binding
         self.store.records.put('result', key, record, ttl=self.result_retention)
+
+    def result_record(self, key):
+        """The whole stored result row for ``key``, read ONCE, or ``_RESULT_MISSING``.
+
+        kittrial-5bb.750 (r6 item 3): each accessor above does its own ``records.get``, and
+        each samples the clock, so a row present at one read can expire before the next. A
+        merge-slot acquire hit reads its result, time and binding from this one read.
+        """
+        record = self.store.records.get('result', key)
+        return _RESULT_MISSING if record is None else record
 
     def result_written_at(self, key):
         """The server's time kept with the result for ``key``; None when there is no row or it kept none."""

@@ -558,12 +558,16 @@ class EndpointSingleDispatchTests(_EndpointRootMixin, unittest.TestCase):
         # the release revert rule (kittrial-5bb.107 item 2) and passes both down; since
         # kittrial-5bb.197 it also passes the two coordinator-rules settings and the
         # lazily-read principal map (no `warnings` list: all-off is main, item 4b).
+        # kittrial-2lqz S4: it also passes the project's CI gate and the review_writes setting.
         self.assertEqual(set(passed), {'operators', 'journal', 'lifecycle_authors',
-                                       'independent_approval', 'owners'})
+                                       'independent_approval', 'owners',
+                                       'ci_gate', 'review_writes'})
         self.assertEqual(passed['journal'], self.root / 'projects' / 'pp')
         self.assertIs(passed['lifecycle_authors'], False)   # this installation configures nothing
         self.assertIs(passed['independent_approval'], False)
         self.assertTrue(callable(passed['owners']))
+        self.assertEqual(passed['ci_gate'], {'mode': 'off'})
+        self.assertIs(passed['review_writes'], False)
 
     def test_coordinate_dispatches_exactly_once(self):
         import coordination

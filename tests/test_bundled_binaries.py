@@ -553,8 +553,9 @@ class InstallCheckTests(ReleaseFixture):
         self.assertIn('bd starts on this host: (bd_static) bd version 1.2.2 (static fixture)', verified.stdout)
         self.assertIn('dolt starts on this host: dolt version 2.2.0', verified.stdout)
         # A release that stops starting (the host changed under it) fails verify with the same sentence.
-        (root/'current'/'kit'/'vendor'/'bd.tar.gz').write_bytes(tar_bytes('bd', self.FAILS, mode=0o755))
-        lock = dict(self.lock, bd={'sha256': sha(tar_bytes('bd', self.FAILS, mode=0o755)), 'member': 'bd'})
+        failing = tar_bytes('bd', self.FAILS, mode=0o755)          # one build, written and pinned (kittrial-5bb.692)
+        (root/'current'/'kit'/'vendor'/'bd.tar.gz').write_bytes(failing)
+        lock = dict(self.lock, bd={'sha256': sha(failing), 'member': 'bd'})
         (root/'current'/'kit'/'versions.json').write_text(json.dumps(lock), encoding='utf-8')
         failed = self.run_tool('verify', '--install-root', root)
         self.assertEqual(failed.returncode, 1)

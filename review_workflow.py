@@ -84,6 +84,8 @@ import tempfile
 from pathlib import Path
 import recovery
 import external_lanes
+import run_evidence
+from run_evidence import _NOT_PASSED
 from coordination import is_merge_slot, merge_slot_sentence
 from field_limits import check_text, describe
 from requirements import canonical_bytes, content_hash
@@ -598,8 +600,13 @@ def _read_stored_ci(raw):
     return summary, False
 
 
-def check_ci_gate(operation, payload, contribution, ci_gate):
+def check_ci_gate(operation, payload, contribution, ci_gate=_NOT_PASSED):
     """Enforce kittrial-5bb.680 CI rules on ``approve`` and ``request-changes`` (write-time).
+
+    A ``contribute`` is judged too (kittrial-2lqz): under a required gate it must name its
+    ``accepted_tests``, and a gate that could not be read refuses it. Only a caller that leaves the
+    argument out keeps the behaviour from before that rule. The run evidence of an ``approve`` is NOT
+    checked here but beside this call (``run_evidence.check``), where the task's files are at hand.
 
     Shared by ``review_workflow.execute`` and ``http_service.InProcessBackend._review_add``.
     Fails closed when ``operation == 'approve'`` and ``ci_gate`` is missing, None, or damaged.
@@ -607,6 +614,14 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
     bounded message (<= 800 chars including ``ValueError: ``) that keeps the remedy and names
     the gate repository before any bounded caller echo (r3, r5/r6/r9).
     """
+    if operation == 'contribute' and ci_gate is not _NOT_PASSED:
+        mode = ci_gate.get('mode') if isinstance(ci_gate, dict) else None
+        if mode not in ('off', 'required'):
+            raise CiGateRefusal('contribute refused: project CI gate configuration is unreadable or invalid; '
+                                'an operator must repair it before contributions can proceed.')
+        if mode == 'required':
+            run_evidence.require_accepted_tests(payload)
+        return
     if operation not in ('approve', 'request-changes'):
         return
     ci = payload.get(CI_FIELD)
@@ -740,6 +755,7 @@ def check_write_fields(payload, by_service=False):
     if APPROVAL_BASIS in payload and not by_service:
         # The basis is the server's statement about an approval; nobody else writes it (kittrial-5bb.515).
         raise ValueError('approval_basis is set by the web service and cannot be written here')
+    run_evidence.check_review_fields(payload)
     if op in ('approve', 'request-changes') and CI_FIELD in payload:
         if payload[CI_FIELD] is None:
             raise ValueError('%s ci must be an object or absent, not null' % op)
@@ -766,9 +782,13 @@ def new_write_field(payload):
         delivery = payload.get('delivery')
         if isinstance(delivery, dict) and delivery.get('kind') == 'bundle' and 'attachment' in delivery:
             return 'contribute delivery attachment'
+        if run_evidence.ACCEPTED_TESTS in payload:
+            return 'contribute ' + run_evidence.ACCEPTED_TESTS
     named = [field for field in MOVE_FIELDS if field in payload] if op in ('approve', 'request-changes') else []
     if op in ('approve', 'request-changes') and CI_FIELD in payload:
         named.append(CI_FIELD)
+    if op == 'approve':
+        named += [field for field in (run_evidence.RUN_EVIDENCE, run_evidence.OVERRIDE) if field in payload]
     if op == 'request-changes':
         if 'summary' in payload:
             named.append('summary')
@@ -795,6 +815,8 @@ def new_write_refusal(payload):
     field = new_write_field(payload)
     if field == 'contribute delivery attachment':
         boundary = 'kittrial-5bb.610 (bundle task-file attachments)'
+    elif any(name in payload for name in (run_evidence.ACCEPTED_TESTS, run_evidence.RUN_EVIDENCE, run_evidence.OVERRIDE)):
+        boundary = 'kittrial-2lqz (run evidence)'
     elif operation in ('approve', 'request-changes') and CI_FIELD in payload:
         boundary = 'kittrial-5bb.680 (CI-attested verdicts)'
     elif operation in ('attest', 'hold', 'release-hold'):
@@ -926,6 +948,13 @@ class MergeHoldRefusal(CoordinatorRuleRefusal):
     keeps raising exactly as before - no contract change beyond it."""
 
 
+class MergeApprovalRefusal(CoordinatorRuleRefusal):
+    """A merge-gate refusal other than a hold (kittrial-5bb.750): the task is closed, no head
+    is approved, the head is not the approved one, or the project requires a head. It carries
+    ``merge_gate_code``; the host answers it rc 2 with the ``coordinator-rule`` marker, as it
+    answers a hold."""
+
+
 def approval_owners(owners):
     """Load ownership before an independent-approval write; never guess on failure."""
     try:
@@ -998,6 +1027,50 @@ def listed_operator_actor(actor, operators=None, owners=None):
     if not isinstance(principal, str) or not principal:
         return False
     return any(mapping.get(name) == principal for name in authority)
+
+
+def lanes_scope_for(actor, operators, key_principal, owners=None, key_projects=None, bound_owner=False):
+    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
+
+    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
+    and a key bound to an operator may see every lane; a project-only key (``key_projects``
+    set without ``key_principal``) and any other bound key are contributor routes and see
+    only their own lane's row. What counts as an operator is the kit's ONE definition,
+    ``review_workflow.listed_operator_actor``: an actor on the installation's operator
+    allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
+    review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
+    map, or a callable returning it; a plain listed name is decided without reading it, and
+    ``owners=None`` is judged on the allowlist alone. A read must not fail on a damaged
+    session registry, so a loader failure falls back to the plain name. A member of another
+    project is refused earlier, by ``key_project_refusal``, before any read at all. One
+    function, so the scope cannot be computed one way for one caller and another way for
+    the next.
+
+    It lives here, beside ``listed_operator_actor``, and not in ``endpoint`` (which imports
+    ``fcntl``), so the portable in-process program read can ask it on a platform with no
+    ``fcntl`` (kittrial-5bb.650.5 r3, rc-6505A-r2 item r3-04); ``endpoint.lanes_scope_for``
+    is this same function.
+
+    ``bound_owner`` (kittrial-5bb.650.5 r4, rc-6505A-r3 item r4-02): the program read asks for a
+    bound key over ONE snapshot of the area's registry, the read its identity was checked on.
+    Then ``owners`` must be that map itself (never a loader, which would be a second, later
+    read) and it must give ``actor`` to ``key_principal``; otherwise there is no scope at all
+    (ValueError), never ``own`` under a name the snapshot does not give to this key.
+    """
+    if key_principal is None:
+        return 'own' if key_projects is not None else 'all'
+    if bound_owner:
+        # kittrial-5bb.650.5 r5 (rc-6505A-r4, r5-05): a bound principal that is not a non-empty string is no
+        # principal, so it never matches an empty (or non-string) owner in the snapshot.
+        if (not isinstance(key_principal, str) or not key_principal or not isinstance(owners, dict)
+                or owners.get(actor) != key_principal):
+            raise ValueError('The area registry snapshot does not give this actor to the key\'s principal')
+        return 'all' if listed_operator_actor(actor, operators, owners) else 'own'
+    try:
+        allowed = listed_operator_actor(actor, operators, owners)
+    except (ValueError, OSError):
+        allowed = actor in set(operators or ())
+    return 'all' if allowed else 'own'
 
 
 def operator_owners(project):
@@ -1098,6 +1171,9 @@ def validate(p, task):
     allowed = required | OPTIONAL.get(p['operation'], frozenset())
     if p['operation'] == 'approve':
         allowed = allowed | {ASSIGNEE_SNAPSHOT}
+    # kittrial-2lqz: read here with any value, so one bad field never hides a task's history; whoever judges the
+    # acceptance checks it. Not in OPTIONAL, which the `review` help lists as fields a caller may send.
+    allowed = allowed | run_evidence.REVIEW_FIELDS.get(p['operation'], frozenset())
     problem = _field_problem('Invalid review workflow fields', p, required, allowed)
     if problem is not None:
         raise ValueError(problem)
@@ -2058,7 +2134,7 @@ def protected(issue, voided, target):
 def check_void(issue, payload, voided):
     """Whole-transition check for one operator void before any native mutation.
 
-    Two target kinds are voidable. A contribution-review record is voided to
+    Three target kinds are voidable. A contribution-review record is voided to
     reconcile a malformed, duplicate or conflicting one, and is refused when the
     surviving records still link it into the contribution history. An
     ``integration-revert`` record is voided to RETRACT an operator revert
@@ -2066,12 +2142,22 @@ def check_void(issue, payload, voided):
     part of the contribution chain, so it is never protected by it, and the void
     only has to preserve its exact bytes. ``apply_void`` additionally requires the
     retraction to be host-journaled, so a void can only retract a revert the host
-    itself issued.
+    itself issued. A ``score-assessment-void`` record is voided to REVERSE a void
+    (kittrial-5bb.669): the explicit, recorded operator un-void by which alone a
+    void made with a compromised credential stops counting; it is part of no
+    contribution chain, and only has to preserve its exact bytes. The reader that
+    honours it is ``agent_scores``.
     """
     raw = recovery.target_text(issue, payload['target'])
     if payload['target_kind'] == 'integration-revert':
         if not raw.startswith(REVERT_PREFIX):
             raise ValueError('Operator void target is not an integration revert record: ' + payload['target'])
+        if not recovery.preserves(raw, payload):
+            raise ValueError('Operator void record must preserve the exact current bytes of ' + payload['target'])
+        return
+    if payload['target_kind'] == 'score-assessment-void':
+        if not raw.startswith(recovery.SCORE_KIND_PREFIXES['score-assessment-void']):
+            raise ValueError('Operator void target is not a score assessment void record: ' + payload['target'])
         if not recovery.preserves(raw, payload):
             raise ValueError('Operator void record must preserve the exact current bytes of ' + payload['target'])
         return
@@ -3247,6 +3333,63 @@ def approving_record(ordered, contribution_id):
     return entry[1] if entry else None
 
 
+def approval_projection(issue, operators=None, journal=None):
+    """``(ordered, state)``: the history and projection the approval is judged on.
+
+    Built with the operators, the journal and the closure flag, exactly as the
+    independent-approval gate has always built them (kittrial-5bb.750 extraction).
+    """
+    ordered, voids, invalid, refused, positions, reverts, invalid_reverts = history(
+        issue, operators, journal)
+    state = projection(ordered, voids, invalid, refused, positions, reverts, invalid_reverts,
+                       closed=issue.get('status') == 'closed')
+    return ordered, state
+
+
+def approved_contribution(ordered, state):
+    """The ONE approval core: ``((contribution, (approve payload, comment)), None)`` or ``(None, reason)``.
+
+    A contribution present, the raw state ``awaiting-integration``, no
+    ``pending_requests``, and an ``approve`` record naming it. Both
+    :func:`independent_approval_state` and :func:`approved_head` (the merge gate,
+    kittrial-5bb.750) call it, so the two cannot drift apart.
+    """
+    contribution = state.get('contribution') or {}
+    if not contribution:
+        return None, 'this task has no contribution to record that fact against'
+    if state.get('review_state') != 'awaiting-integration' or state.get('pending_requests'):
+        return None, 'the current contribution has no standing approval from another party'
+    entry = approving_entry(ordered, contribution['comment_id'])
+    if entry is None:
+        return None, 'the current contribution has no approval record'
+    return (contribution, entry), None
+
+
+def approval_summary(issue, operators=None, journal=None):
+    """``(approved_head, reason, contribution_id)`` from one projection (kittrial-5bb.750).
+
+    ``approved_head`` is the approved current contribution's commit, lowercased, or None
+    with the reason. It is RAW: closure is not judged here (the merge gate's
+    ``task-closed`` refusal says that), so a closed task keeps its approved commit.
+    """
+    ordered, state = approval_projection(issue, operators, journal)
+    contribution = state.get('contribution') or {}
+    current = contribution.get('comment_id') if isinstance(contribution, dict) else None
+    found, reason = approved_contribution(ordered, state)
+    if found is None:
+        return None, reason, current
+    commit = found[0].get('commit')
+    if not isinstance(commit, str) or not commit:
+        return None, 'the current contribution names no commit', current
+    return commit.lower(), None, current
+
+
+def approved_head(issue, operators=None, journal=None):
+    """``(commit_lower, None)`` or ``(None, reason)``: the head an approve stands on (C3)."""
+    head, reason, _ = approval_summary(issue, operators, journal)
+    return head, reason
+
+
 def independent_approval_state(issue, operators=None, owners=None, journal=None):
     """``(True, None)`` when the CURRENT contribution carries an approve from another party.
 
@@ -3262,19 +3405,11 @@ def independent_approval_state(issue, operators=None, owners=None, journal=None)
     strictly before using it. Returns ``(False, reason)`` when the contribution does not qualify, so the
     caller can refuse with the setting named.
     """
-    ordered, voids, invalid, refused, positions, reverts, invalid_reverts = history(
-        issue, operators, journal)
-    state = projection(ordered, voids, invalid, refused, positions, reverts, invalid_reverts,
-                       closed=issue.get('status') == 'closed')
-    contribution = state.get('contribution') or {}
-    if not contribution:
-        return False, 'this task has no contribution to record that fact against'
-    if state.get('review_state') != 'awaiting-integration' or state.get('pending_requests'):
-        return False, 'the current contribution has no standing approval from another party'
-    entry = approving_entry(ordered, contribution['comment_id'])
-    if entry is None:
-        return False, 'the current contribution has no approval record'
-    approving, approval = entry
+    ordered, state = approval_projection(issue, operators, journal)
+    found, reason = approved_contribution(ordered, state)
+    if found is None:
+        return False, reason
+    contribution, (approving, approval) = found
     author = contribution.get('author')
     approver = approval.get('author')
     if same_party(approver, author, owners):
@@ -3597,7 +3732,7 @@ def _retry_matches(stored, incoming):
     every other operation, and every other field of ``attest``, still refuses a
     different payload.
     """
-    ignored = {ASSIGNEE_SNAPSHOT}
+    ignored = {ASSIGNEE_SNAPSHOT, run_evidence.STAMP}          # both are the server's
     if isinstance(incoming, dict) and incoming.get('operation') == 'attest':
         ignored.add('previous')
     def scrubbed(p):
@@ -3782,7 +3917,7 @@ def carried_rules(payload, actor, issue, state, operators, owners, external_buil
 
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=None,
+            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=_NOT_PASSED,
             external_builder=False, lanes=None, known_names=None):
     """Validate, CAS and append once; return receipt and projected review state.
 
@@ -4006,8 +4141,19 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     # kittrial-5bb.680 (r2 m6): enforce CI gate on approve and ci-bearing request-changes before the
     # sole native write. Omitted/None ci_gate fails closed on approve; only the project-aware loader
     # converts a positively observed absent .ci-gate.json into {'mode': 'off'}.
-    if payload['operation'] in ('approve', 'request-changes'):
+    if payload['operation'] in ('contribute', 'approve', 'request-changes'):
         check_ci_gate(payload['operation'], payload, state.get('contribution') or {}, ci_gate)
+    if payload['operation'] == 'approve':
+        # kittrial-2lqz: the named run, against the task's own files (``journal`` is the project directory).
+        contribution = state['contribution']
+        found = run_evidence.check('approve', payload, contribution, ci_gate, accepted_sha=contribution['commit'],
+                                   actor=actor, assignee=issue.get('assignee'), files=journal, task=task,
+                                   operators=operators, owners=owners)
+        if review_writes:
+            # Last of all, so that the size rule measures the record as it will be written.
+            payload = run_evidence.stamped(payload, accepted_sha=contribution['commit'], gate=ci_gate, found=found,
+                                           scope=run_evidence.SCOPE_NOT_COMPUTED, limit=PAYLOAD_MAX_BYTES)
+        validate(payload, task)
     if payload['operation'] == 'contribute' and state.get('contribution') is not None:
         if payload['commit'].lower() == state['contribution']['commit'].lower():
             blocking_review, review_answered = active_changes_requested_review(ordered, state, voids, positions)

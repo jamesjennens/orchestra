@@ -567,7 +567,9 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     programView: (pid, cursor, interfaces_offset) => call('GET', `/v1/projects/${pid}/program`,
       { params: Object.assign(cursor ? { cursor } : {}, interfaces_offset ? { interfaces_offset } : {}) }),
     mergeSlot: (pid) => call('GET', `/v1/projects/${pid}/merge-slot`),
-    acquireMergeSlot: (pid, task_id, target) => mutate('POST', `/v1/projects/${pid}/merge-slot/acquire`, { task_id, target }),
+    // kittrial-5bb.750: the head being merged travels only when non-empty; the server decides approval.
+    acquireMergeSlot: (pid, task_id, target, head) => mutate('POST', `/v1/projects/${pid}/merge-slot/acquire`,
+      head ? { task_id, target, head } : { task_id, target }),
     releaseMergeSlot: (pid) => mutate('POST', `/v1/projects/${pid}/merge-slot/release`, {}),
     forceReleaseMergeSlot: (pid, expected_holder, reason, expected_task) => mutate('POST', `/v1/projects/${pid}/merge-slot/force-release`,
       expected_task ? { expected_holder, reason, expected_task } : { expected_holder, reason }),
@@ -627,6 +629,10 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     waiting: (pid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/waiting`, { params }),
     waitingMetrics: (pid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/waiting/metrics`, { params }),
     snoozeWait: (pid, body) => mutate('POST', `/v1/projects/${encodeURIComponent(pid)}/waiting/snooze`, body),
+    // Agent scores (kittrial-5bb.650.4): per-project, cross-project and per-agent reads.
+    scores: (pid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/scores`, { params }),
+    crossScores: (params) => call('GET', '/v1/scores', { params }),
+    agentScores: (aid, params) => call('GET', `/v1/agents/${encodeURIComponent(aid)}/scores`, { params }),
     // kittrial-5bb.513: ask that a fixed message reach one stalled lane, or list the requests.
     nudgeLane: (pid, body) => mutate('POST', `/v1/projects/${encodeURIComponent(pid)}/nudges`, body),
     nudges: (pid, params) => call('GET', `/v1/projects/${encodeURIComponent(pid)}/nudges`, { params }),
