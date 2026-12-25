@@ -98,6 +98,12 @@ class DamagedStore(followups.FollowUpCase):
             binding['unix_uid'] = 1234
         return self.request('PUT', self.base + '/enrollment', dict(binding, **changes), token=token or self.carl)
 
+    def leased(self, key=None, secret=None):
+        """Claim a wake, by assertion. The lease."""
+        answer = self.request('POST', '%s/%s/claim' % (self.base, key or self.wake), {}, token=secret or self.secret)
+        self.assertEqual(200, answer.status, answer.data)
+        return answer.data['lease']
+
     @staticmethod
     def refusal(answer):
         """The status, code and message of an answer; code and message are None when it is no refusal."""
@@ -167,7 +173,7 @@ class DamageTable(DamagedStore):
         self.cells(check, prepared)
 
     def claimed(self):
-        return self.step(self.wake, 'claim').data['lease']
+        return self.leased()
 
     def begun(self):
         lease = self.claimed()
@@ -203,7 +209,9 @@ class DamageTable(DamagedStore):
             with self.subTest(damage=damage):
                 self.restore()
                 self.damage(dict(self.sound['wake_enrollments'], **{self.her_key: damage}))
-                self.deliver(self.wake, 'accepted')
+                lease = self.leased()
+                self.assertEqual(200, self.step(self.wake, 'begin', lease=lease).status)
+                self.assertEqual(200, self.step(self.wake, 'outcome', lease=lease, result='accepted').status)
                 self.assertEqual('accepted', self.service.state['wake_requests'][self.wake]['state'])
                 self.assertEqual('pending', self.service.state['wake_requests'][self.her_wake]['state'])
 
@@ -224,7 +232,7 @@ class NothingIsLost(DamagedStore):
 
     def test_her_delivered_wake_is_not_repeated_after_a_day_of_damage(self):
         path = '%s/%s/' % (self.base, self.her_wake)
-        lease = self.request('POST', path + 'claim', {}, token=self.her_secret).data['lease']
+        lease = self.leased(self.her_wake, self.her_secret)
         self.request('POST', path + 'begin', {'lease': lease}, token=self.her_secret)
         done = self.request('POST', path + 'outcome', {'lease': lease, 'result': 'accepted'}, token=self.her_secret)
         self.assertEqual(200, done.status, done.data)
@@ -242,7 +250,7 @@ class NothingIsLost(DamagedStore):
                                     (wake_delivery.LEASE_SECONDS, 409, 'failed')):
             with self.subTest(wait=wait):
                 self.restore()
-                lease = self.step(self.wake, 'claim').data['lease']
+                lease = self.leased()
                 self.assertEqual(200, self.step(self.wake, 'begin', lease=lease).status)
                 self.damage([1])
                 receipt = {'lease': lease, 'result': 'busy'}
