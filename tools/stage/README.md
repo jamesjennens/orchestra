@@ -57,7 +57,9 @@ runs. The same holds for `--keep-stage`, and the receipt may not lie inside that
 Every argument is checked before anything is made or removed. So a run refused at its arguments leaves even
 an older receipt in place (it names its own user, folder and digest, so the gate lets it type only for that
 folder), and a run refused later removes the receipt and every folder it made on this side. Source the file by
-its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first.
+its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first: without it the
+function says so and runs nothing. Any count of arguments but 4 is refused with exit 2, so a name with a
+space that was not quoted cannot slip by.
 
 ## `pm_deliver.py pull`: copy a lane's delivery
 
