@@ -648,6 +648,28 @@ class SumsTests(StageCase):
                 self.assertEqual([each for each in findings if each['rule'] == 'L1'], [])
 
 
+@posix_only
+class PlatformTests(unittest.TestCase):
+    """Item 8 (W-1): a POSIX platform may lack os.mkfifo or os.geteuid. The tests that use them must skip
+    that part there, and one failing subtest must not break the next one through a shared folder."""
+
+    def test_the_tests_skip_where_os_lacks_mkfifo_and_geteuid(self):
+        need(self, 'stage.py', 'type')
+        code = ('import os, sys, unittest\n'
+                'del os.mkfifo, os.geteuid\n'
+                'sys.path.insert(0, sys.argv[1])\n'
+                'unittest.main(module=None, argv=["unittest", "-v"] + sys.argv[2:])\n')
+        ran = subprocess.run([sys.executable, '-c', code, str(KIT / 'tests'),
+                              'test_stage_gppr.StageTests.test_sources_that_cannot_travel_checked_are_refused',
+                              'test_stage_gate_gppr.ReceiptTests.'
+                              'test_a_receipt_that_could_not_be_written_is_refused_before_the_stage'],
+                             cwd=str(KIT), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr[-4000:])
+        self.assertNotIn('ERROR', ran.stderr)
+        self.assertIn('Ran 2 tests', ran.stderr)
+        self.assertIn('os.mkfifo', ran.stderr)          # the fifo case is skipped, and says why
+
+
 class GenericTests(unittest.TestCase):
     """The kit stays generic, and both programs load wherever CI runs."""
 
