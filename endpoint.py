@@ -1658,11 +1658,22 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
 
 
 def _raised_within(error, function):
-    """Whether ``error`` was raised while ``function`` (or anything it called) was running."""
-    code = getattr(function, '__code__', None)
+    """Whether ``error`` was raised while ``function`` (or anything it called) was running.
+
+    A wrapper counts as what it wraps: every link of its ``__wrapped__`` chain is looked for, since
+    one such as ``functools.lru_cache`` has no ``__code__`` of its own (kittrial-gd13). A callable
+    with neither (a partial, a mock) is never found, so its fault surfaces. The bound ends a
+    chain that loops or has no end; ``inspect.unwrap`` raises there, which would hide ``error``.
+    """
+    codes = []
+    for _link in range(100):
+        codes.append(getattr(function, '__code__', None))
+        function = getattr(function, '__wrapped__', None)
+        if function is None:
+            break
     frame = error.__traceback__
     while frame is not None:
-        if frame.tb_frame.f_code is code:
+        if any(frame.tb_frame.f_code is code for code in codes):
             return True
         frame = frame.tb_next
     return False

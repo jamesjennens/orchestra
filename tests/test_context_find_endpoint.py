@@ -19,7 +19,7 @@ from test_context_find import row, ACTOR
 @unittest.skipUnless(os.name == 'posix', 'canonical endpoint is a POSIX server')
 class EndpointFindTests(unittest.TestCase):
     def setUp(self):
-        # Deferred: importing endpoint at module level would break Windows readers.
+        if _endpoint_module is None: self.skipTest('endpoint imports fcntl (POSIX-only)')  # see its guarded import
         import endpoint
         from test_endpoint_authority_block import EndpointHarness, PROJECT
         self.endpoint, self.project = endpoint, PROJECT
@@ -524,7 +524,12 @@ from test_context_find import comment, search as find_search
 
 try:
     import endpoint as _endpoint_module
-except ImportError:  # pragma: no cover - endpoint imports fcntl (POSIX); a run may also block it
+except ModuleNotFoundError as _error:  # pragma: no cover - endpoint imports fcntl (POSIX-only)
+    # Skip only for a missing fcntl, or for a run that says so itself by blocking endpoint with
+    # sys.modules['endpoint'] = None (a failed import never leaves that None behind). Any other
+    # import fault is raised: skipping it would hide a broken endpoint (kittrial-gd13).
+    if _error.name != 'fcntl' and sys.modules.get('endpoint', _error) is not None:
+        raise
     _endpoint_module = None
 
 
