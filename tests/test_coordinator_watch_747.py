@@ -407,6 +407,36 @@ class NotPosixTests(unittest.TestCase):
                     if not hasattr(os, 'getuid'):
                         self.assertEqual('unchecked', supervisor.TmuxTerminal('=kitco:').resolve().kind)
 
+    def test_each_name_the_file_rules_are_made_of_is_needed(self):
+        for name in ('getuid', 'O_NOFOLLOW', 'O_DIRECTORY', 'O_NONBLOCK'):
+            with self.subTest(lacks=name), without(name):
+                with self.assertRaises(trusted_files.Unsafe) as refused:
+                    trusted_files.need_posix()
+                self.assertEqual('not-posix', str(refused.exception))
+
+    def test_aliases_are_refused_also_when_nothing_is_written(self):
+        for names in self.LACKS:
+            for paths in ([self.path], [self.path, self.path], []):
+                with self.subTest(lacks=names, paths=len(paths)), without(*names):
+                    with self.assertRaises(trusted_files.Unsafe) as refused:
+                        trusted_files.refuse_aliases(paths, [])
+                    self.assertEqual('not-posix', str(refused.exception))
+
+    def test_the_boot_id_is_not_looked_for(self):
+        opened, watch = [], coordinators.Watch(self.config, self.path, {'kitco': mock.Mock()}, clock=lambda: WALL,
+                                               log=lambda line: None)
+        with without('getuid', 'O_NOFOLLOW'), mock.patch.object(os, 'name', 'nt'), \
+                mock.patch('builtins.open', side_effect=lambda path, *a, **k: opened.append(path) or io.StringIO('boot-a')):
+            found = coordinators.read_boot_id()
+            watch.tick()
+        self.assertEqual((None, []), (found, opened))
+
+    def test_a_socket_with_no_name_matches_no_sentence_of_tmux(self):
+        said = subprocess.CompletedProcess([], 1, b'', b'error connecting to  (No such file or directory)\n')
+        with mock.patch.object(supervisor.subprocess, 'run', return_value=said), \
+                mock.patch.object(supervisor, 'default_socket', return_value=''):
+            self.assertEqual(('error', ''), supervisor.TmuxTerminal('=kitco:')._call(['display-message'], 5))
+
 
 class LockTests(Clean):
     CHILD = 'import sys, time\nsys.path.insert(0, %r)\nimport send_lock\n' \
@@ -1848,6 +1878,15 @@ class HeldTests(Rig):
         self.assertEqual(self.SAID, self.tick())
         self.assertLess(len(self.disk()['report_marks']), 50)
         self.assertNotIn('item-', (self.dir / 'watch.state').read_text())
+
+    def test_the_oldest_items_are_the_ones_that_are_timed(self):
+        # The file names the newest first, and there is one more than is timed.
+        self.held()
+        self.since(**{'item%02d' % age: 7000 + age for age in range(coordinators.HELD_ITEMS + 1)})
+        self.assertEqual([], self.tick(after=1800))
+        self.since(**{'item%02d' % coordinators.HELD_ITEMS: 7000 + coordinators.HELD_ITEMS + 1800})
+        self.assertEqual([], self.tick(after=1800))
+        self.assertEqual(self.SAID, self.tick())
 
     def test_no_text_of_the_pane_is_in_it(self):
         self.pane.screen = 'tok-1 /secret/path\n' + (FIXTURES / 'S08-busy-above-empty-box.txt').read_text(encoding='utf-8')

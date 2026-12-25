@@ -270,6 +270,29 @@ class BoxTests(ClassifierCase):
         self.check(UNKNOWN, old + '\n' + screen('! ls'), None)
         self.check(UNKNOWN, old + '\n' + RULE, None)
 
+    def test_an_earlier_box_with_side_borders_counts_whatever_the_white_space(self):
+        # Constructed. The first row of the earlier box: a side border, white space on either side of it, the glyph.
+        last = ['\u256d' + RULE + '\u256e', '\u2502 ' + GLYPH + ' ' * 78 + '\u2502', '\u2570' + RULE + '\u256f']
+        self.check(EMPTY, '\n'.join(last), (0, 2))
+        for start in ('\u2502 ', '\u2502\u00a0', '\u2502\t', '\u2502', '\u00a0\u2502 ', ' \u2502\u00a0', '\u2502 \u2502 ', '\u00a0'):
+            with self.subTest(start=start):
+                row = start + GLYPH + ' user typed'
+                self.check(UNKNOWN, '\n'.join([last[0], row + ' ' * (81 - len(row)) + '\u2502'] + last), (2, 4))
+
+    def test_the_sides_stand_right_under_the_corners(self):
+        for indent, side in (('  ', ''), ('', '  '), ('  ', ' '), ('  ', '  ')):
+            with self.subTest(indent=indent, side=side):
+                rows = [indent + '\u256d' + '\u2500' * 20 + '\u256e', side + '\u2502 ' + GLYPH, indent + '\u2570' + '\u2500' * 20 + '\u256f']
+                rows[1] += ' ' * (len(rows[0]) - 1 - len(rows[1])) + '\u2502'
+                self.check(UNKNOWN, '\n'.join(rows))
+
+    def test_a_later_row_that_lost_its_right_side_breaks_the_box(self):
+        whole = bordered(GLYPH, E + '2m' + 'x' * 78 + E + '0m')
+        self.check(SUGGESTION, whole)
+        # As wide as before and all grey: only the missing side tells.
+        lost = whole.replace('x' * 78 + E + '0m \u2502', 'x' * 80 + E + '0m').replace('\u2502 ' + E + '2mx', E + '2m\u2502 x')
+        self.check(UNKNOWN, lost)
+
     def test_a_rule_typed_into_the_box_is_never_empty(self):
         for typed in (RULE, '  ' + RULE, '  \u2500\u2500\u2500'):
             for after in ((), ('  ',), ('  ' + PROMPT,), ('  text',)):
@@ -334,6 +357,17 @@ class PrecedenceTests(ClassifierCase):
                     # Above the line of a finished turn it is part of the turn that ended; below it, it is a new one.
                     self.check(EMPTY if content == PROMPT else SUGGESTION, screen(content, above=(line, '\u273b Cooked for 2s \u00b7 done')))
                     self.check(UNKNOWN, screen(content, above=('\u273b Cooked for 2s \u00b7 done', line)))
+
+    def test_a_spinner_with_no_space_after_it_is_never_empty(self):
+        for line in ('\u273bThinking', '*Thinking'):
+            with self.subTest(line=line):
+                self.check(UNKNOWN, screen(PROMPT, above=(line,)))
+                self.check(UNKNOWN, screen(PROMPT, below=(line,)))
+
+    def test_the_line_of_a_finished_turn_below_the_box_hides_nothing(self):
+        done = '\u273b Cooked for 2s \u00b7 done'
+        self.check(EMPTY, screen(PROMPT, above=('\u273b Thinking', done)))
+        self.check(UNKNOWN, screen(PROMPT, above=('\u273b Thinking',), below=(done,)))
 
     def test_a_list_typed_into_the_box_is_not_a_spinner(self):
         self.check(TYPED, screen(PROMPT + 'notes', '  * later\u2026'))

@@ -282,7 +282,8 @@ class TmuxTerminal(Terminal):
         # After a reboot there is no socket at all, and tmux says so in other words. Only these two sentences, and only
         # about the socket this program uses, are an absence; any other failure to connect proves nothing.
         socket = self.socket or default_socket()
-        if err in ('no server running on ' + socket, 'error connecting to %s (No such file or directory)' % socket):
+        if socket and err in ('no server running on ' + socket,
+                              'error connecting to %s (No such file or directory)' % socket):
             return 'no-server', ''
         return ('absent' if re.match("can't find (session|window|pane)", err) else 'error'), ''
 

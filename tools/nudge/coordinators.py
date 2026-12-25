@@ -93,6 +93,8 @@ Now = namedtuple('Now', 'wall mono boot')
 
 
 def read_boot_id():
+    if os.name != 'posix':
+        return None
     try:
         with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as handle:
             return handle.read(64).strip() or None

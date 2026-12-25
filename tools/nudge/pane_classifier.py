@@ -39,6 +39,9 @@ CORNERS = ('\u256d\u250c\u250f\u2554', '\u256e\u2510\u2513\u2557', '\u2570\u2514
 #: A box is as wide as its pane, so two rules shorter than this are not one.
 MIN_RULE = 20
 
+#: A row that starts with the prompt glyph, with any white space on either side of a side border.
+PROMPT_ROW = re.compile('[\\s' + BORDERS + ']*' + PROMPT_GLYPH)
+
 #: A menu with the cursor on a numbered choice, or the key help of a menu (a folder trust menu has no numbers).
 DIALOG_MENU = re.compile('[\\s' + BORDERS + ']*' + PROMPT_GLYPH + r'\s*[0-9]+[.)](?:\s|$)')
 #: Every "esc to ..." but the one of a running turn: a panel with a box of its own names its way out like that.
@@ -175,16 +178,18 @@ def _is_intact(plain, box):
     under it: the last rule but one could then be text that was typed into that box."""
     top, bottom = (plain[row].rstrip() for row in box)
     rules = [index for index, row in enumerate(plain) if is_rule(row)]
-    if len(top) != len(bottom) or len(top) - len(top.lstrip()) != len(bottom) - len(bottom.lstrip()) \
+    indent = len(top) - len(top.lstrip())
+    if len(top) != len(bottom) or indent != len(bottom) - len(bottom.lstrip()) \
             or len(top.strip()) < MIN_RULE or any(len(plain[index].strip()) > len(top.strip()) for index in rules):
         return False
-    if any(plain[index + 1].lstrip(' ' + BORDERS).startswith(PROMPT_GLYPH) for index in rules[:-2]):
+    if any(PROMPT_ROW.match(plain[index + 1]) for index in rules[:-2]):
         return False
     ends = (top.lstrip()[0], top[-1], bottom.lstrip()[0], bottom[-1])
     corners = [end in allowed for end, allowed in zip(ends, CORNERS)]
     inside = [row.rstrip() for row in plain[box[0] + 1:box[1]]]
     if all(corners):
-        return all(len(row) == len(top) and row.lstrip()[0] in BORDERS and row[-1] in BORDERS for row in inside)
+        return all(len(row) == len(top) and len(row) - len(row.lstrip()) == indent
+                   and row[indent] in BORDERS and row[-1] in BORDERS for row in inside)
     return all(end in '\u2500\u2501\u2550' for end in ends) and not any(row[:1] and row[0] in BORDERS for row in inside)
 
 

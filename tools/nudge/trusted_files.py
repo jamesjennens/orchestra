@@ -205,6 +205,7 @@ def refuse_aliases(paths, written):
     ``paths``: every role path and the config; ``written``: those this program writes, which must also have a
     single name. A source that is missing or cannot be trusted is not an alias; its own read reports it. Returns
     the identities found, by path."""
+    need_posix()
     if len(set(paths)) != len(paths):
         raise Unsafe('alias')
     found = {}

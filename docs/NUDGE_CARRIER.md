@@ -106,11 +106,14 @@ This is by design: the watch cannot tell these two screens from ones it must not
 the screen changes:
 
 - One of the last three filled rows above the box looks like a spinner, and no line of a finished turn
-  (`✻ ... for Ns · done`) is below it. A reply that ends in `● Reading 1 file…`, `* item` or `· note` does that.
+  (`✻ ... for Ns · done`) is below it. A reply that ends in `● Reading 1 file…`, `* item` or `· note` does that. A
+  footer row below the box that looks like a spinner does it too, and no line of a finished turn changes that.
 - The pane still shows an older rule with a prompt right under it, for example the box of an earlier session.
 
-The report says `classifier-unknown`, at once and then every six hours while it lasts, and `last_outcome` in the status
-file is `unknown`. It is not a `nudge-held`. To end it, change what the pane shows, or run the intake yourself.
+The report says `classifier-unknown` once an item is due, not before: at the first attempt to nudge, and then every six
+hours while it lasts. `last_outcome` in the status file is then `unknown`. It is not a `nudge-held`. To end it, change what
+the pane shows. An older box must scroll off the visible pane, for example with `/clear`: a short reply that leaves it in
+view changes nothing. Running the intake yourself settles the item that is due, but the next one meets the same screen.
 
 **What is left:**
 
