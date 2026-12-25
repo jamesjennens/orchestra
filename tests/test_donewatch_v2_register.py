@@ -428,17 +428,66 @@ class MigrationTests(Case):
                 (['QUESTION-k1.md', 'QUESTION-k2.md'], ['k1', 'k2']), (['DONE-k1', 'QUESTION-2-k2.md'], ['k1', 'k2']),
                 (['DONE-k1', 'BLOCKED-k10.md'], ['k1', 'k10']), (['BLOCKED-k1.md', 'BLOCKED-k10.md'], ['k1', 'k10']),
                 (['QUESTION-q.md', 'BLOCKED-b.md', 'BLOCKED-c.md'], ['b', 'c', 'q']),
-                # what belongs to a line adds nothing
-                (['BLOCKED-k1.md', 'BLOCKED-k1-2.md', 'QUESTION-1-k1.md'], ['k1']),
-                (['QUESTION-k1.md', 'BLOCKED-k1-2.md'], ['k1']), (['DONE-k1', 'BLOCKED-k1-b.md'], ['k1']),
-                (['DONE-k1', 'BLOCKED-k2.md', 'BLOCKED-k2-2.md'], ['k1', 'k2'])):
+                # only a name that gives exactly the tag of a line adds nothing
+                (['BLOCKED-k1.md', 'BLOCKED-k1-2.md', 'QUESTION-1-k1.md'], ['k1', 'k1-2']),
+                (['QUESTION-k1.md', 'BLOCKED-k1-2.md'], ['k1', 'k1-2']), (['QUESTION-k1.md', 'BLOCKED-k1'], ['k1']),
+                (['DONE-k1', 'BLOCKED-k2.md', 'BLOCKED-k2-2.md'], ['k1', 'k2', 'k2-2'])):
             for order in itertools.permutations(names):
                 with self.subTest(order=order):
                     found = markers(*[out + name for name in order])
                     self.assertEqual((wanted, []), (sorted(one.tag for one in found.lines), found.refused))
         found = markers(out + long_name, out + 'BLOCKED-k2.md', out + long_name + 'b', out + 'BLOCKED-k2-' + 'a' * 65)
-        self.assertEqual((['k2'], [(1, 'bad-tag'), (3, 'bad-tag')]),
+        self.assertEqual((['k2'], [(1, 'bad-tag'), (3, 'bad-tag'), (4, 'bad-tag')]),
                          ([one.tag for one in found.lines], reasons(found.refused)))
+
+    def test_the_next_round_of_a_task_is_a_task_of_its_own(self):
+        out = ROOT + '/shared/out/'
+        for done, name, tag in (
+                ('DONE-k1', 'BLOCKED-k1-r2.md', 'k1-r2'), ('DONE-k1', 'QUESTION-k1-r2.md', 'k1-r2'),
+                ('DONE-k1', 'BLOCKED-k1.r2.md', 'k1.r2'), ('DONE-k1', 'BLOCKED-k1-fix.md', 'k1-fix'),
+                ('DONE-k1', 'BLOCKED-k1-b.md', 'k1-b'), ('DONE-k1', 'BLOCKED-k1-2.md', 'k1-2'),
+                ('DONE-k1', 'QUESTION-1-k1-r2.md', 'k1-r2'), ('DONE-2', 'QUESTION-2-k2.md', 'k2')):
+            for listed in ([done, name], [name, done]):
+                for seen in ([], [done]):
+                    with self.subTest(listed=listed, seen=seen):
+                        found = markers(*[out + one for one in listed], seen=[out + one for one in seen])
+                        wanted = sorted([tag] + ([] if seen else [done[len('DONE-'):]]))
+                        self.assertEqual((wanted, []), (sorted(one.tag for one in found.lines), found.refused))
+
+    def test_a_numbered_name_that_adds_nothing_is_given_with_the_tag_it_was_counted_to(self):
+        def counted(names, seen=()):
+            found = markers(*[out + name for name in names], seen=[out + name for name in seen])
+            self.assertEqual(['k1'] if not seen else [], [one.tag for one in found.lines])
+            return [tuple(one) for one in getattr(found, 'counted', [])]
+        out = ROOT + '/shared/out/'
+        numbered = ('QUESTION-k1-2.md', 'QUESTION-k1-2', 'QUESTION-3-k1.md', 'QUESTIONS-k1.md')
+        for name in numbered:
+            wanted = ('migration-list', 2, name, 'k1')
+            with self.subTest(name=name):
+                self.assertEqual([wanted], counted(['DONE-k1', name]))
+                self.assertEqual([wanted], counted(['DONE-k1', name], ['DONE-k1']))
+                self.assertEqual([wanted], counted(['QUESTION-k1.md', name]))
+                self.assertEqual([wanted[:1] + (1,) + wanted[2:]], counted([name, 'QUESTION-k1.md']))
+                self.assertEqual([wanted], counted(['BLOCKED-k1.md', name, name]))
+        self.assertEqual(list(numbered), [one[2] for one in counted(numbered + ('DONE-k1',))])
+        self.assertEqual([], counted(['DONE-k1', 'BLOCKED-k1', 'BLOCKED-k1.md', 'QUESTION-k1', 'QUESTION-k1.md']))
+        long_name = 'QUESTION-1-' + 'a' * 64 + '-2.md'
+        found = markers(out + 'DONE-' + 'a' * 64, out + long_name)
+        self.assertEqual([long_name], [one.shown for one in getattr(found, 'counted', [])])  # whole, to be looked up
+
+    def test_a_bad_name_is_refused_and_hides_nothing(self):
+        out, long_tag = ROOT + '/shared/out/', 'a' * 65
+        for bad, good, tag in (('DONE-' + long_tag, 'BLOCKED-k2.md', 'k2'),
+                               ('BLOCKED-%s.md' % long_tag, 'BLOCKED-k2.md', 'k2'),
+                               ('BLOCKED-%s.md' % long_tag, 'QUESTION-k2.md', 'k2'),
+                               ('QUESTION-1--bad.md', 'QUESTION-k2.md', 'k2'),
+                               ('QUESTION-1--2.md', 'QUESTION-k2.md', 'k2'),
+                               ('BLOCKED-%s.md' % long_tag, 'DONE-k1', 'k1')):
+            for number, names in ((1, (bad, good)), (2, (good, bad))):
+                with self.subTest(names=names):
+                    found = markers(*[out + name for name in names])
+                    self.assertEqual(([tag], [(number, 'bad-tag')]),
+                                     ([one.tag for one in found.lines], reasons(found.refused)))
 
     def test_blocked_stands_for_a_tag_that_a_question_gives_too(self):
         out = ROOT + '/shared/out/'
@@ -474,7 +523,7 @@ class MigrationTests(Case):
 
     def test_what_is_left_of_an_ended_task_adds_nothing(self):
         out, seen = ROOT + '/shared/out/', [ROOT + '/shared/out/DONE-k1', ROOT + '/shared/out/DONE-k3']
-        for names in (['BLOCKED-k1.md'], ['BLOCKED-k1'], ['QUESTION-k1.md'], ['BLOCKED-k1-2.md'], ['QUESTION-1-k1.md'],
+        for names in (['BLOCKED-k1.md'], ['BLOCKED-k1'], ['QUESTION-k1.md'], ['QUESTION-1-k1.md'],
                       ['QUESTIONS-k1-2.md'], ['BLOCKED-k1.md', 'QUESTION-2-k3.md', 'BLOCKED-k3.md']):
             for listed in (seen + [out + name for name in names], [out + name for name in names] + seen):
                 with self.subTest(listed=listed):
@@ -673,6 +722,51 @@ class AddTests(Case):
         self.check_refused(3, 'ENOSPC', answer)
         self.assertIn(str(rig.register), answer[2])
 
+    def test_a_register_that_is_replaced_meanwhile_is_no_success(self):
+        """Once between the opening and the write, and once between the write and the end."""
+        def put(rig):
+            os.rename(rig.register, rig.home / 'old.txt')
+            rig.write(rig.register, 'codext %s/n/out n\n' % ROOT)
+
+        def link(rig):
+            os.rename(rig.register, rig.home / 'old.txt')
+            os.symlink(rig.home / 'old.txt', rig.register)
+
+        def gone(rig):
+            os.link(rig.register, rig.home / 'old.txt')
+            rig.register.unlink()
+
+        def over(rig):  # as an editor or sed -i does it: the old file has no name any more
+            os.replace(rig.write(rig.home / 'new.txt', 'codext %s/n/out n\n' % ROOT), rig.register)
+        added = 'codext %s/t1/out t1\n' % ROOT
+        for change in (put, link, gone, over):
+            for call, late in (('pread', False), ('write', True)):
+                with self.subTest(change=change.__name__, late=late):
+                    rig, real = Rig(self, SAMPLE + '\n'), getattr(os, call)
+
+                    def then(*args):
+                        with mock.patch.object(donewatch.os, call, real):
+                            answer = real(*args)
+                            change(rig)
+                        return answer
+                    with mock.patch.object(donewatch.os, call, then):
+                        answer = rig.add()
+                    self.check_refused(3, 'the register was replaced', answer)
+                    self.assertIn('list shows whether the line is there', answer[2])
+                    if change is not over:
+                        self.assertEqual(SAMPLE + '\n' + (added if late else ''),
+                                         (rig.home / 'old.txt').read_text(encoding='utf-8'))
+                    if change in (put, over):
+                        self.assertEqual('codext %s/n/out n\n' % ROOT, rig.register.read_text(encoding='utf-8'))
+        rig, real = Rig(self, SAMPLE + '\n'), os.write
+
+        def part(fd, data):  # the end of the new file needs no repair
+            with mock.patch.object(donewatch.os, 'write', real):
+                put(rig)
+                return real(fd, data[:9])
+        with mock.patch.object(donewatch.os, 'write', part):
+            self.check_refused(3, 'the register was replaced', rig.add())
+
     def test_add_beside_a_second_writer_loses_no_line_and_joins_none(self):
         # The other process appends whole lines, as a stage helper does with >>, from before the first add until after
         # the last one: it starts with a line, goes on until its input ends, and then writes one more. A line that
@@ -732,6 +826,20 @@ class CommandTests(Case):
                         answer = rig.main(*command)
                     self.check_refused(2, 'register mode needs Linux', answer)
         self.assertEqual({str(rig.config_path)}, set(opened))
+
+    def test_off_linux_an_unknown_field_does_not_hide_the_platform(self):
+        rig = Rig(self, SAMPLE + '\n', another=1)
+        with mock.patch.object(donewatch.sys, 'platform', 'darwin'):
+            self.check_refused(2, 'register mode needs Linux', rig.main('list'))
+        self.check_refused(2, 'unknown field', rig.main('list'))
+
+    def test_list_says_which_numbered_names_were_counted_to_another_tag(self):
+        rig, out = Rig(self, SAMPLE + '\n'), ROOT + '/shared/out/'
+        rig.migration(out + 'DONE-k1\n' + out + 'QUESTION-k1-2.md\n' + out + 'BLOCKED-k1.md\n')
+        code, printed, err = rig.main('list')
+        self.assertEqual((0, 1), (code, len(err.splitlines())), err)
+        self.assertIn('migration-list line 2: QUESTION-k1-2.md was counted to k1', err)
+        self.assertNotIn('QUESTION', printed)
 
     def test_left_over_watches_are_refused_with_their_number(self):
         rig = Rig(self, SAMPLE + '\n')
