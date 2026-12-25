@@ -5,6 +5,7 @@ stream. `ssh` and `sudo` are the stand-ins of test_stage_gppr.py; a rule for ssh
 stream or changes the lane's folder between the two calls.
 """
 import io
+import os
 import shlex
 import shutil
 import subprocess
@@ -199,6 +200,65 @@ class PullTests(PullCase):
                 self.assertNoDelivery(self.pull())
                 self.assertEqual(len(self.calls('ssh')), 1)
                 self.assertEqual(list(self.shelf.iterdir()), [])
+
+    def real_sums(self):
+        """The lane's SHA256SUMS as GNU sha256sum writes it (a name with a newline or a backslash is escaped)."""
+        names = sorted('./' + each for each in shared.tree(self.out) if each not in ('SHA256SUMS', 'DONE-job'))
+        ran = subprocess.run(['sha256sum', '--'] + names, cwd=str(self.out), capture_output=True, check=True)
+        (self.out / 'SHA256SUMS').write_bytes(ran.stdout)
+
+    def assertRefusedByCallA(self, ran, *words):
+        """Item 6 (S3): refused in ssh call A, so there was no call B and nothing was copied."""
+        self.assertNoDelivery(ran, *words)
+        self.assertEqual(len(self.calls('ssh')), 1, 'there was a call B')
+        self.assertEqual(list(self.shelf.iterdir()), [])
+
+    def test_call_a_refuses_hard_links_before_any_copy(self):
+        """Item 6 (S3): a file with a link count above 1, whether its other name is in the folder or not."""
+        report = self.out / 'REPORT.md'
+        for name, other in (('both names inside', self.out / 'REPORT-2.md'),
+                            ('the other name outside', self.tmp / 'outside-name')):
+            with self.subTest(name):
+                self.forget_calls()
+                os.link(str(report), str(other))
+                self.real_sums()
+                try:
+                    self.assertRefusedByCallA(self.pull(), 'hard link')
+                finally:
+                    other.unlink()
+                    self.real_sums()
+
+    def test_call_a_refuses_names_that_a_sums_file_must_escape(self):
+        """Item 6 (S3): sha256sum writes such a name escaped, with a backslash in front of the line."""
+        for name in ('bad\nname', 'back\\slash', 'tab\there'):
+            with self.subTest(repr(name)):
+                self.forget_calls()
+                (self.out / name).write_text('x\n', encoding='utf-8')
+                self.real_sums()
+                try:
+                    self.assertRefusedByCallA(self.pull(), 'name')
+                finally:
+                    (self.out / name).unlink()
+                    self.real_sums()
+
+    def test_call_a_refuses_sums_lines_that_are_absolute_escaped_or_leave_the_folder(self):
+        """Item 6 (S3): sha256sum -c opens what such a line names, so call A passed and only the copy failed."""
+        outside = self.out.parent / 'outside.txt'
+        outside.write_text('not the lane\'s delivery\n', encoding='utf-8')
+        line = '%s  %%s\n' % shared.digest(outside)
+        report = '\\%s  ./REPORT.md\n' % shared.digest(self.out / 'REPORT.md')
+        good = (self.out / 'SHA256SUMS').read_text(encoding='utf-8')
+        for name, extra in (('absolute', line % outside), ('..', line % '../outside.txt'),
+                            ('.. below a folder', line % './logs/../../outside.txt'),
+                            ('escaped with a backslash', report)):
+            with self.subTest(name):
+                self.forget_calls()
+                (self.out / 'SHA256SUMS').write_text(good + extra, encoding='utf-8')
+                check = subprocess.run(['sha256sum', '-c', '--strict', '--quiet', 'SHA256SUMS'], cwd=str(self.out),
+                                       stdin=subprocess.DEVNULL, capture_output=True)
+                self.assertEqual(check.returncode, 0, 'the line must verify, or call A refused it before too')
+                self.assertRefusedByCallA(self.pull(), 'SHA256SUMS')
+        self.assertEqual(outside.read_text(encoding='utf-8'), 'not the lane\'s delivery\n')
 
     def test_a_target_that_is_there_is_refused_before_any_call(self):
         self.target.mkdir()
