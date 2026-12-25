@@ -69,7 +69,10 @@ runs. The same holds for `--keep-stage`, and the receipt may not lie inside that
 
 `stage.py` checks `--receipt` first. If that argument is itself refused (empty, inside SRC, not a receipt, in a
 folder that cannot be written, or a name that ends in `/`, `.used` or `.void`), nothing changes, and a receipt that
-is there stays. Otherwise an older receipt there becomes `R.void`, and only then is anything else checked. If
+is there stays. Otherwise an older receipt there becomes `R.void`, and only then is anything else checked. This
+also holds for a command line that is refused with exit 2, such as a misspelled command (`tsak`) or option:
+every `--receipt` value on it is taken, also one that a later `--receipt` overrides. Nothing is renamed inside
+a folder that may have been meant as SRC, so a receipt in there stays usable. A refused `type` voids nothing. If
 `R.void` is there and is no receipt, it is left alone and the older R is removed. Every argument is checked
 before any folder is made, and a run refused later removes every folder it made on this side. A refusal by
 `stagein` itself (the count of arguments, S, `KIT_STAGE_DIR`) comes before `stage.py` runs, so it leaves an

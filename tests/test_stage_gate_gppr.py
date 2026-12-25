@@ -119,6 +119,88 @@ class ReceiptTests(GateCase):
                 self.assertEqual(void.read_text(encoding='utf-8'), text)
                 self.assertEqual(self.calls('sudo'), [])
 
+    def refused_then_typed(self, words, code=2, dest='work/old/in'):
+        """Run stage.py with words, then `;` and the gate for the older receipt. The stage exits with code."""
+        self.forget_calls()
+        stage = [sys.executable, shared.STAGE / 'stage.py'] + words
+        gate = self.gate_args(dest=dest)
+        gate = [sys.executable, shared.STAGE / gate[0]] + gate[1:]
+        stage, gate = (' '.join(shlex.quote(str(each)) for each in line) for line in (stage, gate))
+        ran = self.run_program(['sh', '-c', '%s; echo "stage exit $?" >&2; %s' % (stage, gate)])
+        self.assertFalse(self.typed.exists(), 'the typer ran')
+        self.assertIn('stage exit %d\n' % code, ran.stderr)
+        self.assertEqual((ran.returncode, ran.stdout), (1, ''))
+        self.assertNotIn('Traceback', ran.stderr)
+        return ran
+
+    def assertVoids(self, words, code=2, old='old'):
+        """With an unused receipt R there, the refused words leave R.void, and the chained gate types nothing."""
+        self.assertRan(self.task(name=old))
+        text = self.receipt.read_text(encoding='utf-8')
+        ran = self.refused_then_typed(words, code, dest='work/%s/in' % old)
+        self.assertIn('no receipt', ran.stderr)
+        self.assertFalse(os.path.lexists(self.receipt), 'the older receipt is still there')
+        self.assertEqual(Path(str(self.receipt) + '.void').read_text(encoding='utf-8'), text)
+        self.assertEqual(self.calls('sudo'), [])
+
+    def receipt_in_source(self):
+        """An unused receipt that lies inside SRC."""
+        self.assertRan(self.task(name='old'))
+        inside = self.source / 'r'
+        self.receipt.rename(inside)
+        self.receipt = inside
+
+    def test_a_usage_error_renames_nothing_inside_the_source(self):
+        """r4 M1. The gate for the new folder is refused. For the old one R still counts: the accepted exception."""
+        self.receipt_in_source()
+        other = self.tmp / 'other'
+        other.mkdir()
+        start = ['task', '--user', LANE, '--receipt', self.receipt]
+        for name, words in (('a misspelled option', start + ['--tsak', 'new', self.source]),
+                            ('two folders, SRC first', start + ['--task', 'new', self.source, other]),
+                            ('two folders, SRC last', start + ['--task', 'new', other, self.source]),
+                            ('SRC after --', start + ['--tsak', '--', self.source]),
+                            ('SRC taken as the value of --task', start + ['--task', self.source]),
+                            ('SRC before a misspelled command', ['--bad', self.source, 'tsak'] + start[1:])):
+            with self.subTest(name):
+                before = shared.snapshot(self.source)
+                ran = self.refused_then_typed(words, dest='work/new/in')
+                self.assertIn('inside the source', ran.stderr)
+                self.assertEqual(shared.snapshot(self.source), before)
+                self.assertEqual(list(self.source.rglob('*.void')), [])
+
+    def test_a_misspelled_command_voids_the_older_receipt(self):
+        """r4 M1."""
+        self.assertVoids(['tsak', '--user', LANE, '--task', 'new', '--receipt', self.receipt, self.source])
+
+    def test_a_bad_flag_before_the_command_voids_the_older_receipt(self):
+        """r4 M1."""
+        self.assertVoids(['--bad', 'task', '--user', LANE, '--task', 'new', '--receipt', self.receipt, self.source])
+
+    def test_a_repeated_receipt_that_ends_empty_voids_the_older_receipt(self):
+        """r4 M1: with a usage error, and without one (exit 1), where argparse keeps only the last value."""
+        words = ['task', '--user', LANE, '--receipt', self.receipt, '--receipt', '', '--task', 'new']
+        self.assertVoids(words + ['--bad', self.source])
+        self.assertVoids(words + [self.source], code=1, old='old2')
+
+    def test_a_trailing_receipt_without_a_value_voids_the_older_receipt(self):
+        """r4 M1."""
+        self.assertVoids(['task', '--user', LANE, '--receipt', self.receipt, '--task', 'new', self.source,
+                          '--receipt'])
+
+    def test_a_usage_error_of_type_voids_nothing(self):
+        """r4 M1: the exception for type, also with a bad flag before it. A user may be called type, though."""
+        self.assertRan(self.task(name='old'))
+        before = self.state()
+        rest = ['--user', LANE, '--dest', 'work/old/in', '--receipt', self.receipt]
+        for words in (['type'] + rest + ['--bad', '--', 'true'], ['--bad', 'type'] + rest + ['--', 'true']):
+            with self.subTest(words[0]):
+                self.assertEqual(self.program('stage.py', *words).returncode, 2)
+                self.assertEqual(self.state(), before)
+        self.assertEqual(self.program('stage.py', '--user', 'type', 'task', '--receipt', self.receipt,
+                                      self.source).returncode, 2)
+        self.assertFalse(self.receipt.exists())
+
     def test_an_invalid_receipt_argument_changes_nothing(self):
         """r3 item 2: with a --receipt that is itself refused, nothing is made, renamed or removed."""
         self.assertRan(self.task(name='old'))

@@ -33,6 +33,9 @@ from stagelib import SOURCE_SUMS, STAGE_SUMS, Refused  # noqa: E402
 PROGRAM = 'stage.py'
 #: R.used was typed, R.void was still unused when a later stage began. The gate takes neither.
 USED, VOID = '.used', '.void'
+COMMANDS = ('task', 'into', 'type')
+#: The options that take a value, for a command line that argparse has refused.
+VALUED = ('--user', '--receipt', '--task', '--dest', '--keep-stage')
 
 
 def prepare(source, copy, require_sums):
@@ -68,11 +71,12 @@ def keep_folder(text):
     return path
 
 
-def void_older_receipt(receipt, source=None):
+def void_older_receipt(receipt, sources):
     """The first step of a stage: check the --receipt argument, then rename an older receipt R there to R.void.
 
     So whatever is refused after this, the older receipt cannot let this stage's message be typed over the old
-    inputs. An argument that is itself refused changes nothing.
+    inputs. An argument that is itself refused changes nothing. sources: SRC, or whatever may have been meant as
+    SRC. Nothing inside any of them is ever renamed.
     """
     if not receipt:
         raise Refused('--receipt is empty')
@@ -81,7 +85,7 @@ def void_older_receipt(receipt, source=None):
     if receipt.endswith(('/', os.sep)):
         raise Refused('the receipt %s ends in a slash: give the path of a file' % receipt)
     # A source that is not a folder is refused later, by its own check: '' would stand for the current folder here.
-    if source is not None and os.path.isdir(source) and stagelib.inside(receipt, source):
+    if any(os.path.isdir(each) and stagelib.inside(receipt, each) for each in sources):
         raise Refused('the receipt %s is inside the source, which is only read' % receipt)
     older = stagelib.read_receipt(receipt)              # anything there that is not a receipt is refused
     can_be_made(receipt, 'the receipt')
@@ -97,16 +101,53 @@ def void_older_receipt(receipt, source=None):
         os.replace(receipt, receipt + VOID)
 
 
-def void_after_usage_error(argv):
-    """A command line that argparse refuses is a refused stage too: void its older receipt, if it names one."""
-    only = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    only.add_argument('--receipt')
-    try:
-        receipt = only.parse_known_args(argv)[0].receipt
-        if receipt is not None:
-            void_older_receipt(receipt)
-    except (argparse.ArgumentError, Refused, OSError) as error:
-        stagelib.tell(PROGRAM, error)
+def receipts_in(argv):
+    """Every value given to --receipt, also one that a later --receipt overrides."""
+    return ([value for option, value in zip(argv, argv[1:]) if option == '--receipt']
+            + [word.partition('=')[2] for word in argv if word.startswith('--receipt=')])
+
+
+def possible_sources(argv):
+    """Every word of a refused command line that may have been meant as SRC.
+
+    Those are the words that are no option's value. If there is none, an option without its value may have
+    swallowed SRC (--task SRC), so then the options' values count.
+    """
+    cut = argv.index('--') if '--' in argv else len(argv)
+    free, values = [], []
+    for at, word in enumerate(argv):
+        if 0 < at < cut and argv[at - 1] in VALUED:
+            values.append(word)
+        elif at > cut or not word.startswith('-'):
+            free.append(word)
+    if free[:1] and free[0] in COMMANDS:
+        free.pop(0)
+    return free or values
+
+
+def is_typing(argv):
+    """Whether a refused command line is one of `type`, also with a bad flag before it. Not --user type."""
+    for word in argv:
+        if word == 'type':
+            return True
+        if not word.startswith('-') or word in VALUED:
+            return False
+    return False
+
+
+def void_each(receipts, sources):
+    """Void every older receipt in receipts; one that cannot be voided is named and does not stop the rest."""
+    for receipt in receipts:
+        try:
+            void_older_receipt(receipt, sources)
+        except (Refused, OSError) as error:
+            stagelib.tell(PROGRAM, error)
+
+
+def void_first(args):
+    """Before any other check of task and into: void the older receipt, and those of an overridden --receipt."""
+    void_each([each for each in args.receipts if each != args.receipt], [args.source])
+    void_older_receipt(args.receipt, [args.source])
 
 
 def check_staging(args, keep):
@@ -190,7 +231,7 @@ def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
 
 
 def task(args):
-    void_older_receipt(args.receipt, args.source)       # before any other check
+    void_first(args)
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', args.task):
         raise Refused('not a task folder name: %r' % args.task)
     check_staging(args, None)
@@ -198,7 +239,7 @@ def task(args):
 
 
 def into(args):
-    void_older_receipt(args.receipt, args.source)       # before any other check
+    void_first(args)
     dest = stagelib.far_path(args.dest)
     keep = keep_folder(args.keep_stage)
     check_staging(args, keep)
@@ -271,10 +312,10 @@ def main(argv=None):
     try:
         args = parser.parse_args(argv)
     except SystemExit as stop:
-        if stop.code and argv[:1] in (['task'], ['into']):
-            void_after_usage_error(argv[1:])
+        if stop.code and not is_typing(argv):           # a refused stage too, however the command was spelled
+            void_each(receipts_in(argv), possible_sources(argv))
         raise
-    args.typer = typer
+    args.typer, args.receipts = typer, receipts_in(argv)
     try:
         return args.run(args)
     except (Refused, OSError) as error:
