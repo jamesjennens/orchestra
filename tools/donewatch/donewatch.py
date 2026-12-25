@@ -1324,6 +1324,9 @@ def read_report(raw, source, now):
         raise Refused('kind is not one that %s reports' % source)
     if not isinstance(evidence, dict):
         raise Refused('evidence is not an object')
+    # It ends every open condition of its lane. For one good session of several, each check would write them all again.
+    if kind == 'LANE-OK' and (report['lane'] is None or 'session' in evidence or 'subkey' in evidence):
+        raise Refused('LANE-OK speaks for all sessions of one lane user: name the lane, and no session or subkey')
     parts = [report['lane'], report['path'], evidence.get('session'), evidence.get('subkey')]
     key = compact([source, kind] + ['' if part is None else part for part in parts])
     event = dict(report, v=EVENTS_VERSION, at=stamp(now), source=source, key=key)
