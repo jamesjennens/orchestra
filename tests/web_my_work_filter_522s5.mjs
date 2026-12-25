@@ -201,6 +201,7 @@ function look(page) {
     tables, emptyLines: main.all((e) => has(e, 'empty-line')).map((e) => ({ text: e.textContent, count: e.all((c) => has(c, 'nav-count')).map((c) => c.textContent) })),
     cut: main.all((e) => e.attributes['data-work-cut'] !== undefined).map((e) => [e.textContent, e.all((a) => a.tagName === 'A').map((a) => a.attributes.href)]),
     unread: unread ? { text: unread.textContent, links: unread.all((e) => e.tagName === 'A').map((a) => [a.attributes.href, a.textContent]) } : null,
+    reviewNotes: main.all((e) => e.attributes['data-to-review-note'] !== undefined).length,
     lede: main.all((e) => has(e, 'lede')).map((e) => e.textContent)[0] || null,
     key: main.all((e) => has(e, 'key-num') || has(e, 'key-label')).map((e) => e.textContent),
     next: next ? [next.attributes['data-next-action'], next.textContent] : null,

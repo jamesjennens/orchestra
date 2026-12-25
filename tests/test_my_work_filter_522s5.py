@@ -402,6 +402,13 @@ class WhatMyWorkDidNotRead(Case):
             # the incomplete read's own banner stays above it (the line itself is a banner too)
             self.assertEqual(2 if case == 'unavailable' else 1, look['banner'], case)
 
+    def test_unread_page_has_no_review_note(self):
+        """F5: the note is about the review list; a page without that list does not carry it."""
+        seen = self.seen('unread')
+        for case in ('unavailable', 'archived', 'unknown'):   # read as an owner, whose answer has the note
+            self.assertEqual((0, 1), (seen[case]['byUrl']['reviewNotes'], seen[case]['back']['reviewNotes']), case)
+        self.assertEqual(1, self.seen('walk')['alpha']['reviewNotes'])
+
     def test_unread_reason_per_case(self):
         """C3: each case says its own true reason, and links to the project's Tasks where there is one."""
         want = {

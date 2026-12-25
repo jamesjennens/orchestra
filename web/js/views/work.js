@@ -226,7 +226,7 @@ export async function home(ctx) {
     `My work could not list everything, so ${filter.name} may have more than is shown here. `,
     h('a', { href: ctx.href('/p/' + filter.pid) }, `Open ${filter.name}'s Tasks page.`)) : null);
   const taskLists = () => (filter && !filter.read
-    ? [h('div', { class: 'banner', 'data-work-unread': filter.pid }, unreadReason(ctx, filter.pid)), reviewNote]
+    ? [h('div', { class: 'banner', 'data-work-unread': filter.pid }, unreadReason(ctx, filter.pid))]
     : [cutNote(), slot(revisions, 'Revisions requested', 'No revisions requested', { emptyTitle: 'No revisions requested', emptyBody: 'When a reviewer asks for changes to your work, it appears here first.' }),
       reviewNote,
       slot(data.to_review, 'Waiting for your review', 'Nothing to review', { emptyTitle: 'Nothing to review', emptyBody: 'Contributions to projects you own appear here until you approve them or request changes.' }, 'Stays here until you act — no reminder needed'),
