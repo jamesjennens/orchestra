@@ -24,6 +24,7 @@ STORE_FIELDS = ('wake_requests', 'wake_heartbeats', 'wake_retired_requests', 'wa
                 'wake_undelivered')
 RESUME_SIGNAL = 'Orchestra has a move for you. Read your Kit attention and act under your own identity.'
 DELIVERY_RESULTS = frozenset({'accepted', 'appended', 'inactive', 'busy', 'unavailable', 'unsupported', 'unknown'})
+ENROLLMENTS_DAMAGED = 'Wake enrollment store is damaged'
 
 
 def sound_enrollment(entry):
@@ -31,6 +32,21 @@ def sound_enrollment(entry):
     return isinstance(entry, dict) and all(
         isinstance(entry.get(field), str) for field in ('project', 'recipient', 'carrier', 'owner', 'kind')
     ) and (entry['kind'] != 'inbox' or type(entry.get('unix_uid')) is int)
+
+
+def enrollments_damaged(block):
+    """Whether a stored ``wake_enrollments`` block, or any entry in it, is not one this kit wrote.
+
+    The caller passes ``{}`` for an absent block. While this holds nothing may write the block or withdraw a
+    request for want of an enrollment: the unreadable entry may be the one that is missing (kittrial-3czk).
+    """
+    return not isinstance(block, dict) or not all(map(sound_enrollment, block.values()))
+
+
+def sound_enrollments(block):
+    """The entries of a stored block that can be read. ``enrollments_damaged`` tells whether that is all of them."""
+    return {key: entry for key, entry in (block.items() if isinstance(block, dict) else ())
+            if sound_enrollment(entry)}
 
 
 def identity(project, recipient, source, task, reason):

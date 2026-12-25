@@ -23310,13 +23310,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'wake.enrollment', project, write, capability=CAP_READ)
 
     def _wake_bindings(self, ctx, project):
+        """The calling carrier's sound enrollments. ``_wake_enrollments_damaged`` tells whether that is all of them."""
+        import wake_delivery
         from http_authority import ROLE_CAPABILITIES
         agent = self.service._carrier_agent(ctx.principal)
         if project not in (agent.get('projects') or []) or self.service._project_role(
             project, ctx.principal.user_id,
         ) not in ROLE_CAPABILITIES:
             raise not_found('Wake request not found')
-        return {entry['recipient']: entry for entry in (self.service.state.get('wake_enrollments') or {}).values()
+        sound = wake_delivery.sound_enrollments(self.service.state.get('wake_enrollments'))
+        return {entry['recipient']: entry for entry in sound.values()
                 if entry['project'] == project and entry['carrier'] == agent['id']
                 and entry['owner'] == ctx.principal.user_id
                 and self.service.wake_transport_enabled(entry['kind'])}
@@ -23325,7 +23328,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """Whether the enrollment block, or any entry in it, is not one this kit wrote (A-R665-60)."""
         import wake_delivery
         block = self.service.state.get('wake_enrollments', {})
-        return not isinstance(block, dict) or not all(map(wake_delivery.sound_enrollment, block.values()))
+        return wake_delivery.enrollments_damaged(block)
 
     def _owned_wake_bindings(self, ctx, project):
         """The caller's own sound enrollments. ``_wake_enrollments_damaged`` tells whether that is all of them."""
@@ -23460,6 +23463,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         import copy
         import wake_delivery
         from overdue_inbox import crossing_source, crossings, delivery_result, gaps, DEFAULT_THRESHOLD_MINUTES
+        if self._wake_enrollments_damaged():
+            # Whether this actor has a live carrier cannot be read, so no mark may say that there is none.
+            raise ValueError(wake_delivery.ENROLLMENTS_DAMAGED)
         unknown_tasks = {gap['task'] for gap in gaps(entries)}
         bindings = self.service.live_wake_enrollments()
         has_live = any(b['project'] == project and b['recipient'] == actor
@@ -23549,14 +23555,22 @@ class ApiHandler(BaseHTTPRequestHandler):
         key = ctx.params.get('wid')
         idle_key = (project, ctx.principal.credential_id)
         idle_feeds = self.service._idle_wake_feeds
+        def not_yours():
+            # While the block is damaged the request's enrollment may be the unreadable one. The answer is the same
+            # for every request that is not known to be the caller's, so it does not tell which of them exist.
+            if damaged:
+                return HttpError(503, 'unavailable', wake_delivery.ENROLLMENTS_DAMAGED)
+            return not_found('Wake request not found')
+
         with self.service.store.lock:
+            damaged = self._wake_enrollments_damaged()
             start = self._wake_bindings(ctx, project)
             now = self.service._expiry_now()
             if key:
                 old = (self.service.state.get('wake_requests') or {}).get(key)
                 if old is None or old['project'] != project or old['recipient'] not in start:
-                    raise not_found('Wake request not found')
-            elif start and idle_key in idle_feeds:
+                    raise not_yours()
+            elif start and not damaged and idle_key in idle_feeds:
                 # Only an empty, complete feed is reusable. The binding is checked
                 # above and every delivery step still reads the canonical move.
                 observed, cursor, cached_bindings = idle_feeds[idle_key]
@@ -23576,6 +23590,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             except (HttpError, ValueError, OSError):
                 owed_views[actor] = {'items': [], 'complete': False}
         with self.service.store.lock:
+            damaged = damaged or self._wake_enrollments_damaged()
             bindings = {actor: binding for actor, binding in self._wake_bindings(ctx, project).items()
                         if start.get(actor) == binding}
             candidates, live = self._live_wake_candidates(project, bindings, snapshot['items'])
@@ -23630,7 +23645,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             if step is None:
                 for actor in live:
                     queue.heartbeat(project, actor)
-                if bindings:
+                # What cannot be read is neither written back without it nor taken for ended (kittrial-3czk).
+                if bindings and not damaged:
                     enrolled = self.service.live_wake_enrollments()
                     if enrolled != self.service.state.get('wake_enrollments'):
                         state['wake_enrollments'] = enrolled
@@ -23652,7 +23668,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if key:
                 row = queue.rows.get(key)
                 if row is None or row['recipient'] not in bindings or row['project'] != project:
-                    raise not_found('Wake request not found')
+                    raise not_yours()
                 # A wake begun before its recipient moved to the inbox still takes that attempt's outcome.
                 begun_before = step == 'outcome' and key in queue.hidden
                 if key not in queue.active and not begun_before:
@@ -23707,7 +23723,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                            **({'unix_uid': bindings[offer['recipient']]['unix_uid']}
                               if bindings[offer['recipient']]['kind'] == 'inbox' else {})) for offer in offers]
             cursor = waiting.digest([(offer['id'], offer['kind']) for offer in offers])
-            complete = snapshot.get('complete') is True and owed_complete and not queue.limited and len(offers) <= 50
+            complete = (snapshot.get('complete') is True and owed_complete and not queue.limited
+                        and len(offers) <= 50 and not damaged)
             pending = any(key in queue.rows and queue.rows[key]['state'] in wake_delivery.ACTIVE_STATES
                           for key in queue.active)
             idle = (complete and not offers and not pending
@@ -23721,7 +23738,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return {'items': offers[:50], 'complete': complete, 'cursor': cursor,
                     'owed_gaps': owed_gaps[:50], 'owed_gaps_more': len(owed_gaps) > 50,
                     'changed': cursor != ctx.query.get('since'),
-                    'poll_after': wake_delivery.IDLE_POLL_SECONDS if idle else wake_delivery.ACTIVE_POLL_SECONDS}
+                    'poll_after': wake_delivery.IDLE_POLL_SECONDS if idle else wake_delivery.ACTIVE_POLL_SECONDS,
+                    **({'wake_error': wake_delivery.ENROLLMENTS_DAMAGED} if damaged else {})}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/wake-requests', carrier=True)
     def wake_requests(self, ctx):
@@ -24322,6 +24340,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                            truncated=truncated, complete=not truncated and not unavailable)
         if wake_error:
             body['wake_error'] = 'Owed reconciliation is unavailable'
+        with self.service.store.lock:
+            if self._wake_enrollments_damaged():
+                import wake_delivery
+                body['wake_error'] = wake_delivery.ENROLLMENTS_DAMAGED
         return 200, body
 
     @route('GET', r'/v1/me/work')
