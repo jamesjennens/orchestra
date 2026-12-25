@@ -312,6 +312,18 @@ class TheFilteredPage(Case):
         self.assertEqual(BETA_ROWS, look['tables'])
         self.assertIsNone(look['unread'])
 
+    def test_project_in_one_list_of_the_answer_was_read(self):
+        """F4: a joined project only in to_review, or only in waiting_on_you (items or silent), was read as well."""
+        seen = self.seen('joinedOneList')
+        for case in ('to_review', 'waiting_items', 'waiting_silent'):
+            look = seen.get(case) or {}
+            self.assertIsNone(look.get('unread'), case)
+            self.assertFiltered(look, 'Newly Joined', 'newly')
+            self.assertIn(['newly', 'Newly Joined'], self.options(look), case)
+            self.assertEqual({'Waiting for your review': {'count': '1 in Newly Joined', 'rows': ['n1']}} if case == 'to_review' else {},
+                             look['tables'], case)
+            self.assertEqual(2 if case == 'to_review' else 3, len(look['emptyLines']), case)
+
     def test_show_all_projects_restores_base(self):
         walk = self.seen('walk')
         self.assertTrue(walk.get('pressedShowAll'), 'no "show all projects"')

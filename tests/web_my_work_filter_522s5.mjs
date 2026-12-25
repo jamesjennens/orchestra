@@ -315,7 +315,7 @@ if (mode === 'all') {
   const many = Array.from({ length: 55 }, (_, i) => project(`p${i + 1}`, `Project ${i + 1}`, 'contributor'));
   const CASES = {
     nonmember: { pid: 'zeta', role: 'superuser', projects: [...projectsFor('superuser'), project('zeta', 'Zeta', 'superuser', { members: ['usr_sam'] })] },
-    pastBound: { pid: 'p51', role: 'contributor', projects: many, work: { assigned: [], to_review: [] } },
+    pastBound: { pid: 'p51', role: 'contributor', projects: many, work: { assigned: [], to_review: [], waiting_on_you: null } },
     unavailable: { pid: 'gamma', work: INCOMPLETE },
     archived: { pid: 'omega' },
     unknown: { pid: 'ghost' },
@@ -350,6 +350,19 @@ if (mode === 'all') {
   await section('joined', async () => {
     const projects = projectsFor('owner').filter((p) => p.id !== 'beta');
     return look(await boot('#/?project=beta', { projects, remembered: 'alpha' }));
+  });
+  // The same, where the joined project is in one list of the answer only.
+  await section('joinedOneList', async () => {
+    const waits = (lists) => ({ waiting_on_you: { items: [], silent: [], total: 1, overdue_count: 0, unreached_count: 0, snoozed_count: 0,
+      silent_lanes_count: 0, unavailable: [], ...lists } });
+    const one = wait('newly', 'Newly Joined', 'n1', 60);
+    const seen = {};
+    for (const [name, work] of Object.entries({
+      to_review: { to_review: [ROWS.a2, row('newly', 'Newly Joined', 'n1', { assignee: 'usr_sam', review_state: 'awaiting-review', waiting_since: ago(1) })] },
+      waiting_items: waits({ items: [one] }),
+      waiting_silent: waits({ silent: [{ ...one, kind: 'silent-lane' }], silent_lanes_count: 1 }),
+    })) seen[name] = look(await boot('#/?project=newly', { remembered: 'alpha', work }));
+    return seen;
   });
 
   await section('encoding', async () => {

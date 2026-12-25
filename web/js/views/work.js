@@ -104,6 +104,11 @@ function readProjects(ctx, data) {
   for (const t of data.assigned.concat(data.to_review)) {
     if (t.project_id && !read.some((p) => p.id === t.project_id)) read.push({ id: t.project_id, name: t.project_name });
   }
+  // So do waits: the server lists them only for a project whose tasks it read (http_service.py me_work).
+  const woy = data.waiting_on_you && typeof data.waiting_on_you === 'object' ? data.waiting_on_you : {};
+  for (const w of (woy.items || []).concat(woy.silent || [])) {
+    if (w && w.project && !read.some((p) => p.id === w.project)) read.push({ id: w.project, name: w.project_name });
+  }
   return read;
 }
 // Why My work holds nothing of project `pid`, which it did not read. One true reason per case.
