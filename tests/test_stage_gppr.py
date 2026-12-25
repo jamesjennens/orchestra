@@ -476,6 +476,40 @@ class StageTests(StageCase):
                 self.assertFalse(kept.exists())
                 self.assertEqual(self.calls('sudo'), [])
 
+    def test_a_keep_stage_below_the_receipt_is_refused_before_anything(self):
+        """Item 3 (M3, outside attack r2): --receipt R --keep-stage R/k was found only when the receipt was written."""
+        self.fill()
+        self.assertRan(self.task())                 # an older receipt
+        text = self.receipt.read_text(encoding='utf-8')
+        self.forget_calls()
+        for keep in (Path(str(self.receipt)) / 'k', Path(str(self.receipt)) / 'a' / 'k'):
+            with self.subTest(str(keep)):
+                before = self.state()
+                self.assertRefused(self.into('dest', '--keep-stage', keep), 'inside')
+                self.assertEqual(self.calls('sudo'), [])
+                self.assertEqual(self.state(), before)
+        self.assertTrue(self.receipt.is_file(), 'the older receipt is gone')
+        self.assertEqual(self.receipt.read_text(encoding='utf-8'), text)
+
+    def test_a_keep_stage_or_receipt_below_a_file_is_refused_before_anything(self):
+        """Item 3 (outside attack r2): a parent that is a file is an argument error too; the older receipt stays."""
+        self.fill()
+        self.assertRan(self.task())
+        text = self.receipt.read_text(encoding='utf-8')
+        (self.tmp / 'a-file').write_text('x', encoding='utf-8')
+        self.forget_calls()
+        for extra in (['--keep-stage', self.tmp / 'a-file' / 'k'], ['--keep-stage', self.tmp / 'a-file' / 'b' / 'k']):
+            with self.subTest(str(extra[-1])):
+                before = self.state()
+                self.assertRefused(self.into('dest', *extra), 'a-file')
+                self.assertEqual(self.calls('sudo'), [])
+                self.assertEqual(self.state(), before)
+        self.assertTrue(self.receipt.is_file(), 'the older receipt is gone')
+        self.assertEqual(self.receipt.read_text(encoding='utf-8'), text)
+        old, self.receipt = self.receipt, self.tmp / 'a-file' / 'r'
+        self.assertRefused(self.task(), 'a-file')
+        self.assertEqual(old.read_text(encoding='utf-8'), text)
+
     def test_a_refused_run_leaves_no_new_folder(self):
         """Item 3 (M3): every argument is checked before anything is made or removed; what was made goes again."""
         self.fill()
@@ -544,6 +578,27 @@ class LinkTests(StageCase):
             with self.subTest(str(dest)):
                 self.forget_calls()
                 self.assertNothingOutside(lambda: self.into(dest), 'home folder')
+
+    def test_a_partial_folder_swapped_for_a_link_is_refused(self):
+        """Item 2 (M2, outside attack r2): between the first call and the tar call the lane, which owns the
+        partial folder, puts a link to a folder outside in its place. Nothing may get the final name."""
+        for number, (run, final, inner) in enumerate((
+                (lambda: self.into('landed0'), self.home / 'landed0', ''),
+                (lambda: self.task(name='job1'), self.home / 'work' / 'job1', ''),
+                (lambda: self.task(name='job2'), self.home / 'work' / 'job2', '/in'))):
+            with self.subTest(str(final.name)):
+                self.forget_calls()
+                target = self.outside / ('t%d' % number)
+                target.mkdir()
+                if final.parent.name == 'work':
+                    (target / 'in').mkdir()             # what tar unpacks into, so that the swap reaches the check
+                swap = ('for p in %s/.%s.partial-*; do mv "$p$1" "$p.moved"; ln -s %s "$p$1"; done' % (
+                    shlex.quote(str(final.parent)), final.name, shlex.quote(str(target / inner.strip('/')))
+                    if inner else shlex.quote(str(target))))
+                self.rules({'sudo2': {'before': 'set -- %s; %s' % (shlex.quote(inner), swap)}})
+                self.assertRefused(run(), 'not where it was looked at')
+                self.assertFalse(os.path.lexists(final), 'something got the final name')
+                self.assertFalse(self.receipt.exists())
 
     def test_a_home_folder_reached_through_a_link_stages_by_its_physical_path(self):
         real = self.tmp / 'real-home'

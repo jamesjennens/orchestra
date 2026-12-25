@@ -8,6 +8,7 @@ import io
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -267,6 +268,55 @@ class PullTests(PullCase):
                 self.assertRefusedByCallA(self.pull(), 'SHA256SUMS')
         self.assertEqual(outside.read_text(encoding='utf-8'), 'not the lane\'s delivery\n')
 
+    def pull_within(self, seconds):
+        """pull, but a call A that never returns is a FAIL, and its whole process group is stopped."""
+        argv = [sys.executable, str(shared.STAGE / 'pm_deliver.py')] + self.pull_args()
+        for name in ('sudo', 'ssh'):
+            self.assertEqual(shutil.which(name, path=self.env['PATH']), str(self.bin / name))
+        child = subprocess.Popen(argv, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, cwd=str(self.tmp), start_new_session=True)
+        try:
+            out, err = child.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.communicate()
+            self.fail('pull did not return within %d s: call A hangs' % seconds)
+        return subprocess.CompletedProcess(argv, child.returncode, out, err)
+
+    def test_call_a_looks_at_what_each_name_is_before_it_opens_any_file(self):
+        """Item 6 (S3, outside attack r2): sha256sum -c opened a file through a link, or hung on a FIFO."""
+        def through_a_link():
+            (self.out / 'e').symlink_to(self.tmp / 'nowhere')
+            return '%s  ./e/hostname\n' % ('0' * 64)
+
+        def a_fifo():
+            os.mkfifo(str(self.out / 'pipe'))
+            return '%s  ./pipe\n' % ('0' * 64)
+
+        good = (self.out / 'SHA256SUMS').read_text(encoding='utf-8')
+        cases = [('a line through a linked folder', through_a_link, 'e')]
+        if hasattr(os, 'mkfifo'):
+            cases.append(('a line that names a FIFO', a_fifo, 'pipe'))
+        for number, (name, make, odd) in enumerate(cases):
+            with self.subTest(name):
+                self.fresh_shelf(number)
+                self.forget_calls()
+                (self.out / 'SHA256SUMS').write_text(good + make(), encoding='utf-8')
+                try:
+                    self.assertRefusedByCallA(self.pull_within(20), 'neither a file nor a folder', odd)
+                finally:
+                    os.unlink(str(self.out / odd))
+                    (self.out / 'SHA256SUMS').write_text(good, encoding='utf-8')
+
+    def test_call_a_refuses_a_name_that_is_not_utf8(self):
+        """Item 6 (outside attack r2): it was refused only after the copy, which left a partial folder."""
+        bad = os.path.join(os.fsencode(str(self.out)), b'bad\xffname')
+        with open(bad, 'wb') as handle:
+            handle.write(b'x\n')
+        self.real_sums()
+        self.fresh_shelf(0)
+        self.assertRefusedByCallA(self.pull(), 'UTF-8')
+
     def test_a_target_that_is_there_is_refused_before_any_call(self):
         self.target.mkdir()
         self.assertRefused(self.pull(), 'already there')
@@ -306,7 +356,7 @@ class PullTests(PullCase):
 
     def test_a_marker_of_dot_or_dot_dot_never_reaches_ssh(self):
         """Item 7 (N3): . and .. are folders, never the file a lane writes last."""
-        for marker in ('.', '..'):
+        for marker in ('.', '..', 'SHA256SUMS', 'SHA256SUMS.lane'):
             with self.subTest(marker=marker):
                 self.forget_calls()
                 self.assertNoDelivery(self.pull(marker=marker), 'marker')

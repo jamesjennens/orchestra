@@ -3,6 +3,7 @@
 Three ssh calls: is the target free, tar and nothing else, check and rename. `ssh` is the stand-in of
 test_stage_gppr.py, with a temporary folder as the home on the other host.
 """
+import os
 import shlex
 import shutil
 import sys
@@ -85,6 +86,15 @@ class PushTests(shared.StageCase):
         self.forget_calls()
         self.rules({})
         self.assertRan(self.push())
+
+    def test_a_partial_folder_swapped_for_a_link_is_refused(self):
+        """Item 2 (M2, outside attack r2): the far account swaps its partial folder for a link after call 1."""
+        outside = self.base / 'outside'
+        outside.mkdir()
+        self.rules({'ssh2': {'before': 'for p in %s/.job.partial-*; do mv "$p" "$p.moved"; ln -s %s "$p"; done' % (
+            shlex.quote(str(self.target.parent)), shlex.quote(str(outside)))}})
+        self.assertRefused(self.push(), 'not where it was looked at')
+        self.assertFalse(os.path.lexists(self.target), 'something got the final name')
 
     def test_a_folder_that_is_not_a_locked_delivery_is_never_sent(self):
         def spoiled(change, *words):
