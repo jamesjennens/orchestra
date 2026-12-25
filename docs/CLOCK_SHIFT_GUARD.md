@@ -64,13 +64,13 @@ python -X utf8 tools/clock_shift_run.py --days 30 --tier fast --portable --modul
 
 Ownership: the **kittrial coordinator** owns the release batch-suite step (not product code).
 
-### Coordinator batch-runner command (on goomba)
+### Coordinator batch-runner command (on a shared host)
 
-Any `--tier full` or extended run on goomba MUST go through `suite-slot.sh` with `nice -n 10` and `OMP_NUM_THREADS=1`:
+Any `--tier full` or extended run on a shared host MUST go through the kit's heavy-run gate, `helper/heavy-run.sh`, with `OMP_NUM_THREADS=1`. The gate takes one of the installation's slots and runs the command at `nice -n 10`; its settings are described at the top of the script:
 
 ```sh
-OMP_NUM_THREADS=1 bash /data/scratch/suite-slots/suite-slot.sh \
-  nice -n 10 python3 -X utf8 tools/clock_shift_run.py \
+OMP_NUM_THREADS=1 HEAVY_RUN_DIR=<your slot directory> bash helper/heavy-run.sh \
+  python3 -X utf8 tools/clock_shift_run.py \
   --days 30 --tier full --total-budget 9000
 ```
 
@@ -80,7 +80,7 @@ OMP_NUM_THREADS=1 bash /data/scratch/suite-slots/suite-slot.sh \
 
 Before cutting or tagging a release:
 1. Confirm GitHub Actions `unit` (all 4 OS/Python matrix jobs) and `clock-shift` (Linux Tier 1 portable) are green.
-2. Run the full `+30`-day shift sweep (`--tier full`) through `bash /data/scratch/suite-slots/suite-slot.sh` with `ORCHESTRA_BD_BIN` pointing at the pinned `bd` binary (and isolated `HOME`/`TMPDIR`).
+2. Run the full `+30`-day shift sweep (`--tier full`) through `HEAVY_RUN_DIR=<your slot directory> bash helper/heavy-run.sh` with `ORCHESTRA_BD_BIN` pointing at the pinned `bd` binary (and isolated `HOME`/`TMPDIR`).
 3. Verify zero `SHIM_NOT_ACTIVE`, `CONFIRMATION_FAILED`, `TIMEOUT`, `BUDGET_EXCEEDED`, `STALE_ALLOWLIST`, or `PREEXISTING_FAILURE` statuses.
 4. Triage every `CLOCK_BOMB`: fix real date-window bugs before release, or record verified kernel-`st_mtime` / real-`bd` false positives with exact method IDs, `reason`, and task ID in `tools/clock_shift/allowlist.json`.
 5. Review any `ALLOWLISTED_BOMB` or `FLAKY` warnings in the summary before tagging.

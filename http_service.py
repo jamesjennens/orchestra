@@ -14765,11 +14765,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/guidance')
     def project_guidance(self, ctx):
+        import guidance
         import lookup as lookup_mod
         self._guidance_project(ctx)
         result = self.backend.guidance_command(ctx.principal, ctx.params['pid'], 'read')
-        return 200, dict(result, can_coordinate=self._guidance_can_coordinate(ctx),
-                         lookup_guidance=lookup_mod.LOOKUP_GUIDANCE_LINE)
+        served = dict(result, can_coordinate=self._guidance_can_coordinate(ctx),
+                      lookup_guidance=lookup_mod.LOOKUP_GUIDANCE_LINE,
+                      heavy_run_guidance=guidance.HEAVY_RUN_GUIDANCE_LINE)
+        if served['can_coordinate']:
+            served['heavy_run_coordinator_guidance'] = guidance.HEAVY_RUN_COORDINATOR_GUIDANCE_LINE
+        return 200, served
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/guidance/status')
     def project_guidance_status(self, ctx):
