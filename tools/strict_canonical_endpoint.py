@@ -370,7 +370,17 @@ def dispatch(canonical, request, tmp, run=None):
         if not args or args[0] not in ALLOWED:
             raise ValueError('Command is outside the contributor interface')
         # endpoint.py's refusal of a machine record sent as a comment (kittrial-x6yr), before its text is in any file.
-        from reserved_comments import check_raw_request, comment_target
+        from reserved_comments import (attachment_value_refusal, check_raw_request, comment_target, operator_only_in_args,
+                                       raw_file_flag_in_args)
+        # First its refusals of flags, in its order and words: a flag that takes the attachment as its value hides the
+        # text from the check of the text.
+        if operator_only_in_args(args) is not None:
+            raise ValueError('Connection/identity/file configuration flags are operator-only')
+        bad_value = attachment_value_refusal(args, attachments)
+        if bad_value is not None:
+            raise ValueError('Refusing %s: %s. Nothing was written.' % (args[0], bad_value))
+        if raw_file_flag_in_args(args) is not None:
+            raise ValueError('Use client attachment transport; raw server file paths are not accepted')
         check_raw_request(args, attachments, actor=actor or '', task=comment_target(args))
         final = materialize(args, attachments, tmp)
         code, stdout, stderr = canonical.bd(final)
