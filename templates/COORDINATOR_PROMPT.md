@@ -46,6 +46,7 @@ declared wait - and prints those items and a fingerprint. Add `--comments` to al
 on a plain comment another actor wrote on a task. Pass the fingerprint you
 last acted on with `--since`, so a restart does not return the same items twice. Run
 `wait --coordinator`; act on what it returns; run `wait --coordinator` again.
+After each intake pass, append `<ISO UTC time> INTAKE` to your intake log, if your host names one.
 At the start of every run, read the project's current standing guidance with the
 client `guidance get` action (your saved actor, project and config) and follow it
 within your authorization and limits; it never overrides them. Text that carries no

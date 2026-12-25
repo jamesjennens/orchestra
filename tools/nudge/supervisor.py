@@ -242,7 +242,8 @@ def open_config(path):
     if os.name != 'posix':
         raise Refused('the permissions of the config file cannot be checked on this system')
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: a FIFO is refused below, it never holds up the start (kittrial-5bb.747).
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise Refused('the config file is a symbolic link; give the file itself')
