@@ -421,5 +421,39 @@ When the stored enrollments are damaged, the project's attention read answers
 the service cannot tell whose enrollment was lost. Sound enrollments of the
 caller are still read.
 
+### Damaged enrollments: what you see, and the repair
+
+The `wake_enrollments` block of the service's state file is damaged when it is
+there and is not an object, or when an entry in it lacks a field or has one of
+the wrong type. An absent block and `{}` are sound. While it is damaged:
+
+- **The carrier feed** answers 200 with the carrier's own sound enrollments,
+  `complete: false` and `wake_error: Wake enrollment store is damaged`.
+- **Claim, begin and outcome** work for a sound enrollment. Any other request
+  gets 503 `unavailable`: the service cannot tell whether it is gone. The
+  kit's `wake_carrier.py` keeps running and tries again. A carrier that still
+  owes such an outcome delivers nothing else until that outcome is taken.
+- **An enrollment change**, `off` included, gets 503 `unavailable` and changes
+  nothing. A caller without the right to it gets the same 403 or 404 as ever.
+- **`GET /v1/me/owed`** shows the owed items with the same `wake_error`. It
+  neither records nor clears an `undelivered` mark.
+- **Nothing is lost.** The block stays as it is in the state file, and no
+  request is withdrawn because its enrollment cannot be read.
+
+The service does not repair the block, and a new enrollment does not replace
+it. The operator restores the state file from a backup made before the damage:
+
+1. Stop the web service.
+2. Run `python3 admin.py --root ROOT restore-new PROJECT NEWNAME --restore-http-state --credentials keep`
+   (or `revoke`). It keeps the live state file aside and puts back the one the
+   backup set holds. It also restores `PROJECT` into the new project `NEWNAME`.
+3. Start the web service and read the feed: `wake_error` is gone.
+
+This puts back the **whole** web state, not only the enrollments: accounts,
+memberships and credentials return to the time of the backup, and every session
+is signed out. With `keep`, a credential revoked since then works again. Read
+[Operations](../../docs/OPERATIONS.md) first. The kit has no command that
+restores the enrollments alone.
+
 The configured inbox directory path must not pass through a symlinked ancestor.
 The writer checks the final directory component and its files without following symlinks.
