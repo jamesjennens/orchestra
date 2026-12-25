@@ -13,7 +13,9 @@ fails loudly.
 Every run also writes ``dist/test-results.json``, the per-test result file an approval can name
 (kittrial-2lqz): how each test ended, on which commit, and whether the checkout was clean. The rules
 that file follows are in ``tools/junit_results.py``. A native shard writes the same file for the tests
-of that shard alone.
+of that shard alone. An older file is removed before anything else happens, so a run that is refused,
+crashes or is killed leaves none, and a run that cannot write its file does not end with 0.
+``--result-file`` names another place for it: a test that starts this program must not write here.
 """
 import argparse
 import collections
@@ -25,6 +27,7 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -759,27 +762,57 @@ class Recorder(unittest.TextTestResult):
         if err is not None:self.keep(test,'failed',first_line(err))
 
 
-def run_recorded(suite, *, started_at, tested_sha, tree_clean):
-    """Run ``suite`` and write the result file, for an interrupted run too."""
+def discard_result(path):
+    """Remove the result file of an older run; whether there is none left.
+
+    A file that cannot be removed is emptied if possible: it must not go on saying that tests passed."""
+    try:
+        try:
+            path.unlink()
+        except PermissionError:
+            # Windows does not remove a read-only file.
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise
+            try:
+                path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+                path.unlink()
+            except PermissionError:
+                path.write_bytes(b'')
+                raise
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        line = 'The result file of an older run cannot be removed, so nothing was run: %s' % error
+        print(line, file=sys.stderr, flush=True)
+        _emit_ci_error(line)
+        return False
+    return True
+
+
+def run_recorded(suite, *, result_file, started_at, tested_sha, tree_clean):
+    """Run ``suite`` and write the result file, for an interrupted run too: ``(result, whether it was written)``."""
     recorders = []
 
     def recorder(*arguments, **options):
         recorders.append(Recorder(*arguments, **options).listed(suite))
         return recorders[-1]
 
+    written = False
     try:
-        return unittest.TextTestRunner(verbosity=2, resultclass=recorder).run(suite)
+        result = unittest.TextTestRunner(verbosity=2, resultclass=recorder).run(suite)
     finally:
         if recorders:
             run = os.environ.get('GITHUB_RUN_ID', '')
             try:
-                junit_results.write(RESULT, junit_results.document(
+                junit_results.write(result_file, junit_results.document(
                     recorders[-1].document(), run_id='ci:' + run if junit_results.is_ci_run('ci:' + run) else None,
                     tested_sha=tested_sha, tree_clean=tree_clean, platform=platform.platform(),
                     python=platform.python_version(), started_at=started_at, finished_at=now()))
+                written = True
             except OSError as error:
-                # The suite's own answer stands; an acceptance that needs the file will miss it and say so.
+                # main() then does not end with 0: a passing run without its file must be noticed.
                 print('The result file was not written: %s' % error, file=sys.stderr)
+    return result, written
 
 
 def _build_parser():
@@ -796,6 +829,7 @@ def _build_parser():
     parser.add_argument('--shard', type=int, help='1-based shard index (requires --shards).')
     parser.add_argument('--shards', type=int, help='Total number of shards (requires --shard).')
     parser.add_argument('--start-dir', metavar='DIR', help='Test discovery directory (default: tests/).')
+    parser.add_argument('--result-file', metavar='PATH', help='Write the per-test result file here (default: dist/test-results.json).')
     parser.add_argument('--list-shards', action='store_true', help='Print deterministic shard assignments and exit.')
     return parser
 
@@ -808,7 +842,16 @@ def _ensure_sys_path():
 
 def main(argv=None):
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as stop:
+        if stop.code:
+            discard_result(RESULT)
+        raise
+    # Absolute now: a test may change the working directory.
+    result_file = Path(os.path.abspath(args.result_file)) if args.result_file else RESULT
+    if not (args.provision_only or args.list_shards) and not discard_result(result_file):
+        return 1
 
     if not args.list_shards and (args.shard is None) != (args.shards is None):
         parser.error('--shard and --shards must be given together')
@@ -872,7 +915,8 @@ def main(argv=None):
             shard_label = None
             module_count = None
 
-        result = run_recorded(suite, started_at=started_at, tested_sha=tested_sha, tree_clean=tree_clean)
+        result, written = run_recorded(suite, result_file=result_file, started_at=started_at,
+                                       tested_sha=tested_sha, tree_clean=tree_clean)
         elapsed = time.monotonic() - started
         real_bd_skips = [(case, reason) for case, reason in result.skipped if is_real_bd_skip(reason)]
         allowed_skip_counts = collections.Counter()
@@ -941,7 +985,7 @@ def main(argv=None):
                     f'({len(other_unlisted)}) detected: {sample}'
                 )
 
-        return 0 if result.wasSuccessful() else 1
+        return 0 if result.wasSuccessful() and written else 1
     except NativePrerequisiteError:
         return 1
 
