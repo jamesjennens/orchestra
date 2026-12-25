@@ -1883,7 +1883,8 @@ class GlanceReleaseTests(unittest.TestCase):
     d-outside (outside the readable set), e-scope (the gate admits it, the scope rule then refuses it), f3 and g4 (the
     last, admitted). Each area's export is a weak-referenceable list. (a) At each area export after the first,
     after ``gc.collect()``, no earlier area's export is alive. (b) Inside ``glance_answer``, after ``gc.collect()``, no
-    area's export is alive. The r6 count (GlanceWorkingSetTests) stays as it is."""
+    area's export is alive. The r6 count (GlanceWorkingSetTests) is [0, 0, 0, 0, 0, 0] since
+    a78f48c6 (ANSWER-k6505Ar7-1)."""
 
     ACTOR = 'kim-host'
     AREAS = ('a1', 'b-refused', 'c2', 'd-outside', 'e-scope', 'f3', 'g4')
