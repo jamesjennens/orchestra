@@ -56,6 +56,8 @@ def iso(wall):
 
 def unclean(path):
     """Why the chain of directories down to ``path`` is not one the watch trusts, or ``None``."""
+    if not hasattr(os, 'getuid'):
+        return 'files have no POSIX owner on this system; the watch refuses to run here (NotPosixTests)'
     for one in [Path(path)] + list(Path(path).parents):
         info = os.lstat(str(one))
         if stat.S_ISLNK(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
@@ -323,6 +325,87 @@ class FileTrustTests(Clean):
             child.communicate()
             self.fail('the start waits for a FIFO')
         self.assertEqual(b'the config file is not a regular file\n', shown)
+
+
+@contextlib.contextmanager
+def without(*names):
+    """``os`` as a system that is not POSIX has it. What such a system lacks already stays away. What needs
+    one of the names all the same is a crash where a refusal belongs: that is a failure."""
+    kept = {name: getattr(os, name) for name in names if hasattr(os, name)}
+    try:
+        for name in kept:
+            delattr(os, name)
+        yield
+    except (AttributeError, ImportError) as error:
+        raise AssertionError('it crashed: %r' % error)
+    finally:
+        for name, value in kept.items():
+            setattr(os, name, value)
+
+
+class NotPosixTests(unittest.TestCase):
+    """CI-1: where there is no owner to check and no way to refuse a link, everything refuses and nothing crashes. Not a
+    ``Clean`` test: it also runs on Windows, where the names are really missing."""
+    LACKS = (('getuid', 'O_NOFOLLOW'), ('getuid',), ('O_NOFOLLOW',))
+
+    def setUp(self):
+        self.assertIsNotNone(coordinators, 'the coordinator watch is not there')
+        self.dir = Path(tempfile.mkdtemp(prefix='k747-'))
+        self.addCleanup(shutil.rmtree, str(self.dir), True)
+        self.files = {name: str(self.dir / name) for name in ('lock', 'state', 'status')}
+        self.config = {'coordinator_files': self.files, 'coordinators': {'kitco': {
+            'kind': 'tmux', 'target': '=kitco:', 'harness': 'claude', 'due_file': str(self.dir / 'due'),
+            'intake_log': str(self.dir / 'log')}}}
+        self.path = str(self.dir / 'nudge.json')
+        Path(self.path).write_text(json.dumps(self.config), encoding='utf-8')
+        os.chmod(self.path, 0o600)
+
+    def test_each_file_check_refuses(self):
+        for names in self.LACKS:
+            with self.subTest(lacks=names), without(*names):
+                with open(self.path, encoding='utf-8') as handle:
+                    for check in (lambda: trusted_files.open_file(self.path), lambda: trusted_files.identity(self.path),
+                                  lambda: trusted_files.read_private(self.path, 9999),
+                                  lambda: trusted_files.judge(handle.fileno()),
+                                  lambda: trusted_files.refuse_aliases([self.path], [self.path]),
+                                  lambda: send_lock.acquire(self.files['lock'], 'a')):
+                        with self.assertRaises(trusted_files.Unsafe) as refused:
+                            check()
+                        self.assertEqual('not-posix', str(refused.exception))
+                with self.assertRaises(trusted_files.WriteFailed) as failed:
+                    trusted_files.write_atomic(self.path, b'new')
+                self.assertFalse(failed.exception.renamed)
+                self.assertEqual(self.config, json.loads(Path(self.path).read_text(encoding='utf-8')))
+        self.assertEqual(['nudge.json'], os.listdir(str(self.dir)))
+
+    def test_the_program_refuses_to_start_and_says_why(self):
+        for names in self.LACKS:
+            with self.subTest(lacks=names), without(*names):
+                with contextlib.redirect_stderr(io.StringIO()) as shown:
+                    self.assertEqual(2, supervisor.main(['--config', self.path, '--once']))
+                self.assertEqual('nudge supervisor: refused to start: the permissions of the config file cannot be checked on '
+                                 'this system\n', shown.getvalue())
+
+    def test_a_watch_that_is_used_as_a_library_says_so_and_touches_no_pane(self):
+        for names in self.LACKS:
+            with self.subTest(lacks=names), without(*names):
+                lines, pane = [], mock.Mock()
+                watch = coordinators.Watch(self.config, self.path, {'kitco': pane}, clock=lambda: WALL, log=lines.append)
+                watch.tick()
+                self.assertEqual(['! kitco: state-unreadable'], [assert_report_line(self, line) for line in lines])
+                with self.assertRaises(trusted_files.Unsafe):
+                    watch.init_state()
+                self.assertEqual([], pane.mock_calls)
+        self.assertEqual(['nudge.json'], os.listdir(str(self.dir)))
+
+    def test_no_answer_of_tmux_is_an_absence_when_the_socket_has_no_name(self):
+        gone = subprocess.CompletedProcess([], 1, b'', b'no server running on /tmp/tmux-0/default\n')
+        with mock.patch.dict(os.environ), mock.patch.object(supervisor.subprocess, 'run', return_value=gone):
+            os.environ.pop('TMUX', None)
+            for names in self.LACKS:
+                with self.subTest(lacks=names), without(*names):
+                    if not hasattr(os, 'getuid'):
+                        self.assertEqual('unchecked', supervisor.TmuxTerminal('=kitco:').resolve().kind)
 
 
 class LockTests(Clean):

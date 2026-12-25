@@ -3,7 +3,7 @@
 A path is walked from ``/`` one directory at a time, each opened without following a link and relative to the one
 before it. Each must belong to root or to this user and must not be writable by group or others: there is no
 exception for a sticky directory such as /tmp. The file itself is judged on the descriptor that is then used.
-POSIX only; nothing here imports a POSIX-only module.
+POSIX only: any other system is refused (``Unsafe('not-posix')``). Nothing here imports a POSIX-only module.
 """
 import errno
 import os
@@ -14,6 +14,8 @@ from collections import namedtuple
 #: What a role file is: ``key`` is (device, inode), ``links`` its number of names.
 Identity = namedtuple('Identity', 'key links')
 READ = 'O_RDONLY', 'O_NOFOLLOW', 'O_NONBLOCK'
+#: What the checks below are made of; Windows has none of them.
+NEEDED = 'getuid', 'O_NOFOLLOW', 'O_DIRECTORY', 'O_NONBLOCK'
 
 
 class Missing(Exception):
@@ -32,6 +34,12 @@ class WriteFailed(Exception):
         self.renamed = renamed
 
 
+def need_posix():
+    """No owner or no way to refuse a link: no file can be trusted here. Asked at each use, before anything is opened."""
+    if not all(hasattr(os, name) for name in NEEDED):
+        raise Unsafe('not-posix')
+
+
 def flags(*names):
     return sum(getattr(os, name) for name in names)
 
@@ -44,6 +52,7 @@ def usable_path(path):
 
 def open_parent(path):
     """A descriptor of the directory that holds ``path``, reached by a trusted chain; the caller closes it."""
+    need_posix()
     if not usable_path(path):
         raise Unsafe('path')
     here = os.open('/', flags('O_RDONLY', 'O_DIRECTORY'))
@@ -70,6 +79,7 @@ def open_parent(path):
 
 def judge(fd, private=True, single=False):
     """The ``Identity`` of an open file, or ``Unsafe``: regular, this user's, closed to others."""
+    need_posix()
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
         raise Unsafe('not-regular')

@@ -54,13 +54,13 @@ def acquire(path, holder):
     """A ``Lease``, or ``Busy``, without waiting. ``trusted_files.Unsafe`` when the file must not be used.
 
     The caller has already refused aliases (``trusted_files.refuse_aliases``): the holder is written here."""
-    import fcntl
     try:
         fd, found = trusted_files.open_file(path, single=True,
                                             how=('O_CREAT', 'O_RDWR', 'O_NOFOLLOW', 'O_NONBLOCK'))
     except trusted_files.Missing:
         raise trusted_files.Unsafe('directory')
     try:
+        import fcntl  # not before the file was opened: a system without it has been refused there
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

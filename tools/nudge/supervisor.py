@@ -116,8 +116,11 @@ TYPED, REFUSED, RESPAWNED = 'orchestra-typed', 'orchestra-refused', 'orchestra-r
 
 
 def default_socket():
-    """The path of the socket that tmux uses with no -L and no -S, by tmux's own rule."""
+    """The path of the socket that tmux uses with no -L and no -S, by tmux's own rule. Empty where there is no user
+    id to name it by: no answer of tmux is about that socket, so none proves that a server is gone."""
     inside = os.environ.get('TMUX', '').split(',')[0]
+    if not inside and not hasattr(os, 'getuid'):
+        return ''
     base = os.path.realpath(os.environ.get('TMUX_TMPDIR') or '/tmp')
     return inside or '%s/tmux-%d/default' % (base, os.getuid())
 
@@ -376,7 +379,7 @@ def check_config_file(path):
 
 def open_config(path):
     """The config as a text file opened without following a link, judged by fstat of the SAME open file."""
-    if os.name != 'posix':
+    if os.name != 'posix' or not all(hasattr(os, name) for name in ('getuid', 'O_NOFOLLOW', 'O_NONBLOCK')):
         raise Refused('the permissions of the config file cannot be checked on this system')
     try:
         # O_NONBLOCK: a FIFO is refused below, it never holds up the start (kittrial-5bb.747).
