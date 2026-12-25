@@ -366,7 +366,8 @@ class ReceiptTests(GateCase):
 
     def test_a_receipt_behind_a_missing_folder_and_dot_dot_is_refused_with_the_arguments(self):
         """r5 S1: nonexist/../r was found only when the receipt was written, after the seal."""
-        for number, place in enumerate(('nonexist/../r', '%s/nonexist/../r' % self.tmp, 'source/../nonexist/r')):
+        for number, place in enumerate(('nonexist/../r', '%s/nonexist/../r' % self.tmp, 'source/../nonexist/r',
+                                        '../nonexist/r')):
             with self.subTest(place):
                 before = self.state()
                 self.receipt = place
@@ -379,6 +380,22 @@ class ReceiptTests(GateCase):
         self.receipt = 'source/../r'                    # a .. between folders that are there is fine
         self.assertRan(self.task(name='up'))
         self.assertTrue((self.tmp / 'r').is_file())
+
+    def test_a_receipt_behind_a_link_and_dot_dot_is_refused_when_the_real_folder_is_closed(self):
+        """r6 S1: sym/../r, where sym leads into a closed folder, was found only at the write, after the seal."""
+        if not hasattr(os, 'geteuid') or os.geteuid() == 0:
+            self.skipTest('root, or no os.geteuid to tell: root writes into a read-only folder')
+        closed = self.tmp / 'closed'
+        (closed / 'sub').mkdir(parents=True)
+        closed.chmod(0o500)
+        (self.tmp / 'sym').symlink_to(closed / 'sub')
+        before = self.state()
+        self.receipt = 'sym/../r'
+        ran = self.task()
+        self.assertEqual(self.calls('sudo'), [])
+        self.assertFalse(self.job.exists(), 'a lane folder was sealed')
+        self.assertRefused(ran, 'the receipt', 'cannot be written in %s' % closed)
+        self.assertEqual(self.state(), before)
 
     def test_a_folder_that_cannot_be_written_is_refused_with_the_arguments(self):
         """r3 item 4 (S2, 2F-2): --keep-stage, or a receipt with missing folders, below a folder that is closed."""
@@ -446,7 +463,7 @@ class GateTests(GateCase):
         """K1: with ';' the exit code of the stage is lost, and only the receipt stops the typer."""
         shells = {str(Path(found).resolve()): found for found in map(shutil.which, ('dash', 'bash', 'sh')) if found}
         for shell in shells.values():
-            for join in ('%s; %s', '%s | tail -1 || exit 3; %s', 'set -e; if %s; then :; fi; %s',
+            for join in ('%s; %s', '%s | tail -n 1 || exit 3; %s', 'set -e; if %s; then :; fi; %s',
                          'set -e; f() { %s; %s; }; f || exit 4'):
                 with self.subTest(shell=shell, join=join):
                     self.forget_calls()

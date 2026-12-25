@@ -76,6 +76,7 @@ def void_older_receipt(receipt, source):
 
     So whatever is refused after this, the older receipt cannot let this stage's message be typed over the old
     inputs. An argument that is itself refused changes nothing, and nothing inside source is ever renamed.
+    Returns R with its folder resolved, if that is there: every later check and the write use this one path.
     """
     if not receipt:
         raise Refused('--receipt is empty')
@@ -86,7 +87,9 @@ def void_older_receipt(receipt, source):
     if os.path.basename(receipt) in ('.', '..'):        # as in keep_folder()
         raise Refused('the receipt %s names a folder: give the path of a file' % receipt)
     folder = os.path.dirname(receipt)                   # as given: abspath() would drop a missing folder before a ..
-    if '..' in folder.split('/') and not os.path.isdir(folder):
+    if os.path.isdir(folder):                           # once, here: abspath() would drop link/.. as text
+        receipt = os.path.join(os.path.realpath(folder), os.path.basename(receipt))
+    elif '..' in folder.split('/'):
         raise Refused('the receipt %s: %s is not a folder that is there' % (receipt, folder))
     # A source that is not a folder is refused later, by its own check: '' would stand for the current folder here.
     if os.path.isdir(source) and stagelib.inside(receipt, source):
@@ -94,19 +97,20 @@ def void_older_receipt(receipt, source):
     older = stagelib.read_receipt(receipt)              # anything there that is not a receipt is refused
     can_be_made(receipt, 'the receipt')
     if older is None:
-        return
+        return receipt
     try:
         stagelib.read_receipt(receipt + VOID)           # never replace anything but a receipt
     except (Refused, OSError):
         remove_receipt(receipt)
         stagelib.tell(PROGRAM, '%s is not a receipt and is left alone; the older receipt was removed instead'
                       % (receipt + VOID))
-        return
+        return receipt
     try:
         os.replace(receipt, receipt + VOID)
     except OSError as error:                            # a full disk, or R.void of another account (sticky folder)
         remove_receipt(receipt)
         stagelib.tell(PROGRAM, 'the older receipt could not be renamed (%s); it was removed instead' % error)
+    return receipt
 
 
 def remove_receipt(receipt):
@@ -201,7 +205,7 @@ def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
 
 
 def task(args):
-    void_older_receipt(args.receipt, args.source)       # before any other check
+    args.receipt = void_older_receipt(args.receipt, args.source)    # before any other check
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', args.task):
         raise Refused('not a task folder name: %r' % args.task)
     check_staging(args, None)
@@ -209,7 +213,7 @@ def task(args):
 
 
 def into(args):
-    void_older_receipt(args.receipt, args.source)       # before any other check
+    args.receipt = void_older_receipt(args.receipt, args.source)    # before any other check
     dest = stagelib.far_path(args.dest)
     keep = keep_folder(args.keep_stage)
     check_staging(args, keep)

@@ -2,7 +2,7 @@
 
 Programs to **copy and run**, as `tools/wake/` and `tools/nudge/` are: not a service the kit runs. Run them
 as the account that looks after the lanes (the PM). They need Python 3.10 or newer and no packages. The lane
-side must be Linux with GNU coreutils, findutils and tar.
+side must be Linux with GNU or uutils coreutils, and GNU findutils and tar.
 
 ## `stage.py`: stage
 

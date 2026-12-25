@@ -2,7 +2,7 @@
 
 "The far side" is a lane's account on this host (through sudo) or another host (through ssh). A Far is a
 function that turns an argument list into the command that runs it there. The far side is Linux with GNU
-coreutils, findutils and tar. Every path goes there as an argument, never as shell text.
+or uutils coreutils, and GNU findutils and tar. Every path goes there as an argument, never as shell text.
 
 Every failure is a Refused: the program prints it on stderr, prints nothing on stdout and exits non-zero.
 """
@@ -339,6 +339,7 @@ printf 'absent\n%s\nend\n' "$d"
 #: partial, the folder in it that holds the tree, final name, sums name, digest, number of files:
 #: check, make read-only, and only then give the folder its final name. The far account owns the partial
 #: folder, so it may have put a link in its place since the first call: that is refused, never renamed.
+#: mv -T is not POSIX, but both GNU and uutils coreutils have it.
 SEAL = r'''
 physical "$1"
 case $2 in .) ;; *) physical "$1/$2" ;; esac

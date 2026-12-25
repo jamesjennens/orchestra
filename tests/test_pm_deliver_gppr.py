@@ -185,7 +185,7 @@ class PullTests(PullCase):
                 ('a file changed', 'echo more >> ' + report, 'printf "# Report\\n" > ' + report),
                 ('a file went', 'mv %s %s.x' % (report, report), 'mv %s.x %s' % (report, report)),
                 ('a file came', 'echo x > %s.new' % report, 'rm %s.new' % report),
-                ('the sums changed', 'cp {0} {0}.x; tail -1 {0}.x > {0}; rm {0}.x; rm {1}'.format(sums, report),
+                ('the sums changed', 'cp {0} {0}.x; tail -n 1 {0}.x > {0}; rm {0}.x; rm {1}'.format(sums, report),
                  'true')):
             with self.subTest(name):
                 self.forget_calls()
@@ -329,7 +329,8 @@ class PullTests(PullCase):
         bad = os.path.join(os.fsencode(str(self.out)), b'bad\xffname')
         with open(bad, 'wb') as handle:
             handle.write(b'x\n')
-        self.real_sums()
+        with open(str(self.out / 'SHA256SUMS'), 'ab') as handle:     # not by sha256sum: uutils may refuse the name
+            handle.write(shared.digest(os.fsdecode(bad)).encode('ascii') + b'  ./bad\xffname\n')
         self.fresh_shelf(0)
         self.assertRefusedByCallA(self.pull(), 'UTF-8')
 
