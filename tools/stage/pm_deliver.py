@@ -71,8 +71,8 @@ def unpack(stream, target):
                     os.makedirs(path, exist_ok=True)
                 elif member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not member.issparse():
                     os.makedirs(os.path.dirname(path), exist_ok=True)
-                    with open(path, 'xb') as handle:
-                        shutil.copyfileobj(archive.extractfile(member), handle)
+                    with open(path, 'xb') as handle, archive.extractfile(member) as data:
+                        shutil.copyfileobj(data, handle)
                     os.chmod(path, 0o644 | member.mode & 0o111)
                     end += (member.size + 511) // 512 * 512
                 else:
