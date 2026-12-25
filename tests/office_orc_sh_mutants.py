@@ -316,6 +316,28 @@ MUTANTS = {
                                    '    if not stat.S_ISDIR(bst.st_mode) or bst.st_uid != euid:\n')]),
     'r4-4-unmanaged-early-release': ('A-R3-04: the unmanaged start releases orc.lock before its child holds the runtime lock',
                                      [('    child_up "$cpid"; cu=$?\n', '    cu=0\n')]),
+    # kittrial-kmzx r4c. A-R4-03: the three reviewer mutants of round 4 that survived; then the two halves of A-R4-01,
+    # the pid file, the child's own rules, and A-R4-02.
+    'r4-N3-admit-skip-argv': ('A-R4-03 N3: the record counts for any process that holds orc.lock, not only orc.sh start',
+                              [('        if argv[2:3] != [b"start"] or not os.path.samefile(script, self_path):\n', '        if False:\n')]),
+    'r4-N7-child-up-skip-holds': ('A-R4-03 N7: child_up does not wait for the runtime lock',
+                                  [('    if svc_pid > /dev/null && helper holds "$1" "$RT/office-service.lock"; then return 0; fi\n',
+                                    '    if svc_pid > /dev/null; then return 0; fi\n')]),
+    'r4-N8-child-up-no-kill-on-timeout': ('A-R4-03 N8: a child slower than the bound is left running',
+                                          [('    if [ $cu -eq 2 ]; then\n', '    if false; then\n')]),
+    'r4c-1-no-trap': ('A-R4-01: an interrupted start does not end its child',
+                      [('; die "interrupted: the service was not started"\' INT TERM HUP\n', '; die "interrupted: the service was not started"\' USR2\n')]),
+    'r4c-1-child-lock-ignored': ('A-R4-01: svc_state says stopped while the child holds its lock',
+                                 [('  case "$(child_lock)" in free) ;; held) echo running; return 0 ;; *) echo unknown; return 0 ;; esac\n', '')]),
+    'r4c-1-child-not-awaited': ('A-R4-01: the stop does not wait until the child can be named',
+                                [(' && [ $ci -lt $CHILD_UP_SECONDS ]; do sleep 1;', ' && false; do sleep 1;')]),
+    'r4c-1-pid-file-by-the-start': ('A-R4-01: service.pid is written by the start, some time after the child exists',
+                                    [('echo "$$" > "$1" || exit 1; shift;', 'shift;'),
+                                     ('    cpid=$!\n    exec 8>&-\n', '    cpid=$!\n    exec 8>&-\n    sleep 2; echo "$cpid" > "$PIDF"\n')]),
+    'r4c-1-looking-counts-as-a-child': ('A-R4-01: a command that looks at child.lock is taken for a child',
+                                        [('  flock -n -s -E 75 "$CHILDF"', '  flock -n -E 75 "$CHILDF"')]),
+    'r4c-2-stale-record-kept': ('A-R4-02: a start leaves a stale admission record while it is not admitted yet',
+                                [('  rm -f "$BASE/gate.admit"   # r4c', '  :   # r4c')]),
 }
 
 
