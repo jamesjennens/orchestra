@@ -46,6 +46,8 @@ POSIX_ONLY = {'fcntl', 'pwd', 'grp', 'termios', 'tty', 'pty', 'resource', 'curse
 SUDO, STAT = '/usr/bin/sudo', '/usr/bin/stat'
 #: For a class whose tests build a Rig and run the program in it. What must hold on every system is in PlatformTests.
 NEEDS_POSIX = unittest.skipUnless(os.name == 'posix', 'needs POSIX: sh, stat, getuid, fcntl, modes, links')
+#: For a test in which the own user's look must succeed: its child lists its descriptors there, or it does not look.
+NEEDS_PROC = unittest.skipUnless(os.path.isdir('/proc/self/fd'), 'the look of the own user needs /proc')
 HOUR = 3600
 T0 = 1_800_000_000.0
 
@@ -317,6 +319,7 @@ class PrivilegeTests(unittest.TestCase):
         self.assertRegex(last_pass(rig.lines), r' ABORTED calls-guard .* user=lane3$')
         self.assertEqual(2, len(watcher.watches()))
 
+    @NEEDS_PROC
     def test_t1c_a_watch_of_the_own_user_makes_no_room_in_the_calls_guard(self):
         for foreign in (False, True):
             with self.subTest(foreign=foreign):
@@ -349,6 +352,7 @@ class PrivilegeTests(unittest.TestCase):
         self.assertEqual(rig.roots['lane1'], call.argv[8])
         self.assertIn(os.path.join(folder, 'DONE-a'), call.argv)
 
+    @NEEDS_PROC
     def test_the_programs_own_user_is_looked_at_without_any_call(self):
         rig = Rig(self)
         watcher = rig.watcher(own_user='lane1')
@@ -1227,6 +1231,7 @@ class RunnerTests(unittest.TestCase):
         watcher.run_pass()
         self.assertEqual(('0', '1', '1'), tuple(field(last_pass(rig.lines), n) for n in ('errors', 'launched', 'sudo')))
 
+    @NEEDS_PROC
     def test_a_program_that_cannot_be_started_is_an_attempt_and_no_launch(self):
         rig = Rig(self, users=['lane1', 'lane2'])
         watcher = rig.watcher(own_user='lane2')
@@ -1534,10 +1539,12 @@ class OwnUserTests(unittest.TestCase):
         self.assertEqual(1, len(pids), 'one child looks for all watches of the own user')
         self.assertRaises(ChildProcessError, os.waitpid, pids[0], os.WNOHANG)
 
+    @NEEDS_PROC
     def test_an_own_user_watch_on_a_root_of_another_uid_is_refused(self):
         with of_another_user(self.root):
             self.check_add_refused(self.folder)
 
+    @NEEDS_PROC
     def test_a_root_of_another_uid_is_no_reason_to_refuse_a_lane_user(self):
         # The SAME root for both users: sudo makes lane2's lookup as lane2, whoever owns the root.
         self.rig.write_config({'users': {'lane1': [self.root], 'lane2': [self.root]}})
@@ -1549,16 +1556,19 @@ class OwnUserTests(unittest.TestCase):
         self.assertEqual(['call lane2'], self.rig.sudo_calls())
         self.assertEqual(('1', '0'), tuple(field(last_pass(self.rig.lines), n) for n in ('fired', 'refused')))
 
+    @NEEDS_PROC
     def test_a_real_folder_of_another_uid_is_refused(self):
         if os.lstat('/usr').st_uid == os.getuid():
             self.skipTest('this account owns /usr')
         self.use_root('/usr')
         self.check_add_refused('/usr/lib')
 
+    @NEEDS_PROC
     def test_an_own_user_watch_on_a_root_that_is_not_there_is_refused(self):
         self.use_root(self.rig.base / 'gone')
         self.check_add_refused(str(self.rig.base / 'gone' / 'a'))
 
+    @NEEDS_PROC
     def test_an_own_user_root_that_is_no_real_folder_is_refused_at_add(self):
         target, inodes = self.elsewhere()
         os.symlink(target, self.rig.base / 'link')  # the link itself belongs to this program's user, and so do these
@@ -1571,6 +1581,7 @@ class OwnUserTests(unittest.TestCase):
                     self.check_add_refused(str(self.rig.base / name / 'a'))
                 self.assertEqual(set(), looks & inodes)
 
+    @NEEDS_PROC
     def test_a_stored_own_user_watch_on_a_root_that_is_no_real_folder_is_refused(self):
         for name, make in (('link', lambda path: os.symlink(target, path)), ('file', lambda path: path.touch())):
             with self.subTest(name=name):
@@ -1586,6 +1597,7 @@ class OwnUserTests(unittest.TestCase):
                     self.check_pass(['REFUSED refused-not-directory lane1 %s/a' % root])
                 self.assertEqual(set(), looks & inodes)
 
+    @NEEDS_PROC
     def test_a_stored_own_user_watch_on_a_root_of_another_uid_is_refused_without_a_call(self):
         wid = self.watcher.add('lane1', self.folder, 'DONE-a')
         with of_another_user(self.root):
@@ -1601,6 +1613,7 @@ class OwnUserTests(unittest.TestCase):
         with of_another_user(self.root):  # once more, for its descriptors
             self.check_pass(['REFUSED refused-root-not-own lane1 %s' % self.folder])
 
+    @NEEDS_PROC
     def test_a_stored_own_user_watch_on_a_root_that_cannot_be_seen_is_refused(self):
         real = os.open
 
@@ -1617,6 +1630,7 @@ class OwnUserTests(unittest.TestCase):
                 with mock.patch.object(os, 'open', denied if name == 'denied' else real):
                     self.check_pass(['REFUSED refused-root-not-own lane1 %s' % self.folder])
 
+    @NEEDS_PROC
     def test_a_link_on_the_way_is_refused_and_what_it_leads_to_is_never_looked_at(self):
         for segments in (['link'], ['link', 'out'], ['b', 'link'], ['b', 'link', 'out']):
             with self.subTest(segments=segments):
@@ -1632,6 +1646,7 @@ class OwnUserTests(unittest.TestCase):
                 self.assertEqual(set(), looks & inodes)
                 self.assertIn(inode(os.lstat(self.root)), looks)
 
+    @NEEDS_PROC
     def test_a_folder_swapped_for_a_link_during_the_look_leads_nowhere(self):
         real = os.open
         for swapped in ('b', 'out'):
@@ -1654,6 +1669,7 @@ class OwnUserTests(unittest.TestCase):
                 self.assertEqual([], [l for l in self.rig.lines if ' FIRED ' in l])
                 self.assertEqual(set(), looks & inodes)
 
+    @NEEDS_PROC
     def test_the_own_users_markers_are_judged_as_a_lanes_are(self):
         makes = {'missing': lambda path: None, 'file': lambda path: Path(path).touch(), 'folder': os.mkdir,
                  'fifo': os.mkfifo, 'link': lambda path: os.symlink(os.path.join(self.folder, 'DONE-a'), path)}
@@ -1667,12 +1683,14 @@ class OwnUserTests(unittest.TestCase):
                 self.check_pass({'missing': [], 'file': ['FIRED blocked lane1 %s' % marker]}.get(
                     name, ['REFUSED refused-not-regular lane1 %s' % folder]), left=1 if name == 'missing' else 0)
 
+    @NEEDS_PROC
     def test_the_own_users_mtime_is_in_the_line(self):
         os.utime(os.path.join(self.folder, 'DONE-a'), (1_700_000_000, 1_700_000_000))
         self.watcher.add('lane1', self.folder, 'DONE-a')
         self.check_pass(['FIRED done lane1 %s/DONE-a' % self.folder])
         self.assertTrue(self.rig.lines[0].endswith(' mtime=1700000000'), self.rig.lines[0])
 
+    @NEEDS_PROC
     def test_a_folder_that_is_not_there_yet_is_no_evidence_until_the_ttl(self):
         folder = os.path.join(self.root, 'later', 'out')
         self.watcher.add('lane1', folder, 'DONE-a', ttl_hours=1)
@@ -1680,6 +1698,7 @@ class OwnUserTests(unittest.TestCase):
         self.rig.now[0] += HOUR
         self.check_pass(['STALE lane1 %s' % folder + ' ' + self.watcher.watches()[0]['id']])
 
+    @NEEDS_PROC
     def test_an_own_lookup_that_fails_is_no_evidence(self):
         self.watcher.add('lane1', self.folder, 'DONE-a')
         for name, last in (('open', 'a'), ('stat', 'DONE-a')):
@@ -1695,6 +1714,7 @@ class OwnUserTests(unittest.TestCase):
                         self.check_pass([], errors=errors, left=1)
         self.check_pass(['FIRED done lane1 %s/DONE-a' % self.folder])
 
+    @NEEDS_PROC
     def test_an_mtime_before_1970_voids_only_its_own_watch(self):
         other = self.rig.folder('lane1', 'b')
         self.rig.touch(os.path.join(other, 'DONE-b'))
@@ -1751,6 +1771,7 @@ class OwnLookTests(unittest.TestCase):
         self.assertEqual(children, len(pids))
         return pids
 
+    @NEEDS_PROC
     def test_a_look_that_hangs_ends_at_the_limit_and_is_not_repeated_in_the_pass(self):
         self.add()
         self.add(self.rig.folder('lane1', 'b'), 'DONE-b')
@@ -1762,6 +1783,7 @@ class OwnLookTests(unittest.TestCase):
         self.run_pass()
         self.assertEqual(('1', '0'), tuple(field(last_pass(self.rig.lines), n) for n in ('fired', 'errors')))
 
+    @NEEDS_PROC
     def test_a_system_call_that_hangs_ends_at_the_limit(self):
         for name, last in (('open', 'work'), ('open', 'a'), ('stat', 'DONE-a')):
             with self.subTest(name=name, last=last):
@@ -1776,6 +1798,7 @@ class OwnLookTests(unittest.TestCase):
                 with mock.patch.object(os, name, hanging):
                     self.check_no_evidence()
 
+    @NEEDS_PROC
     def test_a_hung_look_holds_up_no_lane_user(self):
         self.add()
         other = self.rig.folder('lane2', 'b')
@@ -1790,6 +1813,7 @@ class OwnLookTests(unittest.TestCase):
         self.assertEqual(15, donewatch.CALL_TIMEOUT)
         self.assertEqual(15, self.rig.watcher().call_timeout)
 
+    @NEEDS_PROC
     def test_a_look_that_cannot_be_killed_keeps_no_lock_and_gets_no_second_child(self):
         self.add()
         with mock.patch.object(self.watcher, 'look', self.hang), mock.patch.object(os, 'kill') as kill:
@@ -1814,6 +1838,7 @@ class OwnLookTests(unittest.TestCase):
         self.run_pass()
         self.assertEqual(('1', '0'), tuple(field(last_pass(self.rig.lines), n) for n in ('fired', 'errors')))
 
+    @NEEDS_PROC
     def test_an_answer_that_is_not_whole_and_valid_is_no_evidence(self):
         good = b'seen 41ed:1700000000 41ed:1700000000 81a4:1700000000\n'
         bad = {'nothing': b'', 'cut': good[:-1], 'too few lines': b'\n', 'too many lines': good + good,
@@ -1840,6 +1865,7 @@ class OwnLookTests(unittest.TestCase):
         self.assertIn(' FIRED done lane1 ', self.rig.lines[-2])
         self.assertTrue(self.rig.lines[-2].endswith(' mtime=1700000000'))
 
+    @NEEDS_PROC
     def test_a_child_that_crashes_is_no_evidence(self):
         self.add()
         self.watcher.call_timeout = 2
@@ -1863,6 +1889,7 @@ class OwnLookTests(unittest.TestCase):
         with mock.patch.object(os, '_exit', lambda _: real_exit(7)):  # a whole answer, and then a bad end
             self.check_no_evidence()
 
+    @NEEDS_PROC
     def test_an_exit_status_that_is_not_confirmed_is_no_evidence(self):
         real_exit, real_wait = os._exit, os.waitpid
         bad_end = mock.patch.object(os, '_exit', lambda _: real_exit(7))
@@ -1883,6 +1910,7 @@ class OwnLookTests(unittest.TestCase):
                 # Where the signal cannot be reset, no child is made: its status could not be confirmed.
                 self.check_no_evidence(children=0 if name == 'cannot be reset' else 1)
 
+    @NEEDS_PROC
     def test_an_ignored_sigchld_changes_nothing_for_a_good_look(self):
         with ignored_sigchld():
             self.add()
@@ -1928,6 +1956,7 @@ class OwnLookTests(unittest.TestCase):
                 % (self.rig.roots['lane2'], folder, folder)).encode('ascii')
         return lambda argv, timeout: (0, lane)
 
+    @NEEDS_PROC
     def test_a_pipe_that_fails_in_this_process_is_no_evidence_and_the_pass_goes_on(self):
         for name in self.broken_pipe_ends():
             with self.subTest(name=name):
@@ -2102,6 +2131,7 @@ class OwnLookTests(unittest.TestCase):
             with self.subTest(first=name):
                 check(work, fails)
 
+    @NEEDS_PROC
     @in_fresh_interpreter
     def test_a_mask_that_fails_in_the_cleanup_is_one_error_and_loses_no_interrupt(self):
         real, me, mask, notes = donewatch.Runner.collect, os.getpid(), blocked(), []
@@ -2128,6 +2158,7 @@ class OwnLookTests(unittest.TestCase):
                              (stopped, unreaped, child.left, self.closed(open_fds() - before), blocked()))
             self.assertEqual([True], notes, 'the cleanup was not masked')
 
+    @NEEDS_PROC
     @in_fresh_interpreter
     def test_a_look_waits_masked_and_ends_only_for_a_signal_that_would_be_delivered(self):
         real, me = donewatch.Runner.collect, os.getpid()
@@ -2160,6 +2191,7 @@ class OwnLookTests(unittest.TestCase):
                     self.assertEqual([list(INTERRUPTS)], masks, 'an interrupt could come between any two steps')
                     self.assertEqual(how == 'blocked by the caller', number in signal.sigpending())
 
+    @NEEDS_PROC
     @in_fresh_interpreter
     def test_a_signal_is_never_delivered_in_the_child(self):
         me, real_fork, real_exit = os.getpid(), os.fork, os._exit
@@ -2190,6 +2222,7 @@ class OwnLookTests(unittest.TestCase):
                 self.assertEqual(b'1', answer)
                 self.assertEqual(' '.join(INTERRUPTS), end.read_text())
 
+    @NEEDS_PROC
     def test_without_the_mask_there_is_no_look_and_one_error(self):
         other = self.rig.folder('lane2', 'b')
         self.rig.touch(os.path.join(other, 'DONE-b'))
@@ -2281,6 +2314,7 @@ class OwnLookTests(unittest.TestCase):
                 'the kill breaks': (hang, collect, mock.patch.object(os, 'kill', side_effect=RuntimeError)),
                 'a close breaks': (hang, self.broken_pipe_ends()['fdopen'], mock.patch.object(os, 'close', close))}
 
+    @NEEDS_PROC
     def test_a_cleanup_that_fails_is_one_error_and_the_rest_of_it_is_still_done(self):
         for name in self.failing_cleanups():
             with self.subTest(name=name), contextlib.ExitStack() as stack:
@@ -2326,6 +2360,7 @@ class OwnLookTests(unittest.TestCase):
             self.assertEqual(b'x\n', donewatch.Child()(lambda: b'x\n', 5))
         kill.assert_not_called()  # a number that was reaped may be another process's by now
 
+    @NEEDS_PROC
     def test_an_interrupt_is_not_lost_when_the_cleanup_fails_too(self):
         started, ended, error = time.monotonic(), [], OSError(errno.EIO, 'wait')
         with mock.patch.object(donewatch.Runner, 'collect', staticmethod(mock.Mock(side_effect=KeyboardInterrupt))), \
@@ -2338,6 +2373,7 @@ class OwnLookTests(unittest.TestCase):
         self.assertEqual([signal.SIGKILL], ended)
         self.assertLess(time.monotonic() - started, self.HANG - 1)
 
+    @NEEDS_PROC
     def test_the_pipe_never_takes_the_place_of_a_standard_stream(self):
         code = '''if True:
             import json, os, sys
@@ -2367,6 +2403,7 @@ class OwnLookTests(unittest.TestCase):
                 self.assertEqual({'0': null, '1': null, '2': null, '3': 'pipe'},
                                  json.loads(notes.read_text(encoding='utf-8')))
 
+    @NEEDS_PROC
     def test_a_child_that_cannot_close_an_inherited_file_does_not_look(self):
         self.add()
         self.watcher.call_timeout = 15
@@ -2389,12 +2426,14 @@ class OwnLookTests(unittest.TestCase):
             real_close(lock)
         self.assertFalse(setup.exists(), 'it went on to its setup')
 
+    @NEEDS_PROC
     def test_the_size_of_an_answer_is_bounded(self):
         self.assertTrue(hasattr(donewatch, 'Child'), 'Child is absent')
         limit = donewatch.OUTPUT_LIMIT
         self.assertEqual(limit, len(donewatch.Child()(lambda: b'x' * limit, 10) or b''))
         self.assertIsNone(donewatch.Child()(lambda: b'x' * (limit + 1), 10))
 
+    @NEEDS_PROC
     def test_a_child_that_cannot_be_made_is_no_evidence(self):
         self.add()
         with mock.patch.object(os, 'fork', side_effect=BlockingIOError(errno.EAGAIN, 'no more processes')):
@@ -2402,6 +2441,7 @@ class OwnLookTests(unittest.TestCase):
             self.check_no_evidence(children=0)
             self.assertEqual(before, len(open_fds()))
 
+    @NEEDS_PROC
     def test_the_child_keeps_none_of_this_programs_files(self):
         self.add()
         self.watcher.call_timeout = 15
@@ -2445,6 +2485,7 @@ class OwnLookTests(unittest.TestCase):
                 self.assertEqual([os.devnull] * 3, sorted(held)[:3])
                 self.assertEqual(1, len([name for name in held if name.startswith('pipe:')]), held)
 
+    @NEEDS_PROC
     def test_a_child_that_stalls_in_its_setup_keeps_no_lock(self):
         real_open, me = os.open, os.getpid()
 
@@ -2486,6 +2527,7 @@ class OwnLookTests(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
 
+    @NEEDS_PROC
     def test_a_child_that_cannot_list_its_descriptors_does_not_look(self):
         self.add()
         self.watcher.call_timeout = 2
@@ -2498,6 +2540,7 @@ class OwnLookTests(unittest.TestCase):
         with mock.patch.object(os, 'listdir', listdir):
             self.check_no_evidence()
 
+    @NEEDS_PROC
     def test_the_child_cannot_be_made_to_run_a_program(self):
         self.add()
         self.watcher.call_timeout = 15
@@ -2568,6 +2611,7 @@ class OwnLookTests(unittest.TestCase):
         self.watcher.remove(watch['id'])
         return answer
 
+    @NEEDS_PROC
     def test_a_look_leaves_no_descriptor_open(self):
         deep = self.rig.folder('lane1', 'b', 'c')
         self.rig.touch(os.path.join(deep, 'DONE-a'))
@@ -2576,6 +2620,7 @@ class OwnLookTests(unittest.TestCase):
         self.assertEqual(('refused-not-directory', None), self.looked(os.path.join(self.root, 'b', 'link')))
         self.assertEqual(2, len(self.looked(os.path.join(self.root, 'b', 'later'))[1]))
 
+    @NEEDS_PROC
     def test_a_root_that_is_not_ours_leaves_no_descriptor_open(self):
         self.add()
         [watch] = self.watcher.watches()
@@ -2595,6 +2640,7 @@ class OwnLookTests(unittest.TestCase):
                 raise OSError(errno.EIO, 'close %d' % len(calls))
         return mock.patch.object(os, 'close', close)
 
+    @NEEDS_PROC
     def test_a_close_that_fails_leaves_no_other_descriptor_open(self):
         deep = self.rig.folder('lane1', 'b', 'c')
         self.rig.touch(os.path.join(deep, 'DONE-a'))
@@ -2648,6 +2694,7 @@ class OwnLookTests(unittest.TestCase):
                 answer = error
         self.assertEqual((None, 'refused-root-not-own'), answer)
 
+    @NEEDS_PROC
     def test_a_folder_on_another_mount_is_refused_and_not_looked_into(self):
         self.watcher.call_timeout = 15
         deep = self.rig.folder('lane1', 'b', 'c')
@@ -2664,6 +2711,7 @@ class OwnLookTests(unittest.TestCase):
                 self.assertNotIn(inode(os.lstat(os.path.join(deep, 'DONE-a'))), looks)
                 self.assertEqual([], self.watcher.watches())
 
+    @NEEDS_PROC
     def test_the_domains_are_checked_when_a_folder_is_missing_too(self):
         os.utime(self.root, (-5, -5))
         missing = os.path.join(self.root, 'later')
@@ -2689,6 +2737,7 @@ class TrustTests(unittest.TestCase):
                 self.assertEqual(2, code, shown)
                 self.assertIn('unknown field: ' + key, shown)
 
+    @NEEDS_PROC
     def test_the_programs_are_the_fixed_two(self):
         rig = Rig(self, users=['lane1', 'lane2'])
         watcher = rig.watcher(own_user='lane2')
