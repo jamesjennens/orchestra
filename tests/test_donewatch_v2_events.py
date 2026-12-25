@@ -940,6 +940,20 @@ class EmitTests(Case):
         self.check_said('unchanged', rig.emit(report(task='t9')))
         self.assertEqual(8, len(rig.events()))
 
+    def test_lane_ok_is_taken_for_a_whole_lane_user_only(self):
+        rig, why = Rig(self), 'LANE-OK speaks for all sessions of one lane user'
+        before = rig.files()
+        for more in ({'session': 'a'}, {'subkey': 'a'}, {'session': 'a', 'subkey': 'b'}, {'session': ''},
+                     {'lane': None}, {'lane': None, 'sessions': 2}):
+            with self.subTest(more=more):
+                self.check_refused(3, why, rig.emit(report('LANE-OK', **more)))
+                self.assertEqual(before, rig.files())
+        self.check_said('written', rig.emit(report('LANE-OK', sessions=2, host='h1')))
+        self.assertEqual([{'sessions': 2, 'host': 'h1'}], [event['evidence'] for event in rig.events()])
+        # The rule is for what emit takes. One that stands in a file is read as before, and is no damage.
+        rig.add(donewatch.make_event(NOW, 'lane-check', 'LANE-OK', 'k', 'agy', evidence={'session': 'a'}))
+        self.check_said('written', rig.emit(report()))
+
     def test_every_reason_of_the_lane_check_is_accepted(self):
         """The words are taken from the source of tools/lanecheck, where each stands as the program gives it."""
         import lane_check
@@ -1003,6 +1017,19 @@ class RepeatTests(Case):
         rig.now = NOW + 3600
         self.check_said('written', rig.emit(report()))
         self.assertEqual(2, len(rig.events()))
+
+    def test_a_good_session_beside_a_missing_one_makes_no_loop(self):
+        """A check every 5 minutes: one event, whether or not each check also tries a LANE-OK for the good session."""
+        for tries in (False, True):
+            with self.subTest(tries=tries):
+                rig, said = Rig(self), []
+                for number in range(6):
+                    rig.now = NOW + number * 300
+                    if tries:
+                        rig.emit(report('LANE-OK', session='a'))
+                    said.append(rig.emit(report(session='b'))[1])
+                self.assertEqual(['written\n'] + ['unchanged\n'] * 5, said)
+                self.assertEqual(['LANE-MISSING'], [event['kind'] for event in rig.events()])
 
     def test_a_key_whose_time_lies_ahead_does_not_silence(self):
         for lost in (False, True):
@@ -1088,8 +1115,10 @@ class RepeatTests(Case):
         rig = Rig(self)
         for number in range(40):
             rig.now = NOW + number * 200
-            rig.emit(report(('LANE-MISSING', 'LANE-STALE', 'LANE-OK', 'LANE-EXTRA')[number % 4],
-                            lane=('codext', 'agy', None)[number % 3], session='s%d' % (number % 5)))
+            kind, lane = ('LANE-MISSING', 'LANE-STALE', 'LANE-OK', 'LANE-EXTRA')[number % 4], number % 3
+            one = report(kind, ('codext', 'agy')[lane % 2]) if kind == 'LANE-OK' else \
+                report(kind, ('codext', 'agy', None)[lane], session='s%d' % (number % 5))
+            self.assertEqual(0, rig.emit(one)[0])
         memory = (rig.home / MEMORY).read_bytes()
         (rig.home / MEMORY).unlink()
         journal = rig.journal()
