@@ -110,9 +110,10 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
 
    **During a call for a lane user** they are held back in the same way, until the call has been ended and its pipe
    closed. `sudo` and `stat` are not born with them held back. Each step of that ending is done even if another one
-   fails, and any failure is one error: the answer does not count. Where the signals cannot be held back, the call is
-   made all the same, and an interrupt at the wrong moment can leave its `sudo` running. The exception is a program that
-   was started with SIGCHLD ignored: then the call is not made, and the pass counts an error.
+   fails, and any failure is one error: the answer does not count. If the signals cannot be let through again at the
+   end, that is an error too, and it is tried once more. Where the signals cannot be held back, the call is made all
+   the same, and an interrupt at the wrong moment can leave its `sudo` running. The exception is a program that was
+   started with SIGCHLD ignored: then the call is not made, the pass counts an error, and a line says so.
 
    **One thread:** holding a signal back works only in a process with one thread, as this program is. If something gives
    it a second one (a debugger, or a program that imports this file and calls `main()`), that counts as "cannot be held
@@ -130,14 +131,16 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
        2026-12-23T02:40:00Z donewatch pass watches=12 users=3 calls=2 launched=2 sudo=2 fired=1 stale=0 refused=0 errors=0 elapsed=0.21s
 
    `calls` counts the calls the pass **attempted**, and `launched` those that really started a process. They differ
-   when a user's last call still hangs, or when the program cannot be executed. `sudo` counts the launched calls that
-   went through sudo, which now is all of them. The program's own user counts in `users` but not in `calls`: that
-   look is made by a child of this program, not by a call.
+   when a user's last call still hangs, or when no process could be started (no such program, no free process or
+   descriptor). After any other error at the start nobody can tell, and the call counts as launched. `sudo` counts the
+   launched calls that went through sudo, which now is all of them. The program's own user counts in `users` but not in
+   `calls`: that look is made by a child of this program, not by a call.
 
    `errors` counts the users whose call or look failed in this pass. If the reason is something that broke in this
    program itself, one line before the pass line says what: `donewatch LOOK-FAILED user=USER` and a short sentence of
    this program, or the type of the error, its number if it has one, and the place in this file, such as `OSError
-   EMFILE at collect:478`. The error's own text is never shown, because it may be long and hold anything.
+   EMFILE at launch:470`. A call that is not made because the user's last one still hangs has no such line. The
+   error's own text is never shown, because it may be long and hold anything.
 
    `errors` does not count log or state trouble; those have lines of their own:
    - **`donewatch pass ABORTED state: ...`:** the state file is damaged. It is left as it is and nothing is pruned.

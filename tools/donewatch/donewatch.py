@@ -93,7 +93,7 @@ class NotLaunched(Exception):
 
 
 class Unsure(Exception):
-    """A call was started, but then something broke in this program, so its answer is no evidence. The text says what."""
+    """Something broke in this program during a call, or as it was started: no evidence. The text says what."""
 
 
 def effective_interval(seconds):
@@ -322,7 +322,16 @@ def block():
 
 
 def unblock(before):
-    set_mask(signal.SIG_SETMASK, before)
+    """Block ``before`` and nothing else. A failure is raised, but only after a second attempt.
+
+    If the first were the only one, the signals would stay blocked, the next block() would take that for the caller's
+    own mask, and no interrupt would ever stop this program again.
+    """
+    try:
+        set_mask(signal.SIG_SETMASK, before)
+    except NotLaunched:
+        set_mask(signal.SIG_SETMASK, before)
+        raise
 
 
 def stop_if_interrupted(before):
@@ -448,7 +457,7 @@ class Runner:
             # made without the mask where it cannot be had: an interrupt can then leave the program behind.
             return guarded(start, call, kill, close, bury, restore, needed=ignored)
         except Exception as error:
-            if not started:
+            if isinstance(error, NotLaunched) and not started:
                 raise
             raise Unsure(diagnosis(error))  # as for Child: whatever broke, the answer does not count
 
@@ -458,8 +467,8 @@ class Runner:
         try:
             return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     env=dict(ENV), preexec_fn=None if before is None else lambda: unblock(before))
-        except OSError:
-            raise NotLaunched
+        except OSError as error:
+            raise NotLaunched(diagnosis(error))
 
     def answer(self, process, deadline, check):
         output = self.collect(process.stdout, deadline, check)
@@ -1128,8 +1137,10 @@ class Watcher:
                 seen = self.call(call)
                 counts['launched'] += 1
                 counts['sudo'] += 1
-            except NotLaunched:
+            except NotLaunched as error:
                 seen = None
+                if error.args:  # without a text nothing broke: the user's last call still runs
+                    self.say_failed(call.user, diagnosis(error))
             if seen is None:
                 counts['errors'] += 1
             results[call.user] = seen
