@@ -451,22 +451,31 @@ def parse_register(raw, users):
     return reading(FROM_REGISTER, found, refused, unfinished)
 
 
+def listed_tag(family, tag):
+    """The tag of the task that a listed marker name belongs to, from the two groups of LISTED."""
+    if family != 'DONE':
+        tag = re.sub(r'\.md\Z', '', tag)
+    if family.startswith('QUESTION'):
+        tag = re.sub(r'\A[0-9]+[._-](?=.)|(?<=.)[._-][0-9]+\Z', '', tag)
+    return tag
+
+
 def parse_markers(raw, seen, rows, users):
     """The Reading of a marker list, one marker path on each line; ``seen`` and ``rows`` are the two files beside it.
 
-    A folder's DONE names give the tags. Its other names only do if no DONE of it is listed, not even a seen one: that
-    task has ended, and what is left of its names must not begin it again.
+    A folder's DONE names give the tags. Its other names only do if it has no DONE that is still to come. A seen DONE has
+    ended its own task: what is left of that task's names must not begin it again, but another task's names count.
     """
     whole, unfinished = whole_lines(raw)
     skipped = {text for _, text in whole_lines(seen)[0]}
     with_row = {row.split()[0].decode('latin-1') for row in rows.split(b'\n') if len(row.split()) > 1}
-    folders, ended, refused = {}, set(), []
+    folders, ended, refused = {}, {}, []
     for number, text in whole:
         fields = plain_fields(text, 1)
         folder, _, name = fields[0].rpartition('/') if fields else ('', '', '')
         if text in skipped:
             if name.startswith('DONE-'):
-                ended.add(folder)
+                ended.setdefault(folder, []).append(Line(None, folder, name[len('DONE-'):], FROM_MIGRATION, number))
             continue
         marker, reason, owners = LISTED.fullmatch(name), None, []
         if not fields or not fields[0].startswith('/'):
@@ -488,14 +497,16 @@ def parse_markers(raw, seen, rows, users):
     found = []
     for (user, folder), names in folders.items():
         chosen = [entry for entry in names if entry[2] == 'DONE']
-        if not chosen and folder not in ended:
-            first = next((entry for entry in names if entry[2] == 'BLOCKED'), names[0])
+        if not chosen:
+            over = ended.get(folder)
+            if over:  # what belongs to a task that has ended is left out; in doubt a name counts
+                tags = {line.tag for line in over}
+                names = [entry for entry in names if not line_of(over, '%s-%s' % entry[2:])[1]
+                         and listed_tag(*entry[2:]) not in tags]
+            first = next((entry for entry in names if entry[2] == 'BLOCKED'), names[0] if names else None)
             chosen = [entry for entry in names if entry[1] == first[1]]
         for number, text, family, tag in chosen:
-            if family != 'DONE':
-                tag = re.sub(r'\.md\Z', '', tag)
-            if family.startswith('QUESTION'):
-                tag = re.sub(r'\A[0-9]+[._-](?=.)|(?<=.)[._-][0-9]+\Z', '', tag)
+            tag = listed_tag(family, tag)
             if SEGMENT.fullmatch(tag):
                 found.append(Line(user, folder, tag, FROM_MIGRATION, number))
             else:
