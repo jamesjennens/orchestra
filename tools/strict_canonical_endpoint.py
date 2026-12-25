@@ -272,6 +272,11 @@ class Canonical:
             if rest[:1] != ['add'] or len(rest) < 3:
                 return 2, '', 'unsupported comments form'
             task, text = rest[1], rest[2]
+            # As bd, and as the guard in dispatch() takes it: an attached file is the comment, also beside a
+            # positional text. Its bytes as they are: read_text would make a newline of a lone carriage return.
+            at = next((i for i, token in enumerate(rest[:-1]) if i > 1 and token in ('--file', '-f')), None)
+            if at is not None:
+                text = Path(rest[at + 1]).read_bytes().decode('utf-8')
 
             def change(state):
                 row = self._row(state, task)
@@ -310,7 +315,7 @@ def materialize(args, attachments, tmp):
             if item['flag'] == '--body-file' and not item['text'].strip():   # as endpoint.py refuses it
                 raise ValueError('An attached description is empty; send an empty value inline to clear it')
             destination = Path(tmp) / ('%d.txt' % index)
-            destination.write_text(item['text'], encoding='utf-8')
+            destination.write_bytes(item['text'].encode('utf-8'))      # one text on every platform
             final.extend([item['flag'], str(destination)])
         else:
             final.append(value)
@@ -366,7 +371,7 @@ def dispatch(canonical, request, tmp, run=None):
             raise ValueError('Command is outside the contributor interface')
         # endpoint.py's refusal of a machine record sent as a comment (kittrial-x6yr), before its text is in any file.
         from reserved_comments import check_raw_request, comment_target
-        check_raw_request(args, attachments, actor=actor, task=comment_target(args))
+        check_raw_request(args, attachments, actor=actor or '', task=comment_target(args))
         final = materialize(args, attachments, tmp)
         code, stdout, stderr = canonical.bd(final)
         # endpoint.py's reading of a refusal bd makes before it writes (kittrial-5bb.185).
