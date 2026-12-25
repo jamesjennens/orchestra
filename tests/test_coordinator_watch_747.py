@@ -439,5 +439,1372 @@ class PromptLineTests(unittest.TestCase):
                       'if your host names one.', text.split('```')[1])
 
 
+# --- slice 1: registration, identity, what is down, the reports ----------------------------------------------------
+
+class Clocks:
+    def __init__(self):
+        self.wall, self.mono, self.boot = WALL, 5000.0, 'boot-a'
+
+    def sleep(self, seconds):
+        self.wall += seconds
+        self.mono += seconds
+
+
+class FakePane:
+    """One pane that behaves as Claude Code 2.1.357 on tmux 3.2a does, drawn into the rows of a real capture (S02).
+
+    ``calls`` holds every call with the pane id it was given; ``hooks``: what else happens at the n-th observation."""
+
+    def __init__(self, clocks, number=1, server='100'):
+        self.clocks, self.server, self.pane, self.pid, self.dead = clocks, server, '%%%d' % number, str(200 + number), False
+        self.command, self.kind, self.blocked, self.width, self.gap = 'claude', 'found', '0', 120, NBSP
+        self.clients, self.box, self.style, self.above, self.busy = [], '', '', [], False
+        self.calls, self.hooks, self.keys = [], {}, []
+        self.answers = {'type': 'typed', 'enter': 'typed'}
+        self.fields_after = None
+        self.lands, self.after_enter, self.unreadable, self.screen = True, 'done', False, None
+
+    def look_now(self):
+        if self.kind != 'found':
+            return coordinators.Look(self.kind, self.server if self.kind == 'absent' else None)
+        return coordinators.Look('found', self.server, self.pane, self.pid, self.dead, self.command)
+
+    def resolve(self):
+        self.calls.append(('resolve', None))
+        return self.look_now()
+
+    def look(self, binding):
+        self.calls.append(('look', binding['pane_id']))
+        return self.look_now()
+
+    def draw(self):
+        if self.screen is not None:
+            return self.screen
+        rows = (FIXTURES / 'S02-idle-after-reply.txt').read_text(encoding='utf-8').split('\n')
+        for number, line in enumerate(self.above):
+            rows[20 + number] = '\x1b[37m\x1b[40m\u276f \x1b[97m' + line + '\x1b[39m\x1b[49m   '
+        if self.busy:
+            rows[34] = '\x1b[31m\u273b Gesticulating\u2026\x1b[39m'
+        rows[37:38] = ['\x1b[39m' + ('\u276f' + self.gap if number == 0 else '  ') + self.style + part + '\x1b[0m   '
+                       for number, part in enumerate(self.box.split('\n'))]
+        return '\n'.join(rows)
+
+    def observe(self, binding, seconds):
+        self.calls.append(('observe', binding['pane_id']))
+        number = sum(call[0] == 'observe' for call in self.calls)
+        self.hooks.pop(number, lambda: None)()
+        if self.unreadable:
+            return None
+        fields = '|'.join([self.server, self.pane, self.pid, self.blocked, '1' if self.dead else '0', str(self.width),
+                           self.command])
+        styled = self.draw()
+        return coordinators.Shot(''.join('%s\n' % one for one in self.clients), fields, styled,
+                                 re.sub('\x1b\\[[0-9;]*m', '', styled),
+                                 self.fields_after or fields)
+
+    def type_text(self, binding, text, seconds):
+        self.calls.append(('type', binding['pane_id']))
+        self.hooks.pop('type', lambda: None)()
+        if self.answers['type'] != 'refused' and self.lands:
+            self.keys.append(text)
+            self.box, self.style = (text if self.style else self.box + text), ''
+        return self.answers['type']
+
+    def press_enter(self, binding, seconds):
+        self.calls.append(('enter', binding['pane_id']))
+        self.hooks.pop('enter', lambda: None)()
+        if self.answers['enter'] != 'refused':
+            self.keys.append('Enter')
+            if self.after_enter in ('done', 'busy'):
+                self.above.append(self.box)
+            if self.after_enter != 'stuck':
+                self.box, self.busy = '', self.after_enter == 'busy'
+        return self.answers['enter']
+
+    def held_as(self, look):
+        return self
+
+
+class Rig(Clean):
+    """A watch on real files with fake panes and clocks: one coordinator, kitco, with one item that has passed."""
+    LABELS = ('kitco',)
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(hasattr(coordinators, 'Watch'), 'there is no watch yet')
+        self.clocks, self.lines, self.panes, self.lanes = Clocks(), [], {}, {}
+        self.config = {'coordinator_files': {name: str(self.dir / ('watch.' + name)) for name in ('lock', 'state', 'status')},
+                       'coordinators': {}, 'lanes': {}}
+        for number, label in enumerate(self.LABELS, 1):
+            self.panes[label] = FakePane(self.clocks, number)
+            self.config['coordinators'][label] = {
+                'kind': 'tmux', 'target': '=%s:' % label, 'harness': 'claude',
+                'due_file': self.put(label + '.due', {'.9001': {'reason': 'r', 'until': PAST, 'set': 's'}}),
+                'intake_log': self.put(label + '.log', '2025-12-22T10:00Z INTAKE\n')}
+        self.pane = self.panes[self.LABELS[0]]
+        self.path = self.put('nudge.json', self.config)
+        self.watch = self.new_watch()
+        self.watch.init_state()
+
+    def new_watch(self, holder='test:1'):
+        return coordinators.Watch(self.config, self.path, self.panes, lanes=self.lanes, log=self.lines.append,
+                                  clock=lambda: self.clocks.wall, mono=lambda: self.clocks.mono,
+                                  boot_id=lambda: self.clocks.boot, sleep=self.clocks.sleep, holder=holder)
+
+    def tick(self, watch=None, after=30):
+        """One tick; its messages, each checked for its shape. The clocks then move on."""
+        del self.lines[:]
+        (watch or self.watch).tick()
+        self.clocks.sleep(after)
+        return [assert_report_line(self, line) for line in self.lines]
+
+    def disk(self, label='kitco'):
+        return json.loads(Path(self.config['coordinator_files']['state']).read_text())['labels'][label]
+
+    def attempt(self, name):
+        return (self.disk()['attempt'] or {}).get(name)
+
+    def covered(self):
+        return self.disk()['covered'].get('due', [])
+
+    def lose(self):
+        """The lock file is taken away under its holder."""
+        if (self.dir / 'watch.lock').exists():
+            os.rename(str(self.dir / 'watch.lock'), str(self.dir / 'gone'))
+
+    def status(self, label='kitco'):
+        return json.loads(Path(self.config['coordinator_files']['status']).read_text())['coordinators'][label]
+
+    def due(self, items, label='kitco'):
+        self.put(label + '.due', items if isinstance(items, str) else {task: {'until': until} for task, until in items.items()})
+
+    def log(self, body, label='kitco'):
+        self.put(label + '.log', body)
+
+    def enrolled(self, **pane):
+        """Bind every pane; then the panes are changed as asked."""
+        self.tick()
+        for name, value in pane.items():
+            setattr(self.pane, name, value)
+        for one in self.panes.values():
+            del one.calls[:]
+        return self
+
+
+class ConfigTests(Clean):
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(hasattr(supervisor, 'check_coordinators'), 'the config knows no coordinators yet')
+        self.good = {
+            'coordinator_files': {name: str(self.dir / name) for name in ('lock', 'state', 'status')},
+            'coordinators': {'kitco': self.entry('=kitco:'), 'desk': {'kind': 'desktop'}}}
+
+    def entry(self, target, **more):
+        name = re.sub('[^a-z]', '', target)
+        return dict({'kind': 'tmux', 'target': target, 'harness': 'claude', 'due_file': str(self.dir / (name + '.due')),
+                     'intake_log': str(self.dir / (name + '.log'))}, **more)
+
+    def loaded(self, config):
+        try:
+            return supervisor.load_config(self.put('nudge.json', config))
+        except supervisor.Refused as refused:
+            self.fail(str(refused))
+
+    def refusal(self, config):
+        try:
+            supervisor.load_config(self.put('nudge.json', config))
+        except supervisor.Refused as refused:
+            self.assertNotIn(TOKEN, str(refused))
+            return str(refused)
+        self.fail('the config was accepted')
+
+    def lanes(self, target='%7'):
+        return {'server': 'https://x.invalid', 'token': TOKEN,
+                'lanes': {LANE: {'target': target, 'harness': 'copilot', 'prompt': '^> $'}}}
+
+    def test_a_config_with_coordinators_only_needs_no_server_and_no_token(self):
+        self.assertEqual({}, self.loaded(self.good)['lanes'])
+        self.loaded(dict(self.good, **self.lanes()))
+
+    def test_each_refusal(self):
+        def changed(**more):
+            entry = dict(self.entry('=kitco:'), **more)
+            return dict(self.good, coordinators={'kitco': {k: v for k, v in entry.items() if v is not None}})
+        for label, config in {
+                'a label': dict(self.good, coordinators={TOKEN + ' x': self.entry('=a:')}),
+                'a long label': dict(self.good, coordinators={'a' * 65: self.entry('=a:')}),
+                'a kind': changed(kind='screen'), 'no target': changed(target=None), 'no harness': changed(harness=None),
+                'no log': changed(intake_log=None), 'no source': changed(due_file=None),
+                'a relative path': changed(due_file='x'), 'a crooked path': changed(due_file='/a/../b'),
+                'a loose target': changed(target='kitco'), 'a window target': changed(target='=kitco:0.1'),
+                'too many': dict(self.good, coordinators={str(n): {'kind': 'desktop'} for n in range(51)}),
+                'none': dict(self.good, coordinators={}), 'a list': dict(self.good, coordinators=[]),
+                'no files': {'coordinators': self.good['coordinators']},
+                'the label of a lane': dict(self.good, coordinators={LANE: self.entry('=a:')}, **self.lanes()),
+                'the target of a lane': dict(self.good, **self.lanes('=kitco:')),
+                'one target twice': dict(self.good, coordinators={'a': self.entry('=a:'), 'b': dict(
+                    self.entry('=b:'), target='=a:')}),
+                'one file twice': changed(due_file=str(self.dir / 'state')),
+                'the config as a file': changed(due_file=str(self.dir / 'nudge.json'))}.items():
+            with self.subTest(label=label):
+                self.refusal(config)
+        for harness in ('a b', 'x},1', 'a,b', '#a', '', 'h' * 65, 'a\n'):
+            with self.subTest(harness=harness):
+                self.assertIn('harness', self.refusal(changed(harness=harness)))
+
+    def test_a_second_name_of_a_file_is_refused_and_nothing_is_written(self):
+        source = self.put('kitco.due', '{"keep": 1}')
+        for role in ('lock', 'state', 'status'):
+            with self.subTest(role=role):
+                os.link(source, str(self.dir / role))
+                self.refusal(self.good)
+                self.assertEqual('{"keep": 1}', Path(source).read_text())
+                os.unlink(str(self.dir / role))
+        # Two files that are only read: one name each, one inode.
+        os.link(source, str(self.dir / 'kitco.log'))
+        self.assertIn('one file', self.refusal(self.good))
+
+    def test_a_config_in_a_directory_others_can_change_is_refused(self):
+        os.chmod(str(self.dir), 0o770)
+        self.assertIn('directory', self.refusal(self.good))
+
+    def test_the_two_commands_by_hand(self):
+        path = self.put('nudge.json', self.good)
+        def run(*args):
+            with contextlib.redirect_stderr(io.StringIO()) as shown:
+                return supervisor.main(['--config', path] + list(args)), shown.getvalue()
+        self.assertEqual(2, run('--enroll', 'kitco')[0])
+        self.assertEqual((0, ''), run('--init-coordinator-state'))
+        before = (self.dir / 'state').read_bytes()
+        self.assertEqual(2, run('--init-coordinator-state')[0])
+        self.assertEqual(before, (self.dir / 'state').read_bytes())
+        self.assertEqual((0, ''), run('--enroll', 'kitco'))
+        self.assertEqual(2, run('--enroll', 'other')[0])
+
+
+class EnrollTests(Rig):
+    def test_the_first_look_binds_and_from_then_on_only_the_pane_id_is_used(self):
+        self.assertEqual(['- kitco: enrolled'], self.tick())
+        self.assertEqual({'server_pid': '100', 'pane_id': '%1', 'pane_pid': '201', 'harness': 'claude'},
+                         self.disk()['binding'])
+        del self.pane.calls[:]
+        self.due({})
+        self.assertEqual([], self.tick(self.new_watch()))
+        self.assertEqual([('look', '%1')], self.pane.calls)
+
+    def test_a_replacement_is_down_until_it_is_enrolled_by_hand(self):
+        for change in ({'pid': '999'}, {'server': '101'}, {'server': '101', 'pid': '999'}, {'pane': '%9'}, {'dead': True},
+                       {'kind': 'no-server'}, {'kind': 'absent', 'server': '101'}):
+            with self.subTest(change=change):
+                self.setUp()
+                self.enrolled(**change)
+                self.assertEqual(['! kitco: down (identity-changed) since %s' % iso(self.clocks.wall)], self.tick())
+                self.assertEqual([], self.tick())
+                self.assertEqual([], self.pane.keys)
+                self.pane.kind = 'found'
+                self.assertEqual([], self.tick())
+                self.assertEqual(('down', 'identity-changed'), (self.status()['state'], self.status()['reason']))
+                self.pane.dead = False
+                self.watch.enroll('kitco')
+                self.assertEqual(['- kitco: enrolled', '- kitco: up'], self.tick())
+                self.assertEqual(self.pane.pid, self.disk()['binding']['pane_pid'])
+
+
+class DownTests(Rig):
+    def setUp(self):
+        super().setUp()
+        self.due({})
+
+    def test_the_cold_first_tick_says_down_and_the_coming_back_says_up(self):
+        for kind in ('absent', 'no-server'):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.pane.kind = kind
+                since = iso(self.clocks.wall)
+                self.assertEqual(['! kitco: down (no-pane) since ' + since], self.tick())
+                self.assertEqual(([], []), (self.tick(), self.tick(self.new_watch())))
+                self.pane.kind = 'found'
+                self.assertEqual(['- kitco: enrolled', '- kitco: up'], self.tick())
+
+    def test_a_bound_pane_that_is_gone(self):
+        self.enrolled(kind='absent')
+        self.assertEqual(['! kitco: down (no-pane) since ' + iso(self.clocks.wall)], self.tick())
+        self.pane.kind = 'found'
+        self.assertEqual([], self.tick())
+
+    def test_another_program_in_front_is_down_on_the_second_tick_only(self):
+        for bound in (True, False):
+            with self.subTest(bound=bound):
+                self.setUp()
+                if bound:
+                    self.enrolled()
+                self.pane.command = 'bash'
+                self.assertEqual([], self.tick())
+                self.pane.kind = 'unchecked'
+                self.assertEqual([], self.tick())
+                self.pane.kind = 'found'
+                self.assertEqual(['! kitco: down (no-process) since ' + iso(self.clocks.wall)], self.tick())
+                self.pane.kind = 'unchecked'
+                self.assertEqual([], self.tick())
+                self.pane.kind, self.pane.command = 'found', 'claude'
+                self.assertIn('- kitco: up', self.tick())
+
+    def test_a_program_that_passes_by_is_not_down(self):
+        self.enrolled(command='git')
+        self.tick()
+        self.pane.command = 'claude'
+        self.tick()
+        self.pane.command = 'git'
+        self.assertEqual([], self.tick())
+
+    def test_unreadable_is_neither_down_nor_up(self):
+        self.pane.kind = 'unchecked'
+        self.assertEqual([], self.tick())
+        self.assertEqual('unchecked', self.status()['state'])
+        self.assertEqual(['! kitco: pane-unreadable'], self.tick(self.new_watch(), after=21600))
+        self.assertEqual(['! kitco: pane-unreadable'], self.tick(self.new_watch()))
+        self.assertEqual([], self.tick(self.new_watch()))
+        self.assertIsNone(self.disk()['episode'])
+        self.pane.kind = 'found'
+        self.assertEqual(['- kitco: enrolled'], self.tick())
+        self.pane.kind = 'unchecked'
+        self.assertEqual([], self.tick())
+        self.assertEqual(['! kitco: pane-unreadable'], self.tick())
+
+    def test_the_reminder_comes_after_six_hours_of_one_boot(self):
+        self.pane.kind = 'absent'
+        line = self.tick(after=21599)
+        self.assertEqual([], self.tick(after=1))
+        self.assertEqual(line, self.tick(after=21600))
+        self.assertEqual(line, self.tick(self.new_watch(), after=20000))
+        self.clocks.boot, self.clocks.mono = 'boot-b', 10.0
+        self.assertEqual([], self.tick(self.new_watch(), after=21599))
+        self.assertEqual([], self.tick(after=1))
+        self.assertEqual(line, self.tick())
+
+    def test_a_desktop_coordinator_is_listed_and_never_looked_at(self):
+        self.config['coordinators']['desk'] = {'kind': 'desktop'}
+        self.put('nudge.json', self.config)
+        self.assertEqual(['- kitco: enrolled'], self.tick(self.new_watch()))
+        self.assertEqual({'state': 'not-watched (other host)'}, self.status('desk'))
+
+
+class DuplicateTests(Rig):
+    LABELS = ('kitco', 'rmco')
+
+    def test_two_entries_on_one_pane_are_both_refused(self):
+        self.panes['rmco'].pane = '%1'
+        self.assertEqual(['! kitco: duplicate-pane', '! rmco: duplicate-pane'], self.tick())
+        self.assertEqual([], self.tick())
+        self.assertIsNone(self.disk()['binding'])
+        self.panes['rmco'].pane = '%2'
+        self.tick()
+        # The same after both are bound: the pane id is what counts.
+        state = json.loads((self.dir / 'watch.state').read_text())
+        state['labels']['rmco']['binding']['pane_id'] = '%1'
+        self.put('watch.state', state)
+        self.assertEqual(['! kitco: duplicate-pane', '! rmco: duplicate-pane'],
+                         [line for line in self.tick() if 'duplicate' in line])
+        self.assertEqual([], self.pane.keys + self.panes['rmco'].keys)
+
+    def test_a_lane_on_the_same_pane_or_one_that_cannot_be_read(self):
+        self.tick()
+        lane = self.lanes[LANE] = FakePane(self.clocks, 1)
+        self.assertEqual(['! kitco: duplicate-pane'], [m for m in self.tick(self.new_watch()) if 'kitco' in m])
+        lane.kind = 'unchecked'
+        self.assertIn('! kitco: pane-unreadable', self.tick(self.new_watch()))
+        self.assertEqual([], self.pane.keys)
+        lane.kind = 'absent'
+        self.tick(self.new_watch())
+        self.assertEqual([TEXT, 'Enter'], self.pane.keys + self.panes['rmco'].keys[2:])
+
+
+class ReportLineTests(Rig):
+    def test_the_whole_line(self):
+        self.pane.kind = 'absent'
+        self.watch.tick()
+        self.assertEqual(1, len(self.lines))
+        self.assertEqual({'at': '2025-12-22T12:00:00Z', 'detail': 'no sender configured: logged only', 'dry_run': False,
+                          'items': 1, 'message': '! kitco: down (no-pane) since 2025-12-22T12:00:00Z', 'ok': True,
+                          'priority': 0, 'title': 'Coordinators: 1 item'}, json.loads(self.lines[0]))
+        for items in (1, 2, 0):
+            assert_report_line(self, coordinators.report_line(WALL, '-', 'kitco', 'up', items))
+        self.assertEqual('Coordinators: 2 items', coordinators.report_title(2))
+
+    def test_what_the_sources_hold_leaves_neither_by_a_report_nor_by_the_status(self):
+        self.due({'secret-task-id': PAST, 'bad-task-id': 'bad-until-text', 'other': SOON})
+        self.log('2025-12-22T10:00Z INTAKE secret-note\n2025-12-22x secret\n')
+        shown = self.tick() + self.tick()
+        self.assertIn('! kitco: items-unreadable n=1', shown)
+        self.assertIn('! kitco: intake-bad n=1', shown)
+        shown = ' '.join(shown) + (self.dir / 'watch.status').read_text()
+        for word in ('secret', 'bad-', str(self.dir), 'other"'):
+            self.assertNotIn(word, shown)
+        self.assertEqual((1, 1), (self.status()['pending_events'], self.status()['unreadable_items']))
+
+    def test_each_trouble_with_a_file_is_said_once_and_again_when_it_comes_back(self):
+        entry = self.config['coordinators']['kitco']
+        entry['snooze_file'] = self.put('kitco.snooze', '{')
+        self.due({'t%d' % number: 'bad' for number in range(4000)})
+        os.unlink(entry['intake_log'])
+        watch = self.new_watch()
+        self.assertEqual(['- kitco: enrolled', '! kitco: snooze-file-unreadable', '! kitco: items-unreadable n=4000',
+                          '! kitco: intake-unchecked missing'], self.tick(watch))
+        self.assertEqual([], self.tick(watch))
+        self.put('kitco.snooze', '{}')
+        self.due('[]')
+        self.log('hello\n2025-12-22T18:00Z INTAKE\nhalf')
+        self.assertEqual(['! kitco: due-file-unreadable', '- kitco: intake-none', '! kitco: intake-unterminated',
+                          '! kitco: intake-future n=1'], self.tick(watch))
+        self.put('kitco.snooze', '{')
+        os.chmod(entry['intake_log'], 0o644)
+        self.assertEqual(['! kitco: snooze-file-unreadable', '! kitco: intake-unchecked unreadable:mode'], self.tick(watch))
+
+    def test_a_line_that_cannot_be_written_is_counted(self):
+        def broken(line):
+            raise OSError('full')
+        self.watch.log = broken
+        self.watch.tick()
+        self.assertEqual(1, json.loads((self.dir / 'watch.status').read_text())['report_write_failures'])
+
+
+class StateTests(Rig):
+    def test_a_state_that_is_missing_or_damaged_stops_everything_and_is_left_as_it_is(self):
+        self.enrolled()
+        path = self.dir / 'watch.state'
+        whole = path.read_bytes()
+        for body, mode in ((b'{', 0o600), (whole, 0o644), (whole.replace(b'"version": 1', b'"version": 2'), 0o600), (None, 0)):
+            with self.subTest(body=body and body[:9], mode=mode):
+                path.write_bytes(body or b'')
+                os.chmod(str(path), mode or 0o600)
+                if body is None:
+                    path.unlink()
+                self.assertEqual(['! kitco: state-unreadable'], self.tick(self.new_watch()))
+                self.assertEqual(('unchecked', 'state-unreadable'), (self.status()['state'], self.status()['reason']))
+                self.assertEqual(body, path.read_bytes() if path.exists() else None)
+        self.assertEqual([], self.pane.keys)
+
+    def test_a_second_name_made_while_it_runs_is_refused_before_a_byte_is_written(self):
+        self.enrolled()
+        source = self.config['coordinators']['kitco']['due_file']
+        before = Path(source).read_bytes()
+        self.lose()
+        os.link(source, str(self.dir / 'watch.lock'))
+        self.assertEqual(['! kitco: state-unreadable'], self.tick())
+        self.assertEqual((before, []), (Path(source).read_bytes(), self.pane.keys))
+
+    def test_a_clock_that_was_set_holds_every_nudge_for_an_hour_also_across_a_restart(self):
+        self.enrolled()
+        self.clocks.wall += 7200
+        self.log('')
+        self.assertIn('! kitco: clock-stepped', self.tick(self.new_watch(), after=3599))
+        self.assertEqual([], self.pane.keys)
+        self.assertEqual([], self.tick(after=1))
+        self.assertEqual([], self.pane.keys)
+        self.tick()
+        self.assertEqual([TEXT, 'Enter'], self.pane.keys)
+
+    def test_a_hold_starts_again_once_after_a_boot(self):
+        self.enrolled()
+        self.clocks.wall += 7200
+        self.tick(after=3000)
+        self.clocks.boot, self.clocks.mono = 'boot-b', 99999.0
+        self.tick(self.new_watch(), after=3599)
+        self.tick(after=1)
+        self.assertEqual([], self.pane.keys)
+        self.tick()
+        self.assertEqual([TEXT, 'Enter'], self.pane.keys)
+
+    def test_without_a_boot_id_the_hour_still_ends(self):
+        self.clocks.boot = None
+        self.enrolled()
+        self.tick(after=3600)
+        self.due({'.9002': PAST})
+        self.assertEqual(['- kitco: nudge submitted'], self.tick())
+        self.assertEqual(4, len(self.pane.keys))
+        self.pane.kind = 'absent'
+        self.assertEqual(1, len(self.tick(after=21600)))
+        self.assertEqual(1, len(self.tick()))
+
+    def test_a_watch_that_lost_its_lock_writes_nothing_more(self):
+        self.enrolled()
+        def other():
+            self.lose()
+            state = json.loads((self.dir / 'watch.state').read_text())
+            state['labels']['kitco']['covered'] = {'due': [['other', 'u']]}
+            self.put('watch.state', state)
+        self.pane.hooks['type'] = other
+        self.tick()
+        self.assertEqual([['other', 'u']], self.covered())
+        self.assertEqual([TEXT], self.pane.keys)
+
+    def test_the_lock_is_let_go_whatever_happens(self):
+        for name in ('_pass', '_write_status', '_load'):
+            with self.subTest(name=name), mock.patch.object(coordinators.Watch, name, side_effect=KeyError(name)):
+                with self.assertRaises(KeyError):
+                    self.watch.tick()
+            lease = send_lock.acquire(str(self.dir / 'watch.lock'), 'x')
+            self.assertNotIsInstance(lease, send_lock.Busy, name)
+            lease.release()
+
+    def test_while_nothing_can_be_written_a_pane_that_goes_is_still_said_once(self):
+        self.enrolled()
+        with mock.patch.object(trusted_files, 'fsync_file', side_effect=OSError('full')):
+            self.assertEqual(['! kitco: state-write-failed'], self.tick()[-1:])
+            self.pane.kind, self.clocks.wall = 'absent', self.clocks.wall + 7200
+            shown = [line for _ in range(4) for line in self.tick()]
+        self.assertEqual(['! kitco: clock-stepped', '! kitco: down (no-pane) since ' + iso(self.clocks.wall - 120)], shown)
+
+    def test_a_new_boot_is_no_clock_step(self):
+        self.enrolled()
+        self.clocks.wall += 7200
+        self.clocks.boot, self.clocks.mono = 'boot-b', 7.0
+        self.assertNotIn('! kitco: clock-stepped', self.tick(self.new_watch()))
+        self.assertIsNone(json.loads((self.dir / 'watch.state').read_text())['hold'])
+
+
+class FakeApi:
+    def __init__(self, items=()):
+        self.items, self.calls, self.answers, self.fail = list(items), [], [], None
+
+    def step(self, name, value=None):
+        self.calls.append(name)
+        if self.fail == name:
+            raise ValueError(name)
+        return value
+
+    def heartbeat(self, lanes):
+        self.beat = sorted(lanes)
+        return self.step('heartbeat')
+
+    def pending(self):
+        return self.step('pending', self.items)
+
+    def claim(self, nudge_id):
+        return self.step('claim', {'claimed': True})
+
+    def outcome(self, nudge_id, outcome, detail=None):
+        self.answers.append((outcome, detail))
+        return self.step('outcome')
+
+
+class FakeLane(supervisor.Terminal):
+    """A lane's terminal, at its prompt, on a pane of its own."""
+
+    def __init__(self, number):
+        self.pane, self.kind, self.typed, self.started = '%%%d' % number, 'found', [], []
+
+    def exists(self):
+        return self.kind == 'found'
+
+    def foreground(self):
+        return 'copilot'
+
+    def screen(self):
+        return '> '
+
+    def type_line(self, text):
+        self.typed.append(text)
+        return True
+
+    def restart(self, command):
+        self.started.append(command)
+
+    def resolve(self):
+        return coordinators.Look(self.kind, '100', self.pane, '300', False, 'copilot') if self.kind == 'found' \
+            else coordinators.Look(self.kind)
+
+    def held_as(self, look):
+        return self if look.pane_id == self.pane else None
+
+
+def request(message='resume', lane=LANE):
+    return {'id': 'nudge-' + '0' * 24, 'lane': lane, 'message': message, 'message_set': nudge_messages.MESSAGE_SET}
+
+
+class Wired(Rig):
+    """The whole supervisor: a lane on pane %7 and a coordinator."""
+
+    def setUp(self):
+        super().setUp()
+        self.lane, self.api = FakeLane(7), FakeApi([request()])
+        self.lanes[LANE] = self.lane
+        self.config.update(token=TOKEN, lanes={LANE: {'target': '=lane:', 'harness': 'copilot', 'prompt': '^> $',
+                                                      'start_command': ['copilot']}})
+        self.supervisor = supervisor.Supervisor(self.api, self.config, self.lanes, clock=lambda: self.clocks.wall,
+                                                sleep=self.clocks.sleep, log=self.lines.append, watch=self.new_watch())
+
+
+class WiringTests(Wired):
+    def run_whole(self):
+        try:
+            self.supervisor.run_once()
+        except Exception as error:
+            self.fail('%s came out of the pass' % type(error).__name__)
+
+    def test_neither_half_keeps_the_other_from_running(self):
+        for step in ('heartbeat', 'pending', 'claim', 'outcome'):
+            with self.subTest(step=step):
+                self.setUp()
+                self.api.fail = step
+                self.run_whole()
+                self.assertIn('poll failed: ValueError', self.lines)
+                self.assertTrue(any('kitco: enrolled' in line for line in self.lines))
+        self.setUp()
+        with mock.patch.object(self.supervisor.watch, 'tick', side_effect=KeyError(TOKEN)):
+            self.run_whole()
+        self.assertEqual([('delivered', None)], self.api.answers)
+        self.assertEqual('coordinator watch failed: KeyError', self.lines[-1])
+
+    def test_the_heartbeat_names_lanes_only(self):
+        self.supervisor.run_once()
+        self.assertEqual([LANE], self.api.beat)
+
+    def test_nothing_new_is_imported_at_module_level_that_only_posix_has(self):
+        for name in ('coordinators', 'send_lock', 'trusted_files', 'pane_classifier'):
+            tree = ast.parse((KIT / 'tools' / 'nudge' / (name + '.py')).read_text(encoding='utf-8'))
+            for node in tree.body:
+                modules = [alias.name for alias in node.names] if isinstance(node, ast.Import) else \
+                    [node.module] if isinstance(node, ast.ImportFrom) else []
+                self.assertFalse({'fcntl', 'pwd', 'termios'} & set(modules))
+
+
+# --- slice 3: the box, the sequence, the lane path, tmux itself ----------------------------------------------------
+
+class CompareTests(unittest.TestCase):
+    """RULING C1 on the box of the real captures: exact, but for the side border and the spaces at a row's end."""
+
+    def setUp(self):
+        self.assertTrue(coordinators and hasattr(coordinators, 'box_lines'), 'there is no compare yet')
+        import pane_classifier
+        self.classifier = pane_classifier
+        self.empty = self.lines('S02-idle-after-reply.txt')
+
+    def lines(self, name, change=lambda plain: plain):
+        styled = (FIXTURES / name).read_text(encoding='utf-8')
+        rows = self.classifier.classify(styled, 'claude').box_rows
+        return coordinators.box_lines(change(self.classifier.strip_sgr(styled)), rows)
+
+    def gap(self, name):
+        styled = (FIXTURES / name).read_text(encoding='utf-8')
+        return coordinators.prompt_separator(self.classifier.strip_sgr(styled), self.classifier.classify(styled, 'claude').box_rows)
+
+    def test_the_expected_row_keeps_the_separator_the_harness_draws(self):
+        self.assertEqual(['\u276f' + NBSP], self.empty)
+        self.assertEqual(['\u276f' + NBSP + TEXT], coordinators.expected_lines(self.empty, NBSP, TEXT))
+        self.assertEqual(['\u276f ' + TEXT, ''], coordinators.expected_lines(['\u276f', ''], ' ', TEXT))
+        self.assertIsNone(coordinators.expected_lines(['!'], ' ', TEXT))
+        self.assertIsNone(coordinators.expected_lines(['\u276f'], None, TEXT))
+        for drawn, want in ((' ', ' '), (NBSP, NBSP), ('\t', None), ('\u2007', None), ('', None), ('x', None)):
+            self.assertEqual(want, coordinators.prompt_separator('%s\n\u276f%s\n%s' % (RULE, drawn, RULE), (0, 2)))
+        for name in ('S01-empty-box.txt', 'S03-idle-with-suggestion.txt'):
+            self.assertEqual(NBSP, self.gap(name))
+            self.assertEqual(['\u276f' + NBSP + TEXT], coordinators.expected_lines(self.lines(name), NBSP, TEXT))
+        typed = self.lines('S04-input-typed.txt')
+        self.assertEqual(coordinators.expected_lines(self.empty, NBSP, 'please look at the queue and'), typed)
+
+    def test_every_difference_but_the_space_at_the_end_counts(self):
+        want = coordinators.expected_lines(self.empty, NBSP, TEXT)
+        def shown(*rows):
+            body = [('\u276f' + NBSP if number == 0 else '') + row for number, row in enumerate(rows)]
+            return coordinators.box_lines('\n'.join([RULE] + body + [RULE]), (0, len(rows) + 1))
+        self.assertEqual(want, shown(TEXT))
+        self.assertEqual(want, shown(TEXT + ' ' * 40))
+        for rows in ((TEXT.replace('a dated', 'a  dated'),), (TEXT.replace(' Run', ''), 'Run your intake now.'), (TEXT, ''),
+                     (TEXT, 'x'), (TEXT + '|',), (TEXT + NBSP,), (' ' + TEXT,), (TEXT[:-1],), (TEXT.replace(' ', NBSP),)):
+            with self.subTest(rows=rows):
+                self.assertNotEqual(want, shown(*rows))
+        self.assertEqual([' \u276f a'], coordinators.box_lines(RULE + '\n\u2502 \u276f a   \u2502\n' + RULE, (0, 2)))
+        self.assertIsNone(coordinators.box_lines('x\n\u276f\n' + RULE, (0, 2)))
+
+    def test_the_line_in_a_real_transcript_is_found_and_raw_equality_would_not_find_it(self):
+        styled = (FIXTURES / 'S15-just-after-submission.txt').read_text(encoding='utf-8')
+        box = self.classifier.classify(styled, 'claude').box_rows
+        line = "Reply with exactly these eight lines and nothing else: line 1 'the footer says esc to interrupt', then " \
+               'line 2 to line'
+        self.assertEqual(1, coordinators.count_submitted(styled, box[0], line))
+        self.assertNotIn(line, styled.split('\n'))
+        self.assertEqual(0, coordinators.count_submitted(styled, box[0], line[:-1]))
+
+
+class SequenceTests(Rig):
+    """Every row of the table of plan 3.5: what was sent, what is on disk, what is said, now, next and after a restart."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(hasattr(coordinators.Watch, '_nudge'), 'nothing is typed yet')
+        self.enrolled()
+
+    def ends(self, keys, message, phase, hour, covered=False, later=None):
+        """One tick, then two more, one of them by a new process: nothing further is sent."""
+        shown = self.tick()
+        self.assertEqual([message] if message else [], shown)
+        self.assertEqual(keys, self.pane.keys)
+        self.assertEqual(phase, self.attempt('phase'))
+        self.assertEqual((hour, covered), (self.disk()['cooldown'] is not None, bool(self.disk()['covered'].get('due'))))
+        if hour:
+            anchor = self.disk()['cooldown']
+            self.pane.hooks.clear()
+            self.assertEqual([later] if later else [], self.tick(self.new_watch()))
+            self.assertEqual([], [line for line in self.tick() if 'INPUT-HELD' not in line])
+            self.assertEqual((keys, anchor), (self.pane.keys, self.disk()['cooldown']))
+            self.assertEqual('done', self.attempt('phase'))
+
+    def test_a_nudge_into_an_empty_box_and_over_a_suggestion(self):
+        for style, box in (('', ''), ('\x1b[2m', 'check the sleep output')):
+            with self.subTest(box=box):
+                self.setUp()
+                self.pane.box, self.pane.style = box, style
+                self.ends([TEXT, 'Enter'], '- kitco: nudge submitted', 'done', True, covered=True)
+                self.assertEqual({'%1'}, {call[1] for call in self.pane.calls})
+                self.clocks.sleep(3700)
+                self.assertEqual([], self.tick(self.new_watch()))
+                self.assertEqual([TEXT, 'Enter'], self.pane.keys)
+
+    def test_nothing_is_typed_into_anything_else(self):
+        captures = {name: (FIXTURES / name).read_text(encoding='utf-8') for name in os.listdir(str(FIXTURES))
+                    if name.startswith('S')}
+        for change, message in (
+                ({'box': 'half a thought'}, 'INPUT-HELD'), ({'busy': True}, None), ({'blocked': '1'}, None),
+                ({'blocked': ''}, None), ({'fields_after': '100|%9|201|0|0|120|claude'}, None),
+                ({'gap': '\t'}, 'classifier-unknown'), ({'gap': '\u2007'}, 'classifier-unknown'),
+                ({'width': 63}, None),
+                ({'unreadable': True}, 'pane-unreadable'), ({'clients': ['x']}, 'human-unknown'),
+                ({'clients': [-1]}, 'human-unknown'),
+                ({'screen': captures['S10-permission-dialog.txt']}, 'BLOCKED-ON-DIALOG'),
+                ({'screen': captures['S11-folder-trust.txt']}, 'BLOCKED-ON-DIALOG'),
+                ({'screen': captures['S14-raw-shell.txt']}, 'classifier-unknown'),
+                ({'screen': captures['S13-bash-mode.txt']}, 'classifier-unknown'),
+                ({'screen': captures['S07-pasted-placeholder.txt']}, 'INPUT-HELD'),
+                ({'screen': captures['S12-slash-popup.txt']}, 'INPUT-HELD'),
+                ({'screen': captures['S08-busy-above-empty-box.txt']}, None),
+                ({'screen': captures['S09-busy-queued-message.txt']}, None)):
+            with self.subTest(change=str(change)[:60]):
+                self.setUp()
+                for name, value in change.items():
+                    setattr(self.pane, name, value)
+                self.ends([], message and '! kitco: ' + message, None, False)
+                self.assertEqual([], self.tick())
+
+    def test_a_constructed_box_with_a_plain_space_is_typed_into(self):
+        self.pane.gap = ' '
+        self.ends([TEXT, 'Enter'], '- kitco: nudge submitted', 'done', True, covered=True)
+
+    def test_the_width_of_the_text_and_eight_is_enough(self):
+        self.pane.width = 64
+        self.ends([TEXT, 'Enter'], '- kitco: nudge submitted', 'done', True, covered=True)
+
+    def test_a_blocked_pane_is_not_even_classified(self):
+        self.pane.blocked, self.pane.box = '1', 'typed'
+        with mock.patch.object(coordinators.pane_classifier, 'classify', wraps=coordinators.pane_classifier.classify) as classify:
+            self.assertEqual([], self.tick())
+        self.assertEqual(0, classify.call_count)
+        self.assertEqual('blocked', self.status()['last_outcome'])
+
+    def test_nobody_is_typed_under_who_was_active_within_ten_seconds(self):
+        for ages, keys in (([9], 0), ([10], 0), ([11], 2), ([-5], 0), ([600, 3], 0), ([600], 2), ([], 2)):
+            with self.subTest(ages=ages):
+                self.setUp()
+                self.pane.clients = [int(self.clocks.wall) - age for age in ages]
+                self.tick()
+                self.assertEqual(keys, len(self.pane.keys))
+        self.setUp()
+        self.pane.hooks[4] = lambda: self.pane.clients.append(int(self.clocks.wall))
+        self.ends([TEXT], '! kitco: NOT-SUBMITTED human-active', 'done', True)
+
+    def test_what_a_dialog_shows_is_never_said(self):
+        self.pane.screen = 'Do you want to proceed with /secret/path tok-1 kittrial-5bb.1?\n\u276f 1. Yes tok-1\n  2. No\n'
+        shown = ' '.join(self.tick()) + (self.dir / 'watch.status').read_text()
+        self.assertIn('BLOCKED-ON-DIALOG', shown)
+        for word in ('secret', 'tok-1', '5bb', 'proceed'):
+            self.assertNotIn(word, shown)
+
+    def test_when_nothing_is_due_any_more_the_next_held_box_is_a_new_episode(self):
+        self.pane.box = 'mine'
+        self.assertEqual(['! kitco: INPUT-HELD'], self.tick())
+        self.log(iso(self.clocks.wall) + ' INTAKE\n')
+        self.assertEqual([], self.tick(after=3700))
+        self.due({'later': iso(self.clocks.wall - 5)})
+        self.assertEqual(['! kitco: INPUT-HELD'], self.tick())
+
+    def test_a_change_before_the_text_sends_nothing_and_gives_the_hour_back(self):
+        def person():
+            self.pane.box = 'x'
+        def other():
+            self.pane.pid = '999'
+        for label, hook, outcome in (('a person', person, 'input-typed'), ('another pane', other, 'identity-changed'),
+                                     ('the lease', self.lose, 'lease-lost')):
+            with self.subTest(label=label):
+                self.setUp()
+                self.during_write('text-intent', hook)
+                self.tick()
+                self.assertEqual([], self.pane.keys)
+                if label != 'the lease':
+                    self.assertEqual(('refused-before-send', outcome, None),
+                                     (self.attempt('phase'), self.attempt('outcome'), self.disk()['cooldown']))
+        self.setUp()
+        self.pane.answers['type'] = 'refused'
+        self.ends([], None, 'refused-before-send', False)
+
+    def during_write(self, phase, hook):
+        """Run ``hook`` while the state that holds ``phase`` is being flushed to the disk."""
+        real, done = trusted_files.fsync_directory, []
+        def flush(fd):
+            real(fd)
+            state = json.loads((self.dir / 'watch.state').read_text())['labels']
+            attempt = state['kitco']['attempt'] if 'kitco' in state else None
+            if attempt and attempt['phase'] == phase and not done:
+                done.append(hook())
+        patch = mock.patch.object(trusted_files, 'fsync_directory', side_effect=flush)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_change_before_enter_leaves_the_text_and_presses_nothing(self):
+        def box(text):
+            return lambda: setattr(self.pane, 'box', text)
+        for label, hook, why in (
+                ('a second space', box(TEXT.replace('a dated', 'a  dated')), 'box-changed'),
+                ('a new line', box(TEXT + '\nand'), 'box-changed'), ('an empty row', box(TEXT + '\n'), 'box-changed'),
+                ('one more letter', box(TEXT + 'x'), 'box-changed'),
+                ('the same words in grey', lambda: setattr(self.pane, 'style', '\x1b[2m'), 'box-changed'),
+                ('a busy turn', lambda: setattr(self.pane, 'busy', True), 'busy'),
+                ('another pane', lambda: setattr(self.pane, 'pid', '999'), 'identity-changed'),
+                ('a scroll', lambda: setattr(self.pane, 'blocked', '1'), 'blocked')):
+            with self.subTest(label=label):
+                self.setUp()
+                self.during_write('enter-intent', hook)
+                self.assertEqual(['! kitco: NOT-SUBMITTED ' + why], self.tick())
+                self.assertEqual(([TEXT], 'done'), (self.pane.keys, self.attempt('phase')))
+                self.assertTrue(self.pane.box)
+        self.setUp()
+        self.during_write('enter-intent', self.lose)
+        self.tick()
+        self.assertEqual([TEXT], self.pane.keys)
+
+    def test_the_text_must_come_to_stand_in_the_box(self):
+        self.pane.lands = False
+        self.ends([], '! kitco: NOT-SUBMITTED text-not-in-box', 'done', True)
+        self.setUp()
+        self.pane.hooks['type'] = lambda: setattr(self.pane, 'box', 'mine ')
+        self.ends([TEXT], '! kitco: NOT-SUBMITTED box-changed', 'done', True)
+        # Still being drawn: a first part of the text is waited for.
+        self.setUp()
+        self.pane.hooks[3] = lambda: setattr(self.pane, 'box', TEXT[:20])
+        self.pane.hooks[4] = lambda: setattr(self.pane, 'box', TEXT)
+        self.assertEqual(['- kitco: nudge submitted'], self.tick())
+
+    def test_each_answer_to_a_key(self):
+        self.pane.answers['type'] = 'ambiguous'
+        self.ends([TEXT], '! kitco: possible-send', 'text-ambiguous', True)
+        self.setUp()
+        self.pane.answers['enter'] = 'refused'
+        self.ends([TEXT], '! kitco: NOT-SUBMITTED enter-refused', 'done', True)
+        self.setUp()
+        self.pane.answers['enter'] = 'ambiguous'
+        self.ends([TEXT, 'Enter'], '! kitco: submit-unknown', 'enter-ambiguous', True)
+
+    def test_what_became_of_the_enter(self):
+        def other():
+            self.pane.box = 'and then'
+        def pane(name, value):
+            return lambda: setattr(self.pane, name, value)
+        for label, after, hook, message in (
+                ('it stays', 'stuck', None, '! kitco: NOT-SUBMITTED still-in-box'),
+                ('no trace', 'cleared', None, '! kitco: submit-unconfirmed no-history'),
+                ('at work on something else', 'cleared', pane('busy', True), '! kitco: submit-unconfirmed busy'),
+                ('someone types', 'done', other, '! kitco: submit-unconfirmed other-input'),
+                ('a dialog', 'done', pane('screen', '\u276f 1. Yes\n'), '! kitco: submit-unconfirmed dialog'),
+                ('another pane', 'done', pane('pid', '9'), '! kitco: submit-unconfirmed identity-changed'),
+                ('unreadable', 'done', pane('unreadable', True), '! kitco: submit-unconfirmed pane-unreadable')):
+            with self.subTest(label=label):
+                self.setUp()
+                self.pane.after_enter, self.pane.above = after, [TEXT]  # an older copy is already in the transcript
+                if hook:
+                    self.pane.hooks[5] = hook
+                self.assertEqual([message], self.tick())
+                self.assertEqual([TEXT, 'Enter'], self.pane.keys)
+                self.assertEqual({}, self.disk()['covered'])
+                self.assertIsNotNone(self.disk()['cooldown'])
+
+    def test_a_harness_that_is_already_at_work_on_the_line_has_it(self):
+        self.pane.after_enter, self.pane.above = 'busy', [TEXT]
+        self.assertEqual(['- kitco: nudge submitted'], self.tick())
+        self.assertEqual((True, True, 1), (self.attempt('busy'), self.status()['busy'], len(self.covered())))
+        self.pane.busy = False
+        self.clocks.sleep(3700)
+        self.assertEqual([], self.tick())
+        self.assertEqual([TEXT, 'Enter'], self.pane.keys)
+
+    def test_the_whole_sequence_has_forty_seconds(self):
+        # Each look takes four seconds: the budget ends before the ten seconds of the last step do.
+        for number in range(1, 40):
+            self.pane.hooks[number] = lambda: self.clocks.sleep(4)
+        self.pane.after_enter, start = 'stuck', self.clocks.mono
+        self.assertEqual(['! kitco: NOT-SUBMITTED still-in-box'], self.tick(after=0))
+        self.assertLessEqual(self.clocks.mono - start, 40)
+        self.setUp()
+        for number in range(1, 4):
+            self.pane.hooks[number] = lambda: self.clocks.sleep(15)
+        self.assertEqual(['! kitco: NOT-SUBMITTED pane-unreadable'], self.tick())
+        self.assertEqual([TEXT], self.pane.keys)
+
+    def test_the_intent_is_on_disk_before_each_key(self):
+        seen = []
+        def look():
+            seen.append((self.attempt('phase'), self.disk()['cooldown'] is not None))
+        self.pane.hooks.update(type=look, enter=look)
+        self.tick()
+        self.assertEqual([('text-intent', True), ('enter-intent', True)], seen)
+
+    def test_a_write_that_fails_stops_every_key_until_one_succeeds(self):
+        """The write of each phase in turn: before the rename, and after it when the directory is flushed."""
+        said = {'text-intent': None, 'text-sent': None, 'enter-intent': '! kitco: NOT-SUBMITTED state-write-failed',
+                'enter-sent': None, 'done': None}
+        keys = {'text-intent': [], 'text-sent': [TEXT], 'enter-intent': [TEXT], 'enter-sent': [TEXT, 'Enter'],
+                'done': [TEXT, 'Enter']}
+        early = {'text-intent': None, 'text-sent': 'possible-send', 'enter-intent': 'NOT-SUBMITTED interrupted',
+                 'enter-sent': 'submit-unknown', 'done': 'submit-unknown'}
+        late = dict(early, **{'text-intent': 'possible-send', 'text-sent': 'NOT-SUBMITTED interrupted',
+                              'enter-intent': 'submit-unknown'})
+        for step, settled in (('fsync_file', early), ('fsync_directory', late)):
+            for phase in keys:
+                with self.subTest(step=step, phase=phase):
+                    self.setUp()
+                    real, saves = coordinators.state_bytes, []
+                    def note(state):
+                        attempt = state['labels']['kitco']['attempt']
+                        saves.append(attempt and attempt['phase'])
+                        return real(state)
+                    flush = getattr(trusted_files, step)
+                    def broken(fd):
+                        if saves and saves[-1] == phase:
+                            raise OSError('io')
+                        flush(fd)
+                    with mock.patch.object(coordinators, 'state_bytes', side_effect=note), \
+                            mock.patch.object(trusted_files, step, side_effect=broken):
+                        shown = self.tick()
+                    self.assertEqual(['! kitco: state-write-failed'] + ([said[phase]] if said[phase] else []), shown)
+                    self.assertEqual(keys[phase], self.pane.keys)
+                    self.assertTrue(self.watch.inhibited)
+                    self.assertEqual(['! kitco: ' + settled[phase]] if settled[phase] else [], self.tick())
+                    self.assertFalse(self.watch.inhibited)
+                    self.assertEqual((keys[phase], {}), (self.pane.keys, self.disk()['covered']))
+
+    def test_a_process_that_died_at_any_phase_is_settled_and_nothing_is_resumed(self):
+        for phase, message in (('text-intent', 'possible-send'), ('text-sent', 'NOT-SUBMITTED interrupted'),
+                               ('text-ambiguous', 'possible-send'), ('enter-intent', 'submit-unknown'),
+                               ('enter-sent', 'submit-unknown'), ('enter-ambiguous', 'submit-unknown')):
+            with self.subTest(phase=phase):
+                self.setUp()
+                hour = {'wall': self.clocks.wall - 4000, 'mono': self.clocks.mono - 4000, 'boot_id': 'boot-a', 'attempt': 'a'}
+                state = json.loads((self.dir / 'watch.state').read_text())
+                state['labels']['kitco'].update(cooldown=hour, attempt={
+                    'id': 'a', 'phase': phase, 'events': [['due', '.9001', 'u']], 'at': WALL, 'prev_cooldown': None,
+                    'outcome': None, 'said': False, 'busy': False})
+                self.put('watch.state', state)
+                watch = self.new_watch()
+                self.assertEqual(['! kitco: ' + message], self.tick(watch))
+                self.assertEqual(([], hour, {}, 'done'), (self.pane.keys, self.disk()['cooldown'], self.disk()['covered'],
+                                                          self.attempt('phase')))
+                self.assertEqual(['- kitco: nudge submitted'], self.tick(watch))
+
+    def test_the_lock_is_held_until_the_last_byte_is_down(self):
+        child = LockTests.CHILD % str(KIT / 'tools' / 'nudge')
+        words, real = [], trusted_files.fsync_directory
+        def ask():
+            return subprocess.check_output([sys.executable, '-c', child, str(self.dir / 'watch.lock'), '0']).strip()
+        def flush(fd):
+            words.append(ask())
+            real(fd)
+        with mock.patch.object(trusted_files, 'fsync_directory', side_effect=flush):
+            self.tick()
+        self.assertEqual({b'busy'}, set(words))
+        self.assertEqual(b'held', ask())
+
+    def test_two_watches_type_once(self):
+        other = self.new_watch('other:2')
+        shown = []
+        self.pane.hooks['type'] = lambda: (other.tick(), shown.extend(self.lines))
+        self.tick()
+        self.assertEqual('! kitco: lock-busy holder=test:1', shown and json.loads(shown[0])['message'])
+        self.tick(other)
+        self.assertEqual([TEXT, 'Enter'], self.pane.keys)
+
+    def test_the_files_are_read_after_the_lock_is_taken(self):
+        real = send_lock.acquire
+        for change in (lambda: self.log('2025-12-22T11:59Z INTAKE\n'), lambda: self.due({'.9001': SOON})):
+            self.setUp()
+            def acquire(path, holder):
+                change()
+                return real(path, holder)
+            with mock.patch.object(send_lock, 'acquire', side_effect=acquire):
+                self.assertEqual([], self.tick())
+            self.assertEqual([], self.pane.keys)
+
+    def test_at_most_one_nudge_an_hour_whatever_passes(self):
+        self.tick(after=3599)
+        self.due({'.9002': PAST})
+        self.tick(self.new_watch(), after=1)
+        self.assertEqual(2, len(self.pane.keys))
+        self.tick()
+        self.assertEqual(4, len(self.pane.keys))
+
+    def test_after_a_boot_or_a_step_the_hour_starts_again(self):
+        self.tick(after=4000)
+        self.due({'.9002': PAST})
+        self.clocks.boot = 'boot-b'
+        self.assertEqual(['! kitco: cooldown-recovered'], self.tick(self.new_watch(), after=3599))
+        self.assertEqual([], self.tick(after=1))
+        self.assertEqual(2, len(self.pane.keys))
+        self.assertEqual(['- kitco: nudge submitted'], self.tick())
+        for step, message in ((61, '! kitco: cooldown-recovered'), (60, '- kitco: nudge submitted')):
+            self.setUp()
+            self.tick(after=4000)
+            self.due({'.9002': PAST})
+            self.clocks.wall += step
+            state = json.loads((self.dir / 'watch.state').read_text())
+            state['last_tick'] = {'wall': self.clocks.wall, 'mono': self.clocks.mono, 'boot_id': 'boot-a'}
+            self.put('watch.state', state)
+            self.assertEqual([message], self.tick())
+
+    def test_only_a_clean_read_forgets_what_was_covered(self):
+        self.tick(after=4000)
+        self.due('{')
+        self.tick()
+        self.assertEqual(1, len(self.covered()))
+        self.due({'.9001': '2025-12-22T12:00:00+01:00'})  # the same instant: the same event
+        self.tick()
+        self.assertEqual(2, len(self.pane.keys))
+        self.due({'.9001': '2025-12-22T11:01Z'})          # a new time: a new event
+        self.assertEqual(['- kitco: nudge submitted'], self.tick())
+        self.assertEqual([['.9001', '2025-12-22T11:01:00+00:00']], self.covered())
+
+    def test_the_text_is_the_fixed_line_and_no_server_can_ask_for_it(self):
+        self.assertEqual(TEXT, nudge_messages.COORDINATOR_TEXTS['intake'])
+        self.assertTrue(len(TEXT) == 56 and TEXT.isascii() and TEXT.isprintable())
+        self.assertIsNone(nudge_messages.text_for('intake', nudge_messages.MESSAGE_SET))
+
+
+class TwoCoordinatorsTests(Rig):
+    LABELS = ('kitco', 'rmco')
+
+    def test_one_a_tick_and_a_held_box_does_not_hold_up_the_other(self):
+        self.enrolled()
+        self.assertEqual(['- kitco: nudge submitted'], self.tick())
+        self.assertEqual(['- rmco: nudge submitted'], self.tick())
+        self.assertEqual([2, 2], [len(pane.keys) for pane in self.panes.values()])
+        self.assertEqual([True, True], [bool(self.disk(label)['covered']) for label in self.LABELS])
+        self.setUp()
+        self.enrolled(box='mine')
+        self.assertEqual(['! kitco: INPUT-HELD', '- rmco: nudge submitted'], self.tick())
+
+
+class LanePathTests(Wired):
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(hasattr(coordinators.Watch, 'carry_lane'), 'the lanes take no lock yet')
+
+    def run_once(self):
+        del self.lines[:]
+        self.supervisor.run_once()
+        self.clocks.sleep(30)
+        return [json.loads(line)['message'] for line in self.lines if line.startswith('{')]
+
+    def test_a_lane_on_a_pane_of_its_own_is_carried_under_the_lock(self):
+        held = []
+        self.lane.type_line = lambda text: held.append(send_lock.acquire(str(self.dir / 'watch.lock'), 'x').holder) or True
+        self.run_once()
+        self.assertEqual((['test:1'], [('delivered', None)]), (held, self.api.answers))
+        send_lock.acquire(str(self.dir / 'watch.lock'), 'x').release()
+
+    def test_a_lane_on_a_coordinators_pane_is_neither_typed_to_nor_restarted_nor_claimed(self):
+        self.run_once()
+        for message in ('resume', 'restart'):
+            with self.subTest(message=message):
+                self.lane.pane, self.api.items, self.api.calls = '%1', [request(message)], []
+                del self.lane.typed[:]
+                shown = self.run_once()
+                self.assertEqual((['heartbeat', 'pending'], [], []), (self.api.calls, self.lane.typed, self.lane.started))
+                self.assertEqual([], self.pane.keys)
+                if message == 'resume':
+                    self.assertEqual(['! %s: duplicate-pane' % LANE, '! kitco: duplicate-pane'], shown)
+
+    def test_what_cannot_be_known_leaves_the_request_unclaimed(self):
+        def held():
+            self.addCleanup(send_lock.acquire(str(self.dir / 'watch.lock'), 'someone').release)
+        for label, change, code in (
+                ('unreadable', lambda: setattr(self.lane, 'kind', 'unchecked'), 'pane-unreadable'),
+                ('another unreadable', lambda: setattr(self.pane, 'kind', 'unchecked'), 'pane-unreadable'),
+                ('no state', lambda: os.unlink(str(self.dir / 'watch.state')), 'state-unreadable'),
+                ('inhibited', lambda: setattr(self.supervisor.watch, 'inhibited', True), 'state-write-failed'),
+                ('moved', lambda: setattr(self.lane, 'held_as', lambda look: None), 'pane-unreadable'),
+                ('locked', held, 'lock-busy holder=someone')):
+            with self.subTest(label=label):
+                self.setUp()
+                change()
+                self.assertIn('! %s: %s' % (LANE, code), self.run_once())
+                self.assertEqual((['heartbeat', 'pending'], []), (self.api.calls, self.lane.typed))
+
+    def test_a_pane_that_comes_up_after_the_check_is_not_typed_to(self):
+        for message in ('resume', 'restart'):
+            self.setUp()
+            self.lane.kind, self.api.items = 'absent', [request(message)]
+            def claim(nudge_id):
+                self.lane.kind, self.lane.pane = 'found', '%1'
+                return {'claimed': True}
+            self.api.claim = claim
+            self.run_once()
+            self.assertEqual(([('failed', 'no-session')], [], []), (self.api.answers, self.lane.typed, self.lane.started))
+
+    def test_the_lane_is_carried_on_the_terminal_that_was_checked(self):
+        checked = FakeLane(7)
+        self.lane.held_as = lambda look: checked
+        self.run_once()
+        self.assertEqual(([], 1), (self.lane.typed, len(checked.typed)))
+
+    def test_a_lane_with_no_session_is_answered_as_before(self):
+        self.lane.kind = 'absent'
+        self.run_once()
+        self.assertEqual([('failed', 'no-session')], self.api.answers)
+
+    def test_without_coordinators_no_lock_is_taken(self):
+        self.supervisor.watch = None
+        with mock.patch.object(send_lock, 'acquire', side_effect=AssertionError('a lock was taken')):
+            self.supervisor.run_once()
+        self.assertEqual([('delivered', None)], self.api.answers)
+
+
+#: A program that draws Claude Code's box and takes keys as it does: a glyph, a no-break space, the text.
+HARNESS = textwrap.dedent('''
+    import os, sys, termios, tty
+    tty.setraw(0)
+    text, sent = '', []
+    def draw():
+        rows = ['\\x1b[37m\\x1b[40m\\u276f \\x1b[97m%s\\x1b[39m\\x1b[49m' % line for line in sent] + [
+            '\\x1b[37m' + '\\u2500' * 100, '\\x1b[39m\\u276f\\u00a0' + text, '\\x1b[37m' + '\\u2500' * 100 + '\\x1b[39m', '  ready']
+        os.write(1, ('\\x1b[2J\\x1b[H' + '\\r\\n'.join(rows)).encode())
+    draw()
+    while True:
+        for char in os.read(0, 4096).decode():
+            if char == '\\r':
+                sent.append(text)
+                text = ''
+            else:
+                text += char
+        draw()
+''')
+
+
+@unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
+class TmuxTypingTests(Clean):
+    """The adapter on a private server: -L, and TMUX_TMPDIR in a directory of the test."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(hasattr(supervisor.TmuxTerminal, 'observe'), 'the adapter types into no bound pane yet')
+        for name in ('TMUX', 'TMUX_PANE'):
+            patch = mock.patch.dict(os.environ)
+            patch.start()
+            self.addCleanup(patch.stop)
+            os.environ.pop(name, None)
+        os.environ['TMUX_TMPDIR'] = str(self.dir)
+        self.addCleanup(self.tmux, 'kill-server', check=False)
+        self.program = str(self.dir / 'tmux')
+        self.put('tmux', '#!/bin/sh\nexec tmux -L k747 -f /dev/null "$@"\n', 0o700)
+        self.start('a', 'cat')
+
+    def tmux(self, *args, check=True):
+        return subprocess.run(['tmux', '-L', 'k747', '-f', '/dev/null'] + list(args), check=check,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
+
+    def start(self, session, *command):
+        self.tmux('new-session', '-d', '-s', session, '-x', '100', '-y', '24', *command)
+        name = 'cat' if 'exec cat' in command[-1] else os.path.basename(command[0])
+        self.wait(lambda: self.tmux('display-message', '-p', '-t', '=%s:' % session,
+                                    '#{pane_current_command}').strip().startswith(name))
+
+    def wait(self, ready):
+        deadline = time.monotonic() + 10
+        while not ready():
+            self.assertLess(time.monotonic(), deadline, 'tmux was not ready')
+            time.sleep(0.05)
+
+    def terminal(self, target='=a:'):
+        return supervisor.TmuxTerminal(target, tmux=self.program,
+                                       socket='%s/tmux-%d/k747' % (os.path.realpath(str(self.dir)), os.getuid()))
+
+    def shot(self, terminal, binding):
+        shot = terminal.observe(binding, 5)
+        self.assertIsNotNone(shot, 'tmux refused the observation')
+        return shot
+
+    def bind(self, terminal):
+        look = terminal.resolve()
+        self.assertEqual('found', look.kind)
+        return {'server_pid': look.server_pid, 'pane_id': look.pane_id, 'pane_pid': look.pane_pid, 'harness': look.command}
+
+    def test_what_a_target_answers(self):
+        look = self.terminal().resolve()
+        self.assertEqual(('found', False, 'cat'), (look.kind, look.dead, look.command))
+        self.assertEqual(look, self.terminal(look.pane_id).resolve())
+        self.start('longer', 'cat')
+        for target in ('=long:', '=zz:', '%99'):
+            self.assertEqual('absent', self.terminal(target).resolve().kind, target)
+        binding = self.bind(self.terminal())
+        gone = self.terminal('=longer:')
+        self.assertEqual(look, gone.look(binding))
+        self.assertEqual(('absent', look.server_pid), gone.look(dict(binding, pane_id='%99'))[:2])
+        self.tmux('kill-server')
+        self.wait(lambda: self.terminal().resolve().kind == 'no-server')
+        for socket in self.dir.glob('tmux-*/k747'):
+            socket.unlink()
+        self.assertEqual('no-server', self.terminal().resolve().kind)
+        self.assertEqual('no-server', gone.look(binding).kind)
+        # Amendment K6: the same words about another socket, and any other error, prove nothing.
+        gone.socket = '/tmp/another'
+        self.assertEqual('unchecked', gone.look(binding).kind)
+        say = '#!/bin/sh\necho "error connecting to /x (%s)" >&2\nexit 1\n'
+        for error, kind in (('No such file or directory', 'no-server'), ('Permission denied', 'unchecked'),
+                            ('Connection refused', 'unchecked')):
+            terminal = supervisor.TmuxTerminal('=a:', tmux=self.put('says', say % error, 0o700), socket='/x')
+            self.assertEqual(kind, terminal.resolve().kind, error)
+
+    def test_the_default_socket_is_the_one_tmux_uses(self):
+        shown = subprocess.run(['tmux', 'list-sessions'], stdout=subprocess.PIPE, stderr=subprocess.PIPE).stderr.decode()
+        self.assertEqual('error connecting to %s (No such file or directory)' % supervisor.default_socket(), shown.strip())
+        self.assertEqual('no-server', supervisor.TmuxTerminal('=a:').resolve().kind)
+        with mock.patch.dict(os.environ, {'TMUX': '/some/where,12,0'}):
+            self.assertEqual('/some/where', supervisor.default_socket())
+
+    def test_an_answer_that_names_another_session_or_no_pane_is_absence(self):
+        for out, kind in (('', 'absent'), ('\n', 'absent'), ('\n55||||\n', 'absent'), ('b\n5|%1|6|0|cat\n', 'absent'),
+                          ('a\n5|%1|6|0|cat\n', 'found'), ('a\n5|1|6|0|cat\n', 'absent')):
+            with self.subTest(out=out):
+                terminal = self.terminal()
+                terminal._call = lambda args, seconds, out=out: ('ok', out)
+                self.assertEqual(kind, terminal.resolve().kind)
+        terminal._call = lambda args, seconds: ('error', '')
+        self.assertEqual('unchecked', terminal.resolve().kind)
+        self.assertEqual('unchecked', terminal.look({'pane_id': '%1'}).kind)
+
+    def test_the_text_arrives_exactly_and_without_enter(self):
+        # The adapter's own target names another pane: only the bound one counts.
+        self.start('b', 'cat')
+        terminal = self.terminal('=b:')
+        binding, text = self.bind(self.terminal()), '-a  "b" $HOME; #{x} ~ \'c\' \\'
+        self.assertEqual('typed', terminal.type_text(binding, text, 5))
+        self.wait(lambda: text in self.tmux('capture-pane', '-p', '-t', '=a:'))
+        self.assertEqual(1, self.tmux('capture-pane', '-p', '-t', '=a:').count(text))
+        self.assertEqual('typed', terminal.press_enter(binding, 5))
+        self.wait(lambda: self.tmux('capture-pane', '-p', '-t', '=a:').count(text) == 2)
+
+    def test_the_guard_refuses_on_any_one_difference_for_both_keys(self):
+        self.start('b', 'cat')
+        terminal = self.terminal()
+        good, other = self.bind(terminal), self.bind(self.terminal('=b:'))
+        def on(*args):
+            return lambda: self.tmux(*args)
+        nothing = on('list-sessions')
+        cases = [('the server', {'server_pid': '1'}, nothing, nothing), ('the pane', {'pane_id': '%999'}, nothing, nothing),
+                 ('the process', {'pane_pid': other['pane_pid']}, nothing, nothing),
+                 ('the harness', {'harness': 'claude'}, nothing, nothing),
+                 ('a harness that is syntax', {'harness': 'cat},1'}, nothing, nothing),
+                 ('copy mode', {}, on('copy-mode', '-t', '=a:'), on('send-keys', '-t', '=a:', '-X', 'cancel')),
+                 ('input off', {}, on('select-pane', '-d', '-t', '=a:'), on('select-pane', '-e', '-t', '=a:')),
+                 ('synchronized', {}, on('set-option', '-w', '-t', '=a:', 'synchronize-panes', 'on'),
+                  on('set-option', '-w', '-t', '=a:', 'synchronize-panes', 'off'))]
+        for label, change, before, after in cases:
+            with self.subTest(label=label):
+                before()
+                binding = dict(good, **change)
+                self.assertEqual(['refused', 'refused'], [terminal.type_text(binding, 'zz', 5), terminal.press_enter(binding, 5)])
+                after()
+                self.assertEqual('typed', terminal.type_text(good, '', 5))
+        self.tmux('set-option', '-w', '-t', '=a:', 'remain-on-exit', 'on')
+        os.kill(int(good['pane_pid']), signal.SIGKILL)
+        self.wait(lambda: terminal.resolve().dead)
+        self.assertEqual(['refused', 'refused'], [terminal.type_text(good, 'zz', 5), terminal.press_enter(good, 5)])
+        self.assertNotIn('zz', self.tmux('capture-pane', '-p', '-t', '=a:') + self.tmux('capture-pane', '-p', '-t', '=b:'))
+
+    def test_the_guard_names_the_pane_itself(self):
+        # On tmux 3.2a the fields of a pane that is gone are blank, so the process check refuses it too. The id is
+        # compared all the same, for a tmux that would evaluate the condition in another pane.
+        guard = supervisor.TmuxTerminal._bound({'server_pid': '5', 'pane_id': '%7', 'pane_pid': '6', 'harness': 'claude'})
+        for check in ('#{==:#{pid},5}', '#{==:#{pane_id},%7}', '#{==:#{pane_pid},6}', '#{==:#{pane_current_command},claude}',
+                      '#{==:' + supervisor.TmuxTerminal.BLOCKED_FORMAT + ',0}'):
+            self.assertIn(check, guard)
+        self.assertNotIn('#{!', guard)
+
+    def test_only_the_exact_answer_proves_what_happened(self):
+        terminal = self.terminal()
+        binding = self.bind(terminal)
+        for answer, want in ((('ok', 'orchestra-typed\n'), 'typed'), (('ok', 'orchestra-refused\n'), 'refused'),
+                             (('ok', ''), 'ambiguous'), (('ok', 'orchestra-refused\norchestra-typed\n'), 'ambiguous'),
+                             (('error', ''), 'ambiguous'), (('absent', ''), 'ambiguous')):
+            with self.subTest(answer=answer):
+                terminal._call = lambda args, seconds: answer
+                self.assertEqual((want, want), (terminal.type_text(binding, 'x', 5), terminal.press_enter(binding, 5)))
+        slow = supervisor.TmuxTerminal('%1', tmux=self.put('slow', '#!/bin/sh\nexec sleep 5\n', 0o700))
+        self.assertEqual('ambiguous', slow.type_text(binding, 'x', 0.2))
+        odd = supervisor.TmuxTerminal('%1', tmux=self.put('odd', '#!/bin/sh\nprintf "orchestra-typed\\377"\n', 0o700))
+        self.assertEqual('ambiguous', odd.type_text(binding, 'x', 5))
+
+    def test_one_observation(self):
+        self.start('c', 'sh', '-c', r"printf '\033[2mgrey\033[0m \342\235\257 %s' " + 'w' * 120 + '; exec cat')
+        terminal = self.terminal('=c:')
+        binding = self.bind(terminal)
+        with mock.patch.dict(os.environ, {'LC_ALL': 'C'}):
+            shot = self.shot(terminal, binding)
+        self.assertEqual((shot.before, ''), (shot.after, shot.clients))
+        self.assertIsNone(coordinators.judge_shot(shot, binding, time.time(), 64))
+        self.assertIn('\x1b[2mgrey', shot.styled)
+        self.assertEqual('grey \u276f ' + 'w' * 120, shot.plain.split('\n')[0].rstrip())
+        gone = terminal.observe(dict(binding, pane_id='%99'), 5)
+        self.assertIsNotNone(coordinators.judge_shot(gone, binding, 0, 64))
+        for command in (('copy-mode', '-t', '=c:'), ('select-pane', '-d', '-t', '=c:'),
+                        ('set-option', '-w', '-t', '=c:', 'synchronize-panes', 'on')):
+            self.tmux(*command)
+            self.assertEqual('blocked', coordinators.judge_shot(self.shot(terminal, binding), binding, time.time(), 64))
+            self.tmux('kill-session', '-t', '=c')
+            self.start('c', 'cat')
+            binding = self.bind(terminal)
+
+    def test_a_person_at_an_attached_client_is_seen(self):
+        import pty
+        master, slave = pty.openpty()
+        client = subprocess.Popen(['tmux', '-L', 'k747', 'attach', '-t', '=a'], stdin=slave, stdout=slave, stderr=slave,
+                                  env=dict(os.environ, TERM='xterm'), start_new_session=True)
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        terminal = self.terminal()
+        binding = self.bind(terminal)
+        self.wait(lambda: self.shot(terminal, binding).clients)
+        self.assertEqual('human-active', coordinators.judge_shot(self.shot(terminal, binding), binding, time.time(), 64))
+        self.assertIsNone(coordinators.judge_shot(self.shot(terminal, binding), binding, time.time() + 60, 64))
+
+    def test_a_whole_nudge_into_a_program_that_draws_the_box(self):
+        self.put('harness.py', HARNESS)
+        self.start('kitco', sys.executable, str(self.dir / 'harness.py'))
+        self.wait(lambda: '\u276f' in self.tmux('-u', 'capture-pane', '-p', '-t', '=kitco:'))
+        name = self.terminal('=kitco:').resolve().command
+        now = datetime.now(timezone.utc)
+        self.put('due', {'x': {'until': (now - timedelta(minutes=5)).isoformat()}})
+        self.put('log', (now - timedelta(hours=2)).isoformat() + ' INTAKE\n')
+        config = {'coordinator_files': {role: str(self.dir / role) for role in ('lock', 'state', 'status')},
+                  'coordinators': {'kitco': {'kind': 'tmux', 'target': '=kitco:', 'harness': name,
+                                             'due_file': str(self.dir / 'due'), 'intake_log': str(self.dir / 'log')}}}
+        path = self.put('nudge.json', config)
+        supervisor.load_config(path)
+        lines = []
+        watch = coordinators.Watch(config, path, {'kitco': self.terminal('=kitco:')}, time.time, log=lines.append)
+        watch.init_state()
+        for _ in range(3):
+            watch.tick()
+        self.assertEqual(['- kitco: enrolled', '- kitco: nudge submitted'], [assert_report_line(self, line) for line in lines])
+        self.assertEqual(1, self.tmux('-u', 'capture-pane', '-p', '-t', '=kitco:').count(TEXT))
+
+
 if __name__ == '__main__':
     unittest.main()
