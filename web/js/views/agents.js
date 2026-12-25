@@ -467,7 +467,8 @@ function dialogOpen() {
 }
 const INTERACTIVE = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'LABEL', 'SUMMARY']);
 function insideControl(target, row) {
-  for (let node = target; node && node !== row; node = node.parentNode) if (INTERACTIVE.has(node.tagName)) return true;
+  // The cell round the tick box counts as the box: a click just beside it is a missed tick, not a wish to open the row.
+  for (let node = target; node && node !== row; node = node.parentNode) if (INTERACTIVE.has(node.tagName) || node.className === 'col-select') return true;
   return false;
 }
 function textSelected() {
@@ -695,6 +696,11 @@ export async function list(ctx) {
   const selected = new Set();
   let sort = readAgentSort(ctx.query);
   let bulkReport = null;
+  // The "Extend" batch on its way: its progress line, which every redraw puts back, while both controls stay disabled.
+  // `extended` holds the ids of the keys it has extended: until a read begun after the batch arrives, the rows still
+  // say "expires soon", and none of these keys is sent a second time.
+  let extending = null;
+  const extended = new Set();
   const SORT_COLUMNS = [['name', 'Name'], ['owner', 'Owner'], ['projects', 'Projects / role'], ['machine', 'Machine'],
     ['seen', 'Last seen'], ['expires', 'Expires'], ['keys', 'Keys'], ['state', 'State']];
   const keysManaged = (a) => manages(ctx, a);
@@ -823,7 +829,7 @@ export async function list(ctx) {
     const name = a.display_name || a.name;
     const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id), { open: true }) : null;
     return h('aside', { class: 'agent-panel', id: 'agent-panel', role: 'region', 'aria-label': `Details of ${name}`, 'data-agent-panel': a.id,
-      onkeydown: (event) => { if (event.key === 'Escape') { if (typeof event.preventDefault === 'function') event.preventDefault(); closePanel(); } } },
+      onkeydown: (event) => { if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && !dialogOpen()) { if (typeof event.preventDefault === 'function') event.preventDefault(); closePanel(); } } },
       h('div', { class: 'agent-panel-head' }, h('h2', { class: 'small' }, name),
         panelClose = h('button', { type: 'button', class: 'ghost', 'data-action': 'close-panel', 'aria-label': `Close the details of ${name}`, onclick: () => closePanel() }, 'Close')),
       panelHidden = h('p', { class: 'small muted', role: 'status', 'data-hidden-by-filter': '', hidden: shownIds.has(a.id) }, 'Hidden by current filter'),
@@ -916,12 +922,13 @@ export async function list(ctx) {
   }
   function bulkBar(shown) {
     const chosen = shown.filter((a) => selected.has(a.id) && keysManaged(a));
-    const expiring = extendTargets(shown.filter(keysManaged), 'expiring');
+    const expiring = extendTargets(shown.filter(keysManaged), 'expiring').filter((t) => !extended.has(t.credential.id));
     const bar = h('div', { class: 'copy-row', 'data-bulk': '' },
-      h('button', { type: 'button', 'data-action': 'extend-selected', disabled: chosen.length ? null : true,
-        onclick: (event) => bulkExtend(extendTargets(chosen, 'selected'), event.currentTarget) }, `Extend selected (${chosen.length})`),
-      lastData && lastData.extendAllExpiring ? h('button', { type: 'button', 'data-action': 'extend-all-expiring', disabled: expiring.length ? null : true,
-        onclick: (event) => bulkExtend(expiring, event.currentTarget) }, `Extend all expiring (${expiring.length})`) : null);
+      h('button', { type: 'button', 'data-action': 'extend-selected', disabled: chosen.length && !extending ? null : true,
+        onclick: () => bulkExtend(extendTargets(chosen, 'selected').filter((t) => !extended.has(t.credential.id))) }, `Extend selected (${chosen.length})`),
+      lastData && lastData.extendAllExpiring ? h('button', { type: 'button', 'data-action': 'extend-all-expiring', disabled: expiring.length && !extending ? null : true,
+        onclick: () => bulkExtend(expiring) }, `Extend all expiring (${expiring.length})`) : null,
+      extending);
     return bar;
   }
   function reportPanel() {
@@ -950,20 +957,23 @@ export async function list(ctx) {
     for (const name of byId.values()) count.set(name, (count.get(name) || 0) + 1);
     return [...byId].map(([id, name]) => (count.get(name) > 1 && id ? `${name} (${id})` : name));
   };
-  async function bulkExtend(targets, button) {
-    if (!targets.length) return;
+  async function bulkExtend(targets) {
+    if (!targets.length || extending) return;
     const owners = ownersNamed(targets.map((t) => t.agent));
     const ok = await confirmDialog({ title: `Extend ${targets.length} ${targets.length === 1 ? 'key' : 'keys'}?`, confirmLabel: 'Extend',
       body: h('div', { class: 'stack' },
         ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owners: ${owners.join(', ')}`) : null,
         h('ul', { class: 'open-items' }, targets.map((t) => h('li', { 'data-confirm-key': t.credential.id },
           `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires ${t.credential.expires_at || 'unknown'}`)))) });
-    if (!ok) return;
-    if (button) button.disabled = true;
-    const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
-    if (button && button.parentNode) button.parentNode.append(progress);
-    const report = await runBatch(targets, (t) => ctx.api.extendAgentCredential(t.agent.id, t.credential.id), { kind: 'extend',
-      onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
+    if (!ok || extending) return;
+    const progress = extending = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
+    if (lastData) renderLoaded(lastData);
+    const report = await runBatch(targets, async (t) => {
+      const answer = await ctx.api.extendAgentCredential(t.agent.id, t.credential.id);
+      extended.add(t.credential.id);
+      return answer;
+    }, { kind: 'extend', onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
+    extending = null;
     bulkReport = { kind: 'extend', ...report };
     // codexrev S2: the history of every agent the batch touched has new events; read it again on the next open.
     for (const t of targets) historyCache.delete(t.agent.id);
@@ -1043,7 +1053,7 @@ export async function list(ctx) {
       ? h('p', { class: 'small banner', role: 'status', 'data-agents-incomplete': '' },
         'Some projects on this page were read the slower, full way this time, so the page took longer to load. What is shown is current.') : null;
     host.replaceChildren(...[incomplete, showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
-      accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length ? bulkBar(shown) : null,
+      accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length || extending ? bulkBar(shown) : null,
       shown.length ? tableWrap = h('div', { class: 'table-wrap agent-table-wrap' }, h('table', { class: 'agent-table' },
         h('thead', null, h('tr', null, h('th', { scope: 'col', class: 'col-select' }, h('span', { class: 'visually-hidden' }, 'Select')),
           ...SORT_COLUMNS.map(([c, label]) => sortHeader(c, label)))),
@@ -1075,11 +1085,15 @@ export async function list(ctx) {
       panelId = null;
       renderPanel();
       tableWrap = null;
+      // Nothing of the read before it stays: a search or a filter would draw those rows over the error.
+      lastData = null;
+      loaded.items = [];
       setPageKey(head, null); host.replaceChildren(errorState(error, load)); return;
     } finally { if (latest()) host.removeAttribute('aria-busy'); }
     if (!latest()) return;
     const items = data.items;
     lastData = data;
+    if (!extending) extended.clear();             // the batch's own read is the last one begun, so this one came after it
     loaded.items = items;
     // The response carries one decision for the caller's entire visible roster (.596).
     loaded.multipleOwners = typeof data.multipleOwners === 'boolean' ? data.multipleOwners : ownersOf(items).length > 1;
@@ -1808,10 +1822,29 @@ function readWizardStorage() {
   } catch { return null; }
 }
 
+// The open wizards: { dispose, holdsSecret }.
 const activeSetupWizards = new Set();
+// kittrial-5bb.597 r2: new secrets issued while another one is on screen, each { ctx, source, options, owner }. A
+// secret is shown once, so nothing but the person takes it away: the next one opens when they close the one shown.
+const waitingSecrets = [];
+
+// The page is left: a secret still waiting is never mounted over another page, and never dropped in silence.
+function leaveWaitingSecret({ ctx, source, options }) {
+  const agent = (source && source.agent) || {};
+  notifyLeftBeforeSecret(ctx, options.created ? 'create' : 'rotation', agent.display_name || agent.name);
+}
+function showWaitingSecret() {
+  const next = waitingSecrets.shift();
+  if (!next) return;
+  if (next.owner.isCurrent()) setupDialog(next.ctx, next.source, next.options);
+  else { leaveWaitingSecret(next); showWaitingSecret(); }
+}
 
 export function closeSetupWizard() {
-  for (const dispose of [...activeSetupWizards]) dispose();
+  const waiting = waitingSecrets.splice(0);
+  for (const wizard of [...activeSetupWizards]) wizard.dispose();
+  // Told once the wizards are gone: a toast is drawn inside the open dialog and would go with it.
+  waiting.forEach(leaveWaitingSecret);
   for (const notify of [...activeRouteLeaveCallbacks]) notify();
 }
 
@@ -1988,7 +2021,17 @@ function issueBlock(ctx, agent, payload, wizard) {
   return block;
 }
 
-function setupDialog(ctx, source, { secret = null, certificate = null, created = false, issued = null } = {}) {
+function setupDialog(ctx, source, options = {}) {
+  const { secret = null, certificate = null, created = false, issued = null } = options;
+  // A wizard with a secret in hand is never replaced. A toast is drawn inside the open dialog, so it is seen.
+  if ([...activeSetupWizards].some((wizard) => wizard.holdsSecret())) {
+    const name = (source && source.agent && (source.agent.display_name || source.agent.name)) || 'another agent';
+    if (secret) {
+      waitingSecrets.push({ ctx, source, options, owner: routeOwner(ctx) });
+      toast(`The new secret for ${name} is shown when you close this one.`, 'crit');
+    } else toast(`Save the secret shown here first. The set-up for ${name} was not opened: open it again after you close this one.`, 'crit');
+    return null;
+  }
   closeSetupWizard();
   let payload = setupText.secretlessPayload(source, location.origin);
   const hasCertificate = Boolean(certificate);
@@ -2482,13 +2525,14 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
 
   const owner = routeOwner(ctx);
   let disposed = false;
+  const entry = { dispose, holdsSecret: () => Boolean(state.secretValue) };
   const onHashChange = () => {
     if (!owner.isCurrent()) dispose();
   };
   function dispose() {
     if (disposed) return;
     disposed = true;
-    activeSetupWizards.delete(dispose);
+    activeSetupWizards.delete(entry);
     state.secretValue = null;
     stopPoll();
     stopKeepAlive();
@@ -2500,6 +2544,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
       try { dialog.close(); } catch { /* ignore */ }
     }
     dialog.remove();
+    showWaitingSecret();
   }
 
   function finish() {
@@ -2617,7 +2662,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     }
   }
 
-  activeSetupWizards.add(dispose);
+  activeSetupWizards.add(entry);
   dialog.addEventListener('close', () => { dispose(); });
   document.body.appendChild(dialog);
   dialog.showModal();

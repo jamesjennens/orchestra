@@ -494,6 +494,13 @@ pre.json { font-family: var(--mono); font-size: 12px; background: var(--surface-
   .agent-table .col-keys { display: none; }
   .agent-table th, .agent-table td { padding: 6px 4px; }
   .agent-table .col-name { overflow-wrap: anywhere; }
+  /* kittrial-5bb.597 r2: the four columns fit 375 px. The sort arrow goes under its label, a chip has no dot, Expires
+     and State take no more than they need, and a name breaks between its words in the rest. */
+  .agent-table th button.link { flex-wrap: wrap; }
+  .agent-table .chip::before { display: none; }
+  .agent-table .col-expires, .agent-table .col-state { width: 1%; overflow-wrap: normal; }
+  .agent-table .col-name { min-width: 60px; }
+  .agent-table .col-name > button { white-space: normal; text-align: left; justify-content: flex-start; }
   .agent-panel { width: 100vw; border-left: 0; }
 }
 .agent-head h3 { font-size: var(--t-md); }
