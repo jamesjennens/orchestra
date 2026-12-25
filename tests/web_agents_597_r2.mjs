@@ -301,6 +301,128 @@ await section('padding', async () => {
   out.padding = { padding, owner: panels(page) };
 });
 
+// -- Round 4 (RULING-k597s1-r4.md), D1: with three or more new secrets, each one is shown in its turn ----------------
+// The answer to "issue a new secret" is held until the scenario lets it go, so the order is the same on a slow host.
+async function openHeld(items) {
+  const opened = await open(items);
+  const gates = new Map();
+  const gate = (id) => { if (!gates.has(id)) { const g = {}; g.wait = new Promise((resolve) => { g.open = resolve; }); gates.set(id, g); } return gates.get(id); };
+  opened.ctx.api = createApi(async (method, path, headers, sent) => {
+    const answer = await transport(method, path, headers, sent);
+    if (method === 'POST' && /\/credentials$/.test(path)) await gate(path.split('/')[3]).wait;
+    return answer;
+  });
+  await listed(opened.page);
+  return { ...opened, release: (id) => gate(id).open() };
+}
+const TREES = [['agt_ash', 'Ash'], ['agt_birch', 'Birch'], ['agt_cedar', 'Cedar'], ['agt_dogwood', 'Dogwood']];
+const trees = (n) => TREES.slice(0, n).map(([id, name]) => mine(id, name, { projects: ['alpha'] }));
+const wizardNow = () => by(document.body, 'data-setup-wizard')[0] || null;
+// What the person sees: the secrets in the document, and the agents the open wizard names. Its secret screen names an
+// agent by id (in its head and in the file name); the made-up secrets hold an id too, so they and the toasts are left out.
+const onScreen = () => {
+  const wizard = wizardNow();
+  const said = wizard ? [...wizard.childNodes].filter((n) => !classes(n).includes('toasts')).map((n) => n.textContent).join(' ').replace(/not-a-real-secret-of-\w+/g, '') : '';
+  return { wizards: wizards(), secrets: TREES.filter(([id]) => secretShown(id)).map(([, name]) => name),
+    named: TREES.filter(([id]) => said.includes(id)).map(([, name]) => name) };
+};
+const leftToasts = () => critToasts().filter((t) => /but you left/.test(t));
+const waits = (name) => until('the word that ' + name + ' waits', () => body().includes(`The new secret for ${name} is shown when you close this one.`));
+// Escape as a browser does it: a cancel event the page may refuse, then the dialog closes.
+const escapeWizard = async () => { const d = wizardNow(); if (!d) return; if (!fire(d, 'cancel').defaultPrevented) d.close(); await settle(); };
+const closeWizard = async () => { const d = wizardNow(); if (d) d.close(); await settle(); };
+
+for (const [name, close] of [['threeDone', dismiss], ['threeEscape', escapeWizard], ['threeClosed', closeWizard]]) {
+  await section(name, async () => {
+    const { page, release } = await openHeld(trees(3));
+    for (const [id] of TREES.slice(0, 3)) await issue(page, id);
+    release('agt_ash'); await until('the first secret', () => secretShown('agt_ash'));
+    release('agt_birch'); await waits('Birch');
+    release('agt_cedar'); await waits('Cedar');
+    const o = out[name] = { posted: TREES.slice(0, 3).map(([id]) => posted(id)), steps: [onScreen()], left: leftToasts() };
+    for (let i = 0; i < 3; i += 1) { await close(); o.steps.push(onScreen()); o.left.push(...leftToasts()); }
+  });
+}
+
+await section('bursts', async () => {
+  // Two secrets; the first is dismissed; two more arrive while the second is on screen.
+  const { page, release } = await openHeld(trees(4));
+  await issue(page, 'agt_ash'); await issue(page, 'agt_birch');
+  release('agt_ash'); await until('the first secret', () => secretShown('agt_ash'));
+  release('agt_birch'); await waits('Birch');
+  const o = out.bursts = { steps: [onScreen()], left: leftToasts() };
+  const next = async () => { await dismiss(); o.steps.push(onScreen()); o.left.push(...leftToasts()); };
+  await next();
+  await issue(page, 'agt_cedar'); await issue(page, 'agt_dogwood');
+  release('agt_cedar'); await waits('Cedar');
+  release('agt_dogwood'); await waits('Dogwood');
+  o.arrived = onScreen();
+  await next(); await next(); await next();
+  o.posted = TREES.map(([id]) => posted(id));
+});
+
+// -- Round 4, D3: one scenario for each mutant that survived the outside review -----------------------------------------
+await section('hashLeft', async () => {
+  // M1: the page's hash changes and nobody calls closeSetupWizard(): the open wizard hears it by itself.
+  const heard = new Set();
+  const { addEventListener, removeEventListener } = window;
+  window.addEventListener = (kind, fn) => { if (kind === 'hashchange') heard.add(fn); };
+  window.removeEventListener = (kind, fn) => { if (kind === 'hashchange') heard.delete(fn); };
+  try {
+    const { page, release } = await openHeld(trees(2));
+    await issue(page, 'agt_ash'); await issue(page, 'agt_birch');
+    release('agt_ash'); await until('the first secret', () => secretShown('agt_ash'));
+    release('agt_birch'); await waits('Birch');
+    const o = out.hashLeft = { before: onScreen(), listening: heard.size };
+    location.hash = '#/inbox';
+    for (const fn of [...heard]) fn({ type: 'hashchange' });
+    await settle();
+    Object.assign(o, { after: onScreen(), left: leftToasts() });
+  } finally { Object.assign(window, { addEventListener, removeEventListener }); }
+});
+
+await section('closedHere', async () => {
+  // M2: closeSetupWizard() while the page is still /agents, as when the session ends there.
+  const { page, release } = await openHeld(trees(2));
+  await issue(page, 'agt_ash'); await issue(page, 'agt_birch');
+  release('agt_ash'); await until('the first secret', () => secretShown('agt_ash'));
+  release('agt_birch'); await waits('Birch');
+  const o = out.closedHere = { before: onScreen() };
+  view.closeSetupWizard(); await settle();
+  Object.assign(o, { hash: location.hash, after: onScreen() });
+});
+
+await section('secretless', async () => {
+  // M3: a wizard without a secret gives way, to another set-up and to a new secret.
+  const { page, release } = await openHeld(trees(3));
+  const setUp = async (name) => { await fire(page.all((e) => e.tagName === 'BUTTON' && e.attributes['aria-label'] === 'Set up the folder for ' + name)[0], 'click').done; await settle(); };
+  const holds = () => { const w = wizardNow(); return { wizards: wizards(), agents: w ? TREES.filter(([id]) => w.textContent.includes(id)).map(([, name]) => name) : [] }; };
+  await openRow(page, 'agt_ash'); await setUp('Ash');
+  const o = out.secretless = { first: holds() };
+  await openRow(page, 'agt_birch'); await setUp('Birch');
+  o.second = holds();
+  await issue(page, 'agt_cedar');
+  release('agt_cedar'); await pause(200); await settle();
+  Object.assign(o, { secret: onScreen(), refused: critToasts() });
+});
+
+// M6: both extend buttons are pressed and both questions stand open; then both are confirmed, in either order.
+for (const [name, upper] of [['bothUpperFirst', true], ['bothLowerFirst', false]]) {
+  await section(name, async () => {
+    const { page } = await open(trio(), { delay: (method, p) => (/\/extend$/.test(p) ? 150 : 0) });
+    await listed(page);
+    for (const id of ['agt_a', 'agt_b', 'agt_c']) await tick(page, id);
+    fire(one(page, 'data-action', 'extend-selected'), 'click'); await settle();
+    fire(one(page, 'data-action', 'extend-all-expiring'), 'click'); await settle();
+    const asked = dialogs().filter(isOpen);
+    const o = out[name] = { asked: asked.length, keys: asked.map((d) => by(d, 'data-confirm-key').length) };
+    for (const d of upper ? [...asked].reverse() : asked) fire(button(d, 'Extend'), 'click');
+    await until('the report', () => by(page, 'data-bulk-result').length && !by(page, 'data-bulk-progress').length);
+    await pause(600);
+    Object.assign(o, { open: dialogs().filter(isOpen).length, posts: extendsOf() });
+  });
+}
+
 view.closeSetupWizard();
 console.log(JSON.stringify(out));
 process.exit(0);

@@ -7,6 +7,8 @@ F3  a redraw while "Extend selected" runs keeps the progress and the controls di
 F4  Escape inside the panel is left alone while text is being composed, once handled, and under a dialog;
 F5  a search written before the URL's agent could open keeps that agent in the URL (the reviewer's mutant M8);
 F6  a click beside a row's tick box is not a click on the row.
+Round 4 (RULING-k597s1-r4.md) adds D1, three or more new secrets are each shown in turn, and D3, one test for each mutant
+that survived the outside review. Its D1 tests fail at a3293c50; its Characterisation tests pass there.
 The classes named Characterisation pass at 8b7f9047 too; every other test fails there by assertion.
 KITTRIAL_597_WEB, when set, names another tree's web/js (failing first, mutants).
 """
@@ -111,6 +113,71 @@ class CharacterisationOfRoundOne(unittest.TestCase):
 
     def test_a_refused_key_may_be_sent_again(self):
         self.assertEqual({'posts': {'agt_a-k': 2}, 'expiring': False}, seen(self, 'refusedKey'))
+
+
+def step(*names):
+    """One wizard with one secret, naming its own agent and no other; nothing at all when no name is given."""
+    return {'wizards': len(names), 'secrets': list(names), 'named': list(names)}
+
+
+class EverySecretInItsTurn(unittest.TestCase):
+    """Round 4, D1: opening one waiting secret threw away those behind it, with a false "you left Agents"."""
+    maxDiff = None
+
+    def three(self, name):
+        got = seen(self, name)
+        self.assertEqual([1, 1, 1], got['posted'])
+        self.assertEqual([step('Ash'), step('Birch'), step('Cedar'), step()], got['steps'])
+        self.assertEqual([], got['left'])
+
+    def test_three_secrets_dismissed_with_done_are_each_shown_once(self):
+        self.three('threeDone')
+
+    def test_three_secrets_dismissed_with_escape_are_each_shown_once(self):
+        self.three('threeEscape')
+
+    def test_three_secrets_whose_dialog_closes_itself_are_each_shown_once(self):
+        self.three('threeClosed')
+
+    def test_two_more_secrets_that_arrive_during_the_second_are_shown_too(self):
+        got = seen(self, 'bursts')
+        self.assertEqual([1, 1, 1, 1], got['posted'])
+        self.assertEqual(step('Birch'), got['arrived'])
+        self.assertEqual([step('Ash'), step('Birch'), step('Cedar'), step('Dogwood'), step()], got['steps'])
+        self.assertEqual([], got['left'])
+
+
+class CharacterisationOfRoundTwo(unittest.TestCase):
+    """Round 4, D3: these pass at a3293c50 too. Each kills one mutant that survived the outside review."""
+    maxDiff = None
+
+    def test_a_changed_hash_alone_mounts_no_waiting_secret_and_tells_the_person(self):
+        # M1: showWaitingSecret() without its isCurrent().
+        got = seen(self, 'hashLeft')
+        self.assertEqual((step('Ash'), 1), (got['before'], got['listening']))
+        self.assertEqual(step(), got['after'])
+        self.assertEqual(1, len(got['left']), got['left'])
+        self.assertIn('New secret issued for Birch, but you left Agents', got['left'][0])
+
+    def test_closing_the_wizards_on_the_agents_page_mounts_nothing(self):
+        # M2: closeSetupWizard() disposes of the wizards before it empties the queue.
+        got = seen(self, 'closedHere')
+        self.assertEqual((step('Ash'), '#/agents'), (got['before'], got['hash']))
+        self.assertEqual(step(), got['after'])
+
+    def test_a_wizard_without_a_secret_can_be_replaced(self):
+        # M3: shownSecretStays() asks whether a wizard is open, not whether it holds a secret.
+        got = seen(self, 'secretless')
+        self.assertEqual({'wizards': 1, 'agents': ['Ash']}, got['first'])
+        self.assertEqual({'wizards': 1, 'agents': ['Birch']}, got['second'])
+        self.assertEqual(step('Cedar'), got['secret'])
+        self.assertEqual([], got['refused'])
+
+    def test_two_batches_confirmed_while_both_ask_send_each_key_once(self):
+        # M6: bulkExtend() without its second look at `extending`.
+        for name in ('bothUpperFirst', 'bothLowerFirst'):
+            with self.subTest(order=name):
+                self.assertEqual({'asked': 2, 'keys': [3, 3], 'open': 0, 'posts': {'agt_a-k': 1, 'agt_b-k': 1, 'agt_c-k': 1}}, seen(self, name))
 
 
 if __name__ == '__main__':
