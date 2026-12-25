@@ -345,7 +345,21 @@ class TheFilteredPage(Case):
         """[guard] C3: My work, filtered or not, leaves the remembered project alone."""
         self.assertEqual([], self.seen('walk')['stored'])
         self.assertEqual([], self.seen('urlWins')['stored'])
+        self.assertEqual([], self.seen('walk')['removed'])
+        self.assertEqual([], self.seen('urlWins')['removed'])
         self.assertEqual('alpha', self.seen('urlWins')['remembered'])
+
+    def test_redraw_leaves_the_other_tabs_project(self):
+        """F3: another tab remembered a project since: toggles and redraws neither forget it nor rename the chip."""
+        seen = self.seen('twoTabs')
+        idle = ['Only Alpha', 'Other project…']
+        for other in ('newly', 'beta'):
+            got = seen.get(other) or {}
+            self.assertEqual([True] * 5, [step['did'] for step in got['steps']], other)
+            self.assertEqual([other] * 5, [step['stored'] for step in got['steps']], other)
+            self.assertEqual(([], []), (got['sets'], got['removes']), other)
+            self.assertEqual([idle, idle, ['Only Alpha', 'change', 'show all projects'],
+                              ['Only Beta', 'change', 'show all projects'], idle], [step['labels'] for step in got['steps']], other)
 
     def test_switch_from_my_work_drops_filter(self):
         """[guard] The rail's switcher opens the project, with none of My work's query."""

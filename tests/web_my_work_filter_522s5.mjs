@@ -93,10 +93,10 @@ const INCOMPLETE = { unavailable: [{ project: 'gamma', reason: 'busy' }] };
 
 // ---- booting a page ------------------------------------------------------------------------------------------
 class Store {
-  constructor() { this.map = new Map(); this.sets = []; }
+  constructor() { this.map = new Map(); this.sets = []; this.removes = []; }
   getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
   setItem(k, v) { this.sets.push([k, String(v)]); this.map.set(k, String(v)); }
-  removeItem(k) { this.map.delete(k); }
+  removeItem(k) { this.removes.push(k); this.map.delete(k); }
 }
 async function boot(hash, { role = 'owner', remembered = null, projects = null, work = {} } = {}) {
   listeners = {};
@@ -245,7 +245,7 @@ if (mode === 'all') {
     seen.pressedShowAll = await press(page, 'show all projects'); seen.all = look(page); seen.allWhole = whole(page);
     seen.pressedAgain = await press(page, 'Only Alpha'); await press(page, 'Only Alpha'); seen.unpressed = look(page); seen.unpressedWhole = whole(page);
     await press(page, 'Only Alpha'); seen.choseAll = await choose(page, 'all'); seen.selectAll = look(page); seen.selectAllWhole = whole(page);
-    seen.log = page.log.slice(); seen.stored = page.store.sets.slice();
+    seen.log = page.log.slice(); seen.stored = page.store.sets.slice(); seen.removed = page.store.removes.slice();
     return seen;
   });
 
@@ -273,7 +273,22 @@ if (mode === 'all') {
 
   await section('urlWins', async () => {
     const page = await boot('#/?project=beta', { remembered: 'alpha' });
-    return { look: look(page), stored: page.store.sets.slice(), remembered: page.store.getItem('orchestra.lastProject.' + ME) };
+    return { look: look(page), stored: page.store.sets.slice(), removed: page.store.removes.slice(), remembered: page.store.getItem('orchestra.lastProject.' + ME) };
+  });
+
+  // Another tab opened a project while this page stayed: one this page's list lacks (joined since), or one it holds.
+  await section('twoTabs', async () => {
+    const seen = {};
+    for (const other of ['newly', 'beta']) {
+      const page = await boot('#/', { remembered: 'alpha' });
+      page.store.map.set('orchestra.lastProject.' + ME, other);
+      const steps = [];
+      const note = (did) => steps.push({ did, labels: look(page).buttons.map((b) => b.text), stored: page.store.getItem('orchestra.lastProject.' + ME) });
+      note(await press(page, 'Other project…')); note(await press(page, 'Other project…'));
+      note(await press(page, 'Only Alpha')); note(await choose(page, 'beta')); note(await press(page, 'show all projects'));
+      seen[other] = { steps, sets: page.store.sets.slice(), removes: page.store.removes.slice() };
+    }
+    return seen;
   });
 
   // Refresh under a filter reads the page again and keeps the filter.

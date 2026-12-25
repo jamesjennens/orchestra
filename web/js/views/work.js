@@ -120,9 +120,9 @@ function unreadReason(ctx, pid) {
 
 const WORK_FILTER_ID = 'work-project-filter';
 // The control under the page head. `filter` is null or { pid, name, read }; `open` shows the select with no filter
-// set; `set(pid, used)` filters (null: all projects), `toggle()` opens or shuts the select.
-function filterControl(ctx, { filter, readable, open, set, toggle }) {
-  const last = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;
+// set; `last` is the remembered project; `set(pid, used)` filters (null: all projects), `toggle()` opens or shuts
+// the select.
+function filterControl({ filter, readable, open, last, set, toggle }) {
   const offered = filter ? (filter.read ? filter : null) : readable.find((p) => p.id === last);
   const pid = filter && filter.pid;
   const select = h('select', { id: WORK_FILTER_ID, 'aria-label': 'Filter by project', 'data-work-filter': 'project', hidden: !filter && !open,
@@ -147,6 +147,9 @@ export async function home(ctx) {
   // Taken before the reads: the filter in the address, and this render, so a late click writes on no later page.
   const view = typeof ctx.currentView === 'function' ? ctx.currentView() : undefined;
   const asked = decodeProjectFilter(ctx.query ? ctx.query.get('project') : null);
+  // Read once: ctx.rememberedProject() forgets a project this page's list lacks, and another tab may have joined and
+  // remembered one since, so a redraw must not ask again.
+  const last = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;
   const [data, contributions] = await Promise.all([ctx.api.myWork(), myContributionsPanel(ctx)]);
   const woy = data.waiting_on_you;
   const waitingIncomplete = Boolean(
@@ -223,7 +226,7 @@ export async function home(ctx) {
       reviewNote,
       slot(data.to_review, 'Waiting for your review', 'Nothing to review', { emptyTitle: 'Nothing to review', emptyBody: 'Contributions to projects you own appear here until you approve them or request changes.' }, 'Stays here until you act — no reminder needed'),
       slot(assigned, 'Assigned to you', 'Nothing assigned', { emptyTitle: 'Nothing assigned', emptyBody: 'Claim a task from a project to start work on it.' })]).filter(Boolean);
-  const control = () => filterControl(ctx, { filter, readable, open, set, toggle });
+  const control = () => filterControl({ filter, readable, open, last, set, toggle });
 
   let nextNode = next();
   let controlNode = control();
