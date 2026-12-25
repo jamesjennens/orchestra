@@ -16,14 +16,22 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULE = 'tests.test_wake_followups'
 # name, file, exact text, replacement
 MUTANTS = (
-    ('R665-60-bindings-trust-the-block', 'http_service.py',
-     "(block.values() if isinstance(block, dict) else ())", '(block or {}).values()'),
+    ('R665-60-bindings-trust-the-block', 'wake_delivery.py',
+     "(block.items() if isinstance(block, dict) else ())", '(block or {}).items()'),
     ('R665-60-bindings-trust-the-entry', 'http_service.py',
-     "if wake_delivery.sound_enrollment(entry)\n", 'if isinstance(entry, dict)\n'),
+     "        sound = wake_delivery.sound_enrollments(self.service.state.get('wake_enrollments'))\n"
+     "        return {entry['recipient']: entry for entry in sound.values()\n"
+     "                if entry['project'] == project and entry['owner']",
+     "        block = self.service.state.get('wake_enrollments')\n"
+     "        sound = {key: entry for key, entry in (block.items() if isinstance(block, dict) else ())\n"
+     "                 if isinstance(entry, dict)}\n"
+     "        return {entry['recipient']: entry for entry in sound.values()\n"
+     "                if entry['project'] == project and entry['owner']"),
     ('R665-60-reads-complete', 'http_service.py',
      "body.update(complete=False, wake_error=", 'body.update(wake_error='),
     ('R665-60-looks-only-before-the-read', 'http_service.py',
-     "                wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()\n", ''),
+     "        with self.service.store.lock:\n"
+     "            wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()\n", ''),
     ('R665-60-an-empty-damaged-block-is-no-wakes', 'http_service.py',
      "block = self.service.state.get('wake_enrollments', {})\n",
      "block = self.service.state.get('wake_enrollments') or {}\n"),
@@ -54,8 +62,11 @@ MUTANTS = (
     ('bhyw-2-in-flight-outcome-judged-as-inbox', 'http_service.py',
      "kind = None if begun_before else bindings[row['recipient']]['kind']\n",
      "kind = bindings[row['recipient']]['kind']\n"),
+    # The key as well: the damaged entries of test_wake_followups stand under a key that alone makes them damaged.
     ('R665-60-an-inbox-entry-without-its-user-is-sound', 'wake_delivery.py',
-     " and (entry['kind'] != 'inbox' or type(entry.get('unix_uid')) is int)\n", '\n'),
+     "\n            and (entry['kind'] != 'inbox' or inbox_uid(entry.get('unix_uid')))"
+     "\n            and key == identity(entry['project'], entry['recipient'], 'enrollment', None, 'recipient'))\n",
+     ')\n'),
     ('A-P1OO-01-attempted-rows-deleted', 'wake_delivery.py',
      "and row['state'] in ('pending', 'claimed') and row['attempts'] == 0):\n                del",
      "and row['state'] in ('pending', 'claimed')):\n                del"),
