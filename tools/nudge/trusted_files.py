@@ -168,6 +168,8 @@ def write_atomic(path, data, forbidden=(), allowed=lambda: True):
             os.close(fd)
         if not allowed():
             raise WriteFailed('lease-lost')
+        # Microseconds remain between that answer and this rename, in which the lock can still be lost. No rename can
+        # close that gap; it is known and accepted (kittrial-5bb.747, round 5).
         os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
         temp, renamed = None, True
         fsync_directory(parent)

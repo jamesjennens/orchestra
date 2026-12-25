@@ -92,12 +92,25 @@ the pane is looked at again after that write. It never presses Enter twice and n
 
 A nudge that nothing lets through is not silent either: when every attempt for a due item has been held for an hour, counted
 from the first hold, because the pane is busy, blocked (copy mode, input off), too narrow, or in use by a person, or
-changed between two looks, it says `nudge-held <busy|blocked|narrow-pane|human-active|guard|box-changed>`, once and then every six hours, until a nudge is submitted or the
+changed between two looks, or was not the bound one at a look before the text, it says
+`nudge-held <busy|blocked|narrow-pane|human-active|guard|box-changed|identity-changed>`, once and then every six hours, until a nudge is submitted or the
 item is no longer due. An attempt that ends in any other way starts that hour again.
 
 What the pane shows is judged by `tools/nudge/pane_classifier.py`, pinned to captures of Claude Code 2.1.357. Any
 screen it does not know is `unknown`, and nothing is typed there. A box is empty only when it is whole: two equal rules as
 wide as any on the screen, with all corners and sides or none, and nothing near it that looks like a running turn.
+
+### Two ordinary screens that are not nudged
+
+This is by design: the watch cannot tell these two screens from ones it must not type into, so it types nothing until
+the screen changes:
+
+- One of the last three filled rows above the box looks like a spinner, and no line of a finished turn
+  (`✻ ... for Ns · done`) is below it. A reply that ends in `● Reading 1 file…`, `* item` or `· note` does that.
+- The pane still shows an older rule with a prompt right under it, for example the box of an earlier session.
+
+The report says `classifier-unknown`, at once and then every six hours while it lasts, and `last_outcome` in the status
+file is `unknown`. It is not a `nudge-held`. To end it, change what the pane shows, or run the intake yourself.
 
 **What is left:**
 

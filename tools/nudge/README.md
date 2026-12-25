@@ -128,7 +128,8 @@ typing (lanes included) and is never reset for you.
 
 Each report is one line of JSON on stdout; `! ` begins an alert, `- ` a notice. When nothing can be typed for
 now, `last_outcome` in the status file says why: `busy`, `blocked` (scrolled, or its input is off), `narrow-pane`,
-`human-active`, `guard` (tmux refused at the last moment) or `box-changed` (two looks did not agree). Once every attempt for a due item has been held like that for an hour, `nudge-held <code>` is said, and
+`human-active`, `guard` (tmux refused at the last moment), `box-changed` (two looks did not agree) or `identity-changed` (the look before
+the text did not show the bound pane). Once every attempt for a due item has been held like that for an hour, `nudge-held <code>` is said, and
 again every six hours; leave copy mode, widen the pane, or run the intake yourself. `state-write-failed`
 is also said when only the status file could not be written. `pane-unreadable` with no nudge due means that tmux has not
 answered for that pane twice in a row: nothing is known about it.

@@ -70,7 +70,7 @@ MESSAGES = {
     '!': r'down \((no-pane|identity-changed|no-process)\) since \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z'
          r'|NOT-SUBMITTED ' + WHY + '|possible-send|submit-unknown|submit-unconfirmed ' + WHY +
          r'|BLOCKED-ON-DIALOG|INPUT-HELD|duplicate-pane|pane-unreadable|classifier-unknown|human-unknown'
-         r'|nudge-held (busy|blocked|narrow-pane|human-active|guard|box-changed)'
+         r'|nudge-held (busy|blocked|narrow-pane|human-active|guard|box-changed|identity-changed)'
          r'|snooze-file-unreadable|due-file-unreadable|items-unreadable n=\d+|intake-unchecked missing'
          r'|intake-unchecked unreadable:' + WHY + r'|intake-bad n=\d+|intake-unterminated|intake-future n=\d+'
          r'|state-unreadable|state-write-failed|clock-stepped|cooldown-recovered|lock-busy holder=[A-Za-z0-9_.:-]+'}
@@ -1583,7 +1583,7 @@ class HeldTests(Rig):
     """K7: a nudge that nothing lets through is said, once an item has been held for an hour without a break."""
     HOLDS = (('busy', 'busy', True), ('blocked', 'blocked', '1'), ('narrow-pane', 'width', 63),
              ('human-active', 'clients', 'now'), ('guard', 'answers', {'type': 'refused', 'enter': 'typed'}),
-             ('box-changed', 'plain', 'not the same screen'))
+             ('box-changed', 'plain', 'not the same screen'), ('identity-changed', 'fields_after', 'another pane'))
     SAID = ['! kitco: nudge-held blocked']
 
     def setUp(self):
@@ -1596,7 +1596,7 @@ class HeldTests(Rig):
 
     def free(self):
         self.pane.busy, self.pane.blocked, self.pane.width, self.pane.clients, self.pane.box = False, '0', 120, [], ''
-        self.pane.answers, self.pane.plain = {'type': 'typed', 'enter': 'typed'}, None
+        self.pane.answers, self.pane.plain, self.pane.fields_after = {'type': 'typed', 'enter': 'typed'}, None, None
 
     def since(self, **ages):
         """The items that are due, by how long ago."""

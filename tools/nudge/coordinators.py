@@ -553,7 +553,8 @@ PANE_REPORTS = {'dialog': 'BLOCKED-ON-DIALOG', 'input-typed': 'INPUT-HELD', 'unk
                 'human-unknown': 'human-unknown', 'pane-unreadable': 'pane-unreadable'}
 #: Nothing may be typed now, and no other report says so (K7). ``guard``: tmux itself refused the text, because the pane
 #: was not the bound one, or not ready, at that moment. ``box-changed``: two looks at the box did not agree.
-HOLDS = ('busy', 'blocked', 'narrow-pane', 'human-active', 'guard', 'box-changed')
+#: ``identity-changed``: a look right before the text did not show the bound pane, though this tick had found it up.
+HOLDS = ('busy', 'blocked', 'narrow-pane', 'human-active', 'guard', 'box-changed', 'identity-changed')
 #: Holds are timed for this many items of one coordinator, the oldest ones, so that the state stays small.
 HELD_ITEMS = 20
 #: One look at the pane during a nudge: ``reason`` (it proves nothing), or the state, the box rows, the count of the
