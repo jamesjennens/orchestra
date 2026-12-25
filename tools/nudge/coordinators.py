@@ -9,6 +9,7 @@ twice and never clears a box. Its reports hold labels, closed codes, times and c
 The terminal is an adapter's (``supervisor.TmuxTerminal``); clocks, log and boot id are passed in, so tests fake them.
 """
 import copy
+import hashlib
 import json
 import os
 import re
@@ -291,8 +292,9 @@ def pending_events(sources, covered, intake, wall):
     return found
 
 
-def due_an_hour(events, now):
-    return any(now.wall - event.instant.timestamp() >= HOUR for event in events)
+def item_key(event):
+    """A short name of one item at one time, for the marks in the state."""
+    return '%s:%s' % (event.source, hashlib.sha256(json.dumps([event.task, event.until]).encode()).hexdigest()[:16])
 
 
 def decide(binding_state, sources, intake, cooldown, hold, now):
@@ -551,6 +553,8 @@ PANE_REPORTS = {'dialog': 'BLOCKED-ON-DIALOG', 'input-typed': 'INPUT-HELD', 'unk
                 'human-unknown': 'human-unknown', 'pane-unreadable': 'pane-unreadable'}
 #: Nothing is wrong with the pane, but nothing may be typed now (K7).
 HOLDS = ('busy', 'blocked', 'narrow-pane', 'human-active')
+#: Holds are timed for this many items of one coordinator, the oldest ones, so that the state stays small.
+HELD_ITEMS = 20
 #: One look at the pane during a nudge: ``reason`` (it proves nothing), or the state, the box rows, the count of the
 #: line in the transcript, and the separator after the prompt glyph.
 Seen = namedtuple('Seen', 'reason state rows count separator')
@@ -938,8 +942,7 @@ class Watch:
             self.counts[label] = len(decision.pending), bad
             if not decision.pending:
                 self._judged(label, 'pane')  # nothing is held up any more: the next time is a new episode
-            if all(source.readable for source in sources.values()) and not due_an_hour(decision.pending, now):
-                entry['report_marks'].pop('held:nudge-held', None)
+            self._forget_held(entry['report_marks'], sources, {item_key(event) for event in decision.pending})
             found.append((label, decision))
         return found
 
@@ -1005,21 +1008,36 @@ class Watch:
             self._standing(label, 'pane', PANE_REPORTS[reason])
         self._judged(label, 'pane')
 
+    def _forget_held(self, marks, sources, pending):
+        """Drop the marks of the items that are no longer due. Only a clean read shows that one is gone. When none is
+        left of those the message was about, the next stall is a new one."""
+        for key in [key for key in marks if key.startswith(('run:', 'told:'))]:
+            source = sources.get(key.split(':')[1])
+            if key.split(':', 1)[1] not in pending and (source is None or source.readable):
+                del marks[key]
+        if not any(key.startswith('told:') for key in marks):
+            marks.pop('held:nudge-held', None)
+
     def _report_held(self, label, events):
-        """After each attempt (K7): an item has been due for an hour and all that time every attempt was held. An
-        attempt that ended in any other way has its own report, and the hour of holds begins again after it."""
+        """After each attempt (K7). An item's run of holds begins at its first held attempt after the last one that ended
+        in any other way (``run:``). Once a run has lasted an hour it is said, and the item is marked ``told:``."""
         marks, now, outcome = self._of(label)['report_marks'], self.now(), self.last[label]
         if outcome not in HOLDS:
-            if outcome == 'nudge submitted':
-                marks.pop('held:nudge-held', None)
-            marks['held:other'] = anchor(now)
+            over = ('run:', 'told:', 'held:') if outcome == 'nudge submitted' else ('run:',)
+            for key in [key for key in marks if key.startswith(over)]:
+                del marks[key]
             return
-        other = marks.get('held:other')
-        if other is not None and cooldown_state(other, now) == 'recover':
-            other = marks['held:other'] = anchor(now)
-        if due_an_hour(events, now) and cooldown_state(other, now) in ('none', 'over') \
-                and self._due(marks, 'held:nudge-held'):
+        told = []
+        for event in sorted(events, key=lambda event: (event.instant, event.task))[:HELD_ITEMS]:
+            key = item_key(event)
+            lasted = cooldown_state(marks.get('run:' + key), now)
+            if lasted in ('none', 'recover'):
+                marks['run:' + key] = anchor(now)
+            elif lasted == 'over':
+                told.append(key)
+        if told and self._due(marks, 'held:nudge-held'):
             self.say('!', label, 'nudge-held ' + outcome)
+        marks.update({'told:' + key: anchor(now) for key in told})
 
     def _nudge(self, label, events):
         """Type the fixed line and press Enter once. True when an attempt was begun, whatever became of it."""
