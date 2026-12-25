@@ -1842,6 +1842,17 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     return result,''.join(run_warnings)
 
 
+def _raised_within(error, function):
+    """Whether ``error`` was raised while ``function`` (or anything it called) was running."""
+    code = getattr(function, '__code__', None)
+    frame = error.__traceback__
+    while frame is not None:
+        if frame.tb_frame.f_code is code:
+            return True
+        frame = frame.tb_next
+    return False
+
+
 def find_read(root, path, name, request, key_projects=None, key_principal=None):
     """Host/contributor search; no HTTP descriptor or caller-provided corpus."""
     import context_find
@@ -1927,9 +1938,14 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
             try:
                 return decision_attest.read_answer(row, name, state, operators, path,
                                                    web_authority_unknown=state is None)
-            except (AttributeError, TypeError):
+            except (AttributeError, TypeError) as error:
                 # A damaged member field can make a web authority check
                 # unreadable even when the outer maps have the expected shape.
+                # Only that is read again with no state: a fault raised outside
+                # decision_attest.authority (the row, its comments, the journal)
+                # is not an authority fault and must not read as 'unknown'.
+                if state is None or not _raised_within(error, decision_attest.authority):
+                    raise
                 return decision_attest.read_answer(row, name, None, operators, path,
                                                    web_authority_unknown=True)
 
