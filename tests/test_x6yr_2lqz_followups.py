@@ -155,7 +155,8 @@ class Readers(Both):
                    mock.patch.object(lifecycle, 'apply_native', writer(lifecycle.apply_native))]
         if program == self.real:
             patches.append(mock.patch.object(real_endpoint(), 'apply_native', writer(lifecycle.apply_native)))
-        payload, actor = (s4.fact(), WORKER) if action == 'lifecycle' else (approve(), REVIEWER)
+        payload, actor = {'lifecycle': (s4.fact(), WORKER), 'review': (approve(), REVIEWER),
+                          'work': (['all'], REVIEWER)}[action]
         with contextlib.ExitStack() as stack:
             for each in patches:
                 stack.enter_context(each)
@@ -187,6 +188,24 @@ class Readers(Both):
                     self.assertEqual(ours[0], theirs[0])
                     self.assertEqual(ours[1](), theirs[1]())
 
+    def test_without_the_file_nobody_is_listed(self):
+        """Both read an empty list from no file. The endpoint then refuses, because what goes through its journal asks
+        that file for the password of the tracker (``guarded_write``); P14 has no tracker, and goes on."""
+        (self.root / 'deployment.private.json').unlink()
+        self.assertEqual(admin.operators(self.root), frozenset())
+        for action in ('lifecycle', 'review', 'work'):
+            with self.subTest(action=action):
+                self.assertEqual(self.handed(self.stand_in, action)[0], frozenset())
+                with self.assertRaises(FileNotFoundError):
+                    self.handed(self.real, action)
+
+    def test_work_gets_the_list_too(self):
+        """With none passed the kit would take it from the environment."""
+        for configured, expected in self.cases():
+            with self.subTest(configured=configured):
+                self.assertEqual(self.handed(self.stand_in, 'work')[0], frozenset(expected))
+                self.assertEqual(self.handed(self.real, 'work')[0], frozenset(expected))
+
     def test_the_brief_reads_the_same_operators(self):
         import briefing
         for configured, expected in self.cases():
@@ -198,7 +217,8 @@ class Readers(Both):
     def test_no_action_reads_the_list_by_itself(self):
         """The other actions of P14 take the same list; the reader is the kit's own in every one of them."""
         source = (ROOT / 'tools' / 'strict_canonical_endpoint.py').read_text(encoding='utf-8')
-        self.assertEqual([line.strip() for line in source.split('\n') if "get('operators')" in line], [])
+        self.assertEqual([line.strip() for line in source.split('\n')
+                          if "get('operators')" in line or "get('verifiers')" in line], [])
 
     def judged(self, check):
         """``check(refusal)`` for both writes of an override, by P14 and then by the endpoint."""
@@ -231,14 +251,22 @@ class Readers(Both):
 
     def test_p14_marks_that_fault_as_the_endpoint_does(self):
         """The web service answers 503 for the mark, and keeps the path the line names to its log."""
-        self.configure(None, '{not json')
         (self.root / 'pp').mkdir()
-        done = subprocess.run([sys.executable, str(ROOT / 'tools' / 'strict_canonical_endpoint.py'), '--root', str(self.root)],
-                              input=json.dumps(self.request('lifecycle', s4.fact(), WORKER)), capture_output=True,
-                              text=True, encoding='utf-8', timeout=120, env=dict(os.environ, PYTHONUTF8='1'))
-        answer = json.loads(done.stdout)
-        self.assertEqual((answer['returncode'], answer.get('fault')), (2, 'configuration'), answer)
-        self.assertTrue(answer['stderr'].startswith('ValueError: Deployment configuration '), answer)
+        reads = [self.request('trace', ['summary'], WORKER), self.request('ref', ['list'], WORKER),
+                 self.request('capability', ['list'], WORKER)]
+        for text, words, requests in (
+                ('{not json', 'Deployment configuration ', [self.request('lifecycle', s4.fact(), WORKER)] + reads),
+                (json.dumps({'operators': [OPERATOR], 'verifiers': {'a': 1}}), 'deployment verifiers must be a list', reads)):
+            self.configure(None, text)
+            for request in requests:
+                with self.subTest(text=text, action=request['action']):
+                    done = subprocess.run(
+                        [sys.executable, str(ROOT / 'tools' / 'strict_canonical_endpoint.py'), '--root', str(self.root)],
+                        input=json.dumps(request), capture_output=True, text=True, encoding='utf-8', timeout=120,
+                        env=dict(os.environ, PYTHONUTF8='1'))
+                    answer = json.loads(done.stdout)
+                    self.assertEqual((answer['returncode'], answer.get('fault')), (2, 'configuration'), answer)
+                    self.assertTrue(answer['stderr'].startswith('ValueError: ' + words), answer)
 
 
 class OperatorList(s4.Base):
@@ -274,6 +302,11 @@ class OperatorList(s4.Base):
                         self.refused(payload, gate=gate, operators=None, words=[self.SAID])
             # An empty list was read, and it names nobody: the void is inert, whatever the environment says.
             self.refused(s4.fact(run_evidence=self.good()), operators=(), words=['the review history cannot be read'])
+            # Nor does it speak for a caller that passes no gate, no field and no list.
+            for name, operators in (('fact-3', None), ('fact-4', ())):
+                with self.subTest(gate='left out', operators=operators):
+                    self.refused(s4.fact(operation_id=name), gate='left out', operators=operators,
+                                 words=['the review history cannot be read'])
 
     def test_a_caller_that_passes_no_gate_and_no_field_writes_as_before(self):
         self.accepted(s4.fact(), gate='left out', operators=None)
@@ -457,6 +490,28 @@ class ReservedComments(Both):
                     self.assertIn('Refusing raw ', str(self.refusal(self.raw, request)))
                     self.assertEqual(self.stored(), [])
         self.assertEqual(list((self.root / 'raw').iterdir()), [], 'refused before the body is put in a file')
+
+    def test_an_attached_file_is_the_comment(self):
+        """The guard judges the file and not a text beside it, so the file is what is kept, as it was sent."""
+        prose = 'Kind words.\nTwo lines, \u00e9 and all.'
+        # A lone carriage return ends no line for the guard, so it must not be kept as one that does.
+        lookalike = rw.PREFIX.rstrip('\n') + '\r{}'
+        for flag in ('--file', '-f'):
+            for beside in ([], ['Words beside it.']) + tuple([body] for body in self.BODIES):
+                with self.subTest(flag=flag, beside=beside):
+                    for text in (prose, lookalike):
+                        self.assertIsNone(self.refusal(self.raw, {
+                            'project': 'pp', 'actor': WORKER, 'action': 'bd', 'args': ['comments', 'add', TASK] + beside +
+                            ['@attachment:0'], 'attachments': {'0': {'flag': flag, 'text': text}}}))
+                        self.assertEqual(self.stored()[-1], text)
+
+    def test_a_request_without_an_actor_registers_no_plan(self):
+        plan = worker_gate.body_for(worker_gate.payload_for('pp', TASK, WORKER, 'launch-1', 'c3' * 32, 4, 'Plan', '/x', 'd4' * 32))
+        for actor in (None, ''):
+            for request in self.sent(plan):
+                with self.subTest(actor=actor, args=request['args'][:3]):
+                    self.assertIn('Refusing raw ', str(self.refusal(self.raw, dict(request, actor=actor))))
+                    self.assertEqual(self.stored(), [])
 
     def test_the_words_are_the_endpoints(self):
         for body in self.BODIES:
