@@ -90,11 +90,22 @@ export async function guestPage(root, route, transport) {
       working = true;
       if (!attempt || attempt.action !== action || attempt.text !== text) attempt = { action, text, id: randomId() };
       const payload = { operation_id: attempt.id };
-      if (action === 'answer') payload.text = text;
+      if (action === 'answer' || action === 'correct') payload.text = text;
+      if (action === 'confirm') payload.summary_sequence = text;
       try {
         const result = await request('POST', endpoint(action), payload, csrf);
         if (!current()) return;
-        if (action === 'answer' || action === 'skip' || action === 'forget') draft(link, 'clear');
+        if (action === 'answer' || action === 'skip' || action === 'forget' || action === 'confirm') draft(link, 'clear');
+        if (action === 'correct') correction.value = '';
+        if (action === 'confirm') {
+          // The link is finished and its cookie ended: the transcript is handed over once (design 2.5).
+          csrf = null;
+          mount(content, h('h1', null, data.label || 'Interview'),
+            h('p', { role: 'status' }, 'Thank you. This interview is finished.'),
+            h('h2', null, 'Your copy of the interview'),
+            h('pre', { class: 'interview-transcript' }, result.transcript || ''));
+          return;
+        }
         if (action === 'forget') {
           csrf = null;
           mount(content, h('h1', null, 'Interview'), h('p', { role: 'status' }, 'This browser has forgotten the interview.'));
@@ -113,8 +124,20 @@ export async function guestPage(root, route, transport) {
 
     const lines = messages.map((line) => h('li', null, h('strong', null, line.author && line.author.name), ' ',
       line.kind === 'pause' ? 'Paused' : line.kind === 'skip' ? 'Skipped the question' : line.text));
+    const correction = h('textarea', { id: 'interview-correction', maxlength: 4000, rows: 3 });
+    // The end summary, as its text only, with "Confirm" and "Fix something" (design 2.5, step 3c).
+    const summary = data.summary ? h('section', { class: 'stack', 'aria-label': 'Summary' },
+      h('h2', null, 'Summary'), h('p', null, data.summary.text),
+      h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', 'data-action': 'interview-confirm',
+        onclick: () => send('confirm', data.summary.sequence) }, 'Confirm')),
+      h('form', { class: 'stack', onsubmit: (event) => {
+        event.preventDefault();
+        if (correction.value.trim()) return send('correct', correction.value);
+      } }, h('label', { for: 'interview-correction' }, 'Fix something'), correction,
+      h('div', { class: 'actions' }, h('button', { type: 'submit' }, 'Send the fix')))) : null;
     document.title = 'Interview · Orchestra';
     mount(content, h('h1', null, data.label || 'Interview'), h('p', null, data.intro),
+      data.progress ? h('p', { class: 'small muted' }, data.progress) : null,
       data.paused ? h('p', { role: 'status' }, 'Paused') : null,
       lines.length ? h('ul', { 'aria-label': 'Interview messages' }, lines) : null,
       data.open_question ? h('form', { class: 'stack', onsubmit: (event) => {
@@ -124,6 +147,7 @@ export async function guestPage(root, route, transport) {
       h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary' }, 'Send answer'),
         h('button', { type: 'button', onclick: () => send('skip') }, 'Skip question'))) :
         h('p', { role: 'status' }, 'There is no open question.'),
+      summary,
       alert,
       h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => !working && load() }, 'Refresh'),
         h('button', { type: 'button', onclick: () => send('pause'), disabled: data.paused }, 'Pause'),
