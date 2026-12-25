@@ -255,6 +255,9 @@ def host(name):
 #: below: $1 must lie below the home folder there, and no folder between the two may be a symbolic link;
 #: d = $1 by its physical path, parent = the folder that holds it (cd -P, so a home folder that is reached
 #: through a link is fine). A folder that does not exist yet is made later, by mkdir, and is no link.
+#: anywhere: the absolute path $1 may lie outside the home folder there (a push only). Outside it, no folder
+#: from / down to $1 may be a symbolic link, so the path given is the physical path; below it, as below.
+#: steps: no folder from $1 on along the relative path $2 is a symbolic link (the last name is not looked at).
 #: inspect: every sum of $2 in the folder $1 verifies; got = the digest of $2, n = the number of files.
 PRELUDE = r'''
 LC_ALL=C; export LC_ALL
@@ -276,17 +279,32 @@ below() {
   esac
   d=$home/$rest
   parent=${d%/*}
-  at=$home
-  left=$rest
+  steps "$home" "$rest"
+}
+anywhere() {
+  case ${HOME-} in
+    /*) home=$(cd -P -- "$HOME" 2> /dev/null && pwd -P) || home=/
+      if [ "$home" != / ]; then
+        case $1 in "${HOME%/}"/?* | "$home"/?*) below "$1"; return ;; esac
+      fi ;;
+  esac
+  d=$1
+  parent=${d%/*}
+  steps '' "${d#/}"
+}
+steps() {
+  at=$1
+  left=$2
   while :; do
     case $left in */*) ;; *) break ;; esac
     at=$at/${left%%/*}
     left=${left#*/}
-    if [ -L "$at" ]; then no "$at is a symbolic link: refused, as nothing may land outside $home"; fi
+    if [ -L "$at" ]; then no "$at is a symbolic link: refused, as nothing may land behind a link"; fi
     if [ -e "$at" ] && [ ! -d "$at" ]; then no "$at is not a folder"; fi
   done
 }
 physical() {
+  set -- "${1:-/}"
   [ "$(cd -P -- "$1" && pwd -P)" = "$1" ] || no "$1 is not where it was looked at (a symbolic link?): refused"
 }
 inspect() {
@@ -303,16 +321,16 @@ inspect() {
 }
 '''
 
-#: dest, token, folders to make: answer absent (and make the partial folder beside dest) or present.
+#: dest, below or anywhere (see PRELUDE), token, folders to make: answer absent (and make the partial folder beside dest) or present.
 OPEN = r'''
 place "$1"
-below "$d"
+case $2 in anywhere) anywhere "$d" ;; *) below "$d" ;; esac
 if [ -e "$d" ] || [ -L "$d" ]; then printf 'present\n%s\nend\n' "$d"; exit 0; fi
-mkdir -p -- "$parent" || exit 1
+mkdir -p -- "${parent:-/}" || exit 1
 physical "$parent"
-p=$parent/.${d##*/}.partial-$2
+p=$parent/.${d##*/}.partial-$3
 mkdir -- "$p" || exit 1
-shift 2
+shift 3
 for each do mkdir -p -- "$p/$each" || exit 1; done
 printf 'absent\n%s\nend\n' "$d"
 '''
@@ -406,22 +424,24 @@ def send_tree(argv, root, folders, files):
         raise Refused('the copy failed: %s' % failure)
 
 
-def put(program, far, dest, root, name, folders_there=(), into='.'):
+def put(program, far, dest, root, name, folders_there=(), into='.', outside_home=False):
     """Put the tree root under the name dest on the far side, whole and checked, or not at all.
 
     root/name is its sums file. The tree goes into the folder `into` of dest. Three calls: is dest free (and
     make a partial folder beside it), tar and nothing else, check and rename. Returns the absolute dest.
+    dest must lie below the home folder there; with outside_home, an absolute dest need not.
     """
     folders, files = walk(root)
     sums = digest_of(os.path.join(root, name))
     token = secrets.token_hex(6)
+    scope = 'anywhere' if outside_home and dest.startswith('/') else 'below'
 
     def partial_of(path):
         return posixpath.join(posixpath.dirname(path), '.%s.partial-%s' % (posixpath.basename(path), token))
 
     what = 'the check whether %s is free' % dest
     try:
-        state, final = answer(ask(far(script(OPEN, dest, token, *folders_there)), what),
+        state, final = answer(ask(far(script(OPEN, dest, scope, token, *folders_there)), what),
                               rb'(absent|present)\n(/[^\n]*)\nend\n', what)
     except BaseException:
         tell(program, 'if %s was made, it is left there' % partial_of(dest))

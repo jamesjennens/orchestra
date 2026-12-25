@@ -92,10 +92,19 @@ A refuses those, so nothing is copied for them.
     python3 pm_deliver.py push --host H --from deliveries/NAME --to inbox/NAME
 
 The folder's `SHA256SUMS` must verify and list every other file, as `pull` leaves it. Three ssh calls, as the
-ssh account itself, without sudo: is `--to` free (below the home folder there, with no link on the way, as
-for `stage.py`), `tar -xf -`
-and nothing else, then check, make read-only and rename. A failed partial folder stays on that host and is
-named on stderr.
+ssh account itself, without sudo: is `--to` free, `tar -xf -` and nothing else, then check, make read-only and
+rename. A failed partial folder stays on that host and is named on stderr.
+
+**Where a destination may lie:**
+
+| Command | `--to` or destination |
+|---|---|
+| `stage.py task`, `stage.py into` | only below the lane's home folder, relative or absolute |
+| `pm_deliver.py push` | relative: below the home folder there. Absolute: anywhere, for drop folders such as a review area |
+
+No folder on the way may be a symbolic link, for any of them. For an absolute `--to` outside the home folder
+that holds from `/` down: the path given must be the physical path. Folders that are missing on the way are
+made, so check the spelling.
 
 ## Moving from hand-written scripts
 

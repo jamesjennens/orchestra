@@ -96,6 +96,57 @@ class PushTests(shared.StageCase):
         self.assertRefused(self.push(), 'not where it was looked at')
         self.assertFalse(os.path.lexists(self.target), 'something got the final name')
 
+    def test_an_absolute_target_outside_the_home_folder_arrives(self):
+        """r3 item 1: a drop folder may lie outside the far account's home; push alone may go there."""
+        for name in ('drops/job', 'drops/new/deep/job'):
+            with self.subTest(name):
+                target = self.base / name
+                ran = self.assertRan(self.push(to=target))
+                self.assertEqual(shared.tree(target), shared.tree(self.parcel))
+                self.assertEqual(target.stat().st_mode & 0o222, 0)
+                self.assertTrue(ran.stdout.startswith('pushed %s:%s sums=' % (HOST, target)), ran.stdout)
+                self.assertEqual([p.name for p in target.parent.glob('.*')], [])
+                self.forget_calls()
+                self.assertRefused(self.push(to=target), 'CLASH')
+        self.assertEqual(list(self.there.iterdir()), [])
+
+    def test_an_absolute_target_through_a_link_is_refused_before_anything_is_made(self):
+        """r3 item 1: no component of the way may be a link, and nothing is made behind one."""
+        real = self.base / 'real'
+        (real / 'sub').mkdir(parents=True)
+        (self.base / 'drops').mkdir()
+        (self.base / 'linked').symlink_to(real)
+        (self.base / 'drops' / 'linked').symlink_to(real / 'sub')
+        (self.base / 'to-home').symlink_to(self.there)
+        for name in ('linked/job', 'linked/sub/job', 'linked/new/job', 'drops/linked/job', 'drops/linked/new/job',
+                     'to-home/inbox/job'):
+            with self.subTest(name):
+                before = shared.snapshot(real), shared.snapshot(self.there), shared.snapshot(self.base / 'drops')
+                self.forget_calls()
+                self.assertRefused(self.push(to=self.base / name), 'is a symbolic link: refused')
+                self.assertEqual(len(self.calls('ssh')), 1, 'more than the first call ran')
+                self.assertEqual((shared.snapshot(real), shared.snapshot(self.there),
+                                  shared.snapshot(self.base / 'drops')), before)
+
+    def test_a_target_below_a_home_folder_reached_through_a_link_still_arrives(self):
+        """r3 item 1 changes nothing for a target below the home folder, also when that is given absolutely."""
+        real = self.base / 'real-home'
+        self.there.rename(real)
+        self.there.symlink_to(real)
+        for number, to in enumerate(('inbox/job0', self.there / 'inbox' / 'job1', real / 'inbox' / 'job2')):
+            with self.subTest(str(to)):
+                self.assertRan(self.push(to=to))
+                self.assertTrue((real / 'inbox' / ('job%d' % number) / 'SHA256SUMS').is_file())
+
+    def test_a_link_below_the_home_folder_is_refused_for_both_forms(self):
+        outside = self.base / 'outside'
+        outside.mkdir()
+        (self.there / 'inbox').symlink_to(outside)
+        for to in ('inbox/job', self.target):
+            with self.subTest(str(to)):
+                self.assertRefused(self.push(to=to), 'is a symbolic link: refused')
+                self.assertEqual(list(outside.iterdir()), [])
+
     def test_a_folder_that_is_not_a_locked_delivery_is_never_sent(self):
         def spoiled(change, *words):
             shared.unlock(str(self.parcel))

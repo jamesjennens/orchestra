@@ -190,7 +190,7 @@ def push(args):
     if unlisted:
         raise Refused('not in %s: %s' % (SOURCE_SUMS, ', '.join(unlisted)))
     sums = stagelib.digest_of(os.path.join(args.source, SOURCE_SUMS))
-    final = stagelib.put(PROGRAM, far, dest, args.source, SOURCE_SUMS)
+    final = stagelib.put(PROGRAM, far, dest, args.source, SOURCE_SUMS, outside_home=True)
     print('pushed %s:%s sums=%s files=%d' % (args.host, final, sums[:8], len(files) - 1))
     return 0
 
@@ -212,7 +212,7 @@ def main(argv=None):
     one.add_argument('--from', required=True, dest='source', metavar='FOLDER',
                      help='a folder whose SHA256SUMS lists every other file in it, as pull leaves it')
     one.add_argument('--to', required=True,
-                     help='the folder to make there, below the home folder (relative to it, or absolute)')
+                     help='the folder to make there: relative to the home folder, or absolute, also outside it')
     one.set_defaults(run=push)
     args = parser.parse_args(argv)
     try:
