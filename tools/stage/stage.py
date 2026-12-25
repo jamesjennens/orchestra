@@ -84,6 +84,8 @@ def void_older_receipt(receipt, sources):
         raise Refused('the receipt %s: a name that ends in %s or %s is for a spent receipt' % (receipt, USED, VOID))
     if receipt.endswith(('/', os.sep)):
         raise Refused('the receipt %s ends in a slash: give the path of a file' % receipt)
+    if os.path.basename(receipt) in ('.', '..'):        # as in keep_folder()
+        raise Refused('the receipt %s names a folder: give the path of a file' % receipt)
     # A source that is not a folder is refused later, by its own check: '' would stand for the current folder here.
     if any(os.path.isdir(each) and stagelib.inside(receipt, each) for each in sources):
         raise Refused('the receipt %s is inside the source, which is only read' % receipt)

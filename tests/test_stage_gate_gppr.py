@@ -340,6 +340,19 @@ class ReceiptTests(GateCase):
                 self.assertFalse((self.home / 'work' / ('jf%d' % number)).exists(), 'a lane folder was sealed')
                 self.assertEqual(self.state(), before)
 
+    def test_a_receipt_named_dot_or_dot_dot_is_refused_with_the_arguments(self):
+        """r4 S1: newdir/. and newdir/.. were found only when the receipt was written, after the seal."""
+        for number, end in enumerate(('.', '..')):
+            with self.subTest(end):
+                before = self.state()
+                self.receipt = '%s/%s' % (self.tmp / 'newdir', end)
+                self.forget_calls()
+                ran = self.task(name='dot%d' % number)
+                self.assertEqual(self.calls('sudo'), [])
+                self.assertFalse((self.home / 'work' / ('dot%d' % number)).exists(), 'a lane folder was sealed')
+                self.assertRefused(ran, 'names a folder')
+                self.assertEqual(self.state(), before)
+
     def test_a_folder_that_cannot_be_written_is_refused_with_the_arguments(self):
         """r3 item 4 (S2, 2F-2): --keep-stage, or a receipt with missing folders, below a folder that is closed."""
         if not hasattr(os, 'geteuid') or os.geteuid() == 0:
