@@ -29,7 +29,8 @@ DELIVERY_RESULTS = frozenset({'accepted', 'appended', 'inactive', 'busy', 'unava
 def sound_enrollment(entry):
     """Whether a stored enrollment has every field its readers index, each of the right type."""
     return isinstance(entry, dict) and all(
-        isinstance(entry.get(field), str) for field in ('project', 'recipient', 'carrier', 'owner', 'kind'))
+        isinstance(entry.get(field), str) for field in ('project', 'recipient', 'carrier', 'owner', 'kind')
+    ) and (entry['kind'] != 'inbox' or type(entry.get('unix_uid')) is int)
 
 
 def identity(project, recipient, source, task, reason):
@@ -136,7 +137,8 @@ class Queue:
     def hide(self, moves):
         """Name the moves that are still current but that their recipient's transport cannot carry.
 
-        The next ``observe`` offers none of them. It keeps the receipts they already have as they are, so after
+        The next ``observe`` offers none of them, and only the outcome of an attempt already begun is still taken
+        for them. It keeps the receipts they already have as they are, so after
         the recipient changes transport an attempted wake waits for its own retry time and a delivered one is
         not repeated.
         """

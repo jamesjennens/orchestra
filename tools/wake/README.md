@@ -348,6 +348,12 @@ move is offered again on the next complete pass after the recipient returns to
 another transport. A request that was attempted is kept as it is while its move
 is current: after the return, one answered `busy` or `unavailable` waits for
 its own retry time, and a delivered one is not offered again for the same move.
+A wake in flight at the switch still takes its outcome from the same carrier; if
+none arrives before its lease ends, it is `delivery-outcome-unknown` and is not
+repeated. Ending the enrollment is different: `off` withdraws the recipient's
+ordinary requests, also after a stay on the inbox. If the recipient is enrolled
+again, a move that is still current is offered again once 24 hours have passed
+since `off`, even if its wake was delivered.
 The feed evaluates the threshold on its next successful
 poll, not at a guaranteed exact wall-clock instant.
 

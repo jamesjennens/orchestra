@@ -23172,7 +23172,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 row = queue.rows.get(key)
                 if row is None or row['recipient'] not in bindings or row['project'] != project:
                     raise not_found('Wake request not found')
-                if key not in queue.active:
+                # A wake begun before its recipient moved to the inbox still takes that attempt's outcome.
+                begun_before = step == 'outcome' and key in queue.hidden
+                if key not in queue.active and not begun_before:
                     self._save_wake_queue(state, queue)
                     if (not snapshot.get('complete') or not owed_complete
                             or (row.get('reason') == 'owed-threshold' and row['task'] in preserve_owed_for.get(row['recipient'], ()))) and row['state'] != 'withdrawn':
@@ -23190,7 +23192,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 else:
                     try:
                         result = ctx.payload.get('result')
-                        kind = bindings[row['recipient']]['kind']
+                        kind = None if begun_before else bindings[row['recipient']]['kind']
                         if result == 'appended' and kind != 'inbox':
                             raise ValueError('Only inbox delivery can report an append')
                         if kind == 'inbox' and result in ('accepted', 'inactive'):
