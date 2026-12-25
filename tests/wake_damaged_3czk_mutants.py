@@ -45,6 +45,9 @@ MUTANTS = (
     ('RightsComeFirst', '4-a-damaged-entry-has-no-owner', 'http_auth.py',
      "holder = old.get('owner') if isinstance(old, dict) else None\n",
      "holder = old.get('owner') if wake_delivery.sound_enrollment(old) else None\n"),
+    # test_wake_followups killed this one until the owed step of the same read began to name an error of its own.
+    ('NothingIsLost', 'R665-60-no-error-named', 'http_service.py',
+     "body.update(complete=False, wake_error='Wake enrollment store is damaged')", 'body.update(complete=False)'),
     ('DamageTable', '5-owed-names-no-error', 'http_service.py',
      "                body['wake_error'] = wake_delivery.ENROLLMENTS_DAMAGED\n", '                pass\n'),
     ('DamageTable', '6-an-unknown-request-is-told-apart', 'http_service.py',
