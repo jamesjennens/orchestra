@@ -38,6 +38,12 @@ class PullCase(shared.StageCase):
         self.shelf.mkdir()
         self.target = self.shelf / 'job'
 
+    def fresh_shelf(self, number):
+        """A shelf of its own for one subtest, so that what one failure leaves cannot fail the next."""
+        self.shelf = self.tmp / ('deliveries-%d' % number)
+        self.shelf.mkdir()
+        self.target = self.shelf / 'job'
+
     def pull_args(self, *extra, **options):
         given = dict({'host': HOST, 'user': LANE, 'out': self.out, 'marker': 'DONE-job', 'to': self.target}, **options)
         return ['pull'] + ['--%s=%s' % each for each in given.items()] + list(extra)
@@ -139,23 +145,21 @@ class PullTests(PullCase):
         crafted.mkdir()
         self.script(crafted / 'tar', 'cat %s' % shlex.quote(str(crafted / 'stream.tar')))
         self.env['PATH'] = self.env['PATH'].replace(str(self.bin), str(self.bin) + ':' + str(crafted), 1)
-        far = str(self.tmp / 'abs-escape.txt')
-        for name, kind, link, words in (
-                ('../escape.txt', tarfile.REGTYPE, '', ['entry with the name', '../escape.txt']),
-                ('./sub/../../escape.txt', tarfile.REGTYPE, '', ['entry with the name', 'escape.txt']),
-                ('./../../escape.txt', tarfile.REGTYPE, '', ['entry with the name', 'escape.txt']),
-                (far, tarfile.REGTYPE, '', ['entry with the name', far]),
-                ('./link', tarfile.SYMTYPE, '../../escape.txt', ['link']),
-                ('./hard', tarfile.LNKTYPE, './REPORT.md', ['link'])):
+        for number, (name, kind, link, words) in enumerate((
+                ('../escape%d.txt', tarfile.REGTYPE, '', ['entry with the name', '../escape']),
+                ('./sub/../../escape%d.txt', tarfile.REGTYPE, '', ['entry with the name', 'escape']),
+                ('./../../escape%d.txt', tarfile.REGTYPE, '', ['entry with the name', 'escape']),
+                (str(self.tmp / 'abs-escape%d.txt'), tarfile.REGTYPE, '', ['entry with the name', 'abs-escape']),
+                ('./link', tarfile.SYMTYPE, '../../escape%d.txt', ['link']),
+                ('./hard', tarfile.LNKTYPE, './REPORT.md', ['link']))):
             with self.subTest(name):
-                archive(crafted / 'stream.tar', name, kind, link)
+                self.fresh_shelf(number)
+                archive(crafted / 'stream.tar', name.replace('%d', str(number)), kind,
+                        link.replace('%d', str(number)))
                 self.forget_calls()
                 self.assertNoDelivery(self.pull(), *words)
                 self.assertEqual(len(self.calls('ssh')), 2)
-                self.assertEqual(sorted(str(p) for p in self.tmp.rglob('*escape*')), [])
-                for left in self.shelf.iterdir():   # what a refusal leaves is named; a fresh shelf each time
-                    shared.unlock(str(left))
-                    shutil.rmtree(left)
+                self.assertEqual(sorted(str(p) for p in self.tmp.rglob('*escape%d*' % number)), [])
 
     def test_a_folder_that_changed_after_the_checks_is_refused(self):
         """K11: what counts is what arrived."""
@@ -216,9 +220,10 @@ class PullTests(PullCase):
     def test_call_a_refuses_hard_links_before_any_copy(self):
         """Item 6 (S3): a file with a link count above 1, whether its other name is in the folder or not."""
         report = self.out / 'REPORT.md'
-        for name, other in (('both names inside', self.out / 'REPORT-2.md'),
-                            ('the other name outside', self.tmp / 'outside-name')):
+        for number, (name, other) in enumerate((('both names inside', self.out / 'REPORT-2.md'),
+                                                 ('the other name outside', self.tmp / 'outside-name'))):
             with self.subTest(name):
+                self.fresh_shelf(number)
                 self.forget_calls()
                 os.link(str(report), str(other))
                 self.real_sums()
@@ -230,8 +235,9 @@ class PullTests(PullCase):
 
     def test_call_a_refuses_names_that_a_sums_file_must_escape(self):
         """Item 6 (S3): sha256sum writes such a name escaped, with a backslash in front of the line."""
-        for name in ('bad\nname', 'back\\slash', 'tab\there'):
+        for number, name in enumerate(('bad\nname', 'back\\slash', 'tab\there')):
             with self.subTest(repr(name)):
+                self.fresh_shelf(number)
                 self.forget_calls()
                 (self.out / name).write_text('x\n', encoding='utf-8')
                 self.real_sums()
@@ -248,10 +254,11 @@ class PullTests(PullCase):
         line = '%s  %%s\n' % shared.digest(outside)
         report = '\\%s  ./REPORT.md\n' % shared.digest(self.out / 'REPORT.md')
         good = (self.out / 'SHA256SUMS').read_text(encoding='utf-8')
-        for name, extra in (('absolute', line % outside), ('..', line % '../outside.txt'),
-                            ('.. below a folder', line % './logs/../../outside.txt'),
-                            ('escaped with a backslash', report)):
+        for number, (name, extra) in enumerate((('absolute', line % outside), ('..', line % '../outside.txt'),
+                                                 ('.. below a folder', line % './logs/../../outside.txt'),
+                                                 ('escaped with a backslash', report))):
             with self.subTest(name):
+                self.fresh_shelf(number)
                 self.forget_calls()
                 (self.out / 'SHA256SUMS').write_text(good + extra, encoding='utf-8')
                 check = subprocess.run(['sha256sum', '-c', '--strict', '--quiet', 'SHA256SUMS'], cwd=str(self.out),

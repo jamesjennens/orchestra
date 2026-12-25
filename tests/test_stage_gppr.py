@@ -312,23 +312,18 @@ class StageTests(StageCase):
         """Item 5 (S2), mutant R7 (no CLASH check just before mv -T): mv -T would put the new folder over an
         empty folder that appeared meanwhile, and fails with another reason over a file or a link."""
         self.fill()
-        job = shlex.quote(str(self.job))
-        for what, make, check in (
-                ('an empty folder', 'mkdir ' + job, lambda: self.assertEqual(list(self.job.iterdir()), [])),
-                ('a file', 'echo theirs > ' + job,
-                 lambda: self.assertEqual(self.job.read_text(encoding='utf-8'), 'theirs\n')),
-                ('a link', 'ln -s nowhere ' + job, lambda: self.assertEqual(os.readlink(self.job), 'nowhere'))):
+        for number, (what, make, check) in enumerate((
+                ('an empty folder', 'mkdir %s', lambda job: self.assertEqual(list(job.iterdir()), [])),
+                ('a file', 'echo theirs > %s',
+                 lambda job: self.assertEqual(job.read_text(encoding='utf-8'), 'theirs\n')),
+                ('a link', 'ln -s nowhere %s', lambda job: self.assertEqual(os.readlink(job), 'nowhere')))):
             with self.subTest(what):
-                if self.job.is_dir() and not self.job.is_symlink():
-                    self.job.rmdir()
-                elif os.path.lexists(self.job):
-                    self.job.unlink()
-                if self.receipt.exists():
-                    self.receipt.unlink()
+                job = self.home / 'work' / ('job%d' % number)      # a fresh folder: no failure can cascade
+                self.receipt = self.tmp / ('job%d.receipt' % number)
                 self.forget_calls()
-                self.rules({'sudo3': {'before': make}})
-                self.assertRefused(self.task(), 'CLASH', str(self.job), 'appeared')
-                check()
+                self.rules({'sudo3': {'before': make % shlex.quote(str(job))}})
+                self.assertRefused(self.task(name=job.name), 'CLASH', str(job), 'appeared')
+                check(job)
                 self.assertFalse(self.receipt.exists())
 
     def test_a_failed_partial_folder_is_named_and_left(self):
@@ -463,9 +458,9 @@ class StageTests(StageCase):
         self.fill()
         self.assertRan(self.task())                 # an older receipt
         self.forget_calls()
-        before = self.state()
         for keep in ('', '.', '..', '/', '//', 'a/.', 'a/..', 'a/./', str(self.tmp) + '/..'):
             with self.subTest(keep=keep):
+                before = self.state()
                 self.assertRefused(self.into(self.home / 'dest', '--keep-stage', keep))
                 self.assertEqual(self.calls('sudo'), [])
                 self.assertEqual(self.state(), before)
@@ -520,15 +515,17 @@ class LinkTests(StageCase):
         self.outside.mkdir()
         (self.outside / 'keep.txt').write_text('mine\n', encoding='utf-8')
 
-    def assertNothingOutside(self, ran, before, *words):
-        self.assertRefused(ran, *words)
+    def assertNothingOutside(self, run, *words):
+        """run() is refused, and leaves the folder outside as it was before it."""
+        before = snapshot(self.outside)
+        self.assertRefused(run(), *words)
         self.assertEqual(snapshot(self.outside), before)
         self.assertEqual(len(self.calls('sudo')), 1, 'more than the first call ran')
         self.assertFalse(self.receipt.exists())
 
     def test_task_refuses_a_work_folder_that_is_a_link(self):
         (self.home / 'work').symlink_to(self.outside)
-        self.assertNothingOutside(self.task(), snapshot(self.outside), 'link')
+        self.assertNothingOutside(self.task, 'link')
 
     def test_into_refuses_a_link_anywhere_below_the_home_folder(self):
         for dest, link in (('linkdir/landed', 'linkdir'), ('a/linkdir/b/landed', 'a/linkdir'),
@@ -538,7 +535,7 @@ class LinkTests(StageCase):
                 (self.home / link).parent.mkdir(parents=True, exist_ok=True)
                 (self.home / link).symlink_to(self.outside)
                 try:
-                    self.assertNothingOutside(self.into(dest), snapshot(self.outside), 'link')
+                    self.assertNothingOutside(lambda: self.into(dest), 'link')
                 finally:
                     (self.home / link).unlink()
 
@@ -546,7 +543,7 @@ class LinkTests(StageCase):
         for dest in (self.outside / 'landed', self.outside / 'new' / 'landed'):
             with self.subTest(str(dest)):
                 self.forget_calls()
-                self.assertNothingOutside(self.into(dest), snapshot(self.outside), 'home folder')
+                self.assertNothingOutside(lambda: self.into(dest), 'home folder')
 
     def test_a_home_folder_reached_through_a_link_stages_by_its_physical_path(self):
         real = self.tmp / 'real-home'
