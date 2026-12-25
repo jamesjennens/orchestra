@@ -440,11 +440,28 @@ def harness_page(chosen, measure=True):
     return page
 
 
+def framed(page, width, height):
+    """A page beside ``page`` that shows it in a frame of exactly ``width`` by ``height``, for a browser whose window cannot
+    be that narrow: Chrome's own headless mode stops at 500 px. The frame's title becomes the page's."""
+    outer = page.with_name('framed.html')
+    outer.write_text('''<!doctype html><html style="color-scheme: light dark"><head><meta charset="utf-8"><title></title>
+<style>html, body { margin: 0; overflow: hidden } iframe { border: 0; display: block; width: %dpx; height: %dpx }</style></head>
+<body><iframe src="%s"></iframe><script>
+const timer = setInterval(() => {
+  const title = document.querySelector('iframe').contentDocument.title;
+  if (title.startsWith('MEASURE')) { clearInterval(timer); document.title = title; }
+}, 20);
+</script></body></html>''' % (width, height, page.as_uri()), encoding='utf-8')
+    return outer
+
+
 def run_browser(browser, chosen, shot=None):
     """Load the scenario's page once. Without ``shot``: what it measured. With ``shot``: the picture at that path."""
     with tempfile.TemporaryDirectory() as tmp:
         page = Path(tmp) / 'agents597.html'
         page.write_text(harness_page(chosen, measure=shot is None), encoding='utf-8')
+        if not shot:
+            page = framed(page, chosen['width'], chosen['height'])
         args = [browser, '--headless', '--no-sandbox', '--disable-gpu', '--allow-file-access-from-files', '--hide-scrollbars',
                 '--force-device-scale-factor=1', '--lang=en-US', '--window-size=%d,%d' % (chosen['width'], chosen['height']),
                 '--virtual-time-budget=30000']

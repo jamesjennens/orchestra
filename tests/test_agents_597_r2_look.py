@@ -118,6 +118,8 @@ def run_browser(browser, chosen, page_text, shot=None):
     with tempfile.TemporaryDirectory() as tmp:
         page = Path(tmp) / 'agents597r2.html'
         page.write_text(page_text, encoding='utf-8')
+        if not shot:
+            page = look.framed(page, chosen['width'], chosen['height'])
         args = [browser, '--headless', '--no-sandbox', '--disable-gpu', '--allow-file-access-from-files', '--hide-scrollbars',
                 '--force-device-scale-factor=1', '--lang=en-US', '--window-size=%d,%d' % (chosen['width'], chosen['height']),
                 '--blink-settings=preferredColorScheme=%d' % (0 if chosen['theme'] == 'dark' else 1), '--virtual-time-budget=30000',
