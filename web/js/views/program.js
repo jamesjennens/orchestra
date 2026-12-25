@@ -4,11 +4,36 @@
 // area the reader may not read is one line, "not visible to you", with no number. The page itself always reads
 // the view, so a stale menu flag only shows or hides the link.
 import { h } from '../dom.js';
-import { pageHead, errorState } from '../ui.js';
+import { pageHead, errorState, empty, roleTag } from '../ui.js';
 
 // Whether the project menu shows "Program": the server's cached flag on the project (Q1 at VERIFIED).
 export function showsProgram(project) {
   return Boolean(project && project.program === true);
+}
+
+// The program projects the rail's "Programs" entry and the /programs page list (kittrial-5bb.522 slice 5): the same
+// flag, less an archived project (as the switcher) and an unusable one (as the Projects page, which never links it).
+export function programsOf(projects) {
+  return (projects || []).filter((p) => showsProgram(p) && !p.archived && p.usable !== false);
+}
+
+// /programs, for a person who can read several programs. Its one read is the project list, read again as the Projects
+// page does; the program page each card opens checks for itself.
+export async function list(ctx) {
+  await ctx.refreshProjects();
+  const head = pageHead({ title: 'Programs', lede: 'Program projects you can read. A program shows only the areas you may read.' });
+  // A list that could not be read says nothing about access, so it is never shown as "none".
+  if (ctx.projectsRead === false) {
+    return h('div', { class: 'stack' }, head, h('div', { class: 'panel' }, h('div', { class: 'panel-body stack', role: 'alert' },
+      h('p', null, 'The project list could not be read just now.'),
+      // The list first, so that the rail render() draws shows the entry again too.
+      h('div', null, h('button', { type: 'button', onclick: async () => { await ctx.refreshProjects(); await ctx.render(); } }, 'Try again')))));
+  }
+  const programs = programsOf(ctx.projects);
+  return h('div', { class: 'stack' }, head, programs.length
+    ? h('div', { class: 'cards' }, programs.map((p) => h('a', { class: 'card', href: ctx.href('/p/' + p.id + '/program') },
+      h('div', { class: 'toolbar' }, h('h2', { class: 'small' }, p.name), roleTag(p.role)))))
+    : empty('You can read no program project.'));
 }
 
 function coordinatorsText(found) {
