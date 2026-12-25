@@ -105,10 +105,19 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    closed. This program asks ten times a second whether one is waiting. If so, it ends the look, and the signal acts as
    soon as the child has been dealt with (up to one second more if the child does not end). A second Ctrl-C changes
    nothing about that. A signal that this program was started to ignore (`nohup`) does not end a look. Where the
-   signals cannot be held back, no child is made and the pass counts an error. During a call for a lane user they are
-   not held back; there it is only for the moments in which an ignored SIGCHLD is changed or put back. The child itself
-   never acts on them: this program ends it with SIGKILL. If this program is killed first, the child ends by itself
-   after its look.
+   signals cannot be held back, no child is made and the pass counts an error. The child itself never acts on them:
+   this program ends it with SIGKILL. If this program is killed first, the child ends by itself after its look.
+
+   **During a call for a lane user** they are held back in the same way, until the call has been ended and its pipe
+   closed. `sudo` and `stat` are not born with them held back. Each step of that ending is done even if another one
+   fails, and any failure is one error: the answer does not count. Where the signals cannot be held back, the call is
+   made all the same, and an interrupt at the wrong moment can leave its `sudo` running. The exception is a program that
+   was started with SIGCHLD ignored: then the call is not made, and the pass counts an error.
+
+   **One thread:** holding a signal back works only in a process with one thread, as this program is. If something gives
+   it a second one (a debugger, or a program that imports this file and calls `main()`), that counts as "cannot be held
+   back": no look for its own user, one error, and a line that says so. A program that imports the file and uses
+   `Watcher` itself is not checked for that look unless it sets `watcher.child.alone = True`.
 
    sudo runs as root, so this program may not be allowed to stop a call that hangs. It then stops waiting, and the
    **same running process** launches no new call for that user (each pass counts an error) until the old one has
@@ -125,14 +134,20 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    went through sudo, which now is all of them. The program's own user counts in `users` but not in `calls`: that
    look is made by a child of this program, not by a call.
 
-   `errors` counts the users whose call or look failed in this pass. It does not count log or state trouble; those
-   have lines of their own:
+   `errors` counts the users whose call or look failed in this pass. If the reason is something that broke in this
+   program itself, one line before the pass line says what: `donewatch LOOK-FAILED user=USER` and a short sentence of
+   this program, or the type of the error, its number if it has one, and the place in this file, such as `OSError
+   EMFILE at collect:478`. The error's own text is never shown, because it may be long and hold anything.
+
+   `errors` does not count log or state trouble; those have lines of their own:
    - **`donewatch pass ABORTED state: ...`:** the state file is damaged. It is left as it is and nothing is pruned.
      If this happens at the end of a pass, the pass line still follows, and the watches just reported are reported
      again by the next good pass.
    - **`donewatch pass ABORTED calls-guard ...`:** see the caps below.
 
-   The exit codes are 0, 2, 3 and 4:
+   The exit codes are 0, 1, 2, 3 and 4:
+   - **1:** an error that nobody expected ended the program. It prints one line, `donewatch: stopped by an unexpected
+     error:` with the type and the place as above, and no Python traceback.
    - **2, refused to start:** the config, the state, the folder, an option or the run lock was refused before the
      first pass. A state that is already damaged when `run --once` starts gives 2, not 4.
    - **3:** `add` or `remove` was refused.
@@ -270,7 +285,7 @@ One bounded `stat` per lane user per pass is simpler and costs little.
 ## Limits of this reference
 
 - **Tests:** it is tested with a fake counting sudo on temporary trees and the real `stat`
-  (`tests/test_donewatch.py`).
+  (`tests/test_donewatch.py`, `tests/test_donewatch_hardening.py`).
 - **One run per config folder:** it is one instance per config folder, held by a lock file.
 - **No panes:** it reads no tmux pane and types nothing. Pane checks belong with the exact-target fix of
   kittrial-5bb.755.
