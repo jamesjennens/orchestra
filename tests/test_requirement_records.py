@@ -988,12 +988,26 @@ class RequirementRecordTests(unittest.TestCase):
             self.assertEqual(captured['action'], 'requirement')
             self.assertEqual(captured['args'], ['draft', '--file', 'record.json'])
 
-    def test_endpoint_dispatches_the_requirement_action_as_a_contributor(self):
-        if 'fcntl' not in sys.modules:
+    def _stub_fcntl_for_endpoint(self):
+        """kittrial-ntgu: let this test import endpoint where fcntl is missing, and leave nothing behind.
+
+        The stub is used only when a real `import fcntl` fails. Afterwards sys.modules has its old fcntl entry (or
+        none), and endpoint is dropped if this test imported it, so a later test sees the host as it is.
+        """
+        if 'endpoint' not in sys.modules:
+            self.addCleanup(sys.modules.pop, 'endpoint', None)
+        try:
+            import fcntl  # noqa: F401
+        except ImportError:
             stub = types.ModuleType('fcntl')
             stub.LOCK_EX = 1
             stub.flock = lambda *a, **k: None
-            sys.modules['fcntl'] = stub
+            modules = patch.dict(sys.modules, {'fcntl': stub})
+            modules.start()
+            self.addCleanup(modules.stop)
+
+    def test_endpoint_dispatches_the_requirement_action_as_a_contributor(self):
+        self._stub_fcntl_for_endpoint()
         import endpoint
         seen = {}
 
@@ -1022,6 +1036,7 @@ class RequirementRecordTests(unittest.TestCase):
         self.assertFalse(seen['operator'])
 
     def test_ssh_fresh_ids_cannot_claim_requirement_draft_or_revision(self):
+        self._stub_fcntl_for_endpoint()
         import endpoint
         root = self.project / 'deployment'
         root.mkdir()
@@ -1062,6 +1077,57 @@ class RequirementRecordTests(unittest.TestCase):
                 self.assertEqual(writes, self.native.writes())
                 self.assertEqual(original_receipts, {p.name: p.read_bytes() for p in journal.glob('*.json')})
         self.assertEqual(3, send(dict(revised, revision=3, operation_id='revise-next'))['revision'])
+
+
+class EndpointStubLeakTests(unittest.TestCase):
+    """kittrial-ntgu: the two tests above that import endpoint leave sys.modules as they found it.
+
+    tests/run_ci.py runs every module in one process, so a stub fcntl left behind makes later tests on Windows run
+    against a lock that locks nothing, where they should skip.
+    """
+    TESTS = ('test_endpoint_dispatches_the_requirement_action_as_a_contributor',
+             'test_ssh_fresh_ids_cannot_claim_requirement_draft_or_revision')
+
+    def check_nothing_leaks(self, name):
+        absent = 'not in sys.modules'
+        before = {module: sys.modules.get(module, absent) for module in ('fcntl', 'endpoint')}
+        result = unittest.TestResult()
+        RequirementRecordTests(name).run(result)
+        for module, state in before.items():
+            self.assertIs(state, sys.modules.get(module, absent), module + ' leaked out of ' + name)
+        self.assertEqual((1, [], [], []), (result.testsRun, result.errors, result.failures, result.skipped))
+
+    def test_fcntl_and_endpoint_are_back_to_their_state_before_the_test(self):
+        for name in self.TESTS:
+            for blocked in (False, True):
+                with self.subTest(test=name, fcntl_blocked=blocked), patch.dict(sys.modules):
+                    for module in ('fcntl', 'endpoint'):
+                        sys.modules.pop(module, None)
+                    if blocked:
+                        sys.modules['fcntl'] = None
+                    else:
+                        with contextlib.suppress(ImportError):
+                            import fcntl  # noqa: F401  (a real fcntl is loaded before the test, so it is no leak)
+                    self.check_nothing_leaks(name)
+
+    def test_an_endpoint_that_was_already_imported_is_kept(self):
+        for name in self.TESTS:
+            with self.subTest(test=name), patch.dict(sys.modules):
+                sys.modules.pop('endpoint', None)
+                with patch.dict(sys.modules, {'fcntl': types.SimpleNamespace(LOCK_EX=1, flock=lambda *a, **k: None)}):
+                    import endpoint
+                sys.modules.update(fcntl=None, endpoint=endpoint)
+                self.check_nothing_leaks(name)
+
+    def test_a_real_fcntl_is_never_replaced_by_the_stub(self):
+        with patch.dict(sys.modules):
+            sys.modules.pop('endpoint', None)
+            real = sys.modules['fcntl'] = types.ModuleType('fcntl')
+            case = RequirementRecordTests(self.TESTS[0])
+            case._stub_fcntl_for_endpoint()
+            during = sys.modules['fcntl']
+            case.doCleanups()
+        self.assertIs(real, during, 'the stub replaced a real fcntl')
 
 
 class RequirementOperatorAllowlistTests(unittest.TestCase):
