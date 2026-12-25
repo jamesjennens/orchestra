@@ -24,10 +24,12 @@ output is bounded while it is read, and it counts only when it is whole. Nothing
 module level.
 """
 import argparse
+import calendar
 import collections
 import contextlib
 import errno
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -93,6 +95,48 @@ LINE_REASONS = {
     'over-user-call': 'the call for that user is full'}
 FROM_REGISTER, FROM_MIGRATION = 'register', 'migration-list'
 
+#: The events files of register mode, their lock, and what is remembered beside them.
+EVENTS_NAME, EVENTS_LOCK_NAME = 'donewatch.events.jsonl', 'donewatch.events.lock'
+OLD_EVENTS_NAME = EVENTS_NAME + '.1'
+PROGRESS_NAME, MEMORY_NAME, READ_NAME = 'donewatch.v2.state.json', 'donewatch.emit.json', 'donewatch.read.json'
+#: ``run`` starts a new file at the first size; past the second one nobody writes.
+EVENTS_ROTATE, EVENTS_STOP = 48 * 1024 * 1024, 64 * 1024 * 1024
+EVENT_MAX_BYTES = 8 * 1024
+REPORT_MAX_BYTES = 8 * 1024
+PIECE = 256 * 1024
+#: The largest state that is written, and so the largest that is read.
+PROGRESS_MAX_BYTES = 64 * 1024 * 1024
+EVENTS_VERSION, PROGRESS_SCHEMA = 1, 2
+HOUR = 3600
+BUDGET = 12
+KEYS_MAX = 4096
+MARKER_KINDS = ('MARKER', 'DONE-IN-WRONG-FOLDER')
+DROP_KINDS = ('WATCH-REMOVED', 'WATCH-STALE')
+#: Who reports what. ``emit`` takes the kinds of ``lane-check``, without the one that only it writes.
+KINDS = {
+    'watcher': MARKER_KINDS + DROP_KINDS + (
+        'OUT-FOLDER-CHANGED', 'CANNOT-CHECK', 'LOOP-STOPPED', 'REGISTER-REFUSED', 'SLOW-PASS', 'GLOB-UNAVAILABLE',
+        'WATCHER-GAP', 'EVENTS-NEAR-CAP', 'RATE-LIMITED'),
+    'lanesup': ('BLOCKED-ON-DIALOG', 'IDLE-WITH-OPEN-TASK', 'REARMED-ON-QUESTION', 'CANNOT-CHECK'),
+    'lane-check': ('LANE-MISSING', 'LANE-EXTRA', 'LANE-STALE', 'LANE-STALE-PROMPT', 'LANE-NO-LAUNCHER', 'LANE-OK',
+                   'CANNOT-CHECK', 'RATE-LIMITED')}
+#: Why something could not be checked: the closed set.
+CHECK_REASONS = {
+    # the call
+    'route-failed', 'call-timeout', 'call-outstanding', 'bad-output', 'pass-deadline', 'deadline', 'output-full',
+    'over-fallback-cap',
+    # a folder or a marker
+    'too-many-entries', 'bad-name', 'symlink', 'not-directory', 'not-regular', 'no-permission', 'parent-missing',
+    'too-deep', 'io-error',
+    # the watcher's own inputs
+    'register-unreadable', 'read-unreadable', 'events-replaced', 'beat-unreadable', 'spool-unreadable', 'spool-gap',
+    'lanesup-silent',
+    # the readers on the lane's side
+    'state-missing', 'state-stale', 'state-unreadable', 'state-other-task', 'pane-blocked', 'pane-unknown', 'no-pane',
+    'pane-error', 'send-locked', 'rearm-missing',
+    # the lane check
+    'register-row', 'proc-hidden', 'file-too-large', 'unsafe-folder', 'unsafe-file'}
+
 USER = re.compile(r'[a-z_][a-z0-9_-]{0,31}', re.ASCII)
 SEGMENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 DONE = re.compile(r'DONE-[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
@@ -100,6 +144,12 @@ SIBLING = re.compile(r'(?:BLOCKED|QUESTION|QUESTIONS)-[A-Za-z0-9][A-Za-z0-9._-]{
 #: A name in the migration list. A sibling may carry more than its tag, so it is longer, as in donewatch_list.py.
 LISTED = re.compile(r'(DONE|BLOCKED|QUESTION|QUESTIONS)-([A-Za-z0-9][A-Za-z0-9._-]{0,95})', re.ASCII)
 WATCH_ID = re.compile(r'w-[0-9a-f]{12}', re.ASCII)
+LINE_ID = re.compile(r'r-[0-9a-f]{12}', re.ASCII)
+GENERATION = re.compile(r'[0-9a-f]{16}', re.ASCII)
+TOKEN = re.compile(r'([0-9a-f]{16}):([0-9]{1,18})', re.ASCII)
+STAMP = re.compile(r'(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)Z', re.ASCII)
+PLAIN = re.compile(r'[ -~]*')
+MEMBER = re.compile(r'[a-z][a-z0-9_]{0,31}', re.ASCII)
 RECORD = re.compile(rb'([0-9a-f]{1,8}) ([0-9]{1,19}) (/.*)')
 #: What the two fields of a record may hold; anything else did not come from a working stat.
 MTIME_MAX = 2 ** 63 - 1
@@ -109,6 +159,10 @@ FILE_TYPES = {stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK, stat.S_IFIFO, stat.S_IFS
 
 class Refused(Exception):
     """The program will not start, or will not add a watch: the sentence says why."""
+
+
+class EventsFull(Refused):
+    """The events file has reached its last size: nothing more is written until a new file is begun."""
 
 
 class NotLaunched(Exception):
@@ -214,13 +268,17 @@ def check_home(folder):
         raise Refused('the config folder is writable by its group or others; run chmod 700 on it')
 
 
-def read_json(path, what):
+def read_json(path, what, limit=4 * 1024 * 1024):
     fd = open_private(path, what=what)
     with os.fdopen(fd, 'rb') as handle:
-        raw = handle.read(4 * 1024 * 1024 + 1)
-    if len(raw) > 4 * 1024 * 1024:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
         raise Refused('%s is too large' % what)
+    return strict_json(raw, what)
 
+
+def strict_json(raw, what):
+    """The document in these bytes, or a refusal. What the default decoder lets pass in silence is refused too."""
     def members(pairs):
         found = dict(pairs)
         if len(found) != len(pairs):  # the default decoder would keep the last one and lose the others
@@ -243,12 +301,12 @@ def _fcntl():
 
 
 @contextlib.contextmanager
-def file_lock(path, blocking=True, busy='another donewatch holds the lock'):
+def file_lock(path, blocking=True, busy='another donewatch holds the lock', shared=False):
     fd = open_private(path, os.O_RDWR, what='the lock file', create=True)
     try:
         fcntl = _fcntl()
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (0 if blocking else fcntl.LOCK_NB))
         except OSError as error:
             if error.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
                 raise Refused(busy)
@@ -653,6 +711,821 @@ def check_no_left_over(path):
     if watches:
         raise Refused('%d watches of the mode without a register are left in the state file; let them end, or remove '
                       'them with the old config' % len(watches))
+
+
+# ------------------------------------------------------------------------------------------------------ events
+
+def whole(value, least=0):
+    """Is it a whole number, and no boolean, of at least ``least``?"""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= least
+
+
+def plain(value, limit):
+    """Is it a string of at most ``limit`` printable ASCII characters?"""
+    return isinstance(value, str) and len(value) <= limit and PLAIN.fullmatch(value) is not None
+
+
+def fits(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def seconds_of(text):
+    """The time that stamp() wrote as ``text``, or None."""
+    match = STAMP.fullmatch(text) if isinstance(text, str) else None
+    try:
+        found = calendar.timegm(tuple(map(int, match.groups()))) if match else None
+        return found if match and stamp(found) == text else None
+    except (ValueError, OverflowError):
+        return None
+
+
+#: What an event must say in ``evidence`` for the replay to follow it; the lines are named by their IDs.
+_COUNTS = {'line': lambda v: fits(LINE_ID, v), 'copies_register': whole, 'copies_migration_list': whole}
+_MARKER = {'line': lambda v: fits(LINE_ID, v), 'state': lambda v: v in ('DONE', 'BLOCKED', 'QUESTION'),
+           'change': lambda v: v in ('new', 'modified', 'present-at-start', 'removed'),
+           'terminal': lambda v: isinstance(v, bool), 'tag_match': lambda v: isinstance(v, bool)}
+NEEDED = dict([(kind, _MARKER) for kind in MARKER_KINDS] + [(kind, _COUNTS) for kind in DROP_KINDS])
+EVENT_MEMBERS = {'v', 'at', 'source', 'kind', 'lane', 'task', 'path', 'key', 'evidence', 'cannot_check'}
+
+
+def event_fault(event, path_limit=1024):
+    """What keeps this object from being an event, as a few words, or None. Writer and reader both ask it."""
+    if not isinstance(event, dict) or set(event) != EVENT_MEMBERS:
+        return 'its members are not those of an event'
+    source, kind, evidence, reasons = (event[name] for name in ('source', 'kind', 'evidence', 'cannot_check'))
+    if not whole(event['v']) or event['v'] != EVENTS_VERSION or seconds_of(event['at']) is None:
+        return 'its version or its time is not one'
+    if not isinstance(source, str) or not isinstance(kind, str) or kind not in KINDS.get(source, ()):
+        return 'its kind is not one of its source'
+    if event['lane'] is not None and not fits(USER, event['lane']):
+        return 'lane is neither null nor a plain user name'
+    if event['task'] is not None and not fits(SEGMENT, event['task']):
+        return 'task is neither null nor a tag'
+    if event['path'] is not None and not (plain(event['path'], path_limit) and event['path'].startswith('/')):
+        return 'path is neither null nor an absolute path of at most %d printable ASCII characters' % path_limit
+    if not plain(event['key'], EVENT_MAX_BYTES):
+        return 'its key is not plain text'
+    if not isinstance(evidence, dict) or len(evidence) > 16 or not all(fits(MEMBER, name) for name in evidence):
+        return 'evidence is not an object of at most 16 members with plain names'
+    if not all(isinstance(value, int) or plain(value, 200) for value in evidence.values()):
+        return ('a value in evidence is no whole number, no boolean and no string of at most 200 printable ASCII '
+                'characters')
+    if not isinstance(reasons, list) or len(reasons) > 4 or \
+            not all(isinstance(reason, str) and reason in CHECK_REASONS for reason in reasons):
+        return 'cannot_check is not a list of at most 4 known reasons'
+    if kind == 'CANNOT-CHECK' and not reasons:
+        return 'cannot_check is empty, and must give the reason'
+    if kind in NEEDED and event['path'] is None or \
+            not all(name in evidence and good(evidence[name]) for name, good in NEEDED.get(kind, {}).items()):
+        return 'its path or its evidence lacks what its kind needs'
+    return None
+
+
+def make_event(now, source, kind, key, lane=None, task=None, path=None, evidence=None, reasons=()):
+    return {'v': EVENTS_VERSION, 'at': stamp(now), 'source': source, 'kind': kind, 'lane': lane, 'task': task,
+            'path': path, 'key': key, 'evidence': evidence or {}, 'cannot_check': list(reasons)}
+
+
+def compact(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))  # ASCII, and on one line
+
+
+def event_line(event):
+    """The one line of an event, or a refusal: nothing is written that the replay would not take."""
+    fault = event_fault(event)
+    if fault:
+        raise Refused('the event is refused: %s' % fault)
+    line = compact(event).encode('ascii') + b'\n'
+    if len(line) > EVENT_MAX_BYTES:
+        raise Refused('the event is refused: it would be longer than %d bytes' % EVENT_MAX_BYTES)
+    return line
+
+
+def read_event(raw):
+    """The event of one line without its newline, or None: the line is damaged."""
+    try:
+        event = strict_json(raw, 'the event')
+    except Refused:
+        return None
+    return None if event_fault(event) else event
+
+
+def token_text(generation, offset):
+    return '%s:%d' % (generation, offset)
+
+
+def token_parts(token):
+    generation, offset = TOKEN.fullmatch(token).groups()
+    return generation, int(offset)
+
+
+class EventsFile:
+    """One open events file: its generation, the one before it, where its header ends, and its size."""
+
+    def __init__(self, fd, name):
+        self.fd, self.name = fd, name
+        self.size = os.fstat(fd).st_size
+        head, newline, _ = os.pread(fd, 256, 0).partition(b'\n')
+        self.begin = len(head) + 1
+        try:
+            header = strict_json(head, 'the header') if newline else None
+        except Refused:
+            header = None
+        if not isinstance(header, dict) or set(header) != {'gen', 'kind', 'prev', 'v'} \
+                or header['kind'] != 'EVENTS-START' or not whole(header['v']) or header['v'] != EVENTS_VERSION \
+                or not fits(GENERATION, header['gen']) \
+                or not (header['prev'] is None or fits(GENERATION, header['prev'])):
+            raise Refused('%s does not begin with a header that this program knows; move it away' % name)
+        self.generation, self.previous = header['gen'], header['prev']
+
+    def repair(self):
+        """Cut a torn last line off: its writer was stopped, and nobody was given it. The header's newline stays."""
+        end = self.size
+        while True:
+            begin = max(0, end - PIECE)
+            found = os.pread(self.fd, end - begin, begin).rfind(b'\n')
+            if found >= 0:
+                break
+            end = begin
+        whole_size = begin + found + 1
+        if whole_size < self.size:
+            os.ftruncate(self.fd, whole_size)
+            os.fsync(self.fd)
+            self.size = whole_size
+
+    def starts_line(self, offset):
+        return self.begin <= offset <= self.size and os.pread(self.fd, 1, offset - 1) == b'\n'
+
+    def lines(self, offset):
+        """``(raw, start, end)`` of each whole line from ``offset`` on, read in pieces.
+
+        ``raw`` is None for a line longer than any event: it is not kept, only passed. What follows the last newline
+        is a line in the making, or a torn one, and is not given.
+        """
+        start, rest, length = offset, b'', 0  # of the line that is being read
+        while offset < self.size:
+            piece = os.pread(self.fd, min(PIECE, self.size - offset), offset)
+            if not piece:
+                break
+            offset += len(piece)
+            *ended, last = piece.split(b'\n')
+            for part in ended:
+                length += len(part)
+                end = start + length + 1
+                yield (rest + part if length < EVENT_MAX_BYTES else None), start, end
+                start, rest, length = end, b'', 0
+            length += len(last)
+            rest = rest + last if length < EVENT_MAX_BYTES else b''
+
+
+class Journal:
+    """The events files of one config folder. Only lock() may be called without the lock.
+
+    Every writer (``run``, ``emit``, ``remove``) holds it exclusive and uses append(), the one function that adds to a
+    file; a reader holds it shared. The order of the locks is fixed: run lock, v1's state lock, events lock, read lock.
+    No code takes an earlier one while it holds a later one.
+    """
+
+    def __init__(self, home):
+        self.home = home
+
+    def path(self, name):
+        return os.path.join(self.home, name)
+
+    def lock(self, shared=False, blocking=True):
+        return file_lock(self.path(EVENTS_LOCK_NAME), blocking, 'the events file is in use', shared)
+
+    def exist(self):
+        return any(os.path.lexists(self.path(name)) for name in (EVENTS_NAME, OLD_EVENTS_NAME))
+
+    def replace(self, name, data):
+        """Write a whole file beside the config: another program sees the old one or the new one, never a part."""
+        temporary = self.path(name + '.tmp')
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)  # left by a writer that was stopped; whoever writes ``name`` holds its lock
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                if os.write(fd, data) != len(data):
+                    raise OSError(errno.ENOSPC, 'a short write')
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temporary, self.path(name))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+            raise
+        self.sync_folder()
+
+    def sync_folder(self):
+        """A rename lasts through a power failure only when its folder is written too."""
+        fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def begin(self, previous):
+        """Make the current file, with nothing in it but its header."""
+        header = {'gen': secrets.token_hex(8), 'kind': 'EVENTS-START', 'prev': previous, 'v': EVENTS_VERSION}
+        self.replace(EVENTS_NAME, compact(header).encode('ascii') + b'\n')
+
+    @contextlib.contextmanager
+    def files(self, writing=False):
+        """The open events files, oldest first. The one before counts if the current header names it, or if it is alone.
+
+        ``writing`` needs the exclusive lock. It makes the current file if there is none, as on the first day or after
+        a stop between the two steps of start_new_file(), and cuts a torn last line off. So the last one is the current.
+        """
+        with contextlib.ExitStack() as held:
+            def opened(name, what):
+                try:
+                    fd = open_private(self.path(name), os.O_RDWR | os.O_APPEND if writing else os.O_RDONLY, what,
+                                      exact=True)
+                except FileNotFoundError:
+                    return None
+                held.callback(os.close, fd)
+                return EventsFile(fd, what)
+            old = opened(OLD_EVENTS_NAME, 'the events file before this one')
+            current = opened(EVENTS_NAME, 'the events file')
+            if writing:
+                if current is None:
+                    self.begin(old and old.generation)
+                    current = opened(EVENTS_NAME, 'the events file')
+                current.repair()
+            if old and current and current.previous != old.generation:
+                old = None
+            yield [one for one in (old, current) if one]
+
+    @staticmethod
+    def find(files, token):
+        """The place of ``token`` as ``(which file, offset)``, or None if it is not at the start of a line of them."""
+        generation, offset = token_parts(token)
+        for place, one in enumerate(files):
+            if one.generation == generation and one.starts_line(offset):
+                return place, offset
+        return None
+
+    @staticmethod
+    def replay(files, place, take, damaged):
+        """Give each event from ``place`` on to ``take(event, token of its end)``, and return the token of the end.
+
+        ``place`` is from find(), or None for the beginning of the oldest file. A whole line that is no event of ours
+        does not stop the replay: ``damaged(token of its start)`` is called in its turn.
+        """
+        first, offset = place or (0, None)
+        token = None
+        for one in files[first:]:
+            begin = one.begin if offset is None else offset
+            offset, token = None, token_text(one.generation, begin)
+            for raw, start, end in one.lines(begin):
+                token = token_text(one.generation, end)
+                event = None if raw is None else read_event(raw)
+                if event is None:
+                    damaged(token_text(one.generation, start))
+                else:
+                    take(event, token)
+        return token
+
+    @staticmethod
+    def append(files, events):
+        """Add the events to the current file, all or none, and return the token of the end of each.
+
+        If the one write falls short, or it or the fsync fails, the file is cut back to its old size: no reader sees
+        these bytes, for the lock is held until then.
+        """
+        current = files[-1]
+        lines = [event_line(event) for event in events]
+        data = b''.join(lines)
+        if current.size + len(data) > EVENTS_STOP:
+            raise EventsFull('the events file has reached %d MiB and nothing was written; read on with wait, so that a '
+                             'new file can begin' % (EVENTS_STOP >> 20))
+        if not data:
+            return []
+        try:
+            if os.write(current.fd, data) != len(data):
+                raise OSError(errno.ENOSPC, 'a short write')
+            os.fsync(current.fd)
+        except BaseException:
+            os.ftruncate(current.fd, current.size)
+            os.fsync(current.fd)
+            raise
+        ends = []
+        for line in lines:
+            current.size += len(line)
+            ends.append(token_text(current.generation, current.size))
+        return ends
+
+    def read_record(self):
+        """What was read, by ``wait``: ``(generation, offset)``, or None if nothing was, or if the record is damaged."""
+        try:
+            record = read_json(self.path(READ_NAME), 'the read record')
+        except (FileNotFoundError, Refused):
+            return None
+        if not isinstance(record, dict) or set(record) != {'gen', 'offset', 'at'} or not whole(record['offset']) \
+                or not fits(GENERATION, record['gen']):
+            return None
+        return record['gen'], record['offset']
+
+    def may_start_new_file(self, files):
+        """Is it shown that the file before this one was read to its end? If there is none, nothing can be lost.
+
+        A token of the current file is given only by a ``wait`` that has printed all of the one before.
+        """
+        if not os.path.lexists(self.path(OLD_EVENTS_NAME)):
+            return True
+        record = self.read_record()
+        return len(files) == 2 and record is not None and record[0] == files[-1].generation
+
+    def start_new_file(self, files):
+        """The current file becomes the one before, and a new one names it. After a stop between, files() goes on."""
+        os.replace(self.path(EVENTS_NAME), self.path(OLD_EVENTS_NAME))
+        self.sync_folder()
+        self.begin(files[-1].generation)
+
+
+def counts_of(readings):
+    """``{ID: {source: how often the text of the line stands in that file}}`` of the Readings of read_lines()."""
+    counts = {}
+    for source, one in zip((FROM_REGISTER, FROM_MIGRATION), readings):
+        for name, number in one.copies.items():
+            counts.setdefault(name, {FROM_REGISTER: 0, FROM_MIGRATION: 0})[source] = number
+    return counts
+
+
+def higher(now, then):
+    """Does a line stand in one of the files more often than when it was dropped? Then it was written again."""
+    return any(now[source] > then[source] for source in now)
+
+
+class Progress:
+    """What ``run`` knows of each line: a checkpoint of the events files, true up to the token ``applied``.
+
+    lines: {ID: {first_seen, newest, done, paths, baselines}}, of which ``paths`` is {path: {key, token}}
+    dropped: {ID: {source: copies}}, how often the line's text stood in each file when it was dropped
+    conditions: {key: the time of the last event with it}, for what is not a marker
+    cursors, spools: for the passes; the events say nothing of them
+    """
+    FIELDS = ('applied', 'lines', 'dropped', 'conditions', 'cursors', 'spools')
+
+    def __init__(self):
+        self.applied = None
+        self.lines, self.dropped, self.conditions, self.cursors, self.spools = {}, {}, {}, {}, {}
+
+    @classmethod
+    def load(cls, journal):
+        """The saved one, a new one if there is none, or a refusal if it is damaged."""
+        progress = cls()
+        try:
+            document = read_json(journal.path(PROGRESS_NAME), 'the state file of register mode', PROGRESS_MAX_BYTES)
+        except FileNotFoundError:
+            return progress
+        if not cls.good(document):
+            raise Refused('the state file of register mode is damaged; move %s away, and it is made again from the '
+                          'events files' % PROGRESS_NAME)
+        for field in cls.FIELDS:
+            setattr(progress, field, document[field])
+        return progress
+
+    @classmethod
+    def good(cls, document):
+        def token(value):
+            return value is None or fits(TOKEN, value)
+
+        def every(value, name, member):
+            return isinstance(value, dict) and all(name(key) and member(one) for key, one in value.items())
+
+        def members(value, **wanted):
+            return isinstance(value, dict) and set(value) == set(wanted) and \
+                all(good(value[name]) for name, good in wanted.items())
+
+        def text(value):
+            return plain(value, EVENT_MAX_BYTES)
+
+        def newest(value):
+            return value is None or members(value, state=text, change=text, terminal=lambda v: isinstance(v, bool),
+                                            tag_match=lambda v: isinstance(v, bool), token=lambda v: fits(TOKEN, v))
+
+        def line(value):
+            return members(value, first_seen=whole, newest=newest, done=token,
+                           paths=lambda v: every(v, text, lambda one: members(one, key=text,
+                                                                              token=lambda t: fits(TOKEN, t))),
+                           baselines=lambda v: every(v, text, text))
+        return isinstance(document, dict) and set(document) == {'schema', *cls.FIELDS} \
+            and whole(document['schema']) and document['schema'] == PROGRESS_SCHEMA and token(document['applied']) \
+            and every(document['lines'], lambda name: fits(LINE_ID, name), line) \
+            and every(document['dropped'], lambda name: fits(LINE_ID, name),
+                      lambda one: isinstance(one, dict) and set(one) == {FROM_REGISTER, FROM_MIGRATION}
+                      and all(map(whole, one.values()))) \
+            and every(document['conditions'], text, whole) \
+            and every(document['cursors'], lambda name: fits(USER, name), text) \
+            and every(document['spools'], lambda name: fits(USER, name),
+                      lambda one: members(one, gen=lambda v: fits(GENERATION, v), read=whole))
+
+    def data(self):
+        document = dict({field: getattr(self, field) for field in self.FIELDS}, schema=PROGRESS_SCHEMA)
+        return json.dumps(document, indent=1, sort_keys=True).encode('ascii') + b'\n'
+
+    def save(self, journal):
+        """The caller holds the run lock, and has written and synced every event that this speaks of."""
+        data = self.data()
+        if len(data) > PROGRESS_MAX_BYTES:
+            raise Refused('the state of register mode would be larger than %d MiB' % (PROGRESS_MAX_BYTES >> 20))
+        journal.replace(PROGRESS_NAME, data)
+
+    def line(self, name, now):
+        """The record of a line that is watched, made if it is new."""
+        return self.lines.setdefault(name, {'first_seen': int(now), 'newest': None, 'done': None, 'paths': {},
+                                            'baselines': {}})
+
+    def drop(self, name, counts):
+        self.lines.pop(name, None)
+        self.dropped[name] = dict(counts)
+
+    def settle(self, counts):
+        """Compare the dropped lines with what counts_of() says now, and return the IDs that are open again.
+
+        A higher count in either file opens a line again. A lower one means a trimmed file, and is the new measure.
+        """
+        opened = []
+        for name, then in list(self.dropped.items()):
+            now = counts.get(name)
+            if now is None:
+                del self.dropped[name]  # it stands nowhere: the next line with this text is a new one
+            elif higher(now, then):
+                del self.dropped[name]
+                opened.append(name)
+            else:
+                self.dropped[name] = dict(now)
+        return opened
+
+    def apply(self, event, token, now):
+        """Take in one event of the files. What the lane check reports is not this program's to follow."""
+        kind, evidence, path = event['kind'], event['evidence'], event['path']
+        if event['source'] == 'lane-check':
+            return
+        if kind in DROP_KINDS:
+            self.drop(evidence['line'], {FROM_REGISTER: evidence['copies_register'],
+                                         FROM_MIGRATION: evidence['copies_migration_list']})
+        elif kind in MARKER_KINDS:
+            self.dropped.pop(evidence['line'], None)  # record() writes none for a dropped line: it was opened again
+            line = self.line(evidence['line'], now)
+            if evidence['change'] == 'removed':
+                line['paths'].pop(path, None)
+                return
+            line['paths'][path] = {'key': event['key'], 'token': token}
+            if evidence['state'] == 'QUESTION' and evidence['change'] == 'present-at-start':
+                line['baselines'][path] = event['key']
+            line['newest'] = dict({name: evidence[name] for name in ('state', 'change', 'terminal', 'tag_match')},
+                                  token=token)
+            if evidence['state'] == 'DONE' and evidence['tag_match']:
+                line['done'] = token
+        else:
+            self.conditions[event['key']] = seconds_of(event['at'])
+
+    def forget_unread(self, record):
+        """The files that ``applied`` names are gone: forget every marker event that no ``wait`` had read.
+
+        ``record`` is that of read_record(). If it is in the generation of ``applied``, which is the newest one known
+        here, then all of the older ones was read. Of any other nothing is known, and that is not read.
+        """
+        newest = token_parts(self.applied)[0]
+
+        def was_read(token):
+            generation, offset = token_parts(token)
+            if record is None:
+                return False
+            return offset <= record[1] if generation == record[0] else record[0] == newest
+        for line in self.lines.values():
+            line['paths'] = {path: one for path, one in line['paths'].items() if was_read(one['token'])}
+            if line['newest'] and not was_read(line['newest']['token']):
+                line['newest'] = None
+            if line['done'] and not was_read(line['done']):
+                line['done'] = None
+
+
+class Ledger:
+    """The events files and the state together, for ``run``: the caller holds the run lock.
+
+    The files are the journal and the state is a checkpoint of them. So the order is always: append and sync the
+    events, then save the state; and what others wrote meanwhile is taken in before ``applied`` moves past it.
+    """
+
+    def __init__(self, home, clock=time.time):
+        self.journal, self.clock = Journal(home), clock
+        self.progress = Progress.load(self.journal)
+        #: What was wrong with the files and is in no event yet: the token that is no place in them, and damaged lines.
+        self.replaced, self.damage = None, []
+
+    def event(self, kind, key, **more):
+        return make_event(self.clock(), 'watcher', kind, key, **more)
+
+    def catch_up(self):
+        """At the start of ``run`` and of each pass: take in what is new in the files; start a new file if it is due."""
+        before = self.progress.data()
+        with self.journal.lock():
+            with self.journal.files(writing=True) as files:
+                found = self._take_in(files)
+                due = files[-1].size >= EVENTS_ROTATE
+                begun = due and self.journal.may_start_new_file(files)
+                if begun:  # first, for a full file takes no event any more
+                    self.journal.start_new_file(files)
+                else:
+                    self._write(files, found + (self._near_cap(files[-1]) if due else []))
+            if begun:
+                with self.journal.files(writing=True) as files:
+                    self._write(files, found)
+        if self.progress.data() != before:
+            self.save()
+
+    def _near_cap(self, current):
+        key = compact(['watcher', 'EVENTS-NEAR-CAP', current.generation])
+        if key in self.progress.conditions:
+            return []
+        return [self.event('EVENTS-NEAR-CAP', key,
+                           evidence={'state': 'previous-file-not-read', 'size': current.size})]
+
+    def record(self, events):
+        """Append the events of a pass, then save the state. Returns the events that were written.
+
+        A line that was removed by hand since the pass began gets no marker event any more.
+        """
+        with self.journal.lock():
+            with self.journal.files(writing=True) as files:
+                known = set(self.progress.dropped)
+                found = self._take_in(files)
+                gone = set(self.progress.dropped) - known
+                kept = [event for event in events
+                        if not (event['kind'] in MARKER_KINDS and event['evidence'].get('line') in gone)]
+                self._write(files, found + kept)
+        self.save()
+        return kept
+
+    def save(self):
+        self.progress.save(self.journal)
+
+    def _write(self, files, events):
+        for event, token in zip(events, self.journal.append(files, events)):
+            self._apply(event, token)
+            self.progress.applied = token
+
+    def _take_in(self, files):
+        """Replay what lies behind ``applied``, and return the events that say what was wrong with it."""
+        progress = self.progress
+        place = progress.applied and self.journal.find(files, progress.applied)
+        if progress.applied and not place:
+            self.replaced = progress.applied
+            progress.forget_unread(self.journal.read_record())
+        progress.applied = self.journal.replay(files, place, self._apply, self.damage.append)
+        wrong = []
+        if self.replaced:
+            wrong.append((['watcher', 'events-replaced', self.replaced],
+                          {'state': 'files-replaced', 'applied': self.replaced}))
+        if self.damage:  # one event for all of them, however many there are
+            wrong.append((['watcher', 'events-damaged', self.damage[0]],
+                          {'state': 'damaged-line', 'first': self.damage[0], 'count': len(self.damage)}))
+        name = shown(self.journal.path(EVENTS_NAME), 512)
+        return [self.event('CANNOT-CHECK', compact(key), path=name, evidence=evidence, reasons=['events-replaced'])
+                for key, evidence in wrong]
+
+    def _apply(self, event, token):
+        """Take in an event. One that says what was wrong speaks of all that stands before it, so that is said."""
+        state = event['evidence'].get('state') if event['kind'] == 'CANNOT-CHECK' else None
+        if event['source'] == 'watcher' and state == 'damaged-line':
+            self.damage.clear()
+        elif event['source'] == 'watcher' and state == 'files-replaced' and \
+                event['evidence'].get('applied') == self.replaced:
+            self.replaced = None
+        self.progress.apply(event, token, self.clock())
+
+
+# -------------------------------------------------------------------------------------------------------- emit
+
+REPORT_MEMBERS = {'kind', 'lane', 'task', 'path', 'evidence', 'cannot_check'}
+#: Never dropped by the hourly budget, and not counted in it.
+UNLIMITED = ('LANE-MISSING',)
+
+
+def read_report(raw, source, now):
+    """The event of one JSON object that a caller of ``emit`` gives, or a refusal."""
+    if len(raw) > REPORT_MAX_BYTES:
+        raise Refused('the object is longer than %d bytes' % REPORT_MAX_BYTES)
+    report = strict_json(raw, 'the object')
+    if not isinstance(report, dict):
+        raise Refused('that is not a JSON object')
+    unknown, missing = sorted(set(report) - REPORT_MEMBERS), sorted(REPORT_MEMBERS - set(report))
+    if unknown:
+        raise Refused('the object has an unknown member: %s' % ', '.join(shown(name) for name in unknown[:3]))
+    if missing:
+        raise Refused('the object lacks a member: %s' % ', '.join(missing))
+    kind, evidence = report['kind'], report['evidence']
+    if not isinstance(kind, str) or kind not in KINDS[source] or kind == 'RATE-LIMITED':
+        raise Refused('kind is not one that %s reports' % source)
+    if not isinstance(evidence, dict):
+        raise Refused('evidence is not an object')
+    parts = [report['lane'], report['path'], evidence.get('session'), evidence.get('subkey')]
+    key = compact([source, kind] + ['' if part is None else part for part in parts])
+    event = dict(report, v=EVENTS_VERSION, at=stamp(now), source=source, key=key)
+    fault = event_fault(event, path_limit=512)
+    if fault:
+        raise Refused(fault)
+    event_line(event)  # it refuses one that is too long
+    return event
+
+
+class Memory:
+    """What ``emit`` wrote in the last hour, true up to the token ``applied``. The events files hold it too.
+
+    keys: {lane, or '' for none: {'open': {hash of the key: its last time}, 'ok': the same}}. ``ok`` is for LANE-OK and
+    ``open`` for every other kind. The lane must stand there, for LANE-OK ends the open conditions of one lane.
+    budgets: {lane, or '' for none: {start, written, dropped}}, of which ``dropped`` is {kind: how many}
+    """
+
+    def __init__(self):
+        self.applied, self.keys, self.budgets = None, {}, {}
+
+    @classmethod
+    def load(cls, journal):
+        """The saved one, or an empty one if there is none that can be used: then it is made from the files again."""
+        memory = cls()
+        try:
+            document = read_json(journal.path(MEMORY_NAME), 'the memory of emit')
+        except (FileNotFoundError, Refused):
+            return memory
+        if cls.good(document):
+            memory.applied, memory.keys, memory.budgets = (document[name] for name in ('applied', 'keys', 'budgets'))
+        return memory
+
+    @staticmethod
+    def good(document):
+        def lane(value):
+            return value == '' or fits(USER, value)
+
+        def keys(value):
+            return isinstance(value, dict) and set(value) == {'open', 'ok'} and all(
+                isinstance(some, dict) and all(map(whole, some.values())) for some in value.values())
+
+        def budget(value):
+            return isinstance(value, dict) and set(value) == {'start', 'written', 'dropped'} \
+                and whole(value['start']) and whole(value['written']) and isinstance(value['dropped'], dict) \
+                and all(kind in KINDS['lane-check'] and whole(count, 1) for kind, count in value['dropped'].items())
+        return isinstance(document, dict) and set(document) == {'v', 'applied', 'keys', 'budgets'} \
+            and whole(document['v']) and document['v'] == EVENTS_VERSION and fits(TOKEN, document['applied']) \
+            and isinstance(document['keys'], dict) \
+            and all(lane(name) and keys(some) for name, some in document['keys'].items()) \
+            and isinstance(document['budgets'], dict) \
+            and all(lane(name) and budget(one) for name, one in document['budgets'].items())
+
+    def data(self):
+        return compact({'v': EVENTS_VERSION, 'applied': self.applied, 'keys': self.keys,
+                        'budgets': self.budgets}).encode('ascii') + b'\n'
+
+    @staticmethod
+    def hash(event):
+        return hashlib.sha256(event['key'].encode('ascii')).hexdigest()[:32]
+
+    @staticmethod
+    def recent(then, now):
+        """Within the last hour. A time that lies ahead, since the clock was set back, is not."""
+        return 0 <= now - then < HOUR
+
+    def catch_up(self, journal, files, now):
+        """Take in what the files hold behind ``applied``: all of it, if that is no place in them."""
+        place = self.applied and journal.find(files, self.applied)
+        if not place:
+            self.keys, self.budgets = {}, {}
+        damage, taken = [], itertools.count(1)
+
+        def damaged(token):
+            damage.append(token)
+            self.keys.clear()  # it may have been a LANE-OK: a report too many is better than one too few
+
+        def take(event, _):
+            self.note(event)
+            if next(taken) % (4 * KEYS_MAX) == 0:  # so that a long replay holds no more than that and the bound
+                self.prune_keys(now)
+        self.applied = journal.replay(files, place, take, damaged)
+        self.prune_keys(now)
+        self.budgets = {lane: one for lane, one in self.budgets.items()
+                        if one['dropped'] or self.recent(one['start'], now)}
+        return damage
+
+    def prune_keys(self, now):
+        """Keep the keys of the last hour, and of these the newest."""
+        kept = [(at, lane, which, name) for lane, both in self.keys.items() for which, some in both.items()
+                for name, at in some.items() if self.recent(at, now)]
+        self.keys = {}
+        for at, lane, which, name in sorted(kept)[-KEYS_MAX:]:
+            self.keys.setdefault(lane, {'open': {}, 'ok': {}})[which][name] = at
+
+    def note(self, event):
+        """Take in one event that stands in the file."""
+        if event['source'] != 'lane-check':
+            return
+        kind, lane, at = event['kind'], event['lane'] or '', seconds_of(event['at'])
+        if kind == 'RATE-LIMITED':
+            if event['evidence'].get('state') == 'end':
+                self.budgets.pop(lane, None)
+            elif lane in self.budgets:
+                self.drop(lane, event['evidence'].get('dropped_kind'))
+            return
+        # LANE-OK ends every condition of its lane, and a condition ends its LANE-OK: each is news after the other.
+        this, other = ('ok', 'open') if kind == 'LANE-OK' else ('open', 'ok')
+        known = self.keys.setdefault(lane, {'open': {}, 'ok': {}})
+        known[this][self.hash(event)] = at
+        known[other] = {}
+        if kind in UNLIMITED:
+            return
+        budget = self.budgets.get(lane)
+        if budget is None or not self.recent(budget['start'], at):
+            budget = self.budgets[lane] = {'start': at, 'written': 0, 'dropped': {}}
+        budget['written'] += 1
+
+    def drop(self, lane, kind):
+        if kind in KINDS['lane-check']:
+            dropped = self.budgets[lane]['dropped']
+            dropped[kind] = dropped.get(kind, 0) + 1
+
+    def judge(self, event, now):
+        """``(word, events to write)`` for a report. A drop that writes nothing is counted here, others by note()."""
+        kind, lane = event['kind'], event['lane'] or ''
+        known, budget = self.keys.get(lane, {}).get('ok' if kind == 'LANE-OK' else 'open', {}), self.budgets.get(lane)
+        if self.recent(known.get(self.hash(event), -HOUR), now):
+            return 'unchanged', []
+        before = []
+        if budget and not self.recent(budget['start'], now):
+            if budget['dropped']:
+                counts = {'dropped_' + name.lower().replace('-', '_'): count
+                          for name, count in budget['dropped'].items()}
+                before = [self.limited(event, now, budget, dict(counts, state='end', written=budget['written'],
+                                                                dropped=sum(budget['dropped'].values())))]
+        elif budget and budget['written'] >= BUDGET and kind not in UNLIMITED:
+            if not budget['dropped']:
+                return 'rate-limited', [self.limited(event, now, budget, {'state': 'begin', 'limit': BUDGET,
+                                                                          'dropped_kind': kind})]
+            self.drop(lane, kind)
+            return 'rate-limited', []
+        return 'written', before + [event]
+
+    @staticmethod
+    def limited(event, now, budget, evidence):
+        key = compact([event['source'], 'RATE-LIMITED', event['lane'] or '', evidence['state'], budget['start']])
+        return make_event(now, event['source'], 'RATE-LIMITED', key, event['lane'], evidence=evidence)
+
+
+def emit(home, clock, event):
+    """Write one report, unless it is a repeat or over the budget: ``(word, damaged lines, memory saved)``."""
+    journal = Journal(home)
+    with journal.lock():
+        with journal.files(writing=True) as files:
+            memory = Memory.load(journal)
+            before, now = memory.data(), int(clock())
+            event = dict(event, at=stamp(now))  # it may have waited for the lock
+            damage = memory.catch_up(journal, files, now)
+            word, events = memory.judge(event, now)
+            for one, token in zip(events, journal.append(files, events)):
+                memory.note(one)
+                memory.applied = token
+            memory.prune_keys(now)
+            saved = True
+            if memory.data() != before:
+                try:
+                    journal.replace(MEMORY_NAME, memory.data())
+                except OSError:
+                    saved = False  # the event stands in the file, and the next emit reads it there
+    return word, damage, saved
+
+
+# ------------------------------------------------------------------------------------------------------ remove
+
+def dropped_lines(journal, files, now):
+    """``({ID: copies}, damaged lines)`` of the lines that are dropped, by the saved state and the events after it."""
+    progress, damage = Progress.load(journal), []
+    place = progress.applied and journal.find(files, progress.applied)
+    journal.replay(files, place, lambda event, token: progress.apply(event, token, now), damage.append)
+    return progress.dropped, damage
+
+
+def remove_line(config, home, clock, name):
+    """Drop one line by an event, which ``run`` applies: the state is ``run``'s alone. Returns the damaged lines."""
+    journal = Journal(home)
+    with journal.lock():
+        readings = read_lines(config)
+        counts = counts_of(readings).get(name)
+        with journal.files(writing=True) as files:
+            now = clock()
+            dropped, damage = dropped_lines(journal, files, now)
+            if counts is None or (name in dropped and not higher(counts, dropped[name])):
+                raise Refused('no line that is watched has that id')
+            line = next(one for one in merged(readings) if line_id(one) == name)
+            # A copy that is appended from now on is one more than this, so it opens the line again.
+            evidence = {'line': name, 'copies_register': counts[FROM_REGISTER],
+                        'copies_migration_list': counts[FROM_MIGRATION]}
+            key = compact(['watcher', 'WATCH-REMOVED', name, counts[FROM_REGISTER], counts[FROM_MIGRATION]])
+            journal.append(files, [make_event(now, 'watcher', 'WATCH-REMOVED', key, line.user, line.tag, line.folder,
+                                              evidence)])
+    return damage
 
 
 # ---------------------------------------------------------------------------------------------------- calls
@@ -1649,7 +2522,7 @@ class Watcher:
 
 # ------------------------------------------------------------------------------------------------------- CLI
 
-NOT_YET = '%s is not part of register mode yet: this version checks the register, adds to it and lists it'
+NOT_YET = '%s is not part of register mode yet: this version keeps the register and the events files, and makes no pass'
 
 
 def begin_register(watcher, command):
@@ -1659,19 +2532,29 @@ def begin_register(watcher, command):
         raise Refused(NOT_YET % command)
 
 
-def register_command(config, args):
-    """``add``, ``list`` or ``remove`` in register mode; what is refused is one sentence."""
+def register_command(watcher, args):
+    """``add``, ``list``, ``remove`` or ``emit`` in register mode: its exit code. What is refused is one sentence."""
+    config = watcher.config
+    if args.command == 'emit':
+        return emit_command(watcher, args.source)
     if args.command == 'remove':
-        raise Refused(NOT_YET % args.command)
+        return remove_command(watcher, args.id)
     if args.command == 'add':
         for option, given in (('--blocked', args.blocked), ('--ttl-hours', args.ttl_hours is not None)):
             if given:
                 raise Refused('%s is not used with a register: every BLOCKED and QUESTION name is watched, and the '
                               'config gives ttl_hours' % option)
         print('added %s' % add_line(config, args.user, args.dir, args.done))
-        return
-    readings = read_lines(config)
-    admitted, refused = admit(merged(readings), config)
+        return 0
+    readings, dropped = read_lines(config), {}
+    journal = Journal(watcher.home)
+    if journal.exist():  # list makes no file, not even the lock's
+        with journal.lock(shared=True), journal.files() as files:
+            dropped = dropped_lines(journal, files, watcher.clock())[0]
+    counts = counts_of(readings)
+    lines = [line for line in merged(readings)
+             if line_id(line) not in dropped or higher(counts[line_id(line)], dropped[line_id(line)])]
+    admitted, refused = admit(lines, config)
     for line in admitted:
         print('%s %s %s' % (line_id(line), line_text(line), line.source))
     print('not shown by this version: the age of a line, its newest event, and why it is kept')
@@ -1681,6 +2564,49 @@ def register_command(config, args):
     for source, part in zip((FROM_REGISTER, FROM_MIGRATION), readings):
         if part.unfinished:
             print('donewatch: the last line of the %s has no newline yet and was not read' % source, file=sys.stderr)
+    return 0
+
+
+def say_damage(damage):
+    if damage:
+        print('donewatch: %d damaged lines of the events files were passed over, the first at %s'
+              % (len(damage), damage[0]), file=sys.stderr)
+
+
+def not_written(error):
+    """What stops ``emit`` and ``remove`` when nothing is wrong with what they were given: its exit code."""
+    if isinstance(error, EventsFull):
+        print('donewatch: %s' % error, file=sys.stderr)
+        return 7
+    if isinstance(error, Refused):
+        print('donewatch: refused to start: %s' % error, file=sys.stderr)
+        return 2
+    print('donewatch: nothing was written: %s' % diagnosis(error), file=sys.stderr)
+    return 1
+
+
+def emit_command(watcher, source):
+    raw = sys.stdin.buffer.read(REPORT_MAX_BYTES + 1) if sys.stdin else b''
+    event = read_report(raw, source, watcher.clock())  # a refusal here is one of the object: exit code 3
+    try:
+        word, damage, saved = emit(watcher.home, watcher.clock, event)
+    except (Refused, OSError) as error:
+        return not_written(error)
+    print(word)
+    say_damage(damage)
+    if not saved:
+        print('donewatch: the memory of emit was not saved; the next emit reads the events again', file=sys.stderr)
+    return 0
+
+
+def remove_command(watcher, name):
+    try:
+        damage = remove_line(watcher.config, watcher.home, watcher.clock, name)
+    except (EventsFull, OSError) as error:
+        return not_written(error)
+    print('removed %s' % name)
+    say_damage(damage)
+    return 0
 
 
 def main(argv=None):
@@ -1697,6 +2623,8 @@ def main(argv=None):
     sub.add_parser('list', help='one line per watch')
     remove = sub.add_parser('remove')
     remove.add_argument('id')
+    emit = sub.add_parser('emit', help='register mode: write one report, a JSON object on stdin, to the events file')
+    emit.add_argument('--source', required=True, choices=('lane-check',))
     run = sub.add_parser('run', help='one pass every --interval seconds (%d to %d)' % (INTERVAL_FLOOR, INTERVAL_MAX))
     run.add_argument('--once', action='store_true')
     run.add_argument('--interval', type=int, default=DEFAULT_INTERVAL)
@@ -1708,6 +2636,8 @@ def main(argv=None):
             registered = 'register' in watcher.config
             if registered:
                 begin_register(watcher, args.command)  # it lets no run past
+            elif args.command == 'emit':
+                raise Refused('emit needs register mode, and the config names no register')
             elif args.command == 'run':
                 if args.interval > INTERVAL_MAX:
                     raise Refused('the interval must be at most %d seconds' % INTERVAL_MAX)
@@ -1730,7 +2660,7 @@ def main(argv=None):
                 time.sleep(interval)
     try:
         if registered:
-            register_command(watcher.config, args)
+            return register_command(watcher, args)
         elif args.command == 'add':
             ttl = TTL_DEFAULT_HOURS if args.ttl_hours is None else args.ttl_hours
             print('added %s' % watcher.add(args.user, args.dir, args.done, args.blocked, ttl))
