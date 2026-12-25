@@ -232,6 +232,7 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
 .seg button { border: 0; border-radius: 0; min-height: 30px; font-weight: 500; }
 .seg button + button { border-left: 1px solid var(--line-strong); }
 .seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); font-weight: 600; }
+.filters button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); }
 
 /* ---------- panels & tables ---------- */
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }

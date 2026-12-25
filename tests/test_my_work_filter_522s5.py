@@ -449,6 +449,14 @@ class TheStyleRules(Case):
         """F1: a select as wide as its longest project name still ends at the page's edge."""
         self.assertEqual({'width': 'auto', 'max-width': '100%', 'min-width': '0'}, self.rule('.filters select')[1])
 
+    def test_pressed_only_button_looks_pressed(self):
+        """F2: the pressed `Only X` has its own look, after .seg's rule, from tokens the page already has."""
+        css, rule = self.rule('.filters button[aria-pressed="true"]')
+        self.assertEqual({'background': 'var(--accent-soft)', 'border-color': 'var(--accent)', 'color': 'var(--ink)'}, rule)
+        self.assertLess(css.index('.seg button[aria-pressed="true"]'), css.index('.filters button[aria-pressed="true"]'))
+        for value in rule.values():
+            self.assertIn(value[4:-1] + ':', css)
+
 
 class ClientAccessMatrix(Case):
     def test_access_matrix_client_requests(self):
