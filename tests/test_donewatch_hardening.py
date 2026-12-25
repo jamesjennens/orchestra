@@ -189,6 +189,46 @@ class LaneCallTests(Case):
                 self.assertIn(2, tried)
                 self.assertEqual(before, base.open_fds())
 
+    def check_the_mask_after_a_failure(self, rig, watcher, sigchld):
+        """The mask cannot be put back at the first attempt: an error, but the next pass must not run masked."""
+        mask, me, real, tried = base.blocked(), os.getpid(), signal.pthread_sigmask, []
+
+        def masking(how, signals):
+            if how == signal.SIG_SETMASK and os.getpid() == me:
+                tried.append(1)
+                if len(tried) == 1:
+                    raise ValueError
+            return real(how, signals)
+        try:
+            with sigchld(), mock.patch.object(signal, 'pthread_sigmask', masking):
+                watcher.run_pass()
+                self.assertEqual(mask, base.blocked(), 'an interrupt would never be delivered again')
+                self.assertEqual('1', self.counts(rig.lines, 'errors')[0])
+                said = ' LOOK-FAILED user=lane1 the signals cannot be held back'
+                self.assertEqual(1, len([line for line in rig.lines if line.endswith(said)]), rig.lines)
+                self.assertEqual(['lane1'], [w['user'] for w in watcher.watches()], 'an answer without a mask counted')
+                watcher.run_pass()
+                self.assertEqual(('0', []), (self.counts(rig.lines, 'errors')[0], watcher.watches()))
+        finally:
+            real(signal.SIG_SETMASK, mask)
+
+    @in_fresh_interpreter
+    def test_a_mask_that_is_not_put_back_at_once_after_a_call_is_an_error_and_does_not_stay(self):
+        for how, sigchld in SIGCHLD.items():
+            with self.subTest(sigchld=how):
+                self.check_the_mask_after_a_failure(*self.lane(), sigchld)
+
+    @NEEDS_PROC
+    @in_fresh_interpreter
+    def test_a_mask_that_is_not_put_back_at_once_after_a_look_is_an_error_and_does_not_stay(self):
+        for how, sigchld in SIGCHLD.items():
+            with self.subTest(sigchld=how):
+                rig = base.Rig(self, users=['lane1'])
+                watcher, folder = rig.watcher(own_user='lane1'), rig.folder('lane1', 'a')
+                rig.touch(os.path.join(folder, 'DONE-a'))
+                watcher.add('lane1', folder, 'DONE-a')
+                self.check_the_mask_after_a_failure(rig, watcher, sigchld)
+
     @in_fresh_interpreter
     def test_an_interrupt_from_the_start_never_leaves_the_cleanup_to_a_single_attempt_at_the_mask(self):
         """C-R754-81: Ctrl-C comes while the start is masked, and was raised as the mask was lifted for the call. That
@@ -327,6 +367,18 @@ class LaneCallTests(Case):
                 self.assertEqual((seen_to_end, [] if seen_to_end else made), (reaped, tracked))
                 self.assertIs(donewatch.NotLaunched if name.startswith('the kill') else None, again)
 
+    def test_a_kill_that_is_refused_is_an_ordinary_timeout(self):
+        """sudo is root's, so that is no error of this program: errors= counts it, and no line says that it broke."""
+        fault, _ = self.faults()['the kill']
+        rig, watcher = self.lane()
+        rig.sudo.write_text('#!/bin/sh\n[ "$3" = lane1 ] && exec sleep 30\nshift 4\nexec "$@"\n', encoding='utf-8')
+        watcher.call_timeout = 1
+        with fault, recorded_programs() as programs:
+            watcher.run_pass()
+        self.assertEqual(1, len(self.left_of(programs)))
+        self.assertEqual([], [line for line in rig.lines if ' LOOK-FAILED ' in line])
+        self.assertEqual(('2', '2', '1'), self.counts(rig.lines, 'calls', 'launched', 'errors'))
+
     def test_a_close_that_fails_is_one_error_and_the_other_lane_is_still_looked_at(self):
         fault, _ = self.faults()['the close']
         rig, watcher = self.lane()
@@ -420,6 +472,14 @@ class HelperThreadTests(Case):
                                         self.counts(said.splitlines(), 'errors')[0]), said)
 
     @in_fresh_interpreter
+    def test_where_the_system_lists_no_threads_those_of_python_count(self):
+        self.assertTrue(hasattr(donewatch, 'check_alone'), 'the threads are not looked at')
+        with mock.patch.object(donewatch, 'THREADS', '/proc/there-is-no-such-list'):
+            self.assertIsNone(base.raised(donewatch.check_alone))
+            with helper_thread():
+                self.assertIs(donewatch.NotLaunched, base.raised(donewatch.check_alone))
+
+    @in_fresh_interpreter
     def test_with_a_helper_thread_a_call_that_needs_the_mask_is_not_made(self):
         argv = ['/bin/echo', 'x', '--']
         for how, sigchld in SIGCHLD.items():
@@ -486,6 +546,62 @@ class DiagnosisTests(Case):
         watcher.add('lane2', rig.folder('lane2', 'a'), 'DONE-a')
         watcher.run_pass()
         self.check_line(rig, 'lane2', 'OSError ENOMEM at [a-z_]+:[0-9]+')
+
+    def test_a_call_that_cannot_be_started_says_why(self):
+        """No process is no evidence, and errors= alone does not say that this program had no descriptor left."""
+        cases = {'no descriptor': (OSError(errno.EMFILE, self.TEXT), 'OSError EMFILE at launch:[0-9]+'),
+                 'no process': (BlockingIOError(errno.EAGAIN, self.TEXT), 'BlockingIOError EAGAIN at launch:[0-9]+'),
+                 'no program': (None, 'FileNotFoundError ENOENT at launch:[0-9]+')}
+        for name, (error, what) in cases.items():
+            with self.subTest(name=name):
+                rig, watcher, _ = self.own()
+                watcher.add('lane2', rig.folder('lane2', 'a'), 'DONE-a')
+                if error is None:
+                    rig.sudo.unlink()
+                    watcher.run_pass()
+                else:
+                    with mock.patch.object(subprocess, 'Popen', side_effect=error):
+                        watcher.run_pass()
+                self.check_line(rig, 'lane2', what)
+                self.assertEqual(('1', '0', '0'), self.counts(rig.lines, 'calls', 'launched', 'sudo'))
+
+    @in_fresh_interpreter
+    def test_a_call_that_is_not_made_beside_a_second_thread_says_why(self):
+        rig, watcher, _ = self.own()
+        watcher.add('lane2', rig.folder('lane2', 'a'), 'DONE-a')
+        with base.ignored_sigchld(), helper_thread():
+            watcher.run_pass()
+        self.check_line(rig, 'lane2', 'this process has more than one thread, so the signals cannot be held back')
+
+    def test_a_call_that_waits_for_the_last_one_is_only_counted(self):
+        """Nothing broke in this program: the last call still hangs, and the pass line shows calls > launched."""
+        rig, watcher, _ = self.own(runner=mock.Mock(side_effect=donewatch.NotLaunched))
+        watcher.add('lane2', rig.folder('lane2', 'a'), 'DONE-a')
+        watcher.run_pass()
+        self.assertEqual(('0', '1'), self.counts(rig.lines, 'launched', 'errors'))
+        self.assertEqual(1, len(rig.lines), rig.lines)
+
+    def test_an_error_nobody_expected_at_the_start_of_a_call_does_not_stop_the_pass(self):
+        rig = base.Rig(self, users=['lane1', 'lane2'])
+        watcher, real, broken = rig.watcher(), subprocess.Popen, []
+        for user in ('lane1', 'lane2'):
+            folder = rig.folder(user, 'a')
+            rig.touch(os.path.join(folder, 'DONE-a'))
+            watcher.add(user, folder, 'DONE-a')
+
+        def start(*args, **more):
+            if not broken:
+                broken.append(1)
+                raise MemoryError(self.TEXT)
+            return real(*args, **more)
+        with mock.patch.object(subprocess, 'Popen', start):
+            self.assertIsNone(base.raised(watcher.run_pass))
+        self.check_line(rig, 'lane1', 'MemoryError at launch:[0-9]+')
+        self.assertEqual(['FIRED done lane2'], self.fired(rig.lines))
+
+    def test_a_text_of_this_program_is_cut_too(self):
+        self.assertTrue(hasattr(donewatch, 'diagnosis'), 'nothing says what broke')
+        self.assertEqual('x' * 100 + '...', donewatch.diagnosis(donewatch.Unsure('x' * 5000)))
 
     def test_an_error_nobody_expected_in_a_call_does_not_stop_the_pass(self):
         rig = base.Rig(self, users=['lane1', 'lane2'])
