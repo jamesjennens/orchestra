@@ -56,37 +56,68 @@ def prepare(source, copy, require_sums):
     return stagelib.write_sums(copy, STAGE_SUMS, files), len(files)
 
 
-def clear_receipt(args):
-    """First of all, whatever fails later: an older receipt must not let this stage's message be typed."""
+def keep_folder(text):
+    """--keep-stage without its trailing slashes. It must name a new folder: not empty, not . or .. ."""
+    if text is None:
+        return None
+    path = text.rstrip('/' + os.sep)
+    if not path or os.path.basename(path) in ('.', '..'):
+        raise Refused('--keep-stage %r: give the path of a new folder' % text)
+    return path
+
+
+def check_staging(args, keep):
+    """Every argument of task and into, before anything is made or removed."""
+    stagelib.account(args.user)
+    if not os.path.isdir(args.source):
+        raise Refused('the source %r is not a folder' % args.source)
     if not args.receipt:
         raise Refused('--receipt is empty')
-    if stagelib.inside(args.receipt, args.source):
-        raise Refused('%s is inside the source, which is only read' % args.receipt)
-    if stagelib.read_receipt(args.receipt) is not None:
-        os.unlink(args.receipt)
+    for path, what in ((args.receipt, 'the receipt'), (keep, 'the stage folder')):
+        if path is not None and stagelib.inside(path, args.source):
+            raise Refused('%s %s is inside the source, which is only read' % (what, path))
+    if keep is not None:
+        if stagelib.inside(args.receipt, keep):
+            raise Refused('the receipt %s is inside the stage folder %s' % (args.receipt, keep))
+        if os.path.lexists(keep):
+            raise Refused('%s is already there' % keep)
+    stagelib.read_receipt(args.receipt)                 # anything there that is not a receipt is refused
     parent = os.path.dirname(os.path.abspath(args.receipt))
-    os.makedirs(parent, exist_ok=True)
-    if not os.access(parent, os.W_OK | os.X_OK):
+    if os.path.lexists(parent) and not (os.path.isdir(parent) and os.access(parent, os.W_OK | os.X_OK)):
         raise Refused('the receipt cannot be written in %s' % parent)
 
 
+def make_folders(path, made):
+    """Make the folder path and any folder above it that is missing; add each one made to made."""
+    missing, at = [], os.path.abspath(path)
+    while not os.path.lexists(at):
+        missing.append(at)
+        at = os.path.dirname(at)
+    for each in reversed(missing):
+        os.mkdir(each)
+        made.append(each)
+
+
 def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
-    far = stagelib.lane(stagelib.account(args.user))
-    if not os.path.isdir(args.source):
-        raise Refused('the source %r is not a folder' % args.source)
-    if keep is not None:
-        if stagelib.inside(keep, args.source):
-            raise Refused('%s is inside the source, which is only read' % keep)
-        os.makedirs(os.path.dirname(os.path.abspath(keep)), exist_ok=True)
-        try:
-            os.mkdir(keep)
-        except FileExistsError:
-            raise Refused('%s is already there' % keep)
-        copy = keep
-    else:
-        copy = tempfile.mkdtemp(prefix='stage-')
-    done = False
+    """Stage, once every argument is checked. First of all, whatever fails later, an older receipt goes: it
+    must not let this stage's message be typed (a CLASH with the folder it names, for one)."""
+    far = stagelib.lane(args.user)
+    if stagelib.read_receipt(args.receipt) is not None:
+        os.unlink(args.receipt)
+    made, copy, done = [], None, False
     try:
+        make_folders(os.path.dirname(os.path.abspath(args.receipt)), made)
+        if not os.access(os.path.dirname(os.path.abspath(args.receipt)), os.W_OK | os.X_OK):
+            raise Refused('the receipt cannot be written in %s' % os.path.dirname(os.path.abspath(args.receipt)))
+        if keep is not None:
+            make_folders(os.path.dirname(os.path.abspath(keep)), made)
+            try:
+                os.mkdir(keep)
+            except FileExistsError:
+                raise Refused('%s is already there' % keep)
+            copy = keep
+        else:
+            copy = tempfile.mkdtemp(prefix='stage-')
         sums, count = prepare(args.source, copy, args.require_sums)
         if open_to_all:
             stagelib.change_modes(copy, stagelib.readable_by_all)
@@ -97,22 +128,32 @@ def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
         stagelib.write_receipt(args.receipt, args.user, staged, sums, count)
         done = True
     finally:
-        if keep is None or not done:
+        if not done:
+            if copy is not None:
+                stagelib.remove_tree(copy)
+            for folder in reversed(made):           # a refused run leaves no folder that it made
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    pass
+        elif keep is None:
             stagelib.remove_tree(copy)
     print('staged %s stage=%s files=%d' % (staged, sums[:8], count))
     return 0
 
 
 def task(args):
-    clear_receipt(args)
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', args.task):
         raise Refused('not a task folder name: %r' % args.task)
+    check_staging(args, None)
     return stage(args, 'work/' + args.task, ('in', 'work/tmp', 'out'), 'in')
 
 
 def into(args):
-    clear_receipt(args)
-    return stage(args, stagelib.far_path(args.dest), keep=args.keep_stage, open_to_all=True)
+    dest = stagelib.far_path(args.dest)
+    keep = keep_folder(args.keep_stage)
+    check_staging(args, keep)
+    return stage(args, dest, keep=keep, open_to_all=True)
 
 
 def type_(args):
@@ -150,7 +191,8 @@ def main(argv=None):
     staging = argparse.ArgumentParser(add_help=False)
     staging.add_argument('--user', required=True, help="the lane's account on this host")
     staging.add_argument('--receipt', required=True, metavar='R',
-                         help='the receipt to write here, last of all; an older one is removed first')
+                         help='the receipt to write here, last of all; an older one is removed first, once '
+                              'the arguments are checked')
     staging.add_argument('--require-sums', action='store_true',
                          help='refuse a source without a top-level SHA256SUMS')
     staging.add_argument('source', metavar='SRC', help='the folder to stage; it is only read')

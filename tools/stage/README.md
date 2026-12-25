@@ -35,11 +35,11 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
     python3 stage.py type --user U --dest IN --receipt R -- TYPER ARGS...
 
 An exit code is lost under `;`, in a pipe into `tail`, and where the shell suspends `set -e`. So a stage also
-writes a **receipt** at R, last of all, and removes an older one first of all. The gate runs TYPER only if R
-is there, names this user and this folder, and the folder still has exactly the staged files, read as the
-lane. IN may not be a symbolic link, and its physical path must be the one in the receipt. It then renames
-R to `R.used`, so a receipt works once, and passes TYPER's exit code on. Otherwise
-TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
+writes a **receipt** at R, last of all, and removes an older one first of all, as soon as its arguments are
+checked. The gate runs TYPER only if R is there, names this user and this folder, and the folder still has
+exactly the staged files, read as the lane. IN may not be a symbolic link, and its physical path must be the
+one in the receipt. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on.
+Otherwise TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
 
 A typer that is called directly skips the gate. R is never written over a file that is not a receipt.
 
@@ -50,7 +50,13 @@ A typer that is called directly skips the gate. R is never written over a file t
 
 The function runs `stage.py into` in a subshell. It changes none of the caller's variables, nor its folder or
 shell options, and a failure is its exit status, never an `exit` of the caller. S is the checked copy on this
-side: it must not exist yet, is kept after a good stage and is removed after a failed one. Source the file by
+side: it must not exist yet, is kept after a good stage and is removed after a failed one. Trailing slashes
+on S are dropped, and an S that names no new folder (empty, `.`, `..`, `/`) is refused before anything
+runs. The same holds for `--keep-stage`, and the receipt may not lie inside that folder.
+
+Every argument is checked before anything is made or removed. So a run refused at its arguments leaves even
+an older receipt in place (it names its own user, folder and digest, so the gate lets it type only for that
+folder), and a run refused later removes the receipt and every folder it made on this side. Source the file by
 its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first.
 
 ## `pm_deliver.py pull`: copy a lane's delivery
