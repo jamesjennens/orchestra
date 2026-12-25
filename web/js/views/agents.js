@@ -1822,7 +1822,7 @@ function readWizardStorage() {
   } catch { return null; }
 }
 
-// The open wizards: { dispose, holdsSecret }.
+// The open wizards: { dispose, state }.
 const activeSetupWizards = new Set();
 // kittrial-5bb.597 r2: new secrets issued while another one is on screen, each { ctx, source, options, owner }. A
 // secret is shown once, so nothing but the person takes it away: the next one opens when they close the one shown.
@@ -2021,17 +2021,20 @@ function issueBlock(ctx, agent, payload, wizard) {
   return block;
 }
 
-function setupDialog(ctx, source, options = {}) {
-  const { secret = null, certificate = null, created = false, issued = null } = options;
-  // A wizard with a secret in hand is never replaced. A toast is drawn inside the open dialog, so it is seen.
-  if ([...activeSetupWizards].some((wizard) => wizard.holdsSecret())) {
-    const name = (source && source.agent && (source.agent.display_name || source.agent.name)) || 'another agent';
-    if (secret) {
-      waitingSecrets.push({ ctx, source, options, owner: routeOwner(ctx) });
-      toast(`The new secret for ${name} is shown when you close this one.`, 'crit');
-    } else toast(`Save the secret shown here first. The set-up for ${name} was not opened: open it again after you close this one.`, 'crit');
-    return null;
-  }
+// A wizard with a secret in hand is never replaced: true when the set-up asked for was refused, or its own new secret
+// was put in the queue. The toast is drawn inside the open dialog, so it is seen.
+function shownSecretStays(ctx, source, options = {}) {
+  if (![...activeSetupWizards].some((wizard) => wizard.state.secretValue)) return false;
+  const name = (source && source.agent && (source.agent.display_name || source.agent.name)) || 'another agent';
+  if (options.secret) {
+    waitingSecrets.push({ ctx, source, options, owner: routeOwner(ctx) });
+    toast(`The new secret for ${name} is shown when you close this one.`, 'crit');
+  } else toast(`Save the secret shown here first. The set-up for ${name} was not opened: open it again after you close this one.`, 'crit');
+  return true;
+}
+
+function setupDialog(ctx, source, { secret = null, certificate = null, created = false, issued = null } = {}) {
+  if (shownSecretStays(ctx, source, arguments[2])) return null;
   closeSetupWizard();
   let payload = setupText.secretlessPayload(source, location.origin);
   const hasCertificate = Boolean(certificate);
@@ -2525,7 +2528,7 @@ function setupDialog(ctx, source, options = {}) {
 
   const owner = routeOwner(ctx);
   let disposed = false;
-  const entry = { dispose, holdsSecret: () => Boolean(state.secretValue) };
+  const entry = { dispose, state };
   const onHashChange = () => {
     if (!owner.isCurrent()) dispose();
   };
