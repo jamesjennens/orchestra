@@ -120,6 +120,7 @@ function unreadReason(ctx, pid) {
     : found.archived ? 'My work does not read archived projects.'
       : !askedProjects(ctx).includes(found) ? `My work read your first ${ME_WORK_MAX_PROJECTS} projects; ${name} is not among them.`
         : `${name} could not be read just now.`;
+  if (found.usable === false) return why;   // its pages do not open, so no link (as in the directory below)
   return [why, ' ', h('a', { href: ctx.href('/p/' + pid) }, `Open ${name}'s Tasks page.`)];
 }
 
@@ -151,7 +152,8 @@ export async function home(ctx) {
   if (!ctx.projects.length) return welcome(ctx);
   // Taken before the reads: the filter in the address, and this render, so a late click writes on no later page.
   const view = typeof ctx.currentView === 'function' ? ctx.currentView() : undefined;
-  const asked = decodeProjectFilter(ctx.query ? ctx.query.get('project') : null);
+  // A blank value names no project: no filter.
+  const asked = (decodeProjectFilter(((ctx.query && ctx.query.get('project')) || '').trim()) || '').trim() || null;
   // Read once: ctx.rememberedProject() forgets a project this page's list lacks, and another tab may have joined and
   // remembered one since, so a redraw must not ask again.
   const last = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;

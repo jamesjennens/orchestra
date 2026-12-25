@@ -139,6 +139,17 @@ class UnfilteredPage(Case):
             self.assertSameBytes(want['main'], got['main'], name)
             self.assertEqual(want['requests'], got['requests'], name)
 
+    def test_blank_project_means_no_filter(self):
+        """F7: ?project= is trimmed, and a blank one is the unfiltered page."""
+        seen = self.seen('blanks')
+        want = golden()['variants']['owner/complete']
+        self.assertEqual(3, len(seen.get('blank') or {}))
+        for query, got in seen['blank'].items():
+            self.assertSameBytes(want['main'], got['main'], query)
+            self.assertEqual(want['requests'], got['requests'], query)
+        self.assertEqual(BETA_ROWS, seen['padded']['tables'])
+        self.assertEqual(['Showing: tasks in Beta · ' + OTHERS], seen['padded']['showing'])
+
     def test_unfiltered_requests_equal_base(self):
         """[guard] The load makes the base's requests, queries included."""
         seen = self.seen('unfiltered')
@@ -423,6 +434,10 @@ class WhatMyWorkDidNotRead(Case):
             self.assertEqual(text, unread.get('text'), case)
             links = [] if case == 'unknown' else [['#/p/' + self.PIDS[case], 'Open %s\'s Tasks page.' % self.NAMES[case]]]
             self.assertEqual(links, unread['links'], case)
+
+    def test_unusable_project_is_not_linked(self):
+        """F7: a project that cannot be opened keeps its reason and gets no link."""
+        self.assertEqual({'text': 'Gamma could not be read just now.', 'links': []}, self.seen('unusable').get('unread'))
 
     def test_unread_project_option(self):
         """C4: the select alone, its extra option selected, no `Only X`; the select returns to all."""

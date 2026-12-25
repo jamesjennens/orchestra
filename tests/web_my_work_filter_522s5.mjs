@@ -338,6 +338,19 @@ if (mode === 'all') {
     return seen;
   });
 
+  // The unread project cannot be opened either.
+  await section('unusable', async () => {
+    const projects = projectsFor('owner').map((p) => (p.id === 'gamma' ? { ...p, usable: false } : p));
+    return look(await boot('#/?project=gamma', { projects, remembered: 'alpha', work: INCOMPLETE }));
+  });
+
+  // Blanks around a project's id, and nothing but blanks.
+  await section('blanks', async () => {
+    const seen = {};
+    for (const query of ['%20', '+%09', 'id:%20']) seen[query] = unfiltered(await boot('#/?project=' + query, { remembered: 'alpha' }));
+    return { blank: seen, padded: look(await boot('#/?project=%20beta%20', { remembered: 'alpha' })) };
+  });
+
   // The server cut the rows (100 a list) or a read was incomplete: a filtered list may lack rows.
   await section('cut', async () => {
     const page = await boot('#/?project=delta', { remembered: 'alpha', work: { truncated: true } });
