@@ -67,8 +67,10 @@ space that was not quoted cannot slip by.
 
 (`pm-deliver.sh` runs the same program.) Always in this order:
 
-1. ssh call A, as the lane: the marker is there, there are only files and folders, and `sha256sum -c --strict
-   SHA256SUMS` passes. It answers in fixed lines. **Any other byte is a refusal**, so a login script that
+1. ssh call A, as the lane: the marker is there, there are only files and folders, no file has a second name
+   (a hard link), no name holds a control character or a backslash, every line of SHA256SUMS is a plain
+   line with a relative name that stays in the folder (no `/...`, no `..`, no escaped line), and only then
+   `sha256sum -c --strict SHA256SUMS` passes. It answers in fixed lines. **Any other byte is a refusal**, so a login script that
    prints on that host stops the copy here.
 2. ssh call B: `sudo -n -u LANE tar -C OUTDIR -cf - .` and nothing else. Never add an `echo` or a check to it.
 3. The stream must be one whole archive with only zeros after it. Tar readers pass over stray bytes between
@@ -80,7 +82,8 @@ space that was not quoted cannot slip by.
 
 The folder that holds NAME may not be, or pass through, a symbolic link. On failure there is no NAME,
 stdout is empty and the reason is on stderr. A partial folder that is left beside
-it is named there, for you to remove. Links are refused, also hard links: a lane delivers plain files.
+it is named there, for you to remove. Links are refused, also hard links: a lane delivers plain files. Call
+A refuses those, so nothing is copied for them.
 
 ## `pm_deliver.py push`: copy a locked delivery to another host
 

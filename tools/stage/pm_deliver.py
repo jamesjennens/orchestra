@@ -32,10 +32,22 @@ from stagelib import SOURCE_SUMS, Refused  # noqa: E402
 PROGRAM = 'pm_deliver.py'
 LANE_SUMS = 'SHA256SUMS.lane'
 
-#: out folder, marker, sums name.
+#: out folder, marker, sums name. Before sha256sum -c opens anything: no hard link (tar would send its second
+#: name as a link), no name that a sums file must escape, and only plain sums lines with relative names that
+#: stay in the folder (sha256sum -c opens whatever a line names, /etc/hosts or ../x as well).
 CHECKS = r'''
 cd -- "$1" || exit 1
 { [ -f "$2" ] && [ ! -L "$2" ]; } || no "$1 has no marker $2"
+{ [ -f "$3" ] && [ ! -L "$3" ]; } || no "$1 has no file $3"
+hard=$(find . -type f -links +1 -print) || exit 1
+[ -z "$hard" ] || no "a hard link (a file with more than one name) in $1: $hard"
+odd=$(find . \( -name '*[[:cntrl:]]*' -o -name '*\\*' \) -print) || exit 1
+[ -z "$odd" ] || no "a name with a control character or a backslash in $1, which a sums file must escape"
+grep -n -v -E -e '^[0-9a-fA-F]{64} [ *][^/]' -- "$3" >&2
+case $? in 0) no "$3 in $1 has a line above that is not a plain relative sums line (absolute or escaped?)" ;;
+  1) ;; *) exit 1 ;; esac
+grep -n -E -e '^[0-9a-fA-F]{64} [ *](.*/)?[.][.](/|$)' -- "$3" >&2
+case $? in 0) no "$3 in $1 has a line above whose name leaves the folder (..)" ;; 1) ;; *) exit 1 ;; esac
 inspect "$1" "$3"
 printf 'checked\n%s\n%s\nend\n' "$got" "$n"
 '''
