@@ -481,9 +481,11 @@ def review_chain(issue, operators=None, journal=None):
     """The task's contributions, oldest first, each with a ``state``: ``live``, ``withdrawn`` or ``superseded``.
 
     After operator voids, as every reader sees them. Raises where the history cannot be reconciled.
+    ``operators`` of None names nobody, as an empty list does: no void counts, and the environment's
+    ``ORCHESTRA_OPERATORS`` is never asked.
     """
     from review_workflow import history, projection
-    chain = history(issue, operators, journal)
+    chain = history(issue, () if operators is None else operators, journal)
     projection(*chain)                                       # judges the chain as every reader does
     ended = {}
     for payload, comment in chain[0]:
@@ -509,9 +511,9 @@ def check_tested(payload, gate, chain, *, actor, assignee, files, task, operator
     project without a gate, is written as it always was.
 
     ``operators`` of None is a list that was not read: this refuses with ``the operator list is unreadable``
-    and calls no ``chain()``, which would take the operators of its voids from the environment. An empty list
-    was read, and names nobody. A caller that passes no gate either, and no field, is not refused for it: its
-    ``chain`` is called, and must itself judge the voids by a list (``lifecycle.apply_native`` by an empty one).
+    and calls no ``chain()``. An empty list was read, and names nobody. A caller that passes no gate either, and
+    no field, is not refused for it: its ``chain`` is called, and :func:`review_chain` then judges the voids by an
+    empty list, never by the environment's.
     """
     lead = TESTED + ' refused: '
     as_before = gate is _NOT_PASSED and fact_field(payload) is None
