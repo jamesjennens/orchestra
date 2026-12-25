@@ -57,6 +57,13 @@ _EXPECTED_UNIT_JOB_BYTES = (
     b"        with:\n"
     b"          python-version: ${{ matrix.python }}\n"
     b"      - run: python -X utf8 tests/run_ci.py\n"
+    b"      # The per-test result file (kittrial-2lqz), kept for a failed run too: an approval names it.\n"
+    b"      - uses: actions/upload-artifact@v6\n"
+    b"        if: always()\n"
+    b"        with:\n"
+    b"          name: test-results-${{ matrix.os }}-${{ matrix.python }}\n"
+    b"          path: dist/test-results.json\n"
+    b"          if-no-files-found: error\n"
 )
 
 
@@ -691,7 +698,7 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
         self.assertIn('--native --shard "${{ matrix.shard }}" --shards 8', text)
         self.assertNotIn('actions/cache', text)
         # Release depends on both unit and native.
-        self.assertIn('needs: [unit, native]', text)
+        self.assertIn('needs: [unit, native, clock-shift]', text)
 
         # CLI argument parser covers --opt=value spelling as well as --opt value.
         with tempfile.TemporaryDirectory(prefix='native-ci-cli-') as tmp:

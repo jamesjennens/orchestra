@@ -922,7 +922,9 @@ def main(argv=None):
         # newline cannot glue onto 'CI summary:' and hide it from ^CI summary: collectors.
         sys.stdout.flush()
         sys.stderr.flush()
-        print('\nCI summary: ' + ' '.join(parts), flush=True)
+        # A run with no options keeps its stdout the suite's own (kittrial-2lqz): there it goes to stderr.
+        plain = not (sys.argv[1:] if argv is None else argv)
+        print('\nCI summary: ' + ' '.join(parts), file=sys.stderr if plain else sys.stdout, flush=True)
 
         if args.native and (real_bd_skips or disallowed_skips):
             other_unlisted = [(case, reason) for case, reason in disallowed_skips if not is_real_bd_skip(reason)]
