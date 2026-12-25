@@ -32,6 +32,14 @@ import supervisor
 TOKEN = 'tok-secret-7f3a9c1e5b'
 POSIX_ONLY = {'fcntl', 'pwd', 'grp', 'termios', 'tty', 'pty', 'resource', 'curses', 'readline', 'posix', 'syslog'}
 LANE = 'usr_0123456789abcdef'
+#: What the tmux adapter asks first in every call: whose pane the target is (kittrial-5bb.755 S3), on which server
+#: (R755-13). The fakes below answer as server pid 100, started at 200.
+RESOLVE = '#{session_name} #{pane_id} #{pid} #{start_time}'
+#: The one condition of the typing command: copy or scroll mode, a dead pane, input turned off (R755-10), or a
+#: window with synchronize-panes on (R755-12).
+BLOCKED = '#{||:#{pane_in_mode},#{||:#{pane_dead},#{||:#{pane_input_off},#{pane_synchronized}}}}'
+#: ... and only on the server the pane was found on; another one counts as blocked (R755-13).
+CONDITION = '#{?#{&&:#{==:#{pid},100},#{==:#{start_time},200}},' + BLOCKED + ',1}'
 
 
 class FakeTerminal(supervisor.Terminal):
@@ -147,11 +155,27 @@ class TypingTests(unittest.TestCase):
                               ((0, ''), False), ((1, supervisor.TYPED + '\n'), False)):
             with self.subTest(answer=answer):
                 terminal, calls = supervisor.TmuxTerminal('%1'), []
-                terminal._run = lambda *args, answer=answer: calls.append(args) or answer
+                terminal._run = lambda *args, answer=answer: calls.append(args) or (
+                    (0, 'a %1 100 200\n') if args[-1] == RESOLVE else answer)
                 self.assertEqual(typed, terminal.type_line('it\'s "x" $HOME; #{a}'))
-                self.assertEqual(1, len(calls))
-                self.assertEqual(('if-shell', '-F', '-t', '%1', '#{||:#{pane_in_mode},#{pane_dead}}'), calls[0][:5])
-                self.assertIn('-l "it\'s \\"x\\" \\$HOME\\; \\#{a}"', calls[0][6])
+                self.assertEqual(2, len(calls))  # the lookup (kittrial-5bb.755 S3), then the ONE command that types
+                self.assertEqual(('display-message', '-p', '-t', '%1', RESOLVE), calls[0])
+                self.assertEqual(('if-shell', '-F', '-t', '%1', CONDITION), calls[1][:5])
+                self.assertIn('-l -- "it\'s \\"x\\" \\$HOME\\; \\#{a}"', calls[1][6])
+
+    def test_the_tmux_adapter_respawns_only_on_its_server_and_only_says_so_when_that_branch_ran(self):
+        # R755-13: the respawn is the branch of an if-shell on the server found at the lookup, in ONE tmux command.
+        for answer, respawned in (((0, supervisor.RESPAWNED + '\n'), True), ((0, supervisor.REFUSED + '\n'), False),
+                                  ((0, ''), False), ((1, supervisor.RESPAWNED + '\n'), False)):
+            with self.subTest(answer=answer):
+                terminal, calls = supervisor.TmuxTerminal('%1'), []
+                terminal._run = lambda *args, answer=answer: calls.append(args) or (
+                    (0, 'a %1 100 200\n') if args[-1] == RESOLVE else answer)
+                self.assertEqual(respawned, terminal.restart(['copilot', '--resume']))
+                self.assertEqual(2, len(calls))
+                self.assertEqual(('if-shell', '-F', '-t', '%1', '#{&&:#{==:#{pid},100},#{==:#{start_time},200}}',
+                                  'respawn-pane -k -t %1 "copilot --resume" ; display-message -p orchestra-respawned',
+                                  'display-message -p orchestra-refused'), calls[1])
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
     def test_on_a_private_tmux_server_the_text_is_typed_when_free_and_nothing_is_typed_in_copy_mode(self):
@@ -163,7 +187,7 @@ class TypingTests(unittest.TestCase):
             self.addCleanup(subprocess.call, ['tmux', 'kill-server'], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, env=dict(os.environ))
             subprocess.check_call(['tmux', 'new-session', '-d', '-s', 'a', '-x', '120', '-y', '20', 'cat'])
-            terminal = supervisor.TmuxTerminal('a')
+            terminal = supervisor.TmuxTerminal('=a:')
             time.sleep(0.3)
             self.assertTrue(terminal.type_line('free: it\'s "ok" $X; #{y}'))
             time.sleep(0.3)
@@ -176,18 +200,23 @@ class TypingTests(unittest.TestCase):
             self.assertNotIn('blocked text', terminal.screen())
 
     def test_the_tmux_adapter_calls_a_pane_blocked_unless_tmux_says_it_is_in_no_mode_and_alive(self):
-        for answer, blocked in (((0, '0 0\n'), False), ((0, '1 0\n'), True), ((0, '0 1\n'), True),
-                                ((0, ''), True), ((1, ''), True), ((0, 'x'), True)):
+        for answer, blocked in (((0, '100 200 0 0 0 0\n'), False), ((0, '100 200 1 0 0 0\n'), True),
+                                ((0, '100 200 0 1 0 0\n'), True), ((0, '100 200 0 0 1 0\n'), True),
+                                ((0, '100 200 0 0 0 1\n'), True), ((0, '100 200 0 0 0\n'), True),
+                                ((0, '101 200 0 0 0 0\n'), True), ((0, '100 201 0 0 0 0\n'), True),
+                                ((0, '0 0 0 0\n'), True), ((0, ''), True), ((1, ''), True), ((0, 'x'), True)):
             with self.subTest(answer=answer):
                 terminal = supervisor.TmuxTerminal('%1')
-                terminal._run = lambda *args, answer=answer: answer
+                terminal._run = lambda *args, answer=answer: (0, 'a %1 100 200\n') if args[-1] == RESOLVE else answer
                 self.assertEqual(blocked, terminal.blocked())
 
     def test_what_a_pane_shows_is_decoded_with_replacement_never_an_error(self):
-        done = subprocess.CompletedProcess(['tmux'], 0, stdout=b'caf\xc3\xa9 \xff\xfe\n> ', stderr=b'')
-        with mock.patch.object(supervisor.subprocess, 'run', return_value=done):
+        def run(args, **_):
+            shown = b'a %1 100 200\n' if args[-1] == RESOLVE else b'caf\xc3\xa9 \xff\xfe\n> \n100 200\n'
+            return subprocess.CompletedProcess(args, 0, stdout=shown, stderr=b'')
+        with mock.patch.object(supervisor.subprocess, 'run', side_effect=run):
             shown = supervisor.TmuxTerminal('%1').screen()
-        self.assertEqual('caf\u00e9 \ufffd\ufffd\n> ', shown)
+        self.assertEqual('caf\u00e9 \ufffd\ufffd\n> \n', shown)
 
     def test_the_prompt_must_be_the_whole_last_line(self):
         for screen in ('user> rm -rf x', '> and more', 'text\n>> '):

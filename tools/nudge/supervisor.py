@@ -12,6 +12,7 @@ The terminal is behind the ``Terminal`` interface; ``TmuxTerminal`` is the one a
 Nothing here imports a POSIX-only module at module level.
 """
 import argparse
+import copy
 import errno
 import json
 import os
@@ -31,17 +32,51 @@ POLL_FLOOR = 30
 #: A lane that was typed to this recently is not typed to again (the outcome is ``coalesced``).
 COALESCE_SECONDS = 5 * 60
 RESTART_WAIT = 60
+#: The only tmux targets accepted (kittrial-5bb.755): ``=SESSION:`` or a ``%N`` pane id. A window or pane number is
+#: refused: tmux 3.2a answers a missing one with another pane, and reads a number as the start of a window name.
+EXACT_TARGET = re.compile(r'%[0-9]+|=[A-Za-z0-9_-]{1,64}:')
+TARGET_RULE = ('the target must be exact: =SESSION: (SESSION is 1 to 64 letters, digits, _ or -, ASCII only) '
+               'or a %N pane id')
+#: What tmux is asked about a target before anything is done with it: the session's name and the pane's id, and
+#: which tmux server answered (its pid and start time): a %N is unique only within one server's life (R755-13).
+IDENTITY_FORMAT = '#{session_name} #{pane_id} #{pid} #{start_time}'
+IDENTITY = re.compile(r'(.*) (%[0-9]+) ([0-9]+) ([0-9]+)\n?')
+SERVER_FORMAT = '#{pid} #{start_time}'
+COMMAND_RULE = 'start_command must be a list of one or more strings, or left out'
+#: respawn-pane would read a program that starts with "-" as one of its own options (C-R755-20).
+PROGRAM_RULE = 'the program of start_command must not start with "-"; give the program as a path, such as ./-x'
+
+
+def exact_target(target):
+    return isinstance(target, str) and EXACT_TARGET.fullmatch(target) is not None
+
+
+def usable_command(command):
+    """A non-empty list of strings, each of which can be an argument of a process and a word of tmux's command
+    language: no NUL, and strict UTF-8. A lone surrogate is refused, also one that os.fsencode would turn back into
+    an undecodable byte: tmux would get text that is not UTF-8 (C-R755-21)."""
+    try:
+        return isinstance(command, list) and bool(command) and all(
+            isinstance(part, str) and b'\0' not in part.encode('utf-8') for part in command)
+    except UnicodeEncodeError:
+        return False
 
 
 class Refused(Exception):
-    """The supervisor will not start, or will not type: the sentence says why and never holds the token."""
+    """The supervisor will not start, or will not type: the sentence says why and never holds the token.
+    A refusal of the config holds no text from the config at all: a lane is named by its position."""
 
 
 class Terminal:
-    """What the supervisor needs from a terminal. An adapter implements these four; a test fakes them."""
+    """What the supervisor needs from a terminal. An adapter implements these; a test fakes them."""
 
     def exists(self):
         raise NotImplementedError
+
+    def held(self):
+        """The terminal as it is now, for the whole of one request, or ``None`` when there is none. An adapter whose
+        target can come to mean another terminal returns one that stays on the terminal found here."""
+        return self if self.exists() else None
 
     def foreground(self):
         """The name of the process in the foreground of the terminal, or ``None``."""
@@ -52,7 +87,7 @@ class Terminal:
         raise NotImplementedError
 
     def blocked(self):
-        """True when typed keys would not reach the program (a scroll or copy mode, a dead pane)."""
+        """True when typed keys would not reach the program (a scroll or copy mode, a dead pane, input turned off)."""
         return False
 
     def type_line(self, text):
@@ -61,43 +96,107 @@ class Terminal:
         raise NotImplementedError
 
     def restart(self, command):
-        """Stop what runs in the terminal and start ``command`` (a list of arguments) there."""
+        """Stop what runs in the terminal and start ``command`` (a list of arguments) there. False if the
+        terminal is gone or declined, in which case nothing was started."""
         raise NotImplementedError
 
 
 #: What the single tmux command prints to say which branch ran.
-TYPED, REFUSED = 'orchestra-typed', 'orchestra-refused'
+TYPED, REFUSED, RESPAWNED = 'orchestra-typed', 'orchestra-refused', 'orchestra-respawned'
 
 
 class TmuxTerminal(Terminal):
-    BLOCKED_FORMAT = '#{||:#{pane_in_mode},#{pane_dead}}'
+    BLOCKED_FORMAT = '#{||:#{pane_in_mode},#{||:#{pane_dead},#{||:#{pane_input_off},#{pane_synchronized}}}}'
 
     def __init__(self, target, tmux='tmux'):
+        if not exact_target(target):
+            # The sentence never repeats the target: it is the operator's text, not ours.
+            raise ValueError(TARGET_RULE)
         self.target, self.tmux = target, tmux
+        # The server the pane was found on, (pid, start_time); set on the copy that held() returns.
+        self.server = None
 
     def _run(self, *args):
         done = subprocess.run([self.tmux] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         # Whatever a pane shows is text to read, never a reason to die: undecodable bytes are replaced.
         return done.returncode, done.stdout.decode('utf-8', 'replace')
 
+    def _pane(self):
+        """``(%N, server)`` for the target's pane, or ``None`` when there is no such session or pane.
+
+        tmux 3.2a can answer a target that is gone with rc 0 and blanks, or with another pane, so the answer
+        counts only when it names the target itself. A held terminal also needs the server it was found on:
+        a replacement server numbers its panes from %0 again, so its pane counts as gone. Every call acts by
+        this id, never by the name again, and checks the server again in the same tmux command as its action."""
+        code, out = self._run('display-message', '-p', '-t', self.target, IDENTITY_FORMAT)
+        found = IDENTITY.fullmatch(out) if code == 0 else None
+        if found is None:
+            return None
+        session, pane, pid, start = found.groups()
+        if self.server is not None and (pid, start) != self.server:
+            return None
+        return (pane, (pid, start)) if self.target in (pane, '=%s:' % session) else None
+
+    @staticmethod
+    def _same_server(server):
+        """A tmux condition that is 1 only on the server ``(pid, start_time)``."""
+        return '#{&&:#{==:#{pid},%s},#{==:#{start_time},%s}}' % server
+
+    @staticmethod
+    def _from(server, out):
+        """What follows the first line of ``out`` when that line names ``server``, else ``None`` (it is gone)."""
+        first, _, rest = out.partition('\n')
+        return rest if first.split() == list(server) else None
+
     def exists(self):
         try:
-            return self._run('display-message', '-p', '-t', self.target, '#{pane_id}')[0] == 0
+            return self._pane() is not None
         except (OSError, subprocess.SubprocessError):
             return False
 
+    def held(self):
+        # The name is looked up here once per request: from now on the target is the %N on this server, so
+        # another pane that becomes the session's active one, or a pane of a replacement server, is never
+        # checked, restarted or typed to in place of this one.
+        found = self._pane()
+        if found is None:
+            return None
+        terminal = copy.copy(self)
+        terminal.target, terminal.server = found
+        return terminal
+
     def foreground(self):
-        code, out = self._run('display-message', '-p', '-t', self.target, '#{pane_current_command}')
-        return out.strip() or None if code == 0 else None
+        found = self._pane()
+        if found is None:
+            return None
+        pane, server = found
+        code, out = self._run('display-message', '-p', '-t', pane, SERVER_FORMAT + '\n#{pane_current_command}')
+        shown = self._from(server, out) if code == 0 else None
+        return (shown.strip() or None) if shown is not None else None
 
     def screen(self):
-        code, out = self._run('capture-pane', '-p', '-t', self.target)
-        return out if code == 0 else ''
+        found = self._pane()
+        if found is None:
+            return ''
+        pane, server = found
+        # One tmux command: the server line after the screen is printed by the same server that captured it.
+        code, out = self._run('capture-pane', '-p', '-t', pane, ';', 'display-message', '-p', '-t', pane, SERVER_FORMAT)
+        if code != 0 or not out.endswith('\n'):
+            return ''
+        shown, end, last = out[:-1].rpartition('\n')
+        return shown + end if last.split() == list(server) else ''
 
     def blocked(self):
-        # In copy or view mode send-keys goes to the mode, not the program; anything unclear counts as blocked.
-        code, out = self._run('display-message', '-p', '-t', self.target, '#{pane_in_mode} #{pane_dead}')
-        return code != 0 or out.split() != ['0', '0']
+        # In copy or view mode send-keys goes to the mode, not the program; with the pane's input off tmux drops the
+        # keys and still answers rc 0; with synchronize-panes on, the keys also go to every other pane of the
+        # window (R755-12). Another server's pane is gone. Anything unclear counts as blocked.
+        found = self._pane()
+        if found is None:
+            return True
+        pane, server = found
+        code, out = self._run('display-message', '-p', '-t', pane,
+                              SERVER_FORMAT + ' #{pane_in_mode} #{pane_dead} #{pane_input_off} #{pane_synchronized}')
+        return code != 0 or out.split() != list(server) + ['0', '0', '0', '0']
 
     @staticmethod
     def _quoted(text):
@@ -105,18 +204,31 @@ class TmuxTerminal(Terminal):
         return '"%s"' % ''.join('\\' + c if c in '\\"$;#~' else c for c in text)
 
     def type_line(self, text):
-        # The check and the keys are ONE tmux command, so a scroll cannot slip in between; which branch ran
-        # is read back from the same command's own output.
-        target = self._quoted(self.target)
-        send = 'send-keys -t %s -l %s ; send-keys -t %s Enter ; display-message -p %s' % (
-            target, self._quoted(text), target, TYPED)
-        code, out = self._run('if-shell', '-F', '-t', self.target, self.BLOCKED_FORMAT,
-                              'display-message -p %s' % REFUSED, send)
+        found = self._pane()
+        if found is None:
+            return False
+        pane, server = found
+        # The checks and the keys are ONE tmux command, so neither a scroll nor a replacement server can slip in
+        # between; which branch ran is read back from the same command's own output. "--" ends send-keys' options,
+        # so a text that starts with "-" is typed as it is.
+        send = 'send-keys -t %s -l -- %s ; send-keys -t %s Enter ; display-message -p %s' % (
+            pane, self._quoted(text), pane, TYPED)
+        condition = '#{?%s,%s,1}' % (self._same_server(server), self.BLOCKED_FORMAT)
+        code, out = self._run('if-shell', '-F', '-t', pane, condition, 'display-message -p %s' % REFUSED, send)
         return code == 0 and out.split()[-1:] == [TYPED]
 
     def restart(self, command):
         import shlex
-        self._run('respawn-pane', '-k', '-t', self.target, ' '.join(shlex.quote(part) for part in command))
+        found = self._pane()
+        if found is None:
+            return False
+        pane, server = found
+        # The respawn runs only in the branch of the server check, in the same tmux command (R755-13).
+        respawn = 'respawn-pane -k -t %s %s ; display-message -p %s' % (
+            pane, self._quoted(' '.join(shlex.quote(part) for part in command)), RESPAWNED)
+        code, out = self._run('if-shell', '-F', '-t', pane, self._same_server(server), respawn,
+                              'display-message -p %s' % REFUSED)
+        return code == 0 and out.split()[-1:] == [RESPAWNED]
 
 
 def check_config_file(path):
@@ -156,12 +268,19 @@ def load_config(path):
     if not isinstance(config.get('server'), str) or not isinstance(token, str) or not token \
             or not isinstance(config.get('lanes'), dict) or not config['lanes']:
         raise Refused('the config needs server, token and lanes')
-    for lane, setting in config['lanes'].items():
+    # A refusal names the lane by its position in the file: its key is the operator's text and may be anything.
+    for number, setting in enumerate(config['lanes'].values(), 1):
         if not isinstance(setting, dict) or not isinstance(setting.get('target'), str) \
                 or not isinstance(setting.get('harness'), str) or not isinstance(setting.get('prompt'), str):
-            raise Refused('lane %s needs target, harness and prompt' % lane)
+            raise Refused('lane %d needs target, harness and prompt' % number)
+        if not exact_target(setting['target']):
+            raise Refused('lane %d: %s' % (number, TARGET_RULE))
         if not setting['prompt'].strip():
-            raise Refused('lane %s needs a prompt pattern that is not empty' % lane)
+            raise Refused('lane %d needs a prompt pattern that is not empty' % number)
+        if 'start_command' in setting and not usable_command(setting['start_command']):
+            raise Refused('lane %d: %s' % (number, COMMAND_RULE))
+        if 'start_command' in setting and setting['start_command'][0].startswith('-'):
+            raise Refused('lane %d: %s' % (number, PROGRAM_RULE))
         re.compile(setting['prompt'])
     return config
 
@@ -262,7 +381,8 @@ class Supervisor:
         return answered
 
     def carry(self, item, setting, lane):
-        """``(outcome, detail)`` for one claimed request. The only call that types is the one at the end."""
+        """``(outcome, detail)`` for one claimed request. The only call that types is the one at the end, and it
+        types to the terminal that was held at the start and passed the prompt check, never to another."""
         text = nudge_messages.text_for(item.get('message'), item.get('message_set'))
         if text is None:
             return 'unsupported', None
@@ -275,21 +395,28 @@ class Supervisor:
             command = setting.get('start_command')
             if not command:
                 return 'failed', 'start-failed'
-            terminal.restart(command)
+            terminal = terminal.held()
+            if terminal is None:
+                return 'failed', 'no-session'
+            if terminal.restart(command) is False:
+                return 'failed', 'start-failed' if terminal.exists() else 'no-session'
             deadline = self.clock() + RESTART_WAIT
             while not at_prompt(terminal, setting):
+                if not terminal.exists():
+                    return 'failed', 'no-session'
                 if self.clock() >= deadline:
                     return 'failed', 'start-failed'
                 self.sleep(1)
             restarted = True
-        elif not terminal.exists():
-            return 'failed', 'no-session'
-        if not at_prompt(terminal, setting):
-            return 'failed', 'not-at-prompt'
-        if not terminal.type_line(text):
-            # The terminal turned blocked after the check: nothing was typed, so nothing is reported delivered.
-            return 'failed', 'not-at-prompt'
-        self.typed[lane] = now
+        else:
+            terminal = terminal.held()
+            if terminal is None:
+                return 'failed', 'no-session'
+        # Not at its prompt, or blocked after the check: nothing was typed, so nothing is reported delivered.
+        if not at_prompt(terminal, setting) or not terminal.type_line(text):
+            return 'failed', 'not-at-prompt' if terminal.exists() else 'no-session'
+        # The five minutes count from the typing, not from the request's arrival (a restart can wait a minute).
+        self.typed[lane] = self.clock()
         return ('restarted' if restarted else 'delivered'), None
 
 
