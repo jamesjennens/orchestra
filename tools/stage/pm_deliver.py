@@ -139,7 +139,7 @@ def pull(args):
     out = stagelib.far_path(args.out)
     if not out.startswith('/'):
         raise Refused('--out %s: give the absolute path on the host' % args.out)
-    if not args.marker or '/' in args.marker or stagelib.name_problem(args.marker):
+    if not args.marker or '/' in args.marker or args.marker in ('.', '..') or stagelib.name_problem(args.marker):
         raise Refused('not a marker name: %r' % args.marker)
     if not args.to:
         raise Refused('--to is empty')
