@@ -308,6 +308,29 @@ class StageTests(StageCase):
         self.rules({})
         self.assertRan(self.task())                 # what the failures left behind never blocks a retry
 
+    def test_a_destination_that_appears_before_the_rename_is_a_clash(self):
+        """Item 5 (S2), mutant R7 (no CLASH check just before mv -T): mv -T would put the new folder over an
+        empty folder that appeared meanwhile, and fails with another reason over a file or a link."""
+        self.fill()
+        job = shlex.quote(str(self.job))
+        for what, make, check in (
+                ('an empty folder', 'mkdir ' + job, lambda: self.assertEqual(list(self.job.iterdir()), [])),
+                ('a file', 'echo theirs > ' + job,
+                 lambda: self.assertEqual(self.job.read_text(encoding='utf-8'), 'theirs\n')),
+                ('a link', 'ln -s nowhere ' + job, lambda: self.assertEqual(os.readlink(self.job), 'nowhere'))):
+            with self.subTest(what):
+                if self.job.is_dir() and not self.job.is_symlink():
+                    self.job.rmdir()
+                elif os.path.lexists(self.job):
+                    self.job.unlink()
+                if self.receipt.exists():
+                    self.receipt.unlink()
+                self.forget_calls()
+                self.rules({'sudo3': {'before': make}})
+                self.assertRefused(self.task(), 'CLASH', str(self.job), 'appeared')
+                check()
+                self.assertFalse(self.receipt.exists())
+
     def test_a_failed_partial_folder_is_named_and_left(self):
         self.fill()
         self.rules({'sudo3': {'exit': 1}})

@@ -188,6 +188,14 @@ class GateTests(GateCase):
         self.assertTrue(self.receipt.exists())      # a refusal does not use the receipt up
         self.assertEqual(self.gate().returncode, 7)
 
+    def test_a_receipt_for_another_user_is_refused_even_for_the_same_folder(self):
+        """Item 5 (S2), mutant R2 (the gate does not compare the receipt's user with --user): with an absolute
+        --dest the folder, its physical path and its sums all match, so only the user check is left."""
+        self.assertRan(self.task())
+        self.assertNotTyped(self.gate(user='lane2', dest=self.job / 'in'), 'lane2', LANE)
+        self.assertTrue(self.receipt.exists())
+        self.assertEqual(self.gate(dest=self.job / 'in').returncode, 7)
+
     def test_a_folder_that_changed_after_the_stage_is_refused(self):
         inside = self.job / 'in'
 

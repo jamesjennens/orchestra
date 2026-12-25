@@ -4,10 +4,12 @@ The checks are one ssh call and the tar stream is the next, in that order, and n
 stream. `ssh` and `sudo` are the stand-ins of test_stage_gppr.py; a rule for ssh2 puts stray bytes into the
 stream or changes the lane's folder between the two calls.
 """
+import io
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import unittest
 from pathlib import Path
 
@@ -119,6 +121,40 @@ class PullTests(PullCase):
         self.forget_calls()
         self.rules({})
         self.assertNoDelivery(self.pull(), 'stream')
+
+    def test_a_stream_with_an_entry_that_leaves_the_folder_or_is_a_link_is_refused(self):
+        """Item 5 (S2), mutant R8 (unpack no longer refuses an absolute name or a .. in a name). Call A passes on
+        the real folder; call B's tar is replaced by one that sends a crafted archive."""
+        def archive(path, name, kind=tarfile.REGTYPE, link=''):
+            with tarfile.open(str(path), 'w', format=tarfile.PAX_FORMAT) as made:
+                for each, data, each_kind, each_link in (('./REPORT.md', b'# Report\n', tarfile.REGTYPE, ''),
+                                                         (name, b'escaped\n', kind, link)):
+                    info = tarfile.TarInfo(each)
+                    info.type, info.linkname, info.mode = each_kind, each_link, 0o644
+                    info.size = len(data) if each_kind == tarfile.REGTYPE else 0
+                    made.addfile(info, io.BytesIO(data) if each_kind == tarfile.REGTYPE else None)
+
+        crafted = self.tmp / 'crafted'
+        crafted.mkdir()
+        self.script(crafted / 'tar', 'cat %s' % shlex.quote(str(crafted / 'stream.tar')))
+        self.env['PATH'] = self.env['PATH'].replace(str(self.bin), str(self.bin) + ':' + str(crafted), 1)
+        far = str(self.tmp / 'abs-escape.txt')
+        for name, kind, link, words in (
+                ('../escape.txt', tarfile.REGTYPE, '', ['entry with the name', '../escape.txt']),
+                ('./sub/../../escape.txt', tarfile.REGTYPE, '', ['entry with the name', 'escape.txt']),
+                ('./../../escape.txt', tarfile.REGTYPE, '', ['entry with the name', 'escape.txt']),
+                (far, tarfile.REGTYPE, '', ['entry with the name', far]),
+                ('./link', tarfile.SYMTYPE, '../../escape.txt', ['link']),
+                ('./hard', tarfile.LNKTYPE, './REPORT.md', ['link'])):
+            with self.subTest(name):
+                archive(crafted / 'stream.tar', name, kind, link)
+                self.forget_calls()
+                self.assertNoDelivery(self.pull(), *words)
+                self.assertEqual(len(self.calls('ssh')), 2)
+                self.assertEqual(sorted(str(p) for p in self.tmp.rglob('*escape*')), [])
+                for left in self.shelf.iterdir():   # what a refusal leaves is named; a fresh shelf each time
+                    shared.unlock(str(left))
+                    shutil.rmtree(left)
 
     def test_a_folder_that_changed_after_the_checks_is_refused(self):
         """K11: what counts is what arrived."""
