@@ -323,6 +323,12 @@ def configured_operators(root):
     return operators(root)
 
 
+def configured_verifiers(root):
+    """The verifier list, by the kit's one reader of it (kittrial-x6yr)."""
+    from admin import verifiers
+    return verifiers(root)
+
+
 def party_owners(path):
     """A lazy reader of the project's actor -> principal map, as ``endpoint.party_owner_loader`` is."""
     def load():
@@ -415,6 +421,8 @@ def dispatch(canonical, request, tmp, run=None):
         from work import execute as work_execute
         items = {k: dict(v, path=str(Path(tmp) / k)) for k, v in attachments.items()}
         options = {}
+        if 'operators' in inspect.signature(work_execute).parameters:
+            options['operators'] = configured_operators(canonical.root)
         if action == 'work' and 'comment_authority' in inspect.signature(work_execute).parameters:
             from briefing import comment_author_allowed
             state = None
@@ -554,8 +562,6 @@ def dispatch(canonical, request, tmp, run=None):
         except ImportError:  # a revision that predates the trace read
             raise ValueError('Unknown action')
         rows = [json.loads(line) for line in run(['export', '--all']).split('\n') if line.strip()]
-        config_file = canonical.root / 'deployment.private.json'
-        config_data = json.loads(config_file.read_text(encoding='utf-8')) if config_file.is_file() else {}
         members = None
         if canonical.authority_config is not None and http_authority is not None:
             members = (http_authority.read_state(canonical.authority_config.store).get('memberships') or {}).get(project) or {}
@@ -565,7 +571,7 @@ def dispatch(canonical, request, tmp, run=None):
         args = trace_read.split_readable(list(args))[0] if hasattr(trace_read, 'split_readable') else args
         result = trace_read.answer(rows, project, trace_read.parse_options(args),
                                    operators=configured_operators(canonical.root),
-                                   verifiers=config_data.get('verifiers') or [], members=members,
+                                   verifiers=configured_verifiers(canonical.root), members=members,
                                    governance=trace_read.read_governance(rows, canonical.path, project))
         return envelope(0, json.dumps(result, ensure_ascii=False) + '\n')
     if action in ('ref', 'capability'):
@@ -576,10 +582,8 @@ def dispatch(canonical, request, tmp, run=None):
             records = reference_records if action == 'ref' else __import__('capability_records')
         except ImportError:  # a revision that predates the catalog
             raise ValueError('Unknown action')
-        config_file = canonical.root / 'deployment.private.json'
-        config_data = json.loads(config_file.read_text(encoding='utf-8')) if config_file.is_file() else {}
         operators = configured_operators(canonical.root)
-        verifiers = config_data.get('verifiers') or []
+        verifiers = configured_verifiers(canonical.root)
         launched = canonical.authority_config is not None
         by_service = launched and canonical.require_authority
         base_writes = reference_records.CONTRIBUTOR_OPERATIONS + ('verify',) if action == 'ref' else records.WRITE_COMMANDS
