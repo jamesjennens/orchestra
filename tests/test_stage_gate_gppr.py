@@ -367,7 +367,7 @@ class ReceiptTests(GateCase):
     def test_a_receipt_behind_a_missing_folder_and_dot_dot_is_refused_with_the_arguments(self):
         """r5 S1: nonexist/../r was found only when the receipt was written, after the seal."""
         for number, place in enumerate(('nonexist/../r', '%s/nonexist/../r' % self.tmp, 'source/../nonexist/r',
-                                        '../nonexist/r')):
+                                        '../%s-nonexist/r' % self.tmp.name)):
             with self.subTest(place):
                 before = self.state()
                 self.receipt = place
@@ -396,6 +396,24 @@ class ReceiptTests(GateCase):
         self.assertFalse(self.job.exists(), 'a lane folder was sealed')
         self.assertRefused(ran, 'the receipt', 'cannot be written in %s' % closed)
         self.assertEqual(self.state(), before)
+
+    def test_a_receipt_behind_a_link_and_dot_dot_is_written_in_the_real_folder_when_the_current_one_is_closed(self):
+        """r6 S1, the other direction: task and into check and write the receipt in the folder sym/.. leads to."""
+        if not hasattr(os, 'geteuid') or os.geteuid() == 0:
+            self.skipTest('root, or no os.geteuid to tell: root writes into a read-only folder')
+        for command, names in (('task', ('--task', 'one')), ('into', ('--dest', 'two'))):
+            with self.subTest(command):
+                here, there = self.tmp / ('here-' + command), self.tmp / ('there-' + command)
+                here.mkdir()
+                (there / 'sub').mkdir(parents=True)
+                (here / 'sym').symlink_to(there / 'sub')
+                here.chmod(0o500)
+                self.addCleanup(here.chmod, 0o700)
+                ran = self.run_program([sys.executable, shared.STAGE / 'stage.py', command, '--user', LANE,
+                                        '--receipt', 'sym/../r', *names, self.source], cwd=str(here))
+                self.assertRan(ran)
+                self.assertEqual(sorted(os.listdir(str(there))), ['r', 'sub'])
+                self.assertEqual(os.listdir(str(here)), ['sym'])
 
     def test_a_folder_that_cannot_be_written_is_refused_with_the_arguments(self):
         """r3 item 4 (S2, 2F-2): --keep-stage, or a receipt with missing folders, below a folder that is closed."""
