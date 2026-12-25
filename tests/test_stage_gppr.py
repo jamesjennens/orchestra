@@ -157,7 +157,8 @@ class StageCase(unittest.TestCase):
         for name in ('sudo', 'ssh'):
             self.script(self.bin / name, 'exec %s -I -S %s %s "$@"' % (
                 shlex.quote(sys.executable), shlex.quote(str(self.base / 'stand_in.py')), name))
-        self.script(self.bin / 'python3', 'exec %s "$@"' % shlex.quote(sys.executable))
+        self.script(self.bin / 'python3', 'printf "%%s\\n" "$*" >> %s; exec %s "$@"' % (
+            shlex.quote(str(self.base / 'python3.log')), shlex.quote(sys.executable)))
         self.rules({})
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ.get('PATH', os.defpath),
                         STAND_IN_DIR=str(self.base), PYTHONDONTWRITEBYTECODE='1')
@@ -177,10 +178,12 @@ class StageCase(unittest.TestCase):
 
     def calls(self, name):
         log = self.base / (name + '.log')
+        if name == 'python3':                       # the python3 stand-in logs its arguments as one line
+            return log.read_text(encoding='utf-8').splitlines() if log.exists() else []
         return [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
 
     def forget_calls(self):
-        for name in ('sudo', 'ssh'):
+        for name in ('sudo', 'ssh', 'python3'):
             if (self.base / (name + '.log')).exists():
                 (self.base / (name + '.log')).unlink()
 

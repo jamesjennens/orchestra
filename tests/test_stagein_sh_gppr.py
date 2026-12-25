@@ -127,6 +127,44 @@ class StageinTests(shared.StageCase):
                     self.assertEqual(self.state(), before)
                     self.assertEqual(self.calls('sudo'), [])
 
+    def test_it_works_when_sourced_as_dot_stagein_sh_in_bash(self):
+        """Item 4 (S1): from inside tools/stage, bash's BASH_SOURCE is the bare name stagein.sh."""
+        if 'bash' not in SHELLS:
+            self.skipTest('bash is not installed')
+        before = sorted(path.name for path in shared.STAGE.iterdir())
+        ran = self.run_program(['bash', '-c', '. stagein.sh\n' + self.call()], cwd=str(shared.STAGE))
+        self.assertRan(ran)
+        self.assertTrue((self.dest / 'TASK-x.md').is_file())
+        self.assertEqual(sorted(path.name for path in shared.STAGE.iterdir()), before)
+
+    def test_any_count_of_arguments_but_four_is_refused(self):
+        """Item 4 (S1): exit 2 and a reason; an extra argument (an unquoted name with a space) is no longer lost."""
+        given = [str(each) for each in (self.source, self.kept, LANE, self.dest, 'EXTRA', 'MORE')]
+        for name in SHELLS:
+            for count in (0, 1, 2, 3, 5, 6):
+                with self.subTest(shell=name, count=count):
+                    self.clean()
+                    ran = self.shell(name, 'set -u; stagein %s; echo "code $?"' % ' '.join(
+                        shlex.quote(each) for each in given[:count]))
+                    self.assertEqual(ran.stdout, 'code 2\n', ran.stderr)
+                    self.assertIn('4 arguments', ran.stderr)
+                    self.assertIn('got %d' % count, ran.stderr)
+                    self.assertEqual((self.calls('python3'), self.calls('sudo')), ([], []))
+                    self.assertFalse(self.dest.exists())
+                    self.assertFalse(self.kept.exists())
+
+    def test_without_bash_source_and_kit_stage_dir_it_refuses_and_runs_nothing(self):
+        """Item 4 (S1): dash has no BASH_SOURCE; without KIT_STAGE_DIR it must not run /stage.py."""
+        if 'dash' not in SHELLS:
+            self.skipTest('dash is not installed')
+        self.env.pop('KIT_STAGE_DIR', None)
+        self.env.pop('BASH_SOURCE', None)
+        ran = self.run_program(['dash', '-c', '. %s\n%s; echo "code $?"' % (shlex.quote(str(STAGEIN)), self.call())])
+        self.assertRegex(ran.stdout, r'\Acode [1-9][0-9]*\n\Z', ran.stderr)
+        self.assertIn('KIT_STAGE_DIR', ran.stderr)
+        self.assertEqual((self.calls('python3'), self.calls('sudo')), ([], []))
+        self.assertFalse(self.dest.exists())
+
     def test_missing_arguments_are_refused(self):
         for name in SHELLS:
             with self.subTest(name):
