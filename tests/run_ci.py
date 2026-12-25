@@ -199,6 +199,21 @@ NATIVE_OPTIONAL_FIXTURE_SKIP_ALLOWLIST = (
 #: Combined explicit allow-list checked for every skip in ``--native`` mode.
 NATIVE_SKIP_ALLOWLIST = NATIVE_PLATFORM_SKIP_ALLOWLIST + NATIVE_OPTIONAL_FIXTURE_SKIP_ALLOWLIST
 
+#: Skips allowed for one test each: its exact id and the exact reason it gives. They need an outside
+#: checkout, a bundle or an old git, none of which CI has. The same reason from another test is not allowed.
+NATIVE_TEST_SKIP_ALLOWLIST = {
+    'test_interview_links_step4.OlderKitInterviewTests.test_older_kit_preserves_interview_links_and_ignores_interviews_folder':
+        'set ORCHESTRA_INTERVIEWS_PREVIOUS_KIT to an isolated pre-interviews checkout',
+    'test_jjbp_interface_drafts.JJBPInterfaceDrafts.test_prior_restore_requires_removing_only_staging_entries_from_a_backup_copy':
+        'set ORCHESTRA_670_BASE_KIT to the exact 986aa976 checkout',
+    'test_jjbp_interface_drafts.JJBPInterfaceDrafts.test_unchanged_v1_draft_reads_on_the_prior_kit':
+        'set ORCHESTRA_670_BASE_KIT to the exact 986aa976 checkout',
+    'test_stack_trial.FixtureTrials.test_c2_acceptance_replays_the_1207_stack':
+        'set STACK1207_BUNDLE to stack1207-evidence.bundle (the coordinator runs this on git >= 2.38)',
+    'test_stack_trial.VersionGate.test_real_old_git_is_refused':
+        'needs an installed git older than 2.38 (goomba and koopa have 2.34.1)',
+}
+
 #: Case-insensitive patterns matching skips caused by missing/broken real bd or dolt.
 _REAL_BD_SKIP_PATTERNS = (
     re.compile(r'\borchestra_bd_bin\b', re.IGNORECASE),
@@ -278,8 +293,10 @@ def is_real_bd_skip(reason):
     return any(pattern.search(text) for pattern in _REAL_BD_SKIP_PATTERNS)
 
 
-def classify_native_skip(reason, *, allow_second_loopback=True, allow_missing_browser=True):
-    """Return the allow-list rule name if ``reason`` matches an active native CI rule, else None."""
+def classify_native_skip(reason, *, test=None, allow_second_loopback=True, allow_missing_browser=True):
+    """Return the allow-list rule name if ``reason`` matches an active native CI rule, else None.
+
+    ``test`` is the id of the test that skipped; without it only the rules for every test count."""
     text = str(reason or '')
     if not text or '\n' in text or '\r' in text:
         return None
@@ -293,16 +310,19 @@ def classify_native_skip(reason, *, allow_second_loopback=True, allow_missing_br
                 return rule_name
         elif matcher.fullmatch(text):
             return rule_name
+    if NATIVE_TEST_SKIP_ALLOWLIST.get(test) == text:
+        return 'exact-test-id'
     return None
 
 
-def is_allowed_native_skip(reason, *, allow_second_loopback=True, allow_missing_browser=True):
+def is_allowed_native_skip(reason, *, test=None, allow_second_loopback=True, allow_missing_browser=True):
     """Return True only when ``reason`` is not a real-bd skip and matches an active allow-list rule."""
     if is_real_bd_skip(reason):
         return False
     return (
         classify_native_skip(
             reason,
+            test=test,
             allow_second_loopback=allow_second_loopback,
             allow_missing_browser=allow_missing_browser,
         )
@@ -429,6 +449,14 @@ def provision_native_binaries(bootstrap_root, *, bootstrap_script=None, github_e
     return bd, dolt
 
 
+def test_id(case):
+    """The id of ``case`` as its class gives it: a test may keep something else in ``self.id``."""
+    if isinstance(case, unittest.case._SubTest):
+        return '%s %s' % (test_id(case.test_case), case._subDescription())
+    given = type(case).id
+    return given(case) if callable(given) else unittest.TestCase.id(case)
+
+
 def iter_cases(suite):
     """Yield every leaf TestCase occurrence in ``suite`` in discovery order."""
     for item in suite:
@@ -515,7 +543,7 @@ def discover_module_groups(start_dir, *, fail_on_load_error=False, shard_weights
             continue
         for case in cases:
             if isinstance(case, unittest.loader._FailedTest):
-                failed_tests.append(case.id())
+                failed_tests.append(test_id(case))
         mods = list(dict.fromkeys(case.__class__.__module__ for case in cases))
         raw_groups.append((mods, cases, top))
 
@@ -542,7 +570,7 @@ def discover_module_groups(start_dir, *, fail_on_load_error=False, shard_weights
         # when a module is absent from the table), never from discovered case counts or
         # test methods, so adding/removing test methods moves no group.
         weight = weight_for_module(name, weights, default_weight=default_weight)
-        case_ids = tuple(case.id() for case in cases)
+        case_ids = tuple(test_id(case) for case in cases)
         groups.append({
             'name': name,
             'modules': tuple(mods),
@@ -697,8 +725,8 @@ class Recorder(unittest.TextTestResult):
             kind=type(test)
             # A loader's stand-in belongs to no group, but it has its place: a class after it is set up again.
             groups=() if unloaded(test) is not None else (kind.__module__,'%s.%s'%(kind.__module__,kind.__qualname__))
-            self.planned.append((test.id(),groups))
-            for group in groups:self.groups.setdefault(group,set()).add(test.id())
+            self.planned.append((test_id(test),groups))
+            for group in groups:self.groups.setdefault(group,set()).add(test_id(test))
         self.waiting=dict.fromkeys(range(len(self.planned)))
         return self
 
@@ -706,7 +734,7 @@ class Recorder(unittest.TextTestResult):
         super().stopTest(test)
         # unittest calls this while an interrupt passes through as well; that test did not end.
         if sys.exc_info()[0] is None:
-            self.waiting.pop(next((n for n in self.waiting if self.planned[n][0]==test.id()),None),None)
+            self.waiting.pop(next((n for n in self.waiting if self.planned[n][0]==test_id(test)),None),None)
 
     def set_up_failed(self,group):
         """The tests a class or module fixture was being set up for will not run: those of the group next in line, in a row.
@@ -724,7 +752,7 @@ class Recorder(unittest.TextTestResult):
             self.outcomes.module(module,outcome,reason)
             return
         # A subtest speaks for its test (R2).
-        name=(test.test_case if isinstance(test,unittest.case._SubTest) else test).id()
+        name=test_id(test.test_case if isinstance(test,unittest.case._SubTest) else test)
         fixture=re.fullmatch(r'(setUp|tearDown)(?:Class|Module) \((.*)\)',name)
         if fixture and fixture.group(1)=='setUp':self.set_up_failed(fixture.group(2))
         # A class or module fixture speaks for every test of that class or module (R6).
@@ -924,6 +952,7 @@ def main(argv=None):
         for case, reason in result.skipped:
             if is_real_bd_skip(reason) or not is_allowed_native_skip(
                 reason,
+                test=test_id(case),
                 allow_second_loopback=allow_second_loopback_skip,
                 allow_missing_browser=allow_missing_browser_skip,
             ):
@@ -931,6 +960,7 @@ def main(argv=None):
             else:
                 rule = classify_native_skip(
                     reason,
+                    test=test_id(case),
                     allow_second_loopback=allow_second_loopback_skip,
                     allow_missing_browser=allow_missing_browser_skip,
                 )
@@ -973,13 +1003,13 @@ def main(argv=None):
         if args.native and (real_bd_skips or disallowed_skips):
             other_unlisted = [(case, reason) for case, reason in disallowed_skips if not is_real_bd_skip(reason)]
             if real_bd_skips and not other_unlisted:
-                sample = '; '.join(f'{case.id()}: {reason}' for case, reason in real_bd_skips[:5])
+                sample = '; '.join(f'{test_id(case)}: {reason}' for case, reason in real_bd_skips[:5])
                 _fail_prerequisite(f'real-bd skips detected ({len(real_bd_skips)} skipped): {sample}')
             elif other_unlisted and not real_bd_skips:
-                sample = '; '.join(f'{case.id()}: {reason}' for case, reason in other_unlisted[:5])
+                sample = '; '.join(f'{test_id(case)}: {reason}' for case, reason in other_unlisted[:5])
                 _fail_prerequisite(f'unlisted native skips detected ({len(other_unlisted)} skipped): {sample}')
             else:
-                sample = '; '.join(f'{case.id()}: {reason}' for case, reason in disallowed_skips[:5])
+                sample = '; '.join(f'{test_id(case)}: {reason}' for case, reason in disallowed_skips[:5])
                 _fail_prerequisite(
                     f'real-bd skips ({len(real_bd_skips)}) and unlisted native skips '
                     f'({len(other_unlisted)}) detected: {sample}'
