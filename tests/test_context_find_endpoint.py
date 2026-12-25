@@ -725,6 +725,50 @@ class DeadlineRecheckTests(unittest.TestCase):
                 self.execute(self.request(['orthogonal', '--json']))
         self.assertEqual(1, len(calls))
 
+    def assert_row_fault_surfaces(self, wrap):
+        """A fault in ``reading``, behind the decorator ``authority`` has too, is raised by the first read."""
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        reading, calls = decision_attest.reading, []
+
+        def flaky(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise AttributeError('a fault of the row')
+            return reading(*args, **kwargs)
+
+        with mock.patch.object(decision_attest, 'reading', _decorated(flaky)), \
+                mock.patch.object(decision_attest, 'authority', wrap(decision_attest.authority)):
+            with self.assertRaisesRegex(AttributeError, '^a fault of the row$'):
+                self.execute(self.request(['orthogonal', '--json']))
+        self.assertEqual(1, len(calls))
+
+    def test_decision_row_fault_behind_the_decorator_of_authority_surfaces(self):
+        # The wrappers of one decorator share one code object: a frame of it says nothing of which function ran.
+        self.assert_row_fault_surfaces(_decorated)
+
+    def test_decision_row_fault_behind_the_decorator_of_a_wrapped_authority_surfaces(self):
+        self.assert_row_fault_surfaces(lambda function: _CallableWrapper(_decorated(function)))
+
+    def assert_damaged_authority_reads_unknown(self, wrap):
+        import test_decision_attest as attest
+        path, views = self.decision_grant_fixture()
+        damaged = copy.deepcopy(views['counts'])
+        damaged['agents'][attest.AGENT]['projects'] = 5
+        path.write_text(json.dumps(damaged))
+        with mock.patch.object(decision_attest, 'reading', _decorated(decision_attest.reading)), \
+                mock.patch.object(decision_attest, 'authority', wrap(decision_attest.authority)):
+            body = self.find(self.request(['orthogonal', '--json']))
+        decision = [item for item in body['items'] if item['kind'] == 'decision']
+        self.assertEqual(['unknown'], [item['state'] for item in decision])
+        self.assertEqual('unknown', body['stale'])
+
+    def test_damaged_web_authority_behind_a_shared_decorator_still_reads_unknown(self):
+        self.assert_damaged_authority_reads_unknown(_decorated)
+
+    def test_damaged_web_authority_behind_a_wrapped_shared_decorator_still_reads_unknown(self):
+        self.assert_damaged_authority_reads_unknown(lambda function: _CallableWrapper(_decorated(function)))
+
 
 # kittrial-gd13: which callables _raised_within sees through, and when this module may skip.
 import functools
@@ -741,6 +785,18 @@ class _CallableWrapper:
         return self.__wrapped__(*args, **kwargs)
 
 
+def _decorated(function):
+    """An ordinary decorator: each function it wraps gets a wrapper with the same ``__code__``."""
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        return function(*args, **kwargs)
+    return wrapper
+
+
+class _Unbounded(BaseException):
+    """A chain was followed far past its bound. Not an Exception, so that no guard hides it."""
+
+
 @unittest.skipIf(_endpoint_module is None, 'endpoint imports fcntl (POSIX-only)')
 class RaisedWithinWrapperTests(unittest.TestCase):
 
@@ -752,7 +808,7 @@ class RaisedWithinWrapperTests(unittest.TestCase):
             fault = error
         try:
             return _endpoint_module._raised_within(fault, function)
-        except Exception as error:
+        except (Exception, _Unbounded) as error:
             self.fail('_raised_within raised %s: %s' % (type(error).__name__, error))
 
     def test_the_wrapped_chain_is_followed_and_nothing_else(self):
@@ -766,29 +822,76 @@ class RaisedWithinWrapperTests(unittest.TestCase):
         def looped():
             raise TypeError('damaged')
 
+        reads = []
+
+        def read():
+            reads.append(True)
+            if len(reads) > 10000:  # a walk with no bound fails here; it does not hang
+                raise _Unbounded('the chain is followed without a bound')
+
         class Endless:
             # Answers every name, __wrapped__ too, with another of its kind.
 
             def __getattr__(self, name):
+                read()
                 return Endless()
 
             def __call__(self):
                 fault()
 
-        loop = _CallableWrapper(looped)
+        class Loop:
+            def __call__(self):
+                looped()
+
+            @property
+            def __wrapped__(self):
+                read()
+                return looped
+
+        loop = Loop()
         looped.__wrapped__ = loop
         # No __wrapped__, so no way to say what they stand for: the fault surfaces, it is not read as 'unknown'.
         cases = (('plain function', fault, True),
                  ('lru_cache', functools.lru_cache(maxsize=None)(fault), True),
                  ('callable object', _CallableWrapper(fault), True),
                  ('two wrappers', _CallableWrapper(functools.lru_cache(maxsize=None)(fault)), True),
-                 ('a wrapper that faults itself', _CallableWrapper(faults_itself), True),
-                 ('a loop of __wrapped__', loop, True),
+                 ('a wrapper that faults itself', _CallableWrapper(faults_itself), False),
+                 ('a loop of __wrapped__', loop, False),
                  ('a chain with no end', Endless(), False),
                  ('partial', functools.partial(fault), False),
                  ('mock', mock.Mock(side_effect=fault), False))
         self.assertEqual({label: expected for label, _function, expected in cases},
                          {label: self.raised_within(function) for label, function, _expected in cases})
+
+    def test_a_chain_of_100_links_is_followed_and_a_longer_one_is_not(self):
+        def fault():
+            raise TypeError('damaged')
+
+        def chain(links):
+            function = fault
+            for _link in range(links):
+                function = _CallableWrapper(function)
+            return function
+
+        self.assertEqual({99: True, 100: True, 101: False, 150: False},
+                         {links: self.raised_within(chain(links)) for links in (99, 100, 101, 150)})
+
+    def test_an_attribute_that_raises_gives_false_and_does_not_hide_the_fault(self):
+        def fault():
+            raise TypeError('damaged')
+
+        def bad(attribute, raised):
+            def read(self):
+                raise raised('broken descriptor')
+            members = {'__call__': lambda self: fault(), '__code__': fault.__code__, attribute: property(read)}
+            return type('Bad', (), members)()
+
+        for attribute in ('__wrapped__', '__code__'):
+            for raised in (RuntimeError, TypeError, ValueError):
+                for wrap in (lambda function: function, _CallableWrapper):
+                    function = wrap(bad(attribute, raised))
+                    with self.subTest(attribute=attribute, raised=raised.__name__, function=type(function).__name__):
+                        self.assertIs(False, self.raised_within(function))
 
 
 #: Run in a child: import the module with ``endpoint`` or ``fcntl`` blocked, or with an ``endpoint``
@@ -815,7 +918,8 @@ if kind == 'block':
 elif kind == 'source':
     sys.meta_path.insert(0, Broken())
 suite = unittest.defaultTestLoader.loadTestsFromNames(
-    ['test_context_find_endpoint.' + name for name in ('EndpointFindTests', 'DeadlineRecheckTests')])
+    ['test_context_find_endpoint.' + name for name in
+     ('EndpointFindTests', 'DeadlineRecheckTests', 'RaisedWithinWrapperTests')])
 result = unittest.TestResult()
 suite.run(result)
 print(json.dumps({'ran': result.testsRun, 'skipped': [reason for _test, reason in result.skipped],
@@ -836,7 +940,7 @@ class EndpointImportGuardTests(unittest.TestCase):
 
     def test_without_fcntl_every_test_skips_and_with_it_every_test_runs(self):
         count = sum(unittest.defaultTestLoader.loadTestsFromTestCase(case).countTestCases()
-                    for case in (EndpointFindTests, DeadlineRecheckTests))
+                    for case in (EndpointFindTests, DeadlineRecheckTests, RaisedWithinWrapperTests))
         for blocked in ('fcntl', 'endpoint'):
             with self.subTest(blocked=blocked):
                 result = self.probe('block', blocked)
@@ -859,6 +963,28 @@ class EndpointImportGuardTests(unittest.TestCase):
                 self.assertEqual([], result['skipped'])
                 self.assertTrue(result['errors'], result)
                 self.assertIn(said, result['errors'][0])
+
+    def test_a_blocked_endpoint_excuses_only_its_own_missing_module(self):
+        # The None is there, and the module that is missing is another one: the fault is raised. One import
+        # in the child, not probe(): unittest's loader tries again, and then the None does block endpoint.
+        source = (
+            "import sys\n"
+            "class Finder:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'endpoint':\n"
+            "            sys.modules['endpoint'] = None\n"
+            "            raise ModuleNotFoundError('another module', name='kgd13_other')\n"
+            "sys.path[:0] = sys.argv[1:]\n"
+            "sys.meta_path.insert(0, Finder())\n"
+            "try:\n"
+            "    import test_context_find_endpoint\n"
+            "except ModuleNotFoundError as error:\n"
+            "    print('raised', error.name)\n"
+            "else:\n"
+            "    print('taken as a skip')\n")
+        answer = subprocess.run([sys.executable, '-c', source, str(ROOT), str(ROOT / 'tests')],
+                                cwd=str(ROOT), text=True, capture_output=True, timeout=120)
+        self.assertEqual((0, 'raised kgd13_other'), (answer.returncode, answer.stdout.strip()), answer.stderr)
 
 
 if __name__ == '__main__':
