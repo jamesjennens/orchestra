@@ -453,6 +453,21 @@ class SumsTests(StageCase):
                                      cwd=str(staged), capture_output=True, text=True)
                 self.assertEqual((ran.returncode, ran.stdout), (0, ''))
 
+    def test_every_line_of_the_stage_sums_names_its_file_with_dot_slash(self):
+        """Item 1: a file named - verifies too (sha256sum reads a bare - from stdin)."""
+        self.fill()
+        (self.source / '-').write_text('hyphen\n', encoding='utf-8')
+        write_sums(self.source)
+        for staged in self.both():
+            with self.subTest(staged.name):
+                lines = (staged / 'SHA256SUMS.stage').read_text(encoding='utf-8').splitlines()
+                self.assertIn('./-', [line[66:] for line in lines])
+                for line in lines:
+                    self.assertRegex(line, r'\A[0-9a-f]{64}  \./')
+                ran = subprocess.run(['sha256sum', '-c', '--strict', '--quiet', 'SHA256SUMS.stage'],
+                                     cwd=str(staged), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                self.assertEqual((ran.returncode, ran.stdout), (0, ''), ran.stderr)
+
     def test_a_source_without_top_level_sums_stages(self):
         self.fill(sums=False)
         for staged in self.both():

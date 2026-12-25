@@ -6,6 +6,7 @@ stream or changes the lane's folder between the two calls.
 """
 import shlex
 import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -64,6 +65,25 @@ class PullTests(PullCase):
             self.assertEqual(path.stat().st_mode & 0o222, 0, path)
         self.assertEqual([p.name for p in self.shelf.iterdir()], ['job'])
         self.assertEqual(shared.snapshot(self.out), before)
+
+    def test_a_file_named_dash_is_delivered_and_its_sums_verify_and_push(self):
+        """Item 1 (M1): sha256sum reads a line that names - from stdin, unless the line says ./-."""
+        (self.out / '-').write_text('hyphen\n', encoding='utf-8')
+        (self.out / 'SHA256SUMS').unlink()
+        shared.write_sums(self.out)
+        self.assertRan(self.pull())
+        lines = (self.target / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
+        self.assertIn('./-', [line[66:] for line in lines])
+        for line in lines:
+            self.assertRegex(line, r'\A[0-9a-f]{64}  \./')
+        ran = subprocess.run(['sha256sum', '-c', '--strict', '--quiet', 'SHA256SUMS'], cwd=str(self.target),
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual((ran.returncode, ran.stdout), (0, ''), ran.stderr)
+        (self.base / 'homes' / 'host2').mkdir()
+        self.assertRan(self.program('pm_deliver.py', 'push', '--host=host2', '--from=%s' % self.target,
+                                    '--to=inbox/job'))
+        self.assertEqual((self.base / 'homes' / 'host2' / 'inbox' / 'job' / '-').read_text(encoding='utf-8'),
+                         'hyphen\n')
 
     def test_the_checks_are_one_ssh_call_and_the_tar_is_the_next(self):
         """K9 and K10: the second command is this fixed string, and nothing is joined to it."""
