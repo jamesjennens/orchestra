@@ -167,6 +167,20 @@ await section('failed', async () => {
   if (retry) { await retry.dispatch('click'); await settle(); }
   return { during, after: look(h), retryCalls: h.calls.slice() };
 });
+// Try again, and then another page before the list answers: that page is not drawn again.
+await section('lateRetry', async () => {
+  const h = await boot({ projects: [PLAIN, PROG, SECOND] });
+  h.ctl.fail = true;
+  await h.go('#/programs');
+  const retry = h.root.querySelector('#main').all((e) => e.tagName === 'BUTTON' && e.textContent === 'Try again')[0];
+  h.ctl.fail = false;
+  const answered = retry ? retry.dispatch('click') : null;
+  location.hash = '#/account';
+  for (const fn of listeners.hashchange || []) fn();
+  const shown = h.root.querySelector('#main');
+  await answered; await settle();
+  return { had: Boolean(retry), same: h.root.querySelector('#main') === shown };
+});
 // A program accepted after the page was opened: /programs reads the list again.
 await section('fresh', async () => {
   const h = await boot({ projects: [PLAIN, PROG] });

@@ -291,6 +291,26 @@ class TheFilteredPage(Case):
                           for text in ('No revisions requested', 'Nothing to review', 'Nothing assigned')], delta['emptyLines'])
         self.assertIsNone(delta['unread'])
 
+    def test_cut_read_is_never_shown_as_none(self):
+        """A truncated answer may lack the project's rows: the filtered lists say so and link to its Tasks."""
+        seen = self.seen('cut')
+        delta, alpha = seen.get('delta') or {}, seen.get('alpha') or {}
+        self.assertFiltered(alpha, 'Alpha', 'alpha')
+        for look, name, pid in ((delta, 'Delta', 'delta'), (alpha, 'Alpha', 'alpha')):
+            self.assertEqual([['My work could not list everything, so %s may have more than is shown here. Open %s\'s Tasks page.' % (name, name),
+                               ['#/p/' + pid]]], look['cut'])
+        self.assertEqual([text + ' in Delta among the tasks read. 0 in Delta' for text in
+                          ('No revisions requested', 'Nothing to review', 'Nothing assigned')], [e['text'] for e in delta['emptyLines']])
+        self.assertEqual([], seen['all']['cut'])
+        self.assertEqual([], self.seen('walk')['delta']['cut'])
+
+    def test_project_with_rows_in_the_answer_was_read(self):
+        """The project list can be older than the work read: rows in the answer prove their project was read."""
+        look = self.seen('joined')
+        self.assertFiltered(look, 'Beta', 'beta')
+        self.assertEqual(BETA_ROWS, look['tables'])
+        self.assertIsNone(look['unread'])
+
     def test_show_all_projects_restores_base(self):
         walk = self.seen('walk')
         self.assertTrue(walk.get('pressedShowAll'), 'no "show all projects"')

@@ -199,6 +199,7 @@ function look(page) {
       options: s.all((e) => e.tagName === 'OPTION').map((o) => [o.value, o.textContent, Boolean(o.selected)]) },
     showing: showing.map((e) => e.textContent), showingIsLast: Boolean(showing.length && last === showing[0]),
     tables, emptyLines: main.all((e) => has(e, 'empty-line')).map((e) => ({ text: e.textContent, count: e.all((c) => has(c, 'nav-count')).map((c) => c.textContent) })),
+    cut: main.all((e) => e.attributes['data-work-cut'] !== undefined).map((e) => [e.textContent, e.all((a) => a.tagName === 'A').map((a) => a.attributes.href)]),
     unread: unread ? { text: unread.textContent, links: unread.all((e) => e.tagName === 'A').map((a) => [a.attributes.href, a.textContent]) } : null,
     lede: main.all((e) => has(e, 'lede')).map((e) => e.textContent)[0] || null,
     key: main.all((e) => has(e, 'key-num') || has(e, 'key-label')).map((e) => e.textContent),
@@ -319,6 +320,21 @@ if (mode === 'all') {
     await choose(page, 'beta'); seen.ghostToBeta = look(page);
     await choose(page, 'all'); seen.ghostToAll = whole(page);
     return seen;
+  });
+
+  // The server cut the rows (100 a list) or a read was incomplete: a filtered list may lack rows.
+  await section('cut', async () => {
+    const page = await boot('#/?project=delta', { remembered: 'alpha', work: { truncated: true } });
+    const seen = { delta: look(page) };
+    await choose(page, 'alpha'); seen.alpha = look(page);
+    await press(page, 'show all projects'); seen.all = look(page);
+    return seen;
+  });
+
+  // A project joined since the page read the project list: the answer holds its rows, so it was read.
+  await section('joined', async () => {
+    const projects = projectsFor('owner').filter((p) => p.id !== 'beta');
+    return look(await boot('#/?project=beta', { projects, remembered: 'alpha' }));
   });
 
   await section('encoding', async () => {

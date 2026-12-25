@@ -10,12 +10,17 @@ import html
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from test_my_work_filter_522s5 import observations
-from test_site_look_523 import CSS, find_browser
+TESTS = Path(__file__).resolve().parent
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
+
+from test_my_work_filter_522s5 import observations  # noqa: E402
+from test_site_look_523 import CSS, find_browser  # noqa: E402
 
 LONG = 'Customer portal and warehouse migration programme 2027'
 OFFERED = (

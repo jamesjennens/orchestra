@@ -135,6 +135,9 @@ class ProgramsPage(unittest.TestCase):
         self.assertEqual('2', (at(out, 'failed', 'after', 'rail', 'entries') or [{}])[0].get('count'))
         self.assertEqual({'GET /v1/projects'}, set(at(out, 'failed', 'retryCalls') or []))
 
+    def test_late_retry_leaves_the_next_page_alone(self):  # FF, a form being typed in there is kept
+        self.assertEqual({'had': True, 'same': True}, observations(self).get('lateRetry'))
+
     def test_programs_page_reads_the_list_again(self):  # FF, 1.3 "a deep link is fresh"
         out = observations(self)
         self.assertEqual(['#/p/prog/program', '#/p/second/program'], hrefs(at(out, 'fresh', 'page', 'cards')))
