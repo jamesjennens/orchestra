@@ -340,7 +340,12 @@ owner can set a project's age threshold in whole minutes with
 default is 45, and the accepted range is 1 through 10080. Once an episode has
 crossed, changing the threshold does not make it cross again. Missing or
 unparseable ages are reported as `owed_gaps` on the carrier feed and do not
-produce an offer. The feed evaluates the threshold on its next successful
+produce an offer. An assignment with no contribution has no start time; for
+an inbox recipient that gap is reported but does not keep the feed on its fast
+poll. An inbox carries only threshold crossings: an ordinary request nobody
+has attempted is deleted while the recipient is enrolled as `inbox`, and the
+move is offered again on the next complete pass after the recipient returns to
+another transport. The feed evaluates the threshold on its next successful
 poll, not at a guaranteed exact wall-clock instant.
 
 An inbox carrier runs as the one dedicated Unix user for its one enrolled
