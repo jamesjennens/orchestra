@@ -36,7 +36,7 @@ import run_ci  # noqa: E402
 
 IS_LINUX_X86_64 = platform.system() == 'Linux' and platform.machine() in ('x86_64', 'amd64')
 
-# Exact byte-for-byte unit job block from released main 5f8c1714 (.github/workflows/tests.yml:14-32, C1).
+# Exact byte-for-byte unit job block from main 54b3f6e0 (.github/workflows/tests.yml:14-39, C1).
 _EXPECTED_UNIT_JOB_BYTES = (
     b"  unit:\n"
     b"    strategy:\n"
@@ -138,16 +138,17 @@ def _run_ci_subprocess(*args, env_overrides=None, clear_env=()):
         env.pop(key, None)
     if env_overrides:
         env.update(env_overrides)
-    return subprocess.run(
-        [sys.executable, '-X', 'utf8', str(RUN_CI), *args],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        env=env,
-        timeout=120,
-    )
+    with tempfile.TemporaryDirectory(prefix='native-ci-result-') as own:
+        return subprocess.run(
+            [sys.executable, '-X', 'utf8', str(RUN_CI), '--result-file', str(Path(own) / 'test-results.json'), *args],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            env=env,
+            timeout=120,
+        )
 
 
 def _write_executable(path, content=b'#!/bin/sh\nexit 0\n'):
@@ -697,7 +698,7 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
         self.assertIn('--provision "$BD_ROOT" --provision-only --github-env "$GITHUB_ENV"', text)
         self.assertIn('--native --shard "${{ matrix.shard }}" --shards 8', text)
         self.assertNotIn('actions/cache', text)
-        # Release depends on both unit and native.
+        # Release depends on unit, native, and clock-shift.
         self.assertIn('needs: [unit, native, clock-shift]', text)
 
         # CLI argument parser covers --opt=value spelling as well as --opt value.
@@ -730,7 +731,7 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
         self.assertIn('native', jobs)
         self.assertIn('release', jobs)
 
-        # C1: unit job must remain unchanged byte for byte from 5f8c1714.
+        # C1: unit job must remain unchanged byte for byte from main 54b3f6e0.
         self.assertEqual(
             jobs['unit'],
             _EXPECTED_UNIT_JOB_BYTES,
@@ -1306,7 +1307,8 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
                      contextlib.redirect_stdout(stdout_buf), \
                      contextlib.redirect_stderr(stderr_buf):
                     os.environ.pop('ORCHESTRA_WEB_TEST_BROWSER', None)
-                    rc = run_ci.main(['--native', '--shard=1', '--shards=1', f'--start-dir={start_dir}'])
+                    rc = run_ci.main(['--native', '--shard=1', '--shards=1', f'--start-dir={start_dir}',
+                                      f'--result-file={tmp_path / "test-results.json"}'])
                 return rc, stdout_buf.getvalue(), stderr_buf.getvalue()
 
             # (b1) Socket creation EPERM -> fails loudly with named error + Actions annotation.
