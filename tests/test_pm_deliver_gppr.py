@@ -69,6 +69,12 @@ class PullTests(PullCase):
         self.assertEqual(len(self.calls('ssh')), 1)
         self.assertEqual(list(self.shelf.iterdir()), [])
 
+    def test_an_ssh_that_can_be_killed_is_gone_after_the_limit(self):
+        """r5 N2: as for sudo in test_stage_gppr.py; both programs share stagelib.ask()."""
+        code, told = self.hanging('pm_deliver', self.pull_args(), hangs='the checks of ')
+        self.assertEqual(code, 1, told)
+        self.assertFalse(self.outlived, 'the ssh that hung still runs')
+
     def test_a_delivery_arrives_whole_with_new_sums_over_every_file(self):
         before = shared.snapshot(self.out)
         ran = self.assertRan(self.pull())
