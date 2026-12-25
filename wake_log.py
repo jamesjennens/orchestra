@@ -378,6 +378,8 @@ def append(project, actor, entries, now=None):
     if _fcntl() is None:
         # Recording needs the lane lock; without fcntl (Windows) the log is unavailable.
         return 0
+    # _read_audit needs it under the lock; its first import takes longer than the append, so it comes before the lock.
+    import admin                                              # noqa: F401 - loaded here, used in _read_audit
     directory, audit, _snapshot, lock = place
     moment = _now(now)
     try:
