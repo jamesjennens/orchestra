@@ -10,13 +10,13 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-import endpoint
 import http_authority
 import test_inbox_switch_on_p1oo as p1oo
 import test_owed_r2_664 as native
 import test_wake_followups as followups
 import wake_delivery
 
+endpoint = native.endpoint     # None on Windows, where the class that uses it is skipped with its parent
 DAY = wake_delivery.RECEIPT_RETENTION_SECONDS
 ERROR = 'Wake enrollment store is damaged'
 REQUESTS = ('wake_requests', 'wake_retired_requests')
