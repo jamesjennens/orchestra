@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules
+from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules,ci_gate_config as configured_ci_gate
 import bd_refusals
 import native
 import raw_lifecycle
@@ -45,7 +45,7 @@ from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd
                                is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
                                reserved_label_in_args, refuse_http_actor, status_change_targets, title_change_targets,
                                unresolved_bd_flags)
-from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write
+from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_standing, descriptor_clock
 
 #: One warning per line on stderr (kittrial-5bb.197 review request 01a12894, item 6):
 #: the configuration warnings and the native warnings are collected in one list, and
@@ -77,10 +77,26 @@ def owner_loader(path,rule):
     return load
 
 
-def comment_contact_authority(root, path, operators, authority_config=None, state=None):
+def gate_marker(error):
+    """The ``coordinator-rule`` marker of a merge-acquire refusal, with its merge-gate code if any.
+
+    kittrial-5bb.750: ``merge_gate_refusal`` names the gate's code (``held``, ``task-row``,
+    ``not-approved``, ``installation-rule``, ...), beside the existing marker.
+    """
+    marker={'refused':'coordinator-rule'}
+    code=getattr(error,'merge_gate_code',None)
+    if isinstance(code,str) and code:marker['merge_gate_refusal']=code
+    return marker
+
+
+def comment_contact_authority(root, path, operators, authority_config=None, state=None, owners=None):
     """A lazy, per-read current membership/operator view for comment attention. ``state``: the authority document the
-    caller already parsed for this read (kittrial-5bb.592 r5), used instead of reading it again."""
+    caller already parsed for this read (kittrial-5bb.592 r5), used instead of reading it again. ``owners``: the
+    actor -> principal map the caller already read for this read (kittrial-5bb.650.5 r4: the area's one registry
+    snapshot), used instead of reading the registry again."""
     cached = {} if state is None else {'state': state}
+    if owners is not None:
+        cached['owners'] = owners
     def ownership():
         if 'owners' not in cached:
             try:
@@ -93,7 +109,13 @@ def comment_contact_authority(root, path, operators, authority_config=None, stat
         if 'state' not in cached:
             try:
                 from http_authority import read_state, AuthorityDenied
-                store = authority_config.store if authority_config is not None else root / 'http-state.json'
+                if authority_config is not None:
+                    store = authority_config.store
+                else:
+                    from admin import resolve_http_state_path
+                    store, _ = resolve_http_state_path(root)
+                    if store is None:
+                        store = root / 'http-state.json'
                 cached['state'] = read_state(store)
             except (ValueError, OSError, AuthorityDenied):
                 cached['state'] = None
@@ -373,6 +395,16 @@ def _may_assign_work(root, path, actor, authority_config=None, request=None):
                                            CAP_COORDINATE, path.name))
     except Exception:                      # a refused or unreadable descriptor is no authority
         return False
+
+
+def _merge_acquire_fields_complete(payload):
+    """Whether a merge-acquire payload has exactly its field set (operation, task, target, optional head)."""
+    from coordination import validate_merge_acquire_fields
+    try:
+        validate_merge_acquire_fields(payload)
+    except ValueError:
+        return False
+    return True
 
 
 def _guard_claiming_on_assignment(root, path, actor, authority_config, request, args):
@@ -842,7 +874,7 @@ def reserved_actors(root,path,rows=False,own=()):
         names['authors']=sorted(tracker_actors(root,path,None if rows is True else rows,own))
     return names
 
-def assignee_identities(root,path,authority_config=None,web_state=True,state=None):
+def assignee_identities(root,path,authority_config=None,web_state=True,state=None,registry=None):
     """Read the identities available for display labels and operator reports.
 
     ``{'entries': [{'actor', 'name', 'kind'}, ...], 'complete': bool}``. The project's
@@ -851,11 +883,13 @@ def assignee_identities(root,path,authority_config=None,web_state=True,state=Non
     installation's default ``http-state.json`` -- the accounts, agents and worker
     credentials of this project are added. A failed web read leaves native session labels.
     """
-    try:
-        from sessions import read_registry
-        registry=read_registry(path)
-    except (ValueError,OSError):
-        registry=None
+    # ``registry``: the session registry the caller already read for this read (kittrial-5bb.650.5 r4), else read here.
+    if registry is None:
+        try:
+            from sessions import read_registry
+            registry=read_registry(path)
+        except (ValueError,OSError):
+            registry=None
     # ``state``: the authority document the caller already parsed for this read (kittrial-5bb.592 r5).
     if not web_state:
         state=None
@@ -898,14 +932,14 @@ def _assignee_identity_entries(project, registry, state, *, include_ineligible=F
                             'name':credential.get('name'),'kind':'worker'})
     return entries
 
-def assignee_display_names(root,path,authority_config=None,state=None):
+def assignee_display_names(root,path,authority_config=None,state=None,registry=None):
     """``{actor id: display name}`` for LABELS only (kittrial-5bb.333).
 
     Actor -> name. It is used to render ``NAME (ACTOR id)`` now that an assignment stores
     the actor id; it is never consulted for an ownership, claim or move decision. No
     tracker read: the identities come from the registry and the live authority document.
     """
-    found=assignee_identities(root,path,authority_config,state=state)
+    found=assignee_identities(root,path,authority_config,state=state,registry=registry)
     return {entry['actor']:entry['name'] for entry in found['entries']
             if isinstance(entry.get('actor'),str) and entry.get('actor')
             and isinstance(entry.get('name'),str) and entry.get('name')}
@@ -1048,7 +1082,7 @@ def _resolved_bd_assignee(root,path,authority_config,args):
 #: may name it.
 SERVICE_ONLY_ACTIONS=('create-project','project-creations','creation-standing','web-merge-slot','web-lifecycle','web-release','web-guidance',
                       'web-standards','assignee-followon','host-coordination','host-projects','assignment-roster','task-assign','task-release',
-                      'task-file','room-decision','delegation','decision-attest','web-switches','wait-snooze')
+                      'task-file','room-decision','delegation','decision-attest','lookup-sources','web-switches','wait-snooze')
 
 def key_project_refusal(request,key_projects):
     """Refuse, for a key bound to projects, a request that is not for one of them.
@@ -1067,6 +1101,41 @@ def key_project_refusal(request,key_projects):
     project=request.get('project') if isinstance(request,dict) else None
     if not isinstance(project,str) or project not in key_projects:
         raise ValueError('Unknown/uninitialized project')
+
+def scores_own_actors(request, path, actor, authority_config, key_principal, lanes_owners):
+    """The lane identities a scores read under scope ``own`` folds besides ``actor``, or ``None``.
+
+    Request data never widens the fold (kittrial-5bb.650.4 Slice 1 review, item 1). On the
+    bound-key route the set is derived HERE from the project's session registry: every actor
+    bound to the key's principal, plus the actor itself (should the registry not read as an
+    actor -> principal map, the actor alone; a registry damaged outright refuses the key
+    earlier, in :func:`key_principal_refusal`). That derivation comes first and does not
+    depend on the request carrying an own list at all: the ordinary client sends none (Slice
+    1 r2 review, item 1), and the read folds the whole principal either way. On the web route
+    the service sends the set it computed (the caller's registered agents); it is taken only
+    under a live ``read`` descriptor for this exact project, and without one the caller's own
+    lane alone is folded.
+    """
+    if key_principal is not None:
+        try:
+            registry = lanes_owners() if callable(lanes_owners) else dict(lanes_owners or {})
+        except Exception:
+            registry = {}
+        mine = {name for name, principal in registry.items()
+                if isinstance(name, str) and name and principal == key_principal}
+        mine.add(actor)
+        return sorted(mine)
+    listed = request.get('own_actors') if isinstance(request, dict) else None
+    if not isinstance(listed, list):
+        return None
+    if authority_config is None:
+        return None
+    try:
+        verified = verified_web_authority(request, authority_config, CAP_READ, path.name)
+    except Exception:
+        verified = False
+    return [x for x in listed if isinstance(x, str)] if verified else None
+
 
 def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
     """Verify SSH waiting-snooze authority and return ``(verified_actor, verified_principal)``.
@@ -1105,30 +1174,14 @@ def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
 
 
 def lanes_scope_for(actor,operators,key_principal,owners=None,key_projects=None):
-    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
+    """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``, by ``review_workflow.lanes_scope_for``.
 
-    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
-    and a key bound to an operator may see every lane; a project-only key (``key_projects``
-    set without ``key_principal``) and any other bound key are contributor routes and see
-    only their own lane's row. What counts as an operator is the kit's ONE definition,
-    ``review_workflow.listed_operator_actor``: an actor on the installation's operator
-    allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
-    review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
-    map, or a callable returning it; a plain listed name is decided without reading it, and
-    ``owners=None`` is judged on the allowlist alone. A read must not fail on a damaged
-    session registry, so a loader failure falls back to the plain name. A member of another
-    project is refused earlier, by ``key_project_refusal``, before any read at all. One
-    function, so the scope cannot be computed one way for one caller and another way for
-    the next.
+    The rule itself lives in ``review_workflow`` since kittrial-5bb.650.5 r3 (rc-6505A-r2, r3-04): the portable
+    in-process program read asks it there, and this module imports fcntl. This name stays as the endpoint's entry to
+    the ONE rule (its callers here, and the capability record ``work.lanes-board``, point at it); it only delegates.
     """
-    if key_principal is None:
-        return 'own' if key_projects is not None else 'all'
-    from review_workflow import listed_operator_actor
-    try:
-        allowed=listed_operator_actor(actor,operators,owners)
-    except (ValueError,OSError):
-        allowed=actor in set(operators or ())
-    return 'all' if allowed else 'own'
+    from review_workflow import lanes_scope_for as rule
+    return rule(actor,operators,key_principal,owners,key_projects=key_projects)
 
 def lanes_scope_requested(scope,requested):
     """``scope``, narrowed to ``'own'`` when the request asks for it (kittrial-5bb.263).
@@ -1334,6 +1387,7 @@ READ_ONLY_ACTIONS={
     'program':_read_only_always,
     'web-switches':_read_only_always,
     'work':_read_only_always,
+    'owed':_read_only_always,
     'review':_review_rounds_read_only,
     # kittrial-5bb.285: the blocking wait's per-poll read. It is one work read (one export)
     # and nothing is written, so it takes the project lock SHARED like the work read itself.
@@ -1341,11 +1395,16 @@ READ_ONLY_ACTIONS={
     # kittrial-5bb.598 Slice 1/2: waiting reads take SHARED lock; waiting snooze takes EXCLUSIVE lock.
     'waiting':lambda args,operation:not (isinstance(args,list) and bool(args) and args[0]=='snooze'),
     'find':_read_only_always,
+    # kittrial-5bb.650.4 Slice 1: agent scores read takes SHARED lock; assess/void writes take EXCLUSIVE lock.
+    'scores':lambda args,operation:not args or args[0] not in ('assess','void'),
+    'lookup':_read_only_always,
+    'lookup-sources':_read_only_always,
     'bd':lambda args,operation:not is_mutating_invocation(args),
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
     'web-lifecycle':lambda args,operation:operation in ('read','check'),
-    'web-merge-slot':lambda args,operation:operation=='check',
+    # The merge gate's replay check (kittrial-5bb.750) is a read with no identity, too.
+    'web-merge-slot':lambda args,operation:operation in ('check','gate-check'),
     # The release query writes nothing (kittrial-5bb.378); a deploy reserves an
     # operation identity and stays exclusive.
     'web-release':lambda args,operation:operation=='query',
@@ -1457,7 +1516,7 @@ def trace_answer(root,path,name,args,actor,authority_config=None,key_projects=No
                              journal_of=journal_of)
     return result,''.join(run_warnings)
 
-def interface_section(name,operators,readable,state,read_rows_of,rows,offset):
+def interface_section(name,operators,readable,state,read_rows_of,rows,offset,origin=None):
     """The program view's interfaces section (kittrial-5bb.467): the register entries of ``interface list`` and the
     usage the ProgramContext reads, where ``readable`` (None: any project, an operator's unbound key) is the only gate
     on an area, checked before it is read. An area outside it reads None, so the coverage is incomplete and the flags
@@ -1471,6 +1530,12 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset):
         memberships=held.get('memberships'),users=held.get('users'),may_read=allowed)
     entries,incomplete=interface_records.catalog(rows,operators)
     views=[interface_records.view(entry,entries,operators=operators) for entry in entries]
+    if origin is not None:
+        by_id = {row.get('id'): row for row in rows}
+        for view in views:
+            source = origin(by_id.get(view.get('native_id')), view)
+            if source is not None:
+                view['proposal_origin'] = source
     usage,coverage=context.usage()
     complete=bool(coverage['complete']) and not incomplete and all(
         entry['state'] not in ('malformed','unsupported','conflicted') for entry in entries)
@@ -1478,8 +1543,87 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset):
         views,usage,complete,lambda record:interface_records.flags(record,usage,complete),offset)
 
 
+def _area_registry(area_path,actor,key_principal):
+    """``(registry, owners)``: ONE validated read of the AREA's session registry and the identity gate on it, or None
+    (kittrial-5bb.650.5 r4, rc-6505A-r3 items r4-01, r4-02 and r4-04).
+
+    The gate is ``key_principal_refusal``'s rule, the gate of every ordinary read (r3-01): a key bound to a principal
+    may act in the area only as an actor the AREA's registry gives to that principal. The caller holds the area's
+    shared lock and reads nothing else of the area before this answers (r4-01). The same snapshot is the scope's input
+    (``lanes_scope_for_area``, which checks it again) and the lanes and waiting reads' registry, so identity and scope
+    never come from two versions of the registry (r4-02). A registry that cannot be read is None for every caller: the
+    area is hidden, never read as "own" under a name the area may give to someone else, and the page stays (r4-04).
+    No bound key: no identity to check. r5 (rc-6505A-r4, r5-05): a bound key principal that is not a non-empty
+    string is refused before the registry is read, so an empty principal never matches an empty owner."""
+    if key_principal is not None and (not isinstance(key_principal,str) or not key_principal):
+        return None
+    try:
+        from sessions import owner_map,read_registry
+        registry=read_registry(area_path)
+        owners=dict(owner_map(registry))
+    except Exception:
+        return None
+    if key_principal is not None and (not isinstance(actor,str) or owners.get(actor)!=key_principal):
+        return None
+    return registry,owners
+
+
+def _area_member_item(root,area_path,area,actor,operators):
+    """The area's ``program.member-of`` item, for an area this caller may not read (kittrial-5bb.650.5 r4, r4-01).
+
+    The one fact the program-links read shows every reader of the program is whether the area's own side counts
+    (kittrial-5bb.446); it needs this one item. It is read from that key's own rows (``ref get``'s read,
+    ``read_key_rows``), never from the area's export, its governance or the catalog of its other entries. The read's
+    native diagnostics are dropped: nothing of an area the caller may not read reaches stderr. Any failure is no item,
+    so the area's side does not count, as the program-links read answers for an area it cannot read."""
+    import program_links
+    import reference_records
+    def run(argv):
+        return native.split(native.run(native.argv(root,area_path,actor,argv),environment(root)))[0]
+    try:
+        items=reference_records.links(reference_records.read_key_rows(run,program_links.MEMBER_OF),
+                                      operators).get('items') or []
+    except Exception:
+        return None
+    return next((item for item in items if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
+
+
+def _glance_area(root,area,area_path,area_rows,link,scope,lanes_actor,registry,owners,options,operators,when,
+                 authority_config,state,program,program_path,decided):
+    """One readable area's glance row (kittrial-5bb.650.5): the lanes read the full view makes, and the waiting
+    read the area's own Waiting page makes, at the same scope and actor, over the same rows. ``registry`` and
+    ``owners`` are the area's one registry snapshot (r4), the one its identity and scope were decided on."""
+    import lanes
+    import program_view
+    import waits
+    from lifecycle import host_snapshot
+    page=lanes.read(area_rows,lanes_actor,registry,
+                    ['--idle-minutes',str(options['idle_minutes']),'--limit',str(program_view.LANE_ROWS_MAX)],
+                    now=when,operators=operators,journal=area_path,scope=scope,
+                    comment_authority=comment_contact_authority(root,area_path,operators,authority_config,
+                                                                owners=owners))
+    try:
+        names=assignee_display_names(root,area_path,authority_config,state=state,registry=registry)
+    except Exception:                       # display names only: a failure leaves the ids for the service to name
+        names=None
+    snapshot=host_snapshot(area_rows,project=area_path)
+    waiting=waits.read(snapshot,lanes_actor,registry,
+                       list(program_view.GLANCE_WAITS_ARGS),now=when,operators=operators,journal=area_path,
+                       scope=scope,project=area,authority_state=state,identity_names=names)
+    # Slice S2: the area's recent releases at CAP_READ (Q10; a reader of the area already reads each task's release
+    # facts), over the same host snapshot a task's facts are read from, and the program's decisions it has not
+    # adopted, by the full view's own rule.
+    releases=program_view.glance_releases(snapshot,when,options['releases_days'])
+    decisions=program_view.glance_decisions(decided,program,area,area_rows,state,operators,
+                                            {program:program_path,area:area_path})
+    # Slice S3: the area's milestones, open epics with a Target: line, from the same rows (task rows: CAP_READ).
+    milestones=program_view.glance_milestones(area_rows,when)
+    return program_view.glance_area_row(area,link,area_rows,page,
+                                        program_view.glance_block(waiting,page,releases,decisions,milestones))
+
+
 def program_answer(root,path,name,args,actor,authority_config=None,key_projects=None,by_service=False,project_path=None,
-                   now=None):
+                   now=None,key_principal=None):
     """(answer, warnings) of one page of the program view (kittrial-5bb.453; PROGRAM_DESIGN.md section 5).
 
     The readable set is .449's rule exactly: the web service's own --readable, honoured only from its launch; on
@@ -1501,7 +1645,13 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     if lanes_given is not None and not by_service:raise ValueError(trace_read.READABLE_REFUSED)
     readable=frozenset(given or ()) if by_service else key_projects
     facts=None if (by_service or key_projects is None) else key_projects
+    args,view=program_view.split_view(args)               # kittrial-5bb.650.5: full (the default) or glance
+    args,releases_days=program_view.split_glance_args(args)
     options=program_view.parse_args(args)
+    program_view.check_view(view,options)
+    if releases_days is not None and view!='glance':
+        raise ValueError('Invalid program read: %s is an argument of the glance view'%program_view.RELEASES_ARG)
+    options['releases_days']=releases_days or program_view.RELEASES_DAYS
     operators=configured_operators(root)
     when=trace_read.snapshot_now(now)
     run_warnings=[]
@@ -1526,20 +1676,51 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     # kittrial-5bb.454: the program's side of every entry, from its records alone, for the decisions section.
     sides={area:program_view.program_side(name,area,own,memberships,users) for area,own in entries}
     on_page={area for area,_ in page}
-    def read_area(area):
-        # An area's rows, read like the program's, or None for no project (no directory, not a project,
-        # unfinished): a missing area and one the caller may not read give the same row.
+    def area_path_of(area):
+        # The area's directory, or None for no project (no directory, not a project, unfinished): a missing area and
+        # one the caller may not read give the same row. Nothing of the area's records is read here.
         if project_path is None:return None
         try:area_path=project_path(area)
         except ValueError:return None
         if not (area_path/'.beads/metadata.json').is_file():return None
         import project_creation
         if project_creation.unfinished(root,area):return None
+        return area_path
+    def read_area(area,area_path,link_fact=True):
+        # r4 (rc-6505A-r3, r4-01 and r4-02): under the area's shared lock, ONE read of its session registry and the
+        # identity gate on it come before anything else of the area. Its export (cached or fresh, with the native
+        # diagnostics a fresh one adds to this read's warnings), its governance and its reference catalog are read
+        # only for an area the gate admits. (snapshot, member): snapshot is (registry, owners, rows, governance) for
+        # an admitted area, else None, and member is then the link fact's one item, read from program.member-of alone.
         with held_coordination_lock(area_path,shared=True):
+            held=_area_registry(area_path,actor,key_principal)
+            if held is None:
+                return None,(_area_member_item(root,area_path,area,actor,operators) if link_fact else None)
             area_rows=cached_export_rows(root,area_path,runner(area_path,area),area)
             area_governance=trace_read.read_governance(area_rows,area_path,area)
-        return area_path,area_rows,area_governance
+        return (held[0],held[1],area_rows,area_governance),None
+    def outside_member(area,area_path):
+        # r5 (rc-6505A-r4, r5-01): an area outside the web service's readable set gives its link fact only, read under
+        # its shared lock from its program.member-of key alone (``_area_member_item``, its native diagnostics
+        # dropped), as an area whose identity is refused does (r4-01): never its export (cached or fresh), its
+        # governance or its catalog, whether or not a key principal is bound. A failed lookup is no item: the
+        # ordinary one-sided hidden row.
+        with held_coordination_lock(area_path,shared=True):
+            return _area_member_item(root,area_path,area,actor,operators)
     areas,cited,pins,read_rows,journals=[],{},[],{},{name:path}
+    # r5 (rc-6505A-r4, r5-02): each area's first decision holds for the whole request, the refusal included: the
+    # snapshot read_area gave (None for a refused area or one whose registry cannot be read), so the interface
+    # inventory never reads an area's registry again or admits an area the page loop hid. r6 (r6-01): in the glance
+    # view only the decision (True or None), never the snapshot; r6 (r6-03): a scope refusal is recorded as None.
+    decided_areas={}
+    expected=None
+    if view=='glance':
+        # kittrial-5bb.650.5 (ruling, conditions 2 and 3): the program's accepted expected-areas entry, from the
+        # rows read above; this page's cards follow its order. Paging is the full view's.
+        expected=program_view.expected_areas(rows,operators)
+        page=program_view.order_by_expected(page,expected)
+        decided=program_view.program_decisions_of(rows,name,state,operators,{name:path})
+    link_states={}
     for area,own_item in page:
         # Review of .453, B1: the program's own side first, from its records alone. A side that is not in (proposed,
         # left, not accepted by an owner) reads nothing of the area, so a proposed entry tells nothing about whether
@@ -1551,26 +1732,63 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         if facts is not None and area not in facts:
             areas.append(program_view.area_row(area,'not-checked'))
             continue
-        loaded=read_area(area)
-        member=None
-        if loaded is not None:
-            member=next((item for item in reference_records.links(loaded[1],operators).get('items') or []
+        area_path=area_path_of(area)
+        snapshot=member=None
+        if area_path is not None and readable is not None and area not in readable:
+            member=outside_member(area,area_path)
+        elif area_path is not None:
+            snapshot,member=read_area(area,area_path)
+            # r6 (rc-6505A-r5, r6-01): the glance view keeps only the decision, never the area's rows or governance,
+            # so one area's rows are held at a time (PLAN-6505 sections 4.2 and 7.3); the full view's interface
+            # inventory reads the admitted areas' rows from their snapshots.
+            decided_areas[area]=snapshot if view!='glance' else (None if snapshot is None else True)
+        if snapshot is not None:
+            member=next((item for item in reference_records.links(snapshot[2],operators).get('items') or []
                          if isinstance(item,dict) and item.get('key')==program_links.MEMBER_OF),None)
         link=program_view.link_state(name,area,own_item,member,memberships,users)
-        if loaded is None or (readable is not None and area not in readable):
+        link_states[area]=link
+        if snapshot is None:
+            # No project, an area outside the readable set, one whose registry does not give this actor to the key's
+            # principal (r3-01: the ordinary read of the area would be refused) and one whose registry cannot be read
+            # (r4-04): the row of an area this caller cannot read, in both views, with its link fact only.
             areas.append(program_view.area_row(area,link))
+            # r7 (r7-01): nothing of an area outlives its row; no export is held here (the earlier areas' are released).
+            snapshot=registry=owners=area_rows=area_governance=member=None
             continue
-        area_path,area_rows,area_governance=loaded
-        import lanes
-        from sessions import read_registry
+        registry,owners,area_rows,area_governance=snapshot
         # Section 5: the lanes are read with the scope the caller's own Lanes page for this area has (the service
         # names it per area; an area it did not name is read as the program's own lane only), widened to the whole
-        # area only for a program coordinator over a link live on both sides. Counts and rows come from the one read.
-        scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service)
-        page=lanes.read(area_rows,lanes_actor,read_registry(area_path),
+        # area only for a program coordinator over a link live on both sides. r4 (r4-02): over the registry snapshot
+        # the identity was checked on, never a second read; a snapshot the rule refuses hides the area.
+        try:
+            scope,lanes_actor=program_view.lanes_scope_for_area(lanes_given,area,link,actor,by_service,key_principal,
+                                                                key_projects,operators,owners)
+        except ValueError:
+            # r6 (r6-03): a snapshot the scope rule refuses is the area's decision, refused, for the whole request.
+            decided_areas[area]=None
+            areas.append(program_view.area_row(area,link))
+            # r7 (r7-01): the refused area's snapshot and every alias of it are released with its row.
+            snapshot=registry=owners=area_rows=area_governance=member=None
+            continue
+        import lanes
+        if view=='glance':
+            # kittrial-5bb.650.5: the glance block, built inside the one branch that already reads an area's numbers
+            # (no second gate). The waits are read at the area's own Lanes scope, the one the lane rows use, widened
+            # only as they are (Q13); nothing of the area is kept once its row is built, and no trace snapshot.
+            areas.append(_glance_area(root,area,area_path,area_rows,link,scope,lanes_actor,registry,owners,options,
+                                      operators,when,authority_config,state,name,path,decided))
+            # r7 (rc-6505A-r6, r7-01): the area's export is released as soon as its block is built: the snapshot and
+            # every alias of it (its registry, owners, rows, governance and the member item read from its rows), so
+            # the next area's export is never read while this one is alive, and the last one is not alive while the
+            # answer is built (PLAN-6505 sections 4.2 and 7.3).
+            snapshot=registry=owners=area_rows=area_governance=member=None
+            continue
+        # Counts and rows come from the one read.
+        page=lanes.read(area_rows,lanes_actor,registry,
                         ['--idle-minutes',str(options['idle_minutes']),'--limit',str(program_view.LANE_ROWS_MAX)],
                         now=when,operators=operators,journal=area_path,scope=scope,
-                        comment_authority=comment_contact_authority(root,area_path,operators,authority_config))
+                        comment_authority=comment_contact_authority(root,area_path,operators,authority_config,
+                                                                    owners=owners))
         areas.append(program_view.area_row(area,link,program_view.area_details(area_rows,page['flags'],page)))
         read_rows[area]=area_rows
         journals[area]=area_path
@@ -1579,6 +1797,15 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         found,pinned=program_view.citations_to(snap,name,area)
         for key,where in found.items():cited.setdefault(key,[]).extend(where)
         pins.extend(pinned)
+    if view=='glance':
+        missing=program_view.not_linked(expected,sides,link_states)
+        result=program_view.glance_answer(name,areas,len(entries),options['offset'],options['limit'],expected,missing)
+        result['is_program']=program_view.accepted_area(reference_records.links(rows,operators).get('items'),name,
+                                                  memberships,users)
+        if not by_service:
+            result['coordinators']=program_view.COORDINATORS_ON_THE_WEB
+            result['owner_todos']=program_view.OWNER_TODOS_ON_THE_WEB
+        return result,''.join(run_warnings)
     requirements=program_view.requirements_section(ContextPointers(rows,name,operators,governance=governance),
                                                    cited,pins,options['requirements_offset'])
     # kittrial-5bb.467: the register, through the same context the `interface` read uses, gated by this read's
@@ -1586,9 +1813,20 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     def interface_rows(other):
         if other==name:return rows
         if other in read_rows:return read_rows[other]
-        loaded=read_area(other)
-        return None if loaded is None else loaded[1]
-    interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'])
+        if other in decided_areas:
+            # r5 (r5-02): the page loop's decision, never a second one.
+            held=decided_areas[other]
+            return None if held is None else held[2]
+        area_path=area_path_of(other)
+        if area_path is None:return None
+        # r3 (r3-01), r4 (r4-01): an area whose identity the bound key does not hold, or whose registry cannot be
+        # read, reads None, as one outside the readable set; nothing of it is read before that gate, and its link
+        # fact is not the inventory's to read (link_fact=False, r5-04). Its decision is kept like the page's.
+        snapshot,_=read_area(other,area_path,link_fact=False)
+        decided_areas[other]=snapshot
+        return None if snapshot is None else snapshot[2]
+    interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'],
+                                 _interface_origin(root,path,name,operators))
     import program_decisions
     states={area:('in' if area in on_page and (facts is None or area in facts) else 'not-checked')
             for area,side in sides.items() if side=='in'}
@@ -1774,25 +2012,175 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
         return {'returncode': 0, 'stdout': output, 'stderr': warning_text(warnings)}
 
 
-def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,rows=None,authority_state=None):
+def _interface_origin(root, path, project, operators):
+    from jjbp_interface_drafts import current_setting, origin_for_view
+
+    options = current_setting(root)
+    if options is None or options['program'] != project:
+        return None
+    return lambda row, answer: origin_for_view(path, options, row, answer, operators)
+
+
+def _write_jjbp_interface(root, path, request, args, run, warnings, wrapper, project,
+                          actor, key_projects, key_principal, project_path):
+    import interface_lock
+    import interface_records
+    import jjbp_interface_drafts as staging
+    from admin import resolve_http_state_path
+    from http_authority import AuthorityDenied, file_lock, read_state
+
+    denial = {'returncode': 2, 'stdout': '', 'records_status': 403,
+              'stderr': 'Interface writes need authenticated web authority or the operator interface-apply command.\n'}
+
+    def refused(error):
+        return {'returncode': 2, 'stdout': '', 'records_status': error.status, 'stderr': str(error) + '\n'}
+
+    payload = interface_records.KIND.write_payload(args, request.get('attachments', {}),
+                                                   commands=('propose', 'revise'))
+    if args[0] == 'propose' and payload.get('owner_project') != staging.AREA:
+        return refused(interface_records.DraftRefusal('JJBP staging may write only owner_project jjbp'))
+    interface_records.KIND.validate_payload(payload)
+    if payload['state'] != 'accepted' or payload['compatibility']['change'] != 'initial':
+        return refused(interface_records.DraftRefusal('JJBP staging writes only initial interface drafts'))
+    runner = NativeRunner(run, project=path)
+
+    with interface_lock.held(root):
+        options = staging.admitted(root, path, wrapper, project, actor, key_principal, key_projects)
+        if options is None:
+            return denial
+        operators = configured_operators(root)
+        try:
+            store, _ = resolve_http_state_path(root, strict=True)
+            state = read_state(store) if store is not None else {}
+        except (AuthorityDenied, OSError, ValueError, RecursionError):
+            return denial
+
+        def allowed(other):
+            return other in (project, staging.AREA)
+
+        def read_project(other):
+            if not allowed(other):
+                return None
+            other_path = project_path(other)
+            if not (other_path / '.beads/metadata.json').is_file():
+                return None
+            with held_coordination_lock(other_path, shared=True):
+                if store is not None:
+                    with file_lock(str(store) + '.lock', shared=True):
+                        context.set_authority(read_state(store))
+                        return export(other_path)
+                return export(other_path)
+
+        def export(other_path):
+            stdout, notes = native.split(native.run(native.argv(root, other_path, actor, ['export', '--all']),
+                                                     environment(root)))
+            if notes:
+                warnings.append(notes)
+            return [record_json.loads_row(line) for line in stdout.splitlines() if line.strip()]
+
+        context = interface_records.ProgramContext(project, read_project, operators=operators,
+            authority_state=state, memberships=state.get('memberships'), users=state.get('users'),
+            may_propose=lambda other: other == staging.AREA, may_read=allowed)
+        try:
+            context.prepare(payload)
+        except interface_records.Refusal as error:
+            return refused(error)
+        except AuthorityDenied:
+            return denial
+
+        def effect():
+            try:
+                staging.check_lineage(context, path, options, payload, actor)
+                with interface_records.context(context):
+                    result = interface_records.apply_native(payload, actor, runner, path, operators=operators,
+                        draft_hooks=staging.writer(path, options, payload['operation_id']))
+            except interface_records.Refusal as error:
+                return refused(error)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n',
+                    'stderr': ''.join(warnings)}
+
+        with held_coordination_lock(path):
+            if staging.admitted(root, path, wrapper, project, actor, key_principal, key_projects) != options:
+                return denial
+            with file_lock(str(store) + '.lock', shared=True) if store is not None else contextlib.nullcontext():
+                try:
+                    context.set_authority(read_state(store) if store is not None else {})
+                except AuthorityDenied:
+                    return denial
+                # The writer's own operation receipt is reconciled only after these live
+                # checks. An outer replay cannot return before the staging draft check.
+                uncached = dict(request, operation_id=None)
+                return guarded_write(root, uncached, journal_path(path), effect, runner=runner)
+
+
+def execute_jjbp_staging(root, request, *, wrapper, key_projects, key_principal):
+    """The installed staging wrapper passes its own path and forced-command bindings."""
+    return execute(root, request, key_projects=key_projects, key_principal=key_principal,
+                   _jjbp_wrapper=wrapper)
+
+
+def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
+            rows=None,authority_state=None,attention_bound=None,*,_jjbp_wrapper=None):
     key_project_refusal(request,key_projects)
     # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
     # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
     # kittrial-5bb.454 (the trust boundary): an HTTP-shaped actor, or a look-alike, is refused on every action of a
     # host route before any action is answered, so no native row a host route writes carries one.
     refuse_http_actor(request.get('actor') if isinstance(request,dict) else None,authority_config is not None)
+    if _jjbp_wrapper is not None:
+        # A supplied adapter path cannot make the canonical endpoint the staging process.
+        from jjbp_interface_drafts import running_program_file
+        try:
+            matches = Path(_jjbp_wrapper).resolve(strict=True) == running_program_file()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            return {'returncode': 2, 'stdout': '', 'records_status': 403,
+                    'stderr': 'JJBP staging requires the running staging wrapper.\n'}
     import interface_lock
     try:
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
-                        rows=rows,authority_state=authority_state)
+                        rows=rows,authority_state=authority_state,attention_bound=attention_bound,
+                        jjbp_wrapper=_jjbp_wrapper)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
+def _briefing_membership(root,authority_config=None):
+    """The membership snapshot the checkpoint writer's coordinator set reads (kittrial-5bb.663 r2 cx01).
+
+    The lane board reads the same authority document, so both name the same coordinator. It is read only
+    while the waiting_on_actor switch is ON: with the switch off nothing is resolved and nothing can refuse.
+    No authority document is None (a host with no web service: operators only, as the board counts it).
+    An unreadable one refuses the write, because a coordinator set read from a damaged document could name
+    the wrong person.
+    """
+    from admin import waiting_on_actor_writes
+    if not waiting_on_actor_writes(root):
+        return None
+    store=authority_config.store if authority_config is not None else root/'http-state.json'
+    if not os.path.lexists(str(store)):
+        return None
+    try:
+        import http_authority
+        state=http_authority.read_state(store)
+    except Exception as error:      # noqa: BLE001 - any failure to read is a refusal here, never a guess
+        raise ValueError('the authority document could not be read, so the coordinator set for '
+                         'waiting_on_actor cannot be checked (%s)'%type(error).__name__) from None
+    return state if isinstance(state,dict) else None
+
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-             rows=None,authority_state=None):
+             rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None):
+    wake_owed_requested = isinstance(request, dict) and 'wake_owed_recipient' in request
+    if wake_owed_requested and (request.get('action') != 'work' or authority_config is None or require_authority
+            or key_principal is not None or key_projects is not None
+            or request.get('actor') != authority_config.service_namespace + '/read'
+            or request.get('authority') is not None):
+        raise ValueError('wake-owed is available only to the coordination service')
     # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
     if rows is not None and not (isinstance(request,dict) and request.get('action')=='work'):
+        raise ValueError('Rows are given only to the work read')
+    if attention_bound is not None and rows is None:
         raise ValueError('Rows are given only to the work read')
     if isinstance(request,dict) and request.get('action')=='delivery':
         from review_workflow import DELIVERY_SSH_ONLY_HTTP
@@ -1824,6 +2212,23 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         except host_notes.Refusal as error:
             return {'returncode':2,'stdout':'','stderr':str(error)+'\n','host_notes_status':error.status}
     if (request.get('action') == 'coordinator' and isinstance(request.get('args'), list)
+            and request['args'][:1] == ['owner-todos']):
+        import host_notes
+        try:
+            if authority_config is not None or key_principal is None or key_projects is None:
+                raise host_notes.Refusal(403, host_notes.FORBIDDEN)
+            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'}:
+                raise host_notes.Refusal(422, 'Host owner to-do identity comes from the confined launcher')
+            scope = host_notes.OWNER_TODOS_SCOPE
+            forwarded = dict(project=request.get('project'), actor=request.get('actor'), principal=key_principal,
+                             projects=sorted(key_projects), scope=scope,
+                             payload=host_notes.parse_owner_todo(request['args'][1:], request.get('attachments', {})))
+            host_notes.authorize(root, forwarded, scope=scope)
+            result = host_notes.call(root, forwarded)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
+        except host_notes.Refusal as error:
+            return {'returncode': 2, 'stdout': '', 'stderr': str(error) + '\n', 'owner_todos_status': error.status}
+    if (request.get('action') == 'coordinator' and isinstance(request.get('args'), list)
             and request['args'][:1] == ['owner-facts']):
         import host_notes
         from owner_facts import HOST_UNAVAILABLE, parse_host_read
@@ -1844,7 +2249,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # Host notes repeat registry ownership at the private service before any read/effect.
     # Slot requests bind the block before project, tracker, or authority reads.
     # The shared table is the sole endpoint action/operation capability mapping.
-    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest','wait-snooze'):
+    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest','lookup-sources','wait-snooze'):
         denied=block_mismatch_denial(request,authority_config)
         if denied is not None:return denied
     # Two actions exist only for the web service and name no existing project
@@ -1886,6 +2291,26 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # project, and the capability it names is the one this action needs. Before any action.
     denied=block_mismatch_denial(request,authority_config)
     if denied is not None:return denied
+    if request.get('action') == 'lookup':
+        import host_notes
+        import lookup as lookup_mod
+        try:
+            if authority_config is not None or key_principal is None or key_projects is None:
+                raise host_notes.Refusal(403, host_notes.LOOKUP_FORBIDDEN)
+            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'}:
+                raise host_notes.Refusal(422, 'Host lookup identity comes from the confined launcher')
+            args = request.get('args', [])
+            if not isinstance(args, list):
+                raise host_notes.Refusal(422, 'Invalid host lookup arguments')
+            payload = lookup_mod.parse_host_args(args, request.get('attachments', {}))
+            forwarded = dict(project=name, actor=actor, principal=key_principal,
+                             projects=sorted(key_projects), scope=host_notes.LOOKUP_SCOPE, payload=payload)
+            host_notes.authorize(root, forwarded, scope=host_notes.LOOKUP_SCOPE)
+            result = host_notes.call(root, forwarded)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
+        except host_notes.Refusal as error:
+            message = host_notes.LOOKUP_FORBIDDEN if error.status == 403 else str(error)
+            return {'returncode': 2, 'stdout': '', 'stderr': message + '\n', 'lookup_status': error.status}
     if request.get('action')=='session':
         from sessions import execute as session_execute
         args=request.get('args',[])
@@ -1909,6 +2334,28 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         return answer
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@/-]{0,95}',actor):raise ValueError('Supply a short contributor/session actor')
     action=request.get('action','bd')
+    wake_owed_actor = None
+    if wake_owed_requested:
+        # Only the server's own private endpoint process can ask for this view;
+        # no contributor, HTTP actor or key may select somebody else's owed set.
+        if (authority_config is None or require_authority or key_principal is not None or key_projects is not None
+                or actor != authority_config.service_namespace + '/read' or request.get('authority') is not None):
+            raise ValueError('wake-owed is available only to the coordination service')
+        recipient = request.get('wake_owed_recipient')
+        carrier = request.get('carrier')
+        owner = request.get('owner')
+        if any(not isinstance(value, str) or not value or len(value) > 160
+               for value in (recipient, carrier, owner)):
+            raise ValueError('Invalid wake enrollment identity')
+        import http_authority, wake_delivery
+        wake_state = http_authority.read_state(authority_config.store)
+        wake_key = wake_delivery.identity(name, recipient, 'enrollment', None, 'recipient')
+        held = (wake_state.get('wake_enrollments') or {}).get(wake_key)
+        if not isinstance(held, dict) or any(held.get(key) != value for key, value in (
+                ('project', name), ('recipient', recipient), ('carrier', carrier), ('owner', owner))):
+            raise ValueError('Wake enrollment is no longer current')
+        wake_owed_actor = recipient
+        action = 'owed'
     import task_files
     if action in task_files.FRAMED_ACTIONS:
         # Only the framed reader of main() builds a Frame; a JSON request that names one of these actions has no
@@ -1920,8 +2367,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if authority_config is not None:
             raise ValueError('HTTP find is not implemented; use the host or confined contributor read')
         return find_read(root, path, name, request, key_projects, key_principal)
-    if action in ('handoff','review','work','wait','waiting') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
+    if action in ('handoff','review','work','owed','wait','waiting','scores') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
+        from work import scores_nudges as work_scores_nudges
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
         run_warnings=[]
@@ -1940,6 +2388,46 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # failing every work/review action (kittrial-5bb.110 item 2).
         switch_warnings=[]
         review_writes=configured_review_writes(root,warnings=switch_warnings)
+        # kittrial-5bb.668: carried contributions (external file-route builder lanes), OFF by default.
+        from admin import external_builder_contributions
+        external_builder=external_builder_contributions(root,warnings=switch_warnings)
+        def known_names():
+            # kittrial-5bb.668 (C3), r2 (Neon 2): EVERY account's id, user name and display name and EVERY agent's id and
+            # name, enabled or not and member or not, as the web route reads them; read only when a carried
+            # contribution asks. An authority document that is there (even as a dangling link) but cannot be read
+            # refuses: it fails closed. None at all is a host with no web service: no accounts or agents to be.
+            # r2 (combined RC, cli-known-actors d): the store the deployment names, as _assignment_rosters resolves it
+            # (admin.resolve_http_state_path, strict). Nothing resolved and nothing at the default path is a host
+            # with no web service; anything AT the default path that did not resolve (a dangling link, a directory)
+            # fails closed, and so does a named store that is missing.
+            if authority_config is not None:
+                store=authority_config.store
+            else:
+                from admin import resolve_http_state_path
+                store,_=resolve_http_state_path(root,strict=True)
+                if store is None:
+                    if os.path.lexists(str(root/'http-state.json')):
+                        raise ValueError('the authority document at the default path could not be read')
+                    return set()
+            if not os.path.lexists(str(store)):
+                raise ValueError('the authority document %s is not there'%Path(store).name)
+            try:
+                import http_authority
+                state=http_authority.read_state(store)
+            except Exception as error:      # noqa: BLE001 - any failure to read is a refusal, never a pass
+                raise ValueError('the authority document could not be read (%s)'%type(error).__name__) from None
+            if not isinstance(state,dict):
+                raise ValueError('the authority document could not be read')
+            users=state.get('users') or {}
+            agents=state.get('agents') or {}
+            names=set(users)|set(agents)
+            for user in users.values():
+                if isinstance(user,dict):
+                    names|={user.get('username'),user.get('display_name')}
+            for agent in agents.values():
+                if isinstance(agent,dict):
+                    names|={agent.get('name')}
+            return {name for name in names if isinstance(name,str) and name}
         # kittrial-5bb.284: the direction readers must not report an outstanding direction
         # that no reader could ever disposition. The installation switch is read here, once,
         # exactly as review_workflow_writes is.
@@ -1955,7 +2443,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         registry_rule='coordinator_writes' if rules['coordinator_writes'] else 'independent_approval'
         if rules['coordinator_writes'] or rules['independent_approval']:
             owners=owner_loader(path,registry_rule)
-        elif action=='review':
+        elif action in ('review','scores'):
             # The party rule of attest/hold/release-hold is not switchable
             # (kittrial-5bb.10 review item 2): a review action always carries the lazy
             # map, and a damaged registry is reported by the write ("parties could not
@@ -2004,25 +2492,90 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name))
         def work_effect():
             read_context = {}
-            if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
-                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
-                                                                              state=authority_state)
+            if action in ('work', 'owed', 'wait', 'waiting', 'scores') and args[:1] != ['summary']:
+                if action != 'scores':
+                    read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
+                                                                                  state=authority_state)
                 store = authority_config.store if authority_config is not None else (root / 'http-state.json')
                 try:
                     import http_authority
+                    if authority_config is None and (action == 'owed' or (action == 'work' and '--attention' in args)):
+                        from admin import resolve_http_state_path
+                        store, _ = resolve_http_state_path(root, strict=True)
+                        store = store or (root / 'http-state.json')
                     # kittrial-5bb.592: a document the caller already parsed (the direct read's) is the read's state
                     # and is not read again; every other read takes the current state from the store.
-                    read_context['authority_state'] = authority_state if authority_state is not None else http_authority.read_state(store)
+                    st_loaded = authority_state if authority_state is not None else http_authority.read_state(store)
+                    read_context['authority_state'] = st_loaded
+                    if action == 'scores':
+                        # The project's nudges in the one shape the fold and the cache's context
+                        # digest read them (``work.scores_nudges``); a document that is no
+                        # document has none.
+                        read_context['nudges'] = work_scores_nudges(st_loaded, name)
                 except (OSError, ValueError, http_authority.AuthorityDenied):
                     read_context['authority_state'] = None
+                if action == 'wait' and '--coordinator' in args:
+                    read_context['wake_status_root'] = Path(store).parent
+                    if (authority_config is not None and isinstance(request, dict)
+                            and isinstance(request.get('wake_context'), dict)):
+                        read_context['wake_context'] = request['wake_context']
                 read_context['attention_service'] = authority_config is not None and (
-                    require_authority or (action == 'work' and '--wake-candidates' in args))
-                if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
+                    require_authority or wake_owed_actor is not None or (action == 'work' and '--wake-candidates' in args))
+                if wake_owed_actor is not None:
+                    read_context['owed_actor'] = wake_owed_actor
+                if action in ('work', 'owed') and read_context['attention_service'] and 'attention_now' in request:
                     from lane_state import due_moment
                     read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')
+                if action == 'scores':
+                    # The own set is decided here (never taken from request data as sent), and the
+                    # roll-up's two transport parameters travel as fields: ``full`` (a whole
+                    # report the caller merges before paging) and ``budget_seconds`` (what is
+                    # left of the caller's work budget for this project's fold).
+                    read_context['own_actors'] = scores_own_actors(request, path, actor, authority_config,
+                                                                   key_principal, lanes_owners)
+                    if isinstance(request, dict):
+                        read_context['full'] = request.get('full') is True
+                        budget = request.get('budget_seconds')
+                        read_context['budget_seconds'] = (float(budget) if isinstance(budget, (int, float))
+                                                           and not isinstance(budget, bool) else None)
+                    # A void by a caller who is not the assessor stands on the LIVE caller (Slice
+                    # 1 r5 review, item 1), and is written with the evidence of that standing
+                    # (kittrial-5bb.669): decided HERE on the state read above, from the
+                    # descriptor the service sent, as the account of its session by role or the
+                    # agent of its credential by grant, never from the actor the request names;
+                    # and the fold judges grants on the clock that descriptor carries (item 2),
+                    # as the service does, which is the clock the evidence is dated by. The
+                    # descriptor is the service's own only where this endpoint was launched
+                    # with the authority store (``authority_config``: a command-line flag no
+                    # request can set). On the host route the block is the caller's own writing,
+                    # checked by nobody, and is ignored as the kit ignores it elsewhere there
+                    # (Opus's r6 review, r8): it names no standing and carries no clock; the host's
+                    # operators stand by their own evidence and the fold runs on the host clock.
+                    trusted = authority_config is not None
+                    if trusted:
+                        standing = (coordinate_standing(read_context['authority_state'], request, name)
+                                    if isinstance(read_context.get('authority_state'), dict)
+                                    and isinstance(request, dict) else None)
+                        if standing is None and isinstance(read_context.get('authority_state'), dict) \
+                                and isinstance(request, dict):
+                            auth_d = request.get('authority')
+                            cid = auth_d.get('credential_id') if isinstance(auth_d, dict) else None
+                            crec = (read_context['authority_state'].get('credentials') or {}).get(cid) if cid else None
+                            aid = crec.get('agent_id') if isinstance(crec, dict) else None
+                            if isinstance(auth_d, dict) and auth_d.get('via') == 'credential' \
+                                    and auth_d.get('project') == name and isinstance(aid, str) and aid:
+                                standing = {'kind': 'agent-self', 'holder': aid, 'credential_id': cid}
+                        read_context['coordinate_standing'] = standing if standing is not None else {}
+                    else:
+                        route_op = lanes_scope_for(
+                            actor, operators, key_principal, lanes_owners, key_projects=key_projects) == 'all'
+                        read_context['coordinate_standing'] = None if route_op else {}
+                    read_context['authority_clock'] = (
+                        descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
+                        if trusted else (None, None))
             if action == 'review':
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
-            if action=='review' and authority_config is not None:
+            if action in ('review','scores') and authority_config is not None:
                 try:
                     import http_authority
                     import review_standards
@@ -2030,6 +2583,20 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     _,active_person,same_party_pair=review_standards._build_state_person_helpers(st,name)
                     auth_desc=request.get('authority') if isinstance(request.get('authority'),dict) else {}
                     uid=auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'),str) else None
+                    cred_id=auth_desc.get('credential_id') if isinstance(auth_desc.get('credential_id'),str) else None
+                    cred_rec=(st.get('credentials') or {}).get(cred_id) if cred_id and isinstance(st,dict) else None
+                    agent_id=cred_rec.get('agent_id') if isinstance(cred_rec,dict) and isinstance(cred_rec.get('agent_id'),str) else None
+                    is_agent_cred=auth_desc.get('via')=='credential' and bool(agent_id)
+                    score_names=[n for n in (actor,uid) if isinstance(n,str) and n]
+                    def _score_same_party(cand):
+                        if not (same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))):
+                            return False
+                        if is_agent_cred and isinstance(st,dict):
+                            decision=http_authority.by_agent_approval(
+                                st,name,agent_id,cand,None,time.time(),names=score_names)
+                            if decision.allowed:
+                                return False
+                        return True
                     read_context['standards_context']={
                         'actor_user_id':uid,
                         'actor_owner_person':uid,
@@ -2037,15 +2604,19 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         'active_person_checker':active_person,
                         'same_party_pair':same_party_pair,
                         'same_party_with_actor':lambda cand:(same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))),
+                        'score_same_party_with_actor':_score_same_party,
                     }
                 except Exception:
                     pass
             if git_obs is not None:
                 read_context['git_observation']=git_obs
+            ci_gate=configured_ci_gate(path) if action=='review' else None
             result=work_execute(path,actor,action,args,request.get('attachments',{}),runner,
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
                                 review_writes=review_writes,
+                                external_builder=external_builder,
+                                known_names=known_names,
                                 provenance_writes=provenance_writes,
                                 independent_approval=rules['independent_approval'],
                                 coordinator_writes=rules['coordinator_writes'],
@@ -2053,8 +2624,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name),
                                 lanes_scope=lanes_scope,
                                 identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
+                                ci_gate=ci_gate,
                                 # Only the direct read passes rows: every other read's call is as it was.
                                 **({'rows':rows} if rows is not None else {}),
+                                **({'attention_bound':attention_bound} if attention_bound is not None else {}),
                                 **read_context)
             # A handoff request and a decline are recorded in the kit's handoff journal and move
             # nothing in bd, so the runner saw no write; they are writes all the same (review
@@ -2101,7 +2674,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # kittrial-5bb.453: the program view. The same readable-set rule and the same resolver as the trace above;
         # the program's path is this request's, already through the gate.
         result=program_answer(root,path,name,request.get('args',[]),actor,authority_config,key_projects=key_projects,
-                              by_service=authority_config is not None,project_path=lambda other:project_dir(root,other))
+                              by_service=authority_config is not None,project_path=lambda other:project_dir(root,other),
+                              key_principal=key_principal)
         return {'returncode':0,'stdout':json.dumps(result[0],ensure_ascii=False)+'\n','stderr':result[1]}
     if action=='owner-requirements':
         from requirement_http import web_action
@@ -2574,6 +3148,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             return stdout
         writing=args[:1] and args[0] in ('propose','revise','accept','web-verify','report','web-verify-check','report-check')
         if writing and not by_service:
+            if (jjbp_wrapper is not None and authority_config is None and not require_authority
+                    and args[0] in ('propose', 'revise')):
+                from jjbp_interface_drafts import admitted
+                options = admitted(root, path, jjbp_wrapper, name, actor, key_principal, key_projects)
+                if options is not None:
+                    return _write_jjbp_interface(root, path, request, args, run, run_warnings,
+                                                 jjbp_wrapper, name, actor, key_projects, key_principal,
+                                                 lambda other: project_dir(root, other))
             return {'returncode':2,'stdout':'','stderr':'Interface writes need authenticated web authority or the operator interface-apply command.\n','records_status':403}
         def ctx_for(writing):
             from http_authority import read_state,decide,CAP_READ,CAP_COORDINATE
@@ -2620,8 +3202,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             context=ctx_for(False)
             configuration=deployment_document(root/'deployment.private.json') if (root/'deployment.private.json').is_file() else {}
             listed=configured_verifiers(root)
-            result=interface_records.read(args,run,configured_operators(root),verification=lambda entry:
-                context.compatibility(entry,verifiers=listed,config=configuration,journal=path))
+            operators=configured_operators(root)
+            origin=_interface_origin(root,path,name,operators) if args[:1]==['get'] else None
+            result=interface_records.read(args,run,operators,verification=lambda entry:
+                context.compatibility(entry,verifiers=listed,config=configuration,journal=path),origin=origin)
             usage,coverage=context.usage()
             result['program_coverage']=coverage
             for item in result.get('items', [result] if 'record' in result else []):
@@ -2707,6 +3291,16 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         import interface_lock
         with interface_lock.held(root):
             context=ctx_for(True)
+            if coordinator:
+                from jjbp_interface_drafts import web_draft_author, web_draft_lineage
+                context.web_draft_lineage = lambda row, revisions: web_draft_lineage(
+                    root, path, context.operators, context.authority_state, payload,
+                    actor, user_id, row, revisions,
+                )
+                context.web_draft_proof = lambda row, revisions, author: web_draft_author(
+                    root, path, context.operators, context.authority_state, payload,
+                    actor, user_id, row, revisions, author,
+                )
             try:context.prepare(payload)
             except interface_records.Refusal as error:
                 return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':error.status}
@@ -3093,16 +3687,56 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     except Exception:
                         std_pair=None
                         std_active=None
+            # The brief's optional score block follows the lanes read's route isolation
+            # (kittrial-5bb.650.4 slice 2, plan 5.1): the scope computed for THIS caller by the one
+            # rule of its lanes and scores reads (`lanes_scope_for`), narrowed the same way when the
+            # web service asks for the contributor view. `owners` is the map the rule already
+            # loaded; on a bound-key route that needed no rule it is read advisory, lazily.
+            # `configured_operators` is read once here and passed on unchanged, as in the work handler.
+            brief_operators=configured_operators(root)
+            brief_owners=owner_loader(path,'independent_approval') if rules['independent_approval'] else None
+            scope_owners=brief_owners
+            if scope_owners is None and key_principal is not None:
+                def load_scope_owners():
+                    import sessions
+                    return sessions.owners(path)
+                scope_owners=load_scope_owners
+            score_scope=lanes_scope_requested(
+                lanes_scope_for(actor,brief_operators,key_principal,scope_owners,key_projects=key_projects),
+                request.get('lanes_scope') if isinstance(request,dict) else None)
+            score_own_actors=scores_own_actors(request,path,actor,authority_config,key_principal,scope_owners)
+            # kittrial-5bb.650.4 Slice 2: the brief's warm snapshot is judged by the digest a scores
+            # read caches under, so it is handed the fold's non-tracker inputs from the SAME sources
+            # the scores action above reads: the authority document of this endpoint's store, the
+            # host's operators (``brief_operators``, read once here) and the clock the request's
+            # descriptor carries (the service's where this endpoint was launched with the store, the
+            # host's otherwise). Asked at most once, and only once some lane may be scored, so a
+            # brief that names no score reads no document.
+            def score_context():
+                import http_authority
+                import work
+                store = authority_config.store if authority_config is not None else (root / 'http-state.json')
+                try:
+                    state = http_authority.read_state(store)
+                except Exception:
+                    state = None
+                clock = (http_authority.descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
+                         if authority_config is not None else None)
+                return work.scores_fold_context(state, name, brief_operators, clock)
             return {'returncode':0,'stdout':briefing_execute(root,path,name,actor,action,args,request.get('attachments',{}),runner,
-                                                             operators=configured_operators(root),
+                                                             operators=brief_operators,
                                                              verifiers=configured_verifiers(root),
                                                              independent_approval=rules['independent_approval'],
-                                                             owners=owner_loader(path,'independent_approval')
-                                                             if rules['independent_approval'] else None,
+                                                             owners=brief_owners,
                                                              identity_names=assignee_display_names(root,path,authority_config),
                                                              git_observation=brief_git_obs,
                                                              standards_same_party_pair=std_pair,
-                                                             standards_active_person=std_active),'stderr':''.join(run_warnings)}
+                                                             standards_active_person=std_active,
+                                                             score_scope=score_scope,
+                                                             score_own_actors=score_own_actors,
+                                                             score_context=score_context,
+                                                             # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
+                                                             authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),briefing_effect,
                                authority_config=authority_config,
@@ -3300,7 +3934,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             def lifecycle_effect():
                 # The integration check needs the same operators, owners and mark family
                 # read as the writers whose decisions it reports (kittrial-5bb.374).
-                strict=operation in ('read','check') or (payload and payload['dimension'] in ('reviewed','integrated'))
+                # A tested=passed is judged by the same voids and parties (kittrial-2lqz).
+                strict=operation in ('read','check') or (payload and (payload['dimension'] in ('reviewed','integrated') or
+                                                                      (payload['dimension'],payload['value'])==('tested','passed')))
                 operators=configured_operators(root) if strict else None
                 owners=owner_loader(path,'web lifecycle approval') if strict else None
                 try:
@@ -3330,7 +3966,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     result=web_lifecycle.apply(body,actor,runner,path,name,request['operation_id'],
                                                authority=lifecycle_authority,parties=lifecycle_parties,
                                                mark_writes=enabled,operators=operators,owners=owners,
-                                               by_agent=lifecycle_by_agent)
+                                               by_agent=lifecycle_by_agent,ci_gate=configured_ci_gate(path),
+                                               review_writes=configured_review_writes(root,warnings=run_warnings))
                 return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False)+'\n',
                         'stderr':warning_text(run_warnings)}
             with held_coordination_lock(path,shared=coordination_lock_shared(request,'web-lifecycle',args,operation)):
@@ -3347,7 +3984,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     answer['lifecycle_status']=denied_status[-1]
                 return answer
         except web_lifecycle.LifecycleError as error:
-            return {'returncode':2,'stdout':'','stderr':str(error)+'\n','lifecycle_status':error.status}
+            return dict({'returncode':2,'stdout':'','stderr':str(error)+'\n','lifecycle_status':error.status},
+                        **({'refused':error.refused} if error.refused else {}))
     if action=='web-release':
         # ``verified_web_authority`` is imported at module scope; importing it again here
         # would make it a local of ``execute`` and break every earlier action's use of it.
@@ -3450,6 +4088,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         from http_authority import CAP_READ, CAP_COORDINATE, file_lock
         from web_merge_slot import SlotError, validate as slot_validate, apply as slot_apply
         from review_workflow import CoordinatorRuleRefusal
+        import merge_gate
         args=request.get('args',[])
         run_warnings=[]
         def slot_run(argv):
@@ -3464,10 +4103,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             capability=required_capability(request)
             if capability is None:raise SlotError(403,'This merge-slot operation has no endpoint capability binding')
             denied_status=[]
+            # kittrial-5bb.750: the merge-gate refusals recorded by the identity check, so the
+            # answer carries the same `refused` shape whichever path refused (r4 item 1).
+            gate_refusals=[]
+            decisions=[]
             def slot_authority():
                 descriptor=request.get('authority') or {}
                 if (not verified_web_authority(request,authority_config,capability,name)
-                        or (operation in ('create','force-release') and descriptor.get('via')!='session')):
+                        or (operation in ('create','force-release','gate-set') and descriptor.get('via')!='session')):
                     denied_status.append(403)
                     raise SlotError(403,'Verified web authority required for this merge-slot operation in this project')
             def hold_slot_operators(root, warnings):
@@ -3481,33 +4124,56 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     warnings.append('deployment operators unreadable, so operator voids are not '
                                     'applied: '+str(error)[:160])
                     return None
+            def gate_decision():
+                # kittrial-5bb.750: the ONE merge-gate decision, under the project lock and the
+                # authority lock, before any slot or context read. The inputs are loaded here,
+                # under the locks (`locked_inputs`), so a rule tightened while this request
+                # queued is judged; the owner registry stays a lazy loader.
+                inputs=merge_gate.locked_inputs(root,path,run_warnings,'independent_approval')
+                try:
+                    return merge_gate.decide(dict(payload,operation='merge-acquire'),actor,runner,path,
+                                             inputs=inputs,verified_web_authority=True)
+                except CoordinatorRuleRefusal as error:
+                    denied_status.append(409)
+                    gate_refusals.append(error)
+                    raise
             def slot_identity():
                 slot_authority()
                 if operation=='acquire':
-                    from lifecycle import read_event_rows
-                    from coordination import require_unheld_merge_task
-                    rows=read_event_rows(runner)
-                    issue=next((row for row in rows if row.get('id')==payload['task']),None)
+                    # kittrial-5bb.750 (R5-01): a changed request under a journaled operation id
+                    # is a conflict BEFORE the gate, read without writing (W1); a journal that
+                    # cannot be read reliably refuses (W2). Only this call is caught here.
+                    from http_authority import journal_request_conflict, OperationJournalUnknown
                     try:
-                        # kittrial-5bb.297 review item 'operators-on-every-surface':
-                        # the configured operators ALWAYS, not only when
-                        # independent_approval is on - an operator void that repairs
-                        # the chain must be seen here exactly as the canonical
-                        # readers see it, or the acquire stays refused while the
-                        # coordinate route and the release accept.
-                        require_unheld_merge_task(issue,payload['task'],
-                                                  hold_slot_operators(root,run_warnings),path)
-                    except CoordinatorRuleRefusal:
+                        sentence=journal_request_conflict(request,journal_path(path),authority_config,
+                                                          same_account=True)
+                    except OperationJournalUnknown:
                         denied_status.append(409)
                         raise
-            rules=configured_coordinator_rules(root,warnings=run_warnings)
+                    if sentence:
+                        denied_status.append(409)
+                        raise SlotError(409,sentence)
+                    decisions.append(gate_decision())
+            if operation not in ('acquire','gate-check'):
+                # Other operations keep their loading point; an acquire and a gate-check load
+                # the rules under the lock instead (`locked_inputs`), once.
+                rules=configured_coordinator_rules(root,warnings=run_warnings)
             def slot_effect():
-                result=slot_apply(payload,actor,runner,path,request.get('operation_id'),
-                                  operators=hold_slot_operators(root,run_warnings),
-                                  coordinator_writes=rules['coordinator_writes'],
-                                  independent_approval=rules['independent_approval'],
-                                  owners=owner_loader(path,'independent_approval'),
-                                  review_writes=configured_review_writes(root,warnings=run_warnings))
+                if operation=='acquire':
+                    decision=decisions[-1]
+                    result=slot_apply(payload,actor,runner,path,request.get('operation_id'),
+                                      operators=decision.rules.operators,
+                                      coordinator_writes=decision.rules.coordinator_writes,
+                                      independent_approval=decision.rules.independent_approval,
+                                      owners=decision.rules.owners,decision=decision,
+                                      review_writes=configured_review_writes(root,warnings=run_warnings))
+                else:
+                    result=slot_apply(payload,actor,runner,path,request.get('operation_id'),
+                                      operators=hold_slot_operators(root,run_warnings),
+                                      coordinator_writes=rules['coordinator_writes'],
+                                      independent_approval=rules['independent_approval'],
+                                      owners=owner_loader(path,'independent_approval'),
+                                      review_writes=configured_review_writes(root,warnings=run_warnings))
                 return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False)+'\n','stderr':warning_text(run_warnings)}
             with held_coordination_lock(path,shared=coordination_lock_shared(request,'web-merge-slot',args,operation)):
                 if operation=='check':
@@ -3515,17 +4181,30 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     with file_lock(authority_config.lock):
                         slot_authority()
                         return slot_effect()
+                if operation=='gate-check':
+                    # kittrial-5bb.750: the replay guard's read. No identity, no reservation and
+                    # no slot read: the decision a fresh web acquire gets, under the locks.
+                    if authority_config is None:raise SlotError(403,'Verified web authority required for the merge-gate check')
+                    with file_lock(authority_config.lock):
+                        slot_authority()
+                        decision=gate_decision()
+                    return {'returncode':0,'stderr':warning_text(run_warnings),
+                            'stdout':json.dumps({'allowed':True,'head':decision.head,
+                                                 'approved_head':decision.approved_head})+'\n'}
                 if not request.get('operation_id'):
                     raise SlotError(422,'A stable operation identity is required for a merge-slot write')
                 answer=guarded_write(root,request,journal_path(path),slot_effect,
                                      authority_config=authority_config,require_authority=True,
                                      runner=runner,identity_check=slot_identity)
-                if denied_status and answer.get('returncode')==2:answer['merge_slot_status']=denied_status[-1]
+                if denied_status and answer.get('returncode')==2:
+                    answer['merge_slot_status']=denied_status[-1]
+                    if gate_refusals:
+                        answer.update(gate_marker(gate_refusals[-1]))
                 return answer
         except CoordinatorRuleRefusal as error:
             # Preserve the slot's conflict status and identify the native rule refusal.
-            return {'returncode':2,'stdout':'','stderr':str(error)+'\n',
-                    'merge_slot_status':409,'refused':'coordinator-rule'}
+            return dict({'returncode':2,'stdout':'','stderr':str(error)+'\n','merge_slot_status':409},
+                        **gate_marker(error))
         except SlotError as error:
             return {'returncode':2,'stdout':'','stderr':str(error)+'\n','merge_slot_status':error.status}
     if action=='delegation':
@@ -3627,6 +4306,32 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                      runner=runner,identity_check=delegation_authority)
             except delegations.DelegationRefusal as error:
                 return refused(error)
+    if action=='lookup-sources':
+        import lookup_sources
+        from http_authority import AuthorityDenied, CAP_READ, read_state
+        args=request.get('args',[])
+        def _require_read_authority():
+            try:
+                if not verified_web_authority(request,authority_config,CAP_READ,name):
+                    return {'returncode':2,'stdout':'','stderr':'Verified read authority required in this project\n','lookup_status':403}
+            except AuthorityDenied as error:
+                return {'returncode':2,'stdout':'','stderr':str(error)+'\n','lookup_status':error.status}
+            return None
+        denied=_require_read_authority()
+        if denied is not None:
+            return denied
+        if not isinstance(args,list) or not args or any(k not in lookup_sources.KINDS for k in args) or len(set(args))!=len(args):
+            return {'returncode':2,'stdout':'','stderr':'Select the decision or requirement lookup sources\n','lookup_status':422}
+        def bounded_run(argv,max_bytes,timeout):
+            return native.run_bounded(native.argv(root,path,actor,argv),environment(root),max_bytes,timeout=timeout)
+        # Export and receipt scan run outside the project coordination lock; re-check live authority post-read.
+        answer=lookup_sources.read(path,name,run=bounded_run,
+                                   state=read_state(authority_config.store),
+                                   operators=configured_operators(root),kinds=tuple(args))
+        denied=_require_read_authority()
+        if denied is not None:
+            return denied
+        return {'returncode':0,'stdout':json.dumps(answer,ensure_ascii=False)+'\n','stderr':''}
     if action=='decision-attest':
         # An author's attestation of a decision row's exact text (kittrial-5bb.454 r2). `read` is for any member; `attest`
         # only for the author's own web session or agent, its standing checked in the library call under the lock.
@@ -3936,7 +4641,17 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # them all as OFF. A malformed value reads as OFF with a warning, as
         # review_workflow_writes does, rather than failing every lifecycle write.
         switch_warnings=[]
-        rules=configured_coordinator_rules(root,warnings=switch_warnings)
+        # kittrial-5bb.750: a host merge-acquire loads its rules and operators UNDER the
+        # project lock, immediately before its decision (`merge_gate.locked_inputs`), so a
+        # rule tightened while it queued is judged and the warning is given once.
+        # r2 addendum 1 (MUST 13a): only a payload with merge-acquire's complete field set takes this
+        # path (validated before guarded_write, decided in the identity check). Any other
+        # merge-acquire payload keeps base's path: one dispatch to coordination.apply_native, which
+        # refuses its field set with base's own ValueError before any decision or slot read
+        # (coordination.py, MERGE_FIELDS_SENTENCE), exactly as base answered it.
+        merge_acquire=(action=='coordinate' and isinstance(payload,dict) and payload.get('operation')=='merge-acquire'
+                       and _merge_acquire_fields_complete(payload))
+        rules=None if merge_acquire else configured_coordinator_rules(root,warnings=switch_warnings)
         run_warnings.extend(switch_warnings)
         # The registry is read only when a rule that needs it is on, and for the
         # lifecycle write only when `lifecycle_authors` is on: with the rules OFF a
@@ -3951,10 +4666,30 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # WITH a warning, exactly as a malformed rules value does, so a broken
         # setting never refuses a coordinate write that answered 200 before.
         coordinate_operators=None
-        try:coordinate_operators=configured_operators(root)
-        except ConfigurationUnreadable as error:
-            run_warnings.append('deployment operators unreadable, so operator voids are not applied: '
-                               +str(error)[:160])
+        if not merge_acquire:
+            try:coordinate_operators=configured_operators(root)
+            except ConfigurationUnreadable as error:
+                run_warnings.append('deployment operators unreadable, so operator voids are not applied: '
+                                   +str(error)[:160])
+        acquire_decisions=[]
+        acquire_refusals=[]
+        def acquire_identity():
+            # kittrial-5bb.750: the host merge-acquire's identity check, under the exclusive
+            # project lock and before the journal lookup. First the journal's own answer for
+            # a changed request under the same operation id (read-only; the stock CLI sends no
+            # id, so it opens nothing), then the one merge-gate decision.
+            from http_authority import journal_request_conflict
+            sentence=journal_request_conflict(request,journal_path(path),authority_config)
+            if sentence:raise ValueError(sentence)
+            import merge_gate
+            from review_workflow import CoordinatorRuleRefusal
+            inputs=merge_gate.locked_inputs(root,path,run_warnings,'coordinator_writes')
+            try:
+                acquire_decisions.append(merge_gate.decide(payload,actor,runner,path,inputs=inputs,
+                                                           verified_web_authority=False))
+            except CoordinatorRuleRefusal as error:
+                acquire_refusals.append(error)
+                raise
         def lifecycle_effect():
             if action=='lifecycle':
                 lifecycle_operators=configured_operators(root)
@@ -3966,7 +4701,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                     operators=lifecycle_operators,journal=path,
                                     lifecycle_authors=rules['lifecycle_authors'],
                                     independent_approval=rules['independent_approval'],
-                                    owners=owner_loader(path,'lifecycle_authors'),**diagnostic_context)
+                                    owners=owner_loader(path,'lifecycle_authors'),
+                                    ci_gate=configured_ci_gate(path),
+                                    review_writes=configured_review_writes(root,warnings=switch_warnings),
+                                    **diagnostic_context)
             elif action=='coordinate':
                 from coordination import apply_native as coordinate
                 def create_assignment(args):
@@ -3978,12 +4716,22 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         raise ValueError('Invalid child assignee: '+str(error)) from None
                     if note:run_warnings.append(note)
                     return resolved
-                result=coordinate(payload,actor,runner,path,operators=coordinate_operators,
-                                  coordinator_writes=rules['coordinator_writes'],
-                                  independent_approval=rules['independent_approval'],
-                                  owners=owner_loader(path,'coordinator_writes'),
-                                  review_writes=configured_review_writes(root,warnings=switch_warnings),
-                                  create_assignment=create_assignment)
+                if merge_acquire:
+                    # The decision made under this lock, and the inputs it judged: never reloaded.
+                    decision=acquire_decisions[-1]
+                    result=coordinate(payload,actor,runner,path,operators=decision.rules.operators,
+                                      coordinator_writes=decision.rules.coordinator_writes,
+                                      independent_approval=decision.rules.independent_approval,
+                                      owners=decision.rules.owners,
+                                      review_writes=configured_review_writes(root,warnings=switch_warnings),
+                                      create_assignment=create_assignment,decision=decision)
+                else:
+                    result=coordinate(payload,actor,runner,path,operators=coordinate_operators,
+                                      coordinator_writes=rules['coordinator_writes'],
+                                      independent_approval=rules['independent_approval'],
+                                      owners=owner_loader(path,'coordinator_writes'),
+                                      review_writes=configured_review_writes(root,warnings=switch_warnings),
+                                      create_assignment=create_assignment)
             else:
                 from requirement_records import apply_native as requirement_apply
                 result=requirement_apply(payload,actor,runner,path)
@@ -3993,15 +4741,39 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # route returns). Every other CoordinatorRuleRefusal - a lifecycle write's
         # rule refusal included - keeps raising exactly as before: no contract
         # change beyond the one the item asked for.
-        from review_workflow import MergeHoldRefusal
+        # kittrial-5bb.750 (r4 item 1, Q13 default): the gate's own refusals of a host
+        # merge-acquire (held, chain-unreadable, task-row, task-closed, head-required,
+        # not-approved, and an uncoded hold) answer rc 2 with the marker, from the identity
+        # check or from the effect. The two installation rules keep base's raise, fresh and
+        # replayed. A plain validation error is never marked.
+        from review_workflow import CoordinatorRuleRefusal
+        import merge_gate
         try:
             with (path/'.coordination.lock').open('a') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX)
-                return guarded_write(root,request,journal_path(path),lifecycle_effect,
+                if not merge_acquire:
+                    # Base's route for every other host write, unchanged (r2 addendum 1, MUST 13b).
+                    return guarded_write(root,request,journal_path(path),lifecycle_effect,
                                    authority_config=authority_config,
                                    require_authority=require_authority,runner=runner)
-        except MergeHoldRefusal as error:
-            return {'returncode':2,'stdout':'','stderr':str(error)+'\n','refused':'coordinator-rule'}
+                from coordination import validate_merge_acquire
+                validate_merge_acquire(payload)
+                # The host merge-acquire: the same guarded write, with the decision as its identity
+                # check, and the gate's refusals marked on the answer (Q13).
+                answer=guarded_write(root,request,journal_path(path),lifecycle_effect,
+                                     authority_config=authority_config,
+                                     require_authority=require_authority,runner=runner,
+                                     identity_check=acquire_identity)
+                if acquire_refusals and isinstance(answer,dict) and answer.get('returncode')==2:
+                    refusal=acquire_refusals[-1]
+                    if not merge_gate.is_marked(refusal):
+                        raise refusal
+                    answer.update(gate_marker(refusal))
+                return answer
+        except CoordinatorRuleRefusal as error:
+            if not (merge_acquire and merge_gate.is_marked(error)):
+                raise
+            return dict({'returncode':2,'stdout':'','stderr':str(error)+'\n'},**gate_marker(error))
     if action == 'feedback':
         from feedback import execute as feedback_execute
         args=request.get('args',[])
@@ -4213,10 +4985,14 @@ CONTRIBUTOR_COMMANDS = (
     ('history TASK', "the task's comments and review records, newest first"),
     ('checkpoint TASK --file FILE', 'record where you are on a task, for the next run'),
     ('work', 'the tasks whose move is yours, and the ones you may claim'),
+    ('owed [--actor ME]', 'the tasks whose move points at you, oldest first'),
     ('wait', 'block until something is your move, then print it and its fingerprint'),
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
      'bounded, permission-first topic search in this project'),
+    ('scores ...', 'per-lane and per-model agent scores, or record/void a claim check (--days, --lane, --model, --limit, --offset, --json)'),
+    ('lookup [--file FILE | --stdin | --q TEXT | --id ID] [--kind KIND] [--limit N] [--cursor TOKEN] [--json]',
+     'search project decisions, requirements and available owner facts before asking a person'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -4275,7 +5051,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'owed','wait','waiting','find','scores','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 
@@ -4532,6 +5308,19 @@ def framed_files(root,path,actor,header,frame):
     except task_files.Refusal as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','task_file_status':error.status}
 
+class _DuplicateEnvelopeKey(ValueError):
+    """Duplicate JSON key in an endpoint stdin envelope or framed header (kittrial-5bb.680 r3, r8)."""
+
+
+def _unique_envelope_object(pairs):
+    out={}
+    for key,value in pairs:
+        if key in out:
+            raise _DuplicateEnvelopeKey('duplicate JSON field in request envelope: %r'%key)
+        out[key]=value
+    return out
+
+
 def read_request(fd):
     """``(request, frame, refusal)``: the request on ``fd``, read as the old reader did unless it is a framed header.
 
@@ -4555,7 +5344,9 @@ def read_request(fd):
         if FRAME_SNIFF.match(head):return None,None,task_files.Refusal(413,'payload_too_large','The request header is over its %s limit; nothing was read or stored.'%task_files.size_text(task_files.HEADER_LIMIT))
     else:
         try:
-            header=record_json.loads(line.decode('utf-8'))
+            header=record_json.loads(line.decode('utf-8'),object_pairs_hook=_unique_envelope_object)
+        except _DuplicateEnvelopeKey as dup:
+            raise ValueError(str(dup)) from None
         except (ValueError,UnicodeDecodeError):
             header=None
         if isinstance(header,dict) and header.get('action') in task_files.FRAMED_ACTIONS:
@@ -4568,7 +5359,10 @@ def read_request(fd):
             text+=decoder.decode(b'',True);break
         text+=decoder.decode(chunk)
     if len(text)>2_000_000:raise ValueError('Request exceeds 2 MB')
-    return record_json.loads(text),None,None
+    try:
+        return record_json.loads(text,object_pairs_hook=_unique_envelope_object),None,None
+    except _DuplicateEnvelopeKey as dup:
+        raise ValueError(str(dup)) from None
 
 def main():
     # Keep stdin/stdout/stderr UTF-8 regardless of host locale or Windows legacy codepage:
@@ -4625,7 +5419,10 @@ def main():
         if descriptor is None:
             text=sys.stdin.read(2_000_001)
             if len(text)>2_000_000:raise ValueError('Request exceeds 2 MB')
-            request,frame,refusal=record_json.loads(text),None,None
+            try:
+                request,frame,refusal=record_json.loads(text,object_pairs_hook=_unique_envelope_object),None,None
+            except _DuplicateEnvelopeKey as dup:
+                raise ValueError(str(dup)) from None
         else:
             request,frame,refusal=read_request(descriptor)
         if refusal is not None:
@@ -4649,7 +5446,14 @@ def main():
         import raw_lifecycle
         if isinstance(e,raw_lifecycle.Refusal):
             answer['stderr']=f'ValueError: {e}\n'
-        from review_workflow import CoordinatorRuleRefusal, SameCommitChangesRequested
+        from review_workflow import CiGateRefusal, CoordinatorRuleRefusal, SameCommitChangesRequested
+        if isinstance(e,CiGateRefusal):
+            answer['stderr']=f'ValueError: {e}\n'
+            answer['refused']='ci-gate'
+        from run_evidence import RunEvidenceRefusal
+        if isinstance(e,RunEvidenceRefusal):
+            answer['stderr']=f'ValueError: {e}\n'
+            answer['refused']='run-evidence'
         if isinstance(e,CoordinatorRuleRefusal):
             # Preserve the host's ValueError sentence while identifying a kit rule
             # refusal explicitly. HTTP never decides this from words in stderr.

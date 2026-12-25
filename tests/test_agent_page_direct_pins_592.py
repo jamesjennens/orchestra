@@ -130,35 +130,87 @@ class DirectPins(attention.EndpointAttentionTests):
 
     def test_the_direct_snapshot_pages_and_stops_as_the_work_path_does(self):
         # The same `work` pages through both paging loops give the same snapshot, the over-bound early stop included
-        # (review_queue(stop_if_over_bound=True), the page's agent_snapshot).
-        def row(n, claimable):
-            return {'task': '%s-r%04d' % (self.project, n), 'title': 't%d' % n, 'status': 'open',
-                    'review_state': 'none', 'claimable': claimable, 'attention': 'claimable' if claimable else None}
+        # (review_queue(stop_if_over_bound=True), the page's agent_snapshot). kittrial-5bb.596 r5 S2 / GLM SHOULD-2:
+        # the over-bound cases run through the REAL work projection with more than bound rows (no fake page answer);
+        # r6 restores the three .592 cases, including 'over the bound, none claimable' (no claimable rows), comparing
+        # the work path through review_queue(stop_if_over_bound=True) with _direct_snapshot: complete, the light items
+        # and the item count (this kills OM-F2b, a direct snapshot always shown complete).
+        def native_rows(count, claimable_rows=True):
+            return [{'_type': 'issue', 'id': '%s-r%04d' % (self.project, n), 'title': 't%d' % n,
+                     'description': '', 'status': 'open', 'priority': 2, 'issue_type': 'task',
+                     'assignee': None if claimable_rows else 'someone-else',
+                     'created_at': '2026-11-01T00:00:00Z',
+                     'labels': [], 'dependencies': [], 'comments': []}
+                    for n in range(count)]
         bound = self.backend.QUEUE_MAX_PAGES * http_service.MAX_PAGE
-        for case, total, claimable in (('ends', 3, True), ('over the bound, enough claimable', bound + 1, True),
-                                       ('over the bound, none claimable', bound + 1, False)):
+        deployment = Path(self.backend.root) / 'deployment.private.json'
+        if not deployment.exists():
+            deployment.write_text(json.dumps({'password': 'x'}), encoding='utf-8')
+        import endpoint
+        from http_authority import AuthorityConfig
+        config = AuthorityConfig(self.backend.authority_store, self.backend.authority_lock,
+                                 self.backend.actor_namespace)
+
+        def work_with_rows(rows):
+            def read(args):
+                reply = endpoint.execute(
+                    Path(self.backend.root),
+                    {'project': self.project, 'actor': self.backend.actor_namespace + '/read',
+                     'action': 'work', 'args': list(args)},
+                    authority_config=config, rows=rows)
+                self.assertEqual(0, reply.get('returncode'), reply)
+                return json.loads(reply.get('stdout') or 'null')
+
+            def run(action, project_id, actor, args, *rest, **kwargs):
+                self.assertEqual(('work', self.project, self.backend.actor_namespace + '/read'),
+                                 (action, project_id, actor))
+                return read(args)
+            return run
+        for case, total, claimable_rows, expected_complete in (
+                ('ends', 3, True, True),
+                ('over the bound, enough claimable', bound + 200, True, False),
+                ('over the bound, none claimable', bound + 200, False, False)):
             with self.subTest(case):
-                def page(offset, whole=False):
-                    offset = int(offset)
-                    # `work --whole` answers up to its own bound in one read (r4b); a plain page is MAX_PAGE rows.
-                    count = min(bound + 1 if whole else http_service.MAX_PAGE, total - offset)
-                    items = [row(offset + i, claimable) for i in range(count)]
-                    following = offset + count if offset + count < total else None
-                    return {'items': items, 'total': total, 'next_offset': following}
-
-                def run(action, project_id, actor, args, *rest, **kwargs):
-                    return page(args[args.index('--offset') + 1], '--whole' in args)
-
-                def over_rows(root, request, *rest, rows=None, **kwargs):
-                    args = request['args']
-                    return {'returncode': 0, 'stderr': '', 'stdout': json.dumps(
-                        page(args[args.index('--offset') + 1], '--whole' in args))}
-                with patch.object(self.backend, '_run', side_effect=run):
+                rows = native_rows(total, claimable_rows)
+                with patch.object(self.backend, '_run', side_effect=work_with_rows(rows)):
                     worked = self.backend.review_queue(self.project, stop_if_over_bound=True)
-                import endpoint
-                with patch.object(endpoint, 'execute', side_effect=over_rows):
-                    direct_snapshot, _kept = self.backend._direct_snapshot(self.project, [])
-                self.assertEqual(worked, direct_snapshot)
+                direct_snapshot, _kept = self.backend._direct_snapshot(self.project, rows)
+                self.assertIs(expected_complete, worked.get('complete'), case)
+                self.assertIs(expected_complete, direct_snapshot.get('complete'), case)
+                self.assertIs(worked.get('complete'), direct_snapshot.get('complete'), case)
+                # (a) the same light projection applied to the work-path rows equals the direct light snapshot,
+                # field by field (kittrial-5bb.596 r3 F2); the snapshot-level facts must match in every subtest too
+                # (kittrial-5bb.596 r4 S2 / r5: the old oracle compared these and the truncation bug broke complete).
+                self.assertEqual([http_service.agent_page_light_item(item) for item in worked['items']],
+                                 direct_snapshot['items'])
+                self.assertEqual(min(total, bound), len(worked['items']), case)
+                self.assertEqual(min(total, bound), len(direct_snapshot['items']), case)
+                if not claimable_rows:
+                    self.assertTrue(all(item.get('claimable') is False for item in worked['items']), case)
+        # (b) for every agent in the fixture, _agent_attention and the page item the route builds are the
+        # same from the direct light snapshot as from the work-path rows. Build direct_light through the
+        # direct path over the exported rows, not by projecting worked_full (kittrial-5bb.596 r4 S2).
+        worked_full = self.snapshot()
+        direct_light, _kept = self.backend._direct_snapshot(self.project, self.canonical_rows())
+        with patch.object(self.backend, 'agent_page_direct', create=True, return_value={}):
+            worked_page = self.page()
+        with patch.object(self.backend, 'agent_page_direct', create=True,
+                          side_effect=lambda pids, **kw: {pid: direct_light for pid in pids}):
+            direct_page = self.page()
+        self.assertEqual(200, worked_page.status, worked_page.data)
+        self.assertEqual(200, direct_page.status, direct_page.data)
+
+        def cards(data):
+            out = {}
+            for item in data['items']:
+                card = dict(item)
+                attention = dict(card.get('attention') or {})
+                attention.pop('computed_at', None)
+                card['attention'] = attention
+                out[card['id']] = card
+            return out
+        self.assertTrue(cards(worked_page.data))
+        self.assertEqual(cards(worked_page.data), cards(direct_page.data))
 
     def test_a_batch_without_the_rows_tag_falls_back_and_leaves_the_index(self):
         # r6, Neon MUST-2 (PM e): an answer with the clock and a matching guard but no '<pid>/rows' gave an empty page
@@ -251,7 +303,8 @@ class DirectPins(attention.EndpointAttentionTests):
         moved = dict(guard, cn=3)
         answer = {'_/clock': [{'t': '2026-12-04 17:00:00.000000'}],
                   '%s/guard' % self.project: [dict(guard)], '%s/rows' % self.project: [],
-                  '%s/guard' % beta: [moved], '%s/rows' % beta: [], '%s/guard' % gamma: [dict(guard)]}
+                  '%s/guard' % beta: [moved], '%s/rows' % beta: [],
+                  '%s/guard' % gamma: [dict(guard)], '%s/rows' % gamma: []}
         answer.update({'%s/dirty' % pid: [{'n': 0}] for pid in (self.project, beta, gamma)})     # r10: committed
         batches = []
         prepared = {}
@@ -263,13 +316,16 @@ class DirectPins(attention.EndpointAttentionTests):
         self.assertEqual(1, len(batches))
         self.assertIsNotNone(got[self.project])
         self.assertIsNone(got[beta])
-        self.assertIsNone(got[gamma])
-        self.assertEqual({beta, gamma}, set(prepared))             # the project read directly needs no rebuild
+        # kittrial-5bb.596 r3 F2: gamma's index is ABSENT and its working set clean, so its rows are read in
+        # the same batch, it gets a direct snapshot and its index is built; beta's guard moved -> work path.
+        self.assertEqual(whole, got[gamma])
+        self.assertEqual({beta}, set(prepared))
         for pid in (beta, gamma):
             self.assertIn("'%s/guard'" % pid, batches[0])
-            self.assertEqual('2026-12-04 17:00:00.000000', prepared[pid][3])
+        self.assertEqual('2026-12-04 17:00:00.000000', prepared[beta][3])
         self.assertEqual([moved], prepared[beta][4])
-        self.assertNotIn("'%s/rows'" % gamma, batches[0])          # no index: its guard only, never its rows
+        self.assertIn("'%s/rows'" % gamma, batches[0])
+        self.assertIsNotNone(direct.read_index(paths[gamma][0]))
         # the page then prepares nothing more: no second batch
         with patch.object(self.backend, 'agent_page_prepare', create=True,
                           side_effect=AssertionError('no second dolt client on a page')), \
@@ -292,7 +348,8 @@ class DirectPins(attention.EndpointAttentionTests):
                         patch.object(self.backend, '_direct_snapshot', return_value=(whole, [])), \
                         patch.object(direct, 'run_batch', side_effect=lambda root, sql, **k: again):
                     self.backend.agent_page_direct([self.project, beta, gamma], prepared=prepared)
-                self.assertEqual({gamma}, set(prepared))
+                # gamma's index exists by then, so the read is on the chosen path; beta keeps the work path (dirty).
+                self.assertEqual(set(), set(prepared))
 
     def test_the_guard_only_preparation_skips_a_dirty_working_set(self):
         # r10 (GLM MUST-1): agent_page_prepare (for callers other than the page) applies the same rule.

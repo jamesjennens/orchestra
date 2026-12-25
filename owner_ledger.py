@@ -22,6 +22,9 @@ TYPES = ('fact', 'decision')
 PUBLISHED = ('current', 'superseded', 'withdrawn')
 MAX_IMPORT_ROWS = 200
 MAX_PAGE_BYTES = 65536
+MAX_LOOKUP_ROWS = 20000
+MAX_LOOKUP_BYTES = 8 * 1024 * 1024
+MAX_LOOKUP_SECONDS = 5.0
 SCHEMA_MARKER = 'owner_ledger_schema'
 REQUIRED_MARKER = 'owner_ledger_expected'
 INSTANCE_MARKER = 'owner_ledger_instance'
@@ -380,6 +383,50 @@ def page(db, query, *, projects, after):
         params.extend(after)
     return db.execute('SELECT * FROM owner_statements WHERE ' + ' AND '.join(conditions)
                       + ' ORDER BY stated_on DESC, id DESC LIMIT ?', (*params, query['limit'] + 1)).fetchall()
+
+
+def lookup_rows(db, *, id_filter=None, subject_id=None, history=False, stated_after=None, stated_before=None,
+                max_rows=MAX_LOOKUP_ROWS, max_bytes=MAX_LOOKUP_BYTES, max_seconds=MAX_LOOKUP_SECONDS, monotonic=None):
+    """Single bounded indexed read for project lookup; drafts are never returned."""
+    if db is None:
+        return [], []
+    clock = time.monotonic if monotonic is None else monotonic
+    deadline = None if max_seconds is None else clock() + float(max_seconds)
+    conditions = ["status<>'draft'"] if history else ["status='current'"]
+    params = []
+    if id_filter is not None:
+        conditions.append('id=?')
+        params.append(id_filter)
+    if subject_id is not None:
+        conditions.append('subject=?')
+        params.append(subject_id)
+    if stated_after is not None:
+        conditions.append('stated_on>=?')
+        params.append(stated_after[:10])
+    if stated_before is not None:
+        conditions.append('stated_on<=?')
+        params.append(stated_before[:10])
+    cursor = db.execute('SELECT * FROM owner_statements WHERE ' + ' AND '.join(conditions)
+                        + ' ORDER BY stated_on DESC, id DESC LIMIT ?', (*params, max_rows + 1))
+    rows = []
+    issues = set()
+    total_bytes = 0
+    for row in cursor:
+        if deadline is not None and clock() >= deadline:
+            issues.add('owner-time-limit')
+            break
+        if len(rows) >= max_rows:
+            issues.add('owner-row-limit')
+            break
+        if max_bytes is not None:
+            est = (len(str(row['id'] or '')) + len(str(row['statement'] or '').encode('utf-8'))
+                   + len(str(row['links'] or '').encode('utf-8')) + 160)
+            if rows and total_bytes + est > max_bytes:
+                issues.add('owner-byte-limit')
+                break
+            total_bytes += est
+        rows.append(row)
+    return rows, sorted(issues)
 
 
 def manifest(project, raw):

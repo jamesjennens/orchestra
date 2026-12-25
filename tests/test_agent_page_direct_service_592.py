@@ -86,9 +86,12 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         return {a['id']: {k: v for k, v in (a.get('attention') or {}).items() if k != 'computed_at'} for a in data['items']}
 
     def test_the_first_read_falls_back_and_builds_the_index_the_second_is_direct(self):
+        # kittrial-5bb.596 r3 F2: an ABSENT index on a clean project is read in the first direct batch
+        # (one dolt process, zero work processes, complete:true) and its index is built from that batch.
         first, first_counts = self.page()
-        self.assertIs(False, first['complete'])
-        self.assertGreaterEqual(first_counts.get('work', 0), 1)
+        self.assertIs(True, first['complete'])
+        self.assertEqual(0, first_counts.get('work', 0), first_counts)
+        self.assertEqual(1, first_counts.get('dolt', 0), first_counts)
         self.assertIsNotNone(direct.read_index(self.project))
         second, second_counts = self.page()
         self.assertIs(True, second['complete'])
@@ -118,19 +121,25 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
     def test_a_direct_read_parses_the_authority_document_once(self):
         # The display names and the comment-contact check each read the live authority document (3 MB at the real
         # shape, 0.03 s a parse; 18 parses for ten projects). A direct read parses it once and hands that one state to
-        # every project's work read.
+        # the light projection (kittrial-5bb.596 r3 F2: the spy is on the projection's call site, work.attention_queue).
         import endpoint
         import http_authority
+        import work
         self.page()
-        real_read, real_over = http_authority.read_state, endpoint.execute
-        calls, given = [], []
+        real_read, real_queue, real_execute = http_authority.read_state, work.attention_queue, endpoint.execute
+        calls, given, executed = [], [], []
 
-        def over(*args, **kwargs):
+        def queue_spy(*args, **kwargs):
             given.append(kwargs.get('authority_state'))
-            return real_over(*args, **kwargs)
+            return real_queue(*args, **kwargs)
+
+        def execute_spy(*args, **kwargs):
+            executed.append(args)
+            return real_execute(*args, **kwargs)
         with unittest.mock.patch.object(http_authority, 'read_state',
                                         side_effect=lambda *a, **k: calls.append(a) or real_read(*a, **k)), \
-                unittest.mock.patch.object(endpoint, 'execute', side_effect=over):
+                unittest.mock.patch.object(work, 'attention_queue', side_effect=queue_spy), \
+                unittest.mock.patch.object(endpoint, 'execute', side_effect=execute_spy):
             data, counts = self.page()
         self.assertIs(True, data['complete'])
         self.assertEqual(0, counts.get('work', 0), counts)
@@ -138,6 +147,7 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         self.assertTrue(given)
         self.assertTrue(all(isinstance(state, dict) for state in given), given)
         self.assertEqual(1, len({id(state) for state in given}))
+        self.assertEqual(1, len(executed), 'no second parse through endpoint.execute')
 
     def test_an_old_comment_edited_in_place_moves_the_guard(self):
         # r7 (codexrev 4): the comment guard counted ids only, so an in-place edit of an old comment on a closed task
@@ -207,9 +217,9 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
 
     # -- kittrial-5bb.592 r10 (GLM 5.4 on r9, fallback-from-fresh-export) ------------------------------------------
     def full_page(self):
-        """The full (work path) page: the index removed first, so nothing is read warm."""
-        (self.project / direct.INDEX_NAME).unlink(missing_ok=True)
-        data, counts = self.page()
+        """The full (work path) page (kittrial-5bb.596 r3 F2: force the work path; the index is not removed)."""
+        with unittest.mock.patch.object(self.backend, 'agent_page_direct', create=True, return_value={}):
+            data, counts = self.page()
         self.assertGreaterEqual(counts.get('work', 0), 1, counts)
         return data
 

@@ -51,6 +51,19 @@ def observations(case):
     return _RESULT
 
 
+#: kittrial-5bb.650.4 slice 2: after the cards are drawn, the page makes ONE lazy read of the viewer's
+#: cross-project scores for the owner's badge (agents.js `readScores`). It is not a filter's read and it
+#: never repeats; the assertions below hold it to exactly once and compare the rest as before.
+SCORES_READ = 'GET /v1/scores'
+
+
+def own_reads(reads):
+    reads = list(reads or [])
+    if reads.count(SCORES_READ) != 1:
+        raise AssertionError('expected exactly one lazy %s read, got %r' % (SCORES_READ, reads))
+    return [read for read in reads if read != SCORES_READ]
+
+
 def source(name):
     return (WEB / name).read_text(encoding='utf-8')
 
@@ -149,11 +162,11 @@ class R4OwnerRows(unittest.TestCase):
         self.assertEqual(['agt_kite', 'agt_finch'], out.get('ownerPanelRows'))
         self.assertEqual(0, out.get('ownerPanelButtons'))
         self.assertIn('Cora Lee', out.get('ownerPanelText') or '')
-        self.assertEqual(['GET /v1/agents', 'GET /v1/projects/alpha/agents'], out.get('ownerReads'))
+        self.assertEqual(['GET /v1/agents', 'GET /v1/projects/alpha/agents'], own_reads(out.get('ownerReads')))
 
     def test_a_non_owner_makes_no_project_agents_read(self):
         out = observations(self)
-        self.assertEqual(['GET /v1/agents'], out.get('nonOwnerReads'))
+        self.assertEqual(['GET /v1/agents'], own_reads(out.get('nonOwnerReads')))
         self.assertEqual(0, out.get('nonOwnerPanel'))
 
     def test_a_superuser_who_is_not_a_member_is_read_as_the_route_admits(self):
@@ -171,8 +184,8 @@ class ViewFiltersAddNoRead(unittest.TestCase):
     def test_no_filter_toggle_or_show_all_makes_a_request(self):
         self.assertEqual([], observations(self).get('filterRequests'))
 
-    def test_the_unfiltered_page_reads_only_the_agents_list(self):
-        self.assertEqual(['GET /v1/agents'], observations(self).get('defaultReads'))
+    def test_the_unfiltered_page_reads_the_agents_list_and_the_one_lazy_score_read(self):
+        self.assertEqual(['GET /v1/agents'], own_reads(observations(self).get('defaultReads')))
 
 
 class OnlineIsOneNamedConstant(unittest.TestCase):

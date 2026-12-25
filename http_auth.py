@@ -31,7 +31,9 @@ from another process and refuses a write based on a superseded snapshot.
 import hashlib
 import heapq
 import copy
-from collections import OrderedDict, namedtuple
+import calendar
+import itertools
+from collections import Counter, OrderedDict, namedtuple
 from contextlib import contextmanager, nullcontext
 import hmac
 from server_address import ps_quote, sh_quote
@@ -57,7 +59,7 @@ import nudges
 from http_authority import (ALL_CAPABILITIES, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF, CAP_AGENTS, CAP_APPROVE,
                             CAP_CHECKPOINTS, CAP_FEEDBACK, CAP_NUDGE_CARRY, CAP_PROJECT_ADMIN, CAP_PROPOSALS, NUDGES_SCOPE,
                             CAP_STANDARDS_VERIFY, VERIFY_SCOPE,
-                            CAP_ROOMS_POST,
+                            CAP_ROOMS_POST, CAP_INTERVIEWS_INVITE, FENCED_SCOPES,
                             CAP_PROJECT_CREATE, CAP_PROJECT_HOST_CREATE, CAP_READ, CAP_RECORDS,
                             CAP_REVIEWS, CAP_TASKS,
                             CAP_COORDINATE, CAP_RELEASE, still_coordinates, account_in_project, coordinator_grant, release_grant, grant_issuer_holds,
@@ -75,6 +77,7 @@ from http_authority import (ALL_CAPABILITIES, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF
                             actor_parties as full_actor_parties, namespace_holds)
 import http_authority
 from regular_file import open_regular
+import lanes
 
 # Password verifier policy. n=2**14, r=8 needs ~16 MiB per hash; scrypt is the
 # memory-hard scheme available in the standard library without third-party wheels.
@@ -172,6 +175,115 @@ RESULT_RETENTION_SECONDS = 24 * 60 * 60
 #: service state document. Both used to live inside the JSON document with a count/byte
 #: eviction (results) or unbounded growth (idempotency).
 RECORD_STORE_SUFFIX = '.records.sqlite3'
+#: kittrial-5bb.607: the fenced credentials. On disk a credential with a fenced scope is kept only under these two
+#: keys, never under ``credentials`` / ``credential_tokens``, so an older kit's one lookup cannot find it. In memory
+#: the store merges them back, so every reader of the credentials sees one set.
+FENCED_KEYS = ('fenced_credentials', 'fenced_credential_tokens')
+# kittrial-5bb.607 r2: the writer record and the one read-only state loader live in http_authority, which the
+# endpoint shares; the Store adds the writes (the record before and after each replace) and saves a suspension.
+from http_authority import (CREDENTIAL_SUSPENDED_MESSAGE, WRITER_KIT, WRITER_SCHEMA, WRITER_SUFFIX,  # noqa: E402
+                            is_fenced, mark_suspended, merge_fenced, parse_state_document, read_writer_record,
+                            writer_entries_match, writer_entry, writer_trusted_entry)
+
+
+def split_fenced(state):
+    """The document to write: fenced credentials under their own keys. ``state`` is not changed."""
+    fenced = {key: value for key, value in state['credentials'].items() if is_fenced(value)}
+    if not fenced:
+        return state, False
+    document = dict(state)
+    document['credentials'] = {key: value for key, value in state['credentials'].items() if key not in fenced}
+    document['credential_tokens'] = {digest: key for digest, key in state['credential_tokens'].items()
+                                     if key not in fenced}
+    document['fenced_credentials'] = fenced
+    document['fenced_credential_tokens'] = {digest: key for digest, key in state['credential_tokens'].items()
+                                            if key in fenced}
+    return document, True
+
+
+def write_writer_record(path, entries):
+    """Write the schema-2 writer record beside ``path`` atomically, mode 0600 (kittrial-5bb.607 r2)."""
+    target = Path(str(path) + WRITER_SUFFIX)
+    temporary = target.with_name('%s.%d.%s.tmp' % (target.name, os.getpid(), secrets.token_hex(4)))
+    text = json.dumps({'schema_version': WRITER_SCHEMA, 'kit': WRITER_KIT,
+                       'entries': [dict(entry) for entry in entries if entry]}) + '\n'
+    try:
+        # r4 (Neon NOTE-1): binary where the platform has text-mode descriptors (Windows), so no newline is changed.
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(target))
+    except BaseException:
+        try:
+            os.unlink(str(temporary))
+        except OSError:
+            pass
+        raise
+
+
+def settled_entry(path, data):
+    """The writer entry of the file at ``path`` holding ``data``, stat'ed now: after its handle is closed and,
+    for the confirm, after the replace (VERIFIED condition 1: NTFS may move LastWriteTime at close).
+
+    kittrial-5bb.607 r3 (.592 r3 condition 8): the identity is an open handle's fstat, the same call a load checks it
+    with (Store._read_image), because from Python 3.12 a Windows path stat and a handle fstat can disagree."""
+    handle = open_regular(Path(os.path.realpath(str(path))))
+    try:
+        return writer_entry(data, os.fstat(handle.fileno()))
+    finally:
+        handle.close()
+
+
+def write_state_bytes(path, data, trusted, fenced, replace=None):
+    """Replace the state file at ``path`` with ``data`` the way every kit writer of this kit does (r2, items 1-2).
+
+    1. write a unique temporary and fsync it, and close it; 2. stat it (its identity survives the rename);
+    3. while there are fenced credentials, write the pending record: ``trusted`` (the current file's entry when
+    the caller trusted it) and the new entry, so a stop anywhere is no alarm; 4. replace; 5. confirm the record
+    to the new entry alone, stat'ed after the replace. Nothing after the replace raises: a failed confirm keeps
+    the pending record, which still names the new file. Returns the new entry (None when no record is kept).
+    """
+    path = Path(path)
+    temporary = path.with_name('%s.%d.%s.tmp' % (path.name, os.getpid(), secrets.token_hex(4)))
+    replace = replace or (lambda source: os.replace(str(source), str(path)))
+    try:
+        # r4 (Neon NOTE-1): binary where the platform has text-mode descriptors (Windows), so no newline is changed.
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        pending = settled_entry(temporary, data) if fenced else None
+        if fenced:
+            write_writer_record(path, [trusted, pending] if trusted and trusted != pending else [pending])
+        replace(temporary)
+    except BaseException:
+        try:
+            os.unlink(str(temporary))
+        except OSError:
+            pass
+        raise
+    if not fenced:
+        return None
+    return confirm_writer_record(path, data, pending)
+
+
+def confirm_writer_record(path, data, pending):
+    """Step 5: the record names the replaced file alone. Never raises; returns the entry the record now trusts."""
+    try:
+        written = settled_entry(path, data)
+        write_writer_record(path, [written])
+        return written
+    except Exception as error:                     # the pending pair stays; it names this file too
+        try:
+            print('The writer record of %s was not confirmed (%s); the pending record names the new file.'
+                  % (ascii(str(path)), ascii(str(error)[:200])), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+        return pending
+
 
 # Personal-agent bounds and defaults (kittrial-5bb.22). An agent is a personal
 # identity owned by one user, not a project role; every field is a bounded,
@@ -179,6 +291,8 @@ RECORD_STORE_SUFFIX = '.records.sqlite3'
 AGENT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}')
 AGENT_PROJECT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 AGENT_TOOL_MAX = 120
+AGENT_MODEL_MAX = 120
+AGENT_MODEL_HISTORY_MAX = 32
 AGENT_MACHINE_MAX = 120
 AGENT_NOTES_MAX = 1000
 AGENT_DIRECTORY_MAX = 512
@@ -526,7 +640,7 @@ class Principal:
 
     __slots__ = ('user_id', 'display_name', 'superuser', 'via', 'credential_id',
                  'credential_project', 'scopes', 'actor', 'csrf', 'session_hash',
-                 'agent_id', '_deferred_activity')
+                 'agent_id', '_deferred_activity', '_private_activity')
 
     def __init__(self, user_id, display_name, superuser, via, actor, *, credential_id=None,
                  credential_project=None, scopes=(), csrf=None, session_hash=None,
@@ -543,6 +657,9 @@ class Principal:
         self.session_hash = session_hash
         self.agent_id = agent_id
         self._deferred_activity = deferred_activity
+        #: kittrial-5bb.207 addendum 2 (MUST-1): the wait route's own use observation, (stamp, seq), private to this
+        #: request until the wait is answered and sent; never in the service's shared activity indexes.
+        self._private_activity = None
 
     def __repr__(self):
         return 'Principal(user_id=%r, via=%r, credential_id=%r)' % (
@@ -572,6 +689,9 @@ def _blank_state():
         'projects': {},
         'memberships': {},
         'agents': {},
+        # Interview links live under their own key, never under 'invites' (kittrial-5bb.672). The
+        # key stays at schema_version 1: an older kit keeps it and never reads it.
+        'interview_links': {},
         'audit': [],
         'canonical': {'tasks': {}, 'checkpoints': {}, 'contributions': {}, 'feedback': {}},
     }
@@ -948,17 +1068,25 @@ class _ActivityExpired(Exception):
     """A staged observation no longer has a live durable source."""
 
 
+class StateLockBusy(TimeoutError):
+    """kittrial-5bb.207 (v4 MUST-4 b): <state>.lock could not be had within the save's wait: another writer holds it.
+    A TimeoutError, so every existing handler still sees it; only acquiring the lock raises it, never a write."""
+
+
 # kittrial-5bb.592 r2 (review item unsaved-wedge, VERIFIED condition 1): what a reconcile may carry from this
 # process's unsaved memory onto a newer image another writer committed. An explicit list, never a general merge.
 #: A flag whose setting narrows: carried when set to True.
-RECONCILE_TRUE_NARROWS = frozenset({'revoked', 'disabled', 'archived', 'used', 'suspended'})
+RECONCILE_TRUE_NARROWS = frozenset({'revoked', 'disabled', 'archived', 'used'})
+#: kittrial-5bb.607 r4 (Neon): a marker whose setting narrows: carried when set to a non-empty map (mark_suspended's
+#: {"at", "reason"}), and never over the marker the newer image already has.
+RECONCILE_MARKER_NARROWS = frozenset({'suspended'})
 #: A flag whose clearing narrows: carried when set to False.
 RECONCILE_FALSE_NARROWS = frozenset({'enabled'})
 #: The time and actor of a narrowing just carried, set only where the newer image has none.
 RECONCILE_NARROWING_NOTES = frozenset({'revoked_at', 'revoked_by', 'used_at', 'disabled_at', 'disabled_by',
                                        'archived_at', 'archived_by'})
 #: A field whose removal would WIDEN (a flag, a deadline): a removal is carried only for other keys.
-RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
+RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_MARKER_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
     {'expires_at', 'idle_expires', 'absolute_expires', 'expires'})
 #: A use stamp: carried only onto a record theirs still has live, and never past its own absolute deadline.
 RECONCILE_STAMPS = frozenset({'last_used', 'last_used_raw', 'idle_expires', 'last_seen_at'})
@@ -1015,6 +1143,9 @@ def reconcile_states(base, mine, theirs, appended=None):
         """Carry one changed value into ``record`` (theirs), or say it is dropped."""
         if key in RECONCILE_TRUE_NARROWS and new is True:
             record[key] = True
+        elif key in RECONCILE_MARKER_NARROWS and isinstance(new, dict) and new:
+            if not record.get(key):
+                record[key] = copy.deepcopy(new)
         elif key in RECONCILE_FALSE_NARROWS and new is False:
             record[key] = False
         elif key in RECONCILE_NARROWING_NOTES and old is None and new is not None:
@@ -1065,7 +1196,8 @@ def reconcile_states(base, mine, theirs, appended=None):
                 continue
             if key not in old:
                 if isinstance(theirs_here, dict) and theirs_here is not None and (
-                        key in RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | RECONCILE_NARROWING_NOTES) \
+                        key in RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | RECONCILE_NARROWING_NOTES
+                        | RECONCILE_MARKER_NARROWS) \
                         and len(path) >= 2:
                     leaf(key, here, None, new[key], theirs_here, False)
                 else:
@@ -1136,11 +1268,24 @@ class Store:
         #: kittrial-5bb.592 r3 (audit-multiplicity): the audit event objects of the image this store last loaded or
         #: wrote. Held, so no object id is reused; an event in memory that is not among them is this process's own.
         self._audit_known = []
+        #: kittrial-5bb.607 r2: the writer-record entry of the file this store last loaded and trusted, or wrote;
+        #: None after a load it did not trust (a suspending load never carries the foreign entry forward).
+        self._trusted_entry = None
+        #: The fenced credentials a load just suspended, to be saved at once (VERIFIED condition 6).
+        self._suspended_unsaved = []
+        #: r4 (zcrev S1): the entry a load trusted out of a two-entry (pending) record, to be confirmed alone.
+        self._confirm_pending = None
         self.state = self._load()
         if self.state['cursor_key'] is None:
             self.state['cursor_key'] = secrets.token_hex(32)
             if migrate:
                 self.save()
+        if migrate:
+            # kittrial-5bb.607 r5 (merge onto 1207a): a Store opened with migrate=False (admin's dry-run extension,
+            # "Nothing was changed") writes nothing, so a load's suspension and the pair's confirmation wait for the
+            # next writing Store; the suspension still holds in memory, so it fails closed.
+            self._save_suspension()
+            self._confirm_trusted()
         self.records = RecordStore(
             self.path.with_name(self.path.name + RECORD_STORE_SUFFIX),
             clock=lambda: self.clock())
@@ -1179,16 +1324,19 @@ class Store:
         except FileNotFoundError:
             if self._path_identity() is not None:
                 raise ValueError('The service state changed while opening') from None
-            return None, None, None
+            return None, None, None, None
         try:
-            identity = self._identity(os.fstat(handle.fileno()))
+            info = os.fstat(handle.fileno())
+            identity = self._identity(info)
             raw = handle.read()
             if identity != self._path_identity() or len(raw) != identity[-1]:
                 raise ValueError('The service state changed while reading')
+            # kittrial-5bb.607 r2: the file's bytes and identity, from the descriptor the bytes were read from.
+            entry = writer_entry(raw, info)
             if self._stat_fast_path:
                 pin, handle = handle, None
-                return identity, raw, pin
-            return hashlib.sha256(raw).digest(), raw, None
+                return identity, raw, pin, entry
+            return hashlib.sha256(raw).digest(), raw, None, entry
         finally:
             if handle is not None:
                 handle.close()
@@ -1223,14 +1371,17 @@ class Store:
                 raise ValueError('Corrupt service store field: ' + key)
         if not isinstance(cursor_key, str) or len(cursor_key) < 32:
             data['cursor_key'] = None
+        # kittrial-5bb.607: one set of credentials in memory; the writer-record check is r2's (load_state_document).
+        merge_fenced(data)
         return data
 
     def _load(self, image=None):
-        generation, raw, pin = self._read_image() if image is None else image
+        generation, raw, pin, entry = self._read_image() if image is None else image
         if raw is None:
             # r3 (first-publication): a known, empty base, so a later reconcile onto the first file is possible.
             self._durable = b''
             self._audit_known = []
+            self._trusted_entry = None
             return _blank_state()
         try:
             data = self._parse(raw)
@@ -1242,7 +1393,85 @@ class Store:
         self._pin_generation(generation, held)
         self._durable = raw
         self._audit_known = list(data['audit'])
+        self._check_writer(data, entry)
         return data
+
+    def _check_writer(self, data, entry):
+        """kittrial-5bb.607 r2: trust the loaded file only when the writer record names its bytes AND identity.
+
+        Otherwise every live fenced credential is suspended, with one ``credential.suspend`` audit event, and the
+        store saves it at once (:meth:`_save_suspension`), so the suspension and its audit are durable. A load
+        that suspends trusts nothing, so its own save records only its own new file, never the foreign one.
+        """
+        trusted = writer_trusted_entry(self.path, entry)
+        fenced = {key for key, record in data['credentials'].items() if is_fenced(record)}
+        self._trusted_entry = trusted
+        # r4 (zcrev S1): a stop between a replace and its confirm leaves [old, new], and a later load would trust
+        # either; the one this load trusted is confirmed alone once the load is done (_confirm_trusted).
+        self._confirm_pending = trusted if trusted is not None and len(read_writer_record(self.path) or ()) > 1 \
+            else None
+        if not fenced or trusted is not None:
+            return []
+        marked = mark_suspended(data['credentials'], fenced, now_iso(self.clock()))
+        if marked:
+            data['audit'].append({
+                'time': now_iso(self.clock()), 'request_id': None, 'user_id': None, 'actor': None,
+                'credential_id': None, 'project_id': None, 'action': 'credential.suspend', 'outcome': 'committed',
+                'reason': ('%d fenced: %s; %s' % (len(marked), ', '.join(marked[:10]) + (' ...' if len(marked) > 10
+                                                                                       else ''),
+                                                    'the state file was written or restored by another kit'))[:200]})
+            self._suspended_unsaved = marked
+            try:
+                print('The service state was written or restored by another kit: %d fenced credential(s) are '
+                      'suspended until an operator confirms or revokes them (admin.py fenced-credentials).'
+                      % len(marked), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        return marked
+
+    def _confirm_trusted(self):
+        """r4 (zcrev S1): name the file a load trusted out of a pending pair alone, so the other entry (a file a
+        stop left behind, or one moved back) is never trusted again. Under the exclusive lock, and only while the
+        file is still that entry and the record still the pair; never raises (a pair left as it was is r3's state).
+        A read-only loader (load_state_document) does not come here and writes nothing."""
+        trusted, self._confirm_pending = self._confirm_pending, None
+        if trusted is None:
+            return
+        try:
+            with file_lock(str(self.path) + '.lock', timeout=self.GENERATION_WAIT):
+                entries = read_writer_record(self.path) or []
+                if len(entries) < 2 or trusted not in entries:
+                    return
+                handle = open_regular(Path(os.path.realpath(str(self.path))))
+                try:
+                    current = writer_entry(handle.read(), os.fstat(handle.fileno()))
+                finally:
+                    handle.close()
+                if not writer_entries_match(current, trusted):
+                    return
+                write_writer_record(self.path, [trusted])
+        except Exception as error:                  # (TimeoutError, OSError, ValueError): the pair stays
+            try:
+                print('The writer record of %s was not confirmed after a load (%s); the pair stays.'
+                      % (ascii(str(self.path)), ascii(str(error)[:200])), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+
+    def _save_suspension(self):
+        """Save a suspension a load just made (condition 6). A save that cannot run now leaves it in memory, unsaved,
+        and refused all the same; the next save writes it."""
+        if not self._suspended_unsaved:
+            return
+        try:
+            self.save()
+        except (TimeoutError, OSError) as error:
+            try:
+                print('busy: the suspension was not saved yet (%s); it holds in memory.' % ascii(str(error)[:200]),
+                      file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+            return
+        self._suspended_unsaved = []
 
     def _read_unlocked(self):
         """One bounded read without <state>.lock, where the fast path is off (Windows, macOS).
@@ -1291,31 +1520,42 @@ class Store:
             if self._warm_generation():
                 return
             try:
-                if self._stat_fast_path:
-                    with file_lock(str(self.path) + '.lock', timeout=timeout, shared=True):
-                        current = self._path_identity()
-                        if current == self._generation:
-                            return
-                        if current is None or not reload:
-                            raise busy()
-                        if self.unsaved_since is None:
-                            self._adopt(self._read_image())
-                            return
-                else:
-                    # kittrial-5bb.592 r2 (windows-read-lock): msvcrt has no shared lock, so a read here takes
-                    # none and relies on the atomic replace instead, as the Linux fast path does.
-                    image = self._read_unlocked()
-                    if image[0] == self._generation:
-                        return
-                    if image[0] is None or not reload:
-                        raise busy()
-                    if self.unsaved_since is None:
-                        self._adopt(image)
-                        return
-                # A newer image, and memory holds what the file does not: reconcile, never refuse for good.
-                self._reconcile(timeout)
+                self._refresh_locked(reload, timeout)
             except (OSError, ValueError, RecursionError):
                 raise busy() from None
+            finally:
+                # kittrial-5bb.607 r2 (condition 6): a reload that suspended saves it at once, after the shared
+                # file lock above is released. kittrial-5bb.207 r2 (R7): only a reload, the request boundary,
+                # retries it; a nested read-only refresh (a wait's decision phase) keeps it effective in memory.
+                if reload and self._suspended_unsaved:
+                    self._save_suspension()
+                self._confirm_trusted()
+
+    def _refresh_locked(self, reload, timeout):
+        """The body of :meth:`refresh_authority`, under ``self.lock``."""
+        if self._stat_fast_path:
+            with file_lock(str(self.path) + '.lock', timeout=timeout, shared=True):
+                current = self._path_identity()
+                if current == self._generation:
+                    return
+                if current is None or not reload:
+                    raise busy()
+                if self.unsaved_since is None:
+                    self._adopt(self._read_image())
+                    return
+        else:
+            # kittrial-5bb.592 r2 (windows-read-lock): msvcrt has no shared lock, so a read here takes
+            # none and relies on the atomic replace instead, as the Linux fast path does.
+            image = self._read_unlocked()
+            if image[0] == self._generation:
+                return
+            if image[0] is None or not reload:
+                raise busy()
+            if self.unsaved_since is None:
+                self._adopt(image)
+                return
+        # A newer image, and memory holds what the file does not: reconcile, never refuse for good.
+        self._reconcile(timeout)
 
     def _reconcile(self, timeout):
         """Carry this process's unsaved narrowings and audit onto the newer image, and write it (r2, unsaved-wedge).
@@ -1326,7 +1566,7 @@ class Store:
         was, so the next request boundary tries again.
         """
         with file_lock(str(self.path) + '.lock', timeout=timeout):
-            generation, raw, pin = self._read_image()
+            generation, raw, pin, entry = self._read_image()
             if pin is not None:
                 self._close_pin(pin)
             if generation is None or self._durable is None:
@@ -1336,6 +1576,10 @@ class Store:
                 return
             theirs = self._parse(raw)
             mine = self.state
+            trusted_before = self._trusted_entry
+            suspended_before = list(self._suspended_unsaved)   # r4 (Neon SHOULD-1): restored with the rest
+            # kittrial-5bb.607 r2: another kit's file is checked here too; a suspension rides on this write.
+            self._check_writer(theirs, entry)
             base = self._parse(self._durable) if self._durable else _blank_state()
             known = {id(event) for event in self._audit_known}
             appended = [event for event in mine.get('audit') or [] if id(event) not in known]
@@ -1351,7 +1595,10 @@ class Store:
                 self._write()
             except BaseException:
                 self.state = mine
+                self._trusted_entry = trusted_before
+                self._suspended_unsaved = suspended_before
                 raise
+            self._suspended_unsaved = []
             try:
                 print('Another writer changed the service state while this process held unsaved changes; '
                       'they were reconciled onto it: %s' % ascii(reason[:2000]), file=sys.stderr, flush=True)
@@ -1395,7 +1642,9 @@ class Store:
             self.save()
 
     #: How long :meth:`save_soon` waits for the state lock the first time (kittrial-5bb.156).
-    SOON_WAIT = 5.0
+    #: A try-lock (kittrial-5bb.596): an optional stamp must not hold ``Store.lock`` behind the
+    #: cross-process file lock while every request's authenticate waits for it.
+    SOON_WAIT = 0.0
 
     def save_soon(self, what='a last-use stamp'):
         """Save, without making the caller wait a minute for it. Returns whether it was saved.
@@ -1418,6 +1667,22 @@ class Store:
                           file=sys.stderr, flush=True)
                 return False
 
+    @contextmanager
+    def _state_file_lock(self, wait):
+        """<state>.lock for one save; a timeout ACQUIRING it is StateLockBusy (a write's own TimeoutError is not)."""
+        try:
+            lock = file_lock(str(self.path) + '.lock', timeout=wait)
+            lock.__enter__()
+        except TimeoutError as busy:
+            raise StateLockBusy(str(busy)) from None
+        try:
+            yield
+        except BaseException:
+            if not lock.__exit__(*sys.exc_info()):
+                raise
+        else:
+            lock.__exit__(None, None, None)
+
     def save(self, wait=60.0, *, activity_only=False, force_activity=False):
         # kittrial-5bb.592 r8 (codexrev 1): every save ATTEMPT of authority state moves the revision, saved or not: a
         # narrowing that stays in memory after a failed save is still a change a page built before it must not show.
@@ -1436,7 +1701,7 @@ class Store:
         with self.lock:
             written = False
             try:
-                with file_lock(str(self.path) + '.lock', timeout=wait):
+                with self._state_file_lock(wait):
                     self._require_write_generation()
                     fold_activity = self._fold_activity() if self._fold_activity is not None else None
                     stamps = fold_activity(force=force_activity) if fold_activity is not None else nullcontext(None)
@@ -1503,13 +1768,22 @@ class Store:
         state = self.state if activity is None else activity.state
         if len(state['audit']) > AUDIT_LIMIT:
             state = dict(state, audit=state['audit'][-AUDIT_LIMIT:])
-        text = json.dumps(state, ensure_ascii=False, indent=2) + '\n'
+        # kittrial-5bb.607: fenced credentials go under their own keys. While there are any, the writer record names
+        # the file this store trusted and the new one before the replace, and the new one alone after it (r2): the
+        # bytes are hashed exactly as written, and each identity is stat'ed after its handle is closed.
+        state, fenced = split_fenced(state)
+        data = (json.dumps(state, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
         pin = held = None
+        pending = None
         try:
-            with open(temporary, 'w', encoding='utf-8', newline='\n') as handle:
-                handle.write(text)
+            with open(temporary, 'wb') as handle:
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if fenced:
+                pending = settled_entry(temporary, data)
+                trusted = self._trusted_entry
+                write_writer_record(self.path, [trusted, pending] if trusted and trusted != pending else [pending])
             pinned = None
             if self._stat_fast_path:
                 pin = open_regular(temporary)
@@ -1517,7 +1791,7 @@ class Store:
                 held = self._hold_pin(pin)
                 pinned, pin = pin, None
             else:
-                generation = hashlib.sha256(text.encode('utf-8')).digest()
+                generation = hashlib.sha256(data).digest()
             if activity is not None:
                 activity.check()
             self._replace(temporary)
@@ -1538,8 +1812,10 @@ class Store:
             except (OSError, ValueError):
                 pass
         self._pin_generation(generation, held)
-        self._durable = text.encode('utf-8')
+        self._durable = data
         self._audit_known = list(self.state['audit'])
+        # The record names the replaced file alone (confirm_writer_record never raises).
+        self._trusted_entry = confirm_writer_record(self.path, data, pending) if fenced else None
         # Saved. Nothing after the replace may raise (review of kittrial-5bb.487 F2): a log stream
         # that is closed or broken must not turn a written state into a failed save.
         if self.unsaved_since is not None:
@@ -1646,6 +1922,19 @@ _ABSENT = object()
 # r3 (codexrev MUST 1): ``seen`` is the session's stored last_used_raw when the use was observed, so a fold can tell
 # that the stored value was lowered after it (a later observation corrected a backward step).
 _Activity = namedtuple('_Activity', 'via key digest user_id agent_id created moment raw seen', defaults=(None,))
+#: kittrial-5bb.207 addendum 2 (v4-v6, B1): an ACCEPTED wait observation: its stamp, the binding (the exact scope of the
+#: authority that answered the wait) and the observation's sequence number, a deterministic tie-break only.
+_Accepted = namedtuple('_Accepted', 'stamp binding seq')
+#: The most note destinations a wait reads (kittrial-5bb.447's cap; kittrial-5bb.207 makes it part of the scope).
+NOTE_PROJECTS_MAX = 50
+
+
+def _iso_epoch(value):
+    """Seconds since the epoch of a ``now_iso`` text, or None when it is not one."""
+    try:
+        return calendar.timegm(time.strptime(value, '%Y-%m-%dT%H:%M:%SZ'))
+    except (TypeError, ValueError):
+        return None
 _ActivityWrite = namedtuple('_ActivityWrite', 'state check')
 
 
@@ -1738,15 +2027,24 @@ class Service:
                  credential_ttl=CREDENTIAL_TTL_SECONDS, reset_ttl=RESET_TTL_SECONDS,
                  idempotency_ttl=IDEMPOTENCY_TTL_SECONDS,
                  result_retention=RESULT_RETENTION_SECONDS,
-                 login_max_attempts=LOGIN_MAX_ATTEMPTS, public_url=None,
+                 login_max_attempts=LOGIN_MAX_ATTEMPTS, public_url=None, public_origin=None,
+                 interview_session_idle=None, interview_session_absolute=None,
                  lookup_max=LOOKUP_MAX_PER_WINDOW, lookup_window=LOOKUP_WINDOW_SECONDS,
                  approval_by_another_party=False, agent_credential_days=_AGENT_LIFETIME_DEFAULT,
                  agent_credential_profile='office',
-                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False):
+                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False, inbox_wakes_enabled=False):
         self.store = store
         self._pending_activity = OrderedDict()
         self._agent_activity = {}
         self._activity_closed = False
+        # kittrial-5bb.207 addendum 2: accepted wait observations, per credential key a list of per-binding candidates.
+        # _accepted_lock is a LEAF: never held while taking store.lock, doing I/O or calling out. Lock order is always
+        # store.lock -> _accepted_lock.
+        self._accepted_activity = {}
+        self._accepted_lock = threading.Lock()
+        self._activity_seq = itertools.count(1)
+        self.activity_counters = Counter()
+        self._activity_logged_at = {}
         store._fold_activity = weakref.WeakMethod(self._persist_activity)
         # Built by the paged roster, then kept current for pages doing native reads
         # outside the store lock. Only candidate IDs are shared, never decisions.
@@ -1762,7 +2060,9 @@ class Service:
         #: on: with it off every review rule is exactly what it was.
         self.approval_by_another_party = approval_by_another_party is True
         self.desktop_wakes_enabled = desktop_wakes_enabled is True
+        self.inbox_wakes_enabled = inbox_wakes_enabled is True
         self._idle_wake_feeds = {}
+        self._wake_pass_locks = {}
         self.session_idle = session_idle
         self.session_absolute = session_absolute
         #: The installation's password minimum (kittrial-5bb.363), default 5 (kittrial-5bb.547). Every
@@ -1787,6 +2087,24 @@ class Service:
             if problem:
                 raise ValueError(problem)
         self.public_url = (public_url or '').rstrip('/') or None
+        #: The origin a browser sends for this site (kittrial-5bb.672): an interview link's bind
+        #: compares the request's Origin header with it, never with its Host. Deployment
+        #: configuration like public_url, https only, kept in the one form both sides of that
+        #: comparison take (server_address.origin_form); None until the operator sets it, and
+        #: then no link binds (the view and the bind say so).
+        if public_origin:
+            from server_address import origin_form, public_origin_problem
+            problem = public_origin_problem(public_origin, 'the service start (--public-origin)')
+            if problem:
+                raise ValueError(problem)
+            self.public_origin = origin_form(public_origin)
+        else:
+            self.public_origin = None
+        #: A guest interview session's life, idle and absolute, in seconds (kittrial-5bb.672): the
+        #: reviewed defaults unless the operator sets them, each within its bounds.
+        from interview_links import session_lives
+        self.interview_session_idle, self.interview_session_absolute = session_lives(
+            interview_session_idle, interview_session_absolute)
         self._failures = {}              # 'account|source group' -> failure times (the pair count)
         self._failures_account = {}      # account -> failure times, any source
         self._failures_source = {}       # source group (SHARED_SOURCE_KEY for the tunnel) -> failure times, any account
@@ -1850,7 +2168,10 @@ class Service:
         """Effective installation policy. Existing credentials keep their deadlines."""
         saved = self._stored_agent_credential_policy()
         if saved is not None:
-            return dict(saved, source='stored')
+            effective = dict(saved, source='stored')
+            if effective['profile'] == 'office':
+                effective['revoke_agent_credentials_on_account_change'] = True
+            return effective
         profile = self.agent_credential_profile
         policy = dict(_AGENT_CREDENTIAL_POLICIES[profile], profile=profile, source='profile')
         legacy = self._launch_agent_credential_ttl
@@ -1902,6 +2223,8 @@ class Service:
                 saved = dict(values, schema_version=1, profile=profile,
                              saved_from=previous.get('saved_from', previous['source']))
                 _validate_agent_credential_policy(saved)
+                if profile == 'office' and saved['revoke_agent_credentials_on_account_change'] is not True:
+                    raise ValueError('Office always revokes agent credentials on account change (decision kittrial-2cic)')
             except ValueError as error:
                 raise invalid(str(error)) from None
             edits = {field: {'before': previous[field], 'after': saved[field]}
@@ -2005,7 +2328,7 @@ class Service:
         except (KeyError, TypeError, ValueError, OverflowError):
             return True
 
-    def _credential_expired(self, credential, moment):
+    def _credential_expired(self, credential, moment, *, raw_moment=None):
         """Agent deadlines belong to the key; worker/legacy clock rules stay unchanged.
 
         Older kits cap issued_raw with their own fixed30-day rule. A longer-lived agent
@@ -2021,7 +2344,8 @@ class Service:
         canonical endpoint.
         """
         if credential.get('agent_id'):
-            return http_authority.agent_credential_expired(credential, moment, self._raw_now(),
+            raw_now = self._raw_now() if raw_moment is None else raw_moment
+            return http_authority.agent_credential_expired(credential, moment, raw_now,
                                                            legacy_ttl=self.credential_ttl)
         if credential_age_expired(credential, moment):
             return True
@@ -2075,7 +2399,8 @@ class Service:
         return True
 
     def audit(self, request_id, principal, action, outcome, *, project_id=None, reason=None,
-              actor=None, requirement_id=None, original_operation_id=None, recovery_operation_id=None):
+              actor=None, requirement_id=None, original_operation_id=None, recovery_operation_id=None,
+              metadata=None):
         """Append one redacted audit event. Secrets and payloads must never reach here."""
         event = {
             'time': now_iso(self._now()),
@@ -2091,6 +2416,8 @@ class Service:
         if requirement_id is not None:
             event.update(requirement_id=requirement_id, original_operation_id=original_operation_id,
                          recovery_operation_id=recovery_operation_id)
+        if metadata:
+            event.update(metadata)
         with self.store.lock:
             self.state['audit'].append(event)
             if not self._audit_defer_trim and len(self.state['audit']) > AUDIT_LIMIT:
@@ -2330,8 +2657,73 @@ class Service:
             self._save_narrowing()
             return self.project_view(principal, project_id)
 
+    def _account_change_keep_permitted(self):
+        try:
+            policy = self.agent_credential_policy()
+        except Exception:
+            return False
+        return policy.get('profile') == 'home' and \
+            policy.get('revoke_agent_credentials_on_account_change') is False
+
+    def _account_change_revocation(self, requested=None):
+        keep_permitted = self._account_change_keep_permitted()
+        if requested is None:
+            return not keep_permitted
+        if type(requested) is not bool:
+            raise invalid('revoke_agent_credentials_on_account_change must be a boolean')
+        if requested is False and not keep_permitted:
+            raise invalid('The effective agent credential policy requires revocation on account change')
+        return requested
+
+    def _reset_revocation(self, record):
+        frozen = record.get('revoke_agent_credentials_on_account_change')
+        if type(frozen) is not bool:
+            return True
+        return frozen or not self._account_change_keep_permitted()
+
+    def _account_change_impact(self, user_id, revoke):
+        items = []
+        for credential_id, credential in self.state['credentials'].items():
+            agent_id = credential.get('agent_id')
+            if credential.get('user_id') != user_id or not agent_id or credential.get('revoked'):
+                continue
+            agent = self.state['agents'].get(agent_id) or {}
+            items.append({'agent_id': agent_id, 'agent_name': agent.get('name') or agent_id,
+                          'credential_id': credential_id,
+                          'disposition': 'revoke' if revoke else 'keep'})
+        items.sort(key=lambda item: item['credential_id'])
+        return {'revoke_agent_credentials_on_account_change': revoke, 'agent_credentials': items}
+
+    def _account_change_audit(self, user_id, revoke, owner_agents=False):
+        target, kept, agent_ids = [], [], set()
+        for credential_id, credential in self.state['credentials'].items():
+            if credential.get('user_id') != user_id or credential.get('revoked'):
+                continue
+            agent_id = credential.get('agent_id')
+            if agent_id:
+                agent_ids.add(agent_id)
+            if agent_id and not revoke:
+                kept.append(credential_id)
+            else:
+                target.append(credential_id)
+        result = {'agent_ids': sorted(agent_ids), 'target_credential_ids': sorted(target),
+                  'kept_credential_ids': sorted(kept),
+                  'revoke_agent_credentials_on_account_change': revoke}
+        if owner_agents:
+            result['owner_agent_ids'] = sorted(
+                agent_id for agent_id, agent in self.state['agents'].items()
+                if agent.get('owner') == user_id)
+        return result
+
+    def _account_reset_issue_audit(self, user_id, revoke):
+        audit = self._account_change_audit(user_id, revoke)
+        audit['projected_agent_ids'] = audit.pop('agent_ids')
+        audit['projected_target_credential_ids'] = audit.pop('target_credential_ids')
+        audit['projected_kept_credential_ids'] = audit.pop('kept_credential_ids')
+        return audit
+
     def change_password(self, principal, user_id, current_password, new_password,
-                        source='local', shared_source=False):
+                        source='local', shared_source=False, preview=False):
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required for password changes')
         with self.store.lock:
@@ -2347,31 +2739,46 @@ class Service:
                 if not verify_password(user.get('password'), current_password or ''):
                     self._record_failure(user['username'], source, shared_source)
                     raise forbidden('Current password is incorrect')
+            _validate_password(new_password, self.password_min_length)
             if verify_password(user.get('password'), new_password):
                 raise invalid('New password must differ from the current password')
-            with self._widening() as change:
-                # The new secret is undone if it cannot be saved; the sessions and credentials it
-                # ended stay ended (a narrowing keeps its effect, kittrial-5bb.487).
-                change.remember(user, 'password')
-                change.remember(user, 'reset_token')
-                user['password'] = hash_password(new_password, minimum=self.password_min_length)
-                if user.get('reset_token'):
-                    user.pop('reset_token')
-                # A pending reset value must not outlive the password it was meant to replace
-                # (kittrial-5bb.501 F2); the same loop as issue_reset. A narrowing: a failed save
-                # keeps it deleted.
-                for existing, pending in list(self.state['reset_tokens'].items()):
-                    if pending['user_id'] == user_id and not pending['used']:
-                        del self.state['reset_tokens'][existing]
-                self._revoke_sessions_for(user_id)
-                self._revoke_credentials_for(user_id)
-                change.save(keeps_narrowing=True)
-        return {'id': user_id, 'changed': True}
+            revoke = self._account_change_revocation()
+            impact = self._account_change_impact(user_id, revoke)
+            if preview:
+                return dict(impact, id=user_id, preview=True)
+            audit = self._account_change_audit(user_id, revoke)
+            try:
+                with self._widening() as change:
+                    # The new secret is undone if it cannot be saved; the sessions and credentials it
+                    # ended stay ended (a narrowing keeps its effect, kittrial-5bb.487).
+                    change.remember(user, 'password')
+                    change.remember(user, 'reset_token')
+                    user['password'] = hash_password(new_password, minimum=self.password_min_length)
+                    if user.get('reset_token'):
+                        user.pop('reset_token')
+                    # A pending reset value must not outlive the password it was meant to replace
+                    # (kittrial-5bb.501 F2); the same loop as issue_reset. A narrowing: a failed save
+                    # keeps it deleted.
+                    for existing, pending in list(self.state['reset_tokens'].items()):
+                        if pending['user_id'] == user_id and not pending['used']:
+                            del self.state['reset_tokens'][existing]
+                    self._revoke_sessions_for(user_id)
+                    self._revoke_credentials_for(user_id, revoke_agent_credentials=revoke)
+                    change.save(keeps_narrowing=True)
+            except Exception as error:
+                if getattr(error, 'kept_narrowing', False):
+                    error.account_change_audit = audit
+                raise
+        return {'id': user_id, 'changed': True, '_account_change_audit': audit}
 
-    def issue_reset(self, principal, user_id, request_id=None):
+    def issue_reset(self, principal, user_id, request_id=None,
+                    revoke_agent_credentials_on_account_change=None):
         self._require_superuser(principal)
         with self.store.lock:
             user = self._user(user_id)
+            revoke = self._account_change_revocation(revoke_agent_credentials_on_account_change)
+            impact = self._account_change_impact(user_id, revoke)
+            audit = self._account_reset_issue_audit(user_id, revoke)
             token = new_token()
             # Issued on the monotone clock, so a value issued during a forward jump that
             # is later corrected never lives past its TTL on that same clock. The raw
@@ -2385,25 +2792,33 @@ class Service:
                 if record['user_id'] == user_id and not record['used']:
                     del self.state['reset_tokens'][existing]
                     superseded = True
-            with self._widening() as change:
-                change.created(self.state['reset_tokens'], token_hash(token))
-                self.state['reset_tokens'][token_hash(token)] = {
-                    'user_id': user_id,
-                    'issued_at': moment,
-                    'issued_raw': raw,
-                    'expires_at': moment + self.reset_ttl,
-                    'used': False,
-                    'issued_by': principal.user_id,
-                }
-                # The new value is undone if it cannot be saved; a previous one it replaced stays
-                # withdrawn (a narrowing keeps its effect, kittrial-5bb.487).
-                change.save(keeps_narrowing=superseded)
+            audit['withdrawn_previous_reset'] = superseded
+            try:
+                with self._widening() as change:
+                    change.created(self.state['reset_tokens'], token_hash(token))
+                    self.state['reset_tokens'][token_hash(token)] = {
+                        'user_id': user_id,
+                        'issued_at': moment,
+                        'issued_raw': raw,
+                        'expires_at': moment + self.reset_ttl,
+                        'used': False,
+                        'issued_by': principal.user_id,
+                        'revoke_agent_credentials_on_account_change': revoke,
+                    }
+                    # The new value is undone if it cannot be saved; a previous one it replaced stays
+                    # withdrawn (a narrowing keeps its effect, kittrial-5bb.487).
+                    change.save(keeps_narrowing=superseded)
+            except Exception as error:
+                if getattr(error, 'kept_narrowing', False):
+                    error.account_change_audit = audit
+                raise
         # The value is returned once, to the authenticated superuser, and never stored.
-        return {'id': user_id, 'reset_value': token,
-                'expires_at': now_iso(moment + self.reset_ttl), 'single_use': True}
+        return dict(impact, id=user_id, reset_value=token,
+                    expires_at=now_iso(moment + self.reset_ttl), single_use=True,
+                    _account_change_audit=audit)
 
     def redeem_reset(self, identifier, reset_value, new_password, source='local',
-                     shared_source=False, exact_id=False):
+                     shared_source=False, exact_id=False, preview=False):
         _validate_password(new_password, self.password_min_length)
         supplied = identifier if isinstance(identifier, str) else ''
         normalized = supplied.lower()
@@ -2440,6 +2855,11 @@ class Service:
                 for throttle_name in throttle_names:
                     self._record_failure(throttle_name, source, shared_source)
                 raise unauthenticated('Invalid or expired reset value')
+            revoke = self._reset_revocation(record)
+            impact = self._account_change_impact(token_user_id, revoke)
+            if preview:
+                return dict(impact, id=token_user_id, preview=True)
+            audit = self._account_change_audit(token_user_id, revoke)
             try:
                 with self._widening() as change:
                     # The new password is undone and the reset value stays usable if this cannot be
@@ -2449,14 +2869,16 @@ class Service:
                     record['used'] = True
                     user['password'] = hash_password(new_password, minimum=self.password_min_length)
                     self._revoke_sessions_for(token_user_id)
-                    self._revoke_credentials_for(token_user_id)
+                    self._revoke_credentials_for(token_user_id, revoke_agent_credentials=revoke)
                     self._record_success(user['username'], source, shared_source)
                     change.save(keeps_narrowing=True)
             except Exception as error:
                 if getattr(error, 'kept_narrowing', False):
                     error.reset_user_id = token_user_id
+                    error.account_change_impact = impact
+                    error.account_change_audit = audit
                 raise
-        return {'id': token_user_id, 'password_set': True}
+        return {'id': token_user_id, 'password_set': True, '_account_change_audit': audit}
 
     def _assert_not_final_owner(self, user_id):
         """Refuse any change that would leave an active project with zero owners.
@@ -2472,7 +2894,7 @@ class Service:
                 raise conflict('The final active project owner cannot be removed, demoted '
                                'or disabled; assign another owner first', {'project': pid})
 
-    def disable_user(self, principal, user_id):
+    def disable_user(self, principal, user_id, preview=False):
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to disable an account')
         with self.store.lock:
@@ -2485,16 +2907,25 @@ class Service:
             # The final-owner invariant is enforced for every caller, including a
             # superuser disabling a project's sole owner.
             self._assert_not_final_owner(user_id)
-            user['disabled'] = True
-            # A pending reset value must not outlive the account's use either (kittrial-5bb.501 r2,
-            # review item b): the same loop as change_password and issue_reset.
-            for existing, record in list(self.state['reset_tokens'].items()):
-                if record['user_id'] == user_id and not record['used']:
-                    del self.state['reset_tokens'][existing]
-            self._revoke_sessions_for(user_id)
-            self._revoke_credentials_for(user_id)
-            self._save_narrowing()
-        return {'id': user_id, 'disabled': True}
+            revoke = self._account_change_revocation()
+            impact = self._account_change_impact(user_id, revoke)
+            if preview:
+                return dict(impact, id=user_id, preview=True)
+            audit = self._account_change_audit(user_id, revoke, owner_agents=True)
+            try:
+                user['disabled'] = True
+                # A pending reset value must not outlive the account's use either (kittrial-5bb.501 r2,
+                # review item b): the same loop as change_password and issue_reset.
+                for existing, record in list(self.state['reset_tokens'].items()):
+                    if record['user_id'] == user_id and not record['used']:
+                        del self.state['reset_tokens'][existing]
+                self._revoke_sessions_for(user_id)
+                self._revoke_credentials_for(user_id, revoke_agent_credentials=revoke)
+                self._save_narrowing()
+            except Exception as error:
+                error.account_change_audit = audit
+                raise
+        return {'id': user_id, 'disabled': True, '_account_change_audit': audit}
 
     def _require_superuser(self, principal):
         with self.store.lock:
@@ -2507,10 +2938,19 @@ class Service:
             if session['user_id'] == user_id:
                 session['revoked'] = True
 
-    def _revoke_credentials_for(self, user_id):
+    def _revoke_credentials_for(self, user_id, revoke_agent_credentials=True):
+        revoked_iso = now_iso(self._now())
+        agents = self.state.get('agents') or {}
         for credential in self.state['credentials'].values():
-            if credential['user_id'] == user_id:
-                credential['revoked'] = True
+            if credential['user_id'] == user_id and (
+                    revoke_agent_credentials or not credential.get('agent_id')):
+                if not credential.get('revoked'):
+                    credential['revoked'] = True
+                    credential['revoked_at'] = revoked_iso
+                    aid = credential.get('agent_id')
+                    agent = agents.get(aid) if aid else None
+                    if isinstance(agent, dict):
+                        self._record_agent_credential_end(agent, credential)
 
     # -- login, sessions and credentials ---------------------------------------
     def _throttle_key(self, username, source, shared_source=False):
@@ -2903,30 +3343,85 @@ class Service:
         def check():
             try:
                 at = self.store.records.activity_expiry_now()
-            except (sqlite3.Error, ValueError, OSError):
+            except (sqlite3.Error, ValueError, OSError) as error:
+                # kittrial-5bb.207 r2 (R10): the ordinary save goes on without the stamps; the failure is reported.
+                self._activity_failure(error)
                 raise _ActivityExpired() from None
             expired_keys = [key for key, stamp, record in saved if expired(stamp, record, at)]
             if expired_keys:
                 obsolete.extend(expired_keys)
                 raise _ActivityExpired()
 
+        # kittrial-5bb.207 addendum 2 (v4-v6): the accepted wait observations, snapshotted by identity under the leaf
+        # mutex. Nothing is removed from the map here: only entries this fold wrote (or that were dominated by what it
+        # wrote) are acknowledged after a successful replace, and proven-obsolete ones in the finally; an entry that
+        # arrives while the file is being written stays.
+        with self._accepted_lock:
+            accepted = {key: list(entries) for key, entries in self._accepted_activity.items()}
+        acknowledged, retired = [], []          # (key, entry): after success / always
+        superseded = []                         # pending keys whose stamp an accepted entry dominated
+        from_entry = {}                         # key -> the accepted entry staged for it
+        presence = {}                           # agent id -> the staged stamp with the greatest raw time
+
+        def need_moment():
+            nonlocal moment
+            if moment is None:
+                moment = self.store.records.activity_expiry_now()
+            return moment
+
         try:
-            for key, stamp in self._pending_activity.items():
-                record = self._activity_record(stamp)
-                if record is None:
-                    obsolete.append(key)
-                    continue
-                if not self._activity_due(stamp, record, force):
-                    continue
-                if moment is None:
+            keys = list(self._pending_activity) + [key for key in accepted if key not in self._pending_activity]
+            for key in keys:
+                pending = self._pending_activity.get(key)
+                candidates = []                 # (order, stamp, entry or None, record)
+                if pending is not None:
+                    record = self._activity_record(pending)
+                    if record is None:
+                        obsolete.append(key)
+                    elif self._activity_due(pending, record, force):
+                        candidates.append(((pending.moment, pending.raw, 0), pending, None, record))
+                for entry in accepted.get(key, ()):
+                    record = self._activity_record(entry.stamp)
+                    if record is None:
+                        retired.append((key, entry))
+                        continue
+                    if not self._activity_due(entry.stamp, record, force):
+                        durable = record.get('last_used')
+                        if (isinstance(durable, (int, float)) and math.isfinite(durable)
+                                and entry.stamp.moment < durable):
+                            retired.append((key, entry))        # r2 (F5): dominated by the durable use
+                        continue                # eligible later, perhaps: kept
                     try:
-                        moment = self.store.records.activity_expiry_now()
-                    except (sqlite3.Error, ValueError, OSError):
+                        at = need_moment()
+                    except (sqlite3.Error, ValueError, OSError) as error:
+                        self._activity_failure(error)
                         yield None
                         return
-                if expired(stamp, record, moment):
-                    obsolete.append(key)
+                    holds = self._wait_binding_holds(entry, at)
+                    if holds is False:
+                        retired.append((key, entry))
+                    elif holds:
+                        candidates.append((self._accepted_order(entry), entry.stamp, entry, record))
+                if not candidates:
                     continue
+                try:
+                    at = need_moment()
+                except (sqlite3.Error, ValueError, OSError) as error:
+                    self._activity_failure(error)
+                    yield None
+                    return
+                live = []
+                for candidate in candidates:
+                    if expired(candidate[1], candidate[3], at):
+                        if candidate[2] is None:
+                            obsolete.append(key)
+                        else:
+                            retired.append((key, candidate[2]))
+                    else:
+                        live.append(candidate)
+                if not live:
+                    continue
+                order, stamp, entry, record = max(live, key=lambda candidate: candidate[0])
                 stored_raw = record.get('last_used_raw') if stamp.via == 'session' else None
                 if (stamp.via == 'session' and isinstance(stored_raw, (int, float))
                         and isinstance(stamp.seen, (int, float)) and stored_raw < stamp.seen):
@@ -2945,44 +3440,202 @@ class Service:
                                                       stamp.moment + self.session_idle)})
                 else:
                     stamp_fields('credentials', stamp.key, record, {'last_used': stamp.moment})
-                    if self._agent_activity.get(stamp.agent_id) is stamp:
-                        agent = self.state['agents'][stamp.agent_id]
-                        stamp_fields('agents', stamp.agent_id, agent, {'last_seen_at': now_iso(stamp.raw)})
+                    # r2 (F3, v5 MUST-1): every staged stamp of the agent, ordinary or accepted, any credential.
+                    if stamp.agent_id is not None:
+                        best = presence.get(stamp.agent_id)
+                        if best is None or stamp.raw > best.raw:
+                            presence[stamp.agent_id] = stamp
                 saved.append((key, stamp, record))
+                # r2 (R9): the snapshotted accepted candidates the written winner dominates go with its success,
+                # whether the winner was an accepted wait or an ordinary use.
+                acknowledged.extend((key, other) for other in accepted.get(key, ())
+                                    if self._accepted_order(other) <= order)
+                if entry is not None:
+                    from_entry[key] = entry
+                    if pending is not None and (pending.moment, pending.raw, 0) <= order:
+                        superseded.append(key)
+            # kittrial-5bb.207 (v5 MUST-1): agent presence never moves back, on every fold: the greatest raw time
+            # among this fold's staged uses of the agent, written only when it is later than the durable value.
+            for agent_id, stamp in presence.items():
+                agent = self.state['agents'].get(agent_id)
+                if not isinstance(agent, dict):
+                    continue
+                stored = _iso_epoch(agent.get('last_seen_at'))
+                if stored is None or int(stamp.raw) > stored:
+                    stamp_fields('agents', agent_id, agent, {'last_seen_at': now_iso(stamp.raw)})
             yield _ActivityWrite(dict(self.state, **views), check) if saved else None
             for record, values in applied:
                 record.update(values)
             for key, _, _ in saved:
+                if key not in from_entry:
+                    self._discard_activity(key)
+            for key in superseded:
                 self._discard_activity(key)
+            self._drop_accepted(acknowledged)
+            if saved:
+                self.activity_counters['written'] += 1
         finally:
             for key in obsolete:
-                self._discard_activity(key)
+                if key in from_entry:
+                    retired.append((key, from_entry[key]))
+                else:
+                    self._discard_activity(key)
+            self._drop_accepted(retired)
+            if retired:
+                self.activity_counters['obsolete'] += len(retired)
+
+    def _drop_accepted(self, pairs):
+        """Remove exactly these accepted entries, by identity (v4 MUST-1): a newer entry for the same key stays."""
+        if not pairs:
+            return
+        with self._accepted_lock:
+            for key, entry in pairs:
+                entries = self._accepted_activity.get(key)
+                if not entries:
+                    continue
+                entries[:] = [other for other in entries if other is not entry]
+                if not entries:
+                    del self._accepted_activity[key]
 
     def _flush_activity(self, *, force=False, wait=0.0):
         unsaved = self.store.unsaved_since
         try:
             self.store.save(wait=wait, activity_only=True, force_activity=force)
-        except Exception:
+        except StateLockBusy:
+            # v4 MUST-4 b, the busy class: another writer holds <state>.lock. Every entry stays for the next save;
+            # counted, and silent here as base was (the offer's own try-lock prints the busy line).
+            self.store.unsaved_since = unsaved
+            self.activity_counters['skipped_busy'] += 1
+        except Exception as error:
             # Optional use stamps never change a user's authority or schedule a
             # pre-effect save. Preserve any earlier real mutation or audit mark.
             self.store.unsaved_since = unsaved
+            self._activity_failure(error)
+
+    def _activity_failure(self, error):
+        """kittrial-5bb.207 (v4 MUST-4 b; r2 R10): a transient failure, a failed write or an unreadable expiry clock;
+        every still-current entry stays for the next save. Counted, and one token-free line per window."""
+        self.activity_counters['failed'] += 1
+        self._activity_log('failed', 'activity save failed (%s); %d kept for the next save'
+                           % (type(error).__name__, self._activity_pending_count()))
+
+    # -- kittrial-5bb.207 addendum 2: the wait route's accepted observations ----------------------------------------
+    ACTIVITY_LOG_SECONDS = 60.0
+
+    def _activity_log(self, kind, line):
+        """One token-free stderr line per kind per ACTIVITY_LOG_SECONDS (v4 MUST-4 b)."""
+        now = time.monotonic()
+        last = self._activity_logged_at.get(kind)
+        if last is not None and now - last < self.ACTIVITY_LOG_SECONDS:
+            return
+        self._activity_logged_at[kind] = now
+        try:
+            print('activity: ' + line, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def _activity_pending_count(self):
+        with self._accepted_lock:
+            accepted = sum(len(entries) for entries in self._accepted_activity.values())
+        return len(self._pending_activity) + accepted
+
+    @staticmethod
+    def _accepted_order(entry):
+        return (entry.stamp.moment, entry.stamp.raw, entry.seq)
+
+    def accept_wait_activity(self, principal, binding):
+        """Hand an ANSWERED and SENT wait's private observation over to the shared fold (addendum 2 v3 section 2; v6).
+
+        Per credential, one candidate per distinct binding: an equal binding keeps the greater (moment, raw, seq); a
+        different one is appended, so a newer wait never discards an older one whose binding differs. Answers whether
+        it was taken (never after shutdown closed admission)."""
+        item = getattr(principal, '_private_activity', None)
+        principal._private_activity = None
+        if item is None or binding is None:
+            return False
+        stamp, seq = item
+        if stamp.via != 'credential':
+            return False
+        entry = _Accepted(stamp, binding, seq)
+        key = (stamp.via, stamp.key)
+        with self._accepted_lock:
+            # kittrial-5bb.207 r2 (R8): closure is read under the mutex stop_activity sets it under, so a handoff is
+            # either in the map before the final attempt looks or dropped and counted.
+            if self._activity_closed:
+                self.activity_counters['dropped_closed'] += 1
+                return False
+            candidates = self._accepted_activity.setdefault(key, [])
+            for index, other in enumerate(candidates):
+                if other.binding == binding:
+                    if self._accepted_order(entry) > self._accepted_order(other):
+                        candidates[index] = entry
+                    break
+            else:
+                candidates.append(entry)
+            self._evict_accepted_locked()
+        return True
+
+    def _evict_accepted_locked(self):
+        """B1 (the coordinator's VERIFIED, 21:00Z): no per-credential cap. Above ACTIVITY_LIMIT candidates in all, evict
+        the smallest (moment, raw, seq) only among credentials holding two or more, never a credential's last one while
+        any credential holds two; only when every credential holds one does the smallest overall go (base's best-effort
+        loss, counted and logged once per window). _accepted_lock held."""
+        total = sum(len(entries) for entries in self._accepted_activity.values())
+        while total > self.ACTIVITY_LIMIT:
+            several = [(key, entry) for key, entries in self._accepted_activity.items() if len(entries) >= 2
+                       for entry in entries]
+            pool = several or [(key, entry) for key, entries in self._accepted_activity.items() for entry in entries]
+            key, victim = min(pool, key=lambda pair: self._accepted_order(pair[1]))
+            entries = self._accepted_activity[key]
+            entries[:] = [entry for entry in entries if entry is not victim]
+            if not entries:
+                del self._accepted_activity[key]
+            total -= 1
+            self.activity_counters['evicted'] += 1
+            self._activity_log('evicted', '%d accepted use(s) dropped at the cap' % self.activity_counters['evicted'])
+
+    def offer_activity(self):
+        """The post-reply offer (addendum 2 v3 section 5; Q-B): try the store lock WITHOUT waiting; when it is free, one
+        activity save folds every due entry; when it is held, nothing waits and the next save of any kind carries the
+        entries. Answers whether the lock was had."""
+        if not self.store.lock.acquire(blocking=False):
+            self.activity_counters['skipped_busy'] += 1
+            self._activity_log('busy', '%d accepted use(s) kept for the next save (lock busy)'
+                               % self._activity_pending_count())
+            return False
+        try:
+            self._flush_activity(wait=0.0)
+        finally:
+            self.store.lock.release()
+        return True
 
     def stop_activity(self):
         """Close stamp admission and allow one bounded final durability attempt."""
-        if self._activity_closed:
-            return
-        self._activity_closed = True
+        with self._accepted_lock:
+            if self._activity_closed:
+                return
+            self._activity_closed = True
         deadline = time.monotonic() + self.ACTIVITY_STOP_SECONDS
 
         def finish():
             if not self.store.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
                 return
             try:
-                if not self._pending_activity or time.monotonic() >= deadline:
+                with self._accepted_lock:
+                    accepted = bool(self._accepted_activity)
+                # kittrial-5bb.207 (v4 MUST-4 a): accepted wait observations count as work to finish too.
+                # kittrial-5bb.596 r4 N1: an unsaved refusal audit (save_soon left it in memory) is work to finish too.
+                unsaved = self.store.unsaved_since is not None
+                if (not self._pending_activity and not accepted and not unsaved) or time.monotonic() >= deadline:
                     return
                 self.store.refresh_authority(reload=True, wait=max(0.0, deadline - time.monotonic()))
                 if time.monotonic() < deadline:
                     self._flush_activity(force=True, wait=max(0.0, deadline - time.monotonic()))
+                if self.store.unsaved_since is not None and time.monotonic() < deadline:
+                    try:
+                        self.store.save(wait=max(0.0, deadline - time.monotonic()))
+                    except TimeoutError:
+                        pass
             except HttpError:
                 pass
             finally:
@@ -2997,7 +3650,7 @@ class Service:
             return
         worker.join(max(0.0, deadline - time.monotonic()))
 
-    def authenticate(self, token, *, source='local', required_scope=None, defer_activity=False):
+    def authenticate(self, token, *, source='local', required_scope=None, defer_activity=False, private_activity=False):
         """Resolve a bearer session/credential value to a principal, or raise 401.
 
         Session and credential expiry are evaluated on the monotone clock
@@ -3024,10 +3677,15 @@ class Service:
                 stamp = _Activity('session', digest, digest, user['id'], None,
                                   session.get('issued_at'), moment, self._raw_now(), session.get('last_used_raw'))
                 self._narrow_now(stamp, session)
-                deferred = self._observe_activity(stamp, session, defer_activity)
-                return Principal(user['id'], user['display_name'], user['superuser'],
+                # kittrial-5bb.207: on the wait route a session's use is private too (a session is refused there, so it
+                # is dropped); the backward-clock narrowing above is a safety write and stays.
+                deferred = None if private_activity else self._observe_activity(stamp, session, defer_activity)
+                made = Principal(user['id'], user['display_name'], user['superuser'],
                                  'session', user['id'], csrf=session['csrf'],
                                  session_hash=digest, deferred_activity=deferred)
+                if private_activity:
+                    made._private_activity = (stamp, next(self._activity_seq))
+                return made
             credential_id = self.state['credential_tokens'].get(digest)
             credential = self.state['credentials'].get(credential_id) if credential_id else None
             if credential is not None:
@@ -3035,6 +3693,8 @@ class Service:
                 # can act without naming any other credential (kittrial-5bb.294 item 2).
                 if credential['revoked']:
                     raise unauthenticated(CREDENTIAL_REVOKED_MESSAGE)
+                if credential.get('suspended'):
+                    raise unauthenticated(CREDENTIAL_SUSPENDED_MESSAGE)
                 if self._credential_expired(credential, moment):
                     raise unauthenticated(CREDENTIAL_EXPIRED_MESSAGE)
                 user = self.state['users'].get(credential['user_id'])
@@ -3057,15 +3717,20 @@ class Service:
                 observed_at = self._now() if agent_id else self._raw_now()
                 stamp = _Activity('credential', credential_id, digest, user['id'], agent_id,
                                   credential.get('created_at'), moment, observed_at)
-                deferred = self._observe_activity(stamp, credential, defer_activity)
+                # kittrial-5bb.207 addendum 2 (MUST-1): the wait route keeps its observation PRIVATE to the request (no
+                # shared index, no eviction of another entry, nothing a third party's save can fold) until it is accepted.
+                deferred = None if private_activity else self._observe_activity(stamp, credential, defer_activity)
                 # A credential carries ONLY the authority granted by its type, project
                 # and scopes. It never inherits the issuing account's global superuser
                 # authority: ``superuser`` is always False here, and scopes are the
                 # only source of capability.
-                return Principal(user['id'], user['display_name'], False,
+                made = Principal(user['id'], user['display_name'], False,
                                  'credential', actor, credential_id=credential['id'],
                                  credential_project=credential['project_id'],
                                  scopes=credential['scopes'], agent_id=agent_id, deferred_activity=deferred)
+                if private_activity:
+                    made._private_activity = (stamp, next(self._activity_seq))
+                return made
         raise unauthenticated('Authentication required')
 
     # -- live authority --------------------------------------------------------
@@ -3102,6 +3767,9 @@ class Service:
                 raise unauthenticated(CREDENTIAL_EXPIRED_MESSAGE)
             if credential['revoked']:
                 raise unauthenticated(CREDENTIAL_REVOKED_MESSAGE)
+            if credential.get('suspended'):
+                # kittrial-5bb.607 r2 (item 3d): the same refusal as authenticate, at every request boundary.
+                raise unauthenticated(CREDENTIAL_SUSPENDED_MESSAGE)
             if self._credential_expired(credential, moment):
                 raise unauthenticated(CREDENTIAL_EXPIRED_MESSAGE)
             user = self.state['users'].get(credential['user_id'])
@@ -3174,6 +3842,14 @@ class Service:
                                 allow_self_user=None, moment=None):
         moment = self._expiry_now() if moment is None else moment
         self._refresh_authority(principal, moment=moment)
+        return self._decide_authority_locked(principal, project_id, capability,
+                                             allow_self_user=allow_self_user, moment=moment)
+
+    def _decide_authority_locked(self, principal, project_id, capability, *,
+                                 allow_self_user=None, moment=None):
+        """Decide one capability after live validation under the caller's store lock (kittrial-5bb.207 candidate B,
+        with .592's request ``moment``)."""
+        moment = self._expiry_now() if moment is None else moment
         try:
             decision = decide(self.state,
                               authority_request(principal, project_id, capability,
@@ -3628,6 +4304,9 @@ class Service:
                 project, role = self.require_project(principal, project_id, 'owner')
             if NUDGES_SCOPE in requested:
                 raise invalid('The nudges scope belongs to an agent credential, not a project worker credential')
+            if FENCED_SCOPES.intersection(requested):
+                raise invalid('A fenced scope (%s) belongs to an agent credential, not a project worker credential'
+                              % ', '.join(sorted(FENCED_SCOPES.intersection(requested))))
             label = self._credential_label(label)
             if actor is not None and (not isinstance(actor, str) or not re.fullmatch(
                     r'[A-Za-z0-9][A-Za-z0-9_.@/-]{0,63}', actor)):
@@ -3742,11 +4421,12 @@ class Service:
 
     AGENT_CREDENTIAL_WARNING_FIELDS = ('agent_credential_warning_days', 'agent_credential_urgent_days', 'expiry_warning')
 
-    def agent_credential_expiry_view(self, credential, moment=None, *, policy=None):
+    def agent_credential_expiry_view(self, credential, moment=None, *, policy=None, working=None, raw_moment=None):
         """Secret-free expiry metadata, also safe for a project's owner controls."""
         moment = self._expiry_now() if moment is None else moment
         policy = self.agent_credential_policy() if policy is None else policy
-        working = self._credential_live(credential, moment)
+        if working is None:
+            working = self._credential_live(credential, moment, raw_moment=raw_moment)
         expires = self.credential_effective_expiry(credential)
         deadline = expires if isinstance(expires, (int, float)) and \
             not isinstance(expires, bool) else None
@@ -3754,7 +4434,8 @@ class Service:
         if credential.get('agent_id') and 'agent_raw_expires_at' in credential and working:
             raw = self.credential_effective_raw_expiry(credential)
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                raw_remaining = raw - self._raw_now()
+                raw_now = self._raw_now() if raw_moment is None else raw_moment
+                raw_remaining = raw - raw_now
                 remaining = raw_remaining if remaining is None else min(remaining, raw_remaining)
         warning = policy['agent_credential_warning_days']
         urgent = policy['agent_credential_urgent_days']
@@ -3768,6 +4449,9 @@ class Service:
                 level = 'urgent' if urgent and remaining <= urgent * 86400 else 'warning'
             view.update(agent_credential_warning_days=warning, agent_credential_urgent_days=urgent,
                         expiry_warning=level)
+        # kittrial-5bb.607 r2 (item 3b): suspended is its own state, never shown as expired.
+        if isinstance(credential.get('suspended'), dict):
+            view['suspended'] = {'at': credential['suspended'].get('at'), 'reason': credential['suspended'].get('reason')}
         return view
 
     def agent_credential_warnings(self, agents):
@@ -3792,7 +4476,7 @@ class Service:
         return sorted(warnings, key=lambda item: (item['expiry_warning'] != 'urgent', item['expires_at'],
                                                    item['agent_id'], item['credential_id']))
 
-    def credential_view(self, credential, moment=None):
+    def credential_view(self, credential, moment=None, *, working=None, raw_moment=None):
         stamp = self._pending_activity.get(('credential', credential['id']))
         last_used = credential.get('last_used')
         if stamp is not None and self._activity_record(stamp) is credential:
@@ -3804,7 +4488,12 @@ class Service:
                 'created_at': credential['created_at'], 'last_used': last_used,
                 'expires_at': now_iso(credential['expires_at'])}
         if credential.get('agent_id'):
-            view.update(self.agent_credential_expiry_view(credential, moment=moment))
+            view.update(self.agent_credential_expiry_view(
+                credential, moment=moment, working=working, raw_moment=raw_moment))
+        # A revoke that stated the key was compromised names when (kittrial-5bb.669): the one
+        # fact the scores fold lists voids by.
+        if credential.get('compromised_at'):
+            view['compromised_at'] = credential['compromised_at']
         # A waived name is shown as allowed, by whom and when (kittrial-5bb.188 item 4): it is
         # not colliding and it does write. Never actor_rows_checked: the two are distinct.
         if isinstance(credential.get('actor_waived'), dict):
@@ -4388,10 +5077,16 @@ class Service:
         return tuple(credential for cid in credential_ids
                      if isinstance(credential := live.get(cid), dict) and credential.get('agent_id') == agent['id'])
 
-    def _credential_live(self, credential, moment=None):
-        """Whether a credential still works: not revoked, and not expired on either clock."""
+    def _credential_live(self, credential, moment=None, *, raw_moment=None):
+        """Whether a credential still works: not revoked, not suspended (kittrial-5bb.607 r2), and not expired on
+        either clock. A suspended one is therefore not extended, not counted toward AGENT_MAX_CREDENTIALS and not
+        read for an agent's inferred scopes, until an operator confirms it."""
         moment = self._expiry_now() if moment is None else moment
-        return not credential.get('revoked') and not self._credential_expired(credential, moment)
+        if credential.get('revoked') or credential.get('suspended'):
+            return False
+        if raw_moment is None:
+            return not self._credential_expired(credential, moment)
+        return not self._credential_expired(credential, moment, raw_moment=raw_moment)
 
     def _scope_names(self, scopes):
         """A caller's list of scopes as a tuple in the order given, or None when none was sent.
@@ -4413,6 +5108,10 @@ class Service:
             raise invalid('The nudges scope is the nudge carrier\'s alone and is never combined with another scope')
         if VERIFY_SCOPE in names and names != [VERIFY_SCOPE]:
             raise invalid('The verify scope is a standalone verifier credential scope and is never combined with another scope')
+        fenced = [name for name in names if name in FENCED_SCOPES]
+        if fenced and len(names) > 1:
+            raise invalid('The %s scope is fenced: it is never combined with another scope (kittrial-5bb.607)'
+                          % fenced[0])
         return tuple(names)
 
     def agent_scopes(self, agent, moment=None, *, credentials=None):
@@ -4441,22 +5140,52 @@ class Service:
                 return None, 'unknown'
             return tuple(stored), 'inferred' if agent.get('scopes_source') == 'inferred' else 'set'
         moment = self._expiry_now() if moment is None else moment
-        rows = self._agent_credentials(agent) if credentials is None else credentials
+        liveness = self._active_liveness(agent.get('id'), moment) if credentials is None else None
+        if liveness is not None:
+            live_creds = [credential for credential, is_live in liveness if is_live]
+        else:
+            raw_now = self._raw_now()
+            rows = self._agent_credentials(agent) if credentials is None else credentials
+            live_creds = [credential for credential in rows
+                          if self._credential_live(credential, moment, raw_moment=raw_now)]
         lists = {tuple(scope for scope in CREDENTIAL_SCOPES if scope in (credential.get('scopes') or ()))
-                 for credential in rows if self._credential_live(credential, moment)}
+                 for credential in live_creds}
         if len(lists) == 1:
             return next(iter(lists)), 'inferred'
         return None, 'unknown'
 
+    def _record_agent_credential_end(self, agent, credential, now_dt=None):
+        """Persist a dead credential's earliest effective end on ``agent`` so pruning cannot lose it (r8 item 3, r9 R8-2)."""
+        import wake_status
+        capped = dict(credential, expires_at=self.credential_effective_expiry(credential)) if isinstance(credential, dict) else credential
+        end_dt, unknown = wake_status._credential_effective_end(capped, now_dt=now_dt)
+        if unknown:
+            agent['last_credential_end_unknown'] = True
+            return
+        if end_dt is None:
+            return
+        prev = wake_status._parse_iso(agent.get('last_credential_ended_at'))
+        if prev is None or end_dt > prev:
+            agent['last_credential_ended_at'] = wake_status._iso_utc(end_dt)
+
     def _revoke_agent_credentials(self, agent):
+        revoked_iso = now_iso(self._now())
         for credential in self._agent_credentials(agent):
-            credential['revoked'] = True
+            if not credential.get('revoked'):
+                credential['revoked'] = True
+                credential['revoked_at'] = revoked_iso
+                self._record_agent_credential_end(agent, credential)
         self._prune_agent_credentials(agent)
 
     @staticmethod
     def _credential_age(credential):
         return (credential.get('agent_issued_raw', credential.get('issued_raw')) or 0,
                 credential.get('created_at') or '', credential.get('id') or '')
+
+    @staticmethod
+    def _suspended_kept(credential):
+        """A suspended credential that is not revoked: it waits for an operator (kittrial-5bb.607 r2)."""
+        return isinstance(credential.get('suspended'), dict) and not credential.get('revoked')
 
     def _prune_agent_credentials(self, agent, moment=None):
         """Delete all but the newest few credentials of the agent that no longer work.
@@ -4465,26 +5194,110 @@ class Service:
         renewal for good, and every read of the agent carried them all (kittrial-5bb.208
         review). What goes is the record (label, scopes, when made and last used); that it was
         issued and revoked, by whom and when, remains until the shared audit tail's
-        fixed AUDIT_LIMIT retention evicts it.
+        fixed AUDIT_LIMIT retention evicts it. A credential revoked AS COMPROMISED is never
+        pruned (kittrial-5bb.669): the scores fold lists the voids made with it by the time
+        its record states, for as long as those voids can be read.
         """
         moment = self._expiry_now() if moment is None else moment
-        dead = sorted((c for c in self._agent_credentials(agent) if not self._credential_live(c, moment)),
+        import wake_status
+        now_dt = wake_status._now_dt(self._now())
+        # A suspended credential is kept, however old, until an operator confirms or revokes it (r2, item 3c).
+        dead = sorted((c for c in self._agent_credentials(agent)
+                       if not self._credential_live(c, moment) and not self._suspended_kept(c)
+                       and not c.get('compromised_at')),
                       key=self._credential_age)
         for credential in dead[:max(0, len(dead) - AGENT_DEAD_CREDENTIALS_KEPT)]:
+            self._record_agent_credential_end(agent, credential, now_dt=now_dt)
             self.state['credentials'].pop(credential['id'], None)
             self.state['credential_tokens'].pop(credential.get('token_hash'), None)
 
-    def _agent_credentials_shown(self, agent, moment=None, *, credentials=None):
+    def _wake_credential_snapshot(self, agent, liveness, moment):
+        """Build ONE consistent wake-status credential snapshot reusing per-key liveness decisions (r11 r10-wake-liveness)."""
+        creds = []
+        for raw, is_live in liveness:
+            if not isinstance(raw, dict):
+                continue
+            item = {
+                'id': raw.get('id'),
+                'working': bool(is_live),
+                'revoked': bool(raw.get('revoked')),
+                'expires_at': self.credential_effective_expiry(raw),
+            }
+            if raw.get('revoked_at') is not None:
+                item['revoked_at'] = raw.get('revoked_at')
+            creds.append(item)
+        return {
+            'disabled_at': agent.get('disabled_at'),
+            'last_credential_ended_at': agent.get('last_credential_ended_at'),
+            'last_credential_end_unknown': bool(agent.get('last_credential_end_unknown')),
+            'credentials': creds,
+        }
+
+    @contextmanager
+    def _liveness_scope(self, agent_id, moment, liveness):
+        """Expose one per-key liveness snapshot to public scope helpers without altering their signature (r13)."""
+        if liveness is None or moment is None or isinstance(moment, bool):
+            yield
+            return
+        local = getattr(self, '_liveness_local', None)
+        if local is None:
+            local = threading.local()
+            self._liveness_local = local
+        stack = getattr(local, 'stack', None)
+        if stack is None:
+            stack = []
+            local.stack = stack
+        stack.append((agent_id, moment, liveness))
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def _active_liveness(self, agent_id, moment):
+        if moment is None or isinstance(moment, bool):
+            return None
+        local = getattr(self, '_liveness_local', None)
+        stack = getattr(local, 'stack', None) if local is not None else None
+        if not stack:
+            return None
+        for entry_id, entry_moment, entry_liveness in reversed(stack):
+            if entry_id == agent_id and not isinstance(entry_moment, bool) and entry_moment == moment:
+                return entry_liveness
+        return None
+
+    def _agent_credential_liveness(self, agent, moment, raw_now, rows=None):
+        """Evaluate liveness ONCE per key at the page's clock snapshot (kittrial-5bb.637 r12)."""
+        if rows is None:
+            ordered = sorted(self._agent_credentials(agent), key=self._credential_age)
+        else:
+            ordered = sorted(rows, key=self._credential_age)
+        return [(c, bool(self._credential_live(c, moment, raw_moment=raw_now))) for c in ordered]
+
+    def _agent_credentials_shown(self, agent, moment=None, *, credentials=None, wake_snapshots=None, raw_moment=None, liveness=None):
         """What an agent read carries: bounded whether or not anything was pruned yet (a
-        credential also stops working by expiry, with no write)."""
+        credential also stops working by expiry, with no write). A credential revoked AS
+        COMPROMISED is always carried, whatever its age (kittrial-5bb.669).
+
+        Evaluates liveness ONCE per key at the page's clock snapshot and reuses that single
+        decision for live/dead selection, card display, wake evaluation, and scope fields (r12).
+        """
         moment = self._expiry_now() if moment is None else moment
-        rows = sorted(self._agent_credentials(agent) if credentials is None else credentials, key=self._credential_age)
-        live = [c for c in rows if self._credential_live(c, moment)]
-        dead = [c for c in rows if not self._credential_live(c, moment)][-AGENT_DEAD_CREDENTIALS_KEPT:]
-        shown = sorted(live + dead, key=self._credential_age)
+        raw_now = self._raw_now() if raw_moment is None else raw_moment
+        if liveness is None:
+            liveness = self._agent_credential_liveness(agent, moment, raw_now, rows=credentials)
+        if wake_snapshots is not None:
+            wake_snapshots[agent['id']] = self._wake_credential_snapshot(agent, liveness, moment)
+        live = [(c, is_live) for c, is_live in liveness if is_live]
+        # kittrial-5bb.607 r2 (condition 4): a suspended credential is always shown, never cut by the dead tail.
+        held = [(c, is_live) for c, is_live in liveness if not is_live and self._suspended_kept(c)]
+        dead = [(c, is_live) for c, is_live in liveness if not is_live and not self._suspended_kept(c)]
+        recent = [pair for pair in dead if not pair[0].get('compromised_at')][-AGENT_DEAD_CREDENTIALS_KEPT:]
+        compromised = [pair for pair in dead if pair[0].get('compromised_at')]
+        shown = sorted(live + held + recent + compromised, key=lambda pair: self._credential_age(pair[0]))
         views = []
-        for credential in shown:
-            view = self.credential_view(credential, moment=moment)
+        for credential, is_live in shown:
+            view = dict(self.credential_view(credential, moment=moment, working=is_live, raw_moment=raw_now),
+                        working=is_live)
             if credential.get('user_id') != agent['owner'] or credential.get('project_id') is not None:
                 for field in self.AGENT_CREDENTIAL_WARNING_FIELDS:
                     view.pop(field, None)
@@ -4497,6 +5310,7 @@ class Service:
         'agents.created': 'created',
         'agents.credentials.issued': 'credential issued',
         'agents.credentials.revoked': 'credential revoked',
+        'agents.credentials.compromised': 'credential stated compromised',
         'agents.credentials.extended': 'credential extended',
         'agents.disable': 'disabled',
         'agents.enable': 'enabled',
@@ -4528,7 +5342,8 @@ class Service:
 
     @staticmethod
     def _names_agent(event, agent_id):
-        if event.get('agent_id') == agent_id or agent_id in (event.get('agent_ids') or []):
+        if (event.get('agent_id') == agent_id or agent_id in (event.get('agent_ids') or [])
+                or agent_id in (event.get('owner_agent_ids') or [])):
             return True
         reason = event.get('reason') or ''
         return reason == 'agent ' + agent_id or reason.startswith('agent %s:' % agent_id)
@@ -4638,19 +5453,25 @@ class Service:
             return now_iso(stamp.raw)
         return agent.get('last_seen_at')
 
-    def agent_view(self, agent, principal, moment=None, *, credential_ids=None, owner_grantable_projects=None):
+    def agent_view(self, agent, principal, moment=None, *, credential_ids=None, owner_grantable_projects=None,
+                   wake_snapshots=None, raw_moment=None, liveness=None):
         """The owner-visible agent record. The path never leaks to anyone else."""
         moment = self._expiry_now() if moment is None else moment
+        raw_now = self._raw_now() if raw_moment is None else raw_moment
+        if liveness is None:
+            rows = self._roster_credentials(agent, credential_ids) if credential_ids is not None else None
+            liveness = self._agent_credential_liveness(agent, moment, raw_now, rows=rows)
         owner_sees_path = bool(principal.superuser or
                                principal.user_id == agent['owner'])
-        credential_args = {}
-        if credential_ids is not None:
-            credential_args['credentials'] = self._roster_credentials(agent, credential_ids)
-        scopes, source = self.agent_scopes(agent, moment=moment, **credential_args)
+        with self._liveness_scope(agent['id'], moment, liveness):
+            scopes, source = self.agent_scopes(agent, moment=moment)
+            scopes_differ = self.agent_scope_differences(agent, moment=moment)
         view = {
             'id': agent['id'], 'name': agent['name'], 'owner': agent['owner'],
             'owner_display_name': self._owner_name(agent['owner']),
-            'tool': agent.get('tool'), 'machine': agent.get('machine'),
+            'tool': agent.get('tool'), 'model': agent.get('model'),
+            'model_first_seen_at': agent.get('model_first_seen_at'),
+            'machine': agent.get('machine'),
             'notes': agent.get('notes'), 'enabled': bool(agent.get('enabled')),
             'actor': self.agent_actor(agent),
             'projects': list(agent.get('projects') or []),
@@ -4664,7 +5485,8 @@ class Service:
             'last_seen_at': self._agent_last_seen(agent),
             # Every credential that works (at most AGENT_MAX_CREDENTIALS) and the newest few that
             # do not; ``working`` says which is which (an expired one is not ``revoked``).
-            'credentials': self._agent_credentials_shown(agent, moment=moment, **credential_args),
+            'credentials': self._agent_credentials_shown(agent, moment=moment, wake_snapshots=wake_snapshots,
+                                                         raw_moment=raw_now, liveness=liveness),
             # What the agent may do, which is what a new credential for it carries when no list
             # is sent (kittrial-5bb.208); null when nothing says. ``scopes_source``: ``set`` (kept on
             # the agent record: given when it was made or by a renewal that sent a list),
@@ -4681,7 +5503,7 @@ class Service:
             # the same; else []. A read for whoever reads the agent record: its account, a
             # superuser, and the agent itself on /v1/agents/me. It says only that they differ:
             # an account may have narrowed its agent on purpose and left the older credential.
-            'scopes_differ': self.agent_scope_differences(agent, moment=moment, **credential_args),
+            'scopes_differ': scopes_differ,
         }
         if principal.via == 'credential':
             for credential in view['credentials']:
@@ -4783,6 +5605,8 @@ class Service:
             'owner_display_name': self._owner_name(agent['owner']),
             'actor': self.agent_actor(agent),
             'enabled': bool(agent.get('enabled')),
+            'model': agent.get('model'),
+            'model_first_seen_at': agent.get('model_first_seen_at'),
             'last_seen_at': self._agent_last_seen(agent),
         }
         shown = {c['id'] for c in self._agent_credentials_shown(agent, moment=moment)}
@@ -4856,7 +5680,9 @@ class Service:
             try:
                 self.check_authority(principal, project_id, CAP_PROJECT_ADMIN)
                 admin = True
-            except HttpError:
+            except HttpError as error:
+                if error.status == 401:
+                    raise               # a lost session is the caller's 401, never "not an admin" (kittrial-5bb.650.5 r3)
                 admin = False
             people = []
             for user_id, role in sorted(self.state['memberships'].get(project_id, {}).items()):
@@ -5803,6 +6629,23 @@ class Service:
                     'set_at': entry.get('set_at') if isinstance(entry.get('set_at'), str) else None,
                     'set_by_display_name': self._owner_name(set_by) if set_by else None}
 
+    def set_wake_threshold(self, principal, project_id, minutes):
+        if principal is None or principal.via == 'credential':
+            raise forbidden('Session authority required to change the wake threshold')
+        if type(minutes) is not int or not 1 <= minutes <= 10080:
+            raise invalid('minutes must be a whole number from 1 to 10080')
+        with self.store.lock:
+            self._refresh_authority(principal)
+            stored = self.state.get('wake_threshold_minutes', {})
+            if not isinstance(stored, dict):
+                raise HttpError(503, 'unavailable', 'The wake threshold settings are damaged')
+            with self._widening() as change:
+                change.remember(self.state, 'wake_threshold_minutes')
+                self.state.setdefault('wake_threshold_minutes', {})[project_id] = minutes
+                change.save()
+            self._idle_wake_feeds.clear()
+        return {'minutes': minutes}
+
     def set_auto_nudge(self, principal, project_id, enabled):
         """Record the project's automatic lane nudge setting (kittrial-5bb.514): who set it and when.
 
@@ -6078,7 +6921,8 @@ class Service:
 
     def wake_transport_enabled(self, kind):
         """Only the service operator can enable Desktop delivery after its canary."""
-        return kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
+        return (kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
+                or (kind == 'inbox' and self.inbox_wakes_enabled))
 
     def wake_recipient_live(self, enrollment, role=None):
         """A registered actor and carrier still held by their one live project member."""
@@ -6112,8 +6956,14 @@ class Service:
             raise forbidden('A signed-in person manages their own wake enrollment')
         actor, carrier, kind = (payload.get(key) for key in ('recipient', 'carrier', 'kind'))
         if (not isinstance(actor, str) or len(actor) > 160 or not isinstance(carrier, str)
-                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'off')):
-            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked or off')
+                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'inbox', 'off')):
+            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked, inbox or off')
+        uid = payload.get('unix_uid')
+        if kind == 'inbox':
+            if type(uid) is not int or not 1 <= uid <= 2147483647:
+                raise invalid('Inbox enrollment requires a non-root Unix user ID')
+        elif 'unix_uid' in payload:
+            raise invalid('unix_uid is only for inbox enrollment')
         self.check_authority(principal, project, CAP_READ)
         key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
         entry = {'project': project, 'recipient': actor, 'carrier': carrier, 'owner': principal.user_id, 'kind': kind}
@@ -6121,17 +6971,27 @@ class Service:
         if not self.wake_recipient_live(entry) or (old is not None and old['owner'] != principal.user_id):
             raise not_found('Wake enrollment not found')
         enrollments = self.live_wake_enrollments()
+        if kind == 'inbox':
+            if any(other.get('kind') == 'inbox' and other is not old and (
+                    (other.get('unix_uid') == uid and other.get('recipient') != actor)
+                    or (other.get('recipient') == actor and other.get('unix_uid') != uid))
+                   for other in enrollments.values()):
+                raise conflict('Inbox actors and Unix users must have one-to-one bindings')
+            entry['unix_uid'] = uid
         if kind == 'off':
             if old is not None:
                 queue = wake_delivery.Queue(self.state, self._expiry_now())
                 queue.observe(project, {actor}, [], allowed=set())
                 queue.heartbeats.pop(wake_delivery.identity(project, actor, 'heartbeat', None, 'carrier'), None)
                 enrollments.pop(key, None)
+                self.state.setdefault('wake_ended_enrollments', {})[key] = {
+                    'project': project, 'recipient': actor, 'owner': principal.user_id}
         else:
             project_size = sum(binding['project'] == project for binding in enrollments.values())
             if key not in enrollments and project_size >= wake_delivery.MAX_ENROLLMENTS:
                 raise HttpError(503, 'unavailable', 'Wake enrollment quota exhausted')
             enrollments[key] = entry
+            self.state.setdefault('wake_ended_enrollments', {}).pop(key, None)
         self.state['wake_enrollments'] = enrollments
         return {'project': project, 'recipient': actor, 'kind': kind}
 
@@ -6610,9 +7470,16 @@ class Service:
     def agent_scope_differences(self, agent, moment=None, *, credentials=None):
         """The distinct scope lists of an agent's working credentials, when there is more than one."""
         moment = self._expiry_now() if moment is None else moment
-        rows = self._agent_credentials(agent) if credentials is None else credentials
+        liveness = self._active_liveness(agent.get('id'), moment) if credentials is None else None
+        if liveness is not None:
+            live_creds = [credential for credential, is_live in liveness if is_live]
+        else:
+            raw_now = self._raw_now()
+            rows = self._agent_credentials(agent) if credentials is None else credentials
+            live_creds = [credential for credential in rows
+                          if self._credential_live(credential, moment, raw_moment=raw_now)]
         lists = {tuple(scope for scope in CREDENTIAL_SCOPES if scope in (credential.get('scopes') or ()))
-                 for credential in rows if self._credential_live(credential, moment)}
+                 for credential in live_creds}
         return [list(item) for item in sorted(lists)] if len(lists) > 1 else []
 
     #: Said when nothing says what the agent may do. The page then asks its account to choose.
@@ -6690,7 +7557,8 @@ class Service:
                 del self.state['audit'][:len(self.state['audit']) - AUDIT_LIMIT]
 
     def _audit_agent_credential(self, principal, agent, credential, action, before, request_id):
-        """Metadata independent of credential pruning, within fixed audit retention."""
+        """Metadata independent of credential pruning, within fixed audit retention. The event is
+        returned, so a caller may name one more fact on it."""
         after = self.agent_scopes(agent)
         event = self.audit(request_id, principal, action, 'committed', actor=self.agent_actor(agent))
         event.update(agent_id=agent['id'], target_credential_id=credential['id'],
@@ -6698,6 +7566,7 @@ class Service:
                      scopes_before=None if before[0] is None else list(before[0]),
                      scopes_after=None if after[0] is None else list(after[0]),
                      scopes_source_before=before[1], scopes_source_after=after[1])
+        return event
 
     def _issue_agent_credential_locked(self, principal, agent, scopes=None, label=None, expiry=None, moment=None):
         """Create one agent credential. Caller holds ``store.lock`` and has authorized.
@@ -6758,7 +7627,9 @@ class Service:
         credential.update(expiry)
         self.state['credentials'][credential['id']] = credential
         self.state['credential_tokens'][token_hash(secret)] = credential['id']
+        self._credential_issue_seq = getattr(self, '_credential_issue_seq', 0) + 1
         self._prune_agent_credentials(agent, moment=moment)
+        agent.pop('last_credential_end_unknown', None)
         return credential, secret
 
     def agent_creation_owner(self, principal, owner, moment=None):
@@ -6776,7 +7647,64 @@ class Service:
                 raise conflict('A disabled account cannot receive an agent')
             return owner
 
-    def create_agent(self, principal, *, name, tool=None, working_directory=None,
+    @staticmethod
+    def _apply_agent_model(agent, model, moment_iso, tool=None):
+        """Record an agent's current model, first-seen date and bounded model history (kittrial-5bb.650.4).
+
+        Clearing the model (``model is None``) records WHEN: the history ends with a dated clear
+        (``cleared``), so an undeclared delivery after it is the unspecified bucket for that
+        interval and never credited to the cleared model, while records before the clear keep
+        theirs (the review's time-correct attribution rule). A model set again after a clear is
+        a new first-seen date.
+        """
+        import agent_scores
+        harness = agent.get('tool') if tool is None else tool
+        harness = harness or None
+        history = [dict(entry) for entry in (agent.get('model_history') or ()) if isinstance(entry, dict)]
+        if model is None:
+            agent['model'] = None
+            agent['model_first_seen_at'] = None
+            if not history or history[-1].get('cleared') is not True:
+                history.append({'model': None, 'normalized_model': None, 'harness': harness,
+                                'first_seen_at': moment_iso, 'cleared': True})
+                if len(history) > AGENT_MODEL_HISTORY_MAX:
+                    history = history[-AGENT_MODEL_HISTORY_MAX:]
+                agent['model_history'] = history
+            return
+        norm = agent_scores.model_key(model)
+        if history and history[-1].get('normalized_model') == norm and history[-1].get('harness') == harness:
+            first_seen = history[-1].get('first_seen_at') or moment_iso
+        else:
+            first_seen = moment_iso
+            history.append({
+                'model': model,
+                'normalized_model': norm,
+                'harness': harness,
+                'first_seen_at': first_seen,
+            })
+            if len(history) > AGENT_MODEL_HISTORY_MAX:
+                history = history[-AGENT_MODEL_HISTORY_MAX:]
+            agent['model_history'] = history
+        agent['model'] = model
+        agent['model_first_seen_at'] = first_seen
+
+    def agent_own_actors(self, principal, project_id=None):
+        """Actor names belonging to ``principal`` for ``scope='own'`` score reads (kittrial-5bb.650.4)."""
+        if principal is None:
+            return set()
+        if principal.via == 'credential':
+            return {name for name in (principal.actor,) if isinstance(name, str) and name}
+        actors = {name for name in (principal.actor, principal.user_id) if isinstance(name, str) and name}
+        with self.store.lock:
+            for agent in (self.state.get('agents') or {}).values():
+                if not isinstance(agent, dict) or agent.get('owner') != principal.user_id:
+                    continue
+                if project_id is not None and project_id not in (agent.get('projects') or ()):
+                    continue
+                actors.add(self.agent_actor(agent))
+        return actors
+
+    def create_agent(self, principal, *, name, tool=None, model=None, working_directory=None,
                      machine=None, notes=None, projects=None, scopes=None,
                      request_id=None, owner=None, claim_limit=None, role=None):
         """Create an owner-bound agent and its first (one-time) credential."""
@@ -6784,6 +7712,7 @@ class Service:
             raise forbidden('Session authority required to create an agent')
         clean_name = self._agent_name(name)
         tool = self._agent_text(tool, 'tool', AGENT_TOOL_MAX)
+        model = self._agent_text(model, 'model', AGENT_MODEL_MAX)
         working_directory = self._agent_working_directory(working_directory, allow_empty=True)
         machine = self._agent_text(machine, 'machine', AGENT_MACHINE_MAX)
         notes = self._agent_text(notes, 'notes', AGENT_NOTES_MAX)
@@ -6805,12 +7734,14 @@ class Service:
                 raise invalid('The verify scope belongs to a dedicated project verifier credential, not a personal agent')
             expiry = self._agent_expiry_metadata(moment)
             agent_id = 'agent_' + secrets.token_hex(8)
+            created_at = now_iso(self._now())
             agent = {
                 'id': agent_id, 'name': clean_name, 'owner': owner_id,
                 'created_by': principal.user_id,
-                'tool': tool, 'working_directory': working_directory,
+                'tool': tool, 'model': None, 'model_first_seen_at': None, 'model_history': [],
+                'working_directory': working_directory,
                 'machine': machine, 'notes': notes, 'enabled': True,
-                'projects': granted, 'created_at': now_iso(self._now()),
+                'projects': granted, 'created_at': created_at,
                 # The per-agent claim limit (kittrial-5bb.276): one undelivered claim
                 # by default, editable by the owner.
                 'claim_limit': (CLAIM_LIMIT_DEFAULT if claim_limit is None
@@ -6818,6 +7749,8 @@ class Service:
                 'last_seen_at': None,
                 'scopes': list(made_with), 'scopes_source': 'set',
             }
+            if model is not None:
+                self._apply_agent_model(agent, model, created_at, tool=tool)
             if clean_role is not None:
                 agent['role'] = clean_role
             with self._widening() as change:
@@ -6847,17 +7780,24 @@ class Service:
             }
         return public
 
-    def list_agents(self, principal, moment=None):
+    def list_agents(self, principal, moment=None, *, wake_snapshots=None):
         """Agents the principal may administer: its own, or every agent for a superuser."""
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now()
             self._refresh_authority(principal, moment=moment)
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
             agents.sort(key=lambda a: a['id'])
-            return self._roster_views(agents, principal, self._roster_credential_ids(agents), moment)
+            issue_seq = getattr(self, '_credential_issue_seq', 0)
+            credential_ids = self._roster_credential_ids(agents)
+            if getattr(self, '_credential_issue_seq', 0) != issue_seq:
+                credential_ids = self._roster_credential_ids(agents)
+            return self._roster_views(agents, principal, credential_ids, moment,
+                                      wake_snapshots=wake_snapshots, raw_moment=raw_now)
 
-    def _roster_views(self, agents, principal, credential_ids, moment):
+    def _roster_views(self, agents, principal, credential_ids, moment, *,
+                      wake_snapshots=None, raw_moment=None, liveness_by_agent=None):
         """Build cards while the roster lock holds the same membership and owners."""
         if not agents:
             return []
@@ -6865,10 +7805,12 @@ class Service:
         allowances = {owner: self._owner_grantable_projects(owner, principal, visible_projects=visible)
                       for owner in {a['owner'] for a in agents}}
         return [self.agent_view(agent, principal, moment=moment, credential_ids=credential_ids[agent['id']],
-                                owner_grantable_projects=allowances[agent['owner']])
+                                owner_grantable_projects=allowances[agent['owner']],
+                                wake_snapshots=wake_snapshots, raw_moment=raw_moment,
+                                liveness=liveness_by_agent.get(agent['id']) if liveness_by_agent else None)
                 for agent in agents]
 
-    def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None, grouped=None):
+    def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None, grouped=None, wake_snapshots=None):
         """Select a bounded page and return its credential IDs and worker namespace index.
 
         ``grouped`` (kittrial-5bb.592 r7): a dict the caller keeps across two calls for one request. The first call
@@ -6877,6 +7819,7 @@ class Service:
         one scan (PM condition f, .596's pin)."""
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now()
             self._refresh_authority(principal, moment=moment)
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
@@ -6885,11 +7828,18 @@ class Service:
                 credential_ids = dict(grouped['credential_ids'])
                 missing = [a for a in agents if a['id'] not in credential_ids]
                 if missing:
+                    issue_seq = getattr(self, '_credential_issue_seq', 0)
                     credential_ids.update(self._roster_credential_ids(missing))
+                    if getattr(self, '_credential_issue_seq', 0) != issue_seq:
+                        credential_ids.update(self._roster_credential_ids(missing))
             else:
                 # The one full scan also builds the worker namespace index (main, release 1203g).
                 worker_ids = {}
+                issue_seq = getattr(self, '_credential_issue_seq', 0)
                 credential_ids = self._roster_credential_ids(agents, worker_ids=worker_ids)
+                if getattr(self, '_credential_issue_seq', 0) != issue_seq:
+                    worker_ids = {}
+                    credential_ids = self._roster_credential_ids(agents, worker_ids=worker_ids)
                 if self._page_worker_credential_ids is None:
                     self._page_worker_credential_ids = worker_ids
                 elif agents:
@@ -6899,31 +7849,127 @@ class Service:
             if grouped is not None:
                 grouped['credential_ids'] = credential_ids
                 grouped['revision'] = self.store.revision
+            liveness_by_agent = {}
             if unconfirmed:
-                agents = [a for a in agents if self.agent_scopes(
-                    a, moment=moment, credentials=self._roster_credentials(a, credential_ids[a['id']]))[1] != 'set']
+                filtered = []
+                for a in agents:
+                    liv = None
+                    if 'scopes' not in a:
+                        liv = self._agent_credential_liveness(
+                            a, moment, raw_now, rows=self._roster_credentials(a, credential_ids[a['id']]))
+                        liveness_by_agent[a['id']] = liv
+                    with self._liveness_scope(a['id'], moment, liv):
+                        if self.agent_scopes(a, moment=moment)[1] != 'set':
+                            filtered.append(a)
+                agents = filtered
             agents.sort(key=lambda a: a['id'])
             page = agents[offset:offset + limit]
-            items = self._roster_views(page, principal, credential_ids, moment)
+            items = self._roster_views(page, principal, credential_ids, moment,
+                                       wake_snapshots=wake_snapshots, raw_moment=raw_now,
+                                       liveness_by_agent=liveness_by_agent)
             page_ids = {agent['id']: credential_ids[agent['id']] for agent in page}
             return items, len(agents), multiple_owners, page_ids, self._page_worker_credential_ids
 
-    def get_agent(self, principal, agent_id, moment=None):
+    def get_agent(self, principal, agent_id, moment=None, *, wake_snapshots=None):
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now()
             self._refresh_authority(principal, moment=moment)
             agent = self._agent_owned(principal, agent_id)
-            return self.agent_view(agent, principal, moment=moment)
+            return self.agent_view(agent, principal, moment=moment, wake_snapshots=wake_snapshots, raw_moment=raw_now)
 
     def agent_for_credential(self, principal, moment=None):
         """The agent behind an agent credential, for ``GET /v1/agents/me``."""
-        if principal is None or principal.via != 'credential' or not principal.agent_id:
-            raise forbidden('An agent credential is required')
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
-            self._refresh_authority(principal, moment=moment)
-            agent = self._agent(principal.agent_id)
-            return self.agent_view(agent, principal, moment=moment)
+            raw_now = self._raw_now()
+            return self.agent_view(
+                self._credential_agent(principal, moment=moment),
+                principal, moment=moment, raw_moment=raw_now)
+
+    def _credential_agent(self, principal, moment=None):
+        """The shared live validator; caller holds the authority lock."""
+        if principal is None or principal.via != 'credential' or not principal.agent_id:
+            raise forbidden('An agent credential is required')
+        self._refresh_authority(principal, moment=moment)
+        return self._agent(principal.agent_id)
+
+    def agent_wait_authority(self, principal):
+        """Read the small wait identity and scope from one live authority view.
+
+        kittrial-5bb.207 addendum 2 (section 1, P0/P1): the pass's expiry moment is read BEFORE ``store.lock`` (a SQLite
+        commit when the clock moved, never under the lock), and serves the entry check. Inside the one lock hold there
+        are reads only. The decisions and the exit still CALL _expiry_now, as the ordinary predicates do (addendum
+        f82490bb); with the pass clock open they reuse that reading."""
+        moment = self._expiry_now()
+        with self.store.lock:
+            return self._wait_scope_locked(principal, moment)
+
+    def _wait_scope_locked(self, principal, moment, *, fixed=False):
+        """The wait identity and scope; ``store.lock`` held. ``fixed`` (the activity fold's re-derivation of a binding)
+        decides every step at ``moment`` and so reads no clock at all."""
+        agent = self._credential_agent(principal, moment=moment)
+        identity = {'id': agent['id'], 'actor': self.agent_actor(agent),
+                    'projects': list(agent.get('projects') or []),
+                    'role': agent.get('role')}
+        projects = []
+        notes = []
+        for project in sorted(set(identity['projects'])):
+            rights = []
+            record = (self.state.get('projects') or {}).get(project)
+            if isinstance(record, dict) and record.get('archived'):
+                # kittrial-5bb.207 (the PM's ruling): an ARCHIVED project contributes no wait authority, fail closed.
+                projects.append((project, ()))
+                continue
+            for capability in (CAP_READ, CAP_COORDINATE):
+                try:
+                    _project, role = self._decide_authority_locked(principal, project, capability,
+                                                                   moment=moment if fixed else None)
+                except HttpError as error:
+                    if error.status not in (403, 404):
+                        raise
+                else:
+                    rights.append((capability, role))
+            projects.append((project, tuple(rights)))
+            # kittrial-5bb.207 (v5 MUST-2): note eligibility, as note_projects decides it: the coordinate capability AND
+            # the account's OWN owner or coordinator role (a superuser who is only a viewer coordinates nothing here).
+            role = ((self.state.get('memberships') or {}).get(project) or {}).get(principal.user_id)
+            if any(capability == CAP_COORDINATE for capability, _role in rights) and role in ('owner', 'coordinator'):
+                notes.append(project)
+        # Time can advance while deciding rights even though authority writes
+        # cannot interleave. Refuse if the credential expired during this phase.
+        self._refresh_authority(principal, moment=moment if fixed else None)
+        scope = (identity['id'], identity['actor'], tuple(projects),
+                 tuple(principal.scopes), principal.credential_project, tuple(notes[:NOTE_PROJECTS_MAX]))
+        return identity, scope
+
+    @staticmethod
+    def wait_binding(scope, form):
+        """What a wait reply of ``form`` is bound to (addendum 2 v5/v6): the identity, the projects THAT form used (a
+        worker the readable ones, its empty reads included; a coordinator the coordinable ones), the credential's
+        scopes and project, and the note set N. Two replies of different forms keep separate candidates."""
+        capability = CAP_COORDINATE if form == 'coordinator' else CAP_READ
+        used = tuple(project for project, rights in scope[2]
+                     if any(held == capability for held, _role in rights))
+        if form == 'worker':
+            # r2 (R6/F1): a worker reply's plan-answer rows depend on the pass's coordinate set too.
+            coordinable = tuple(project for project, rights in scope[2]
+                                if any(held == CAP_COORDINATE for held, _role in rights))
+            return (form, scope[0], scope[1], used, coordinable, scope[3], scope[4], scope[5])
+        return (form, scope[0], scope[1], used, scope[3], scope[4], scope[5])
+
+    def _wait_binding_holds(self, entry, moment):
+        """Whether an accepted wait observation's binding still holds now (addendum 2 v3 section 3, MUST-2): True, False
+        (the authority changed: the entry is obsolete), or None (a transient refusal, such as a busy store: kept).
+        Caller holds store.lock; reads no clock."""
+        stamp = entry.stamp
+        principal = Principal(stamp.user_id, '', False, 'credential', '', credential_id=stamp.key,
+                              agent_id=stamp.agent_id)
+        try:
+            scope = self._wait_scope_locked(principal, moment, fixed=True)[1]
+            return self.wait_binding(scope, entry.binding[0]) == entry.binding
+        except HttpError as error:
+            return False if error.status in (401, 403, 404) else None
 
     def update_agent(self, principal, agent_id, payload, request_id=None):
         if principal is None or principal.via == 'credential':
@@ -6945,8 +7991,8 @@ class Service:
                 new_name = self._agent_name(payload.get('name'))
                 self._check_agent_file_name(agent['owner'], new_name, exclude_id=agent['id'])
                 changes['name'] = new_name
-            for field, limit in (('tool', AGENT_TOOL_MAX), ('machine', AGENT_MACHINE_MAX),
-                                 ('notes', AGENT_NOTES_MAX)):
+            for field, limit in (('tool', AGENT_TOOL_MAX), ('model', AGENT_MODEL_MAX),
+                                 ('machine', AGENT_MACHINE_MAX), ('notes', AGENT_NOTES_MAX)):
                 if field in payload:
                     changes[field] = self._agent_text(payload.get(field), field, limit)
             if 'working_directory' in payload:
@@ -6978,7 +8024,13 @@ class Service:
                 unsaved_before = self.store.unsaved_since
                 agent_before = copy.deepcopy(agent)
                 audit_start = len(self.state['audit'])
+                model_change = changes.pop('model', None) if 'model' in changes else None
+                has_model_change = 'model' in payload
                 agent.update(changes)
+                if has_model_change:
+                    self._apply_agent_model(agent, model_change, now_iso(self._now()), tool=agent.get('tool'))
+                elif 'tool' in changes and agent.get('model') is not None:
+                    self._apply_agent_model(agent, agent.get('model'), now_iso(self._now()), tool=agent.get('tool'))
                 self._audit_project_grants(principal, agent, added, request_id)
                 if 'role' in payload:
                     clean_role = validate_agent_role(payload.get('role'))
@@ -6992,7 +8044,11 @@ class Service:
                 self._end_coordinator_grants(agent, left, principal, request_id,
                                              'the agent\'s projects were changed (PATCH /v1/agents)')
                 if changes.get('enabled') is False:
+                    if agent_before.get('enabled') is not False or not agent.get('disabled_at'):
+                        agent['disabled_at'] = now_iso(self._now())
                     self._revoke_agent_credentials(agent)
+                elif enabling:
+                    agent.pop('disabled_at', None)
                 if not (added or enabling or raising):
                     self._save_narrowing()
                     return self.agent_view(agent, principal)
@@ -7005,6 +8061,10 @@ class Service:
                             agent['enabled'] = agent_before['enabled']
                         else:
                             agent.pop('enabled', None)
+                        if 'disabled_at' in agent_before:
+                            agent['disabled_at'] = agent_before['disabled_at']
+                        else:
+                            agent.pop('disabled_at', None)
                     if raising:
                         if 'claim_limit' in agent_before:
                             agent['claim_limit'] = agent_before['claim_limit']
@@ -7057,6 +8117,7 @@ class Service:
         has_limit = 'claim_limit' in payload
         has_dir = 'working_directory' in payload
         has_role = 'role' in payload
+        has_model = 'model' in payload
         new_dir = None
         if has_dir:
             new_dir = self._agent_working_directory(payload.get('working_directory'),
@@ -7064,6 +8125,9 @@ class Service:
         new_role = None
         if has_role:
             new_role = validate_agent_role(payload.get('role'))
+        new_model = None
+        if has_model:
+            new_model = self._agent_text(payload.get('model'), 'model', AGENT_MODEL_MAX)
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent(principal.agent_id)
@@ -7090,6 +8154,7 @@ class Service:
                                      'raise_by': claim_limit.RAISE_BY})
             old_dir = agent.get('working_directory')
             old_role = agent.get('role')
+            old_model = agent.get('model')
             if has_limit:
                 agent['claim_limit'] = wanted
             if has_dir:
@@ -7099,11 +8164,17 @@ class Service:
                     agent.pop('role', None)
                 else:
                     agent['role'] = new_role
+            if has_model:
+                self._apply_agent_model(agent, new_model, now_iso(self._now()), tool=agent.get('tool'))
             self.store.save()
-            operation = ('agents.claim_limit.lower' if has_limit and not has_dir and not has_role
-                         else 'agents.working_directory.set' if has_dir and not has_limit and not has_role
-                         else 'agents.role.set' if has_role and not has_limit and not has_dir
-                         else 'agents.me.update')
+            changed_count = sum(1 for flag in (has_limit, has_dir, has_role, has_model) if flag)
+            if changed_count == 1:
+                operation = ('agents.claim_limit.lower' if has_limit
+                             else 'agents.working_directory.set' if has_dir
+                             else 'agents.role.set' if has_role
+                             else 'agents.model.set')
+            else:
+                operation = 'agents.me.update'
             result = {'operation': operation,
                       'agent': self.agent_view(agent, principal)}
             if has_limit:
@@ -7114,6 +8185,8 @@ class Service:
                                'new_working_directory': new_dir})
             if has_role:
                 result.update({'old_role': old_role, 'new_role': new_role})
+            if has_model:
+                result.update({'old_model': old_model, 'new_model': agent.get('model')})
             return result
 
     def disable_agent(self, principal, agent_id):
@@ -7123,6 +8196,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent_owned(principal, agent_id)
+            if agent.get('enabled') is not False or not agent.get('disabled_at'):
+                agent['disabled_at'] = now_iso(self._now())
             agent['enabled'] = False
             self._revoke_agent_credentials(agent)
             self._save_narrowing()
@@ -7137,7 +8212,9 @@ class Service:
             agent = self._agent_owned(principal, agent_id)
             with self._widening() as change:
                 change.remember(agent, 'enabled')
+                change.remember(agent, 'disabled_at')
                 agent['enabled'] = True
+                agent.pop('disabled_at', None)
                 change.save()
             return self.agent_view(agent, principal)
 
@@ -7192,6 +8269,8 @@ class Service:
             if not isinstance(credential, dict) or credential.get('agent_id') != agent['id'] or \
                     credential.get('user_id') != agent['owner'] or credential.get('project_id') is not None:
                 raise not_found('Credential not found')
+            if credential.get('suspended') and not credential.get('revoked'):
+                raise conflict(CREDENTIAL_SUSPENDED_MESSAGE)
             if not self._credential_live(credential):
                 raise conflict('An expired or revoked credential cannot be extended; issue a new secret')
             return agent, credential
@@ -7245,16 +8324,26 @@ class Service:
         return updated
 
     def revoke_agent_credential(self, principal, agent_id, credential_id,
-                                request_id=None, keep=None):
+                                request_id=None, keep=None, compromised_at=None):
         """Revoke in memory; the HTTP boundary saves without resurrecting access.
 
         ``keep`` (kittrial-5bb.630 r2, codexrev M4): a superseded-key revoke names the newer key it keeps, and it is
         verified here, under the store lock, before anything changes: this agent's, not this key, not revoked, working
         now, of the same scope set, and newer. Otherwise 409 and nothing is revoked or audited. Without ``keep`` the
         revoke is unchanged.
+
+        ``compromised_at`` (kittrial-5bb.669): the revoke states that the key was COMPROMISED, and when. It must
+        read as an ISO-8601 moment that is not in the future, else 400 and nothing changes. The time is kept on the
+        credential record (``compromised_at``, shown by :meth:`credential_view`, named on the revocation's audit
+        event) and is what the scores fold lists voids by: the voids made with the key strictly after it are listed for
+        review, and no score moves. It is stated ONCE: the same moment again is the retry of a revoke (nothing is
+        audited twice), another moment is a conflict (409), and a key already revoked plain takes the statement on
+        its record without a second revocation. The record of a compromised credential is never pruned
+        (:meth:`_prune_agent_credentials`): the listing reads it.
         """
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to revoke an agent credential')
+        stated = self._compromise_time(compromised_at)
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent_owned(principal, agent_id)
@@ -7268,14 +8357,63 @@ class Service:
                 self._require_kept_credential(agent, credential, keep)
             if credential.get('revoked'):
                 # A retry after a failed save can persist the pending revocation,
-                # without claiming another revocation or appending a second event.
+                # without claiming another revocation or appending a second event. A compromise
+                # stated on a key already revoked is kept on its record the same way, and is
+                # audited once on its own: the statement is a fact the scores listing reads, so
+                # who stated it and when is kept (the retry of a statement writes nothing).
+                if self._state_compromise(credential, compromised_at, stated):
+                    self._audit_compromise(request_id, principal, agent, credential)
                 return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
             before = self.agent_scopes(agent)
             credential['revoked'] = True
+            credential['revoked_at'] = now_iso(self._now())
+            self._record_agent_credential_end(agent, credential)
+            self._state_compromise(credential, compromised_at, stated)
             self._prune_agent_credentials(agent)
-            self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
-                                         before, request_id)
+            event = self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
+                                                 before, request_id)
+            if stated is not None:
+                event['compromised_at'] = credential['compromised_at']
         return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
+
+    def _compromise_time(self, value):
+        """The moment a revoke states a key was compromised at: ``None`` when it states none, an aware UTC
+        ``datetime`` that is not in the future, else 400 (kittrial-5bb.669)."""
+        if value is None:
+            return None
+        parsed = lanes.moment(value.strip()) if isinstance(value, str) else None
+        if parsed is None:
+            raise invalid('compromised_at must be an ISO-8601 moment')
+        if parsed.timestamp() > self._expiry_now():
+            raise invalid('compromised_at must not be in the future')
+        return parsed
+
+    def _state_compromise(self, credential, value, stated):
+        """Keep the stated compromise time on the credential record, once (kittrial-5bb.669).
+
+        The same moment again is a retry; another moment is a conflict and the first one stands.
+        The text is kept as it was stated, so the record quotes the statement. Answered: whether
+        the statement was written now (a retry and no statement answer ``False``).
+        """
+        if stated is None:
+            return False
+        held = lanes.moment(credential.get('compromised_at'))
+        if held is not None:
+            if held == stated:
+                return False
+            raise conflict('The credential already states a compromise time; another time is a conflict',
+                           {'compromised_at': credential['compromised_at']})
+        credential['compromised_at'] = value.strip()
+        return True
+
+    def _audit_compromise(self, request_id, principal, agent, credential):
+        """One ``agents.credentials.compromised`` event: a key already revoked is stated compromised
+        (kittrial-5bb.669). A revoke that states it carries the time on its own event instead."""
+        event = self.audit(request_id, principal, 'agents.credentials.compromised', 'committed',
+                           actor=self.agent_actor(agent))
+        event.update(agent_id=agent['id'], target_credential_id=credential['id'],
+                     compromised_at=credential['compromised_at'])
+        return event
 
     def _require_kept_credential(self, agent, credential, keep):
         """Refuse (409) unless ``keep`` names a newer working key of the same scopes on the same agent."""
@@ -7430,17 +8568,31 @@ class Service:
         """Whether the record store holds a result for ``key`` (a stored ``None`` counts)."""
         return self.store.records.get('result', key) is not None
 
-    def result_put(self, key, value, written_at=None):
+    def result_put(self, key, value, written_at=None, binding=None):
         """Record one committed canonical result with time-only retention.
 
         ``written_at`` is the server's time of the write, kept with the result: a retry
         that is answered from this row (its idempotency row gone, or never committed) must
         carry the time of the write and not the time of the retry (kittrial-5bb.97).
+        ``binding`` (kittrial-5bb.750) is the request a merge-slot acquire result answers,
+        kept in the same row; the other routes pass none and their rows are unchanged.
         """
         record = {'result': value}
         if isinstance(written_at, str):
             record['written_at'] = written_at
+        if binding is not None:
+            record['binding'] = binding
         self.store.records.put('result', key, record, ttl=self.result_retention)
+
+    def result_record(self, key):
+        """The whole stored result row for ``key``, read ONCE, or ``_RESULT_MISSING``.
+
+        kittrial-5bb.750 (r6 item 3): each accessor above does its own ``records.get``, and
+        each samples the clock, so a row present at one read can expire before the next. A
+        merge-slot acquire hit reads its result, time and binding from this one read.
+        """
+        record = self.store.records.get('result', key)
+        return _RESULT_MISSING if record is None else record
 
     def result_written_at(self, key):
         """The server's time kept with the result for ``key``; None when there is no row or it kept none."""
@@ -7450,5 +8602,9 @@ class Service:
 
     # -- HTTP-facing copies (never expose secrets) -----------------------------
     def export_state(self):
-        """A backup-safe snapshot with no plaintext secret is ever stored anyway."""
-        return json.loads(json.dumps(self.state))
+        """A backup-safe snapshot (no plaintext secret is ever stored anyway), in the document shape the Store
+        writes (kittrial-5bb.607 r2, item 4): fenced credentials under their own keys, so an older kit that
+        restores this export still cannot find them."""
+        with self.store.lock:
+            document, _fenced = split_fenced(self.state)
+            return json.loads(json.dumps(document))

@@ -496,6 +496,24 @@ line, "not visible to you", with no number; with a key bound to some projects, a
 `not-checked` and is not read at all. 50 areas a page (`--offset`, `--limit`); the coverage block says what was read.
 On the web it is the Program page, in the menu of a program project.
 
+**Two record conventions the program dashboard reads** (kittrial-5bb.650.5; the glance view, `view=glance`):
+
+- **A milestone** is an open epic whose description has one whole line `Target: YYYY-MM-DD`, for example
+  `Target: 2027-01-15`. The line may stand anywhere in the description, at most once; it is read as the
+  decision lines below are. A line that starts with `Target:` but does not read exactly (another date form, a
+  date that does not exist, a word after it, a second line) reads `unreadable`, with no date: a date
+  is never guessed from prose. An epic with no such line is not a milestone. The epic's children (rows whose
+  parent it is) are counted, open and in all, and a child epic may carry its own `Target:` line. The view shows
+  the epic's `updated_at` beside the date and does not say who wrote it: anyone who may edit the epic may edit
+  the line. Set or move it on the task page (the description is one of the fields the web's task change takes).
+- **The expected areas** are one reference entry of the program project, key `dashboard.expected-areas`, whose
+  statement is exactly one line: `Expected areas: im2, jjbp, conn` (project names, separated by a comma and a
+  space, at most 50, none twice). It is proposed and accepted as every reference entry is, and only its newest
+  accepted revision counts. The glance view puts its cards in that order and adds a line "Not linked:" naming each
+  listed area whose link does not read `linked`. A statement that does not read exactly gives no "Not linked:"
+  line and says the entry is unreadable; nothing is guessed. An area on another installation cannot be linked,
+  so leave it off the list.
+
 ### Decisions across levels and suggestions
 
 For program and area owners and coordinators (kittrial-5bb.454; docs/design/PROGRAM_DESIGN.md §6).
@@ -773,7 +791,7 @@ access to another area's private records or registers a running process.
 
 ## Approving as a coordinator agent: an older AGENT.md
 
-An agent that holds the coordinator grant reads the review of a delivery with the task brief (GET /v1/projects/PROJECT/tasks/TASK/brief). Its `approval_permission` says whether this caller may approve now (`may_approve`), which of six cases it is (`another-agent`, `worker-credential`, `own-work`, `own-person`, `own-worker-credential`, `independent`) and the project's agent-approval setting (`mode`, who set it, when). The queue and `GET /v1/agents/me/next` say the same for each delivery awaiting review. An agent set up before this release has an `.orchestra/AGENT.md` with no version line (the current text begins "AGENT.md version 4"), written once at set-up and never changed by the server. Its rule 9 says nothing about the setting, so such an agent can wait for somebody else on a sibling agent's delivery where the setting lets it approve. Trust the reads over the file: `approval_permission` decides, and `GET /v1/agents/me` answers `agent_md` (the version the server knows and a note). To refresh the file, ask your owner to re-run set-up from My agents.
+An agent that holds the coordinator grant reads the review of a delivery with the task brief (GET /v1/projects/PROJECT/tasks/TASK/brief). Its `approval_permission` says whether this caller may approve now (`may_approve`), which of six cases it is (`another-agent`, `worker-credential`, `own-work`, `own-person`, `own-worker-credential`, `independent`) and the project's agent-approval setting (`mode`, who set it, when). The queue and `GET /v1/agents/me/next` say the same for each delivery awaiting review. An agent set up before this release has an `.orchestra/AGENT.md` with no version line (the current text begins "AGENT.md version 6"), written once at set-up and never changed by the server. Its rule 9 says nothing about the setting, so such an agent can wait for somebody else on a sibling agent's delivery where the setting lets it approve. Trust the reads over the file: `approval_permission` decides, and `GET /v1/agents/me` answers `agent_md` (the version the server knows and a note). To refresh the file, ask your owner to re-run set-up from My agents.
 
 ## Review standards in worker and reviewer briefs
 

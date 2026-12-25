@@ -556,7 +556,110 @@ const homeUnreadableKeyNodes = byAttr(homeUnreadableNode, 'div', 'data-key-sourc
 const homeUnreadablePanelText = homeUnreadablePanel.length ? homeUnreadablePanel[0].textContent : '';
 myWorkOverride = null;
 
+// 10. kittrial-5bb.644 DOM checks: the stale group with its own pager (G3), the flagged-task advisory and
+//     the row chip + reason for a tolerant row (H2a), the 'no-wait' ids (G4), the age bound banner (G3).
+const flaggedItem = Object.assign({}, WAIT_ITEMS[0], {
+  warnings: ['waits-unreadable'],
+  waits_unreadable_reason: 'alpha-1 comment c-1: created_at is not ISO-8601',
+});
+const damagedItem = Object.assign({}, WAIT_ITEMS[1], {
+  warnings: ['review_history_damaged'],
+});
+const staleItem = Object.assign({}, WAIT_ITEMS[2], {
+  episode_id: 'ep-stale-9', task: 'alpha-9', title: 'Stale wait', started_at: '2026-11-08T00:00:00Z',
+  age_seconds: 15 * 86400, overdue: true, overdue_seconds: 13 * 86400, snoozed: false, snooze_count: 0, snooze: null,
+});
+waitingExtra = {
+  total: 2, overdue_count: 2, unreached_count: 1, project_visible_count: 1, snoozed_count: 0,
+  silent_count: 0, items: [flaggedItem, damagedItem], silent: [],
+  stale: [staleItem], stale_count: 2, stale_next_cursor: 'cur-stale-2',
+  unreadable_tasks: [{ task: 'alpha-1', lane: 'lane-a', actor: 'session-a', display_name: 'Lane A',
+    reason: 'alpha-1 comment c-1: created_at is not ISO-8601' }],
+  unreadable_tasks_count: 1,
+  no_wait_count: 2, no_wait_tasks: ['alpha-n1', 'alpha-n2'],
+  max_age_hours: 2400, aged_out_count: 3,
+};
+const flaggedPage = await waitingView.waitingPage(ctx, { pid: 'alpha' });
+await settle();
+const staleSections = byAttr(flaggedPage, 'div', 'data-section', 'stale-waits');
+const stalePagers = byAttr(flaggedPage, 'div', 'data-pager', 'stale-waits');
+const staleChips = byAttr(flaggedPage, 'span', 'data-stale-count');
+const staleRows = staleSections.length ? byAttr(staleSections[0], 'article', 'data-wait-row') : [];
+const unreadableHistoryBanners = byAttr(flaggedPage, 'div', 'data-banner', 'unreadable-history');
+const unreadableHistorySections = byAttr(flaggedPage, 'div', 'data-section', 'unreadable-history');
+const unreadableHistoryTasks = byAttr(flaggedPage, 'div', 'data-unreadable-history-task');
+const unreadableHistoryLinks = unreadableHistorySections.length
+  ? Array.from(unreadableHistorySections[0].querySelectorAll('a')).map((a) => a.getAttribute('href')) : [];
+const flaggedChips = byAttr(flaggedPage, 'span', 'data-flag', 'waits-unreadable');
+const damagedChips = byAttr(flaggedPage, 'span', 'data-flag', 'review-history-damaged');
+const reasonNodes = byAttr(flaggedPage, 'div', 'data-wait-unreadable-reason', 'true');
+const unreadableTasksChips = byAttr(flaggedPage, 'span', 'data-unreadable-tasks-count');
+const noWaitSections = byAttr(flaggedPage, 'details', 'data-section', 'no-wait-tasks');
+const noWaitChips = byAttr(flaggedPage, 'span', 'data-no-wait-count');
+const noWaitLinks = noWaitSections.length ? Array.from(noWaitSections[0].querySelectorAll('a')).map((a) => a.textContent) : [];
+const maxAgeBanners = byAttr(flaggedPage, 'div', 'data-banner', 'max-age');
+const flaggedPageOpenRows = byAttr(flaggedPage, 'article', 'data-wait-row').filter((el) =>
+  el.getAttribute('data-task') !== 'alpha-9');
+const staleNext = stalePagers.length
+  ? Array.from(stalePagers[0].querySelectorAll('button')).find((b) => b.textContent === 'Next') : null;
+if (staleNext) {
+  await staleNext.dispatch('click');
+  await settle();
+}
+const staleCursorCalls = calls.filter((c) => c.includes('stale_cursor=cur-stale-2'));
+waitingExtra = null;
+
+// My work: a stale wait on the user is listed, with the stale and flagged counts as chips and a notice.
+myWorkOverride = {
+  assigned: [],
+  to_review: [],
+  waiting_on_you: {
+    total: 0, overdue_count: 0, unreached_count: 0, snoozed_count: 0, silent_lanes_count: 0, unreadable_count: 0,
+    stale_waits_count: 1, unreadable_tasks_count: 1,
+    items: [], silent: [],
+    stale: [Object.assign({ project: 'alpha', project_name: 'Alpha' }, staleItem)],
+    unavailable: [], partial: true, truncated: false,
+  },
+  agents: [],
+  agent_prompts: [],
+  truncated: false,
+  unavailable: [],
+  generated_at: '2026-11-24T16:00:00Z',
+};
+const homeStaleNode = await workView.home(ctx);
+await settle();
+const homeStalePanel = byAttr(homeStaleNode, 'section', 'data-panel', 'waiting-on-you');
+const homeStaleChips = byAttr(homeStaleNode, 'span', 'data-stale-count');
+const homeFlaggedChips = byAttr(homeStaleNode, 'span', 'data-unreadable-tasks-count');
+const homeStaleRows = homeStalePanel.length ? byAttr(homeStalePanel[0], 'article', 'data-wait-row') : [];
+const homeStaleText = homeStalePanel.length ? homeStalePanel[0].textContent : '';
+myWorkOverride = null;
+
 console.log(JSON.stringify({
+  staleSectionCount: staleSections.length,
+  staleChipText: staleChips.length ? staleChips[0].textContent : '',
+  staleRowTasks: staleRows.map((r) => r.getAttribute('data-task')),
+  stalePagerText: stalePagers.length ? stalePagers[0].textContent : '',
+  staleCursorSent: staleCursorCalls.length,
+  unreadableHistoryBannerText: unreadableHistoryBanners.length ? unreadableHistoryBanners[0].textContent : '',
+  unreadableHistorySectionCount: unreadableHistorySections.length,
+  unreadableHistoryTaskIds: unreadableHistoryTasks.map((el) => el.getAttribute('data-unreadable-history-task')),
+  unreadableHistoryLinks,
+  unreadableHistoryText: unreadableHistorySections.length ? unreadableHistorySections[0].textContent : '',
+  flaggedChipCount: flaggedChips.length,
+  damagedChipCount: damagedChips.length,
+  reasonNodeText: reasonNodes.length ? reasonNodes[0].textContent : '',
+  unreadableTasksChipText: unreadableTasksChips.length ? unreadableTasksChips[0].textContent : '',
+  noWaitSectionCount: noWaitSections.length,
+  noWaitChipCount: noWaitChips.length,
+  noWaitLinks,
+  maxAgeBannerText: maxAgeBanners.length ? maxAgeBanners[0].textContent : '',
+  flaggedPageOpenRowTasks: flaggedPageOpenRows.map((r) => r.getAttribute('data-task')),
+  homeStaleHasPanel: homeStalePanel.length === 1,
+  homeStaleChipText: homeStaleChips.length ? homeStaleChips[0].textContent : '',
+  homeFlaggedChipText: homeFlaggedChips.length ? homeFlaggedChips[0].textContent : '',
+  homeStaleRowTasks: homeStaleRows.map((r) => r.getAttribute('data-task')),
+  homeStaleText,
   matched,
   sectionLabel: routes.SECTION_LABELS.waiting,
   switched,

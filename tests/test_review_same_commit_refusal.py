@@ -75,7 +75,8 @@ class CanonicalSameCommitRefusalTests(unittest.TestCase):
     def send(self, payload, actor='worker', review_writes=True, operators=None):
         return w.execute(
             self.rows, payload['task'], actor, payload,
-            self.run_native(actor), operators=operators, review_writes=review_writes
+            self.run_native(actor), operators=operators, review_writes=review_writes,
+            ci_gate={'mode': 'off'}
         )
 
     def payload(self, op, task='task-1', operators=None, **extra):

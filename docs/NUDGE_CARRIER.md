@@ -62,6 +62,9 @@ redirect points, checks the pane and types in ONE tmux command (`if-shell -F` on
 that turned blocked in between is `failed not-at-prompt`, nothing typed), and refuses to start when its config (which holds the token) is a symlink or readable by
 group or others.
 
+Its sibling `tools/donewatch/` (kittrial-5bb.754, README beside it) is the reference DONE watch a PM runs: one
+`sudo -n -u USER -- stat` per lane user per pass for any number of DONE and BLOCKED markers, with caps that refuse.
+
 ## The VS Code Bridge (a contract, not code)
 
 A Bridge is a carrier of kind `bridge`. It must: hold a `nudges` credential of the account that runs the

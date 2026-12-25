@@ -24,12 +24,18 @@ class SlotError(ValueError):
 
 
 FIELDS = {'check': set(), 'acquire': {'task', 'target'}, 'release': set(),
-          'force-release': {'expected_holder', 'reason'}, 'create': set()}
+          'force-release': {'expected_holder', 'reason'}, 'create': set(),
+          # kittrial-5bb.750: the merge gate's read-only replay check, and the project
+          # setting's web setter (a session project.admin only).
+          'gate-check': {'task'}, 'gate-set': {'premerge_requires_head'}}
 #: Fields an operation may carry beyond FIELDS. A force-release names the task the page saw
 #: held (kittrial-5bb.268 item 4): a holder who released and took the slot again for another
 #: task is a different acquisition, and a stale page must not release it. Optional so an
 #: older named client (holder only) keeps working with the holder-only comparison.
-OPTIONAL = {'force-release': {'expected_task'}}
+#: An acquire may name the head being merged (kittrial-5bb.750), and so may its gate-check.
+OPTIONAL = {'force-release': {'expected_task'}, 'acquire': {'head'}, 'gate-check': {'head'}}
+#: The context keys: the legacy shape, and the extended shape with an optional head.
+CONTEXT_KEYS = {'holder', 'task', 'target'}
 
 
 def validate(payload):
@@ -39,15 +45,24 @@ def validate(payload):
     extra = set(payload) - FIELDS[operation] - {'operation'}
     if not FIELDS[operation] | {'operation'} <= set(payload) or not extra <= OPTIONAL.get(operation, set()):
         raise SlotError(422, 'Invalid fields for merge-slot ' + operation)
-    if operation == 'acquire':
+    if operation in ('acquire', 'gate-check'):
         if not isinstance(payload['task'], str) or len(payload['task']) > 96:
             raise SlotError(422, 'Supply a short native task id')
         try:
             coordination.identifier(payload['task'])
         except ValueError:
             raise SlotError(422, 'Supply a short native task id') from None
+        if 'head' in payload:
+            import merge_gate
+            try:
+                merge_gate.check_head(payload['head'])
+            except ValueError as error:
+                raise SlotError(422, str(error)) from None
+    if operation == 'acquire':
         text(payload['target'], 'target', 160)
         plain(payload['target'], 'target')
+    if operation == 'gate-set' and type(payload['premerge_requires_head']) is not bool:
+        raise SlotError(422, 'premerge_requires_head must be true or false')
     if operation == 'force-release':
         text(payload['expected_holder'], 'expected_holder', 96)
         text(payload['reason'], 'reason', 1000)
@@ -147,8 +162,7 @@ def snapshot(run, project, *, repair=False):
         context = _read_context(path) if path.exists() else None
     except (ValueError, OSError):
         raise SlotError(503, 'Merge-slot context cannot be read; an installation operator must inspect it before retrying.') from None
-    if context is not None and (not isinstance(context, dict) or set(context) != {'holder', 'task', 'target'}
-                                or any(not isinstance(context[k], str) for k in context)):
+    if context is not None and not valid_context(context):
         raise SlotError(503, 'Merge-slot context has an invalid shape; an installation operator must inspect it before retrying.')
     if context and context['holder'] == result['holder']:
         # An older host accepts an unbounded target. Show it with explicit omission,
@@ -156,14 +170,64 @@ def snapshot(run, project, *, repair=False):
         result['context'] = dict(holder=context['holder'], task=context['task'], target=context['target'][:160])
         if len(context['target']) > 160:
             result['context']['target_omitted_chars'] = len(context['target']) - 160
+        if 'head' in context:
+            result['context']['head'] = context['head']
     return result
 
 
+def valid_context(context):
+    """The legacy ``{holder, task, target}`` context, or the extended one with a lowercase head.
+
+    kittrial-5bb.750: a head acquire writes ``head`` (lowercase, 40 or 64 hex digits).
+    Any other key, an ``override`` key included, or a bad type still answers 503.
+    """
+    if not isinstance(context, dict) or not CONTEXT_KEYS <= set(context) <= CONTEXT_KEYS | {'head'}:
+        return False
+    if any(not isinstance(context[k], str) for k in CONTEXT_KEYS):
+        return False
+    if 'head' in context:
+        import merge_gate
+        head = context['head']
+        if not isinstance(head, str) or head != head.lower() or merge_gate.HEAD_PATTERN.fullmatch(head) is None:
+            return False
+    return True
+
+
 def apply(payload, actor, run, project, operation_id, *, operators=None,
-          coordinator_writes=False, independent_approval=False, owners=None, review_writes=False):
+          coordinator_writes=False, independent_approval=False, owners=None, review_writes=False,
+          decision=None):
+    """One merge-slot operation; the caller holds the project and live-authority locks.
+
+    ``decision`` (kittrial-5bb.750) is the merge-gate decision the endpoint made for an
+    acquire under the same lock. With none, :func:`merge_gate.decide` runs here, before
+    the slot is read, judging this call's own arguments: a missing slot or a damaged
+    context can never mask the approval refusal. A ``CoordinatorRuleRefusal`` reaches the
+    caller as that class; a plain ``ValueError`` of the native call is ``SlotError(409)``.
+    """
     operation = validate(payload)
+    if operation == 'gate-check':
+        raise SlotError(422, 'gate-check is answered by the endpoint, never applied')
+    if operation == 'gate-set':
+        import merge_gate
+        result = merge_gate.write(project, payload['premerge_requires_head'], actor, 'web')
+        return {'operation': operation, 'operation_id': operation_id, 'actor': actor, 'setting': result,
+                'premerge_requires_head': result['premerge_requires_head'],
+                'old_value': result['old_value'], 'previous_trimmed': result['previous_trimmed'],
+                **({'warning': result['warning']} if result.get('warning') else {})}
+    if operation == 'acquire' and decision is None:
+        import merge_gate
+        decision = merge_gate.decide(dict(payload, operation='merge-acquire'), actor, run, project,
+                                     inputs=merge_gate.GateInputs(coordinator_writes, independent_approval,
+                                                                  operators, owners),
+                                     verified_web_authority=True)
     before = snapshot(run, project, repair=operation == 'create')
     if operation == 'check':
+        import merge_gate
+        setting = merge_gate.settings(project)
+        before = dict(before, premerge_requires_head=setting['premerge_requires_head'],
+                      premerge_requires_head_source=setting['source'])
+        if setting.get('warning'):
+            before['premerge_requires_head_warning'] = setting['warning']
         return before
     if operation == 'force-release':
         # The project lock remains held across the comparison and bd's own atomic
@@ -177,6 +241,8 @@ def apply(payload, actor, run, project, operation_id, *, operators=None,
         command = {'operation': 'merge-' + operation}
         if operation == 'acquire':
             command.update(task=payload['task'], target=payload['target'])
+            if 'head' in payload:
+                command['head'] = payload['head']
             rows = record_json.loads(run(['show', payload['task'], '--json']))
             row = rows[0] if isinstance(rows, list) and len(rows) == 1 else rows
             from reserved_comments import is_record_anchor
@@ -188,7 +254,8 @@ def apply(payload, actor, run, project, operation_id, *, operators=None,
                                                coordinator_writes=coordinator_writes,
                                                independent_approval=independent_approval,
                                                owners=owners, verified_web_authority=True,
-                                               review_writes=review_writes)
+                                               review_writes=review_writes,
+                                               **({'decision': decision} if operation == 'acquire' else {}))
         except CoordinatorRuleRefusal:
             # Keep the rule type for the endpoint marker and full HTTP sentence.
             raise
@@ -200,4 +267,6 @@ def apply(payload, actor, run, project, operation_id, *, operators=None,
     return {'slot': after, 'operation': operation, 'operation_id': operation_id, 'actor': actor,
             'task_id': payload.get('task') or (before['context'] or {}).get('task'),
             'holder_before': before['holder'], 'holder_after': after['holder'],
-            'reason': payload.get('reason'), 'result': native}
+            'reason': payload.get('reason'), 'result': native,
+            # kittrial-5bb.750: the head the acquire was judged on (lowercase), or null.
+            **({'head': decision.head} if operation == 'acquire' else {})}

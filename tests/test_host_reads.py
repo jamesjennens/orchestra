@@ -157,6 +157,21 @@ class CacheTests(unittest.TestCase):
         self.assertEqual({(action, actor, tuple(args), tuple(more)) for action, _, actor, args, more in sent},
                          {('host-coordination', 'http/read', (), ())})
 
+    def test_a_callers_deadline_is_sent_as_the_timeout_of_the_question(self):
+        # Slice 1 r3 review, item 2: the host's question is bounded by what is left of a caller's
+        # deadline, and only then is a timeout sent: a question without a deadline goes as before.
+        backend = http_service.EndpointBackend.__new__(http_service.EndpointBackend)
+        backend.actor_namespace = 'http'
+        sent = []
+
+        def run(action, project, actor, args, **more):
+            sent.append((action, tuple(sorted(more)), more.get('timeout')))
+            return {'schema_version': 1, 'operators': [], 'sessions': [], 'sessions_note': None, 'n': len(sent)}
+        backend._run = run
+        backend.host_coordination('alpha')
+        backend.host_coordination('alpha', fresh=True, timeout=7.5)
+        self.assertEqual([('host-coordination', (), None), ('host-coordination', ('timeout',), 7.5)], sent)
+
 
 class WebViewTests(test_coordinator_grant.Grants):
     """The web side, on the in-process backend with the host's two answers given."""

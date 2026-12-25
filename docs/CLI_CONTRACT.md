@@ -233,6 +233,39 @@ as JSON on stdout, exactly as the usage line and option list say. The `checkpoin
 usage line is `checkpoint TASK --file checkpoint.json [--json]`. Help is data, not a
 `SystemExit`, so it survives the endpoint envelope.
 
+### The `merge_gate` block and `premerge` (kittrial-5bb.750)
+
+The single-task reads carry the server's answer to "may this task's head be merged?":
+
+- the host `review TASK` read, always, with its refusal;
+- the canonical `brief`, copied into `brief_review`, and the HTTP brief, `GET /v1/projects/{project}/tasks/{task}/brief`, as `review.merge_gate`: these two carry it **only when it approves a head** (an explicit null `refusal` and an `approved_head`). The brief has a size bound, so a refusing block is left out of it (kittrial-5bb.750 r2). An absent block means "cannot approve"; read `review TASK` for the refusal.
+
+The `work` queue does not carry it. The block is:
+
+```json
+"merge_gate": {"approved_head": "<lowercase commit or null>",
+               "refusal": null,
+               "contribution": "<comment id or null>",
+               "premerge_requires_head": false}
+```
+
+`refusal`, when it is not null, is `{"code", "sentence"}`, and the code is one of `held`, `chain-unreadable`, `task-closed`, `not-approved`, or `not-independent` (with `independent_approval` on). The block is computed by the same function the `merge-acquire` gate calls, so the two agree. It leaves out the actor-dependent `coordinator_writes` rule, because a read has no acquiring actor; `merge-acquire` stays the authoritative gate.
+
+**Fail closed.** None of the following approves a merge:
+
+- a missing key (an older server);
+- `null` (the in-process backend, which has no merge slot);
+- a block that is not an object;
+- a block with no `refusal` member: an omitted refusal is not a clearance, only an explicit `null` is;
+- a `refusal` that is not null;
+- an `approved_head` that is not canonical, lower-case 40 or 64 hex digits, and exactly the head being merged lowercased (the head you give may be in any case; an upper- or mixed-case `approved_head` never approves, in `premerge` and in the server's own reader alike).
+
+Any HTTP consumer, such as a forge CI job, must apply the same rule.
+
+`client.py premerge TASK --head COMMIT [--json]` applies it. It reads `review TASK` and uses only this block. It exits 0 when the block approves exactly `COMMIT`. It exits 3, with no git run, on each case above, and also when the read fails or its answer has no `stdout`. A head that is not 40 or 64 hex characters is a usage error (exit 2), and nothing is read. With `--json`, the answer goes to stdout either way as `{"task", "head", "approved", "message"}`, plus `refusal` when the block carried a recognised one. That includes a failed read (a transport error, a malformed answer or a nonzero read status): `approved` is false and `message` is the fixed sentence, while stderr keeps the one-line diagnostic below. With `--out FILE`, the answer is written to FILE only when premerge exits 0; on exit 3 (a failed read or a refusal) FILE is neither created nor truncated, as for every `--out` command, and the `--json` answer goes to stdout.
+
+**What premerge prints (kittrial-5bb.750 r2).** Only documented fields, type-checked. A refusal's `code` is shown only when it is one of the codes above (or `task-row` and `head-required`, the acquire's codes); its `sentence` only for such a code, on one line, at most 600 characters, with terminal controls escaped. `--json`'s `refusal` is `{"code"}` or `{"code", "sentence"}`, nothing else. An unrecognised refusal prints a fixed sentence. `approved_head` is named only when it is 40 or 64 hex digits, otherwise as `none`. A failed read prints a fixed sentence and at most the first line of its error, cut to 200 characters and escaped. `premerge` is dispatched by the client itself; it is not a native command.
+
 ### `help`: the commands a contributor may run
 
 `client.py help` (and `client.py --help`) prints every command a contributor may run,
@@ -497,11 +530,26 @@ The web service's `GET /v1/projects/{id}/tasks/{task}/history` gives the same re
 - its `since_my_checkpoint=true` is this `--since-my-checkpoint` (the caller's own newest
   checkpoint as the baseline, under the same `CAP_READ` gate and cursor binding); and
 - `latest_checkpoint=true` answers the newest checkpoint's keys with no entries and takes
-  no other selector.
+  no other selector;
+- `order=oldest|newest` selects direction with `limit` (no `asc`/`desc` aliases; comments-only
+  newest-first reads use `/history?kind=comment&order=newest`);
+- `since=<ISO-8601 with offset>` filters inclusively before `total` and page selection;
+- `whole=true` delivers whole unfragmented entries capped at `MAX_ATTACHMENT_BYTES` (64 KiB UTF-8)
+  per entry and 1 MiB encoded JSON per page, with canonical `body`, `body_bytes`, `body_sha256`,
+  and a compatibility `text` alias removed no earlier than 0.2.0 (opt-in responses echo
+  `history_capabilities` so clients can detect older servers that ignore unknown query keys); and
+- `GET /v1/projects/{id}/tasks/{task}/history/entry?entry_id=ID` fetches one whole entry under
+  the same `CAP_READ`, record-anchor, and reserved-comment gate (pass an `entry_id` from `/history`;
+  `/wait` activity markers are not history entry IDs).
 
 The route assembles each page from canonical pages of at most 20, so its page size may be
 larger than the canonical `--recent` range. Its answer carries `order` and the checkpoint
 keys above; see docs/HTTP_DEPLOYMENT.md ("Reading a task's history, newest first").
+History cursors (`next_cursor`) are **opaque** tokens whose encoding may change between
+releases and that are invalidated by visibility rule-generation changes (an older cursor
+receives `History snapshot unavailable/expired; restart history without a cursor` / HTTP 409,
+and callers must restart without a cursor); default response items, totals, `activity_cursor`,
+and checkpoint fields remain unchanged.
 
 `brief` and each `work` item also carry three additive lifecycle delivery fields
 (kittrial-5bb.107 item 7, rev2 item 6.1). `deployed_delivery` is the delivery a passed
@@ -611,6 +659,22 @@ turn. Parked lanes and Desktop chats can opt into project
 the next delay in seconds. An empty, complete idle reply can be reused on an
 early retry with the same `since` cursor. Lease steps always read current work. See
 [the wake carrier runbook](../tools/wake/README.md).
+
+The overdue trigger uses an owed episode's start plus its per-project threshold
+(45 minutes by default). `crossed_at` is that computed instant; `observed_at`
+is when a complete snapshot first observed the crossing. A crossing is acted
+on at the next carrier pass or owed read; with neither running, nothing is
+delivered and nothing is marked until one runs. A complete attention read also
+reconciles the caller's owed set. `owed` can show `undelivered` as
+`no-live-carrier` or `enrollment-ended`, and `inactive` only for an inactive
+carrier receipt on that same task and recipient. These are recipient-scoped
+status, not proof that a process was started. The inbox transport is OFF by
+default and the runbook describes its explicit enrollment, limits and watcher.
+The configured inbox directory path must not pass through a symlinked ancestor;
+the writer checks the final directory component and its files without following symlinks.
+Host owed and attention reads show marks already reconciled by the HTTP service;
+they do not trigger reconciliation, so a project with no web service running
+reconciles nothing.
 
 Malformed/conflicting checkpoint history gives null counts. These fields do not
 set review state or lifecycle facts. See [BRIEFINGS.md](BRIEFINGS.md) for limits,
@@ -2740,8 +2804,13 @@ linked defining area. A program coordinator accepts through
 ordinary F3 acceptance fields and `Idempotency-Key`. An agent also needs the
 person owner's live `record-acceptance` delegation scoped to **interfaces**;
 reference/capability delegations do not grant it. Both authority checks run again
-at the endpoint under its canonical write guard. A self-declared host actor is
-not proof of coordinator standing: SSH interface writes are refused. A configured
+at the endpoint under its canonical write guard. The ordinary SSH endpoint
+refuses interface writes. The [JJBP staging exception](OPERATIONS.md#jjbp-staging-interface-drafts)
+is default-off and admits `interface propose --file FILE` and
+`interface revise --file FILE` for the configured actor's own jjbp drafts.
+`interface get` adds verified `proposal_origin` (route, principal, actor) when
+the exact draft carries the host-issued binding. The separate web acceptor must
+be independent. A configured
 host operator uses `admin.py interface-apply` instead: `operation: "draft"`
 writes a direct-accepted revision 1 with F3 evidence, `operation: "revise"`
 writes a draft revision `N+1` (`revision >= 2`, `expected_sha256` of the newest
@@ -2755,7 +2824,7 @@ draft proposers in the active unaccepted cycle against the current operator
 allowlist and defining-area authority, and requiring eligible non-HTTP host
 operator standing for any host-attributed draft). Only plain non-HTTP configured
 host operators run `admin.py interface-apply` (`usr_*`/`agent_*` actors are
-refused before dispatch). No new web, SSH, or cross-project grant is added;
+refused before dispatch). The host command does not change remote authority;
 duplicate JSON keys are refused before any write, exact retries with the same
 `operation_id`, actor, and bytes reconcile idempotently while fresh operation
 IDs for an already-written revision are refused with no new receipt — except
@@ -2831,10 +2900,14 @@ When a project has a standards register (`head.json` or `versions/` entry), `bri
 
 ## Waiting list and metrics (`waiting`)
 
-`waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--json]` returns a JSON object (`schema_version: 1`) containing `project`, `actor`, `scope`, `filter`, `computed_at`, `silent_hours`, `total`, `overdue_count`, `silent_count`, `unreadable_count`, `items`, `silent`, `unreadable`, and `next_offset`. `waiting --metrics [--days N] [--json]` returns `schema_version`, `scope`, `days`, `computed_at`, `by_target`, `by_actor`, `unreadable_count`, and `unreadable`.
+`waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--stale-offset N] [--max-age N] [--json]` returns a JSON object (`schema_version: 1`) containing `project`, `actor`, `scope`, `filter`, `computed_at`, `silent_hours`, `total`, `overdue_count`, `silent_count`, `unreadable_count`, `items`, `silent`, `unreadable`, and `next_offset`, and - additive since kittrial-5bb.644 - `stale`, `stale_count`, `stale_next_offset`, `unreadable_tasks`, `unreadable_tasks_count`, `no_wait_count`, `max_age_hours`, `aged_out_count`, and with `--json` `no_wait_tasks`. Every wait record in `items` or `stale` carries `warnings` (a list: `waits-unreadable`, `review_history_damaged`) and `named_reviewers`; only a record of a damaged task, flagged `waits-unreadable`, carries `waits_unreadable_reason`. `waiting --metrics [--days N] [--json]` returns `schema_version`, `scope`, `days`, `computed_at`, `by_target`, `by_actor`, `unreadable_count`, `unreadable`, `unreadable_tasks_count`, and `unreadable_tasks`.
 
-- **Unreadable tasks (`waits-unreadable`, kittrial-5bb.613):** If a single task has an unparseable comment timestamp or a comment without an `id`, `waiting` and `waiting --metrics` still answer for all healthy tasks instead of raising. The unreadable task is excluded from `items`, `total`, `silent`, `by_target`, and `by_actor`, and is reported in the additive top-level `unreadable` list (with `unreadable_count`; each entry carries `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`, matching the lanes board `work lanes` with `flags: ["waits-unreadable"]` and sanitized `waits_unreadable_reason` `<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never the raw value). `waiting` excludes closed tasks, whereas `waiting --metrics` includes closed tasks in `unreadable` because daily metrics cover closed-task episodes (`include_closed_episodes=True`).
-- **Scoping of `unreadable`:** `scope: "own"` includes only the caller's own tasks (the waited-on lane does not see a broken task held by another lane); `--on-me` shows unreadable tasks to coordinators, the lane's owner, and the task holder; `--all` and `--metrics` show all unreadable tasks in scope; `--role coordinator` shows them, while other `--role` filters return `[]`.
+- **Who `--on-me` lists (kittrial-5bb.644):** the exact addressee. A wait addressed to an actor reaches that actor; one addressed to `coordinator` reaches an SSH operator or an HTTP membership coordinator; one addressed to `reviewer` reaches a named pending reviewer, an HTTP project owner, or an enabled agent whose owner is a project owner (not an operator or a membership coordinator as such); one addressed to `user` reaches the waiting lane's owner (`lane_owners` in the escalation config, an HTTP project owner, or the owner of an owned agent) - on SSH, a lane with no `lane_owners` mapping has no `user` addressee (operators are not one). `--all` (every open wait), `--role ROLE`, `--metrics`, the snooze party and `scope: "own"` keep the broad authority reading (`reviewer` authority for operators and the coordinator membership).
+- **Question markers (kittrial-5bb.644, Source 4):** a holder comment whose first line is `Question|Questions|Q` + `for|to` + `[the] coordinator|reviewer|user|session-…` + `:` (case-insensitive), or the bare `Question:`, `Questions:` or `Q:` (addressed to `coordinator`), opens a `question-comment` wait with `origin_id` = the comment id; a re-ask before a verdict continues the episode, a qualifying verdict closes it and the next ask opens a new one; `question_marker_target` is the grammar.
+- **What ends or groups a wait (kittrial-5bb.644):** a task in a terminal status (`closed`, `done`, `deferred`, `cancelled`, `tombstone`; the escalation config's `terminal_statuses` replaces the list, `closed` always terminal) has no open wait and no silent lane; a passed integration ends a wait whose newest declaration is not newer than it (`closed_unanswered` at the integration time); the exact label `no-wait` opts the task out of open waits and the silent lane (`superseded` in the metrics; `no_wait_count`, `no_wait_tasks`); a wait older than 14 days (`STALE_DAYS`) or without a parseable start is served under `stale` (oldest first, an unparseable start first; `--stale-offset`, `stale_count`, `stale_next_offset`) and counted in neither `total` nor `overdue_count`; `--max-age N` (1..8760 hours, default the `waiting_max_age_hours` config value, else no bound) drops older waits from both groups and counts them in `aged_out_count`.
+- **Unreadable tasks (`waits-unreadable`, kittrial-5bb.613; reconciled in kittrial-5bb.644):** if a single task has an unparseable comment timestamp or a comment without an `id`, `waiting` and `waiting --metrics` still answer for all healthy tasks instead of raising. The task is recomputed tolerantly (no verdict is matched over the damaged history) and LISTED: its wait or silent-lane record carries `warnings: ["waits-unreadable"]` and the sanitized `waits_unreadable_reason` (`<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never the raw value - the same reason the lanes board `work lanes` shows with `flags: ["waits-unreadable"]`), and the read reports it in the additive top-level `unreadable_tasks` list (`unreadable_tasks_count`; each entry carries `task`, `lane`, `actor`, and `reason`). A wait whose start does not parse is served under `stale` with `started_at` null and `timestamp_unparseable` true. Only a task that cannot be read even tolerantly is excluded from `items`, `total`, `silent`, `by_target`, and `by_actor`, and then it is reported in the additive top-level `unreadable` list (each entry carries `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`). `waiting` excludes closed tasks, whereas `waiting --metrics` includes closed tasks in `unreadable_tasks` and `unreadable` because daily metrics cover closed-task episodes (`include_closed_episodes=True`).
+- **Scoping of `unreadable` and `unreadable_tasks`:** one rule for both: `scope: "own"` includes only the caller's own tasks (the waited-on lane does not see a broken task held by another lane); `--on-me` shows them to coordinators, the lane's owner, and the task holder; `--all` and `--metrics` show all in scope; `--role coordinator` shows them, while other `--role` filters return `[]`.
+- **Damaged review stamps (`review_history_damaged`, kittrial-5bb.644):** when a review record (`contribution-review-v1`) carries a blank native `created_at`, `review_workflow.records` still refuses that history, and `waits._review_stamp_damage` (the same stamp check over the non-voided records) recognises exactly that damage: a holder who delivered keeps a fail-visible `delivery-awaiting-review` wait flagged `review_history_damaged` (served under `stale`, its start unparseable), reported through the review read and never through the tolerant-walk flag. A history refused for any other reason (a duplicate operation id) gets no marker; operator reconciliation (`admin.py void-record`) is the remedy, and a voided damaged copy leaves no marker.
 
 
 ## Project topic search (`find`)

@@ -10,6 +10,7 @@ import { historyPanel } from '../agentHistory.js';
 import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection } from '../agentsBulk.js';
 
 export const ATTENTION = {
+  'not-awake': ['Not awake', 'crit'],
   feedback: ['Has feedback to act on', 'warn'],
   // kittrial-5bb.237 (G2): the server distinguishes a FAILED work read (`error`)
   // from an INCOMPLETE one (`unknown`); neither is idle, so an agent whose work
@@ -24,7 +25,7 @@ export const ATTENTION = {
 
 // The server reports attention as { state, summary, counts }; the prototype's mock
 // uses a flat word. One card shape serves both.
-const SERVER_ATTENTION = { 'changes-requested': 'feedback', error: 'error', unknown: 'unknown', 'not-computed': 'unknown', blocked: 'blocked', 'waiting-review': 'waiting', 'waiting-integration': 'waiting', working: 'working', idle: 'idle' };
+const SERVER_ATTENTION = { 'not-awake': 'not-awake', 'changes-requested': 'feedback', error: 'error', unknown: 'unknown', 'not-computed': 'unknown', blocked: 'blocked', 'waiting-review': 'waiting', 'waiting-integration': 'waiting', working: 'working', idle: 'idle' };
 export function attentionOf(agent) {
   if (typeof agent.attention === 'string') return agent.attention;
   return SERVER_ATTENTION[agent.attention && agent.attention.state] || 'idle';
@@ -243,8 +244,10 @@ export const SCOPES = [['read', 'Read (every agent can read)'], ['tasks', 'Claim
 const scopeNames = (scopes) => (Array.isArray(scopes) && scopes.length ? scopes.join(', ') : 'nothing beyond reading');
 const sameScopes = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((s) => b.includes(s));
 const credentialsOf = (raw) => (Array.isArray(raw.credentials) ? raw.credentials.filter((c) => c && typeof c === 'object') : []);
-// An older service sends no `working`: then a credential that is not revoked counts.
-const works = (c) => (c.working === undefined ? !c.revoked : Boolean(c.working));
+// An older service sends no `working`: then a credential that is not revoked counts. A suspended one
+// (kittrial-5bb.607 r2) never works until an operator confirms it.
+const works = (c) => (c.suspended ? false : c.working === undefined ? !c.revoked : Boolean(c.working));
+const suspendedHeld = (c) => Boolean(c.suspended) && !c.revoked;
 // The working credentials that allow something else than the agent's scopes. With scopes unknown: every
 // working credential when they do not all allow the same.
 export function otherCredentials(raw) {
@@ -355,6 +358,11 @@ export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
       h('div', null, h('h3', null, agent.display_name), h('div', { class: 'small muted' }, agent.tool || 'Agent', agent.last_seen_at ? [' · last active ', time(agent.last_seen_at)] : ' · not connected yet'),
         h('div', { class: 'small muted', 'data-agent-owner': ownerId(raw) || '', 'data-agent-id': raw.id || agent.id || '' }, ownerLine(raw))),
       attentionChip(agent.attention)),
+    raw && raw.wake && raw.wake.wake_state === 'not-awake'
+      ? h('div', { class: 'banner crit', role: 'status' },
+          'Not awake: ', raw.wake.wake_reason || 'unknown',
+          raw.wake.not_awake_since ? [' (since ', time(raw.wake.not_awake_since), ')'] : '')
+      : null,
     next,
     rest.length ? h('ul', { class: 'agent-items' }, rest.map((i) => h('li', null,
       h('a', { href: ctx.href(`/p/${i.project_id}/t/${i.task_id}`) }, i.title), h('span', { class: 'small muted' }, ' — ', i.text)))) :
@@ -401,6 +409,28 @@ export function duplicateWarning(dup) {
 const needsDetails = (raw) => credentialsOf(raw).filter(works).length > 1
   || credentialsOf(raw).some((c) => c.expires_soon && works(c)) || otherCredentials(raw).length > 0
   || raw.scopes === null || raw.scopes_source === 'inferred' || Boolean(raw.created_by && raw.created_by !== raw.owner);
+
+// The owner's score line (kittrial-5bb.650.4 Slice 2): one lane row of GET /v1/scores in a few words.
+// Only the server's numbers: rounds average, approvals, held claims out of assessed claims (or
+// `unassessed` when nothing was assessed, never a held claim by default) and the lane's own stalls.
+export function laneScoreWords(row, days = 30) {
+  if (!row || typeof row !== 'object') return null;
+  const rounds = row.rounds || {};
+  const honest = row.honest_totals || {};
+  const stalls = row.stalls || {};
+  const held = Number(honest.claims_held) || 0;
+  const missed = Number(honest.claims_did_not_match) || 0;
+  const claims = (held + missed) > 0 ? `${held}/${held + missed}` : 'unassessed';
+  const avg = rounds.mean_rounds;
+  return `Score (${days}d): rounds avg ${avg === null || avg === undefined ? '—' : avg} · ${Number(rounds.tasks_approved) || 0} approved · `
+    + `honest ${claims} · ${Number(stalls.own_move_stalls_total) || 0} own-move stalls`;
+}
+
+// One cross-project scores answer as a Map from a lane's actor to its row; anything else is an empty Map.
+export function scoreRows(report) {
+  if (!report || typeof report !== 'object' || !Array.isArray(report.by_lane)) return new Map();
+  return new Map(report.by_lane.filter((row) => row && typeof row.actor === 'string').map((row) => [row.actor, row]));
+}
 
 export async function list(ctx) {
   // The page's structure is there at once, in its final order; the agents and the accounts fill in
@@ -679,17 +709,21 @@ export async function list(ctx) {
       checked: selected.has(a.id) ? true : null, onchange: (event) => { if (event.target.checked) selected.add(a.id); else selected.delete(a.id); if (lastData) renderLoaded(lastData); } }) : null;
     const button = h('button', { type: 'button', class: 'link', 'aria-expanded': String(open), 'aria-controls': 'agent-panel', 'data-open-row': a.id,
       onclick: () => (panelId === a.id ? closePanel() : openPanel(a.id)) }, a.display_name || a.name);
+    // An agent's lane is named by its actor (the agent's id): no actor string, no place to fill.
+    const scorePlace = typeof a.actor === 'string' ? h('div', { class: 'small muted', 'data-agent-score': a.actor, hidden: true }) : null;
     const row = h('tr', { 'data-agent': a.id, class: rowClass(a), 'data-needs-attention': needsAttention(a) ? a.id : null },
       h('td', { class: 'col-select' }, tick),
       h('td', { class: 'col-name' }, button, needsAttention(a) ? h('span', { class: 'visually-hidden' }, ' (needs attention)') : null,
-        a.tool ? h('div', { class: 'small muted' }, a.tool) : null),
+        a.tool ? h('div', { class: 'small muted' }, a.tool) : null,
+        // kittrial-5bb.650.4 Slice 2: the score line's place, filled after the rows are drawn, never awaited before them.
+        scorePlace),
       h('td', { class: 'col-owner', 'data-label': 'Owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
       projectsCell(a),
       h('td', { class: 'col-machine', 'data-label': 'Machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
       h('td', { class: 'col-seen', 'data-label': 'Last seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
       expiresCell(a), keysCell(a),
       h('td', { class: 'col-state', 'data-label': 'State' }, attentionChip(attentionOf(a)), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
-    rowParts.set(a.id, { row, button, agent: a });
+    rowParts.set(a.id, { row, button, agent: a, scorePlace, actor: typeof a.actor === 'string' ? a.actor : null });
     return row;
   }
   function oldKeysBlock(a) {
@@ -850,6 +884,35 @@ export async function list(ctx) {
     historyCache.delete(fresh.id);                       // codexrev S2
     await load();
   }
+  // kittrial-5bb.650.4 Slice 2: ONE lazy read of the signed-in person's cross-project scores, fired
+  // after the rows are drawn so the agents read itself is as fast as before; the answer is kept and put on
+  // the rows again on every redraw. A refused or failed read leaves the score lines hidden and says nothing else.
+  let scoreReport = null;
+  let scoresRead = false;
+  function readScores() {
+    if (scoresRead || !ctx.api || typeof ctx.api.crossScores !== 'function') return;
+    scoresRead = true;
+    Promise.resolve().then(() => ctx.api.crossScores({ days: 30, limit: 50 })).then((report) => {
+      scoreReport = report && typeof report === 'object' ? report : null;
+      fillScores();
+    }, () => { scoreReport = null; });
+  }
+  // Each row's score line comes from the answer in hand (no new read): the server's words for a lane that has
+  // a row; an agent whose lane has none keeps its line hidden (an agent that has not acted is not "zero": it
+  // is unscored). The places are the rows' own elements: nothing is queried for them.
+  function fillScores() {
+    const rows = scoreRows(scoreReport);
+    let shown = 0;
+    for (const parts of rowParts.values()) {
+      if (!parts.scorePlace) continue;
+      const row = parts.actor === null ? null : rows.get(parts.actor);
+      const words = row ? laneScoreWords(row) : null;
+      parts.scorePlace.textContent = words || '';
+      parts.scorePlace.hidden = !words;
+      if (words) shown += 1;
+    }
+    return shown;
+  }
   function renderLoaded(data) {
     const showFilter = mineShown();
     const shown = sortAgents(visibleItems(), sort.column, sort.direction);
@@ -876,6 +939,8 @@ export async function list(ctx) {
         : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')),
       countLine(data, shown, 'bottom'), panelHost].filter(Boolean));
     renderPanel();
+    // A redraw draws the score lines' places again: fill them from the answer already in hand (no new read).
+    fillScores();
   }
   // codexrev M3: each load has a number, and only the latest one's answer, error or busy state reaches the page. An
   // earlier, slower read (the audit box turned on, then off) never replaces what a later read showed.
@@ -902,6 +967,7 @@ export async function list(ctx) {
     host.removeAttribute('aria-busy');
     renderLoaded(data);
     readProjectRows();
+    readScores();
   }
   // Disabling an agent and optionally releasing its held, undelivered claims (kittrial-5bb.510).
   // Owner-only: the disable completes first; the dry run shows what it would release, and the
@@ -1142,14 +1208,15 @@ export async function list(ctx) {
     const details = h('details', { class: 'deliver', 'data-panel': 'agent-scopes', open: !known || other.length || credentialsOf(agent).filter(works).length > 1 ? true : null });
     const rows = credentialsOf(agent).slice().reverse().map((c) => {
       const working = works(c);
-      const row = h('li', { class: 'copy-row', 'data-credential': c.id, 'data-working': String(working), 'data-differs': String(other.includes(c)) },
+      const row = h('li', { class: 'copy-row', 'data-credential': c.id, 'data-working': String(working), 'data-differs': String(other.includes(c)),
+        'data-suspended': suspendedHeld(c) ? 'true' : null },
         h('span', null, c.label || c.id, ' ', h('span', { class: 'small muted' }, 'issued ', time(c.created_at), ' · allows ', scopeNames(c.scopes))),
         working ? (other.includes(c) ? h('span', { class: 'chip warn' }, known ? 'Allows something else' : 'Differs') : h('span', { class: 'chip ok' }, 'Works')) :
-          h('span', { class: 'chip plain' }, c.revoked ? 'Revoked' : 'Expired'));
+          h('span', { class: 'chip ' + (suspendedHeld(c) ? 'warn' : 'plain') }, c.revoked ? 'Revoked' : suspendedHeld(c) ? 'Suspended: an operator confirms it' : 'Expired'));
       row.append(expiryLine(c));
       if (working && agent.enabled !== false) row.append(extensionButton(
         agent, c, () => ctx.api.extendAgentCredential(agent.id, c.id), load));
-      if (working && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
+      if ((working || suspendedHeld(c)) && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
         if (!(await confirmDialog({ title: 'Revoke this credential?', body: 'Anything still using its secret stops working immediately.', confirmLabel: 'Revoke', danger: true }))) return;
         try { await act(event.currentTarget, () => ctx.api.revokeAgentCredential(agent.id, c.id), { success: 'Credential revoked' }); } catch { return; }
         load();

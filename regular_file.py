@@ -3,6 +3,10 @@ import os
 import stat
 
 
+class FileChangedError(ValueError):
+    """Raised when a file's device/inode changes between lstat and open (indeterminate read)."""
+
+
 def _is_reparse_point(info):
     attribute = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
     return bool(attribute and (getattr(info, 'st_file_attributes', 0) or 0) & attribute)
@@ -26,7 +30,7 @@ def open_regular(path, validate=None):
         if not stat.S_ISREG(opened.st_mode) or _is_reparse_point(opened):
             _not_regular(path)
         if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-            raise ValueError('%s changed while opening' % path)
+            raise FileChangedError('%s changed while opening' % path)
         if validate is not None:
             validate(opened)
         handle = os.fdopen(descriptor, 'rb')

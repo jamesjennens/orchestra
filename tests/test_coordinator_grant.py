@@ -67,7 +67,10 @@ class RoleTests(Grants):
         rank = http_authority.RANK
         self.assertTrue(rank['contributor'] < rank['coordinator'] < rank['owner'])
         caps = http_authority.ROLE_CAPABILITIES
-        self.assertEqual(caps['coordinator'] - caps['contributor'], {'reviews.approve', 'coordinate'})
+        # kittrial-5bb.672: interviews.invite sits on coordinator and owner alike, so it is
+        # one of the capabilities a coordinator has and a contributor has not.
+        self.assertEqual(caps['coordinator'] - caps['contributor'],
+                         {'reviews.approve', 'coordinate', 'interviews.invite'})
         # kittrial-5bb.378: recording a release is the owner's alone, so `release` joins
         # the one capability an owner has and a coordinator does not.
         self.assertEqual(caps['owner'] - caps['coordinator'], {'project.admin', 'release'})

@@ -40,6 +40,9 @@ export function mergeSlotPanel(ctx, project) {
     if (version !== revision) return;
     const task = h('input', { maxlength: 96, required: true, 'aria-label': 'Task id' });
     const target = h('input', { maxlength: 160, required: true, 'aria-label': 'Integration target' });
+    // kittrial-5bb.750: the head commit being merged. Required when the project's
+    // premerge_requires_head is on; otherwise empty takes the slot without a head check.
+    const head = h('input', { maxlength: 64, required: slot.premerge_requires_head === true, 'aria-label': 'Head commit (full hash)' });
     const reason = h('textarea', { maxlength: 1000, required: true, 'aria-label': 'Reason for forced release' });
     const message = h('p', { role: 'status' });
     function button(label, work, confirm = false) {
@@ -63,7 +66,11 @@ export function mergeSlotPanel(ctx, project) {
       h('button', { type: 'button', onclick: draw }, 'Refresh'),
       slot.can_coordinate && slot.available && !project.archived ? h('div', { class: 'stack' },
         h('label', null, 'Task id', task), h('label', null, 'Integration target', target),
-        button('Take slot', () => ctx.api.acquireMergeSlot(project.id, task.value, target.value))) : null,
+        h('label', null, slot.premerge_requires_head === true ? 'Head commit (full hash), required in this project'
+          : 'Head commit (full hash), optional: empty takes the slot without a head check', head),
+        // kittrial-5bb.750 r2 (C-R750S2-11): only a genuinely empty input means "no head". Anything
+        // else, whitespace included, is sent as typed, so the server refuses an invalid head.
+        button('Take slot', () => ctx.api.acquireMergeSlot(project.id, task.value, target.value, head.value !== '' ? head.value : undefined))) : null,
       slot.can_coordinate && own && !slot.available ? button('Release slot', () => ctx.api.releaseMergeSlot(project.id)) : null,
       slot.can_force_release && !slot.available ? h('div', { class: 'stack' }, h('label', null, 'Reason for forced release', reason),
         // The task the page shows travels with the holder (kittrial-5bb.268 item 4): a holder

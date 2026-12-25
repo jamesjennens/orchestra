@@ -72,6 +72,17 @@ open`), after which the first claim takes it. (Measured on bd 1.2.2.)
 
 ## Structured contribution delivery
 
+To record a delivered Git bundle, run the following command with the client's usual project, actor and configuration options.
+
+```text
+client.py review carry TASK --bundle ABSOLUTE_PATH --base BASE_COMMIT --summary TEXT
+          [--lane LANE] [--head COMMIT] [--repository URL] [--supersede-approved]
+```
+
+Supply the repository for the first contribution. Later revisions inherit it unless you specify another. Carry hashes a private copy and lists its advertised branch heads and HEAD. If they name multiple commits, select one with `--head`. Both commit arguments take full 40- or 64-character hexadecimal IDs. Carry checks the byte count locally and records the supplied path and SHA-256. It records the path exactly as given, so pass `--bundle` as an absolute path on the host where the reviewer will fetch it. It checks the bundle header. Fetch the commit to check the pack and its prerequisites.
+
+The caller contributes under their own actor. Add `--lane` to carry for a listed external builder under the usual server rules. Carry follows an integrated contribution and supersedes an ordinary revision. When it follows, `--base` must be the prior integration commit, or an integration commit the project recorded after it (see the additive follow-on below). Resetting a standing approval requires `--supersede-approved`. If the review changes after the read, inspect `review TASK` again and decide the relation afresh. Carry retries an uncertain write once with the original operation ID and payload. A successful receipt prints the contribution comment ID and the selected head on standard output, and each of the receipt's warnings, such as review items still open, as a `warning:` line on standard error. SIGTERM or SIGHUP while carry copies and lists the bundle removes the private copy and stops git, and carry exits with status 128 plus the signal number.
+
 Read `b review example-task`. It returns `latest_comment_id`, the current contribution and unresolved review requests. Copy `latest_comment_id` into `previous` for every new operation; use null only for the first operation. Each new assertion has a new operation ID; uncertain retries retain the exact original payload/actor.
 
 The assigned owner submits `b review example-task --file contribution.json`:
@@ -910,6 +921,22 @@ A closed task remains history, and an unassigned integrated task does not invent
 holder. A newer coordinator comment on an open assigned task requires the assignee to read and acknowledge it; a recorded hand-back separately holds the implementation move until resolved.
 
 
+## The merge gate: the slot only for the approved head (kittrial-5bb.750)
+
+A `merge-acquire` that names a `head` is judged on the review chain, under the project lock, before any slot or context read. The slot is taken only under all of these conditions:
+
+- the exact task row exists;
+- the chain is readable and unheld;
+- the task is open;
+- the current contribution's validated approval names exactly that head;
+- with `independent_approval` on, that approval is independent.
+
+The same decision runs on every replay, so a stale success is never returned for a world that now refuses. A project can require a head with `premerge_requires_head` (`admin.py merge-gate` on the host, or `POST /v1/projects/{pid}/merge-gate` from a project administrator's own session; see [the operational workflow](OPERATIONAL_WORKFLOW.md#acquire-for-the-approved-head-kittrial-5bb750)).
+
+**A headless acquire with the setting off keeps base's behaviour.** A hold or an unreadable chain still refuses, as do `independent_approval` and `coordinator_writes` when they are on. Closure and approval are not judged, so an unheld closed task can take the slot, and so can an unapproved one when `independent_approval` is off. A project closes that gap by turning the setting on.
+
+**The kit cannot stop a forge merge that never asks it.** The single-task reads carry a `merge_gate` block computed by the same function as the gate: `review TASK` always, and the `brief` and the HTTP brief only when the block approves a head (the brief's size is bounded, so a refusing block is left out; its absence means it cannot approve). `client.py premerge TASK --head COMMIT` exits 0 only when that block approves exactly that head. Run it in the forge's CI job, or by hand before pressing merge. Any other HTTP consumer must fail closed in the same way. A missing, null or non-object block does not approve, and neither does a block with no `refusal` member, a non-null `refusal`, or an `approved_head` other than the head being merged (see [the CLI contract](CLI_CONTRACT.md#the-merge_gate-block-and-premerge-kittrial-5bb750)).
+
 ## Review standards and accountable sign-off (Phase 1)
 
 Projects can adopt an explicit, versioned **review standards register** (`.standards/head.json` + append-only `.standards/versions/v<N>.json`).
@@ -941,3 +968,41 @@ Projects can adopt an explicit, versioned **review standards register** (`.stand
 - **Single-delivery waivers:** Granted only by a person session (rule owner or coordinator/owner, strictly outside the delivery author's and task assignee's party) via `POST /v1/projects/{pid}/tasks/{tid}/waivers` or `admin.py standards waive`. Every waiver binds `(task_id, contribution_id, commit)` (`this-delivery`, optionally bounded by `--until YYYY-MM-DD` UTC) and **dies immediately** if a new contribution changes `contribution_id` or `commit`. If `.standards/waivers/` cannot be read (`0o300`/`0o600` or damaged), `GET /v1/projects/{pid}/tasks/{tid}/waivers`, `brief`, and `block`-mode approvals answer transient `503` (path-free reason class, retryable), whereas `warn`-mode approvals still land (including for coordinator agents and with `approval_by_another_party` enabled) and record `unreadable_waivers: <reason>` in `would_have_refused`.
 - **Context-pinned sign-offs:** Every approval in a project with a register pins the contribution's register version (`pins/<contribution_id>.json`) and writes an append-only durable sign-off keyed by `(contribution_id, operation_id)` (`signoffs/<contribution_id>.committed.<operation_id>.json`, or `<prefix>.committed._sha256-<digest>.json` when either id contains `.` or exceeds inline filename length; staged before the native `approve` comment and crash-recovered by `operation_id`), preserving every approver's sign-off and `must` `not_applicable` tally and returning each approval's own sign-off on exact retry. The latest sign-off (with `earlier_sign_offs` listing prior approvals on the same delivery) is rendered rule-by-rule (with results, evidence, and waivers) on the task page, `GET /v1/projects/{pid}/tasks/{tid}/sign-off`, `GET /v1/projects/{pid}/tasks/{tid}/sign-off.md`, and `standards sign-off <TASK> [--format text|json|markdown]`. Sign-offs always state **"Checked against standards register v\<N\>"** (never "certified" or "guaranteed") and note if a newer register version has been published since the contribution was pinned.
 
+
+
+## Review-head CI gate (`kittrial-5bb.680`)
+
+Verdicts (`approve` and `request-changes`) accept an optional client-attested `ci` object (`{run_id, head_sha, workflow, url, jobs}`) recording the CI run for the delivered contribution head.
+
+### Trust model (Option a — client-attested)
+- The coordination server holds no GitHub credentials and makes no outbound network calls.
+- When `ci` is supplied, the server mechanically validates its shape, exact `head_sha == contribution.commit`, repository/workflow binding, and required-job conclusions.
+- **Limit:** A dishonest authorized approver can fabricate a syntactically valid `ci` object; detecting fabrication requires checking the `run_id` externally (e.g. `gh run view <run_id>`). Every reader (`review_workflow.projection`, `briefing.brief`, `briefing.format_brief`, `web_lifecycle.integration_check`) labels stored `ci` explicitly as **`client-attested CI (unverified by server)`** (`attested: "client"`).
+
+### Per-project configuration (CLI-only, operator allowlist)
+- Configured per project in `<project>/.ci-gate.json` via `admin.py ci-gate`:
+  - `python3 admin.py --root /PATH/runtime ci-gate PROJECT show`
+  - `python3 admin.py --root /PATH/runtime ci-gate PROJECT history`
+  - `python3 admin.py --root /PATH/runtime ci-gate PROJECT set --mode required --repository OWNER/REPO --workflow Tests --required-job "..." --actor OPERATOR`
+  - `python3 admin.py --root /PATH/runtime ci-gate PROJECT set --mode off --actor OPERATOR`
+  - `python3 admin.py --root /PATH/runtime ci-gate PROJECT resolve-pending --actor OPERATOR [--discard --reason "..."]`
+  - `python3 admin.py --root /PATH/runtime ci-gate migrate-audit`
+- Absent `.ci-gate.json` defaults to `mode: "off"`. Damaged, symlinked, oversized (`>16 KiB`), duplicate-key, unknown-key, or empty-`required_jobs` configs **fail closed** and refuse `approve`.
+- **Locking, audit, and host recovery:** All admin writers that hold both locks (`ci-gate`, `lifecycle` correction/abandonment, `adopt-actor`, `followon`, `fault-clear`, `delegation-record`, `decision-attest`, `decision-change`) and endpoint interface checks (`endpoint.py`) acquire the project's `.coordination.lock` **first** and the deployment lock (`deployment_config_lock` / `review_writes_lock`) **second** — ONE canonical lock order across all writers so no two commands invert against each other. Operator transitions are stored in `<runtime>/ci-gate.audit.json` (bounded at 200 entries and 2 MiB, reserving room for both the Phase-3a finalizing marker and the newly committed entry before publishing `.ci-gate.json`, with per-project pending slots for crash recovery, two-step durable finalization plus per-project `reconciled` retry receipts preserving retry identity across directory sync failures and intervening sets on other projects, and automatic idempotent migration from legacy `deployment.private.json` `ci_gate_audit` and `ci_gate_audit_damaged_*` keys from every `ci-gate` entry point). A set on project A never blocks on an unresolvable/retired/unreadable foreign pending slot B or foreign directory-metadata error (it keeps B pending, warns on stderr, and proceeds on A); operators resolve or discard a stale slot explicitly via `admin.py ci-gate PROJECT resolve-pending --actor OPERATOR [--discard --reason "..."]`, which refuses `--discard` unless staleness is confirmed (unapplied policy, confirmed policy corruption, or retired project — never on transient I/O errors or unretired missing directories) and durably records the acting operator separately (`resolved_by`/`resolved_at`/`resolution` on manual commit/finalize, and `actor`/`proposed_mode`/`reason` on discard). Transient audit read I/O errors leave `ci-gate.audit.json` untouched and fail retryably; only confirmed corruption is moved aside as `ci-gate.audit.json.damaged-<stamp>`. Per-project `.ci-gate.json` and `<runtime>/ci-gate.audit.json` are host-level configuration/audit files and are not included in project coordination backups (`backup-copy` / `restore-new`); back up and restore them with host runtime configuration, and re-apply `admin.py ci-gate PROJECT set` on a replacement host before resuming approvals.
+- `admin.py ci-gate PROJECT set --mode required` **refuses** (does not merely warn) if `review_workflow_writes` is OFF.
+- `ci` remains **optional on `request-changes`** so broken or unsafe deliveries can be rejected immediately without waiting for CI.
+- **In-process backend (`http_service.py --backend inprocess`):** Intended only for disposable local validation; as constructed by `http_service.py` / `build_backend`, it **does not enforce** `.ci-gate.json` (in-process projects have no host project directory). Production deployments must use `--backend endpoint`.
+- **CLI vs HTTP `ci: null` contract (approved legacy exception):** Raw CLI attachments (`client.py review --file` / `review_workflow.check_write_fields`) refuse an explicit `"ci": null` in **both** `off` and `required` modes (`approve/request-changes ci must be an object or absent, not null`). Over HTTP (`POST /v1/projects/{pid}/tasks/{tid}/reviews`), null optional fields are stripped before dispatch, so `ci: null` acts as absent (allowed on `approve` in `off` mode, refused as missing `ci` on `approve` in `required` mode, and allowed on `request-changes` in both `off` and `required` modes because `ci` is optional on `request-changes`).
+
+### Rollback boundary and runbook
+- **One-way kit floor:** `review-writes on` (any gate mode) followed by one ci-bearing write sets the one-way kit floor at `.680+` for every task holding an unvoided `ci`-bearing record (pre-`.680` `validate()` rejects unknown field `ci` and fails replay as `Malformed contribution-review history`).
+- **Preferred rollback (keep `.680+` binaries):**
+  1. `python3 admin.py --root /PATH/runtime ci-gate PROJECT set --mode off --actor OPERATOR`
+  2. `python3 admin.py --root /PATH/runtime review-writes off --actor OPERATOR`
+  Existing `ci`-bearing records continue replaying cleanly because `review_workflow_writes` is a write switch, not a read limit.
+- **Emergency downgrade below `.680` (exact order required — ONE-WAY):**
+  On a `.680+` kit, `admin.py void-record` **refuses** to void a still-valid `ci`-bearing record (`effective()` keeps it, `protected()` lists it, and `check_void()` raises). The `Malformed` error's pointer to `void-record` works **only on the pre-`.680` binary**. If downgrading binaries below `.680` is unavoidable:
+  1. Downgrade to the pre-`.680` binary first;
+  2. Void each affected `ci`-bearing comment (and any downstream review-chain comments whose `previous` references it) with the pre-`.680` `admin.py void-record`;
+  3. Replay.
+  - **One-way warning:** For any task whose voided `ci`-bearing record `.680` still links into the chain, this emergency runbook is **one-way**. Upgrading back to `.680` later re-evaluates `check_void()` on every read and **restores every voided `ci`-bearing record** that `.680` still links (emitting `"Operator void record(s) refused and ignored ..."`), while `.680`'s `void-record` refuses to re-void it. An operator who uses the emergency downgrade must either **stay on the old binary** or **let a new review record written on the old binary fork the chain first** (which un-protects the old record so its void stays applied) before upgrading back to `.680`. Note two consequences of this emergency path: (1) any forking record written on the old binary is **never gated** by `.ci-gate.json` (so an `approve` written on the old binary stands after upgrading back without `ci` even if the gate is `required`), and (2) any **downstream non-`ci` responses** (such as a `respond` answering a voided `ci`-bearing `request-changes`) **stay voided while the `ci`-bearing record they answered returns** on upgrade back.

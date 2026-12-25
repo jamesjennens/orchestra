@@ -19,6 +19,7 @@ import json
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -236,6 +237,93 @@ class HeldTargetClaimCases:
         self.assertEqual(422, answer.status, answer.data)
         self.assertEqual('Task status must be open or closed', answer.data['error']['message'])
 
+    def move_slot_while_waiting_for_gate(self, actor, target, other, operation):
+        self.seed_held_target(target, actor)
+        waiting = threading.Event()
+        claim_gate = self.service.claim_gate
+        lock = claim_gate(actor)
+
+        def observe_acquire(agent_id):
+            gate = claim_gate(agent_id)
+            return ObservedGate(gate, waiting) if gate is lock else gate
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with lock, patch.object(self.service, 'claim_gate', side_effect=observe_acquire):
+                pending = executor.submit(operation)
+                self.assertTrue(waiting.wait(30), 'the route did not acquire the agent lock')
+                self.seed_held_target(target, None)
+                self.seed_held_target(other, actor)
+            return pending.result(timeout=60)
+
+    def assert_claim_limit_refusal(self, answer, other):
+        self.assertEqual(409, answer.status, answer.data)
+        detail = answer.data['error']['detail']
+        self.assertEqual(1, detail.get('claim_limit'), answer.data)
+        self.assertEqual([other.rsplit('/', 1)[1]], detail['held'])
+
+    def test_reclaim_checks_current_target_under_the_agent_lock(self):
+        actor, token, _, (target, other) = self.held_target_fixture(2)
+        answer = self.move_slot_while_waiting_for_gate(
+            actor, target, other, lambda: self.claim_held_target(target, token))
+
+        self.assert_claim_limit_refusal(answer, other)
+        unchanged = self.request('GET', target, token=token)
+        still_held = self.request('GET', other, token=token)
+        self.assertEqual((200, 'open', None),
+                         (unchanged.status, unchanged.data['status'], unchanged.data.get('assignee')))
+        self.assertEqual((200, actor), (still_held.status, still_held.data['assignee']))
+
+    def test_prefix_neighbor_is_not_an_already_held_target(self):
+        actor, token, _, (target, other) = self.held_target_fixture(2)
+        self.assert_neighbor_is_not_held(actor + 'zz', token, target, other, actor)
+
+    def test_case_variant_is_not_an_already_held_target(self):
+        actor, token, _, (target, other) = self.held_target_fixture(2)
+        self.assert_neighbor_is_not_held(actor.upper(), token, target, other, actor)
+
+    def assert_neighbor_is_not_held(self, neighbor, token, target, other, actor):
+        self.seed_held_target(target, neighbor)
+        self.seed_held_target(other, actor)
+        self.assert_claim_limit_refusal(self.claim_held_target(target, token), other)
+        held = self.request('GET', target, token=token)
+        self.assertEqual((200, neighbor), (held.status, held.data['assignee']))
+
+    def test_an_exact_reclaim_at_capacity_keeps_the_existing_assignment(self):
+        actor, token, _, (target, other) = self.held_target_fixture(2)
+        self.seed_held_target(target, actor)
+        self.seed_held_target(other, actor)
+        with patch.object(self.backend, 'agent_tasks', wraps=self.backend.agent_tasks) as held_read:
+            answer = self.claim_held_target(target, token)
+        self.assertEqual(200, answer.status, answer.data)
+        held_read.assert_not_called()
+        after = self.request('GET', target, token=token)
+        self.assertEqual((200, actor), (after.status, after.data['assignee']))
+
+    def test_an_exact_reclaim_passes_when_the_held_read_is_unavailable(self):
+        actor, token, _, (target,) = self.held_target_fixture(1)
+        self.seed_held_target(target, actor)
+        with patch.object(self.backend, 'agent_tasks',
+                          side_effect=RuntimeError('the held set could not be read')) as held_read:
+            answer = self.claim_held_target(target, token)
+        self.assertEqual(200, answer.status, answer.data)
+        held_read.assert_not_called()
+        self.assertEqual(actor, self.request('GET', target, token=token).data['assignee'])
+
+
+class ObservedGate:
+    """Signal at the entrance to the real gate, even when its acquire blocks."""
+
+    def __init__(self, lock, entering):
+        self.lock = lock
+        self.entering = entering
+
+    def __enter__(self):
+        self.entering.set()
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self.lock.__exit__(*exc)
+
 
 class ClaimLimitTests(HeldTargetClaimCases, test_http_agents.AgentHarness):
     """The gate over the real HTTP claim route, per role."""
@@ -267,29 +355,6 @@ class ClaimLimitTests(HeldTargetClaimCases, test_http_agents.AgentHarness):
         row = self.backend._task(self.project, path.rsplit('/', 1)[1])
         row.update(assignee=actor, status=status)
 
-    def test_an_exact_reclaim_at_capacity_keeps_the_existing_assignment(self):
-        actor, token, _, (target, other) = self.held_target_fixture(2)
-        self.seed_held_target(target, actor)
-        self.seed_held_target(other, actor)
-        before = self.request('GET', target, token=token)
-        self.assertEqual(200, before.status, before.data)
-        with patch.object(self.backend, 'agent_tasks', wraps=self.backend.agent_tasks) as held_read:
-            answer = self.claim_held_target(target, token)
-        self.assertEqual(200, answer.status, answer.data)
-        held_read.assert_not_called()
-        after = self.request('GET', target, token=token)
-        self.assertEqual((200, before.data), (after.status, after.data))
-
-    def test_an_exact_reclaim_passes_when_the_held_read_is_unavailable(self):
-        actor, token, _, (target,) = self.held_target_fixture(1)
-        self.seed_held_target(target, actor)
-        with patch.object(self.backend, 'agent_tasks',
-                          side_effect=RuntimeError('the held set could not be read')) as held_read:
-            answer = self.claim_held_target(target, token)
-        self.assertEqual(200, answer.status, answer.data)
-        held_read.assert_not_called()
-        self.assertEqual(actor, self.request('GET', target, token=token).data['assignee'])
-
     def test_the_held_read_cannot_override_the_targets_assignee(self):
         actor, token, _, (path,) = self.held_target_fixture(1)
         self.seed_held_target(path, 'another-actor')
@@ -315,6 +380,30 @@ class ClaimLimitTests(HeldTargetClaimCases, test_http_agents.AgentHarness):
                 else:
                     self.assertEqual(409, answer.status, answer.data)
                     self.assertFalse(answer.data['error']['detail']['held_readable'], answer.data)
+
+    def test_incomplete_held_read_has_conservative_next_availability(self):
+        actor, token, _ = self.new_agent(claim_limit=3)
+        first, second, third = self.tasks[:3]
+        self.seed_held_target(self.base(first), actor)
+        read = self.backend.agent_tasks
+
+        def incomplete(*args, **kwargs):
+            return dict(read(*args, **kwargs), complete=False)
+
+        with patch.object(self.backend, 'agent_tasks', side_effect=incomplete):
+            view = self.request('GET', '/v1/agents/me/next', token=token)
+            self.assertEqual(200, view.status, view.data)
+            limits = view.data['claim_limit']
+            self.assertEqual((3, 1, 0), (limits['limit'], limits['held'], limits['available']))
+            allowed = self.claim(second, token)
+            self.assertEqual(200, allowed.status, allowed.data)
+            refused = self.claim(third, token)
+
+        self.assertEqual(409, refused.status, refused.data)
+        detail = refused.data['error']['detail']
+        self.assertFalse(detail['held_readable'])
+        self.assertCountEqual([first, second], detail['held'])
+        self.assertIsNone(self.request('GET', self.base(third), token=token).data['assignee'])
 
     def claim(self, task, token, actor=None):
         body = {'actor': actor} if actor is not None else {}
@@ -884,7 +973,7 @@ class RealStackClaimLimitTests(HeldTargetClaimCases, held_stack.RealStackTests):
         return actor, token, self.tokens['alex'], paths
 
     def seed_held_target(self, path, actor, status='open'):
-        answer = self.bd('update', path.rsplit('/', 1)[1], '--assignee', actor,
+        answer = self.bd('update', path.rsplit('/', 1)[1], '--assignee', actor or '',
                          '--status', status, '--json')
         self.assertEqual(0, answer.returncode, answer)
 
@@ -905,6 +994,269 @@ class RealStackClaimLimitTests(HeldTargetClaimCases, held_stack.RealStackTests):
         }, token=token, key='claim-limit-held-assign')
         self.assertIn(answer.status, (200, 201), answer.data)
         self.assertEqual(actor, self.bd_row(path.rsplit('/', 1)[1])[1])
+
+    def assign_target(self, path, expected, assignee, token, key):
+        return self.request('POST', path + '/assign', {
+            'expected_assignee': expected,
+            'assignee': assignee,
+            'reason': 'Assignment for claim-limit test',
+            'allow_pending_review': False,
+            'allow_held_slot': False,
+        }, token=token, key=key)
+
+    def test_self_assignment_checks_current_target_under_the_agent_lock(self):
+        actor, token, owner, (target, other) = self.held_target_fixture(2)
+        granted = self.request('PUT', '/v1/projects/pp/agents/%s/coordinator' % actor,
+                               {}, token=owner)
+        self.assertIn(granted.status, (200, 201), granted.data)
+        answer = self.move_slot_while_waiting_for_gate(
+            actor, target, other,
+            lambda: self.assign_target(target, None, actor, token, 'assign-freshness'))
+
+        self.assert_claim_limit_refusal(answer, other)
+        self.assertEqual(('open', None), self.bd_row(target.rsplit('/', 1)[1]))
+        self.assertEqual(actor, self.bd_row(other.rsplit('/', 1)[1])[1])
+
+    def test_case_variant_is_not_an_already_held_self_assignment_target(self):
+        actor, token, owner, (target, other) = self.held_target_fixture(2)
+        granted = self.request('PUT', '/v1/projects/pp/agents/%s/coordinator' % actor,
+                               {}, token=owner)
+        self.assertIn(granted.status, (200, 201), granted.data)
+        variant = actor.upper()
+        self.seed_held_target(target, variant)
+        self.seed_held_target(other, actor)
+
+        answer = self.assign_target(target, variant, actor, token, 'assign-case-variant')
+
+        self.assert_claim_limit_refusal(answer, other)
+        self.assertEqual(variant, self.bd_row(target.rsplit('/', 1)[1])[1])
+
+    def assert_writer_waits_for_reclaim(self, actor, token, target, other, change_holder):
+        self.seed_held_target(target, actor)
+        self.seed_held_target(other, actor)
+        before_claim_write = threading.Event()
+        resume_claim = threading.Event()
+        writer_reached_gate_or_finished = threading.Event()
+        claim_gate = self.service.claim_gate
+        lock = claim_gate(actor)
+        invoke = self.backend.invoke
+
+        def pause_claim(route, *args, **kwargs):
+            if route == 'tasks.claim':
+                before_claim_write.set()
+                if not resume_claim.wait(60):
+                    raise AssertionError('the claim write was not resumed')
+            return invoke(route, *args, **kwargs)
+
+        def observe_writer(agent_id):
+            gate = claim_gate(agent_id)
+            return ObservedGate(gate, writer_reached_gate_or_finished) if gate is lock else gate
+
+        def write():
+            try:
+                return change_holder()
+            finally:
+                writer_reached_gate_or_finished.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            with patch.object(self.backend, 'invoke', side_effect=pause_claim):
+                claim = executor.submit(self.claim_held_target, target, token)
+                try:
+                    self.assertTrue(before_claim_write.wait(30), 'the reclaim did not reach its write')
+                    with patch.object(self.service, 'claim_gate', side_effect=observe_writer):
+                        writer = executor.submit(write)
+                        self.assertTrue(writer_reached_gate_or_finished.wait(30),
+                                        'the writer neither attempted the gate nor completed')
+                finally:
+                    resume_claim.set()
+                claimed = claim.result(timeout=60)
+                written = writer.result(timeout=60)
+
+        self.assertEqual(200, claimed.status, claimed.data)
+        self.assertEqual(200, written.status, written.data)
+        self.assertEqual(('open', None), self.bd_row(target.rsplit('/', 1)[1]))
+        self.assertEqual(actor, self.bd_row(other.rsplit('/', 1)[1])[1])
+
+    def test_release_waits_for_an_in_flight_reclaim(self):
+        actor, token, _, (target, other) = self.held_target_fixture(2)
+        self.assert_writer_waits_for_reclaim(
+            actor, token, target, other,
+            lambda: self.request('POST', target + '/release', {'reason': 'Take other work'},
+                                 token=token, key='release-during-reclaim'))
+
+    def test_owner_unassign_waits_for_an_in_flight_reclaim(self):
+        actor, token, owner, (target, other) = self.held_target_fixture(2)
+        self.assert_writer_waits_for_reclaim(
+            actor, token, target, other,
+            lambda: self.assign_target(target, actor, None, owner, 'unassign-during-reclaim'))
+
+    def test_owner_release_claims_waits_for_an_in_flight_reclaim(self):
+        actor, token, owner, (target, other) = self.held_target_fixture(2)
+        for path in (target, other):
+            self.addCleanup(self.seed_held_target, path, None, status='closed')
+        target_id = target.rsplit('/', 1)[1]
+        answers = []
+
+        def release_claims():
+            answer = self.request('POST', '/v1/agents/%s/release-claims' % actor,
+                                  {'tasks': [target_id]}, token=owner,
+                                  key='release-claims-during-reclaim')
+            answers.append(answer)
+            return answer
+
+        self.assert_writer_waits_for_reclaim(actor, token, target, other, release_claims)
+        self.assertEqual([{'project': 'pp', 'task': target_id}], answers[0].data.get('released'))
+        self.assertEqual([], answers[0].data.get('failed'))
+        view = self.request('GET', '/v1/agents/me/next', token=token)
+        self.assertEqual(200, view.status, view.data)
+        self.assertEqual(1, view.data['claim_limit']['held'], view.data)
+
+    def test_coordinator_self_assign_takeover_waits_for_an_in_flight_reclaim(self):
+        a_id, a_token, owner, (target, other) = self.held_target_fixture(2)
+        for path in (target, other):
+            self.addCleanup(self.seed_held_target, path, None, status='closed')
+        b_id, b_token = self.new_agent('Coordinator B')
+        granted = self.request('PUT', '/v1/projects/pp/agents/%s/coordinator' % b_id,
+                               {}, token=owner)
+        self.assertIn(granted.status, (200, 201), granted.data)
+        taken = []
+
+        def takeover_and_release():
+            stolen = self.assign_target(target, a_id, b_id, b_token, 'takeover-during-reclaim')
+            taken.append(stolen)
+            return self.request('POST', target + '/release', {'reason': 'Release after takeover'},
+                                token=b_token, key='takeover-release-during-reclaim')
+
+        self.assert_writer_waits_for_reclaim(a_id, a_token, target, other, takeover_and_release)
+        self.assertEqual(200, taken[0].status, taken[0].data)
+        view_a = self.request('GET', '/v1/agents/me/next', token=a_token)
+        self.assertEqual(200, view_a.status, view_a.data)
+        self.assertEqual(1, view_a.data['claim_limit']['held'], view_a.data)
+        view_b = self.request('GET', '/v1/agents/me/next', token=b_token)
+        self.assertEqual(200, view_b.status, view_b.data)
+        self.assertEqual(0, view_b.data['claim_limit']['held'], view_b.data)
+
+    def test_self_assign_takeover_acquires_claim_gates_in_canonical_order(self):
+        a_id, a_token, owner, (t1, t2) = self.held_target_fixture(2)
+        for path in (t1, t2):
+            self.addCleanup(self.seed_held_target, path, None, status='closed')
+        b_id, b_token = self.new_agent('Canonical B')
+        for actor in (a_id, b_id):
+            granted = self.request('PUT', '/v1/projects/pp/agents/%s/coordinator' % actor,
+                                   {}, token=owner)
+            self.assertIn(granted.status, (200, 201), granted.data)
+        expected_order = sorted([a_id, b_id])
+        claim_gate = self.service.claim_gate
+
+        def record_entered(operation):
+            entered = []
+
+            class RecordingGate:
+                def __init__(self, key, lock):
+                    self.key = key
+                    self.lock = lock
+
+                def __enter__(self):
+                    entered.append(self.key)
+                    return self.lock.__enter__()
+
+                def __exit__(self, *exc):
+                    return self.lock.__exit__(*exc)
+
+            def wrapped(agent_id):
+                key = str(agent_id or '').split('/', 1)[0]
+                return RecordingGate(key, claim_gate(agent_id))
+
+            with patch.object(self.service, 'claim_gate', side_effect=wrapped):
+                answer = operation()
+            return answer, entered
+
+        self.seed_held_target(t1, a_id + '/sub')
+        take_t1, order_ba = record_entered(
+            lambda: self.assign_target(t1, a_id + '/sub', b_id, b_token, 'order-b-from-a'))
+        self.assertEqual(200, take_t1.status, take_t1.data)
+        self.assertEqual(expected_order, order_ba)
+
+        self.seed_held_target(t1, None)
+        self.seed_held_target(t2, b_id + '/sub')
+        take_t2, order_ab = record_entered(
+            lambda: self.assign_target(t2, b_id + '/sub', a_id, a_token, 'order-a-from-b'))
+        self.assertEqual(200, take_t2.status, take_t2.data)
+        self.assertEqual(expected_order, order_ab)
+
+    def test_opposite_order_concurrent_writers_do_not_deadlock(self):
+        a_id, a_token, owner, (t1, t2, t3, t4) = self.held_target_fixture(4)
+        for path in (t1, t2, t3, t4):
+            self.addCleanup(self.seed_held_target, path, None, status='closed')
+        b_id, b_token = self.new_agent('Opposite B')
+        for actor in (a_id, b_id):
+            granted = self.request('PUT', '/v1/projects/pp/agents/%s/coordinator' % actor,
+                                   {}, token=owner)
+            self.assertIn(granted.status, (200, 201), granted.data)
+        ids = [path.rsplit('/', 1)[1] for path in (t1, t2, t3, t4)]
+
+        def bd_held(actor):
+            held = []
+            for tid in ids:
+                status, assignee = self.bd_row(tid)
+                if status in ('open', 'in_progress') and claim_limit.actor_holds(assignee, actor):
+                    held.append(tid)
+            return held
+
+        def next_held(token):
+            view = self.request('GET', '/v1/agents/me/next', token=token)
+            self.assertEqual(200, view.status, view.data)
+            return view.data['claim_limit']['held']
+
+        def run_with_barrier(barrier, fn):
+            barrier.wait()
+            return fn()
+
+        self.seed_held_target(t1, a_id)
+        self.seed_held_target(t2, b_id)
+        bar1 = threading.Barrier(6, timeout=30)
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            futs = [
+                executor.submit(run_with_barrier, bar1,
+                                lambda: self.assign_target(t1, a_id, b_id, owner, 'opp-r1-ab')),
+                executor.submit(run_with_barrier, bar1,
+                                lambda: self.assign_target(t2, b_id, a_id, owner, 'opp-r1-ba')),
+                executor.submit(run_with_barrier, bar1, lambda: self.claim_held_target(t1, a_token)),
+                executor.submit(run_with_barrier, bar1, lambda: self.claim_held_target(t2, b_token)),
+                executor.submit(run_with_barrier, bar1,
+                                lambda: self.request('POST', t1 + '/release', {'reason': 'r1 a'},
+                                                     token=a_token, key='opp-r1-rel-a')),
+                executor.submit(run_with_barrier, bar1,
+                                lambda: self.request('POST', t2 + '/release', {'reason': 'r1 b'},
+                                                     token=b_token, key='opp-r1-rel-b')),
+            ]
+            for fut in futs:
+                fut.result(timeout=60)
+        self.assertEqual(len(bd_held(a_id)), next_held(a_token))
+        self.assertEqual(len(bd_held(b_id)), next_held(b_token))
+
+        self.seed_held_target(t1, None)
+        self.seed_held_target(t2, None)
+        self.seed_held_target(t3, a_id)
+        self.seed_held_target(t4, b_id)
+        bar2 = threading.Barrier(4, timeout=30)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futs = [
+                executor.submit(run_with_barrier, bar2,
+                                lambda: self.assign_target(t3, a_id, b_id, b_token, 'opp-r2-b-takes-t3')),
+                executor.submit(run_with_barrier, bar2,
+                                lambda: self.assign_target(t4, b_id, a_id, a_token, 'opp-r2-a-takes-t4')),
+                executor.submit(run_with_barrier, bar2, lambda: self.claim_held_target(t3, a_token)),
+                executor.submit(run_with_barrier, bar2, lambda: self.claim_held_target(t4, b_token)),
+            ]
+            for fut in futs:
+                fut.result(timeout=60)
+        held_a = bd_held(a_id)
+        held_b = bd_held(b_id)
+        self.assertEqual(len(held_a), next_held(a_token))
+        self.assertEqual(len(held_b), next_held(b_token))
+        self.assertLessEqual(len(held_a), 1)
+        self.assertLessEqual(len(held_b), 1)
 
     def test_native_host_and_bound_ssh_start_an_assigned_task_with_bd_update(self):
         """Both native routes take the bd update path under their own session actors."""
@@ -1058,6 +1410,28 @@ class RealStackClaimLimitTests(HeldTargetClaimCases, held_stack.RealStackTests):
         self.assertIn(allowed.status, (200, 201), allowed.data)
         self.assertEqual(agent_id, self.held(second)[1],
                          'a person assigning to an agent at its limit is the owner\'s choice')
+
+    def test_coordinator_assigning_other_agent_at_limit_is_allowed(self):
+        coordinator, coordinator_token = self.new_agent('Coordinator')
+        agent, token = self.new_agent('Worker')
+        granted = self.request('PUT', '/v1/projects/pp/agents/%s/coordinator' % coordinator,
+                               {}, token=self.tokens['alex'])
+        self.assertIn(granted.status, (200, 201), granted.data)
+        first, second = self.new('first assignment'), self.new('second assignment')
+        claimed = self.claim(None, first, token=token)
+        self.assertEqual(200, claimed.status, claimed.data)
+
+        answer = self.request('POST', '%s/%s/assign' % (self.tasks, second), {
+            'expected_assignee': None,
+            'assignee': agent,
+            'reason': 'Assign to the worker as coordinator',
+            'allow_pending_review': False,
+            'allow_held_slot': False,
+        }, token=coordinator_token, key='coordinator-assign-at-limit')
+
+        self.assertIn(answer.status, (200, 201), answer.data)
+        self.assertEqual(agent, self.held(first)[1])
+        self.assertEqual(agent, self.held(second)[1])
 
     def test_release_claims_on_the_real_endpoint_backend_releases_and_retries(self):
         agent_id, secret = self.new_agent('Releasable', claim_limit=2)

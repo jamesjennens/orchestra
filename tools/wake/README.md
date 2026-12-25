@@ -329,3 +329,77 @@ string. The script requires PowerShell 5.1 or newer.
   failure is on stderr and in the scheduler's log.
 - Do not put a secret in `wake.env` or in the wake command. The client config is
   the only credential input; the waker never prints its contents.
+
+## Private inbox carrier (.665)
+
+The inbox transport is off unless the service starts with
+`--enable-inbox-wakes`. Enabling it is an operator decision; enabling the
+transport does not enroll a recipient or start a carrier or a watcher. An
+owner can set a project's age threshold in whole minutes with
+`PUT /v1/projects/PROJECT/wake-threshold`, body `{"minutes": 45}`. The
+default is 45, and the accepted range is 1 through 10080. Once an episode has
+crossed, changing the threshold does not make it cross again. Missing or
+unparseable ages are reported as `owed_gaps` on the carrier feed and do not
+produce an offer. The feed evaluates the threshold on its next successful
+poll, not at a guaranteed exact wall-clock instant.
+
+An inbox carrier runs as the one dedicated Unix user for its one enrolled
+actor. Shared Unix accounts are unsupported. That user must own a private
+`~/.orchestra` directory and a private inbox directory; directory permissions
+must have no group or other access. The carrier checks the ownership and
+permissions of its directories and regular files, refuses symlinks and POSIX
+access ACLs, and binds its Unix user to one actor in the private
+`~/.orchestra/inbox-binding.json`. A second configuration for a different
+actor under that user is refused. Use an operator-controlled, private carrier
+configuration and set `inbox_bindings` to an object mapping that actor to
+`{"uid": USER_ID, "path": "/absolute/private/inbox-directory"}`. An optional
+`inbox_max_bytes` bounds each file; the default is 65536 bytes and the maximum
+is 1048576 bytes. Enrollment uses
+`kind: "inbox"` and the same `unix_uid` through the ordinary owner-authenticated
+enrollment endpoint. The service refuses another actor's inbox enrollment for
+that Unix user ID, and the local carrier verifies the ID against its process.
+
+The writer appends `TASK_ID AGE_SECONDS` and a newline, without task titles,
+notes, credentials, or instructions. The current `inbox` and one rotated
+`inbox.1` are each bounded by the configured size and protected by a lock.
+Files are mode 0600. Rotation discards the older rotated file; this is a
+notification, not a durable work ledger. The authoritative owed view remains
+the way to read work. A successful receipt says `appended`; it does not prove
+that any session was running or woke. An ambiguous write is not retried as if
+it were known to have failed.
+
+A running actor may run `python3 inbox_watch.py /absolute/private/inbox-directory`
+as its one foreground wait. Start the watch before the first owed read.
+On Linux it watches directory events so it also
+sees a replacement after rotation; it returns after a completed append and the
+actor rereads its own `client.py owed`. This choice does not wake for every
+change to the owed set, only for an inbox notification. It cannot start an
+exited session. A watch overflow or loss of the watched folder is an error; reread owed and
+restart the watch. Start the watch deliberately, with the required operator approval; the
+kit does not start a standing watcher.
+
+An inactive status comes only from a terminal `inactive` carrier receipt for
+the same project, recipient and task; a carrier heartbeat says nothing about
+whether the recipient's session is running. The file adapter cannot verify a
+session and never reports inactive. When a complete owed snapshot is
+reconciled and its crossed item has no live enrollment, the service records
+`undelivered` with `no-live-carrier`, or `enrollment-ended` when its owner
+ended the enrollment. A confirmed inbox append clears that mark, as does a
+complete observation that the item left the owed set. A no-live-carrier mark
+also clears on reconciliation when an enabled transport has a live enrollment. A later accepted
+carrier receipt clears inactive. Status reads remain restricted to the
+recipient's own owed view.
+
+A crossing is acted on at the next carrier pass or owed read; with neither
+running, nothing is delivered and nothing is marked until one runs. A complete
+attention read also reconciles the caller's owed set. `crossed_at` is the
+owed start plus the threshold in force at the first crossing; `observed_at`
+records when the service observed it. Later observation or a threshold change
+does not restamp an already crossed episode. The kit starts no background
+polling process; any periodic reader belongs to the host supervisor.
+Host owed and attention reads show marks already reconciled by the HTTP service;
+they do not trigger reconciliation, so a project with no web service running
+reconciles nothing.
+
+The configured inbox directory path must not pass through a symlinked ancestor.
+The writer checks the final directory component and its files without following symlinks.

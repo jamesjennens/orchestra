@@ -35,7 +35,7 @@ class ReviewWorkflowTests(unittest.TestCase):
 
     def send(self, p, actor='worker'):
         self.actor = actor
-        return w.execute([self.issue], 'task-1', actor, p, self.run_native)
+        return w.execute([self.issue], 'task-1', actor, p, self.run_native, ci_gate={'mode': 'off'})
 
     def request(self):
         return self.send(self.payload('request-changes', contribution=w.project(self.issue)['contribution']['comment_id'],

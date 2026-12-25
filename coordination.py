@@ -484,6 +484,76 @@ def repair_merge_slot(run,slot):
     return fixed,wanted
 
 
+def merge_task_row(rows, task):
+    """The ONE native row merge-acquire is judged on (kittrial-jszp), from the export.
+
+    bd resolves any unique substring of an id (see create-child above), so a task that
+    is missing from the export, duplicated in it or malformed is refused here, before
+    the slot is read or reserved, instead of falling through to a bd read that would
+    resolve the substring to another task and skip that task's approval and hold
+    checks. CoordinatorRuleRefusal, the type the other pre-slot merge-acquire refusals
+    raise: this is a rule about which task the request names, not a hold.
+    """
+    from briefing import task_row
+    from review_workflow import CoordinatorRuleRefusal
+    try:
+        return task_row(rows,task)
+    except ValueError as error:
+        # kittrial-jszp r2 (J-02): the caller's value is echoed bounded, as coordination.py's
+        # caller-supplied-names rule requires; a long or non-string id must not come back whole.
+        shown='%.96r'%(task,)
+        if 'is malformed' in str(error):
+            # kittrial-5bb.297 review item 4c: a chain this row carries cannot be read.
+            raise CoordinatorRuleRefusal('merge-acquire refused for %s: %s. The merge slot is '
+                                         'not taken until an operator repairs the row.'
+                                         %(shown,str(error)[:200])) from error
+        raise CoordinatorRuleRefusal('merge-acquire refused for %s: %s. The task id must be exact: it must '
+                                     'name exactly one native task row, so the merge slot is not taken.'
+                                     %(shown,str(error)[:200])) from error
+
+
+#: The merge field-set refusal (kittrial-5bb.97), naming the optional head (kittrial-5bb.750).
+MERGE_FIELDS_SENTENCE=('Invalid merge request fields for %s: %s. merge-acquire takes operation, task and target '
+                       '(and optionally head, the full commit id being merged); merge-create, merge-check and '
+                       'merge-release take only operation. The holder is always the request actor.')
+
+
+def validate_merge_acquire_fields(p):
+    """Refuse a merge-acquire whose field set is wrong (base's sentence, naming ``head``).
+
+    ``operation``, ``task`` and ``target`` are required; ``head`` (kittrial-5bb.750) is
+    the one optional field. Anything else, ``override_reason`` included, is unexpected.
+    """
+    expected={'operation','task','target'}
+    present=set(p)
+    if not expected<=present or present-expected-{'head'}:
+        def names(values):return ', '.join(str(value)[:40] for value in sorted(values, key=str)[:8])
+        details=[]
+        if present-expected-{'head'}:details.append('unexpected field(s): '+names(present-expected-{'head'}))
+        if expected-present:details.append('missing field(s): '+names(expected-present))
+        raise ValueError(MERGE_FIELDS_SENTENCE%('merge-acquire','; '.join(details)))
+
+
+def validate_merge_acquire(p):
+    """The host merge-acquire payload, checked under the lock before the guarded write.
+
+    The field set, the head and the target, each with base's own ``ValueError``, so a
+    bad payload is never turned into an rc 2 refusal by the identity check. The task id
+    is judged by the exact-row rule (kittrial-jszp) in the decision.
+    """
+    if not isinstance(p,dict):raise ValueError('Expected object')
+    validate_merge_acquire_fields(p)
+    if 'head' in p:
+        import merge_gate
+        merge_gate.check_head(p['head'])
+    if not isinstance(p['target'],str) or not p['target'].strip():raise ValueError('Integration target is required')
+
+
+def context_identity(context):
+    """``(holder, task, target, head or None)``: what a same-holder retry must match."""
+    return (context.get('holder'),context.get('task'),context.get('target'),context.get('head'))
+
+
 def require_unheld_merge_task(issue, task, operators=None, project=None):
     """Shared native hold refusal for acquisition, including web receipt replay.
 
@@ -502,16 +572,21 @@ def require_unheld_merge_task(issue, task, operators=None, project=None):
             unreadable=unreadable_hold_chain(issue,operators,journal=project)
     sentence=integration_hold_sentence(state) if state else None
     if sentence:
-        raise MergeHoldRefusal('merge-acquire refused for %s: %s. A held contribution is not '
+        refusal=MergeHoldRefusal('merge-acquire refused for %s: %s. A held contribution is not '
                          'integration-ready, so the merge slot is not taken until the hold is released.'
                          %(task,sentence))
+        refusal.merge_gate_code='held'   # kittrial-5bb.750: the merge gate's code for it
+        raise refusal
     if unreadable:
-        raise MergeHoldRefusal('merge-acquire refused for %s: %s. The merge slot is not taken '
+        refusal=MergeHoldRefusal('merge-acquire refused for %s: %s. The merge slot is not taken '
                          'until an operator repairs the chain.'%(task,unreadable))
+        refusal.merge_gate_code='chain-unreadable'
+        raise refusal
 
 
 def apply_native(p, actor, run, project, operators=None, coordinator_writes=False, independent_approval=False,
-                 owners=None, verified_web_authority=False, review_writes=False, create_assignment=None):
+                 owners=None, verified_web_authority=False, review_writes=False, create_assignment=None,
+                 decision=None):
     """Caller holds canonical project lock. Journals belong to runtime, never Git.
 
     ``coordinator_writes`` and ``independent_approval`` are the per-installation
@@ -520,6 +595,11 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
     ``coordinator_writes`` is judged against, and ``owners`` the project's
     actor -> principal map, or a callable returning it so the registry is read only
     when the rule needs it (kittrial-5bb.197 review request 01a12894, item 4c).
+
+    ``decision`` (kittrial-5bb.750) is the :func:`merge_gate.decide` answer the caller
+    made for this merge-acquire under the same lock: the rule, row, setting, hold and
+    approval checks are not made again. With none, ``decide`` runs here, judging this
+    call's own arguments (never the installation's files), before the slot is read.
     """
     if not isinstance(p,dict):raise ValueError('Expected object')
     op=p.get('operation')
@@ -593,68 +673,33 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
         atomic(receipt,receipt_record(pending,digest,'complete',id=issue['id'],actor=actor))
         return {'id':issue['id'],'reconciled':False}
     if op not in ('merge-create','merge-check','merge-acquire','merge-release'):raise ValueError('Unknown coordination operation')
+    if op=='merge-acquire':
+        validate_merge_acquire_fields(p)
+        if 'head' in p:
+            import merge_gate
+            merge_gate.check_head(p['head'])
     expected={'operation','task','target'} if op=='merge-acquire' else {'operation'}
-    if set(p)!=expected:
+    if op!='merge-acquire' and set(p)!=expected:
         # Name the fault (kittrial-5bb.97): which fields are unexpected or missing for THIS
         # operation. Caller-supplied names are bounded so an error cannot echo a large payload.
         def names(values):return ', '.join(str(value)[:40] for value in sorted(values, key=str)[:8])
         details=[]
         if set(p)-expected:details.append('unexpected field(s): '+names(set(p)-expected))
         if expected-set(p):details.append('missing field(s): '+names(expected-set(p)))
-        raise ValueError('Invalid merge request fields for %s: %s. merge-acquire takes operation, task and target; '
-                         'merge-create, merge-check and merge-release take only operation. The holder is always '
-                         'the request actor.'%(op,'; '.join(details)))
-    if op=='merge-acquire' and (coordinator_writes or independent_approval):
-        # Slice 7 (kittrial-5bb.197): taking the merge slot is a listed actor of the
-        # project's, when the installation turned the rule on. Judged before the slot
-        # is read or reserved, so a refusal writes nothing. The import is local
-        # because review_workflow imports this module. `owners` is a lazily-read map,
-        # so a plain listed name does not read the registry and a damaged registry
-        # never stops a listed operator (item 4c).
-        from review_workflow import listed_operator_actor,named_rule_actor,CoordinatorRuleRefusal
-        if coordinator_writes and not verified_web_authority and not listed_operator_actor(actor,operators,owners):
-            raise CoordinatorRuleRefusal('merge-acquire refused: the installation setting coordinator_writes is on, so only a '
-                             'listed operator of this project may take the merge slot (or an actor of a listed '
-                             "operator's principal), and %s is neither. An operator turns the rule off with "
-                             '`admin.py coordinator-rules off --rule coordinator_writes --actor OPERATOR`.'
-                             %named_rule_actor(actor))
-        if independent_approval:
-            # Part (b): the slot may only be taken for a contribution another party
-            # approved. The task's review chain is read from the same export every
-            # reader uses; an unknown task falls through to the native refusal below.
-            from lifecycle import read_event_rows
-            from briefing import task_row
-            from review_workflow import require_independent_approval
-            rows=read_event_rows(run)
-            try: issue=task_row(rows,p['task'])
-            except ValueError: issue=None
-            if issue is not None:
-                require_independent_approval(issue,'merge-acquire',p['task'],
-                                             operators=operators,owners=owners,journal=project)
-    if op=='merge-acquire':
-        # A contribution held from integration is not integration-ready (kittrial-5bb.10
-        # item 4): taking the merge slot for it is refused here, BEFORE the slot is read
-        # or reserved, so a refusal writes nothing. A stored hold stays in effect whatever
-        # the switch says, so this check runs with ``review_writes`` ON OR OFF
-        # (kittrial-5bb.10 review item 4): the switch governs WRITING the three operations
-        # (attest/hold/release-hold), never whether a stored hold is honoured. With nothing
-        # stored the export yields no hold and the operation behaves exactly as on main.
-        from lifecycle import read_event_rows
-        from briefing import task_row
-        from review_workflow import project as review_project, integration_hold_sentence, CoordinatorRuleRefusal
-        rows=read_event_rows(run)
-        try: issue=task_row(rows,p['task'])
-        except ValueError as error:
-            # kittrial-5bb.297 review item 4c: a malformed row used to give issue=None
-            # and the hold gate passed - a chain this row carries cannot be read, so
-            # the acquisition is refused until an operator repairs the row. A row
-            # that is merely missing or duplicated keeps its later handling.
-            if 'is malformed' in str(error):
-                raise CoordinatorRuleRefusal('merge-acquire refused for %s: %s. The merge slot is '
-                                             'not taken until an operator repairs the row.'
-                                             %(p['task'],str(error)[:200])) from error
-            issue=None
-        require_unheld_merge_task(issue, p['task'], operators, project)
+        raise ValueError(MERGE_FIELDS_SENTENCE%(op,'; '.join(details)))
+    if op=='merge-acquire' and decision is None:
+        # kittrial-5bb.750: the one merge-gate decision (the installation rules, the exact
+        # task row of kittrial-jszp, the project setting, the hold, closure and the approved
+        # head), judged BEFORE the slot is read or reserved, so a refusal writes nothing. A
+        # caller that already decided under this lock passes ``decision`` instead. A direct
+        # caller's inputs are its own arguments: no installation file is read here, and
+        # `owners` stays a lazily-read map, so a damaged registry never stops a listed
+        # operator (item 4c).
+        import merge_gate
+        decision=merge_gate.decide(p,actor,run,project,
+                                   inputs=merge_gate.GateInputs(coordinator_writes,independent_approval,
+                                                                operators,owners),
+                                   verified_web_authority=verified_web_authority)
     context_path=project/'.merge-context.json'
     if op=='merge-create':
         # Creates the slot, or says it exists; either way a damaged row is put right.
@@ -672,6 +717,12 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
     context=_load_host_json(context_path) if context_path.exists() else None
     if op=='merge-check':
         state['context']=context if context and context['holder']==state.get('holder') else None
+        # kittrial-5bb.750: the project's premerge_requires_head setting and where it came from.
+        import merge_gate
+        setting=merge_gate.settings(project)
+        state['premerge_requires_head']=setting['premerge_requires_head']
+        state['premerge_requires_head_source']=setting['source']
+        if setting.get('warning'):state['premerge_requires_head_warning']=setting['warning']
         return state
     if op=='merge-release':
         if state.get('available'):return {'released':False,'available':True}
@@ -682,9 +733,13 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
     identifier(p['task'])
     if not isinstance(p['target'],str) or not p['target'].strip():raise ValueError('Integration target is required')
     desired={'holder':actor,'task':p['task'],'target':p['target']}
+    # kittrial-5bb.750: the head pinned by the decision, lowercased, only when one was given;
+    # a headless acquire still writes the legacy shape, byte for byte.
+    if decision is not None and decision.head is not None:desired['head']=decision.head
     if not state.get('available'):
         if state.get('holder')==actor:
-            if context!=desired:raise ValueError('Already held with different or missing context; inspect before handoff')
+            if not isinstance(context,dict) or context_identity(context)!=context_identity(desired):
+                raise ValueError('Already held with different or missing context; inspect before handoff')
             return {'acquired':True,'reconciled':True,'context':context}
         return {'acquired':False,'holder':state.get('holder')}
     # Validate task exists before reserving; check native state on retry.
@@ -692,6 +747,13 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
     task_rows=record_json.loads_array_rows(task_raw)
     if task_rows and task_rows[0].get('malformed'):
         raise ValueError('Task %s is malformed: %s' % (p['task'], task_rows[0].get('error') or 'cannot parse row'))
+    if len(task_rows)!=1 or not isinstance(task_rows[0],dict) or task_rows[0].get('id')!=p['task']:
+        # kittrial-jszp: bd resolves a substring of an id, so the row bd shows must BE
+        # the task the checks above judged. Refused before the context or slot is written.
+        from review_workflow import CoordinatorRuleRefusal
+        raise CoordinatorRuleRefusal('merge-acquire refused for %s: the native read of the task did not '
+                                     'return exactly that id. The task id must be exact, so the merge '
+                                     'slot is not taken.'%p['task'])
     atomic(context_path,desired)
     result=json.loads(run(['merge-slot','acquire','--holder',actor,'--json']))
     result['context']=desired if result.get('acquired') else None

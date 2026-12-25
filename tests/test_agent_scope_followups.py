@@ -628,7 +628,12 @@ client.getresponse()
         self.assertEqual(set(ids[1:]), set(seen['filteredFirst']))
         self.assertEqual(len(seen['filteredFirst']), len(set(seen['filteredFirst'])))
         agent_reads = [path for path in seen['reads'] if path.startswith('/v1/agents?')]
-        self.assertEqual(['/v1/accounts'], [path for path in seen['reads'] if path not in agent_reads])
+        # kittrial-5bb.650.4 Slice 2 adds ONE read beside the accounts: the signed-in person's
+        # cross-project scores for the owner's score line under each agent, fired after the rows are
+        # drawn and never once per row (test_web_agent_scores pins that nothing waits for it and
+        # that a redraw reads nothing again).
+        self.assertEqual(['/v1/accounts', '/v1/scores?days=30&limit=50'],
+                         [path for path in seen['reads'] if path not in agent_reads])
         self.assertTrue(agent_reads)
         # the harness wraps the api to page by 2 on the wire
         self.assertTrue(all('limit=2' in path for path in agent_reads))
@@ -705,6 +710,130 @@ client.getresponse()
             self.assertNotIn(private, raw)
 
 
+    def test_account_audit_uses_final_actual_keep_and_revoke_ids(self):
+        def make_account(name):
+            password = name + '-password-1'
+            user_id = self.create_account(self.admin, name, password)
+            token = self.login(name, password)[0]
+            return user_id, token, password
+
+        def make_agent(token, name):
+            aid, _, made = self.agent_secret(token, name=name, projects=[], scopes=['read'])
+            return aid, made['credential']['id']
+
+        def final_with_late_credential(source_id, late_id, call, worker_source_id=None, late_worker_id=None):
+            real_impact = self.service._account_change_impact
+            injected = []
+
+            def impact(user_id, revoke):
+                if not injected:
+                    injected.append(True)
+                    with self.store.lock:
+                        late = copy.deepcopy(self.service.state['credentials'][source_id])
+                        late.update(id=late_id, token_hash=http_auth.token_hash(late_id), revoked=False)
+                        self.service.state['credentials'][late_id] = late
+                        self.service.state['credential_tokens'][late['token_hash']] = late_id
+                        if worker_source_id is not None:
+                            worker = copy.deepcopy(self.service.state['credentials'][worker_source_id])
+                            worker.update(id=late_worker_id, token_hash=http_auth.token_hash(late_worker_id),
+                                          revoked=False)
+                            self.service.state['credentials'][late_worker_id] = worker
+                            self.service.state['credential_tokens'][worker['token_hash']] = late_worker_id
+                return real_impact(user_id, revoke)
+
+            with mock.patch.object(self.service, '_account_change_impact', side_effect=impact):
+                reply = call()
+            self.assertEqual([True], injected)
+            return reply
+
+        def committed_event(action):
+            return next(event for event in reversed(self.service.state['audit'])
+                        if event['action'] == action and event['outcome'] == 'committed')
+
+        def assert_actual_audit(user_id, event, revoke, expected_revoked, expected_kept):
+            actual_revoked = sorted(cid for cid, credential in self.service.state['credentials'].items()
+                                    if credential['user_id'] == user_id and credential['revoked'])
+            actual_kept = sorted(cid for cid, credential in self.service.state['credentials'].items()
+                                 if credential['user_id'] == user_id and not credential['revoked'])
+            self.assertEqual(sorted(expected_revoked), actual_revoked)
+            self.assertEqual(sorted(expected_kept), actual_kept)
+            self.assertEqual(actual_revoked, event['target_credential_ids'])
+            self.assertEqual(actual_kept, event['kept_credential_ids'])
+            self.assertIs(event['revoke_agent_credentials_on_account_change'], revoke)
+
+        with self.subTest(operation='redeem'):
+            user_id, token, _ = make_account('audit-redeem')
+            aid, first_id = make_agent(token, 'Audit redeem')
+            late_id = 'cred_audit_redeem_late'
+            issued = self.request('POST', '/v1/accounts/%s/reset' % user_id,
+                                  {'revoke_agent_credentials_on_account_change': True}, token=self.admin)
+            self.assertEqual(201, issued.status, issued.data)
+            reset_value = issued.data['reset_value']
+            body = {'identifier': 'audit-redeem', 'reset_value': reset_value,
+                    'new_password': 'redeem-new-password'}
+            preview = self.request('POST', '/v1/accounts/reset/redeem', dict(body, preview=True))
+            self.assertEqual(200, preview.status, preview.data)
+            self.assertEqual([first_id], [item['credential_id'] for item in preview.data['agent_credentials']])
+            reply = final_with_late_credential(
+                first_id, late_id,
+                lambda: self.request('POST', '/v1/accounts/reset/redeem', body))
+            self.assertEqual(200, reply.status, reply.data)
+            assert_actual_audit(user_id, committed_event('accounts.reset.redeem'), True,
+                                (first_id, late_id), ())
+
+        policy = self.request('PATCH', '/v1/admin/agent-credential-policy',
+                              {'profile': 'home', 'reason': 'final account audit snapshot test'},
+                              token=self.admin)
+        self.assertEqual(200, policy.status, policy.data)
+        self.assertIs(policy.data['policy']['revoke_agent_credentials_on_account_change'], False)
+
+        with self.subTest(operation='password'):
+            user_id, token, password = make_account('audit-password')
+            _, first_id = make_agent(token, 'Audit password')
+            late_id = 'cred_audit_password_late'
+            body = {'current_password': password, 'new_password': 'password-new-password'}
+            preview = self.request('POST', '/v1/accounts/%s/password' % user_id,
+                                   dict(body, preview=True), token=token)
+            self.assertEqual(200, preview.status, preview.data)
+            self.assertEqual([first_id], [item['credential_id'] for item in preview.data['agent_credentials']])
+            reply = final_with_late_credential(
+                first_id, late_id,
+                lambda: self.request('POST', '/v1/accounts/%s/password' % user_id, body, token=token))
+            self.assertEqual(200, reply.status, reply.data)
+            assert_actual_audit(user_id, committed_event('accounts.password'), False,
+                                (), (first_id, late_id))
+
+        with self.subTest(operation='disable'):
+            user_id, token, _ = make_account('audit-disable')
+            aid, first_id = make_agent(token, 'Audit disable')
+            late_id = 'cred_audit_disable_late'
+            late_worker_id = 'cred_audit_disable_worker_late'
+            membership = self.request('PUT', '/v1/projects/%s/members/%s' % (self.project, user_id),
+                                      {'role': 'owner'}, token=self.admin)
+            self.assertEqual(200, membership.status, membership.data)
+            worker = self.request('POST', '/v1/projects/%s/worker-credentials' % self.project,
+                                  {'label': 'disable audit worker', 'actor': 'audit-disable-worker'},
+                                  token=token)
+            self.assertEqual(201, worker.status, worker.data)
+            worker_id = worker.data['credential']['id']
+            preview = self.request('POST', '/v1/accounts/%s/disable' % user_id,
+                                   {'preview': True}, token=self.admin)
+            self.assertEqual(200, preview.status, preview.data)
+            self.assertEqual([first_id], [item['credential_id'] for item in preview.data['agent_credentials']])
+            reply = final_with_late_credential(
+                first_id, late_id,
+                lambda: self.request('POST', '/v1/accounts/%s/disable' % user_id, {}, token=self.admin),
+                worker_source_id=worker_id, late_worker_id=late_worker_id)
+            self.assertEqual(200, reply.status, reply.data)
+            event = committed_event('accounts.disable')
+            self.assertIn(aid, event['agent_ids'])
+            assert_actual_audit(user_id, event, False, (worker_id, late_worker_id), (first_id, late_id))
+            self.assertTrue(self.service.state['credentials'][worker_id]['revoked'])
+            self.assertTrue(self.service.state['credentials'][late_worker_id]['revoked'])
+            self.assertFalse(self.service.state['credentials'][first_id]['revoked'])
+            self.assertFalse(self.service.state['credentials'][late_id]['revoked'])
+
+
 class AgentScopePinTests(unittest.TestCase):
     """The My agents scope list offers exactly the server's credential scopes (kittrial-5bb.505).
 
@@ -729,9 +858,11 @@ class AgentScopePinTests(unittest.TestCase):
         offered = self.web_scopes()
         names = [scope for scope, _ in offered]
         self.assertEqual(len(names), len(set(names)))
+        # kittrial-5bb.607: a fenced scope (rooms) is never combined with another, so the form's check boxes do
+        # not offer it either, as they do not offer nudges.
         expected = set(http_authority.SCOPE_CAPABILITIES) - {
             http_authority.NUDGES_SCOPE,
             http_authority.VERIFY_SCOPE,
-        }
+        } - http_authority.FENCED_SCOPES
         self.assertEqual(expected, set(names))
         self.assertIn(['records', 'File and change records'], [list(item) for item in offered])

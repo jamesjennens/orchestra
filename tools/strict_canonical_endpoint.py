@@ -382,6 +382,9 @@ def dispatch(canonical, request, tmp, run=None):
             review_writes = None
         if 'review_writes' in parameters:
             options['review_writes'] = review_writes
+        if 'ci_gate' in parameters:
+            from admin import ci_gate_config
+            options['ci_gate'] = ci_gate_config(canonical.path)
         result = work_execute(canonical.path, actor, 'review', args, items, run, **options)
         return envelope(0, json.dumps(result, ensure_ascii=False) + '\n')
     if action in ('work', 'handoff'):
@@ -431,7 +434,18 @@ def dispatch(canonical, request, tmp, run=None):
     if action == 'lifecycle':
         from lifecycle import apply_native
         payload = json.loads(args[0]) if args and isinstance(args[0], str) else None
-        result = apply_native(payload, actor, run)
+        options = {}
+        if 'ci_gate' in inspect.signature(apply_native).parameters:
+            # As endpoint.py does (kittrial-2lqz). The project folder holds the task files the evidence is
+            # checked against, and the operator list decides an override. An older revision keeps its old call.
+            from admin import ci_gate_config, review_workflow_writes
+            config_file = canonical.root / 'deployment.private.json'
+            options['operators'] = (json.loads(config_file.read_text(encoding='utf-8')).get('operators') or []) \
+                if config_file.is_file() else []
+            options['journal'] = canonical.path
+            options['ci_gate'] = ci_gate_config(canonical.path)
+            options['review_writes'] = review_workflow_writes(canonical.root)
+        result = apply_native(payload, actor, run, **options)
         return envelope(0, json.dumps(result, ensure_ascii=False) + '\n')
     if action == 'web-switches':
         # endpoint.py's read of the installation switches (kittrial-5bb.434).
@@ -997,6 +1011,13 @@ def main():
             answer['review_status'] = 409
             answer['review_id'] = error.review_id
             answer['review_answered'] = bool(getattr(error, 'answered', False))
+        try:
+            from run_evidence import RunEvidenceRefusal
+        except ImportError:                    # a revision that predates run evidence (kittrial-2lqz)
+            RunEvidenceRefusal = ()
+        if isinstance(error, RunEvidenceRefusal):
+            answer['stderr'] = 'ValueError: %s\n' % error
+            answer['refused'] = 'run-evidence'
         import actor_names                    # a local import elsewhere in main() shadows the module name
         if isinstance(error, actor_names.TrackerUnreadable):
             # As endpoint.main does: an export that could not be read is a host fault the

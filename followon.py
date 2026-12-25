@@ -382,10 +382,11 @@ def _entry_for(issue, record):
     snapshot drops ``issue_title`` before hashing, so this builds the comment entry
     the same way and hashes it with the same function.
     """
-    from activity import build_entries
+    from activity import build_entries, history_comment_entry_id
     from requirements import content_hash as digest
     entries = build_entries([issue])
-    entry_id = str(issue.get('id')) + '-c' + str(record['comment_id'])
+    # The same bounded ``<issue>-c<comment id>`` the snapshot emits (kittrial-5bb.529 r6, N3).
+    entry_id = history_comment_entry_id(issue.get('id'), record['comment_id'])
     for entry in entries:
         if entry.get('entry_id') == entry_id:
             entry.pop('issue_title', None)

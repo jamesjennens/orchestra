@@ -475,6 +475,224 @@ class ResetLoginNameTests(ServerCase):
               ', '.join('%s median=%.6f' % (kind, medians[kind]) for kind in ('known', 'unknown')))
 
 
+    def test_preview_requires_the_matching_live_token_and_does_not_consume_it(self):
+        alex = self.make_account('alex', 'alex-password-1234')
+        session = self.session('alex', 'alex-password-1234', self.address())
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'Reset preview', 'projects': [], 'scopes': ['read']},
+                            session['bearer'])
+        self.assertEqual(made[0], 201, made[1])
+        aid = made[1]['agent']['id']
+        cid = made[1]['credential']['id']
+        value = self.issue(alex)
+        record = self.service.state['reset_tokens'][http_auth.token_hash(value)]
+        password_before = self.service.state['users'][alex]['password']
+
+        wrong = self.request('POST', '/v1/accounts/reset/redeem',
+                             {'identifier': 'alex', 'reset_value': 'not-the-live-reset-value',
+                              'new_password': 'new-password-1234', 'preview': True},
+                             {'X-Forwarded-For': self.address()})
+        self.assertEqual(wrong[0], 401, wrong[1])
+        self.assertEqual(wrong[1]['error']['message'], 'Invalid or expired reset value')
+        self.assertNotIn('agent_credentials', wrong[1])
+        self.assertFalse(record['used'])
+
+        preview = self.request('POST', '/v1/accounts/reset/redeem',
+                               {'identifier': 'ALEX', 'reset_value': value,
+                                'new_password': 'new-password-1234', 'preview': True},
+                               {'X-Forwarded-For': self.address()})
+        self.assertEqual(preview[0], 200, preview[1])
+        self.assertEqual(preview[1]['id'], alex)
+        self.assertIs(preview[1]['preview'], True)
+        self.assertIs(preview[1]['revoke_agent_credentials_on_account_change'], True)
+        self.assertEqual(preview[1]['agent_credentials'], [
+            {'agent_id': aid, 'agent_name': 'Reset preview', 'credential_id': cid,
+             'disposition': 'revoke'},
+        ])
+        self.assertNotIn(value, json.dumps(preview[1]))
+        self.assertFalse(record['used'])
+        self.assertEqual(self.service.state['users'][alex]['password'], password_before)
+        self.assertFalse(self.service.state['credentials'][cid]['revoked'])
+        self.assertTrue(all(not item['revoked'] for item in self.service.state['sessions'].values()
+                            if item['user_id'] == alex))
+
+        redeemed = self.redeem_body('alex', value, source=self.address())
+        self.assertEqual(redeemed[0], 200, redeemed[1])
+        self.assertTrue(record['used'])
+        self.assertTrue(self.service.state['credentials'][cid]['revoked'])
+        self.assertEqual(self.attempt('alex', 'new-password-1234', self.address())[0], 201)
+
+    def test_another_users_token_gets_the_uniform_refusal_without_impact(self):
+        alex = self.make_account('alex', 'alex-password-1234')
+        other = self.make_account('other', 'other-password-1234')
+        other_session = self.session('other', 'other-password-1234', self.address())
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'Other private agent', 'projects': [], 'scopes': ['read']},
+                            other_session['bearer'])
+        self.assertEqual(made[0], 201, made[1])
+        cid = made[1]['credential']['id']
+        other_value = self.issue(other)
+        digest = http_auth.token_hash(other_value)
+        before_passwords = {uid: self.service.state['users'][uid]['password'] for uid in (alex, other)}
+        before_credentials = {key: item['revoked'] for key, item in self.service.state['credentials'].items()}
+        audit_start = len(self.service.state['audit'])
+        source = self.address()
+        answers = []
+        for value in (other_value, 'unknown-reset-value'):
+            response = self.request('POST', '/v1/accounts/reset/redeem',
+                                    {'identifier': 'alex', 'reset_value': value,
+                                     'new_password': 'new-password-1234', 'preview': True},
+                                    {'X-Forwarded-For': source})
+            status, body, headers = response
+            self.assertEqual(status, 401, body)
+            self.assertNotIn('id', body)
+            self.assertNotIn('preview', body)
+            self.assertNotIn('agent_credentials', body)
+            body = dict(body)
+            body.pop('request_id', None)
+            headers = {name.lower(): header for name, header in headers.items()
+                       if name.lower() not in ('date', 'x-request-id')}
+            answers.append((status, body, headers))
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(answers[0][1]['error'],
+                         {'code': 'unauthenticated', 'message': 'Invalid or expired reset value'})
+        self.assertFalse(self.service.state['reset_tokens'][digest]['used'])
+        self.assertEqual(before_passwords,
+                         {uid: self.service.state['users'][uid]['password'] for uid in (alex, other)})
+        self.assertEqual(before_credentials,
+                         {key: item['revoked'] for key, item in self.service.state['credentials'].items()})
+        for event in self.service.state['audit'][audit_start:]:
+            self.assertNotIn('agent_credentials', event)
+            self.assertNotIn(cid, json.dumps(event))
+            self.assertNotIn(other_value, json.dumps(event))
+
+        rightful = self.request('POST', '/v1/accounts/reset/redeem',
+                                {'identifier': 'other', 'reset_value': other_value,
+                                 'new_password': 'new-password-1234', 'preview': True},
+                                {'X-Forwarded-For': self.address()})
+        self.assertEqual(rightful[0], 200, rightful[1])
+        self.assertEqual(rightful[1]['agent_credentials'][0]['credential_id'], cid)
+        self.assertFalse(self.service.state['reset_tokens'][digest]['used'])
+
+    def test_redeem_has_no_redeemer_revocation_override(self):
+        alex = self.make_account('alex', 'alex-password-1234')
+        session = self.session('alex', 'alex-password-1234', self.address())
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'No redeemer override', 'projects': [], 'scopes': ['read']},
+                            session['bearer'])
+        self.assertEqual(made[0], 201, made[1])
+        cid = made[1]['credential']['id']
+        value = self.issue(alex)
+        record = self.service.state['reset_tokens'][http_auth.token_hash(value)]
+        password_before = self.service.state['users'][alex]['password']
+        exact_base = {'reset_value': value, 'new_password': 'new-password-1234'}
+        body_base = dict(exact_base, identifier='alex')
+        overrides = (
+            ('revoke_agent_credentials_on_account_change', False),
+            ('revoke_agent_credentials_on_account_change', True),
+            ('keep', True),
+            ('revoke', False),
+        )
+        for route, base in (('exact', exact_base), ('body', body_base)):
+            for field, choice in overrides:
+                with self.subTest(route=route, field=field, choice=choice):
+                    path = '/v1/accounts/%s/reset/redeem' % alex if route == 'exact' else \
+                        '/v1/accounts/reset/redeem'
+                    response = self.request('POST', path, dict(base, **{field: choice}),
+                                            {'X-Forwarded-For': self.address()})
+                    self.assertEqual(response[0], 422, response[1])
+                    self.assertEqual(response[1]['error']['code'], 'invalid_payload')
+                    self.assertFalse(record['used'])
+                    self.assertFalse(self.service.state['credentials'][cid]['revoked'])
+                    self.assertEqual(self.service.state['users'][alex]['password'], password_before)
+            for bad_preview in ('true', 1, None):
+                with self.subTest(route=route, preview=bad_preview):
+                    path = '/v1/accounts/%s/reset/redeem' % alex if route == 'exact' else \
+                        '/v1/accounts/reset/redeem'
+                    response = self.request('POST', path, dict(base, preview=bad_preview),
+                                            {'X-Forwarded-For': self.address()})
+                    self.assertEqual(response[0], 422, response[1])
+                    self.assertFalse(record['used'])
+            path = '/v1/accounts/%s/reset/redeem' % alex if route == 'exact' else \
+                '/v1/accounts/reset/redeem'
+            preview = self.request('POST', path, dict(base, preview=True),
+                                   {'X-Forwarded-For': self.address()})
+            self.assertEqual(preview[0], 200, preview[1])
+            self.assertIs(preview[1]['preview'], True)
+            self.assertFalse(record['used'])
+            self.assertFalse(self.service.state['credentials'][cid]['revoked'])
+
+        redeemed = self.request('POST', '/v1/accounts/reset/redeem', body_base,
+                                {'X-Forwarded-For': self.address()})
+        self.assertEqual(redeemed[0], 200, redeemed[1])
+        self.assertTrue(record['used'])
+        self.assertTrue(self.service.state['credentials'][cid]['revoked'])
+
+    def test_concurrent_redeem_has_one_winner_and_one_uniform_refusal(self):
+        alex = self.make_account('alex', 'old-password-1234')
+        value = self.issue(alex)
+        record = self.service.state['reset_tokens'][http_auth.token_hash(value)]
+        control = self.redeem_body('alex', 'not-the-live-token', new='control-password-1234',
+                                   source=self.address())
+        self.assertEqual(control[0], 401, control[1])
+        audit_start = len(self.service.state['audit'])
+        gate = threading.Barrier(2)
+        real_hash = http_auth.token_hash
+
+        def synchronized_hash(token):
+            digest = real_hash(token)
+            if token == value:
+                gate.wait(timeout=10)
+            return digest
+
+        passwords = ('first-racer-password-1234', 'second-racer-password-1234')
+        results = [None, None]
+
+        def redeem(index):
+            try:
+                results[index] = self.redeem_body('alex', value, new=passwords[index],
+                                                  source=self.address())
+            except BaseException as error:
+                results[index] = error
+
+        with mock.patch.object(http_auth, 'token_hash', side_effect=synchronized_hash):
+            threads = [threading.Thread(target=redeem, args=(index,), daemon=True)
+                       for index in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        for result in results:
+            self.assertIsInstance(result, tuple, result)
+        self.assertEqual(sorted(result[0] for result in results), [200, 401])
+        winner_index = 0 if results[0][0] == 200 else 1
+        loser_index = 1 - winner_index
+        winner, loser = results[winner_index], results[loser_index]
+        self.assertIs(winner[1]['password_set'], True)
+        self.assertNotIn('agent_credentials', loser[1])
+
+        def normalized(response):
+            status, body, headers = response
+            body = dict(body)
+            body.pop('request_id', None)
+            headers = {name.lower(): header for name, header in headers.items()
+                       if name.lower() not in ('date', 'x-request-id')}
+            return status, body, headers
+
+        self.assertEqual(normalized(control), normalized(loser))
+        self.assertTrue(record['used'])
+        stored_password = self.service.state['users'][alex]['password']
+        self.assertTrue(http_auth.verify_password(stored_password, passwords[winner_index]))
+        self.assertFalse(http_auth.verify_password(stored_password, passwords[loser_index]))
+        self.assertFalse(http_auth.verify_password(stored_password, 'old-password-1234'))
+        events = [event for event in self.service.state['audit'][audit_start:]
+                  if event['action'] == 'accounts.reset.redeem']
+        self.assertEqual(sorted(event['outcome'] for event in events), ['committed', 'denied'])
+        self.assertEqual(self.attempt('alex', passwords[winner_index], self.address())[0], 201)
+        self.assertEqual(self.attempt('alex', passwords[loser_index], self.address())[0], 401)
+
+
 class ResetDeletionTests(ServerCase):
     def issue(self, user_id):
         status, issued, _ = self.request('POST', '/v1/accounts/%s/reset' % user_id, {}, self.admin['bearer'], key=True)
