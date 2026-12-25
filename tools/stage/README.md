@@ -35,6 +35,9 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
 - **Every check there has 600 seconds** (for `pm_deliver.py` too). After that the run is refused and names the
   check. What was started there may still be running, so look before you remove a partial folder: a last
   check that was only slow can still give the folder its final name, but there is no receipt for it.
+- **Send stderr to a file, not into a pipe.** What still runs after that limit keeps our stderr open. A caller
+  that reads stderr through a pipe (`2>&1 | tee`, `capture_output=True`) then waits until that sudo or ssh
+  exits, long after the program itself has ended.
 - **The last call compares paths, not contents, at the rename.** An account that can write in the parent of
   the destination, its own, can put another real folder in the place of the checked one just before the rename.
   The stage then reports success. `stage.py type` checks the contents again and refuses, as they do not match the
