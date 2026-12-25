@@ -76,7 +76,7 @@ on S are dropped, and an S that names no new folder (empty, `.`, `..`, `/`) is r
 runs. The same holds for `--keep-stage`, and the receipt may not lie inside that folder.
 
 `stage.py` checks `--receipt` first. If that argument is itself refused (empty, inside SRC, not a receipt, in a
-folder that cannot be written, `.` or `..`, or a name that ends in `/`, `.used` or `.void`), nothing changes, and a receipt that
+folder that cannot be written, `.` or `..`, a path with a `..` in it whose folder is not there, or a name that ends in `/`, `.used` or `.void`), nothing changes, and a receipt that
 is there stays. Otherwise an older receipt there becomes `R.void`, and only then is anything else checked. If
 `R.void` is there and is no receipt, it is left alone and the older R is removed. R is also removed when it cannot
 be renamed (a full disk, say). If that fails too, the run is refused and says that R may still be usable. Every argument is checked
