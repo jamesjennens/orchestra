@@ -863,11 +863,37 @@ class EmitTests(Case):
                           (text.replace('"evidence": {}', '"evidence": {"a": NaN}'), 'NaN or Infinity'),
                           (text.replace('"evidence": {}', '"evidence": {"a": -Infinity}'), 'NaN or Infinity'),
                           (text + text, 'not valid JSON'), ('', 'not valid JSON'), ('\xff', 'not valid JSON'),
-                          ('[' * 5000, 'nested too deeply'), ('[]', 'not a JSON object'),
+                          ('[]', 'not a JSON object'),
                           ('null', 'not a JSON object')):
             with self.subTest(raw=raw[:30]):
                 self.check_refused(3, word, rig.emit(raw.encode('latin-1')))
+        answer = rig.emit(b'[' * 5000)  # which of the two is found first depends on the version of Python
+        self.check_refused(3, 'nested too deeply' if 'nested' in answer[2] else 'not valid JSON', answer)
         self.assertFalse((rig.home / EVENTS).exists())
+
+    def test_deeply_nested_json_is_refused_and_is_a_damaged_line(self):
+        """Valid JSON. How much of it the parser takes depends on the version of Python; the answer does not."""
+        for depth in (500, 3000):
+            nested = '[' * depth + ']' * depth
+            with self.subTest(depth=depth, what='emit'):
+                rig = Rig(self)
+                text = json.dumps(report(session='deep')).replace('"deep"', nested)
+                self.assertLess(len(text), 8192)
+                self.check_refused(3, 'donewatch: refused: ', rig.emit(text.encode()))
+                self.assertFalse((rig.home / EVENTS).exists())
+            for line in (text, json.dumps(marker(session='deep')).replace('"deep"', nested)):
+                with self.subTest(depth=depth, what='line', line=line[:30]):
+                    self.assertIn(nested, line)
+                    rig = Rig(self)
+                    rig.add(marker())
+                    with open(rig.home / EVENTS, 'ab') as handle:
+                        handle.write(line.encode() + b'\n')
+                    rig.add(marker('BLOCKED-t1.md', 2, 'BLOCKED'))
+                    ledger = rig.ledger()
+                    called(ledger.catch_up)
+                    self.assertEqual(2, len(ledger.progress.lines[ID]['paths']))
+                    self.assertEqual([1], [json.loads(raw)['evidence']['count'] for raw in rig.lines(EVENTS)
+                                           if b'CANNOT-CHECK' in raw])
 
     def test_every_value_is_checked(self):
         rig = Rig(self)
