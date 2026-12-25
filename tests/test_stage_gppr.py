@@ -600,6 +600,23 @@ class LinkTests(StageCase):
                 self.assertFalse(os.path.lexists(final), 'something got the final name')
                 self.assertFalse(self.receipt.exists())
 
+    def test_an_in_folder_swapped_for_a_link_at_the_rename_is_refused(self):
+        """Item 2 (outside attack r2, re-check): the lane swaps partial/in for a link after the last check and
+        before mv. Here a one-shot mv first on the PATH there does the swap, then the real mv runs."""
+        late = self.tmp / 'late'
+        late.mkdir()
+        target = self.outside / 'in'
+        target.mkdir()
+        real = shutil.which('mv')
+        self.script(late / 'mv', 'if [ ! -e %(flag)s ]; then : > %(flag)s; p=$3\n'
+                    '  %(mv)s -- "$p/in" "$p/in.moved"; ln -s %(target)s "$p/in"; fi\nexec %(mv)s "$@"' % {
+                        'flag': shlex.quote(str(late / 'done')), 'mv': shlex.quote(real),
+                        'target': shlex.quote(str(target))})
+        self.env['PATH'] = self.env['PATH'].replace(str(self.bin), str(self.bin) + ':' + str(late), 1)
+        self.assertRefused(self.task(), 'not where it was looked at')
+        self.assertTrue((late / 'done').exists(), 'the swap did not run')
+        self.assertFalse(self.receipt.exists())
+
     def test_a_home_folder_reached_through_a_link_stages_by_its_physical_path(self):
         real = self.tmp / 'real-home'
         real.mkdir()
