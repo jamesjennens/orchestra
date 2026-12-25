@@ -3068,14 +3068,44 @@ class StartHold:
                 os.close(fd)
 
 
+# kittrial-kmzx r4b C-OM4-01: put before the text of HELPER_PY in the same -c program: os.fstat reports another owner
+# for one file (matched by device and inode) and is unchanged for every other file.
+OTHER_OWNER_PRELUDE = """import os as _o
+_real = _o.fstat
+_want = _o.lstat(%r)
+def _fstat(fd):
+    st = _real(fd)
+    if (st.st_dev, st.st_ino) != (_want.st_dev, _want.st_ino):
+        return st
+    v = list(st)
+    v[4] = st.st_uid + 1
+    return _o.stat_result(v)
+_o.fstat = _fstat
+"""
+
+
+def helper_text(script):
+    """The Python program orc.sh keeps in HELPER_PY='...' (it has no single quote, so the shell changes nothing)."""
+    whole = Path(script).read_text()
+    start = whole.index("\nHELPER_PY='") + len("\nHELPER_PY='")
+    return whole[start:whole.index("'", start)]
+
+
 def give_to_another_user(path):
-    """Make ``path`` owned by a user id that is not this process's, or skip the test. As root: chown. Otherwise
-    through a user namespace that maps one of this user's subordinate ids (newuidmap, newgidmap, /etc/subuid)."""
+    """Try to make ``path`` owned by a user id that is not this process's; returns whether it is now. As root: chown.
+    Otherwise through a user namespace that maps one of this user's subordinate ids (newuidmap, newgidmap,
+    /etc/subuid). Many hosts allow neither (CI 51831114490): then the answer is False, never a skip."""
     if root_here():
-        os.chown(str(path), 65534, 65534)
-        return
+        try:
+            os.chown(str(path), 65534, 65534)
+        except OSError:                          # root without CAP_CHOWN (a container)
+            pass
+        return os.stat(str(path)).st_uid != os.getuid()
     import pwd
-    me = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        me = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:                             # a user id without a passwd entry
+        me = str(os.getuid())
 
     def first_sub(table, uid):
         try:
@@ -3089,32 +3119,30 @@ def give_to_another_user(path):
     subuid, subgid = first_sub('/etc/subuid', os.getuid()), first_sub('/etc/subgid', os.getgid())
     tools = [shutil.which(t) for t in ('unshare', 'newuidmap', 'newgidmap')]
     if subuid is None or subgid is None or not all(tools):
-        raise unittest.SkipTest('no way to make a file of another user here (not root; no unshare/newuidmap/'
-                                'newgidmap or no subordinate ids)')
+        return False
     child = subprocess.Popen([tools[0], '-U', 'sh', '-c', 'read go; chown 1:1 "$1"', 'sh', str(path)],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         own = os.readlink('/proc/self/ns/user')
         end = time.time() + 10
-        while time.time() < end:
+        while time.time() < end and child.poll() is None:
             try:
                 if os.readlink('/proc/%d/ns/user' % child.pid) != own:
                     break
             except OSError:
                 pass
             time.sleep(0.05)
-        maps = [subprocess.run([tools[1], str(child.pid), '0', str(os.getuid()), '1', '1', str(subuid), '1'],
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT),
-                subprocess.run([tools[2], str(child.pid), '0', str(os.getgid()), '1', '1', str(subgid), '1'],
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)]
-        out, _ = child.communicate(b'go\n', timeout=30)
+        for tool, mine, sub in ((tools[1], os.getuid(), subuid), (tools[2], os.getgid(), subgid)):
+            subprocess.run([tool, str(child.pid), '0', str(mine), '1', '1', str(sub), '1'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child.communicate(b'go\n', timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
     finally:
         if child.poll() is None:
             child.kill()
-            child.wait()
-    if any(m.returncode for m in maps) or child.returncode or os.stat(str(path)).st_uid == os.getuid():
-        raise unittest.SkipTest('could not make a file of another user here: %s %s' % (
-            b' '.join(m.stdout for m in maps).decode(errors='replace'), out.decode(errors='replace')))
+            child.communicate()
+    return os.stat(str(path)).st_uid != os.getuid()
 
 
 class AdmissionBindingR4(TwoMachines):
@@ -3202,11 +3230,27 @@ class AdmissionBindingR4(TwoMachines):
         self.plant('%d 2\n' % self.apid)
         self.gate_waits('a record at epoch 2 while the marker says epoch 1')
 
+    def helper_admit(self, prelude=''):
+        """(exit code, output) of the real  helper admit  of the orc.sh under test on gate.admit, after ``prelude``."""
+        orc = self.p.here / 'orc.sh'
+        done = subprocess.run([sys.executable, '-I', '-c', prelude + helper_text(orc), 'admit', str(self.ga),
+                               str(self.p.base / 'orc.lock'), str(orc)],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        return done.returncode, done.stdout.decode(errors='replace')
+
     def test_a_record_owned_by_another_user_is_refused(self):
+        # kittrial-kmzx r4b C-OM4-01: the owner rule is checked on every host, without privileges and without a skip.
+        # The control: this very record, of this user, is admitted, so the refusal below is for its owner alone.
         self.plant('%d 1\n' % self.apid)
         os.chmod(str(self.ga), 0o644)
-        give_to_another_user(self.ga)
-        self.gate_waits('a record owned by another user')
+        self.assertEqual(self.helper_admit(), (0, '%d 1\n' % self.apid))
+        rc, out = self.helper_admit(OTHER_OWNER_PRELUDE % str(self.ga))
+        self.assertEqual(rc, 1, 'a record owned by another user was admitted: %s' % out)
+        self.assertIn('not a regular file of this user (owner %d)' % (os.geteuid() + 1), out)
+        # In addition, where the host lets this user really change the owner: the whole gate. Where it does not, the
+        # test ends here without a skip: the stand-in above has already checked the rule.
+        if give_to_another_user(self.ga):
+            self.gate_waits('a record owned by another user')
 
     def test_a_base_folder_writable_by_its_group_is_refused(self):
         os.chmod(str(self.p.base), 0o770)
