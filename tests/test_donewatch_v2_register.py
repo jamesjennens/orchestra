@@ -7,6 +7,7 @@ import ast
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -403,22 +404,47 @@ class MigrationTests(Case):
         self.assertEqual([SAMPLE], [donewatch.line_text(one) for one in found.lines])
         self.assertEqual(('migration-list', []), (found.lines[0].source, found.refused))
 
-    def test_the_other_names_of_a_folder_add_nothing_beside_a_done(self):
+    def test_the_other_names_of_a_task_add_nothing_beside_its_done(self):
         out = ROOT + '/t1/out/'
-        found = markers(out + 'BLOCKED-t1.md', out + 'QUESTION-zz.md', out + 'DONE-t1', out + 'DONE-t1b')
+        found = markers(out + 'BLOCKED-t1.md', out + 'QUESTION-1-t1b.md', out + 'DONE-t1', out + 'DONE-t1b')
         self.assertEqual(['t1', 't1b'], [one.tag for one in found.lines])
         self.assertEqual([3, 4], [one.number for one in found.lines])
 
-    def test_a_folder_without_a_done_takes_the_first_blocked_and_then_the_first_question(self):
+    def test_a_name_without_a_done_gives_its_tag(self):
         out = ROOT + '/t1/out/'
-        for names, tag in ((['QUESTION-q.md', 'BLOCKED-b.md', 'BLOCKED-c.md'], 'b'), (['BLOCKED-b'], 'b'),
-                           (['QUESTION-q.md', 'QUESTION-r.md'], 'q'), (['QUESTIONS-q.md'], 'q'),
+        for names, tag in ((['BLOCKED-b.md'], 'b'), (['BLOCKED-b'], 'b'),
+                           (['QUESTION-q.md'], 'q'), (['QUESTIONS-q.md'], 'q'),
                            (['QUESTION-2-q.md'], 'q'), (['QUESTION-q-2.md'], 'q'), (['QUESTION-q-2'], 'q'),
                            (['QUESTION-k755r5.md'], 'k755r5'), (['QUESTION-7.md'], '7'),
                            (['BLOCKED-b-2.md'], 'b-2'), (['BLOCKED-b.md.md'], 'b.md')):
             with self.subTest(names=names):
                 found = markers(*[out + name for name in names])
                 self.assertEqual(([tag], []), ([one.tag for one in found.lines], found.refused))
+
+    def test_every_task_of_a_shared_folder_gets_its_line(self):
+        out, long_name = ROOT + '/shared/out/', 'BLOCKED-' + 'a' * 65
+        for names, wanted in (
+                (['DONE-k1', 'BLOCKED-k2.md'], ['k1', 'k2']), (['BLOCKED-k1.md', 'BLOCKED-k2.md'], ['k1', 'k2']),
+                (['QUESTION-k1.md', 'QUESTION-k2.md'], ['k1', 'k2']), (['DONE-k1', 'QUESTION-2-k2.md'], ['k1', 'k2']),
+                (['DONE-k1', 'BLOCKED-k10.md'], ['k1', 'k10']), (['BLOCKED-k1.md', 'BLOCKED-k10.md'], ['k1', 'k10']),
+                (['QUESTION-q.md', 'BLOCKED-b.md', 'BLOCKED-c.md'], ['b', 'c', 'q']),
+                # what belongs to a line adds nothing
+                (['BLOCKED-k1.md', 'BLOCKED-k1-2.md', 'QUESTION-1-k1.md'], ['k1']),
+                (['QUESTION-k1.md', 'BLOCKED-k1-2.md'], ['k1']), (['DONE-k1', 'BLOCKED-k1-b.md'], ['k1']),
+                (['DONE-k1', 'BLOCKED-k2.md', 'BLOCKED-k2-2.md'], ['k1', 'k2'])):
+            for order in itertools.permutations(names):
+                with self.subTest(order=order):
+                    found = markers(*[out + name for name in order])
+                    self.assertEqual((wanted, []), (sorted(one.tag for one in found.lines), found.refused))
+        found = markers(out + long_name, out + 'BLOCKED-k2.md', out + long_name + 'b', out + 'BLOCKED-k2-' + 'a' * 65)
+        self.assertEqual((['k2'], [(1, 'bad-tag'), (3, 'bad-tag')]),
+                         ([one.tag for one in found.lines], reasons(found.refused)))
+
+    def test_blocked_stands_for_a_tag_that_a_question_gives_too(self):
+        out = ROOT + '/shared/out/'
+        for names, number in ((['QUESTION-k1.md', 'BLOCKED-k1.md'], 2), (['BLOCKED-k1.md', 'QUESTION-k1.md'], 1)):
+            found = markers(*[out + name for name in names + ['QUESTION-k2.md']])
+            self.assertEqual([('k1', number), ('k2', 3)], [(one.tag, one.number) for one in found.lines])
 
     def test_a_done_keeps_its_whole_name_as_the_tag(self):
         found = markers(ROOT + '/t1/out/DONE-t1.md', ROOT + '/t2/out/DONE-t-2')
