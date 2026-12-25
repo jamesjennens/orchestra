@@ -171,6 +171,20 @@ class PullTests(PullCase):
         self.assertEqual(list(self.target.iterdir()), [])
         self.assertEqual(self.calls('ssh'), [])
 
+    def test_a_target_whose_parent_is_or_passes_through_a_link_is_refused(self):
+        """Item 2 (M2, PM ruling): --to never goes through a symbolic link here either."""
+        outside = self.tmp / 'outside'
+        (outside / 'sub').mkdir(parents=True)
+        (outside / 'keep.txt').write_text('mine\n', encoding='utf-8')
+        link = self.tmp / 'shelf_link'
+        link.symlink_to(outside)
+        before = shared.snapshot(outside)
+        for to in (link / 'got', link / 'sub' / 'got'):
+            with self.subTest(str(to)):
+                self.assertRefused(self.pull(to=to), 'link')
+                self.assertEqual(shared.snapshot(outside), before)
+        self.assertEqual(self.calls('ssh'), [])
+
     def test_files_the_lanes_sums_do_not_list_are_refused_unless_they_are_allowed(self):
         (self.out / 'logs' / 'late.log').write_text('late\n', encoding='utf-8')
         ran = self.pull()

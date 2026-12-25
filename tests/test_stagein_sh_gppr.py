@@ -24,7 +24,7 @@ class StageinTests(shared.StageCase):
         super().setUp()
         self.fill()
         self.kept = self.tmp / 'stages' / 'one'
-        self.dest = self.tmp / 'far' / 'dest'
+        self.dest = self.home / 'far' / 'dest'
 
     def shell(self, name, body):
         """Source stagein.sh in a caller that has its own SRC, S, U, D and I, and run body."""

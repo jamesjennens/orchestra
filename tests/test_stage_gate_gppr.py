@@ -200,6 +200,24 @@ class GateTests(GateCase):
                 self.assertNotTyped(self.gate())
                 shutil.rmtree(self.job)
 
+    def test_an_in_folder_that_is_a_link_is_refused(self):
+        """Item 2 (M2): in/ moved aside and a link put in its place."""
+        self.assertRan(self.task())
+        (self.job / 'in').rename(self.job / 'in_moved')
+        (self.job / 'in').symlink_to('in_moved')
+        self.assertNotTyped(self.gate(), 'link')
+        self.assertTrue(self.receipt.exists())
+
+    def test_a_folder_whose_physical_path_changed_is_refused(self):
+        """Item 2 (M2): in/ is no link, but the folder above it is; the receipt has the physical path."""
+        self.assertRan(self.task())
+        self.job.rename(self.job.parent / 'job-real')
+        self.job.symlink_to('job-real')
+        for dest in ('work/job/in', self.job / 'in'):
+            with self.subTest(str(dest)):
+                self.assertNotTyped(self.gate(dest=dest), str(self.job.parent / 'job-real' / 'in'))
+        self.assertTrue(self.receipt.exists())
+
     def test_a_failed_sudo_or_a_noisy_answer_is_refused(self):
         self.assertRan(self.task())
         for rule in ({'exit': 1}, {'front': 'welcome\n'}, {'end': 'bye\n'}):

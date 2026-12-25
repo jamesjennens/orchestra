@@ -145,7 +145,7 @@ class StageCase(unittest.TestCase):
     maxDiff = None
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix='gppr-'))
+        self.tmp = Path(tempfile.mkdtemp(prefix='gppr-')).resolve()     # physical: the tools record physical paths
         self.addCleanup(shutil.rmtree, str(self.tmp))
         self.addCleanup(unlock, str(self.tmp))
         self.base = self.tmp / 'standins'
@@ -272,7 +272,7 @@ class StageTests(StageCase):
     def test_a_writable_source_is_unchanged_too(self):
         self.fill()
         before = snapshot(self.source)
-        self.assertRan(self.into(self.tmp / 'dest'))
+        self.assertRan(self.into(self.home / 'dest'))
         self.assertEqual(snapshot(self.source), before)
 
     def test_every_failure_is_refused_with_nothing_under_the_final_name(self):
@@ -387,7 +387,7 @@ class StageTests(StageCase):
 
     def test_a_destination_is_an_argument_and_never_shell_text(self):
         self.fill()
-        dest = self.tmp / 'far' / "it's $(touch hit) `touch hit`; x"
+        dest = self.home / 'far' / "it's $(touch hit) `touch hit`; x"
         self.assertRan(self.into(dest))
         self.assertTrue((dest / 'TASK-x.md').is_file())
         self.assertEqual([p for p in self.tmp.rglob('hit')], [])
@@ -401,27 +401,85 @@ class StageTests(StageCase):
     def test_keep_stage_keeps_what_was_sent(self):
         self.fill()
         kept = self.tmp / 'stages' / 'one'
-        self.assertRan(self.into(self.tmp / 'dest', '--keep-stage', kept))
-        self.assertEqual(tree(kept), tree(self.tmp / 'dest'))
-        self.assertEqual(digest(kept / 'SHA256SUMS.stage'), digest(self.tmp / 'dest' / 'SHA256SUMS.stage'))
+        self.assertRan(self.into(self.home / 'dest', '--keep-stage', kept))
+        self.assertEqual(tree(kept), tree(self.home / 'dest'))
+        self.assertEqual(digest(kept / 'SHA256SUMS.stage'), digest(self.home / 'dest' / 'SHA256SUMS.stage'))
         self.assertEqual((kept / 'TASK-x.md').stat().st_mode & 0o222, 0)
         before = snapshot(kept)
-        self.assertRefused(self.into(self.tmp / 'dest2', '--keep-stage', kept), str(kept))
+        self.assertRefused(self.into(self.home / 'dest2', '--keep-stage', kept), str(kept))
         self.assertEqual(snapshot(kept), before)
 
     def test_keep_stage_is_gone_after_a_failure_so_the_retry_works(self):
         self.fill()
         kept = self.tmp / 'one'
         self.rules({'sudo3': {'exit': 1}})
-        self.assertRefused(self.into(self.tmp / 'dest', '--keep-stage', kept))
+        self.assertRefused(self.into(self.home / 'dest', '--keep-stage', kept))
         self.assertFalse(kept.exists())
         self.rules({})
-        self.assertRan(self.into(self.tmp / 'dest', '--keep-stage', kept))
+        self.assertRan(self.into(self.home / 'dest', '--keep-stage', kept))
 
     def test_nothing_is_written_inside_the_source(self):
         self.fill()
-        self.assertRefused(self.into(self.tmp / 'dest', '--keep-stage', self.source / 'kept'), 'inside')
+        self.assertRefused(self.into(self.home / 'dest', '--keep-stage', self.source / 'kept'), 'inside')
         self.assertFalse((self.source / 'kept').exists())
+
+
+@posix_only
+class LinkTests(StageCase):
+    """Item 2 (M2): nothing lands outside the lane's home folder, and no link below it is followed.
+
+    Each refusal comes from the first call, before anything is unpacked: the folder outside is unchanged and
+    holds no partial folder, and there is no tar call.
+    """
+
+    def setUp(self):
+        need(self, 'stage.py', 'type')
+        super().setUp()
+        self.fill()
+        self.outside = self.tmp / 'outside'
+        self.outside.mkdir()
+        (self.outside / 'keep.txt').write_text('mine\n', encoding='utf-8')
+
+    def assertNothingOutside(self, ran, before, *words):
+        self.assertRefused(ran, *words)
+        self.assertEqual(snapshot(self.outside), before)
+        self.assertEqual(len(self.calls('sudo')), 1, 'more than the first call ran')
+        self.assertFalse(self.receipt.exists())
+
+    def test_task_refuses_a_work_folder_that_is_a_link(self):
+        (self.home / 'work').symlink_to(self.outside)
+        self.assertNothingOutside(self.task(), snapshot(self.outside), 'link')
+
+    def test_into_refuses_a_link_anywhere_below_the_home_folder(self):
+        for dest, link in (('linkdir/landed', 'linkdir'), ('a/linkdir/b/landed', 'a/linkdir'),
+                           (str(self.home / 'linkdir' / 'landed'), 'linkdir')):
+            with self.subTest(dest):
+                self.forget_calls()
+                (self.home / link).parent.mkdir(parents=True, exist_ok=True)
+                (self.home / link).symlink_to(self.outside)
+                try:
+                    self.assertNothingOutside(self.into(dest), snapshot(self.outside), 'link')
+                finally:
+                    (self.home / link).unlink()
+
+    def test_into_refuses_a_destination_outside_the_home_folder(self):
+        for dest in (self.outside / 'landed', self.outside / 'new' / 'landed'):
+            with self.subTest(str(dest)):
+                self.forget_calls()
+                self.assertNothingOutside(self.into(dest), snapshot(self.outside), 'home folder')
+
+    def test_a_home_folder_reached_through_a_link_stages_by_its_physical_path(self):
+        real = self.tmp / 'real-home'
+        real.mkdir()
+        (self.base / 'homes' / 'lane3').symlink_to(real)
+        ran = self.assertRan(self.task(user='lane3'))
+        inside = real / 'work' / 'job' / 'in'
+        self.assertTrue((inside / 'TASK-x.md').is_file())
+        self.assertEqual(ran.stdout, 'staged %s stage=%s files=5\n' % (inside, digest(inside / 'SHA256SUMS.stage')[:8]))
+        self.assertEqual(json.loads(self.receipt.read_text(encoding='utf-8'))['dest'], str(inside))
+        gate = self.program('stage.py', 'type', '--user', 'lane3', '--dest', 'work/job/in', '--receipt',
+                            self.receipt, '--', 'sh', '-c', 'exit 9')
+        self.assertEqual(gate.returncode, 9, gate.stderr)
 
 
 @posix_only
@@ -435,8 +493,8 @@ class SumsTests(StageCase):
     def both(self):
         """Stage the source with task and with into; the two staged folders."""
         self.assertRan(self.task())
-        self.assertRan(self.into(self.tmp / 'dest'))
-        return [self.home / 'work' / 'job' / 'in', self.tmp / 'dest']
+        self.assertRan(self.into(self.home / 'dest'))
+        return [self.home / 'work' / 'job' / 'in', self.home / 'dest']
 
     def test_nested_sums_files_arrive_and_are_listed(self):
         self.fill()
