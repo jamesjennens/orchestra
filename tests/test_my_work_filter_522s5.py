@@ -34,6 +34,7 @@ import test_http_web  # noqa: E402
 WEB = Path(os.environ.get('KITTRIAL_522S5_WEB') or ROOT / 'web' / 'js')
 GOLDEN = TESTS / 'fixtures' / 'my_work_unfiltered_54b3f6e0.json'
 GOLDEN_SHA256 = 'dd75d142e6d660d4ff04e38d31c7f96ee617921e9008fb34edb8fc4cc1e7f3ab'
+CSS = WEB.parent / 'css' / 'app.css'
 BASE = '54b3f6e0bc5129e3d611b0f7d954ac61cdea42e9'
 VARIANTS = ('owner/complete', 'owner/incomplete', 'viewer/complete', 'viewer/incomplete')
 ROLES = ('viewer', 'contributor', 'coordinator', 'owner', 'superuser')
@@ -433,6 +434,20 @@ class WhatMyWorkDidNotRead(Case):
         web = re.findall(r'^const ME_WORK_MAX_PROJECTS = (\d+);', (WEB / 'views' / 'work.js').read_text(encoding='utf-8'), re.M)
         self.assertEqual(1, len(server))
         self.assertEqual(server, web)
+
+
+class TheStyleRules(Case):
+    """The two rules the control needs of web/css/app.css; tests/test_look_522s5.py measures the first in a browser."""
+
+    def rule(self, selector):
+        css = CSS.read_text(encoding='utf-8')
+        found = re.findall(r'^%s \{ (.*?) \}$' % re.escape(selector), css, re.M)
+        self.assertEqual(1, len(found), selector)
+        return css, dict(part.split(': ', 1) for part in found[0].rstrip(';').split('; '))
+
+    def test_select_never_outgrows_its_row(self):
+        """F1: a select as wide as its longest project name still ends at the page's edge."""
+        self.assertEqual({'width': 'auto', 'max-width': '100%', 'min-width': '0'}, self.rule('.filters select')[1])
 
 
 class ClientAccessMatrix(Case):

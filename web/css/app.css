@@ -224,7 +224,7 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
 .toolbar select { width: auto; }
 /* A row of filters (Reviews' "Show" select); wraps on the phone. */
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.filters select { width: auto; }
+.filters select { width: auto; max-width: 100%; min-width: 0; }
 /* A labelled filter in that row (kittrial-5bb.522 slice 3, the Agents tab): label and select side by side, so the
    phone rule below sizes the select's width, never its height. */
 .filters .filter-choice { display: inline-flex; align-items: center; gap: var(--s-1); }
