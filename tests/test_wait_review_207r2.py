@@ -706,6 +706,26 @@ class R12T4bOneTickShort(R12T4bOneSlowSave):
         with self.assertRaisesRegex(AssertionError, 'not greater than or equal to'):
             self.pinned(short=0.06)
 
+    # kittrial-18lv: two ticks of this resolution are 0.08 s, so only the fixed ceiling holds the slack at 0.05 s.
+    COARSE_TICK = 0.04
+
+    def test_the_slack_is_exactly_the_ceiling_when_two_ticks_exceed_it(self):
+        with mock.patch.object(_ShortClock, 'TICK', self.COARSE_TICK), \
+                mock.patch(__name__ + '.time', _ShortClock(0.0)):
+            self.assertEqual(0.05, monotonic_slack())
+
+    def test_a_shortfall_just_above_the_ceiling_fails_the_pin_on_a_coarse_clock(self):
+        with mock.patch.object(_ShortClock, 'TICK', self.COARSE_TICK), \
+                self.assertRaisesRegex(AssertionError, 'not greater than or equal to'):
+            self.pinned(short=0.051)
+
+    def test_a_shortfall_just_below_the_ceiling_passes_the_pin_on_a_coarse_clock(self):
+        with mock.patch.object(_ShortClock, 'TICK', self.COARSE_TICK):
+            interval, floor = self.pinned(short=0.049)
+        self.assertAlmostEqual(0.551, interval, places=9)
+        self.assertAlmostEqual(0.55, floor, places=9)
+        self.assertLessEqual(floor, interval)
+
 
 for _name in unittest.defaultTestLoader.getTestCaseNames(blocking.BlockingWaitTests):
     for _case in (Case,):
