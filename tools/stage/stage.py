@@ -78,14 +78,13 @@ def void_older_receipt(receipt, source=None):
         raise Refused('--receipt is empty')
     if receipt.endswith((USED, VOID)):
         raise Refused('the receipt %s: a name that ends in %s or %s is for a spent receipt' % (receipt, USED, VOID))
+    if receipt.endswith(('/', os.sep)):
+        raise Refused('the receipt %s ends in a slash: give the path of a file' % receipt)
     # A source that is not a folder is refused later, by its own check: '' would stand for the current folder here.
     if source is not None and os.path.isdir(source) and stagelib.inside(receipt, source):
         raise Refused('the receipt %s is inside the source, which is only read' % receipt)
     older = stagelib.read_receipt(receipt)              # anything there that is not a receipt is refused
     can_be_made(receipt, 'the receipt')
-    parent = os.path.dirname(os.path.abspath(receipt))
-    if os.path.lexists(parent) and not os.access(parent, os.W_OK | os.X_OK):
-        raise Refused('the receipt cannot be written in %s' % parent)
     if older is None:
         return
     try:
@@ -128,12 +127,14 @@ def check_staging(args, keep):
 
 
 def can_be_made(path, what):
-    """Refuse path when the nearest of the folders above it that is there is not a folder."""
+    """Refuse path when the nearest of the folders above it that is there is not a folder, or is closed to us."""
     at = os.path.dirname(os.path.abspath(path))
     while not os.path.lexists(at):
         at = os.path.dirname(at)
     if not os.path.isdir(at):
         raise Refused('%s %s cannot be made: %s is not a folder' % (what, path, at))
+    if not os.access(at, os.W_OK | os.X_OK):
+        raise Refused('%s %s cannot be written in %s' % (what, path, at))
 
 
 def make_folders(path, made):

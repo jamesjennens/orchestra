@@ -188,6 +188,43 @@ class ReceiptTests(GateCase):
                 self.assertRefused(self.task(), 'receipt')
         self.assertEqual(self.calls('sudo'), [])
 
+    def test_a_receipt_that_ends_in_a_slash_is_refused_with_the_arguments(self):
+        """r3 item 4 (S2, 2F-1): it was found only when the receipt was written, after the lane folder was sealed."""
+        for number, end in enumerate(('/', '//')):
+            with self.subTest(end):
+                before = self.state()
+                self.receipt = str(self.tmp / 'newdir') + end
+                self.forget_calls()
+                self.assertRefused(self.task(name='jf%d' % number), 'receipt')
+                self.assertEqual(self.calls('sudo'), [])
+                self.assertFalse((self.home / 'work' / ('jf%d' % number)).exists(), 'a lane folder was sealed')
+                self.assertEqual(self.state(), before)
+
+    def test_a_folder_that_cannot_be_written_is_refused_with_the_arguments(self):
+        """r3 item 4 (S2, 2F-2): --keep-stage, or a receipt with missing folders, below a folder that is closed."""
+        if not hasattr(os, 'geteuid') or os.geteuid() == 0:
+            self.skipTest('root, or no os.geteuid to tell: root writes into a read-only folder')
+        closed = self.tmp / 'closed'
+        closed.mkdir()
+        closed.chmod(0o500)
+        void = Path(str(self.receipt) + '.void')
+        for number, keep in enumerate((closed / 'S', closed / 'new' / 'S')):
+            with self.subTest(keep=str(keep)):
+                self.assertRan(self.task(name='old%d' % number))
+                text = self.receipt.read_text(encoding='utf-8')
+                self.forget_calls()
+                self.assertRefused(self.into('dest', '--keep-stage', keep), 'cannot be written in %s' % closed)
+                self.assertEqual(self.calls('sudo'), [])
+                self.assertFalse((self.home / 'dest').exists())
+                self.assertFalse(self.receipt.exists(), 'the older receipt is still there')
+                self.assertTrue(void.is_file(), 'the older receipt was deleted, not voided')
+                self.assertEqual(void.read_text(encoding='utf-8'), text)
+        with self.subTest('a missing folder of the receipt'):
+            self.receipt = closed / 'new' / 'r'
+            self.forget_calls()
+            self.assertRefused(self.task(name='jf'), 'the receipt', 'cannot be written in %s' % closed)
+            self.assertEqual(self.calls('sudo'), [])
+
     def test_the_receipt_is_never_written_into_the_source(self):
         self.receipt = self.source / 'r'
         self.assertRefused(self.task(), 'inside the source')
