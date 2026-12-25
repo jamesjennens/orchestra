@@ -230,6 +230,11 @@ from test_owed_r2_664 import append_wait, make_open_task
 
 
 class EndpointScopeConsistency(owed_r2.EndpointBackendMeOwedTests):
+    # Only the harness is wanted: the inherited .664 tests already run in their own module.
+    for _name in unittest.defaultTestLoader.getTestCaseNames(owed_r2.EndpointBackendMeOwedTests):
+        locals()[_name] = None
+    del _name
+
     def test_display_reads_do_not_restart_a_carrier_crossing(self):
         import os
         from datetime import timedelta
