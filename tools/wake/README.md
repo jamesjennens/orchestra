@@ -340,7 +340,21 @@ owner can set a project's age threshold in whole minutes with
 default is 45, and the accepted range is 1 through 10080. Once an episode has
 crossed, changing the threshold does not make it cross again. Missing or
 unparseable ages are reported as `owed_gaps` on the carrier feed and do not
-produce an offer. The feed evaluates the threshold on its next successful
+produce an offer. An assignment with no contribution has no start time; for
+an inbox recipient that gap is reported but does not keep the feed on its fast
+poll. An inbox carries only threshold crossings: an ordinary request nobody
+has attempted is deleted while the recipient is enrolled as `inbox`, and the
+move is offered again on the next complete pass after the recipient returns to
+another transport. A request that was attempted is kept as it is while its move
+is current: after the return, one answered `busy` or `unavailable` waits for
+its own retry time, and a delivered one is not offered again for the same move.
+A wake in flight at the switch still takes its outcome from the same carrier; if
+none arrives before its lease ends, it is `delivery-outcome-unknown` and is not
+repeated. Ending the enrollment is different: `off` withdraws the recipient's
+ordinary requests, also after a stay on the inbox. If the recipient is enrolled
+again, a move that is still current is offered again once 24 hours have passed
+since `off`, even if its wake was delivered.
+The feed evaluates the threshold on its next successful
 poll, not at a guaranteed exact wall-clock instant.
 
 An inbox carrier runs as the one dedicated Unix user for its one enrolled
@@ -386,7 +400,8 @@ reconciled and its crossed item has no live enrollment, the service records
 `undelivered` with `no-live-carrier`, or `enrollment-ended` when its owner
 ended the enrollment. A confirmed inbox append clears that mark, as does a
 complete observation that the item left the owed set. A no-live-carrier mark
-also clears on reconciliation when an enabled transport has a live enrollment. A later accepted
+also clears on reconciliation when an enabled transport has a live enrollment,
+and with an accepted carrier receipt for that task. A later accepted
 carrier receipt clears inactive. Status reads remain restricted to the
 recipient's own owed view.
 
@@ -400,6 +415,11 @@ polling process; any periodic reader belongs to the host supervisor.
 Host owed and attention reads show marks already reconciled by the HTTP service;
 they do not trigger reconciliation, so a project with no web service running
 reconciles nothing.
+
+When the stored enrollments are damaged, the project's attention read answers
+200 with `complete: false` and a `wake_error`, for every reader of the project:
+the service cannot tell whose enrollment was lost. Sound enrollments of the
+caller are still read.
 
 The configured inbox directory path must not pass through a symlinked ancestor.
 The writer checks the final directory component and its files without following symlinks.
