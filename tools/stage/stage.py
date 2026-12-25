@@ -2,7 +2,7 @@
 """Stage a folder for a lane on this host, so that a failed stage stops everything after it.
 
   stage.py task --user U --task N --receipt R SRC   make work/N in U's home folder: in/ (SRC), work/tmp/, out/
-  stage.py into --user U --dest D --receipt R SRC   make the folder D (absolute, or below U's home folder)
+  stage.py into --user U --dest D --receipt R SRC   make the folder D, below U's home folder
   stage.py type --user U --dest IN --receipt R -- TYPER ARGS...
                                                     run TYPER, only if R says that IN was just staged for U
 
@@ -79,12 +79,25 @@ def check_staging(args, keep):
     if keep is not None:
         if stagelib.inside(args.receipt, keep):
             raise Refused('the receipt %s is inside the stage folder %s' % (args.receipt, keep))
+        if stagelib.inside(keep, args.receipt):
+            raise Refused('the stage folder %s is inside the receipt %s' % (keep, args.receipt))
         if os.path.lexists(keep):
             raise Refused('%s is already there' % keep)
+        can_be_made(keep, 'the stage folder')
     stagelib.read_receipt(args.receipt)                 # anything there that is not a receipt is refused
+    can_be_made(args.receipt, 'the receipt')
     parent = os.path.dirname(os.path.abspath(args.receipt))
-    if os.path.lexists(parent) and not (os.path.isdir(parent) and os.access(parent, os.W_OK | os.X_OK)):
+    if os.path.lexists(parent) and not os.access(parent, os.W_OK | os.X_OK):
         raise Refused('the receipt cannot be written in %s' % parent)
+
+
+def can_be_made(path, what):
+    """Refuse path when the nearest of the folders above it that is there is not a folder."""
+    at = os.path.dirname(os.path.abspath(path))
+    while not os.path.lexists(at):
+        at = os.path.dirname(at)
+    if not os.path.isdir(at):
+        raise Refused('%s %s cannot be made: %s is not a folder' % (what, path, at))
 
 
 def make_folders(path, made):
@@ -202,7 +215,7 @@ def main(argv=None):
     one.set_defaults(run=task)
     one = commands.add_parser('into', parents=[staging], allow_abbrev=False, help='make one folder')
     one.add_argument('--dest', required=True, metavar='D',
-                     help="the folder to make: absolute, or below the lane's home folder")
+                     help="the folder to make, below the lane's home folder (relative to it, or absolute)")
     one.add_argument('--keep-stage', metavar='S', help='keep the checked copy here; S must not exist yet')
     one.set_defaults(run=into)
     one = commands.add_parser('type', allow_abbrev=False, usage='%(prog)s --user U --dest IN --receipt R -- TYPER ...',

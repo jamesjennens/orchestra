@@ -43,6 +43,7 @@ hard=$(find . -type f -links +1 -print) || exit 1
 [ -z "$hard" ] || no "a hard link (a file with more than one name) in $1: $hard"
 odd=$(find . \( -name '*[[:cntrl:]]*' -o -name '*\\*' \) -print) || exit 1
 [ -z "$odd" ] || no "a name with a control character or a backslash in $1, which a sums file must escape"
+find . -print0 | iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1 || no "a name in $1 is not UTF-8"
 grep -n -v -E -e '^[0-9a-fA-F]{64} [ *][^/]' -- "$3" >&2
 case $? in 0) no "$3 in $1 has a line above that is not a plain relative sums line (absolute or escaped?)" ;;
   1) ;; *) exit 1 ;; esac
@@ -139,7 +140,8 @@ def pull(args):
     out = stagelib.far_path(args.out)
     if not out.startswith('/'):
         raise Refused('--out %s: give the absolute path on the host' % args.out)
-    if not args.marker or '/' in args.marker or args.marker in ('.', '..') or stagelib.name_problem(args.marker):
+    if not args.marker or '/' in args.marker or args.marker in ('.', '..', SOURCE_SUMS, LANE_SUMS) \
+            or stagelib.name_problem(args.marker):
         raise Refused('not a marker name: %r' % args.marker)
     if not args.to:
         raise Refused('--to is empty')
@@ -209,7 +211,7 @@ def main(argv=None):
     one.add_argument('--host', required=True, metavar='H', help='the ssh name of that host')
     one.add_argument('--from', required=True, dest='source', metavar='FOLDER',
                      help='a folder whose SHA256SUMS lists every other file in it, as pull leaves it')
-    one.add_argument('--to', required=True, help='the folder to make there: absolute, or below the home folder')
+    one.add_argument('--to', required=True, help='the folder to make there, below the home folder (relative to it, or absolute)')
     one.set_defaults(run=push)
     args = parser.parse_args(argv)
     try:

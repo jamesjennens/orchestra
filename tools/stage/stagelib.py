@@ -292,9 +292,11 @@ physical() {
 inspect() {
   cd -- "$1" || exit 1
   { [ -f "$2" ] && [ ! -L "$2" ]; } || no "$1 has no file $2"
-  sha256sum -c --strict --quiet -- "$2" >&2 || no "$2 does not verify in $1"
+  # First what each name is, then the sums: sha256sum -c opens whatever a line names, through a link too,
+  # and waits for ever on a FIFO.
   odd=$(find . ! -type f ! -type d -print) || exit 1
   [ -z "$odd" ] || no "neither a file nor a folder in $1: $odd"
+  sha256sum -c --strict --quiet -- "$2" >&2 || no "$2 does not verify in $1"
   n=$(find . -type f -print0 | tr -dc '\000' | wc -c) || exit 1
   got=$(sha256sum < "$2") || exit 1
   got=${got%% *}
@@ -316,8 +318,11 @@ printf 'absent\n%s\nend\n' "$d"
 '''
 
 #: partial, the folder in it that holds the tree, final name, sums name, digest, number of files:
-#: check, make read-only, and only then give the folder its final name.
+#: check, make read-only, and only then give the folder its final name. The far account owns the partial
+#: folder, so it may have put a link in its place since the first call: that is refused, never renamed.
 SEAL = r'''
+physical "$1"
+case $2 in .) ;; *) physical "$1/$2" ;; esac
 inspect "$1/$2" "$4"
 [ "$got" = "$5" ] || no "$4 is not the one that was sent"
 [ "$n" -eq "$6" ] || no "$n files arrived, $6 were sent"
@@ -326,6 +331,7 @@ cd / || exit 1
 physical "${3%/*}"
 if [ -e "$3" ] || [ -L "$3" ]; then no "CLASH: $3 appeared meanwhile"; fi
 mv -T -- "$1" "$3" || exit 1
+physical "$3"
 printf 'sealed\n%s\nend\n' "$got"
 '''
 

@@ -27,7 +27,8 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
   unreadable files, and a source with no files.
 - **Nothing lands outside the home folder.** On the lane side, a destination outside the home folder (by
   physical path, `cd -P`), or one with a symbolic link anywhere between the home folder and it, is refused at
-  the first call, before anything is made or unpacked. A home folder that is itself reached through a link is
+  the first call, before anything is made or unpacked. If the lane puts a link in place of the partial
+  folder later, the last call refuses it and nothing gets the final name. A home folder that is itself reached through a link is
   fine: paths are taken by their physical form, and that is what the output line and the receipt name.
 
 ## `stage.py type`: the gate before the typing step
@@ -68,7 +69,7 @@ space that was not quoted cannot slip by.
 (`pm-deliver.sh` runs the same program.) Always in this order:
 
 1. ssh call A, as the lane: the marker is there, there are only files and folders, no file has a second name
-   (a hard link), no name holds a control character or a backslash, every line of SHA256SUMS is a plain
+   (a hard link), every name is UTF-8 and none holds a control character or a backslash, every line of SHA256SUMS is a plain
    line with a relative name that stays in the folder (no `/...`, no `..`, no escaped line), and only then
    `sha256sum -c --strict SHA256SUMS` passes. It answers in fixed lines. **Any other byte is a refusal**, so a login script that
    prints on that host stops the copy here.
