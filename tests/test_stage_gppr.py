@@ -171,6 +171,10 @@ class StageCase(unittest.TestCase):
     def rules(self, rules):
         (self.base / 'rules.json').write_text(json.dumps(rules), encoding='utf-8')
 
+    def state(self):
+        """snapshot() of the whole temporary folder but the stand-ins' own logs and rules."""
+        return {name: each for name, each in snapshot(self.tmp).items() if name.split(os.sep)[0] != 'standins'}
+
     def calls(self, name):
         log = self.base / (name + '.log')
         return [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
@@ -417,6 +421,53 @@ class StageTests(StageCase):
         self.assertFalse(kept.exists())
         self.rules({})
         self.assertRan(self.into(self.home / 'dest', '--keep-stage', kept))
+
+    def test_keep_stage_is_taken_without_trailing_slashes(self):
+        """Item 3 (M3)."""
+        self.fill()
+        kept = self.tmp / 'stages' / 'one'
+        self.assertRan(self.into(self.home / 'dest', '--keep-stage', str(kept) + '//'))
+        self.assertEqual(tree(kept), tree(self.home / 'dest'))
+
+    def test_a_keep_stage_that_names_no_new_folder_is_refused_before_anything(self):
+        """Item 3 (M3): empty, ., .., / and the like; an older receipt and the folders stay as they are."""
+        self.fill()
+        self.assertRan(self.task())                 # an older receipt
+        self.forget_calls()
+        before = self.state()
+        for keep in ('', '.', '..', '/', '//', 'a/.', 'a/..', 'a/./', str(self.tmp) + '/..'):
+            with self.subTest(keep=keep):
+                self.assertRefused(self.into(self.home / 'dest', '--keep-stage', keep))
+                self.assertEqual(self.calls('sudo'), [])
+                self.assertEqual(self.state(), before)
+
+    def test_the_receipt_may_not_sit_inside_the_keep_stage_folder(self):
+        """Item 3 (M3)."""
+        self.fill()
+        kept = self.tmp / 'mykeep'
+        for receipt in (kept / 'r', kept / 'sub' / 'r', kept):
+            with self.subTest(str(receipt)):
+                self.receipt = receipt
+                self.assertRefused(self.into(self.home / 'dest', '--keep-stage', kept), 'inside')
+                self.assertFalse(kept.exists())
+                self.assertEqual(self.calls('sudo'), [])
+
+    def test_a_refused_run_leaves_no_new_folder(self):
+        """Item 3 (M3): every argument is checked before anything is made or removed; what was made goes again."""
+        self.fill()
+        before = self.state()
+        self.receipt = self.tmp / 'new1' / 'new2' / 'r'
+        for name in ('a/b', ''):
+            with self.subTest(task=name):
+                self.assertRefused(self.task(name=name), 'task folder name')
+                self.assertEqual(self.state(), before)
+        self.receipt = self.tmp / 'r1' / 'r'
+        for rules in ({'sudo1': {'exit': 1}}, {'sudo2': {'exit': 1}}, {'sudo3': {'exit': 1}}):
+            with self.subTest(rules):
+                self.rules(rules)
+                self.assertRefused(self.into('dest', '--keep-stage', self.tmp / 'k1' / 'k2' / 'S'))
+                for made in ('k1', 'r1'):
+                    self.assertFalse((self.tmp / made).exists(), made)
 
     def test_nothing_is_written_inside_the_source(self):
         self.fill()

@@ -57,9 +57,6 @@ class ReceiptTests(GateCase):
             ('sudo fails first', {'sudo1': {'exit': 1}}, None, {}),
             ('tar fails', {'sudo2': {'exit': 1}}, None, {}),
             ('the check fails', {'sudo3': {'exit': 1}}, None, {}),
-            ('a bad task name', {}, None, {'name': 'a/b'}),
-            ('a bad user name', {}, None, {'user': '-x'}),
-            ('no such source', {}, None, {'source': self.tmp / 'not-there'}),
             ('the source fails its sums', {}, spoil_sums, {}),
         ]
         for number, (name, rules, spoil, options) in enumerate(cases):
@@ -74,6 +71,23 @@ class ReceiptTests(GateCase):
                     spoil()
                 self.assertRefused(self.task(**options))
                 self.assertFalse(self.receipt.exists())
+
+    def test_a_run_refused_at_its_arguments_removes_nothing(self):
+        """Item 3 (M3): every argument is checked before anything is removed, so an older receipt stays too.
+
+        It names its own user, folder and digest, so the gate can only ever let it type for that folder.
+        """
+        for number, (name, options) in enumerate((('a bad task name', {'name': 'a/b'}),
+                                                  ('a bad user name', {'user': '-x'}),
+                                                  ('no such source', {'source': self.tmp / 'not-there'}))):
+            with self.subTest(name):
+                self.assertRan(self.task(name='old%d' % number))
+                text = self.receipt.read_text(encoding='utf-8')
+                self.forget_calls()
+                self.assertRefused(self.task(**options))
+                self.assertTrue(self.receipt.exists(), 'the older receipt was removed')
+                self.assertEqual(self.receipt.read_text(encoding='utf-8'), text)
+                self.assertEqual(self.calls('sudo'), [])
 
     def test_a_file_that_is_not_a_receipt_is_never_replaced(self):
         for text in ('my notes\n', '{}', '[]', '{"schema": "kit-stage-receipt-v1"}'):

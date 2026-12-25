@@ -91,6 +91,42 @@ class StageinTests(shared.StageCase):
                 self.assertFalse(self.dest.exists())
                 self.clean()
 
+    def test_a_trailing_slash_on_s_stages_correctly(self):
+        """Item 3 (M3): S/ and S// are S; the receipt is S.receipt, never S/.receipt."""
+        for name in SHELLS:
+            for slashes in ('/', '//'):
+                with self.subTest(shell=name, s=str(self.kept) + slashes):
+                    ran = self.shell(name, 'stagein %s' % ' '.join(shlex.quote(str(each)) for each in (
+                        self.source, str(self.kept) + slashes, LANE, self.dest)))
+                    self.assertRan(ran)
+                    self.assertEqual(shared.tree(self.kept), shared.tree(self.dest))
+                    self.assertFalse((self.kept / '.receipt').exists())
+                    gate = self.program('stage.py', 'type', '--user', LANE, '--dest', self.dest,
+                                        '--receipt', str(self.kept) + '.receipt', '--', 'sh', '-c', 'exit 9')
+                    self.assertEqual(gate.returncode, 9, gate.stderr)
+                    self.clean()
+
+    def test_an_empty_or_dot_s_is_refused_and_touches_nothing(self):
+        """Item 3 (M3): S empty, ., .., / or // is refused; an unrelated ./.receipt stays."""
+        here = self.tmp / 'here'
+        here.mkdir()
+        text = '{"schema": "kit-stage-receipt-v1", "user": "%s", "dest": "/x", "sums": "%s", "files": 1}\n' % (
+            LANE, '0' * 64)
+        for name in ('.receipt', '..receipt', '...receipt'):
+            (here / name).write_text(text, encoding='utf-8')
+        before = self.state()
+        for name in SHELLS:
+            for s in ('', '.', '..', '/', '//'):
+                with self.subTest(shell=name, s=s):
+                    lines = ['. %s' % shlex.quote(str(STAGEIN)), 'stagein %s' % ' '.join(
+                        shlex.quote(str(each)) for each in (self.source, s, LANE, self.dest))]
+                    if name != 'bash':
+                        lines.insert(0, 'KIT_STAGE_DIR=%s' % shlex.quote(str(shared.STAGE)))
+                    ran = self.run_program([name, '-c', '\n'.join(lines)], cwd=str(here))
+                    self.assertRefused(ran)
+                    self.assertEqual(self.state(), before)
+                    self.assertEqual(self.calls('sudo'), [])
+
     def test_missing_arguments_are_refused(self):
         for name in SHELLS:
             with self.subTest(name):
