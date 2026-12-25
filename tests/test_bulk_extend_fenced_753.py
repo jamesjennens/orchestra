@@ -96,6 +96,16 @@ class BulkFencedTests(BulkFencedCase):
         self.store.save()
         self.check(refused=[answer['credential']['id']], extended=[])
 
+    def test_c2_an_unflagged_agents_interview_key_is_ineligible(self):
+        """The other fenced scope, with no flag to hide behind. Its agent's older ordinary key is still extended."""
+        agent, ordinary = self.pair('Plain worker')
+        self.assertFalse(http_authority.is_interviewer_agent(self.service.state['agents'][agent]))
+        self.tick[0] += 1
+        fenced = self.plant(agent, [INTERVIEW], life=HOUR)
+        expiry = self.tick[0] + HOUR
+        _before, after = self.check(refused=[fenced], extended=[ordinary])
+        self.assertEqual(expiry, after[fenced]['expires_at'])
+
     def test_d_an_ordinary_key_is_still_extended(self):
         _agent, key = self.pair('Plain worker')
         self.store.save()
@@ -195,6 +205,40 @@ class HttpFencedTests(followups.ExtensionRouteBase):
         self.assertEqual(200, allowed.status, allowed.data)
         self.assertEqual(self.tick[0] + 30 * followups.DAY,
                          self.service.state['credentials'][ordinary]['expires_at'])
+
+    def test_an_interview_key_of_an_unflagged_agent_is_refused_too(self):
+        admin, _uid, token, pid, aid, _secret, ordinary = self.setup_target()
+        agent, _secret, made = self.agent_secret(token, name='Plain worker', projects=[pid], scopes=[ROOMS])
+        fenced = made['credential']['id']
+        # No route issues the interview scope yet, so it is written into the state.
+        self.service.state['credentials'][fenced]['scopes'] = [INTERVIEW]
+        self.store.save()
+        self.assertFalse(http_authority.is_interviewer_agent(self.service.state['agents'][agent]))
+        before = dict(self.service.state['credentials'][fenced])
+        self.tick[0] += 60
+        for label, caller, project in (('its owner', token, None), ('a superuser', admin, None),
+                                       ('the project route', admin, pid)):
+            with self.subTest(caller=label):
+                self.refused(self.extend(caller, agent, fenced, project), fenced, before)
+        allowed = self.extend(token, aid, ordinary)
+        self.assertEqual(200, allowed.status, allowed.data)
+
+    def test_a_project_owner_who_is_no_superuser_is_refused_on_the_project_route(self):
+        admin, _uid, token, pid, aid, _secret, ordinary = self.setup_target()
+        rooms_agent, _secret, made = self.agent_secret(token, name='Room poster', projects=[pid], scopes=[ROOMS])
+        fenced = made['credential']['id']
+        other = self.create_account(admin, 'project-owner-753', 'synthetic-password-2')
+        project_owner = self.login('project-owner-753', 'synthetic-password-2')[0]
+        self.service.state['memberships'][pid][other] = 'owner'
+        self.store.save()
+        self.assertFalse(self.service.state['users'][other].get('superuser'))
+        self.assertNotEqual(other, self.service.state['agents'][rooms_agent]['owner'])
+        before = dict(self.service.state['credentials'][fenced])
+        self.tick[0] += 60
+        self.refused(self.extend(project_owner, rooms_agent, fenced, pid), fenced, before)
+        # The route itself is open to this caller: an ordinary key of the same project extends.
+        allowed = self.extend(project_owner, aid, ordinary, pid)
+        self.assertEqual(200, allowed.status, allowed.data)
 
 
 # The fixture class brings its own tests along; they run in their own module.
