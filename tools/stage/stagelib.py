@@ -354,9 +354,11 @@ case $2 in .) ;; *) physical "$3/$2" ;; esac
 printf 'sealed\n%s\nend\n' "$got"
 '''
 
-#: dest, sums name: what stands there now, and its physical path, which must be the one in the receipt.
+#: dest, sums name: what stands there now, and its physical path, which must be the one in the receipt. A link
+#: on the way is refused as for a stage: it could lead to the folder of another task, with a true receipt.
 LOOK = r'''
 place "$1"
+below "$d"
 [ ! -L "$d" ] || no "$d is a symbolic link: refused"
 there=$(cd -P -- "$d" && pwd -P) || no "$d cannot be entered"
 inspect "$there" "$2"

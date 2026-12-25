@@ -261,10 +261,14 @@ class GateTests(GateCase):
         self.assertEqual(self.gate().returncode, 7)
 
     def test_a_receipt_for_another_user_is_refused_even_for_the_same_folder(self):
-        """Item 5 (S2), mutant R2 (the gate does not compare the receipt's user with --user): with an absolute
-        --dest the folder, its physical path and its sums all match, so only the user check is left."""
+        """Item 5 (S2), mutant R2 (the gate does not compare the receipt's user with --user): when two
+        accounts have one home folder, the folder, its physical path and its sums all match, so only the user
+        check is left (r3 item 3: with a home folder of its own, lane2 is refused by the way to IN already)."""
+        (self.home.parent / 'lane2').symlink_to(self.home)
         self.assertRan(self.task())
-        self.assertNotTyped(self.gate(user='lane2', dest=self.job / 'in'), 'lane2', LANE)
+        for dest in ('work/job/in', self.job / 'in'):
+            with self.subTest(str(dest)):
+                self.assertNotTyped(self.gate(user='lane2', dest=dest), 'the receipt is for %s, not for lane2' % LANE)
         self.assertTrue(self.receipt.exists())
         self.assertEqual(self.gate(dest=self.job / 'in').returncode, 7)
 
@@ -303,14 +307,33 @@ class GateTests(GateCase):
         self.assertTrue(self.receipt.exists())
 
     def test_a_folder_whose_physical_path_changed_is_refused(self):
-        """Item 2 (M2): in/ is no link, but the folder above it is; the receipt has the physical path."""
+        """Item 2 (M2), r3 item 3: in/ is no link, but the folder above it is now."""
         self.assertRan(self.task())
         self.job.rename(self.job.parent / 'job-real')
         self.job.symlink_to('job-real')
         for dest in ('work/job/in', self.job / 'in'):
             with self.subTest(str(dest)):
-                self.assertNotTyped(self.gate(dest=dest), str(self.job.parent / 'job-real' / 'in'))
+                self.assertNotTyped(self.gate(dest=dest), '%s is a symbolic link: refused' % self.job)
         self.assertTrue(self.receipt.exists())
+
+    def test_a_way_to_the_staged_folder_through_a_link_is_refused(self):
+        """r3 item 3 (S1): the link leads to the very folder of the receipt, so its path and sums all match."""
+        self.assertRan(self.task(name='job1'))
+        (self.home / 'work' / 'job2').symlink_to('job1')
+        (self.tmp / 'outside-link').symlink_to(self.home / 'work' / 'job1')
+        for dest, word in (('work/job2/in', 'is a symbolic link: refused'),
+                           (self.home / 'work' / 'job2' / 'in', 'is a symbolic link: refused'),
+                           (self.tmp / 'outside-link' / 'in', 'is not below the home folder')):
+            with self.subTest(str(dest)):
+                if self.typed.exists():                 # an earlier case typed: this one has to answer for itself
+                    self.typed.unlink()
+                    os.replace(str(self.receipt) + '.used', self.receipt)
+                self.assertNotTyped(self.gate(dest=dest), word)
+                self.assertTrue(self.receipt.exists())
+        self.assertEqual(self.gate(dest='work/job1/in').returncode, 7)
+        self.assertTrue(self.typed.exists())
+        self.typed.unlink()
+        self.assertNotTyped(self.gate(dest='work/job1/in'), 'no receipt')
 
     def test_a_failed_sudo_or_a_noisy_answer_is_refused(self):
         self.assertRan(self.task())

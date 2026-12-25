@@ -39,8 +39,9 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
 An exit code is lost under `;`, in a pipe into `tail`, and where the shell suspends `set -e`. So a stage also
 writes a **receipt** at R, last of all. An older one is renamed to `R.void` first of all, before any other
 check, so a run that is refused for whatever reason (a mistyped task name, say) leaves no R. The gate runs TYPER only if R is there, names this user and this folder, and the folder still has
-exactly the staged files, read as the lane. IN may not be a symbolic link, and its physical path must be the
-one in the receipt. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on. It takes neither `R.used` nor `R.void` as its
+exactly the staged files, read as the lane. IN must lie below U's home folder, neither it nor a folder on the way
+may be a symbolic link (a home folder that is itself reached through one is fine), and its physical path must
+be the one in the receipt. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on. It takes neither `R.used` nor `R.void` as its
 `--receipt`. Otherwise TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
 
 A typer that is called directly skips the gate. R is never written over a file that is not a receipt.
