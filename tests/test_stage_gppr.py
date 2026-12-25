@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -46,6 +47,8 @@ with open(log, 'a', encoding='utf-8') as handle:
     handle.write(json.dumps(args) + '\n')
 with open(log, encoding='utf-8') as handle:
     call = len(handle.readlines())
+with open(os.path.join(base, name + '.pid'), 'w', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()))              # of the latest call; the exec below keeps it
 with open(os.path.join(base, 'rules.json'), encoding='utf-8') as handle:
     rule = json.load(handle).get('%s%d' % (name, call), {})
 env = dict(os.environ)
@@ -117,6 +120,20 @@ def write_sums(root, names=None, name='SHA256SUMS'):
     names = [each for each in tree(root) if each != name] if names is None else names
     text = ''.join('%s  ./%s\n' % (digest(root / each), each) for each in names)
     (root / name).write_text(text, encoding='utf-8', newline='\n')
+
+
+def runs(pid):
+    """Whether the process pid is there and is not a zombie."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        return Path('/proc/%d/stat' % pid).read_text(encoding='utf-8').rpartition(')')[2].split()[0] != 'Z'
+    except FileNotFoundError:                       # just gone, or a platform without /proc
+        return not Path('/proc/self/stat').exists()
+    except ProcessLookupError:
+        return False
 
 
 def unlock(root):
@@ -204,6 +221,7 @@ class StageCase(unittest.TestCase):
 
         The seam is the constant ASK_LIMIT of stagelib, set in the child. killable=False stands for the real
         sudo, which runs as root: the PM's account may not send it a signal. Returns (exit code, stderr).
+        self.outlived: whether the sudo or ssh that hung still ran 5 seconds after the program had ended.
         """
         late = Path(tempfile.mkdtemp(prefix='late-', dir=str(self.tmp)))
         self.script(late / 'sha256sum', ': > %s; exec sleep 60' % shlex.quote(str(late / 'ran')))
@@ -225,6 +243,12 @@ class StageCase(unittest.TestCase):
                                        stdin=subprocess.DEVNULL, stdout=told, stderr=told, start_new_session=True)
             try:
                 code = process.wait(timeout=limit + 15)
+                child = int((self.base / ('sudo.pid' if program == 'stage' else 'ssh.pid')).read_text())
+                for _ in range(50 if killable else 0):
+                    if not runs(child):
+                        break
+                    time.sleep(0.1)
+                self.outlived = runs(child)
             except subprocess.TimeoutExpired:
                 code = None
             finally:
@@ -393,6 +417,14 @@ class StageTests(StageCase):
                 self.assertNotIn('Traceback', told)
                 self.assertNotIn('staged ', told)
                 self.assertFalse(self.receipt.exists())
+
+    def test_a_sudo_that_can_be_killed_is_gone_after_the_limit(self):
+        """r4 S3, mutant RM5 (no kill): hanging() looks before it kills what is left itself."""
+        self.fill()
+        code, told = self.hanging('stage', ['task', '--user', LANE, '--task', 'job', '--receipt', self.receipt,
+                                            self.source])
+        self.assertEqual(code, 1, told)
+        self.assertFalse(self.outlived, 'the sudo that hung still runs')
 
     def test_a_clash_leaves_the_old_folder_alone(self):
         self.fill()
