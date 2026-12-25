@@ -284,6 +284,12 @@ if sys.argv[1:2] == ['run']:
     # (flock, exclusive, not waiting) for its whole life; its pid and root are logged for the tests.
     import fcntl
     run_root = Path(sys.argv[sys.argv.index('--root') + 1])
+    slow = Path(os.environ['FAKE_DIR']) / 'slow-lock'
+    if slow.is_file():
+        # kittrial-kmzx r4c (R4-N7): the service runs (its argv is right), but takes its runtime lock only later.
+        (Path(os.environ['FAKE_DIR']) / 'slow-lock-started').write_text(str(os.getpid()))
+        time.sleep(float(slow.read_text()))
+        (Path(os.environ['FAKE_DIR']) / 'slow-lock-ended').write_text('')
     lock_fd = os.open(str(run_root / 'office-service.lock'), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -484,10 +490,16 @@ class Machine:
         shutil.copy2(str(ORC), str(self.here / 'orc.sh'))
         kit = self.base / 'install' / 'current' / 'kit'
         # kittrial-kmzx r4 A-R3-04: with FAKE_DIR/slow-exec, the service's exec waits that many seconds first (a slow
-        # child: its pid runs no office service yet and holds no runtime lock).
+        # child: its pid runs no office service yet and holds no runtime lock). kittrial-kmzx r4c: only the service
+        # itself is slow, never a warm-up or the drill's; slow-exec-started holds the child's pid and what service.pid
+        # said at that moment; the wait is many short sleeps, so a child that is ended leaves no long one behind, and
+        # it ends early when a test removes slow-exec (SlowChild.release).
         write_exec(self.base / 'install' / 'current' / 'python-runtime' / 'python' / 'bin' / 'python3.12',
                    '#!/bin/sh\nif [ -n "$FAKE_DIR" ] && [ -f "$FAKE_DIR/slow-exec" ] && [ "${1##*/}" = office_service.py ] '
-                   '&& [ "$2" = run ]; then : > "$FAKE_DIR/slow-exec-started"; sleep "$(cat "$FAKE_DIR/slow-exec")"; fi\n'
+                   '&& [ "$2" = run ]; then case "$*" in *runtime.next.json*|*drill.json*) ;; *)\n'
+                   '  echo "$$ $(cat "$HOME/orchestra-office/service.pid" 2>/dev/null)" > "$FAKE_DIR/slow-exec-started.t"\n'
+                   '  mv "$FAKE_DIR/slow-exec-started.t" "$FAKE_DIR/slow-exec-started"\n'
+                   '  n=$(($(cat "$FAKE_DIR/slow-exec") * 10)); while [ $n -gt 0 ] && [ -f "$FAKE_DIR/slow-exec" ]; do sleep 0.1; n=$((n-1)); done ;; esac; fi\n'
                    'exec %s "$@"\n' % sys.executable)
         write_exec(kit / 'admin.py', FAKE_ADMIN)
         write_exec(kit / 'office_service.py', FAKE_SERVICE)
@@ -1403,11 +1415,19 @@ def machine_env(machine):
             'TMPDIR': str(machine.rig.tmp), 'TZ': 'America/Toronto'}
 
 
+def terminal_signals():
+    """In the child, before exec: INT, TERM and HUP as a terminal gives them. A test run started with nohup or in the
+    background ignores INT or HUP, its children inherit that, and a POSIX shell cannot trap a signal ignored at its
+    entry (kittrial-kmzx r4c)."""
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.SIG_DFL)
+
+
 def popen(machine, *args, stdin=subprocess.DEVNULL):
     """orc.sh started in its own process group, so a test can interrupt it as a terminal or systemd would."""
     return subprocess.Popen([SH, str(machine.here / 'orc.sh')] + list(args), cwd=str(machine.here),
                             env=machine_env(machine), stdin=stdin, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True)
+                            stderr=subprocess.PIPE, start_new_session=True, preexec_fn=terminal_signals)
 
 
 def wait_for(path, seconds=60):
@@ -3145,7 +3165,76 @@ def give_to_another_user(path):
     return os.stat(str(path)).st_uid != os.getuid()
 
 
-class AdmissionBindingR4(TwoMachines):
+def processes():
+    """(pid, parent, process group, argv) of every process that can be read now."""
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        try:
+            with open('/proc/%s/stat' % name) as handle:
+                fields = handle.read().rsplit(')', 1)[1].split()
+            with open('/proc/%s/cmdline' % name, 'rb') as handle:
+                argv = handle.read().decode(errors='replace').split('\0')[:-1]
+        except OSError:
+            continue
+        yield int(name), int(fields[1]), int(fields[2]), argv
+
+
+def waits_for_the_lock(process):
+    """Whether the orc.sh ``process`` (a group of its own) waits for orc.lock now: its  flock -w SECONDS 9  runs."""
+    return any(group == process.pid and argv[:2] == ['flock', '-w'] and argv[3:] == ['9']
+               for _, _, group, argv in processes())
+
+
+def until(check, seconds=60):
+    """Whether ``check()`` becomes true within ``seconds``."""
+    end = time.time() + seconds
+    while True:
+        if check():
+            return True
+        if time.time() > end:
+            return False
+        time.sleep(0.1)
+
+
+class AdmissionRecord:
+    """An admission record planted in gate.admit (``self.ga``) while an orc.sh command holds orc.lock, and a gate run
+    against it. ``self.others``: processes the test ends."""
+
+    def plant(self, line):
+        for name in os.listdir(str(self.p.base)):
+            if name.startswith('gate.admit'):
+                os.unlink(str(self.p.base / name))
+        self.ga.write_text(line)
+
+    def records(self):
+        return sorted(n for n in os.listdir(str(self.p.base)) if n.startswith('gate.admit'))
+
+    def gate_waits(self, why, logged=True):
+        """A gate run now must not be admitted by the record. kittrial-kmzx r4c A-R4-03: positive evidence, never "it
+        still runs after 2 seconds": the record is gone, role.log says that it does not count, and the gate itself
+        waits for orc.lock. ``logged`` False: there is no such line to wait for (no record is left to refuse, or one
+        that names the right start at another epoch, which the gate drops without a line)."""
+        role_log = self.p.base / 'logs' / 'role.log'
+        said = 'an admission record was there, but it does not count'
+        before = read(role_log).count(said)
+        gate = popen(self.p, 'gate')
+        self.others.append(gate)
+
+        def refused():
+            return not self.records() and waits_for_the_lock(gate) \
+                and (not logged or read(role_log).count(said) > before)
+        until(lambda: gate.poll() is not None or refused())
+        if gate.poll() is not None:
+            rc, out, err = finish(gate)
+            self.fail('%s: the gate ended (rc=%s) while orc.lock was held: %s' % (why, rc, out + err))
+        self.assertTrue(refused(), '%s: no evidence that the gate refused the record: records %s, role.log %r'
+                        % (why, self.records(), read(role_log)[-400:]))
+        os.killpg(gate.pid, signal.SIGKILL)
+        finish(gate, 10)
+
+
+class AdmissionBindingR4(AdmissionRecord, TwoMachines):
     """A-R3-02 (MUST 1, security) and A-R3-03 M1, M2a, M2b: the admission record counts only for the pid that holds
     orc.lock itself, once, at the marker's epoch, in a BASE and a record of the service user that no one else can
     write. Each test holds a real managed  orc.sh start  inside systemctl start (after it wrote gate.admit, before
@@ -3181,37 +3270,19 @@ class AdmissionBindingR4(TwoMachines):
         self.hold.release()
         finish(self.start)
 
-    def plant(self, line):
-        for name in os.listdir(str(self.p.base)):
-            if name.startswith('gate.admit'):
-                os.unlink(str(self.p.base / name))
-        self.ga.write_text(line)
-
-    def gate_waits(self, why):
-        """A gate run now must not be admitted by the record: it waits for orc.lock (which the start holds)."""
-        gate = popen(self.p, 'gate')
-        self.others.append(gate)
-        time.sleep(2)
-        if gate.poll() is not None:
-            rc, out, err = finish(gate)
-            self.fail('%s: the gate ended (rc=%s) while the start held orc.lock: %s' % (why, rc, out + err))
-        os.killpg(gate.pid, signal.SIGKILL)
-        finish(gate, 10)
-
     def test_the_record_of_the_start_that_holds_the_lock_admits_once(self):
         # M1: the record is taken by one rename; a second gate finds nothing and waits for the lock.
         rc, out, err = finish(popen(self.p, 'gate'), 30)
         self.assertEqual(rc, 0, out + err)
         self.assertIn('gate: admitted by  orc.sh start  (pid %d)' % self.apid, out + err)
         self.assertEqual(sorted(n for n in os.listdir(str(self.p.base)) if n.startswith('gate.admit')), [])
-        self.gate_waits('a second gate after the record was used')
+        self.gate_waits('a second gate after the record was used', logged=False)
 
     def test_a_record_naming_a_waiting_start_that_does_not_hold_the_lock_is_refused(self):
         # M2a and the agy probe 3b: a second  orc.sh start  waits for orc.lock; a record naming it must not count.
         waiting = popen(self.p, 'start')
         self.others.append(waiting)
-        time.sleep(1)
-        self.assertIsNone(waiting.poll(), 'the second start did not wait for the lock')
+        self.assertTrue(until(lambda: waits_for_the_lock(waiting)), 'the second start did not wait for the lock')
         self.plant('%d 1\n' % waiting.pid)
         self.gate_waits('a record naming a start that waits for the lock')
 
@@ -3228,7 +3299,7 @@ class AdmissionBindingR4(TwoMachines):
     def test_a_record_at_another_epoch_than_the_marker_is_refused(self):
         # M2b: the right pid (the start holding the lock), the wrong epoch.
         self.plant('%d 2\n' % self.apid)
-        self.gate_waits('a record at epoch 2 while the marker says epoch 1')
+        self.gate_waits('a record at epoch 2 while the marker says epoch 1', logged=False)
 
     def helper_admit(self, prelude=''):
         """(exit code, output) of the real  helper admit  of the orc.sh under test on gate.admit, after ``prelude``."""
@@ -3293,6 +3364,330 @@ class UnmanagedStartHoldsTheLockR4(TwoMachines):
         self.assertNotEqual(rc, 0, out + err)
         self.assertIn('already running', out + err)
         self.assertEqual(len(run_pids(self.rig, self.p.base / 'runtime')), 1, read(self.rig.fake / 'run-pids'))
+
+
+class AdmissionOfAStartOnlyR4c(AdmissionRecord, TwoMachines):
+    """A-R4-03 (R4-N3) and A-R4-02: the record counts for an  orc.sh start  only, and a start removes a stale one."""
+
+    def setUp(self):
+        super().setUp()
+        self.service_on(self.p)
+        self.ga = self.p.base / 'gate.admit'
+        self.others = []
+        self.hold = Hold(self.rig)
+
+    def tearDown(self):
+        for other in self.others:
+            if other.poll() is None:
+                os.killpg(other.pid, signal.SIGKILL)
+            other.communicate(timeout=10)
+        super().tearDown()
+
+    def test_a_record_naming_a_ship_that_holds_the_lock_is_refused(self):
+        ship = popen(self.p, 'ship')
+        self.others.append(ship)
+        self.assertTrue(self.hold.wait(), 'the ship never asked the other machine for its role')
+        self.plant('%d 1\n' % ship.pid)
+        self.gate_waits('a record naming orc.sh ship, which holds orc.lock')
+        self.assertIn('pid %d is not an  orc.sh start' % ship.pid, read(self.p.base / 'logs' / 'role.log'))
+
+    def test_a_start_removes_a_stale_record_before_its_own_admission(self):
+        # The pid of the stale record is the pid of the new start (a reused pid): the shell writes its own pid into the
+        # record and becomes that start. While it still asks the other machine, no gate may be admitted by the record.
+        start = subprocess.Popen([SH, '-c', 'printf "%s 1\\n" "$$" > "$1"; exec "$2" "$3" start', 'sh', str(self.ga),
+                                  SH, str(self.p.here / 'orc.sh')], cwd=str(self.p.here), env=machine_env(self.p),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
+        self.others.append(start)
+        self.assertTrue(self.hold.wait(), 'the start never asked the other machine for its role')
+        self.assertEqual(self.records(), [], 'a stale admission record is still there while the start is not admitted')
+        self.gate_waits('a stale record with the pid of the new start', logged=False)
+
+
+class SlowChild:
+    """A background start whose service child waits before it becomes the service (fake python3.12, slow-exec). It is
+    held until the test lets it go, not for a time: on a loaded machine a child that is slow for some seconds is the
+    service before the command under test looks, and then code that takes the child for stopped passes too."""
+    SLOW = 300
+
+    def slow(self, machine):
+        self.machine = machine
+        self.started = self.rig.fake / 'slow-exec-started'
+        (self.rig.fake / 'slow-exec').write_text(str(self.SLOW))
+
+    def child(self):
+        """The pid of the service child, once it exists and service.pid names it."""
+        self.assertTrue(wait_for(self.started, 90), 'the service child never started')
+        pid = int(self.started.read_text().split()[0])
+        self.addCleanup(self.end, pid)
+        self.assertTrue(until(lambda: read(self.machine.base / 'service.pid').strip() == str(pid), 10),
+                        'service.pid does not name the child %d' % pid)
+        return pid
+
+    def release(self):
+        """The child stops waiting and becomes the service (if it still lives)."""
+        try:
+            (self.rig.fake / 'slow-exec').unlink()
+        except FileNotFoundError:
+            pass
+
+    def finish_waiting(self, process):
+        """finish() of a command that may have to wait for the child: the child is let go only once the command waits
+        for it (a  sleep 1  of an orc.sh in its process group). A command that does not wait ends with the child held."""
+        def waits():
+            found = list(processes())
+            scripts = {pid for pid, _, _, argv in found if str(self.machine.here / 'orc.sh') in argv}
+            return any(group == process.pid and parent in scripts and argv == ['sleep', '1']
+                       for _, parent, group, argv in found)
+        until(lambda: process.poll() is not None or waits(), 120)
+        if process.poll() is None:
+            self.release()
+        return finish(process)
+
+    @staticmethod
+    def end(pid):
+        """At the end of a test that failed: its child does not outlive it (its argv is checked first)."""
+        for found, _, _, argv in processes():
+            if found == pid and any(word.endswith('/office_service.py') for word in argv):
+                os.kill(pid, signal.SIGKILL)
+
+    def assert_gone(self, pid, why):
+        """The command that ended, stopped or fenced has returned: the child is gone now (so it cannot come up later)
+        and nothing serves the runtime. Before that, the child of a killed start may have become the service for a
+        moment: that is how the stop names it."""
+        root = self.machine.base / 'runtime'
+        if alive(pid):
+            self.release()
+            until(lambda: not alive(pid) or pid in run_pids(self.rig, root), 30)
+            self.fail('%s: the child still lived afterwards (and served: %s)' % (why, pid in run_pids(self.rig, root)))
+        self.assertFalse(serving(root), '%s: the runtime is served' % why)
+
+    def child_lock_held(self):
+        lock = self.machine.base / 'child.lock'
+        return lock.is_file() and subprocess.run(['flock', '-n', '-s', '-E', '75', str(lock), 'true']).returncode == 75
+
+
+class InterruptedStartR4c(SlowChild, TwoMachines):
+    """A-R4-01 (MUST 1): a background start that ends before its child is the service never leaves a child that a later
+    command takes for stopped: start ends it on INT, TERM and HUP, and the child holds child.lock all its life."""
+
+    def setUp(self):
+        super().setUp()
+        self.slow(self.p)
+
+    def interrupted(self, sig, group=False):
+        start = popen(self.p, 'start')
+        pid = self.child()
+        (os.killpg if group else os.kill)(start.pid, sig)
+        return start, pid
+
+    def fence_after(self, sig, group=False):
+        start, pid = self.interrupted(sig, group)
+        rc, out, err = self.finish_waiting(popen(self.p, 'fence', '2'))
+        lived = alive(pid)
+        why = '%s, then a fence' % sig.name
+        self.assertFalse(ACK % 2 in out and lived, '%s: it said confirmed while the child lived' % why)
+        self.assert_gone(pid, why)
+        self.assertEqual((rc, out.strip().splitlines()[-1:]), (0, [ACK % 2]), out + err)
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+        finish(start)
+
+    def test_a_fence_after_term(self):
+        self.fence_after(signal.SIGTERM)
+
+    def test_a_fence_after_int_to_the_group(self):
+        self.fence_after(signal.SIGINT, group=True)
+
+    def test_a_fence_after_kill(self):
+        self.fence_after(signal.SIGKILL)
+
+    def ends_its_child(self, sig, group):
+        start, pid = self.interrupted(sig, group)
+        rc, out, err = finish(start)
+        self.assertFalse(alive(pid), '%s: the start ended (rc=%s) and left its child' % (sig.name, rc))
+        self.assertEqual(rc, 1, out + err)
+        self.assertNotIn('STARTED', out)
+        self.assert_gone(pid, sig.name)
+        self.assertTrue(until(lambda: not self.child_lock_held(), 30), 'child.lock is still held')
+        self.assertIn('service=stopped', text(self.p.run('role')))
+
+    def test_a_start_that_gets_term_ends_its_child_and_exits_1(self):
+        self.ends_its_child(signal.SIGTERM, False)
+
+    def test_a_start_that_gets_int_with_its_group_ends_its_child_and_exits_1(self):
+        self.ends_its_child(signal.SIGINT, True)
+
+    def test_a_start_that_gets_hup_with_its_group_ends_its_child_and_exits_1(self):
+        self.ends_its_child(signal.SIGHUP, True)
+
+    def test_when_only_the_child_is_left_it_counts_as_running_and_stop_ends_it(self):
+        start, pid = self.interrupted(signal.SIGKILL)
+        finish(start)
+        role = text(self.p.run('role'))
+        self.assertTrue(alive(pid) and not run_pids(self.rig, self.p.base / 'runtime'), 'the child was not held')
+        self.assertIn('service=running', role)
+        second = self.p.run('start')
+        self.assertNotEqual(second.returncode, 0, text(second))
+        self.assertIn('already running', text(second))
+        rc, out, err = self.finish_waiting(popen(self.p, 'stop'))
+        self.assertFalse(alive(pid), 'stop left the child: %s' % (out + err))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('STOPPED', out + err)
+        self.assert_gone(pid, 'stop')
+
+    def test_service_pid_names_the_child_before_the_child_does_anything_else(self):
+        # A start killed right after it made the child still leaves a child that a stop or a fence can name.
+        start = popen(self.p, 'start')
+        self.child()
+        pid, _, named = self.started.read_text().strip().partition(' ')
+        self.release()
+        finish(start)
+        self.assertEqual(named, pid, 'service.pid did not name the child when the child began')
+
+
+class ChildUpR4c(SlowChild, TwoMachines):
+    """A-R4-03 (R4-N7, R4-N8): child_up waits for the runtime lock itself, and a child slower than its bound is ended."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine = self.p
+
+    def test_orc_lock_is_held_until_the_child_holds_the_runtime_lock(self):
+        # The child is the service by its argv, and takes office-service.lock only seconds later.
+        (self.rig.fake / 'slow-lock').write_text('5')
+        start = popen(self.p, 'start')
+        self.assertTrue(wait_for(self.rig.fake / 'slow-lock-started', 90), 'the service child never started')
+        ended = self.rig.fake / 'slow-lock-ended'
+        free_early = False
+        while not ended.exists() and not free_early:
+            free = subprocess.run(['flock', '-n', str(self.p.base / 'orc.lock'), 'true']).returncode == 0
+            free_early = free and not ended.exists()
+            time.sleep(0.1)
+        rc, out, err = finish(start)
+        self.p.run('stop')
+        self.assertFalse(free_early, 'the start gave orc.lock back before its child held office-service.lock')
+        self.assertEqual(rc, 0, out + err)
+
+    def test_a_child_slower_than_the_bound_is_ended_and_the_start_fails(self):
+        script = self.p.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('\nCHILD_UP_SECONDS=30\n'), 1)
+        script.write_text(whole.replace('\nCHILD_UP_SECONDS=30\n', '\nCHILD_UP_SECONDS=1\n'))
+        self.slow(self.p)
+        start = popen(self.p, 'start')
+        pid = self.child()
+        rc, out, err = finish(start)
+        self.assertFalse(alive(pid), 'the start ended and left the slow child: %s' % (out + err))
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn('did not take %s/office-service.lock within 1 seconds, so it was stopped' % (self.p.base / 'runtime'), err)
+        self.assert_gone(pid, 'a child slower than the bound')
+
+
+class ChildLockFileR4c(TwoMachines):
+    """child.lock itself: a link is refused, and a command that only looks never makes another see a service."""
+
+    def setUp(self):
+        super().setUp()
+        self.lock = self.p.base / 'child.lock'
+
+    def test_a_link_at_child_lock_is_refused(self):
+        target = self.rig.top / 'elsewhere'
+        for there in (True, False):
+            if there:
+                target.write_text('')
+            else:
+                target.unlink()
+            os.symlink(str(target), str(self.lock))
+            result = self.p.run('start')
+            self.assertNotEqual(result.returncode, 0, text(result))
+            self.assertIn('child.lock is a symbolic link: refused', text(result))
+            self.assertEqual(target.exists(), there, 'the link was followed')
+            self.assertEqual(run_pids(self.rig, self.p.base / 'runtime'), [])
+            self.assertNotIn('service=stopped', text(self.p.run('role')))
+            self.lock.unlink()
+
+    def looking(self, seconds):
+        """Another command looks at child.lock (a shared lock, as svc_state takes it for a moment)."""
+        look = subprocess.Popen(['flock', '-s', str(self.lock), 'sh', '-c', 'echo held; exec sleep %s' % seconds],
+                                stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (look.kill(), look.communicate()))
+        self.assertEqual(look.stdout.readline().strip(), b'held')
+        return look
+
+    def test_a_command_that_looks_is_not_a_service_and_does_not_fail_a_start(self):
+        hold = Hold(self.rig)
+        start = popen(self.p, 'start')
+        self.assertTrue(hold.wait(), 'the start never asked the other machine for its role')
+        self.looking(1)
+        self.assertIn('service=stopped', text(self.p.run('role')))
+        self.looking(1)
+        hold.release()
+        rc, out, err = finish(start)
+        self.p.run('stop')
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('STARTED', out)
+
+
+class InterruptedTakeOverStartR4c(SlowChild, TakeOverBase):
+    """A-R4-01: the start that take-over runs itself, on a spare without systemd, is interrupted: the rollback (or
+    recover) never takes the child for stopped, and nothing serves on the spare afterwards."""
+
+    def setUp(self):
+        super().setUp()
+        (self.s.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service').unlink()
+        write_exec(self.rig.bin / 'loginctl', '#!/bin/sh\necho Linger=no\n')
+        self.slow(self.s)
+
+    def in_its_start(self):
+        """(take-over, the pid of its own  orc.sh start, the pid of the service child)."""
+        take = popen(self.s, 'take-over')
+        pid = self.child()
+        nested = [p for p, parent, _, argv in processes()
+                  if parent == take.pid and argv[1:] == [str(self.s.here / 'orc.sh'), 'start']]
+        self.assertEqual(len(nested), 1, nested)
+        return take, nested[0], pid
+
+    def rolled_back(self, take, pid):
+        rc, out, err = self.finish_waiting(take)
+        self.assertFalse(alive(pid) and 'stopped (confirmed)' in err, 'the rollback said confirmed while the child lived')
+        self.assert_gone(pid, 'an interrupted take-over')
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn('TAKE-OVER FAILED', err)
+        self.assert_left_as_spare(epoch='2')
+
+    def test_term_to_the_start_of_a_take_over(self):
+        take, nested, pid = self.in_its_start()
+        os.kill(nested, signal.SIGTERM)
+        self.rolled_back(take, pid)
+
+    def test_kill_to_the_start_of_a_take_over(self):
+        take, nested, pid = self.in_its_start()
+        os.kill(nested, signal.SIGKILL)
+        self.rolled_back(take, pid)
+
+    def test_int_to_the_whole_take_over(self):
+        take, nested, pid = self.in_its_start()
+        os.killpg(take.pid, signal.SIGINT)
+        self.rolled_back(take, pid)
+
+    def test_recover_moves_nothing_while_only_the_child_of_a_killed_take_over_lives(self):
+        take, nested, pid = self.in_its_start()
+        os.kill(take.pid, signal.SIGKILL)
+        os.kill(nested, signal.SIGKILL)
+        finish(take)
+        before = (self.s.base / 'runtime').stat().st_ino
+        recover = self.s.run('recover')
+        self.assertEqual((self.s.base / 'runtime').stat().st_ino, before, 'recover moved the runtime under a live child')
+        self.assertNotEqual(recover.returncode, 0, text(recover))
+        self.assertIn('Nothing was changed', text(recover))
+        self.assertTrue((self.s.base / 'take-over.journal').exists())
+        rc, out, err = self.finish_waiting(popen(self.s, 'stop'))
+        self.assertEqual(rc, 0, out + err)
+        self.assertFalse(alive(pid), 'stop left the child')
+        recover = self.s.run('recover')
+        self.assertEqual(recover.returncode, 0, text(recover))
+        self.assert_gone(pid, 'recover')
+        self.assertEqual(self.s.role_now(), ['spare', '2'])
 
 
 class ShipRecordRequiredR4(TwoMachines):
