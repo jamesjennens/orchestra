@@ -24,8 +24,10 @@ output is bounded while it is read, and it counts only when it is whole. Nothing
 module level.
 """
 import argparse
+import collections
 import contextlib
 import errno
+import hashlib
 import json
 import os
 import re
@@ -69,10 +71,34 @@ CONFIG_FIELDS = {'users', 'limits'}
 STATE_NAME, LOG_NAME, LOCK_NAME, RUN_LOCK_NAME = ('donewatch.state.json', 'donewatch.log', 'donewatch.lock',
                                                  'donewatch.run.lock')
 
+#: Register mode (kittrial-wxae): the config has a member ``register``. Its fields and caps are its own.
+REGISTER_FIELDS = {'register', 'users', 'limits', 'marker_list', 'marker_seen', 'lane_register', 'ttl_hours'}
+REGISTER_DEFAULTS = {'lines': 500, 'users': 20, 'arg_bytes': 32768}
+REGISTER_CEILINGS = {'lines': 500, 'users': 20, 'arg_bytes': 32768}
+MIGRATION_FIELDS = ('marker_list', 'marker_seen', 'lane_register')
+#: The root-owned copy of donewatch_list.py. Its call per lane user names at most so many folders.
+LIST_HELPER = '/usr/local/libexec/orchestra-donewatch-list'
+CALL_FOLDERS = 512
+REGISTER_MAX_BYTES = 1024 * 1024
+LINE_MAX_BYTES = 700
+#: Why a line is refused: the closed set, each with the sentence that ``add`` gives.
+LINE_REASONS = {
+    'bad-line': 'that is not one line of three plain fields',
+    'unknown-user': 'that is not a configured lane user',
+    'bad-path': 'the folder is not an absolute plain path (letters, digits, . _ - only; no ..)',
+    'outside-roots': 'the folder must be 1 to %d plain folders below a root configured for that user' % MAX_SEGMENTS,
+    'bad-tag': 'the DONE marker must be named DONE-<tag> (letters, digits, . _ -)',
+    'no-lane-row': 'that user has no row in the lane register',
+    'over-cap': 'the register holds as many lines as are watched',
+    'over-user-call': 'the call for that user is full'}
+FROM_REGISTER, FROM_MIGRATION = 'register', 'migration-list'
+
 USER = re.compile(r'[a-z_][a-z0-9_-]{0,31}', re.ASCII)
 SEGMENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 DONE = re.compile(r'DONE-[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 SIBLING = re.compile(r'(?:BLOCKED|QUESTION|QUESTIONS)-[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
+#: A name in the migration list. A sibling may carry more than its tag, so it is longer, as in donewatch_list.py.
+LISTED = re.compile(r'(DONE|BLOCKED|QUESTION|QUESTIONS)-([A-Za-z0-9][A-Za-z0-9._-]{0,95})', re.ASCII)
 WATCH_ID = re.compile(r'w-[0-9a-f]{12}', re.ASCII)
 RECORD = re.compile(rb'([0-9a-f]{1,8}) ([0-9]{1,19}) (/.*)')
 #: What the two fields of a record may hold; anything else did not come from a working stat.
@@ -238,24 +264,39 @@ def load_config(path):
     document = read_json(path, 'the config file')
     if not isinstance(document, dict):
         raise Refused('the config must be a JSON object')
-    unknown = sorted(set(document) - CONFIG_FIELDS)
+    if 'register' in document:
+        return load_register_config(document)
+    check_fields(document, CONFIG_FIELDS)
+    limits = checked_limits(document, DEFAULTS, CEILINGS)
+    return {'users': checked_users(document, limits['users']), 'limits': limits}
+
+
+def check_fields(document, fields):
+    unknown = sorted(set(document) - fields)
     if unknown:
         raise Refused('the config has an unknown field: %s' % ', '.join(shown(key) for key in unknown[:3]))
-    limits = dict(DEFAULTS)
+
+
+def checked_limits(document, defaults, ceilings):
+    limits = dict(defaults)
     given = document.get('limits', {})
     if not isinstance(given, dict):
         raise Refused('the config limits must be an object')
     for key, value in given.items():
-        if key not in CEILINGS:
+        if key not in ceilings:
             raise Refused('the config limits have an unknown field: %s' % (key if USER.fullmatch(key) else '?'))
-        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= CEILINGS[key]:
-            raise Refused('the limit %s must be a whole number from 1 to %d (its ceiling)' % (key, CEILINGS[key]))
+        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= ceilings[key]:
+            raise Refused('the limit %s must be a whole number from 1 to %d (its ceiling)' % (key, ceilings[key]))
         limits[key] = value
+    return limits
+
+
+def checked_users(document, cap):
     users = document.get('users')
     if not isinstance(users, dict) or not users:
         raise Refused('the config needs users: each lane user with its roots')
-    if len(users) > limits['users']:
-        raise Refused('the config names %d lane users; the cap is %d' % (len(users), limits['users']))
+    if len(users) > cap:
+        raise Refused('the config names %d lane users; the cap is %d' % (len(users), cap))
     for user, roots in users.items():
         if not USER.fullmatch(user):
             raise Refused('a lane user name in the config is not a plain user name')
@@ -265,7 +306,330 @@ def load_config(path):
             if not closed_path(root) or len(root) > ROOT_MAX_BYTES:
                 raise Refused('a root of lane user %s is not an absolute plain path of at most %d bytes'
                               % (user, ROOT_MAX_BYTES))
-    return {'users': users, 'limits': limits}
+    return users
+
+
+def load_register_config(document):
+    """The config of register mode. The migration files are None where the config names none."""
+    if not sys.platform.startswith('linux'):
+        raise Refused('register mode needs Linux')
+    check_fields(document, REGISTER_FIELDS)
+    limits = checked_limits(document, REGISTER_DEFAULTS, REGISTER_CEILINGS)
+    config = {'users': checked_users(document, limits['users']), 'limits': limits,
+              'ttl_hours': document.get('ttl_hours', TTL_DEFAULT_HOURS)}
+    ttl = config['ttl_hours']
+    if not isinstance(ttl, int) or isinstance(ttl, bool) or not TTL_MIN_HOURS <= ttl <= TTL_MAX_HOURS:
+        raise Refused('ttl_hours must be a whole number from %d to %d' % (TTL_MIN_HOURS, TTL_MAX_HOURS))
+    named = [field for field in MIGRATION_FIELDS if field in document]
+    if named and len(named) < len(MIGRATION_FIELDS):
+        raise Refused('the config must give all of %s, or none' % ', '.join(MIGRATION_FIELDS))
+    for field in ['register'] + named:
+        path = document[field]
+        if not isinstance(path, str) or not re.fullmatch(r'/[ -~]{1,511}', path) or '..' in path.split('/'):
+            raise Refused('%s must be an absolute path, in printable ASCII and without ..' % field)
+    if len({document[field] for field in ['register'] + named}) != 1 + len(named):
+        raise Refused('the config gives one file for two of its fields')
+    config['register'] = document['register']
+    config.update((field, document.get(field)) for field in MIGRATION_FIELDS)
+    return config
+
+
+# ------------------------------------------------------------------------------------------------- the register
+
+#: One line to watch. ``number`` is its place in the file it came from.
+Line = collections.namedtuple('Line', 'user folder tag source number')
+#: A line that is not watched. ``shown`` is safe to print; ``key`` tells two texts apart that are shown alike.
+LineRefused = collections.namedtuple('LineRefused', 'source number reason shown key')
+#: What one file says: its lines, each once; those refused, each text once; how often each line's text stands there, by
+#: ID; and whether its last line has no newline yet, and so was left for the next reading.
+Reading = collections.namedtuple('Reading', 'lines refused copies unfinished')
+
+
+def line_text(line):
+    return ' '.join((line.user, line.folder, line.tag))
+
+
+def line_id(line):
+    return 'r-' + hashlib.sha256(line_text(line).encode('ascii')).hexdigest()[:12]
+
+
+def refuse_line(source, number, reason, raw):
+    return LineRefused(source, number, reason, shown(raw.decode('latin-1')), hashlib.sha256(raw).hexdigest()[:12])
+
+
+def open_listed(path, what, flags=os.O_RDONLY):
+    """Open the register, or a file of the migration: this user's own regular file, that no other may write.
+
+    Others may read it, for it holds no secret. It is judged by fstat of the same descriptor, and is never created.
+    """
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise Refused('%s %s' % (what, {errno.ELOOP: 'is a symbolic link; give the file itself',
+                                        errno.ENOENT: 'does not exist'}.get(error.errno, 'cannot be opened')))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused('%s is not a regular file' % what)
+        if info.st_uid != os.getuid():
+            raise Refused('%s belongs to another user' % what)
+        if info.st_mode & 0o022:
+            raise Refused('%s is writable by its group or others; run chmod go-w on it' % what)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_listed(path, what):
+    with os.fdopen(open_listed(path, what), 'rb') as handle:
+        try:
+            raw = handle.read(REGISTER_MAX_BYTES + 1)
+        except OSError:
+            raise Refused('%s cannot be read' % what)
+    if len(raw) > REGISTER_MAX_BYTES:
+        raise Refused('%s is larger than %d bytes' % (what, REGISTER_MAX_BYTES))
+    return raw
+
+
+def whole_lines(raw):
+    """``([(number, line)], unfinished)``. What follows the last newline is somebody's line in the making."""
+    *whole, rest = raw.split(b'\n')
+    return list(enumerate(whole, 1)), bool(rest)
+
+
+def plain_fields(raw, count):
+    """The fields of a line, or None if it is not ``count`` printable ones with one space between them."""
+    fields = raw.decode('latin-1').split(' ')
+    good = len(fields) == count and all(re.fullmatch('[!-~]+', field) for field in fields)
+    return fields if good else None
+
+
+def root_below(roots, folder):
+    """The first of ``roots`` that ``folder`` lies 1 to 3 plain segments below, or None."""
+    for root in roots:
+        if folder.startswith(root + '/'):
+            segments = folder[len(root) + 1:].split('/')
+            if len(segments) <= MAX_SEGMENTS and all(SEGMENT.fullmatch(s) for s in segments):
+                return root
+    return None
+
+
+def line_reason(users, user, folder, tag):
+    """Why these three fields are no line of the register, or None."""
+    if user not in users:
+        return 'unknown-user'
+    if not closed_path(folder):
+        return 'bad-path'
+    if not root_below(users[user], folder):
+        return 'outside-roots'
+    return None if SEGMENT.fullmatch(tag) else 'bad-tag'
+
+
+def reading(source, found, refused, unfinished):
+    """A Reading from ``found``, all Lines in the order of the file, and ``refused``, all ``(number, reason, raw)``."""
+    lines, copies, texts = {}, collections.Counter(), {}
+    for line in found:
+        lines.setdefault(line_id(line), line)
+        copies[line_id(line)] += 1
+    for number, reason, raw in refused:
+        texts.setdefault(raw, refuse_line(source, number, reason, raw))
+    return Reading(list(lines.values()), list(texts.values()), dict(copies), unfinished)
+
+
+def parse_register(raw, users):
+    """The Reading of a register's text: ``user folder tag`` on each line."""
+    whole, unfinished = whole_lines(raw)
+    found, refused = [], []
+    for number, text in whole:
+        fields = plain_fields(text, 3)
+        reason = line_reason(users, *fields) if fields else 'bad-line'
+        if reason:
+            refused.append((number, reason, text))
+        else:
+            found.append(Line(*fields, FROM_REGISTER, number))
+    return reading(FROM_REGISTER, found, refused, unfinished)
+
+
+def parse_markers(raw, seen, rows, users):
+    """The Reading of a marker list, one marker path on each line; ``seen`` and ``rows`` are the two files beside it.
+
+    A folder's DONE names give the tags. Its other names only do if no DONE of it is listed, not even a seen one: that
+    task has ended, and what is left of its names must not begin it again.
+    """
+    whole, unfinished = whole_lines(raw)
+    skipped = {text for _, text in whole_lines(seen)[0]}
+    with_row = {row.split()[0].decode('latin-1') for row in rows.split(b'\n') if len(row.split()) > 1}
+    folders, ended, refused = {}, set(), []
+    for number, text in whole:
+        fields = plain_fields(text, 1)
+        folder, _, name = fields[0].rpartition('/') if fields else ('', '', '')
+        if text in skipped:
+            if name.startswith('DONE-'):
+                ended.add(folder)
+            continue
+        marker, reason, owners = LISTED.fullmatch(name), None, []
+        if not fields or not fields[0].startswith('/'):
+            reason = 'bad-line'
+        elif not closed_path(folder):
+            reason = 'bad-path'
+        else:
+            owners = [user for user, roots in users.items() if root_below(roots, folder)]
+            if len(owners) != 1:
+                reason = 'unknown-user' if owners else 'outside-roots'  # it could be either's
+            elif owners[0] not in with_row:
+                reason = 'no-lane-row'
+            elif not marker:
+                reason = 'bad-tag'
+        if reason:
+            refused.append((number, reason, text))
+        else:
+            folders.setdefault((owners[0], folder), []).append((number, text) + marker.groups())
+    found = []
+    for (user, folder), names in folders.items():
+        chosen = [entry for entry in names if entry[2] == 'DONE']
+        if not chosen and folder not in ended:
+            first = next((entry for entry in names if entry[2] == 'BLOCKED'), names[0])
+            chosen = [entry for entry in names if entry[1] == first[1]]
+        for number, text, family, tag in chosen:
+            if family != 'DONE':
+                tag = re.sub(r'\.md\Z', '', tag)
+            if family.startswith('QUESTION'):
+                tag = re.sub(r'\A[0-9]+[._-](?=.)|(?<=.)[._-][0-9]+\Z', '', tag)
+            if SEGMENT.fullmatch(tag):
+                found.append(Line(user, folder, tag, FROM_MIGRATION, number))
+            else:
+                refused.append((number, 'bad-tag', text))
+    found.sort(key=lambda line: line.number)
+    return reading(FROM_MIGRATION, found, sorted(refused), unfinished)
+
+
+def read_lines(config):
+    """The Readings of the files that the config names: the register, then the migration list."""
+    readings = [parse_register(read_listed(config['register'], 'the register'), config['users'])]
+    if config['marker_list']:
+        listed, seen, rows = (read_listed(config[field], 'the file of %s' % field) for field in MIGRATION_FIELDS)
+        readings.append(parse_markers(listed, seen, rows, config['users']))
+    return readings
+
+
+def merged(readings):
+    """Every line once, in order. One that stands in both files names both as its source."""
+    lines = {}
+    for one in readings:
+        for line in one.lines:
+            known = lines.setdefault(line_id(line), line)
+            if known is not line:
+                lines[line_id(line)] = known._replace(source=known.source + '+' + line.source)
+    return list(lines.values())
+
+
+def watched_folders(users, line):
+    """``(folders, too_deep)`` of a line: its own folder, then its task's ``out`` and ``work/out``.
+
+    ``too_deep`` are those left out because they lie too far below the root. One that lies below no root of the user, as
+    when the task folder itself is above the root, is not the line's to look into, and is in neither.
+    """
+    task = line.folder
+    for tail in ('/work/out', '/out'):
+        if task.endswith(tail):
+            task = task[:-len(tail)]
+            break
+    folders, too_deep, roots = [line.folder], [], users[line.user]
+    for folder in (task + '/out', task + '/work/out'):
+        if folder in folders:
+            continue
+        if root_below(roots, folder):
+            folders.append(folder)
+        elif any(folder.startswith(root + '/') for root in roots):
+            too_deep.append(folder)
+    return folders, too_deep
+
+
+def call_bytes(user, folders):
+    """The size of the arguments of the call that lists ``folders`` as ``user``."""
+    return sum(len(argument) + 1 for argument in [SUDO, '-n', '-u', user, '--', LIST_HELPER] + list(folders))
+
+
+def admit(lines, config, active=()):
+    """``(admitted, refused)`` under the caps. The caller leaves out the lines that were dropped.
+
+    Those whose ID is in ``active`` are watched already and go first; then the order of the files counts. So a line that
+    is new never drives out an older one.
+    """
+    limits, admitted, refused, folders = config['limits'], [], [], {}
+    for line in sorted(lines, key=lambda one: line_id(one) not in active):  # a stable sort
+        wanted = dict.fromkeys(folders.get(line.user, ()))
+        wanted.update(dict.fromkeys(watched_folders(config['users'], line)[0]))
+        reason = None
+        if len(admitted) >= limits['lines']:
+            reason = 'over-cap'
+        elif len(wanted) > CALL_FOLDERS or call_bytes(line.user, wanted) > limits['arg_bytes']:
+            reason = 'over-user-call'
+        if reason:
+            refused.append(refuse_line(line.source, line.number, reason, line_text(line).encode('ascii')))
+        else:
+            admitted.append(line)
+            folders[line.user] = wanted
+    return admitted, refused
+
+
+def line_of(lines, name):
+    """``(line, tag_match)``: which of the lines that watch one folder, oldest first, the marker ``name`` belongs to.
+
+    It is the one with the longest tag that the name ends its prefix with, whole or up to a ``.`` or ``-``. If there is
+    none, it is the newest line, and tag_match is False: the file may be another round's.
+    """
+    rest = name.partition('-')[2]
+    fitting = [line for line in lines if rest == line.tag or rest.startswith((line.tag + '.', line.tag + '-'))]
+    if not fitting:
+        return lines[-1], False
+    longest = max(len(line.tag) for line in fitting)
+    return [line for line in fitting if len(line.tag) == longest][-1], True
+
+
+def add_line(config, user, folder, done):
+    """Append one line to the register, for the marker name ``done``; its ID is returned."""
+    if not DONE.fullmatch(done):
+        raise Refused(LINE_REASONS['bad-tag'])
+    line = Line(user, folder, done[len('DONE-'):], FROM_REGISTER, None)
+    reason = line_reason(config['users'], user, folder, line.tag)
+    if reason:
+        raise Refused(LINE_REASONS[reason])
+    data = (line_text(line) + '\n').encode('ascii')
+    if len(data) > LINE_MAX_BYTES:
+        raise Refused('the line would be longer than %d bytes' % LINE_MAX_BYTES)
+    path = shown(config['register'], 512)
+    fd = open_listed(config['register'], 'the register', os.O_RDWR | os.O_APPEND)
+    try:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b'\n':
+            raise Refused('the last line of the register has no newline: somebody is writing it, or left it so. '
+                          'Nothing was added; look at the end of %s' % path)
+        if size + len(data) > REGISTER_MAX_BYTES:
+            raise Refused('the register would be larger than %d bytes' % REGISTER_MAX_BYTES)
+        written = os.write(fd, data)
+    except OSError as error:
+        raise Refused('%s cannot be written (%s)' % (path, errno.errorcode.get(error.errno, '?')))
+    finally:
+        os.close(fd)
+    if written != len(data):
+        raise Refused('the line was written only in part; repair the end of %s' % path)
+    return line_id(line)
+
+
+def check_no_left_over(path):
+    """Refuse register mode while v1's state file still holds watches: they would be ignored in silence."""
+    try:
+        document = read_json(path, 'the state file')
+    except FileNotFoundError:
+        return
+    watches = document.get('watches') if isinstance(document, dict) else None
+    if not isinstance(watches, list):
+        raise Refused('the state file is not a donewatch state')
+    if watches:
+        raise Refused('%d watches of the mode without a register are left in the state file; let them end, or remove '
+                      'them with the old config' % len(watches))
 
 
 # ---------------------------------------------------------------------------------------------------- calls
@@ -782,11 +1146,9 @@ class Watcher:
             raise Refused('%s is not a configured lane user' % user)
         if not closed_path(folder):
             raise Refused('the folder is not an absolute plain path (letters, digits, . _ - only; no ..)')
-        for root in self.config['users'][user]:
-            if folder.startswith(root + '/'):
-                segments = folder[len(root) + 1:].split('/')
-                if 1 <= len(segments) <= MAX_SEGMENTS and all(SEGMENT.fullmatch(s) for s in segments):
-                    return root
+        root = root_below(self.config['users'][user], folder)
+        if root:
+            return root
         raise Refused('the folder must be 1 to %d plain folders below a root configured for %s'
                       % (MAX_SEGMENTS, user))
 
@@ -1264,6 +1626,40 @@ class Watcher:
 
 # ------------------------------------------------------------------------------------------------------- CLI
 
+NOT_YET = '%s is not part of register mode yet: this version checks the register, adds to it and lists it'
+
+
+def begin_register(watcher, command):
+    """What refuses register mode before a command does anything. The config, and the system, were judged already."""
+    check_no_left_over(watcher.path(STATE_NAME))
+    if command == 'run':
+        raise Refused(NOT_YET % command)
+
+
+def register_command(config, args):
+    """``add``, ``list`` or ``remove`` in register mode; what is refused is one sentence."""
+    if args.command == 'remove':
+        raise Refused(NOT_YET % args.command)
+    if args.command == 'add':
+        for option, given in (('--blocked', args.blocked), ('--ttl-hours', args.ttl_hours is not None)):
+            if given:
+                raise Refused('%s is not used with a register: every BLOCKED and QUESTION name is watched, and the '
+                              'config gives ttl_hours' % option)
+        print('added %s' % add_line(config, args.user, args.dir, args.done))
+        return
+    readings = read_lines(config)
+    admitted, refused = admit(merged(readings), config)
+    for line in admitted:
+        print('%s %s %s' % (line_id(line), line_text(line), line.source))
+    print('not shown by this version: the age of a line, its newest event, and why it is kept')
+    for one in [bad for part in readings for bad in part.refused] + refused:
+        print('donewatch: not watched: %s line %d %s: %s' % (one.source, one.number, one.reason, one.shown),
+              file=sys.stderr)
+    for source, part in zip((FROM_REGISTER, FROM_MIGRATION), readings):
+        if part.unfinished:
+            print('donewatch: the last line of the %s has no newline yet and was not read' % source, file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Reference DONE watch (a program to copy and run as the PM).')
     parser.add_argument('--config', required=True,
@@ -1274,7 +1670,7 @@ def main(argv=None):
     add.add_argument('--dir', required=True)
     add.add_argument('--done', required=True)
     add.add_argument('--blocked', action='append', default=[])
-    add.add_argument('--ttl-hours', type=int, default=TTL_DEFAULT_HOURS)
+    add.add_argument('--ttl-hours', type=int, help='1 to 168; %d if it is not given' % TTL_DEFAULT_HOURS)
     sub.add_parser('list', help='one line per watch')
     remove = sub.add_parser('remove')
     remove.add_argument('id')
@@ -1286,12 +1682,16 @@ def main(argv=None):
         try:
             watcher = Watcher(args.config)
             watcher.child.alone = True  # this program has one thread; with another one it could not hold a signal back
-            if args.command == 'run':
+            registered = 'register' in watcher.config
+            if registered:
+                begin_register(watcher, args.command)  # it lets no run past
+            elif args.command == 'run':
                 if args.interval > INTERVAL_MAX:
                     raise Refused('the interval must be at most %d seconds' % INTERVAL_MAX)
                 held.enter_context(watcher.run_lock())
             caps = args.command in ('run', 'add')  # list and remove work on a state over a lowered cap
-            watcher.watches(caps)  # a state outside the model or over a cap refuses to start
+            if not registered:
+                watcher.watches(caps)  # a state outside the model or over a cap refuses to start
         except Refused as error:
             print('donewatch: refused to start: %s' % error, file=sys.stderr)
             return 2
@@ -1306,8 +1706,11 @@ def main(argv=None):
                     return 4 if counts is None else 0
                 time.sleep(interval)
     try:
-        if args.command == 'add':
-            print('added %s' % watcher.add(args.user, args.dir, args.done, args.blocked, args.ttl_hours))
+        if registered:
+            register_command(watcher.config, args)
+        elif args.command == 'add':
+            ttl = TTL_DEFAULT_HOURS if args.ttl_hours is None else args.ttl_hours
+            print('added %s' % watcher.add(args.user, args.dir, args.done, args.blocked, ttl))
         elif args.command == 'list':
             for w in watcher.watches(caps):
                 print('%s %s %s ttl=%dh %s %s' % (w['id'], w['user'], stamp(w['registered_at']), w['ttl'] // 3600,
