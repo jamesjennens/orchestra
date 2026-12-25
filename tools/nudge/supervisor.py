@@ -17,6 +17,7 @@ import errno
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -26,6 +27,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nudge_messages  # noqa: E402
 
 POLL_FLOOR = 30
@@ -95,6 +97,14 @@ class Terminal:
         terminal refused at the moment of typing (it was blocked then), in which case nothing was typed."""
         raise NotImplementedError
 
+    def resolve(self):
+        """A ``coordinators.Look`` at the pane the target names now; only a watch with coordinators asks."""
+        raise NotImplementedError
+
+    def held_as(self, look):
+        """``held()``, but ``None`` unless it is the pane that ``look`` found."""
+        raise NotImplementedError
+
     def restart(self, command):
         """Stop what runs in the terminal and start ``command`` (a list of arguments) there. False if the
         terminal is gone or declined, in which case nothing was started."""
@@ -105,14 +115,30 @@ class Terminal:
 TYPED, REFUSED, RESPAWNED = 'orchestra-typed', 'orchestra-refused', 'orchestra-respawned'
 
 
+def default_socket():
+    """The path of the socket that tmux uses with no -L and no -S, by tmux's own rule."""
+    inside = os.environ.get('TMUX', '').split(',')[0]
+    base = os.path.realpath(os.environ.get('TMUX_TMPDIR') or '/tmp')
+    return inside or '%s/tmux-%d/default' % (base, os.getuid())
+
+
+class NoTerminal(Terminal):
+    """A lane that had no pane when it was looked for, and has none for the rest of the request."""
+
+    def exists(self):
+        return False
+
+
 class TmuxTerminal(Terminal):
     BLOCKED_FORMAT = '#{||:#{pane_in_mode},#{||:#{pane_dead},#{||:#{pane_input_off},#{pane_synchronized}}}}'
 
-    def __init__(self, target, tmux='tmux'):
+    def __init__(self, target, tmux='tmux', socket=None):
         if not exact_target(target):
             # The sentence never repeats the target: it is the operator's text, not ours.
             raise ValueError(TARGET_RULE)
         self.target, self.tmux = target, tmux
+        #: The server socket ``tmux`` uses, when it is not the one tmux would choose by itself.
+        self.socket = socket
         # The server the pane was found on, (pid, start_time); set on the copy that held() returns.
         self.server = None
 
@@ -231,6 +257,117 @@ class TmuxTerminal(Terminal):
         return code == 0 and out.split()[-1:] == [RESPAWNED]
 
 
+    # What the coordinator watch asks (kittrial-5bb.747). Every call below is read-only or acts on a bound pane id
+    # with its whole identity checked in the same tmux command; none of them uses the target, resolve() apart.
+
+    #: The session is on a line of its own: any other separator could also stand inside a name.
+    LOOK_FORMAT = '#{session_name}\n#{pid}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pane_current_command}'
+    LOOK = re.compile(r'(.*)\n([0-9]+)\|(%[0-9]+)\|([0-9]+)\|([01])\|(.*)\n?')
+
+    def _call(self, args, seconds):
+        """``(kind, output)`` of one bounded tmux call: ``ok``, ``no-server``, ``absent`` or ``error``. Output that is
+        not strict UTF-8 is an error, never text. -u: without it tmux prints ``_`` for every other character when
+        this program runs with no UTF-8 locale, as a service does."""
+        try:
+            done = subprocess.run([self.tmux, '-u'] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=seconds)
+            out, err = done.stdout.decode('utf-8'), done.stderr.decode('utf-8').strip()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 'error', ''
+        if done.returncode == 0:
+            return 'ok', out
+        # After a reboot there is no socket at all, and tmux says so in other words. Only that error, and only for the
+        # socket this program uses, is an absence; any other failure to connect proves nothing.
+        if err.startswith('no server running on ') \
+                or err == 'error connecting to %s (No such file or directory)' % (self.socket or default_socket()):
+            return 'no-server', ''
+        return ('absent' if re.match("can't find (session|window|pane)", err) else 'error'), ''
+
+    def _look(self, target, wanted):
+        """A look at ``target``, which must turn out to be the pane or the session ``wanted`` names. tmux 3.2a answers a
+        target that is not there with rc 0 and blanks, or with another pane: both are a confirmed absence."""
+        from coordinators import Look
+        kind, out = self._call(['display-message', '-p', '-t', target, self.LOOK_FORMAT], 5)
+        if kind == 'error':
+            return Look('unchecked')
+        if kind != 'ok':
+            return Look(kind)
+        found = self.LOOK.fullmatch(out)
+        if found is None or wanted not in (found.group(3), '=%s:' % found.group(1)):
+            return Look('absent')
+        _, server, pane, pid, dead, command = found.groups()
+        return Look('found', server, pane, pid, dead == '1', command)
+
+    def resolve(self):
+        return self._look(self.target, self.target)
+
+    def look(self, binding):
+        """A look at the bound pane. When it is gone, a second read says which server is there now."""
+        from coordinators import Look
+        found = self._look(binding['pane_id'], binding['pane_id'])
+        if found.kind != 'absent':
+            return found
+        kind, out = self._call(['list-panes', '-a', '-F', '#{pid}'], 5)
+        servers = set(out.split())
+        if kind != 'ok' or len(servers) != 1:
+            return Look('unchecked')
+        return Look('absent', servers.pop())
+
+    def held_as(self, look):
+        try:
+            terminal = self.held()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return terminal if terminal is not None and (terminal.server[0], terminal.target) == look[1:3] else None
+
+    def observe(self, binding, seconds):
+        """One ``coordinators.Shot`` of the bound pane from ONE tmux command, or ``None``. A fresh nonce separates the
+        parts, so nothing that a pane shows can pass for a separator."""
+        import coordinators
+        pane, nonce = binding['pane_id'], 'k747-' + secrets.token_hex(8)
+        fields = '|'.join(('#{pid}', '#{pane_id}', '#{pane_pid}', self.BLOCKED_FORMAT, '#{pane_dead}', '#{pane_width}',
+                           '#{pane_current_command}'))
+        mark, who = [';', 'display-message', '-p', nonce, ';'], ['display-message', '-p', '-t', pane, fields]
+        kind, out = self._call(['list-clients', '-F', '#{client_activity}'] + mark + who + mark
+                               + ['capture-pane', '-p', '-e', '-J', '-t', pane] + mark
+                               + ['capture-pane', '-p', '-J', '-t', pane] + mark + who, seconds)
+        parts = out.split(nonce + '\n')
+        if kind != 'ok' or len(parts) != 5:
+            return None
+        clients, before, styled, plain, after = parts
+        return coordinators.Shot(clients, before.rstrip('\n'), styled, plain, after.rstrip('\n'))
+
+    @staticmethod
+    def _bound(binding):
+        """A tmux condition that is 1 only for the bound pane, with its harness in front, taking keys, and alone in
+        taking them. Positive comparisons only: tmux 3.2a has no ``#{!:}`` and types where one stands."""
+        checks = ['#{==:#{%s},%s}' % pair for pair in (
+            ('pid', binding['server_pid']), ('pane_id', binding['pane_id']), ('pane_pid', binding['pane_pid']),
+            ('pane_current_command', binding['harness']))] + ['#{==:%s,0}' % TmuxTerminal.BLOCKED_FORMAT]
+        condition = checks.pop()
+        while checks:
+            condition = '#{&&:%s,%s}' % (checks.pop(), condition)
+        return condition
+
+    def _key(self, binding, keys, seconds):
+        """``typed`` or ``refused`` only when tmux says exactly that; anything else is ``ambiguous``."""
+        import coordinators
+        if not coordinators.usable_binding(binding):
+            return coordinators.REFUSED
+        send = 'send-keys -t %s %s ; display-message -p %s' % (self._quoted(binding['pane_id']), keys, TYPED)
+        kind, out = self._call(['if-shell', '-F', '-t', binding['pane_id'], self._bound(binding), send,
+                                'display-message -p %s' % REFUSED], seconds)
+        return {TYPED: coordinators.TYPED, REFUSED: coordinators.REFUSED}.get(
+            out.strip() if kind == 'ok' else None, coordinators.AMBIGUOUS)
+
+    def type_text(self, binding, text, seconds):
+        """Type ``text`` into the bound pane, and no Enter."""
+        return self._key(binding, '-l -- ' + self._quoted(text), seconds)
+
+    def press_enter(self, binding, seconds):
+        return self._key(binding, 'Enter', seconds)
+
+
 def check_config_file(path):
     """Refuse a config that others could read or that is not the file it names (it holds the token)."""
     handle = open_config(path)
@@ -265,6 +402,13 @@ def open_config(path):
 def load_config(path):
     with open_config(path) as handle:
         config = json.load(handle)
+        opened = os.fstat(handle.fileno())
+    watched = isinstance(config, dict) and 'coordinators' in config
+    if watched and config.get('lanes', {}) == {}:
+        # A config with coordinators only needs no server and holds no credential.
+        config['lanes'] = {}
+        check_coordinators(config, path, opened)
+        return config
     token = config.get('token')
     if not isinstance(config.get('server'), str) or not isinstance(token, str) or not token \
             or not isinstance(config.get('lanes'), dict) or not config['lanes']:
@@ -283,7 +427,27 @@ def load_config(path):
         if 'start_command' in setting and setting['start_command'][0].startswith('-'):
             raise Refused('lane %d: %s' % (number, PROGRAM_RULE))
         re.compile(setting['prompt'])
+    if watched:
+        check_coordinators(config, path, opened)
     return config
+
+
+def check_coordinators(config, path, opened):
+    """The rules for ``coordinators`` (kittrial-5bb.747). The file they come from must be reached by a trusted chain of
+    directories; a config with lanes only keeps the older rule."""
+    import coordinators
+    import trusted_files
+    try:
+        found = trusted_files.identity(os.path.abspath(path))
+    except (OSError, trusted_files.Unsafe):
+        found = None
+    if found is None or found.key != (opened.st_dev, opened.st_ino):
+        raise Refused('a config with coordinators must be in a directory that only you and root can change, '
+                      'up to the root')
+    try:
+        coordinators.check_config(config, path, exact_target, TARGET_RULE)
+    except coordinators.ConfigError as error:
+        raise Refused(str(error))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -344,15 +508,35 @@ def at_prompt(terminal, setting):
 
 
 class Supervisor:
-    def __init__(self, api, config, terminals, clock=time.time, sleep=time.sleep, log=None):
+    def __init__(self, api, config, terminals, clock=time.time, sleep=time.sleep, log=None, watch=None):
         self.api, self.config, self.terminals = api, config, terminals
         self.clock, self.sleep = clock, sleep
         self.typed = {}
+        #: The coordinator watch (kittrial-5bb.747), or ``None``: then the lane path is as it was.
+        self.watch = watch
         self.log = log or (lambda line: print(line, flush=True))
 
     def say(self, line):
         # The token is never part of a line, whatever the line was built from.
-        self.log(line.replace(self.config['token'], '***'))
+        token = self.config.get('token')
+        self.log(line.replace(token, '***') if token else line)
+
+    def run_once(self):
+        """One pass of each half. With a watch, neither half's failure keeps the other from running."""
+        if self.config['lanes']:
+            try:
+                self.poll()
+            except Refused as error:
+                self.say('poll failed: %s' % error)
+            except Exception as error:
+                if self.watch is None:
+                    raise
+                self.say('poll failed: %s' % type(error).__name__)
+        if self.watch is not None:
+            try:
+                self.watch.tick()
+            except Exception as error:
+                self.say('coordinator watch failed: %s' % type(error).__name__)
 
     def poll(self):
         """One pass: heartbeat, then each request for a configured lane. Returns how many were answered."""
@@ -367,27 +551,39 @@ class Supervisor:
                 continue
             if lane not in lanes:
                 continue
-            claimed = self.api.claim(nudge_id)
-            if not claimed.get('claimed'):
-                self.say('%s: not claimed' % nudge_id)
+            if self.watch is None:
+                answer = self.serve(item, lanes, self.terminals[lane])
+            else:
+                number = list(lanes).index(lane) + 1
+                shown = lane if re.fullmatch('[A-Za-z0-9_.-]{1,64}', lane) else 'lane-%d' % number
+                answer = self.watch.carry_lane(
+                    lane, shown, lambda terminal, item=item: self.serve(item, lanes, terminal or NoTerminal()))
+            if answer is None:
                 continue
-            try:
-                outcome, detail = self.carry(item, lanes[lane], lane)
-            except (OSError, subprocess.SubprocessError):
-                # The terminal failed under us: answer rather than die holding the claim.
-                outcome, detail = 'failed', 'no-session'
+            outcome, detail = answer
             self.api.outcome(nudge_id, outcome, detail)
             self.say('%s: %s%s' % (nudge_id, outcome, ' ' + detail if detail else ''))
             answered += 1
         return answered
 
-    def carry(self, item, setting, lane):
+    def serve(self, item, lanes, terminal):
+        """Claim one request and carry it: ``(outcome, detail)``, or ``None`` when it was not claimed."""
+        nudge_id, lane = item['id'], item['lane']
+        if not self.api.claim(nudge_id).get('claimed'):
+            self.say('%s: not claimed' % nudge_id)
+            return None
+        try:
+            return self.carry(item, lanes[lane], lane, terminal)
+        except (OSError, subprocess.SubprocessError):
+            # The terminal failed under us: answer rather than die holding the claim.
+            return 'failed', 'no-session'
+
+    def carry(self, item, setting, lane, terminal):
         """``(outcome, detail)`` for one claimed request. The only call that types is the one at the end, and it
         types to the terminal that was held at the start and passed the prompt check, never to another."""
         text = nudge_messages.text_for(item.get('message'), item.get('message_set'))
         if text is None:
             return 'unsupported', None
-        terminal = self.terminals[lane]
         now = self.clock()
         if now - self.typed.get(lane, -COALESCE_SECONDS) < COALESCE_SECONDS:
             return 'coalesced', None
@@ -421,9 +617,30 @@ class Supervisor:
         return ('restarted' if restarted else 'delivered'), None
 
 
+def change_state(watch, args):
+    """The two commands that change the watch's state by hand. They wait for nobody: a busy lock is refused."""
+    import trusted_files
+    try:
+        if watch is None:
+            raise trusted_files.Unsafe('no-coordinators')
+        if args.init_coordinator_state:
+            watch.init_state()
+        if args.enroll is not None:
+            watch.enroll(args.enroll)
+    except (OSError, trusted_files.Missing, trusted_files.Unsafe) as error:
+        print('nudge supervisor: refused: %s' % (error if isinstance(error, trusted_files.Unsafe) else 'file'),
+              file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Reference lane nudge supervisor (a program to copy).')
     parser.add_argument('--config', required=True, help='a JSON file, mode 600, holding the server, the token and the lanes')
+    parser.add_argument('--init-coordinator-state', action='store_true',
+                        help='create the empty state file of the coordinator watch, once, and exit')
+    parser.add_argument('--enroll', metavar='LABEL',
+                        help='forget the pane this coordinator was bound to, so that the next pass binds it again, and exit')
     parser.add_argument('--once', action='store_true', help='poll once and exit')
     parser.add_argument('--interval', type=int, default=POLL_FLOOR, help='seconds between polls (at least %d)' % POLL_FLOOR)
     args = parser.parse_args(argv)
@@ -434,13 +651,20 @@ def main(argv=None):
               file=sys.stderr)
         return 2
     terminals = {lane: TmuxTerminal(setting['target']) for lane, setting in config['lanes'].items()}
-    supervisor = Supervisor(Api(config['server'], config['token']), config, terminals)
+    watch = None
+    if 'coordinators' in config:
+        import coordinators
+        watch = coordinators.Watch(
+            config, args.config, {label: TmuxTerminal(entry['target'])
+                                  for label, entry in coordinators.tmux_entries(config).items()},
+            clock=time.time, lanes=terminals, log=lambda line: supervisor.say(line))
+    if args.init_coordinator_state or args.enroll is not None:
+        return change_state(watch, args)
+    api = Api(config['server'], config['token']) if config['lanes'] else None
+    supervisor = Supervisor(api, config, terminals, watch=watch)
     interval = max(POLL_FLOOR, args.interval)
     while True:
-        try:
-            supervisor.poll()
-        except Refused as error:
-            supervisor.say('poll failed: %s' % error)
+        supervisor.run_once()
         if args.once:
             return 0
         time.sleep(interval)

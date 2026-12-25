@@ -19,6 +19,11 @@ TEXTS = {
     'restart': 'Orchestra: this session was restarted at a coordinator\'s request. ' + _TAIL,
 }
 
+#: What the coordinator watch types (kittrial-5bb.747 Q4). It is not in ``TEXTS``: no server request can name it.
+COORDINATOR_TEXTS = {
+    'intake': 'Orchestra: a dated item has passed. Run your intake now.',
+}
+
 
 def text_for(key, message_set):
     """The line to type for ``key`` under ``message_set``, or ``None`` when either is not known here."""

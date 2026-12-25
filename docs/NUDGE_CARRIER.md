@@ -77,6 +77,47 @@ the token) is a symlink or readable by group or others.
 Its sibling `tools/donewatch/` (kittrial-5bb.754, README beside it) is the reference DONE watch a PM runs: one
 `sudo -n -u USER -- stat` per lane user per pass for any number of DONE and BLOCKED markers, with caps that refuse.
 
+## Coordinator watch (kittrial-5bb.747)
+
+A coordinator that stops at its prompt is woken by no one, and one whose session is gone is missed by no one. The
+watch in `tools/nudge/coordinators.py` closes both gaps. It is a library with a reference wiring in
+`tools/nudge/supervisor.py`; a host's own supervisor can call it. It is local: it adds no route, no outcome and no
+heartbeat entry, and the server cannot ask for its text. It never reads a task or the board.
+
+It types `COORDINATOR_TEXTS['intake']` and one Enter when a dated item in the coordinator's own files has passed, no
+intake has been logged since then or within the last hour, no nudge was sent within the last hour, and the pane is the
+enrolled one, at an empty input box (a grey suggestion counts as empty). Before each key its intent is on disk, and
+the pane is looked at again after that write. It never presses Enter twice and never clears a box. It reports
+`down (no-pane|identity-changed|no-process)` once per episode and every six hours.
+
+What the pane shows is judged by `tools/nudge/pane_classifier.py`, pinned to captures of Claude Code 2.1.357. Any
+screen it does not know is `unknown`, and nothing is typed there.
+
+**What is left:**
+
+- **R1.** A human keystroke can still land between the last whole-box capture and the Enter, because no harness offers a
+  conditional edit of its own buffer. The PM accepted this. It is kept small by:
+
+  | Mitigation | Test in `tests/test_coordinator_watch_747.py` |
+  |---|---|
+  | every key goes to the bound pane id | `TmuxTypingTests` (the guard), `SequenceTests` (a nudge into an empty box) |
+  | the guard is in the same tmux command, and checks the pane and the harness | `TmuxTypingTests` (any one difference, both keys) |
+  | the whole box is read again after the durable intent, right before Enter | `CompareTests`, `SequenceTests` (a change before enter) |
+  | nothing is typed within 10 s of a client's activity | `SequenceTests` (nobody is typed under) |
+  | any difference: no Enter, `NOT-SUBMITTED`, the text stays in the box | `SequenceTests` (a change before enter, what became of the Enter) |
+
+- **R2.** The lock excludes only programs that take it. Until the host's other typers take the same file, they are not
+  stopped.
+- **R3.** A suspend or a clock step holds nudges back for an hour.
+- **R4.** The identity is the pane's process and the name of the program in front, not one launch: the same harness
+  started again inside a surviving shell counts as the same coordinator.
+- **R5.** With coordinators configured, a lane request holds the lock while it is claimed and carried (a restart waits up
+  to a minute). A tick that meets it says `lock-busy` and tries again at the next pass.
+- **R6.** A nudge counts as submitted when the line has appeared in the transcript once more, also while the harness is
+  already at work on it (`busy` in the status file). If the transcript scrolled the line away within ten seconds, the
+  result is `submit-unconfirmed` and the items stay open, so without an intake line the coordinator can be nudged again
+  after the hour.
+
 ## The VS Code Bridge (a contract, not code)
 
 A Bridge is a carrier of kind `bridge`. It must: hold a `nudges` credential of the account that runs the

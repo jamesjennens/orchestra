@@ -100,8 +100,39 @@ only in the `Authorization` header to the configured server; a redirect is refus
 Get the credential from the account that owns the lane: make an agent for that account with the scope
 `nudges` (and only that scope), granted the lane's project. The scope is never combined with another.
 
+## Coordinators (kittrial-5bb.747)
+
+The same program can watch coordinator sessions on this host: it wakes one whose dated items have passed, and says when
+one is gone. See "Coordinator watch" in `docs/NUDGE_CARRIER.md` for what it does and does not promise. The config gains
+two keys (`nudge.json.example` shows them; leave them out and nothing changes):
+
+- `coordinators`: up to 50 entries, by label (letters, digits, `_`, `.`, `-`). Kind `tmux` needs `target` (the same two
+  exact forms as a lane, and never one that another entry names), `harness`, `intake_log`, and `snooze_file` or
+  `due_file` or both. Kind `desktop` is only listed, as `not-watched (other host)`.
+- `coordinator_files`: `lock`, `state` and `status`, three paths of its own.
+
+A config with coordinators and no lanes needs no `server` and no `token`.
+
+`snooze_file` and `due_file` are `{task: {"reason": ..., "until": ..., "set": ...}}`; `until` is an ISO time with an
+offset (`2026-12-22T11:00Z`). The intake log has one line per intake pass, `<ISO UTC time> INTAKE`; the last one in the
+file counts. Every file must belong to you, be mode 600, have a path with no link in it, and have a path of its own: two
+entries cannot share one. Every directory above it, up to `/`, must belong to you or root and be writable by no one else,
+the config's too. `/tmp` is therefore refused.
+
+    python3 supervisor.py --config nudge.json --init-coordinator-state   # once, before the first run
+    python3 supervisor.py --config nudge.json --enroll LABEL             # after a session was replaced
+
+The first pass that finds the harness in the target's pane binds that pane; from then on the target is not used. A pane
+that goes away or is replaced stays `down` until you run `--enroll`. A state file that is missing or damaged stops all
+typing (lanes included) and is never reset for you.
+
+Each report is one line of JSON on stdout; `! ` begins an alert, `- ` a notice. What is not in a report (the pane was
+busy, scrolled, too narrow, or someone was at the keyboard) is `last_outcome` in the status file. `state-write-failed`
+is also said when only the status file could not be written. `pane-unreadable` with no nudge due means that tmux has not
+answered for that pane twice in a row: nothing is known about it.
+
 ## Limits of this reference
 
 It is tested with a fake terminal and on a private tmux server; the tmux adapter is a thin one (`display-message`, `capture-pane`,
 `if-shell` with `send-keys`, `respawn-pane`); the target from the config is only looked up, and the pane id found, on the server found, is what it acts on. Check your harness's prompt pattern by hand before you trust it, as the wake
-README says of its own command. One instance per lane set: it keeps no lock file.
+README says of its own command. One instance per lane set: with lanes only it keeps no lock file.
