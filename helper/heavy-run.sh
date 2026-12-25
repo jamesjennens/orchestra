@@ -42,6 +42,10 @@
 #
 # Its own messages go to stderr. Exit 2 means a usage or settings error: the command was not run.
 
+# An exported SHELLOPTS can switch job control on. The command would then get a process group from bash, setsid(1)
+# would have to fork to make its own, and this script would not wait for the command.
+set +m
+
 # The one signal handler, set before anything can wait. Until the command is launched, a signal ends this script.
 # $! tells whether it is launched, because bash sets it in the fork itself: no signal can come in between.
 # before= is empty while the script waits (then $! is a sleep, or id(1)), and the $! from before the launch after that.
@@ -161,6 +165,16 @@ run_in_slot() {
 
 words=$*
 words=${words//$'\n'/ }
+
+# Not every nice(1) stops reading options at "--": the one of uutils takes a command "-n" and its first argument for
+# an option. So a command that starts with a dash is given to nice by its path. Bash's own table of commands does the
+# PATH lookup without a $(...). A command that is not found stays as it is, and nice says so.
+if [[ $1 == -* ]]; then
+  path=$1
+  if [[ $1 != */* ]] && hash -- "$1" 2>/dev/null; then path=${BASH_CMDS[$1]:-$1}; fi
+  [[ $path != -*/* ]] || path=./$path      # a relative path, from the caller or from PATH
+  set -- "$path" "${@:2}"
+fi
 
 # One look at every slot file before the first is taken, so that a missing one is noticed also on an idle host.
 opened=0
