@@ -62,7 +62,7 @@ class PullCase(shared.StageCase):
 class PullTests(PullCase):
     def test_a_far_side_check_that_hangs_is_refused_after_the_limit(self):
         """r3 item 5 (S3): call A gets no answer; there is no call B, and nothing is delivered."""
-        code, told = self.hanging('pm_deliver', self.pull_args())
+        code, told = self.hanging('pm_deliver', self.pull_args(), hangs='the checks of ')
         self.assertEqual(code, 1, told)
         self.assertIn('the checks of %s: no answer within 2 seconds' % self.out, told)
         self.assertNotIn('Traceback', told)

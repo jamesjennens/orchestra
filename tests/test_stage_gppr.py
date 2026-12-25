@@ -216,11 +216,13 @@ class StageCase(unittest.TestCase):
     def program(self, name, *args):
         return self.run_program([sys.executable, STAGE / name] + list(args))
 
-    def hanging(self, program, args, killable=True, limit=2):
-        """Run program with a far-side sha256sum that never ends and a time limit of `limit` seconds.
+    def hanging(self, program, args, killable=True, limit=2, hangs='the check of what arrived'):
+        """Run program with a far-side sha256sum that never ends, and `limit` seconds for that check.
 
-        The seam is the constant ASK_LIMIT of stagelib, set in the child. killable=False stands for the real
-        sudo, which runs as root: the PM's account may not send it a signal. Returns (exit code, stderr).
+        The seam is the constant ASK_LIMIT of stagelib, set in the child just before the check whose name begins
+        with `hangs`: every other check keeps the real limit, so a loaded host cannot time it out.
+        killable=False stands for the real sudo, which runs as root: the PM's account may not send it a signal.
+        Returns (exit code, stderr).
         self.outlived: whether the sudo or ssh that hung still ran 5 seconds after the program had ended.
         """
         late = Path(tempfile.mkdtemp(prefix='late-', dir=str(self.tmp)))
@@ -231,18 +233,22 @@ class StageCase(unittest.TestCase):
         code = ('import subprocess, sys\n'
                 'sys.path.insert(0, sys.argv[1])\n'
                 'import stagelib\n'
-                'stagelib.ASK_LIMIT = float(sys.argv[2])\n'
+                'def ask(argv, what, real=stagelib.ask, usual=stagelib.ASK_LIMIT):\n'
+                '    stagelib.ASK_LIMIT = float(sys.argv[2]) if what.startswith(sys.argv[5]) else usual\n'
+                '    return real(argv, what)\n'
+                'stagelib.ask = ask\n'
                 'if sys.argv[3] == "unkillable":\n'
                 '    def refuse(self, number):\n'
                 '        raise PermissionError(1, "Operation not permitted")\n'
                 '    subprocess.Popen.send_signal = refuse\n'
-                'sys.exit(__import__(sys.argv[4]).main(sys.argv[5:]))\n')
-        argv = [sys.executable, '-c', code, STAGE, limit, 'killable' if killable else 'unkillable', program] + args
+                'sys.exit(__import__(sys.argv[4]).main(sys.argv[6:]))\n')
+        argv = [sys.executable, '-c', code, STAGE, limit, 'killable' if killable else 'unkillable', program,
+                hangs] + args
         with open(self.tmp / 'stderr', 'w+', encoding='utf-8') as told:     # a pipe would wait for the sleep too
             process = subprocess.Popen([str(each) for each in argv], env=env, cwd=str(self.tmp), text=True,
                                        stdin=subprocess.DEVNULL, stdout=told, stderr=told, start_new_session=True)
             try:
-                code = process.wait(timeout=limit + 15)
+                code = process.wait(timeout=limit + 40)      # less than the sleep
                 child = int((self.base / ('sudo.pid' if program == 'stage' else 'ssh.pid')).read_text())
                 for _ in range(50 if killable else 0):
                     if not runs(child):
@@ -419,8 +425,10 @@ class StageTests(StageCase):
                 self.assertFalse(self.receipt.exists())
 
     def test_a_sudo_that_can_be_killed_is_gone_after_the_limit(self):
-        """r4 S3, mutant RM5 (no kill): hanging() looks before it kills what is left itself."""
+        """r4 S3, mutant RM5 (no kill): hanging() looks before it kills what is left itself. r5 S4: a first call
+        that is slower than the short limit, as on a loaded host, is no failure."""
         self.fill()
+        self.rules({'sudo1': {'before': 'sleep 3'}})
         code, told = self.hanging('stage', ['task', '--user', LANE, '--task', 'job', '--receipt', self.receipt,
                                             self.source])
         self.assertEqual(code, 1, told)
