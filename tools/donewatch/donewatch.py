@@ -399,8 +399,10 @@ Line = collections.namedtuple('Line', 'user folder tag source number')
 #: A line that is not watched. ``shown`` is safe to print; ``key`` tells two texts apart that are shown alike.
 LineRefused = collections.namedtuple('LineRefused', 'source number reason shown key')
 #: What one file says: its lines, each once; those refused, each text once; how often each line's text stands there, by
-#: ID; and whether its last line has no newline yet, and so was left for the next reading.
-Reading = collections.namedtuple('Reading', 'lines refused copies unfinished')
+#: ID; whether its last line has no newline yet, and so was left for the next reading; and the Counted of the migration.
+Reading = collections.namedtuple('Reading', 'lines refused copies unfinished counted')
+#: A listed name that gave no line, for it was counted to ``tag``, though it could be the name of a task of its own.
+Counted = collections.namedtuple('Counted', 'source number shown tag')
 
 
 def line_text(line):
@@ -484,7 +486,7 @@ def line_reason(users, user, folder, tag):
     return None if SEGMENT.fullmatch(tag) else 'bad-tag'
 
 
-def reading(source, found, refused, unfinished):
+def reading(source, found, refused, unfinished, counted=()):
     """A Reading from ``found``, all Lines in the order of the file, and ``refused``, all ``(number, reason, raw)``."""
     lines, copies, texts = {}, collections.Counter(), {}
     for line in found:
@@ -492,7 +494,7 @@ def reading(source, found, refused, unfinished):
         copies[line_id(line)] += 1
     for number, reason, raw in refused:
         texts.setdefault(raw, refuse_line(source, number, reason, raw))
-    return Reading(list(lines.values()), list(texts.values()), dict(copies), unfinished)
+    return Reading(list(lines.values()), list(texts.values()), dict(copies), unfinished, list(counted))
 
 
 def parse_register(raw, users):
@@ -518,17 +520,17 @@ def listed_tag(family, tag):
     return tag
 
 
-def belongs(tags, family, rest):
-    """Is a listed name, given by the two groups of LISTED, one of a task of ``tags``? By line_of(), or by its tag."""
-    return listed_tag(family, rest) in tags or any(
-        rest[:end] in tags for end in range(1, len(rest) + 1) if rest[end:end + 1] in ('', '.', '-'))
+def plain_name(family, rest):
+    """Is a listed name its task's tag behind BLOCKED or QUESTION, with or without .md? Then it can be no other's."""
+    return family in ('BLOCKED', 'QUESTION') and rest in (listed_tag(family, rest), listed_tag(family, rest) + '.md')
 
 
 def parse_markers(raw, seen, rows, users):
     """The Reading of a marker list, one marker path on each line; ``seen`` and ``rows`` are the two files beside it.
 
     A name belongs to a task, not to a folder. Each DONE gives a line, unless it is seen: then its task has ended. Any
-    other name gives one too, unless it belongs to a DONE of its folder, seen or not, or to a line that is made already.
+    other name gives one too, unless listed_tag() gives exactly the tag of a DONE of its folder, seen or not, or of a
+    line that is made already. line_of() is not asked: its longer names, as ``k1-r2``, can be the task's next round.
     """
     whole, unfinished = whole_lines(raw)
     skipped = {text for _, text in whole_lines(seen)[0]}
@@ -558,7 +560,7 @@ def parse_markers(raw, seen, rows, users):
             refused.append((number, reason, text))
         else:
             folders.setdefault((owners[0], folder), []).append((number, text) + marker.groups())
-    found = []
+    found, counted = [], []
     for (user, folder), names in folders.items():
         texts = {}
         for entry in names:
@@ -567,14 +569,16 @@ def parse_markers(raw, seen, rows, users):
         tags = ended.get(folder, set()) | {entry[3] for entry in chosen}
 
         def rank(entry):
-            """A shorter tag first, for what a longer one adds to it is no task; one that is no tag comes last."""
-            tag = listed_tag(*entry[2:])
-            return not SEGMENT.fullmatch(tag), len(tag), entry[2] != 'BLOCKED', entry[0]
+            """BLOCKED first, then the plain names: so the order of the list decides nothing."""
+            return entry[2] != 'BLOCKED', not plain_name(*entry[2:]), entry[0]
         for entry in sorted((same[0] for same in texts.values() if same[0][2] != 'DONE'), key=rank):
-            if not belongs(tags, *entry[2:]):
+            tag = listed_tag(*entry[2:])
+            if tag not in tags:
                 chosen += texts[entry[1]]
-                if not rank(entry)[0]:
-                    tags.add(listed_tag(*entry[2:]))
+                if SEGMENT.fullmatch(tag):
+                    tags.add(tag)
+            elif not plain_name(*entry[2:]):
+                counted.append(Counted(FROM_MIGRATION, entry[0], shown('-'.join(entry[2:]), 128), tag))
         for number, text, family, tag in chosen:
             tag = listed_tag(family, tag)
             if SEGMENT.fullmatch(tag):
@@ -582,7 +586,7 @@ def parse_markers(raw, seen, rows, users):
             else:
                 refused.append((number, 'bad-tag', text))
     found.sort(key=lambda line: line.number)
-    return reading(FROM_MIGRATION, found, sorted(refused), unfinished)
+    return reading(FROM_MIGRATION, found, sorted(refused), unfinished, sorted(counted))
 
 
 def read_lines(config):
@@ -669,6 +673,17 @@ def line_of(lines, name):
     return [line for line in fitting if len(line.tag) == longest][-1], True
 
 
+def check_not_replaced(fd, config):
+    """Refuse if the register's path no longer names the open file: what goes into that one, nobody will read."""
+    mine = os.fstat(fd)
+    try:
+        there = os.stat(config['register'], follow_symlinks=False)
+    except OSError:
+        there = None
+    if not there or not mine.st_nlink or (mine.st_dev, mine.st_ino) != (there.st_dev, there.st_ino):
+        raise Refused('the register was replaced while the line was being added; list shows whether the line is there')
+
+
 def add_line(config, user, folder, done):
     """Append one line to the register, for the marker name ``done``; its ID is returned."""
     if not DONE.fullmatch(done):
@@ -689,7 +704,9 @@ def add_line(config, user, folder, done):
                           'Nothing was added; look at the end of %s' % path)
         if size + len(data) > REGISTER_MAX_BYTES:
             raise Refused('the register would be larger than %d bytes' % REGISTER_MAX_BYTES)
+        check_not_replaced(fd, config)
         written = os.write(fd, data)
+        check_not_replaced(fd, config)
     except OSError as error:
         raise Refused('%s cannot be written (%s)' % (path, errno.errorcode.get(error.errno, '?')))
     finally:
@@ -2564,6 +2581,9 @@ def register_command(watcher, args):
     for one in [bad for part in readings for bad in part.refused] + refused:
         print('donewatch: not watched: %s line %d %s: %s' % (one.source, one.number, one.reason, one.shown),
               file=sys.stderr)
+    for one in [name for part in readings for name in part.counted]:
+        print('donewatch: %s line %d: %s was counted to %s and gives no line; if it is a task of its own, add it'
+              % (one.source, one.number, one.shown, one.tag), file=sys.stderr)
     for source, part in zip((FROM_REGISTER, FROM_MIGRATION), readings):
         if part.unfinished:
             print('donewatch: the last line of the %s has no newline yet and was not read' % source, file=sys.stderr)
