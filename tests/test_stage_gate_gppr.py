@@ -72,22 +72,91 @@ class ReceiptTests(GateCase):
                 self.assertRefused(self.task(**options))
                 self.assertFalse(self.receipt.exists())
 
-    def test_a_run_refused_at_its_arguments_removes_nothing(self):
-        """Item 3 (M3): every argument is checked before anything is removed, so an older receipt stays too.
-
-        It names its own user, folder and digest, so the gate can only ever let it type for that folder.
-        """
-        for number, (name, options) in enumerate((('a bad task name', {'name': 'a/b'}),
-                                                  ('a bad user name', {'user': '-x'}),
-                                                  ('no such source', {'source': self.tmp / 'not-there'}))):
+    def test_a_run_refused_at_its_arguments_voids_the_older_receipt(self):
+        """r3 item 2: an unused receipt left by a refused run would let the next step type a new message over
+        the old inputs. So R is renamed to R.void before any other check, and the chained typer never runs."""
+        kept = self.tmp / 'kept'
+        kept.mkdir()
+        # The first word is the command; a later --task, --user or --dest wins over the one before it.
+        cases = [
+            ('a bad task name', ['task', '--task=a/b', self.source]),
+            ('a bad user name', ['task', '--task=new', '--user=-x', self.source]),
+            ('no such source', ['task', '--task=new', self.tmp / 'not-there']),
+            ('an empty source', ['task', '--task=new', '']),
+            ('a source name split at a space', ['task', '--task=new', self.source, 'more']),
+            ('no value for --task', ['task', self.source, '--task']),
+            ('an option there is not', ['task', '--task=new', '--tsak', self.source]),
+            ('a bad destination', ['into', '--dest=a/../../x', self.source]),
+            ('an empty --keep-stage', ['into', '--dest=new', '--keep-stage=', self.source]),
+            ('a --keep-stage that is there', ['into', '--dest=new', '--keep-stage', kept, self.source]),
+            ('a --keep-stage below the receipt', ['into', '--dest=new', '--keep-stage', '%s/k' % self.receipt,
+                                                  self.source]),
+            ('a --keep-stage inside the source', ['into', '--dest=new', '--keep-stage', self.source / 'k',
+                                                  self.source]),
+        ]
+        void = Path(str(self.receipt) + '.void')
+        for number, (name, words) in enumerate(cases):
             with self.subTest(name):
-                self.assertRan(self.task(name='old%d' % number))
+                for path in (self.receipt, void, self.typed):
+                    if path.exists():
+                        path.unlink()
+                old = 'old%d' % number
+                self.assertRan(self.task(name=old))
                 text = self.receipt.read_text(encoding='utf-8')
                 self.forget_calls()
-                self.assertRefused(self.task(**options))
-                self.assertTrue(self.receipt.exists(), 'the older receipt was removed')
-                self.assertEqual(self.receipt.read_text(encoding='utf-8'), text)
+                stage = [sys.executable, shared.STAGE / 'stage.py', words[0], '--user', LANE, '--receipt',
+                         self.receipt] + words[1:]
+                gate = self.gate_args(dest='work/%s/in' % old)
+                gate = [sys.executable, shared.STAGE / gate[0]] + gate[1:]
+                ran = self.run_program(['sh', '-c', '; '.join(
+                    ' '.join(shlex.quote(str(each)) for each in line) for line in (stage, gate))])
+                self.assertFalse(self.typed.exists(), 'the typer ran')
+                self.assertEqual((ran.returncode, ran.stdout), (1, ''))
+                self.assertIn('no receipt', ran.stderr)
+                self.assertNotIn('Traceback', ran.stderr)
+                self.assertFalse(os.path.lexists(self.receipt), 'the older receipt is still there')
+                self.assertTrue(void.is_file(), 'there is no R.void')
+                self.assertEqual(void.read_text(encoding='utf-8'), text)
                 self.assertEqual(self.calls('sudo'), [])
+
+    def test_an_invalid_receipt_argument_changes_nothing(self):
+        """r3 item 2: with a --receipt that is itself refused, nothing is made, renamed or removed."""
+        self.assertRan(self.task(name='old'))
+        old = self.receipt
+        text = old.read_text(encoding='utf-8')
+        (self.source / 'r').write_text(text, encoding='utf-8')          # a true receipt, in a source: only read
+        (self.tmp / 'notes').write_text('my notes\n', encoding='utf-8')
+        (self.tmp / 'folder').mkdir()
+        (self.tmp / 'link').symlink_to(old)
+        for end in ('.used', '.void'):
+            Path(str(old) + end).write_text(text, encoding='utf-8')
+        self.forget_calls()
+        before = self.state()
+        for receipt in ('', self.source / 'r', self.tmp / 'notes', self.tmp / 'notes' / 'r', self.tmp / 'folder',
+                        self.tmp / 'link', str(old) + '.used', str(old) + '.void'):
+            for name in ('new', 'a/b'):                 # alone, and with another bad argument
+                with self.subTest(receipt=str(receipt), task=name):
+                    self.receipt = receipt
+                    self.assertRefused(self.task(name=name), 'receipt')
+                    self.assertEqual(self.state(), before)
+        self.assertEqual(self.calls('sudo'), [])
+
+    def test_help_and_a_run_without_a_receipt_argument_void_nothing(self):
+        self.assertRan(self.task(name='old'))
+        before = self.state()
+        for words, code in ((['--help'], 0), (['--task'], 2), (['--task=a/b', self.source], 2)):
+            with self.subTest(words):
+                extra = ['--receipt', self.receipt] if code == 0 else []
+                self.assertEqual(self.program('stage.py', 'task', '--user', LANE, *extra, *words).returncode, code)
+                self.assertEqual(self.state(), before)
+
+    def test_a_void_name_that_is_taken_is_kept_and_the_older_receipt_still_goes(self):
+        void = Path(str(self.receipt) + '.void')
+        void.write_text('my notes\n', encoding='utf-8')
+        self.assertRan(self.task(name='old'))
+        self.assertRefused(self.task(name='a/b'), 'task folder name')
+        self.assertFalse(self.receipt.exists(), 'the older receipt is still there')
+        self.assertEqual(void.read_text(encoding='utf-8'), 'my notes\n')
 
     def test_a_file_that_is_not_a_receipt_is_never_replaced(self):
         for text in ('my notes\n', '{}', '[]', '{"schema": "kit-stage-receipt-v1"}'):
@@ -265,6 +334,19 @@ class GateTests(GateCase):
         ran = self.program(*self.gate_args()[:-3])
         self.assertEqual((ran.returncode, ran.stdout), (2, ''))
         self.assertIn('usage', ran.stderr)
+
+    def test_a_used_or_void_receipt_is_refused_by_name(self):
+        """r3 item 2: R.void and R.used still hold a whole receipt, so the gate must not take them as --receipt."""
+        self.assertRan(self.task())
+        whole = self.receipt
+        for end in ('.void', '.used'):
+            with self.subTest(end):
+                self.receipt = Path(str(whole) + end)
+                shutil.copyfile(whole, self.receipt)
+                self.assertNotTyped(self.gate(), end)
+                self.assertTrue(self.receipt.exists())
+        self.receipt = whole
+        self.assertEqual(self.gate().returncode, 7)
 
     def test_the_used_receipt_never_replaces_another_file(self):
         self.assertRan(self.task())

@@ -454,14 +454,12 @@ class StageTests(StageCase):
         self.assertEqual(tree(kept), tree(self.home / 'dest'))
 
     def test_a_keep_stage_that_names_no_new_folder_is_refused_before_anything(self):
-        """Item 3 (M3): empty, ., .., / and the like; an older receipt and the folders stay as they are."""
+        """Item 3 (M3): empty, ., .., / and the like; the folders stay as they are."""
         self.fill()
-        self.assertRan(self.task())                 # an older receipt
-        self.forget_calls()
         for keep in ('', '.', '..', '/', '//', 'a/.', 'a/..', 'a/./', str(self.tmp) + '/..'):
             with self.subTest(keep=keep):
                 before = self.state()
-                self.assertRefused(self.into(self.home / 'dest', '--keep-stage', keep))
+                self.assertRefused(self.into(self.home / 'dest', '--keep-stage', keep), 'the path of a new folder')
                 self.assertEqual(self.calls('sudo'), [])
                 self.assertEqual(self.state(), before)
 
@@ -479,36 +477,25 @@ class StageTests(StageCase):
     def test_a_keep_stage_below_the_receipt_is_refused_before_anything(self):
         """Item 3 (M3, outside attack r2): --receipt R --keep-stage R/k was found only when the receipt was written."""
         self.fill()
-        self.assertRan(self.task())                 # an older receipt
-        text = self.receipt.read_text(encoding='utf-8')
-        self.forget_calls()
         for keep in (Path(str(self.receipt)) / 'k', Path(str(self.receipt)) / 'a' / 'k'):
             with self.subTest(str(keep)):
                 before = self.state()
                 self.assertRefused(self.into('dest', '--keep-stage', keep), 'inside')
                 self.assertEqual(self.calls('sudo'), [])
                 self.assertEqual(self.state(), before)
-        self.assertTrue(self.receipt.is_file(), 'the older receipt is gone')
-        self.assertEqual(self.receipt.read_text(encoding='utf-8'), text)
 
     def test_a_keep_stage_or_receipt_below_a_file_is_refused_before_anything(self):
-        """Item 3 (outside attack r2): a parent that is a file is an argument error too; the older receipt stays."""
+        """Item 3 (outside attack r2): a parent that is a file is an argument error too."""
         self.fill()
-        self.assertRan(self.task())
-        text = self.receipt.read_text(encoding='utf-8')
         (self.tmp / 'a-file').write_text('x', encoding='utf-8')
-        self.forget_calls()
         for extra in (['--keep-stage', self.tmp / 'a-file' / 'k'], ['--keep-stage', self.tmp / 'a-file' / 'b' / 'k']):
             with self.subTest(str(extra[-1])):
                 before = self.state()
-                self.assertRefused(self.into('dest', *extra), 'a-file')
+                self.assertRefused(self.into('dest', *extra), 'cannot be made', 'a-file')
                 self.assertEqual(self.calls('sudo'), [])
                 self.assertEqual(self.state(), before)
-        self.assertTrue(self.receipt.is_file(), 'the older receipt is gone')
-        self.assertEqual(self.receipt.read_text(encoding='utf-8'), text)
-        old, self.receipt = self.receipt, self.tmp / 'a-file' / 'r'
-        self.assertRefused(self.task(), 'a-file')
-        self.assertEqual(old.read_text(encoding='utf-8'), text)
+        self.receipt = self.tmp / 'a-file' / 'r'
+        self.assertRefused(self.task(), 'cannot be made', 'a-file')
 
     def test_a_refused_run_leaves_no_new_folder(self):
         """Item 3 (M3): every argument is checked before anything is made or removed; what was made goes again."""

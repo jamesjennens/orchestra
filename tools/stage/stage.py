@@ -31,6 +31,8 @@ import stagelib  # noqa: E402
 from stagelib import SOURCE_SUMS, STAGE_SUMS, Refused  # noqa: E402
 
 PROGRAM = 'stage.py'
+#: R.used was typed, R.void was still unused when a later stage began. The gate takes neither.
+USED, VOID = '.used', '.void'
 
 
 def prepare(source, copy, require_sums):
@@ -66,17 +68,56 @@ def keep_folder(text):
     return path
 
 
+def void_older_receipt(receipt, source=None):
+    """The first step of a stage: check the --receipt argument, then rename an older receipt R there to R.void.
+
+    So whatever is refused after this, the older receipt cannot let this stage's message be typed over the old
+    inputs. An argument that is itself refused changes nothing.
+    """
+    if not receipt:
+        raise Refused('--receipt is empty')
+    if receipt.endswith((USED, VOID)):
+        raise Refused('the receipt %s: a name that ends in %s or %s is for a spent receipt' % (receipt, USED, VOID))
+    # A source that is not a folder is refused later, by its own check: '' would stand for the current folder here.
+    if source is not None and os.path.isdir(source) and stagelib.inside(receipt, source):
+        raise Refused('the receipt %s is inside the source, which is only read' % receipt)
+    older = stagelib.read_receipt(receipt)              # anything there that is not a receipt is refused
+    can_be_made(receipt, 'the receipt')
+    parent = os.path.dirname(os.path.abspath(receipt))
+    if os.path.lexists(parent) and not os.access(parent, os.W_OK | os.X_OK):
+        raise Refused('the receipt cannot be written in %s' % parent)
+    if older is None:
+        return
+    try:
+        stagelib.read_receipt(receipt + VOID)           # never replace anything but a receipt
+    except (Refused, OSError):
+        os.unlink(receipt)
+        stagelib.tell(PROGRAM, '%s is not a receipt and is left alone; the older receipt was removed instead'
+                      % (receipt + VOID))
+    else:
+        os.replace(receipt, receipt + VOID)
+
+
+def void_after_usage_error(argv):
+    """A command line that argparse refuses is a refused stage too: void its older receipt, if it names one."""
+    only = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    only.add_argument('--receipt')
+    try:
+        receipt = only.parse_known_args(argv)[0].receipt
+        if receipt is not None:
+            void_older_receipt(receipt)
+    except (argparse.ArgumentError, Refused, OSError) as error:
+        stagelib.tell(PROGRAM, error)
+
+
 def check_staging(args, keep):
-    """Every argument of task and into, before anything is made or removed."""
+    """Every other argument of task and into, before anything is made."""
     stagelib.account(args.user)
     if not os.path.isdir(args.source):
         raise Refused('the source %r is not a folder' % args.source)
-    if not args.receipt:
-        raise Refused('--receipt is empty')
-    for path, what in ((args.receipt, 'the receipt'), (keep, 'the stage folder')):
-        if path is not None and stagelib.inside(path, args.source):
-            raise Refused('%s %s is inside the source, which is only read' % (what, path))
     if keep is not None:
+        if stagelib.inside(keep, args.source):
+            raise Refused('the stage folder %s is inside the source, which is only read' % keep)
         if stagelib.inside(args.receipt, keep):
             raise Refused('the receipt %s is inside the stage folder %s' % (args.receipt, keep))
         if stagelib.inside(keep, args.receipt):
@@ -84,11 +125,6 @@ def check_staging(args, keep):
         if os.path.lexists(keep):
             raise Refused('%s is already there' % keep)
         can_be_made(keep, 'the stage folder')
-    stagelib.read_receipt(args.receipt)                 # anything there that is not a receipt is refused
-    can_be_made(args.receipt, 'the receipt')
-    parent = os.path.dirname(os.path.abspath(args.receipt))
-    if os.path.lexists(parent) and not os.access(parent, os.W_OK | os.X_OK):
-        raise Refused('the receipt cannot be written in %s' % parent)
 
 
 def can_be_made(path, what):
@@ -112,11 +148,8 @@ def make_folders(path, made):
 
 
 def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
-    """Stage, once every argument is checked. First of all, whatever fails later, an older receipt goes: it
-    must not let this stage's message be typed (a CLASH with the folder it names, for one)."""
+    """Stage, once every argument is checked and an older receipt is void."""
     far = stagelib.lane(args.user)
-    if stagelib.read_receipt(args.receipt) is not None:
-        os.unlink(args.receipt)
     made, copy, done = [], None, False
     try:
         make_folders(os.path.dirname(os.path.abspath(args.receipt)), made)
@@ -156,6 +189,7 @@ def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
 
 
 def task(args):
+    void_older_receipt(args.receipt, args.source)       # before any other check
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', args.task):
         raise Refused('not a task folder name: %r' % args.task)
     check_staging(args, None)
@@ -163,6 +197,7 @@ def task(args):
 
 
 def into(args):
+    void_older_receipt(args.receipt, args.source)       # before any other check
     dest = stagelib.far_path(args.dest)
     keep = keep_folder(args.keep_stage)
     check_staging(args, keep)
@@ -175,6 +210,9 @@ def type_(args):
         args.usage('give the typer and its arguments after --')
     far = stagelib.lane(stagelib.account(args.user))
     dest = stagelib.far_path(args.dest)
+    if args.receipt.endswith((USED, VOID)):
+        raise Refused('%s is a spent receipt (%s: typed already, %s: a later stage began). Nothing is typed'
+                      % (args.receipt, USED, VOID))
     receipt = stagelib.read_receipt(args.receipt)
     if receipt is None:
         raise Refused('there is no receipt %s: nothing was staged, or it was typed already. Nothing is typed'
@@ -191,7 +229,7 @@ def type_(args):
         raise Refused('%s is not what was staged any more. Nothing is typed' % there)
     if shutil.which(args.typer[0]) is None:
         raise Refused('there is no program %s. Nothing is typed' % args.typer[0])
-    used = args.receipt + '.used'
+    used = args.receipt + USED
     stagelib.read_receipt(used)                         # refuses to replace anything but a receipt
     os.replace(args.receipt, used)                      # whoever moves it first is the only one to type
     code = subprocess.run(args.typer).returncode
@@ -204,8 +242,8 @@ def main(argv=None):
     staging = argparse.ArgumentParser(add_help=False)
     staging.add_argument('--user', required=True, help="the lane's account on this host")
     staging.add_argument('--receipt', required=True, metavar='R',
-                         help='the receipt to write here, last of all; an older one is removed first, once '
-                              'the arguments are checked')
+                         help='the receipt to write here, last of all; an older one is first renamed to '
+                              'R.void, before any other check')
     staging.add_argument('--require-sums', action='store_true',
                          help='refuse a source without a top-level SHA256SUMS')
     staging.add_argument('source', metavar='SRC', help='the folder to stage; it is only read')
@@ -229,7 +267,12 @@ def main(argv=None):
     if argv[:1] == ['type'] and '--' in argv:           # split here: everything after the first -- is the typer's
         cut = argv.index('--')
         argv, typer = argv[:cut], argv[cut + 1:]
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as stop:
+        if stop.code and argv[:1] in (['task'], ['into']):
+            void_after_usage_error(argv[1:])
+        raise
     args.typer = typer
     try:
         return args.run(args)

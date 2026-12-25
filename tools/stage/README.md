@@ -37,11 +37,11 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
     python3 stage.py type --user U --dest IN --receipt R -- TYPER ARGS...
 
 An exit code is lost under `;`, in a pipe into `tail`, and where the shell suspends `set -e`. So a stage also
-writes a **receipt** at R, last of all, and removes an older one first of all, as soon as its arguments are
-checked. The gate runs TYPER only if R is there, names this user and this folder, and the folder still has
+writes a **receipt** at R, last of all. An older one is renamed to `R.void` first of all, before any other
+check, so a run that is refused for whatever reason (a mistyped task name, say) leaves no R. The gate runs TYPER only if R is there, names this user and this folder, and the folder still has
 exactly the staged files, read as the lane. IN may not be a symbolic link, and its physical path must be the
-one in the receipt. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on.
-Otherwise TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
+one in the receipt. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on. It takes neither `R.used` nor `R.void` as its
+`--receipt`. Otherwise TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
 
 A typer that is called directly skips the gate. R is never written over a file that is not a receipt.
 
@@ -56,10 +56,13 @@ side: it must not exist yet, is kept after a good stage and is removed after a f
 on S are dropped, and an S that names no new folder (empty, `.`, `..`, `/`) is refused before anything
 runs. The same holds for `--keep-stage`, and the receipt may not lie inside that folder.
 
-Every argument is checked before anything is made or removed. So a run refused at its arguments leaves even
-an older receipt in place (it names its own user, folder and digest, so the gate lets it type only for that
-folder), and a run refused later removes the receipt and every folder it made on this side. Source the file by
-its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first: without it the
+`stage.py` checks `--receipt` first. If that argument is itself refused (empty, inside SRC, not a receipt, in a
+folder that cannot be written, or a name that ends in `.used` or `.void`), nothing changes, and a receipt that
+is there stays. Otherwise an older receipt there becomes `R.void`, and only then is anything else checked. If
+`R.void` is there and is no receipt, it is left alone and the older R is removed. Every argument is checked
+before any folder is made, and a run refused later removes every folder it made on this side. A refusal by
+`stagein` itself (the count of arguments, S, `KIT_STAGE_DIR`) comes before `stage.py` runs, so it leaves an
+older `S.receipt` as it is: join the gate with `&&`, as above. Source the file by its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first: without it the
 function says so and runs nothing. Any count of arguments but 4 is refused with exit 2, so a name with a
 space that was not quoted cannot slip by.
 
