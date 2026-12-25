@@ -113,6 +113,19 @@ class Queue:
             del self.heartbeats[key]
             self.changed = True
 
+    def forget_ordinary(self, project, recipients):
+        """Delete the unattempted ordinary requests of recipients whose transport cannot carry them.
+
+        Withdrawing them would keep the same still-current move from being offered for the whole retention
+        time after the recipient changes transport. An attempted request is kept, so no wake is repeated.
+        """
+        for key, row in list(self.rows.items()):
+            if (row['project'] == project and row['recipient'] in recipients
+                    and row.get('reason') != 'owed-threshold'
+                    and row['state'] in ('pending', 'claimed') and row['attempts'] == 0):
+                del self.rows[key]
+                self.changed = True
+
     def observe(self, project, recipients, moves, allowed=None, *, complete=True, preserve_owed_for=(), preserve_keys=()):
         """Reconcile a project snapshot and defer new requests for recipients at their limit.
 
