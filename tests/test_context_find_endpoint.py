@@ -663,6 +663,45 @@ class DeadlineRecheckTests(unittest.TestCase):
         self.assertEqual(['unknown'], [item['state'] for item in decision])
         self.assertEqual('unknown', body['stale'])
 
+    def test_damaged_web_authority_one_frame_deeper_still_reads_unknown(self):
+        # kittrial-gd13 (A-K746-03): the fault is in http_authority.grant_issuer_holds, which
+        # decision_attest.authority calls, so the innermost frame alone does not show it.
+        # authority_state() refuses a role that is not text, so the state is damaged after that check.
+        import test_decision_attest as attest
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        read_answer, innermost = decision_attest.read_answer, []
+
+        def read_damaged(row, project, state, *args, **kwargs):
+            if state is not None:
+                state = copy.deepcopy(state)
+                state['memberships'][project][attest.OWNER] = ['owner']  # the issuer of the grant
+            try:
+                return read_answer(row, project, state, *args, **kwargs)
+            except TypeError as error:
+                innermost.append(traceback.extract_tb(error.__traceback__)[-1].name)
+                raise
+
+        with mock.patch.object(decision_attest, 'read_answer', side_effect=read_damaged):
+            body = self.find(self.request(['orthogonal', '--json']))
+        self.assertEqual({'grant_issuer_holds'}, set(innermost))
+        decision = [item for item in body['items'] if item['kind'] == 'decision']
+        self.assertEqual(['unknown'], [item['state'] for item in decision])
+        self.assertEqual('unknown', body['stale'])
+
+    def test_damaged_web_authority_behind_a_wrapper_still_reads_unknown(self):
+        # kittrial-gd13 (A-K746-01): authority behind a wrapper that has no __code__ of its own.
+        import test_decision_attest as attest
+        path, views = self.decision_grant_fixture()
+        damaged = copy.deepcopy(views['counts'])
+        damaged['agents'][attest.AGENT]['projects'] = 5
+        path.write_text(json.dumps(damaged))
+        with mock.patch.object(decision_attest, 'authority', _CallableWrapper(decision_attest.authority)):
+            body = self.find(self.request(['orthogonal', '--json']))
+        decision = [item for item in body['items'] if item['kind'] == 'decision']
+        self.assertEqual(['unknown'], [item['state'] for item in decision])
+        self.assertEqual('unknown', body['stale'])
+
     def test_decision_row_fault_is_not_retried_as_unknown_authority(self):
         # A fault outside the authority check (here, once, while reading the row's
         # comments) must surface, not become a read with no authority state.
@@ -680,6 +719,141 @@ class DeadlineRecheckTests(unittest.TestCase):
             with self.assertRaises(AttributeError):
                 self.execute(self.request(['orthogonal', '--json']))
         self.assertEqual(1, len(calls))
+
+
+# kittrial-gd13: which callables _raised_within sees through, and when this module may skip.
+import functools
+import traceback
+
+
+class _CallableWrapper:
+    """A wrapper with ``__wrapped__`` and no ``__code__``, as functools.lru_cache gives."""
+
+    def __init__(self, function):
+        functools.update_wrapper(self, function)
+
+    def __call__(self, *args, **kwargs):
+        return self.__wrapped__(*args, **kwargs)
+
+
+@unittest.skipIf(_endpoint_module is None, 'endpoint imports fcntl (POSIX-only)')
+class RaisedWithinWrapperTests(unittest.TestCase):
+
+    def raised_within(self, function):
+        """The answer for a fault raised by calling ``function``; an error of its own is a failure."""
+        try:
+            function()
+        except TypeError as error:
+            fault = error
+        try:
+            return _endpoint_module._raised_within(fault, function)
+        except Exception as error:
+            self.fail('_raised_within raised %s: %s' % (type(error).__name__, error))
+
+    def test_the_wrapped_chain_is_followed_and_nothing_else(self):
+        def fault():
+            raise TypeError('damaged')
+
+        @functools.wraps(fault)
+        def faults_itself():
+            raise TypeError('damaged in the wrapper')
+
+        def looped():
+            raise TypeError('damaged')
+
+        class Endless:
+            # Answers every name, __wrapped__ too, with another of its kind.
+
+            def __getattr__(self, name):
+                return Endless()
+
+            def __call__(self):
+                fault()
+
+        loop = _CallableWrapper(looped)
+        looped.__wrapped__ = loop
+        # No __wrapped__, so no way to say what they stand for: the fault surfaces, it is not read as 'unknown'.
+        cases = (('plain function', fault, True),
+                 ('lru_cache', functools.lru_cache(maxsize=None)(fault), True),
+                 ('callable object', _CallableWrapper(fault), True),
+                 ('two wrappers', _CallableWrapper(functools.lru_cache(maxsize=None)(fault)), True),
+                 ('a wrapper that faults itself', _CallableWrapper(faults_itself), True),
+                 ('a loop of __wrapped__', loop, True),
+                 ('a chain with no end', Endless(), False),
+                 ('partial', functools.partial(fault), False),
+                 ('mock', mock.Mock(side_effect=fault), False))
+        self.assertEqual({label: expected for label, _function, expected in cases},
+                         {label: self.raised_within(function) for label, function, _expected in cases})
+
+
+#: Run in a child: import the module with ``endpoint`` or ``fcntl`` blocked, or with an ``endpoint``
+#: that is the given source, and run the classes that need it.
+_GUARD_PROBE = '''
+import importlib.util, json, sys, unittest
+kind, value = sys.argv[1:3]
+sys.path[:0] = sys.argv[3:]
+
+
+class Broken:
+    def find_spec(self, name, path=None, target=None):
+        return importlib.util.spec_from_loader(name, self) if name == 'endpoint' else None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        exec(value, module.__dict__)
+
+
+if kind == 'block':
+    sys.modules[value] = None
+elif kind == 'source':
+    sys.meta_path.insert(0, Broken())
+suite = unittest.defaultTestLoader.loadTestsFromNames(
+    ['test_context_find_endpoint.' + name for name in ('EndpointFindTests', 'DeadlineRecheckTests')])
+result = unittest.TestResult()
+suite.run(result)
+print(json.dumps({'ran': result.testsRun, 'skipped': [reason for _test, reason in result.skipped],
+                  'failures': [text for _test, text in result.failures],
+                  'errors': [text for _test, text in result.errors]}))
+'''
+
+
+@unittest.skipUnless(os.name == 'posix', 'canonical endpoint is a POSIX server')
+class EndpointImportGuardTests(unittest.TestCase):
+    """The classes that need endpoint skip where fcntl is missing, and nowhere else (kittrial-gd13, A-K746-02)."""
+
+    def probe(self, kind, value=''):
+        answer = subprocess.run([sys.executable, '-c', _GUARD_PROBE, kind, value, str(ROOT), str(ROOT / 'tests')],
+                                cwd=str(ROOT), text=True, capture_output=True, timeout=120)
+        self.assertEqual(0, answer.returncode, answer.stderr)
+        return json.loads(answer.stdout.splitlines()[-1])
+
+    def test_without_fcntl_every_test_skips_and_with_it_every_test_runs(self):
+        count = sum(unittest.defaultTestLoader.loadTestsFromTestCase(case).countTestCases()
+                    for case in (EndpointFindTests, DeadlineRecheckTests))
+        for blocked in ('fcntl', 'endpoint'):
+            with self.subTest(blocked=blocked):
+                result = self.probe('block', blocked)
+                self.assertEqual((0, 0), (len(result['errors']), len(result['failures'])),
+                                 (result['errors'] + result['failures'])[:1])
+                self.assertEqual(['endpoint imports fcntl (POSIX-only)'] * count, result['skipped'])
+        with self.subTest(blocked=None):
+            result = self.probe('none')  # a failure in it is this module's own to report
+            self.assertEqual((count, []), (result['ran'], result['skipped']))
+
+    def test_any_other_import_fault_of_endpoint_fails_the_run(self):
+        for source, said in (
+                ('import kgd13_no_such_module', "No module named 'kgd13_no_such_module'"),
+                ('from record_json import kgd13_no_such_name', "cannot import name 'kgd13_no_such_name'"),
+                ('from fcntl import kgd13_no_such_name', "cannot import name 'kgd13_no_such_name'"),
+                ('raise ModuleNotFoundError("No module named \'endpoint\'", name="endpoint")',
+                 "No module named 'endpoint'")):
+            with self.subTest(source=source):
+                result = self.probe('source', source)
+                self.assertEqual([], result['skipped'])
+                self.assertTrue(result['errors'], result)
+                self.assertIn(said, result['errors'][0])
 
 
 if __name__ == '__main__':
