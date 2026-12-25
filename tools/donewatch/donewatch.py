@@ -460,11 +460,17 @@ def listed_tag(family, tag):
     return tag
 
 
+def belongs(tags, family, rest):
+    """Is a listed name, given by the two groups of LISTED, one of a task of ``tags``? By line_of(), or by its tag."""
+    return listed_tag(family, rest) in tags or any(
+        rest[:end] in tags for end in range(1, len(rest) + 1) if rest[end:end + 1] in ('', '.', '-'))
+
+
 def parse_markers(raw, seen, rows, users):
     """The Reading of a marker list, one marker path on each line; ``seen`` and ``rows`` are the two files beside it.
 
-    A folder's DONE names give the tags. Its other names only do if it has no DONE that is still to come. A seen DONE has
-    ended its own task: what is left of that task's names must not begin it again, but another task's names count.
+    A name belongs to a task, not to a folder. Each DONE gives a line, unless it is seen: then its task has ended. Any
+    other name gives one too, unless it belongs to a DONE of its folder, seen or not, or to a line that is made already.
     """
     whole, unfinished = whole_lines(raw)
     skipped = {text for _, text in whole_lines(seen)[0]}
@@ -475,7 +481,7 @@ def parse_markers(raw, seen, rows, users):
         folder, _, name = fields[0].rpartition('/') if fields else ('', '', '')
         if text in skipped:
             if name.startswith('DONE-'):
-                ended.setdefault(folder, []).append(Line(None, folder, name[len('DONE-'):], FROM_MIGRATION, number))
+                ended.setdefault(folder, set()).add(name[len('DONE-'):])
             continue
         marker, reason, owners = LISTED.fullmatch(name), None, []
         if not fields or not fields[0].startswith('/'):
@@ -496,15 +502,21 @@ def parse_markers(raw, seen, rows, users):
             folders.setdefault((owners[0], folder), []).append((number, text) + marker.groups())
     found = []
     for (user, folder), names in folders.items():
+        texts = {}
+        for entry in names:
+            texts.setdefault(entry[1], []).append(entry)
         chosen = [entry for entry in names if entry[2] == 'DONE']
-        if not chosen:
-            over = ended.get(folder)
-            if over:  # what belongs to a task that has ended is left out; in doubt a name counts
-                tags = {line.tag for line in over}
-                names = [entry for entry in names if not line_of(over, '%s-%s' % entry[2:])[1]
-                         and listed_tag(*entry[2:]) not in tags]
-            first = next((entry for entry in names if entry[2] == 'BLOCKED'), names[0] if names else None)
-            chosen = [entry for entry in names if entry[1] == first[1]]
+        tags = ended.get(folder, set()) | {entry[3] for entry in chosen}
+
+        def rank(entry):
+            """A shorter tag first, for what a longer one adds to it is no task; one that is no tag comes last."""
+            tag = listed_tag(*entry[2:])
+            return not SEGMENT.fullmatch(tag), len(tag), entry[2] != 'BLOCKED', entry[0]
+        for entry in sorted((same[0] for same in texts.values() if same[0][2] != 'DONE'), key=rank):
+            if not belongs(tags, *entry[2:]):
+                chosen += texts[entry[1]]
+                if not rank(entry)[0]:
+                    tags.add(listed_tag(*entry[2:]))
         for number, text, family, tag in chosen:
             tag = listed_tag(family, tag)
             if SEGMENT.fullmatch(tag):
