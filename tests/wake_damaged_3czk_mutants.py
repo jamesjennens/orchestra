@@ -47,6 +47,17 @@ MUTANTS = (
      "holder = old.get('owner') if wake_delivery.sound_enrollment(old) else None\n"),
     ('DamageTable', '5-owed-names-no-error', 'http_service.py',
      "                body['wake_error'] = wake_delivery.ENROLLMENTS_DAMAGED\n", '                pass\n'),
+    ('DamageTable', '6-an-unknown-request-is-told-apart', 'http_service.py',
+     "old['recipient'] not in start:\n                    raise not_yours()\n",
+     "old['recipient'] not in start:\n"
+     "                    raise not_yours() if old else not_found('Wake request not found')\n"),
+    ('DamageTable', '6-any-damage-stops-every-step', 'http_service.py',
+     "old['recipient'] not in start:\n", "old['recipient'] not in start or damaged:\n"),
+    ('RightsComeFirst', '6-a-step-names-the-damage-before-the-rights', 'http_service.py',
+     "        project = ctx.params['pid']\n        self._carrier_gate(ctx)\n        with self.service.store.lock:\n",
+     "        project = ctx.params['pid']\n        if step and self._wake_enrollments_damaged():\n"
+     "            raise HttpError(503, 'unavailable', 'damaged')\n"
+     "        self._carrier_gate(ctx)\n        with self.service.store.lock:\n"),
     ('DamageTable', '6-a-step-says-not-found', 'http_service.py',
      "            if damaged:\n                return HttpError(503",
      "            if False:\n                return HttpError(503"),

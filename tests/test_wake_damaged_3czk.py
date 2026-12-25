@@ -184,11 +184,28 @@ class DamageTable(DamagedStore):
         self.step_cells('outcome', self.begun, lambda lease: {'lease': lease, 'result': 'accepted'}, 'accepted')
 
     def test_a_step_tells_nothing_about_requests_of_others(self):
+        payloads = {'claim': {}, 'begin': {'lease': '0' * 32}, 'outcome': {'lease': '0' * 32, 'result': 'accepted'}}
+
         def check(block, readable):
-            answers = [self.step(key, 'claim') for key in (self.her_wake, 'wake-' + '0' * 64)]
-            self.assertEqual([(503, 'unavailable', ERROR)] * 2, [self.refusal(answer) for answer in answers])
+            before = self.saved(ALL)
+            for step, payload in payloads.items():
+                answers = [self.step(key, step, **payload) for key in (self.her_wake, 'wake-' + '0' * 64)]
+                self.assertEqual([(503, 'unavailable', ERROR)] * 2, [self.refusal(answer) for answer in answers])
+                hers, missing = ({name: value for name, value in answer.data['error'].items() if name != 'request_id'}
+                                 for answer in answers)
+                self.assertEqual(hers, missing)
+            self.assertEqual(before, self.saved(ALL))
 
         self.cells(check)
+
+    def test_the_own_wake_goes_all_the_way_beside_the_damage_of_another(self):
+        for damage in ({}, 5, dict(self.sound['wake_enrollments'][self.her_key], kind='inbox')):
+            with self.subTest(damage=damage):
+                self.restore()
+                self.damage(dict(self.sound['wake_enrollments'], **{self.her_key: damage}))
+                self.deliver(self.wake, 'accepted')
+                self.assertEqual('accepted', self.service.state['wake_requests'][self.wake]['state'])
+                self.assertEqual('pending', self.service.state['wake_requests'][self.her_wake]['state'])
 
 
 class NothingIsLost(DamagedStore):
@@ -219,6 +236,23 @@ class NothingIsLost(DamagedStore):
         self.assertEqual(before[beat], self.service.state['wake_heartbeats'].get(beat))
         self.damage(self.sound['wake_enrollments'])
         self.assertEqual([], self.read(self.her_secret).data['items'])
+
+    def test_an_outcome_owed_through_the_damage_counts_only_within_its_lease(self):
+        for wait, status, state in ((wake_delivery.LEASE_SECONDS - 1, 200, 'pending'),
+                                    (wake_delivery.LEASE_SECONDS, 409, 'failed')):
+            with self.subTest(wait=wait):
+                self.restore()
+                lease = self.step(self.wake, 'claim').data['lease']
+                self.assertEqual(200, self.step(self.wake, 'begin', lease=lease).status)
+                self.damage([1])
+                receipt = {'lease': lease, 'result': 'busy'}
+                self.assertEqual(503, self.step(self.wake, 'outcome', **receipt).status)
+                self.later(wait)
+                self.damage(self.sound['wake_enrollments'])
+                self.assertEqual(status, self.step(self.wake, 'outcome', **receipt).status)
+                self.assertEqual(state, self.service.state['wake_requests'][self.wake]['state'])
+                self.later(DAY + 60)
+                self.assertEqual([self.wake] if state == 'pending' else [], self.offered())
 
     def test_a_sound_enrollment_that_is_not_live_is_kept_while_the_block_is_damaged(self):
         gone = dict(self.sound['wake_enrollments'][self.her_key], owner='nobody', recipient='nobody')
@@ -287,7 +321,83 @@ class NothingIsLost(DamagedStore):
         self.cells(check, prepared)
 
 
+    def reads(self):
+        return (('owed', lambda: self.owed(self.carl)),
+                ('attention', lambda: self.request('GET', '/v1/projects/%s/attention' % self.project, token=self.carl)))
+
+    def test_owed_and_attention_change_no_mark_and_no_crossing_already_there(self):
+        self.wait(self.actor)
+        self.owed(self.carl)
+        [crossing] = self.service.state['wake_owed_crossings'].values()
+        self.assertTrue(crossing['active'])
+        # On a sound store the next read ends the crossing, whose wait is over, and clears both marks.
+        self.backend.state['tasks'][self.task]['comments'] = []
+        self.backend.state['tasks'][self.task]['status'] = 'closed'
+        self.service.state['wake_undelivered'] = {
+            json.dumps([self.project, self.actor, task], separators=(',', ':')): followups.MARK
+            for task in (self.task, 'gone-1')}
+        prepared = copy.deepcopy(self.service.state)
+        for name, read in self.reads():
+            def check(block, readable):
+                # The own readable wake ends with its closed task, as ever. That is no matter of an enrollment.
+                fields = ('wake_undelivered', 'wake_owed_crossings') if readable else ALL
+                before = self.saved(fields)
+                self.assertEqual(ERROR, read().data.get('wake_error'))
+                self.assertEqual(before, self.saved(fields))
+
+            with self.subTest(read=name):
+                self.cells(check, prepared)
+                self.restore(prepared)
+                self.assertNotIn('wake_error', read().data)
+                self.assertEqual({}, self.service.state['wake_undelivered'])
+                [crossing] = self.service.state['wake_owed_crossings'].values()
+                self.assertFalse(crossing['active'])
+
+    def test_the_first_read_after_the_repair_records_the_crossing(self):
+        self.wait(self.actor)
+        prepared = copy.deepcopy(self.service.state)
+        self.assertEqual({}, prepared.get('wake_owed_crossings', {}))
+        for name, read in self.reads():
+            def check(block, readable):
+                self.assertEqual(ERROR, read().data.get('wake_error'))
+                self.assertEqual({}, self.service.state.get('wake_owed_crossings', {}))
+                self.service.state['wake_enrollments'] = copy.deepcopy(self.sound['wake_enrollments'])
+                self.service.store.save()
+                self.assertNotIn('wake_error', read().data)
+                [crossing] = self.service.state['wake_owed_crossings'].values()
+                self.assertEqual((self.actor, self.task, True),
+                                 (crossing['recipient'], crossing['task'], crossing['active']))
+                self.damage(block)          # what ``cells`` compares at its end
+
+            with self.subTest(read=name):
+                self.cells(check, prepared)
+
+
 class RightsComeFirst(DamagedStore):
+    def step_refusals(self):
+        """Every refusal a step gives for lack of rights, by caller and step."""
+        away = self.request('POST', '/v1/agents', {'name': 'Away', 'working_directory': '/tmp/3czk-away',
+                            'projects': [self.other], 'scopes': ['nudges']}, token=self.otto)
+        self.assertEqual(201, away.status, away.data)
+        payloads = {'claim': {}, 'begin': {'lease': '0' * 32}, 'outcome': {'lease': '0' * 32, 'result': 'accepted'}}
+        return {(name, step): self.refusal(self.request('POST', '%s/%s/%s' % (base, self.wake, step), payload,
+                                                        token=token))
+                for name, base, token in (
+                    ('not signed in', self.base, 'x'), ('a person', self.base, self.carl),
+                    ('no member', self.base, away.data['credential']['secret']),
+                    ('no such project', '/v1/projects/proj_missing0000/wake-requests', self.secret))
+                for step, payload in payloads.items()}
+
+    def test_a_step_without_the_right_gets_the_same_refusal(self):
+        healthy = self.step_refusals()
+        self.assertEqual({401, 403, 404}, {status for status, _, _ in healthy.values()}, healthy)
+        self.restore()
+
+        def check(block, readable):
+            self.assertEqual(healthy, self.step_refusals())
+
+        self.cells(check)
+
     def refusals(self):
         """Every refusal a caller without the right gets, by name."""
         hers = {'recipient': self.ids['olive'], 'carrier': self.her_carrier}

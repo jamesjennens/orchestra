@@ -431,8 +431,14 @@ the wrong type. An absent block and `{}` are sound. While it is damaged:
   `complete: false` and `wake_error: Wake enrollment store is damaged`.
 - **Claim, begin and outcome** work for a sound enrollment. Any other request
   gets 503 `unavailable`: the service cannot tell whether it is gone. The
-  kit's `wake_carrier.py` keeps running and tries again. A carrier that still
-  owes such an outcome delivers nothing else until that outcome is taken.
+  kit's `wake_carrier.py` keeps running and tries again. **The cost:** a
+  carrier that still owes such an outcome delivers nothing, not even for its
+  sound enrollments, until the block is repaired or the carrier is restarted.
+  A restart forgets the owed outcome, which is held in memory only: it is never
+  reported, and the wake ends as `delivery-outcome-unknown` and is not repeated,
+  even if it was `busy` or `unavailable`. Waiting for the repair saves the
+  outcome only within the 45 seconds of its lease; after that the wake ends the
+  same way.
 - **An enrollment change**, `off` included, gets 503 `unavailable` and changes
   nothing. A caller without the right to it gets the same 403 or 404 as ever.
 - **`GET /v1/me/owed`** shows the owed items with the same `wake_error`. It
