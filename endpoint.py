@@ -2386,8 +2386,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         import http_authority, wake_delivery
         wake_state = http_authority.read_state(authority_config.store)
         wake_key = wake_delivery.identity(name, recipient, 'enrollment', None, 'recipient')
-        held = (wake_state.get('wake_enrollments') or {}).get(wake_key)
-        if not isinstance(held, dict) or any(held.get(key) != value for key, value in (
+        enrollments = wake_state.get('wake_enrollments', {})
+        held = wake_delivery.sound_enrollments(enrollments).get(wake_key)
+        if held is None and wake_delivery.enrollments_damaged(enrollments):
+            raise ValueError(wake_delivery.ENROLLMENTS_DAMAGED)
+        if held is None or any(held.get(key) != value for key, value in (
                 ('project', name), ('recipient', recipient), ('carrier', carrier), ('owner', owner))):
             raise ValueError('Wake enrollment is no longer current')
         wake_owed_actor = recipient
