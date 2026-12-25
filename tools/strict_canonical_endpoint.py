@@ -1029,9 +1029,18 @@ def main():
                           'require_authority': arguments.require_authority}
             if 'runner' in parameters:
                 kwargs['runner'] = runner
-            answer = http_authority.run_guarded(
-                request, journal_path,
-                lambda: dispatch(canonical, request, tmp, run_callable), **kwargs)
+
+            def effect():
+                try:
+                    return dispatch(canonical, request, tmp, run_callable)
+                except OSError as error:
+                    # endpoint.py reads its configuration before it reserves the operation, so a file it cannot open
+                    # refuses. Here the file is read inside: the same answer, while nothing was written, releases the
+                    # reservation. Any other OSError, or one after a write, leaves the outcome unknown.
+                    if runner is None or runner.attempted_write or not configuration_fault(root, error):
+                        raise
+                    return envelope(2, stderr='%s: %s\n' % (type(error).__name__, error), fault='configuration')
+            answer = http_authority.run_guarded(request, journal_path, effect, **kwargs)
         else:
             answer = dispatch(canonical, request, tmp, run_callable)
     except Exception as error:  # noqa: BLE001 - report, never traceback
