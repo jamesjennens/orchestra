@@ -528,7 +528,8 @@ except ModuleNotFoundError as _error:  # pragma: no cover - endpoint imports fcn
     # Skip only for a missing fcntl, or for a run that says so itself by blocking endpoint with
     # sys.modules['endpoint'] = None (a failed import never leaves that None behind). Any other
     # import fault is raised: skipping it would hide a broken endpoint (kittrial-gd13).
-    if _error.name != 'fcntl' and sys.modules.get('endpoint', _error) is not None:
+    if _error.name != 'fcntl' and not (
+            _error.name == 'endpoint' and sys.modules.get('endpoint', _error) is None):
         raise
     _endpoint_module = None
 
