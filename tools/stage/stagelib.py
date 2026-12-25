@@ -23,6 +23,7 @@ import tempfile
 SOURCE_SUMS = 'SHA256SUMS'
 STAGE_SUMS = 'SHA256SUMS.stage'
 BLOCK = 1024 * 1024
+ASK_LIMIT = 600     # seconds for one far-side check; the tests set a smaller one
 SUMS_LINE = re.compile(r'([0-9a-fA-F]{64}) [ *](.+)')
 HEX = re.compile(r'[0-9a-f]{64}')
 RECEIPT = 'kit-stage-receipt-v1'
@@ -371,14 +372,29 @@ def script(text, *args):
 
 
 def ask(argv, what):
-    """Run a far-side check; its stdout. A sudo or ssh that fails is a refusal, never an answer."""
+    """Run a far-side check; its stdout. A sudo or ssh that fails is a refusal, never an answer, and so is one
+    that gives no answer within ASK_LIMIT seconds (sha256sum waits for ever on a FIFO, for one).
+
+    Not subprocess.run(timeout=...): it kills the child and then waits for it, but sudo runs as root, so the
+    kill is not permitted and that wait would never end.
+    """
     try:
-        ran = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     except OSError as error:
         raise Refused('%s: cannot run %s: %s' % (what, argv[0], error.strerror))
-    if ran.returncode:
-        raise Refused('%s failed (exit %d)' % (what, ran.returncode))
-    return ran.stdout
+    try:
+        out = process.communicate(timeout=ASK_LIMIT)[0]
+    except BaseException as error:                      # also when the PM stops it by hand
+        try:
+            process.kill()
+        except OSError:
+            pass
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise Refused('%s: no answer within %d seconds. Something may still run there' % (what, ASK_LIMIT))
+        raise
+    if process.returncode:
+        raise Refused('%s failed (exit %d)' % (what, process.returncode))
+    return out
 
 
 def answer(data, pattern, what):

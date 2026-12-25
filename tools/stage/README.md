@@ -32,6 +32,16 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
   lane left under the final name is named on stderr for you to look at. A home folder that is itself reached through a link is
   fine: paths are taken by their physical form, and that is what the output line and the receipt name.
 
+- **Every check there has 600 seconds** (for `pm_deliver.py` too). After that the run is refused and names the
+  check. What was started there may still be running, so look before you remove a partial folder: a last
+  check that was only slow can still give the folder its final name, but there is no receipt for it.
+- **The last call compares paths, not contents, at the rename.** An account that can write in the parent of
+  the destination, its own, can put another real folder in the place of the checked one just before the rename.
+  The stage then reports success. `stage.py type` checks the contents again and refuses, as they do not match the
+  receipt. `pm_deliver.py push` has no such gate: it can report success for a folder that was swapped. If
+  you do not trust the far account, look there afterwards: `SHA256SUMS` must have the digest that `push` printed,
+  and `sha256sum -c --strict SHA256SUMS` must pass.
+
 ## `stage.py type`: the gate before the typing step
 
     python3 stage.py type --user U --dest IN --receipt R -- TYPER ARGS...

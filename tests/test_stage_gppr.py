@@ -15,6 +15,7 @@ import os
 import py_compile
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -198,6 +199,43 @@ class StageCase(unittest.TestCase):
     def program(self, name, *args):
         return self.run_program([sys.executable, STAGE / name] + list(args))
 
+    def hanging(self, program, args, killable=True, limit=2):
+        """Run program with a far-side sha256sum that never ends and a time limit of `limit` seconds.
+
+        The seam is the constant ASK_LIMIT of stagelib, set in the child. killable=False stands for the real
+        sudo, which runs as root: the PM's account may not send it a signal. Returns (exit code, stderr).
+        """
+        late = Path(tempfile.mkdtemp(prefix='late-', dir=str(self.tmp)))
+        self.script(late / 'sha256sum', ': > %s; exec sleep 60' % shlex.quote(str(late / 'ran')))
+        env = dict(self.env, PATH=str(self.bin) + os.pathsep + str(late) + os.pathsep + self.env['PATH'])
+        for name in ('sudo', 'ssh'):
+            self.assertEqual(shutil.which(name, path=env['PATH']), str(self.bin / name))
+        code = ('import subprocess, sys\n'
+                'sys.path.insert(0, sys.argv[1])\n'
+                'import stagelib\n'
+                'stagelib.ASK_LIMIT = float(sys.argv[2])\n'
+                'if sys.argv[3] == "unkillable":\n'
+                '    def refuse(self, number):\n'
+                '        raise PermissionError(1, "Operation not permitted")\n'
+                '    subprocess.Popen.send_signal = refuse\n'
+                'sys.exit(__import__(sys.argv[4]).main(sys.argv[5:]))\n')
+        argv = [sys.executable, '-c', code, STAGE, limit, 'killable' if killable else 'unkillable', program] + args
+        with open(self.tmp / 'stderr', 'w+', encoding='utf-8') as told:     # a pipe would wait for the sleep too
+            process = subprocess.Popen([str(each) for each in argv], env=env, cwd=str(self.tmp), text=True,
+                                       stdin=subprocess.DEVNULL, stdout=told, stderr=told, start_new_session=True)
+            try:
+                code = process.wait(timeout=limit + 15)
+            except subprocess.TimeoutExpired:
+                code = None
+            finally:
+                os.killpg(process.pid, signal.SIGKILL)      # the sleep, and whatever else is left of it
+                process.wait()
+            told.seek(0)
+            text = told.read()
+        self.assertTrue((late / 'ran').exists(), 'the far-side sha256sum did not run: ' + text)
+        self.assertIsNotNone(code, 'it still hangs after the limit')
+        return code, text
+
     def fill(self, sums=True):
         """A source with a brief, a nested folder with its own sums files, and (by default) a top-level SHA256SUMS."""
         nested = self.source / 'candidate'
@@ -340,6 +378,21 @@ class StageTests(StageCase):
         self.rules({'sudo1': {'exit': 1}})
         self.assertRefused(self.task())
         self.assertEqual(len(self.calls('sudo')), 1)
+
+    def test_a_far_side_check_that_hangs_is_refused_after_the_limit(self):
+        """r3 item 5 (S3): also when sudo cannot be killed, as it runs as root."""
+        self.fill()
+        for killable in (True, False):
+            with self.subTest(killable=killable):
+                self.job = self.home / 'work' / ('job%d' % killable)
+                code, told = self.hanging('stage', ['task', '--user', LANE, '--task', self.job.name, '--receipt',
+                                                    self.receipt, self.source], killable)
+                self.assertEqual(code, 1, told)
+                self.assertIn('the check of what arrived', told)
+                self.assertIn('no answer within 2 seconds', told)
+                self.assertNotIn('Traceback', told)
+                self.assertNotIn('staged ', told)
+                self.assertFalse(self.receipt.exists())
 
     def test_a_clash_leaves_the_old_folder_alone(self):
         self.fill()

@@ -60,6 +60,15 @@ class PullCase(shared.StageCase):
 
 @shared.posix_only
 class PullTests(PullCase):
+    def test_a_far_side_check_that_hangs_is_refused_after_the_limit(self):
+        """r3 item 5 (S3): call A gets no answer; there is no call B, and nothing is delivered."""
+        code, told = self.hanging('pm_deliver', self.pull_args())
+        self.assertEqual(code, 1, told)
+        self.assertIn('the checks of %s: no answer within 2 seconds' % self.out, told)
+        self.assertNotIn('Traceback', told)
+        self.assertEqual(len(self.calls('ssh')), 1)
+        self.assertEqual(list(self.shelf.iterdir()), [])
+
     def test_a_delivery_arrives_whole_with_new_sums_over_every_file(self):
         before = shared.snapshot(self.out)
         ran = self.assertRan(self.pull())
