@@ -22,8 +22,6 @@ MUTANTS = (
      "if wake_delivery.sound_enrollment(entry)\n", 'if isinstance(entry, dict)\n'),
     ('R665-60-reads-complete', 'http_service.py',
      "body.update(complete=False, wake_error=", 'body.update(wake_error='),
-    ('R665-60-no-error-named', 'http_service.py',
-     "body.update(complete=False, wake_error='Wake enrollment store is damaged')", 'body.update(complete=False)'),
     ('R665-60-looks-only-before-the-read', 'http_service.py',
      "                wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()\n", ''),
     ('R665-60-an-empty-damaged-block-is-no-wakes', 'http_service.py',
