@@ -83,6 +83,7 @@ MODULES = ('actor_names.py',
            'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py', 'owner_todos.py',
            'program_links.py',  # kittrial-5bb.446: library-only (no __main__ block); imported by reference_records and http_service
            'decision_attest.py',  # kittrial-5bb.454 r2: library-only
+           'decision_due.py',  # kittrial-5bb.748: library-only (no __main__ block); imported by work/http_service
            'program_decisions.py',  # kittrial-5bb.454: library-only (no __main__ block); imported by program_view's callers and trace_read
            'program_view.py',  # kittrial-5bb.453: library-only (no __main__ block); imported by endpoint and http_service
            'project_coordination.py', 'project_creation.py', 'project_setup.py', 'proposal_records.py', 'raw_lifecycle.py', 'read_cache.py', 'record_acceptance.py', 'record_json.py', 'recovery.py', 'regular_file.py',

@@ -638,6 +638,45 @@ The recipient, source and due time may be null. An active holder deferral adds
 `verdict-metadata-missing`, `move-overdue`, `wait-overdue` and
 `review-start-overdue`. A task may carry more than one reason.
 
+A decision record (a row of type `decision` or labelled `decision`, not an
+event or gate) gets its own item from its `due_at` and `assignee` fields
+(kittrial-5bb.748). A task may therefore have two items: one for its move or
+wait, one for its decision due date. When both are due at the same instant,
+the decision item comes first on every backend, so a bounded read keeps the
+same items. The decision item has the same fields,
+with `source` null, and one of these reason lists (codes exactly
+`decision-due-overdue`, `decision-due-missing`, `decision-owner-missing` and
+`decision-due-unreadable`):
+
+- `due_at` set but not an ISO-8601 time with seconds and an offset:
+  `decision-due-unreadable`, for the coordinators, with `due_at` null.
+- `due_at` passed, with an owner: `decision-due-overdue`, for the owner
+  (`role` `assignee`, `recipient` the owner).
+- `due_at` passed, with no owner: `decision-due-overdue` and
+  `decision-owner-missing`, for the coordinators.
+- `due_at` not yet passed, with no owner: `decision-owner-missing`, for the
+  coordinators. With an owner: no item.
+- No `due_at`, and the title or description names a date or a slot:
+  `decision-due-missing`, plus `decision-owner-missing` with no owner, for the
+  coordinators, with `due_at` null.
+
+The label `no-dated-action` silences only that last case (the text lint); it
+never hides a decision that has a `due_at`. The lint is advisory: it is read,
+never stored, and never blocks a write. Coordinator items have `role`
+`coordinator` and a null `recipient`. A closed decision has no item.
+
+The owner is the decision's `assignee`: the exact actor id of an agent or the
+`usr_` id of a person, as the reader is matched. A username or a display name
+matches no reader, so the item then reaches only `scope=program` and the
+service read. A parent actor id matches no reader that polls as one of its
+sub-labels: that sub-label reader does not see the item, while a reader
+polling as the parent itself does. A blank assignee
+is no owner. A viewer named as the owner sees their own item; it is read-only.
+Until a decision route exists, the decision's author or a project coordinator
+sets both fields by hand on the coordination host, with a full UTC time:
+`bd update DECISION --due 2026-12-26T14:00:00Z --assignee OWNER`. Neither
+field changes the decision's attestation; never edit its text to add a date.
+
 `GET /v1/projects/{project}/attention` adds `project` to each task item and
 includes overdue inbox notes with `note`, `project`, `due_at` and `reasons:
 ["note-overdue"]`. Program coordinators can pass `scope=program` to include

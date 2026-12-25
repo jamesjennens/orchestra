@@ -4635,7 +4635,7 @@ class InProcessBackend:
                                            **verdict_move_fields(approval))
         return review, state, active
 
-    def _task_move_facts(self, project_id, now, unreadable, owed=False):
+    def _task_move_facts(self, project_id, now, unreadable, owed=False, skipped=None):
         """The per-task facts the deadline, wake and owed reads share (kittrial-5bb.664, Q12).
 
         ``owed`` (kittrial-5bb.664 r4) reads the checkpoint chain and the review's ``last_response``
@@ -4674,6 +4674,10 @@ class InProcessBackend:
                 waits, episodes, damaged = task_waits_recovering(row, project_id, now, authority, review=review,
                                                                  checkpoint_data=checkpoint_data)
             except ValueError:
+                # kittrial-5bb.748 (F7): a caller that passes ``skipped`` still sees the row, so its decision
+                # due-date item stays on the list as on the canonical read; it yields no move, wake or wait.
+                if skipped is not None:
+                    skipped.append(row)
                 unreadable.append({'task': str(row['id']), 'reason': unreadable_wait_reason(row, str(row['id']))})
                 continue
             plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
@@ -4733,11 +4737,13 @@ class InProcessBackend:
     def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
         from work import deadline_attention, deadline_order
         from wake_delivery import task_move
+        import decision_due
         with self.service.store.lock:
             found = []
             candidates = []
             unreadable = []
-            for facts in self._task_move_facts(project_id, now, unreadable):
+            skipped = []
+            for facts in self._task_move_facts(project_id, now, unreadable, skipped=skipped):
                 row = facts['row']
                 review = facts['review']
                 role = facts['role']
@@ -4747,10 +4753,21 @@ class InProcessBackend:
                     if move:
                         candidates.append(move)
                 if not waking:
+                    # kittrial-5bb.748: a decision's own due-date item, beside any move or wait item. It is
+                    # appended FIRST, as on the canonical read (work.queue), so a tie on deadline_order keeps one
+                    # order on both backends and the same item falls past the 1,000 bound (r2 BR-1).
+                    decision_item = decision_due.attention(row, now)
+                    if decision_item:
+                        found.append(decision_item)
                     item = deadline_attention(row, review, role, named, facts['waits'], facts['authority'], now,
                                               facts['checkpoint_data'])
                     if item:
                         found.append(item)
+            if not waking:
+                for row in skipped:
+                    decision_item = decision_due.attention(row, now)
+                    if decision_item:
+                        found.append(decision_item)
             reported = {'unreadable_tasks': unreadable} if unreadable else {}
             wake = {'items': candidates[:1000], 'complete': len(candidates) <= 1000 and not unreadable, **reported}
             if waking:
