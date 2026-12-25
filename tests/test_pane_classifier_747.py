@@ -4,6 +4,7 @@ The real captures are in tests/fixtures/k747 (its README.md says how they were t
 ``constructed``: they show what no capture shows, or what another version of Claude Code may draw.
 """
 import random
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -58,10 +59,10 @@ def screen(*content, above=('\u25cf Done.', ''), below=(FOOTER,)):
     return '\n'.join(list(above) + [RULE] + list(content) + [RULE] + list(below))
 
 
-def bordered(*content):
+def bordered(*content, side='\u2502', top='\u256d\u256e', bottom='\u2570\u256f'):
     """A constructed box with corners and side borders."""
-    rows = ['\u2502 ' + row + ' \u2502' for row in content]
-    return '\n'.join(['\u25cf Done.', '\u256d' + RULE + '\u256e'] + rows + ['\u2570' + RULE + '\u256f', FOOTER])
+    rows = [side + ' ' + row + ' ' * (78 - len(re.sub('\x1b\\[[0-9;]*m', '', row))) + ' ' + side for row in content]
+    return '\n'.join(['\u25cf Done.', top[:1] + RULE + top[1:]] + rows + [bottom[:1] + RULE + bottom[1:], FOOTER])
 
 
 #: agy's S01 to S14 (review of the plan, Q3), built from their descriptions. Its numbers are not those of the captures.
@@ -81,6 +82,13 @@ CONSTRUCTED = {
         DIALOG, 'Do you trust the files in this folder?\n\n' + GLYPH + ' 1. Yes, proceed\n  2. No, exit'),
     'S12 slash popup': (TYPED, bordered(GLYPH + ' /') + '\n  /clear   Start again\n  /compact   Shorten'),
     'S13 shell mode': (UNKNOWN, bordered('! git log -1')),
+    # The reviewer's screens (round 4, F5 and F2).
+    'F5 typed text, a short rule and a glyph in the first column': (
+        UNKNOWN, screen(PROMPT + 'user typed text here', '\u2500\u2500\u2500', PROMPT)),
+    'F2 a spinner with a middot after it': (BUSY, screen(PROMPT, above=('\u273b Thinking\u2026 \u00b7 4s',))),
+    'F2 a spinner with a bare time after it': (BUSY, screen(PROMPT, above=('\u273b Thinking\u2026 4s',))),
+    'F2 a spinner with a hint at the right': (
+        BUSY, screen(PROMPT, above=('\u273b Reading file.py\u2026   ctrl+b to run in background',))),
     'S14 old prompt, no box': (UNKNOWN, 'user@host:~$ ls\n' + GLYPH + ' \n' + GLYPH + ' old text\nuser@host:~$ '),
 }
 
@@ -135,13 +143,14 @@ class ScreenTests(ClassifierCase):
 
 class GreyTests(ClassifierCase):
     def test_each_grey_form_is_a_suggestion(self):
-        for code in ('2', '90', '0;2', '0;90', ';2', '1;2', '38;5;236', '38;5;244', '38;5;252', '38;2;140;140;140',
+        for code in ('2', '90', '0;2', '0;90', ';2', '1;2', '38;5;236', '38;5;244', '38;5;252', '38;2;140;140;140', '38;2;48;48;48', '38;2;208;208;208',
                      '0;38;5;240', '48;5;1;2', '48;2;1;2;3;90', '38;5;1;2', '58;5;1;2', '2;40', '39;2', '2;38;5;240'):
             with self.subTest(code=code):
                 self.check(SUGGESTION, screen(PROMPT + E + code + 'mTry this' + E + '0m'))
 
     def test_other_styles_are_typed(self):
         for code in ('', '0', '1', '3', '7', '30', '37', '39', '97', '38;5;235', '38;5;253', '38;5;2', '38;2;2;2;3', '38;2;255;255;255', '38;2;0;0;0',
+                     '38;2;1;1;1', '38;2;47;47;47', '38;2;209;209;209', '38;2;254;254;254',
                      '38;2;140;140;141', '48;5;240', '48;2;2;2;2', '58;5;240', '58;2;2;2;2', '2;0', '2;', '2;37'):
             with self.subTest(code=code):
                 self.check(TYPED, screen(PROMPT + E + code + 'mTry this' + E + '0m'))
@@ -195,15 +204,50 @@ class BoxTests(ClassifierCase):
                 self.assertNotIn(self.state(screen(PROMPT, '  ' + odd)), (EMPTY, SUGGESTION))
         self.check(UNKNOWN, screen(PROMPT + E + 'K'), (2, 4))
         self.check(EMPTY, screen(PROMPT, above=(E + 'Ktext', '')))
+        # On a rule of the box too.
+        for rules in ((RULE + E + 'K', RULE), (RULE, E + 'K' + RULE)):
+            self.check(UNKNOWN, '\n'.join([rules[0], PROMPT, rules[1], FOOTER]))
 
     def test_side_borders_are_not_content(self):
         for border in pane_classifier.BORDERS:
             with self.subTest(border=border):
-                self.check(EMPTY, screen(border + ' ' + GLYPH + '    ' + border, border + '    ' + border))
-                self.check(TYPED, screen(border + ' ' + GLYPH + ' a  ' + border))
-                self.check(TYPED, screen(border + ' ' + GLYPH + ' |  ' + border))
+                self.check(EMPTY, bordered(GLYPH, '', side=border))
+                self.check(TYPED, bordered(GLYPH + ' a', side=border))
+                self.check(TYPED, bordered(GLYPH + ' |', side=border))
                 self.check(TYPED, screen(PROMPT + border))
                 self.check(UNKNOWN, screen(border + ' ' + GLYPH + '    '), None)
+                # Only a pair is a border: the text at the end of this row is no border and must not get lost.
+                self.check(UNKNOWN, screen(border + ' ' + GLYPH + ' x'), None)
+
+    def test_only_an_intact_box_can_be_empty(self):
+        for name, broken in {
+                'a shorter top rule': '\n'.join([RULE[:-1], PROMPT, RULE]),
+                'a shorter bottom rule': '\n'.join([RULE, PROMPT, RULE[:-1]]),
+                'an indented top rule': '\n'.join([' ' + RULE[1:], PROMPT, RULE]),
+                'an indented bottom rule': '\n'.join([RULE, PROMPT, ' ' + RULE[1:]]),
+                'short rules in a shell box': '\n'.join([RULE, '! ls', RULE[:40], PROMPT, RULE[:40]]),
+                'corners at the top, no sides': '\n'.join(['\u256d' + RULE + '\u256e', PROMPT, '\u2500' * 82]),
+                'corners at the bottom, no sides': '\n'.join(['\u2500' * 82, PROMPT, '\u2570' + RULE + '\u256f']),
+                'two short rules': '\n'.join(['\u2500' * 3, PROMPT, '\u2500' * 3]),
+                'two short rules under a wide one': '\n'.join([RULE, PROMPT + 'text', RULE[:40], PROMPT, RULE[:40]]),
+                'corners at the top only': bordered(GLYPH, bottom=''),
+                'corners at the bottom only': bordered(GLYPH, top=''),
+                'three corners': bordered(GLYPH, bottom='\u2570\u2500'),
+                'corners upside down': bordered(GLYPH, top='\u2570\u256f', bottom='\u256d\u256e'),
+                'corners without sides': '\n'.join(['\u256d' + RULE + '\u256e', PROMPT, '\u2570' + RULE + '\u256f']),
+                'sides without corners': bordered(GLYPH, top='\u2500\u2500', bottom='\u2500\u2500'),
+                'one row without sides': bordered(GLYPH, '').replace('\u2502' + ' ' * 80 + '\u2502', ''),
+                'a side that is out of line': bordered(GLYPH).replace('  \u2502\n', ' \u2502\n'),
+                'a full rule typed in the first column': screen(PROMPT + 'text', RULE, PROMPT),
+                'two of them': screen(PROMPT + 'text', RULE, 'more', RULE, PROMPT)}.items():
+            for style in ('', E + '2mTry this' + E + '0m'):
+                with self.subTest(broken=name, style=style):
+                    styled = broken[::-1].replace(PROMPT[::-1], (PROMPT + style)[::-1], 1)[::-1]
+                    self.check(UNKNOWN, styled)
+        # A row as wide as the box, with no side in it.
+        self.check(UNKNOWN, '\n'.join(['\u256d' + RULE + '\u256e', PROMPT + E + '2m' + 'x' * 80 + E + '0m', '\u2570' + RULE + '\u256f']))
+        for top, bottom in (('\u250c\u2510', '\u2514\u2518'), ('\u250f\u2513', '\u2517\u251b'), ('\u2554\u2557', '\u255a\u255d')):
+            self.check(EMPTY, bordered(GLYPH, top=top, bottom=bottom))
 
     def test_the_first_row_must_start_with_the_prompt_glyph(self):
         for first in ('', '!\u00a0ls', '> ', '  ' + PROMPT, 'a ' + PROMPT, '$ '):
@@ -220,7 +264,9 @@ class BoxTests(ClassifierCase):
 
     def test_an_earlier_box_is_never_used(self):
         old = screen(PROMPT)
-        self.check(TYPED, old + '\n' + screen(PROMPT + 'new'), (8, 10))
+        # What stands above may be this box with a rule typed into it, so nothing is known about the last one.
+        self.check(UNKNOWN, old + '\n' + screen(PROMPT + 'new'), (8, 10))
+        self.check(UNKNOWN, old + '\n' + screen(PROMPT), (8, 10))
         self.check(UNKNOWN, old + '\n' + screen('! ls'), None)
         self.check(UNKNOWN, old + '\n' + RULE, None)
 
@@ -248,6 +294,7 @@ class PrecedenceTests(ClassifierCase):
     def test_a_menu_inside_the_box_rules_is_a_dialog(self):
         self.check(DIALOG, screen(GLYPH + ' 1. Yes', '  2. No'), (2, 5))
         self.check(DIALOG, bordered(GLYPH + ' 1. Yes', '  2. No'), (1, 4))
+        self.check(DIALOG, screen(GLYPH + ' 1) Yes', '  2) No'), (2, 5))
 
     def test_a_dialog_wins_over_busy_and_an_empty_box(self):
         self.check(DIALOG, screen(PROMPT, above=(BUSY_LINE,), below=('  enter to confirm \u00b7 esc to cancel',)))
@@ -267,12 +314,26 @@ class PrecedenceTests(ClassifierCase):
 
     def test_each_busy_line(self):
         for line in ('esc to interrupt', 'Esc\u00a0to interrupt', 'ctrl+c to interrupt',
-                     'Press up to edit queued messages', '\u273b Gesticulating\u2026', '\u00b7 Shimmying\u2026 (4s)'):
+                     'Press up to edit queued messages', '\u273b Gesticulating\u2026', '\u00b7 Shimmying\u2026 (4s)',
+                     '\u273b Thinking\u2026 \u00b7 4s', '\u273b Thinking\u2026 4s', '\u2722 Reading a.py\u2026   ctrl+b to run in background',
+                     '\u2733Thinking\u2026', '\u2736  Thinking\u2026 then\u2026', '\u273d a \u00b7 b\u2026 c', '* \u2026'):
             with self.subTest(line=line):
                 self.check(BUSY, screen(PROMPT, above=(line,)))
-        for line in ('\u273b Cooked for 2s \u00b7 done', 'the reply ends\u2026', '\u273b', '\u25cf Done\u2026'):
+        for line in ('\u273b Cooked for 2s \u00b7 done', '\u273b Cooked for 1m 2s \u00b7 done 11:40 PM', 'the reply ends\u2026', '\u273b'):
             with self.subTest(line=line):
                 self.check(EMPTY, screen(PROMPT, above=(line,)))
+
+    def test_what_looks_like_a_spinner_and_is_not_known_is_never_empty(self):
+        for line in ('\u273b Thinking... (4s)', '\u273b Thinking', '* Thinking (4s)', '\u273b Cooked for 2s', '\u273b Thinking for 4s',
+                     '\u280b Thinking\u2026', '\u25cf Reading 1 file\u2026 (ctrl+o to expand)', '  \u23bf  Running\u2026',
+                     '\u273a Thinking\u2026 4s'):
+            for content in (PROMPT, PROMPT + E + '2mTry this' + E + '0m'):
+                with self.subTest(line=line, content=content):
+                    self.check(UNKNOWN, screen(content, above=(line,)))
+                    self.check(UNKNOWN, screen(content, below=(line,)))
+                    # Above the line of a finished turn it is part of the turn that ended; below it, it is a new one.
+                    self.check(EMPTY if content == PROMPT else SUGGESTION, screen(content, above=(line, '\u273b Cooked for 2s \u00b7 done')))
+                    self.check(UNKNOWN, screen(content, above=('\u273b Cooked for 2s \u00b7 done', line)))
 
     def test_a_list_typed_into_the_box_is_not_a_spinner(self):
         self.check(TYPED, screen(PROMPT + 'notes', '  * later\u2026'))
