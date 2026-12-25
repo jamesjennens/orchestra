@@ -15961,8 +15961,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                         projects.append(area)
         now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
         include_wakes = False
-        if not program:
-            with self.service.store.lock:
+        with self.service.store.lock:
+            wakes_damaged = self._wake_enrollments_damaged()
+            if not program:
                 include_wakes = bool(self._owned_wake_bindings(ctx, pid))
         by_project = {}
         project_complete = {}
@@ -16019,6 +16020,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             import wake_delivery
             with self.service.store.lock:
                 self._project(ctx, CAP_READ)
+                wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()
                 bindings = self._owned_wake_bindings(ctx, pid)
                 if bindings:
                     state = {field: copy.deepcopy(self.service.state.get(field, {}))
@@ -16047,6 +16049,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             if project_complete.get(project) is True:
                 if not self._reconcile_attention_owed(ctx.principal, project, now):
                     body['wake_error'] = 'Owed reconciliation is incomplete'
+        if wakes_damaged:
+            # The caller's own enrollment may be the damaged one, so the answer cannot say it holds every wake.
+            body.update(complete=False, wake_error='Wake enrollment store is damaged')
         return 200, body
 
     def _fold_notes(self, view, notes, since):
@@ -22835,9 +22840,19 @@ class ApiHandler(BaseHTTPRequestHandler):
                 and entry['owner'] == ctx.principal.user_id
                 and self.service.wake_transport_enabled(entry['kind'])}
 
+    def _wake_enrollments_damaged(self):
+        """Whether the enrollment block, or any entry in it, is not one this kit wrote (A-R665-60)."""
+        import wake_delivery
+        block = self.service.state.get('wake_enrollments', {})
+        return not isinstance(block, dict) or not all(map(wake_delivery.sound_enrollment, block.values()))
+
     def _owned_wake_bindings(self, ctx, project):
-        return {entry['recipient']: entry for entry in (self.service.state.get('wake_enrollments') or {}).values()
-                if isinstance(entry, dict) and entry['project'] == project and entry['owner'] == ctx.principal.user_id
+        """The caller's own sound enrollments. ``_wake_enrollments_damaged`` tells whether that is all of them."""
+        import wake_delivery
+        block = self.service.state.get('wake_enrollments')
+        return {entry['recipient']: entry for entry in (block.values() if isinstance(block, dict) else ())
+                if wake_delivery.sound_enrollment(entry)
+                and entry['project'] == project and entry['owner'] == ctx.principal.user_id
                 and self.service.wake_transport_enabled(entry['kind'])
                 and self.service.wake_recipient_live(entry)
                 and (self.service._is_person_session(ctx.principal)
@@ -22869,10 +22884,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         An inbox carries only owed thresholds. An ordinary request nobody has attempted is deleted, so the same
         move is offered again on the first complete pass after its recipient leaves the inbox (kittrial-p1oo).
+        An attempted or delivered one is kept as it is while its move is current (kittrial-bhyw).
         """
         inbox = {actor for actor, binding in bindings.items() if binding['kind'] == 'inbox'}
         queue.forget_ordinary(project, inbox)
-        return [move for move in candidates if move['recipient'] not in inbox or move['reason'] == 'owed-threshold']
+        shown, hidden = [], []
+        for move in candidates:
+            carried = move['recipient'] not in inbox or move['reason'] == 'owed-threshold'
+            (shown if carried else hidden).append(move)
+        queue.hide(hidden)
+        return shown
 
     @staticmethod
     def _gaps_worth_polling(queue, project, bindings, gaps, entries):
@@ -22957,7 +22978,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         import copy
         import wake_delivery
-        from overdue_inbox import crossing_source, crossings, gaps, DEFAULT_THRESHOLD_MINUTES
+        from overdue_inbox import crossing_source, crossings, delivery_result, gaps, DEFAULT_THRESHOLD_MINUTES
         unknown_tasks = {gap['task'] for gap in gaps(entries)}
         bindings = self.service.live_wake_enrollments()
         has_live = any(b['project'] == project and b['recipient'] == actor
@@ -22995,6 +23016,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 continue
             if mark_project == project and mark_actor == actor and mark_task not in tasks:
                 del state['wake_undelivered'][key]
+        for crossing in state['wake_owed_crossings'].values():
+            # A delivered crossing had a carrier. Its mark was left by a kit that did not clear it (O-R665-62).
+            if (crossing.get('project') == project and crossing.get('recipient') == actor
+                    and crossing.get('active') and crossing.get('delivered')):
+                delivery_result(state['wake_undelivered'], project, actor, crossing.get('task'), 'accepted')
         for move in moves:
             key = json.dumps([project, actor, move['task']], separators=(',', ':'))
             crossing_key, _, _generation = move['source'].rpartition(':')
@@ -23172,7 +23198,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         recorded = queue.result(key, carrier, ctx.payload.get('lease'), result)
                     except ValueError as error:
                         raise invalid(str(error)) from None
-                    if recorded and bindings[row['recipient']]['kind'] == 'inbox' and row.get('task'):
+                    if recorded and row.get('task'):
                         from overdue_inbox import delivery_result
                         before = dict(state['wake_undelivered'])
                         delivery_result(state['wake_undelivered'], project, row['recipient'], row['task'], result)
