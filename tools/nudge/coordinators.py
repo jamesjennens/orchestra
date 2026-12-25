@@ -291,6 +291,10 @@ def pending_events(sources, covered, intake, wall):
     return found
 
 
+def due_an_hour(events, now):
+    return any(now.wall - event.instant.timestamp() >= HOUR for event in events)
+
+
 def decide(binding_state, sources, intake, cooldown, hold, now):
     """Whether to nudge. Pure. ``binding_state``: ``{'result', 'covered'}``; ``cooldown``: ``cooldown_state``'s word;
     ``hold``: True while a clock hold runs. ``missing``, ``unreadable`` and ``none`` leave the intake gate open."""
@@ -542,9 +546,11 @@ def report_line(wall, prefix, label, message, items=1):
                        'title': report_title(items)}, sort_keys=True)
 
 
-#: What a refused observation is called in a report. The others are in the status file only (plan 3.6's closed table).
+#: What a refused observation is called in a report. Those in ``HOLDS`` are said only when they last.
 PANE_REPORTS = {'dialog': 'BLOCKED-ON-DIALOG', 'input-typed': 'INPUT-HELD', 'unknown': 'classifier-unknown',
                 'human-unknown': 'human-unknown', 'pane-unreadable': 'pane-unreadable'}
+#: Nothing is wrong with the pane, but nothing may be typed now (K7).
+HOLDS = ('busy', 'blocked', 'narrow-pane', 'human-active')
 #: One look at the pane during a nudge: ``reason`` (it proves nothing), or the state, the box rows, the count of the
 #: line in the transcript, and the separator after the prompt glyph.
 Seen = namedtuple('Seen', 'reason state rows count separator')
@@ -745,6 +751,7 @@ class Watch:
                 quiet = self._nudge(label, decision.pending)
                 if self.broken:
                     return
+                self._report_held(label, decision.pending)
         self.state['last_tick'] = anchor(self.now())
         if self._save():
             self._over('clock-stepped')
@@ -931,6 +938,8 @@ class Watch:
             self.counts[label] = len(decision.pending), bad
             if not decision.pending:
                 self._judged(label, 'pane')  # nothing is held up any more: the next time is a new episode
+            if all(source.readable for source in sources.values()) and not due_an_hour(decision.pending, now):
+                entry['report_marks'].pop('held:nudge-held', None)
             found.append((label, decision))
         return found
 
@@ -995,6 +1004,22 @@ class Watch:
         if reason in PANE_REPORTS:
             self._standing(label, 'pane', PANE_REPORTS[reason])
         self._judged(label, 'pane')
+
+    def _report_held(self, label, events):
+        """After each attempt (K7): an item has been due for an hour and all that time every attempt was held. An
+        attempt that ended in any other way has its own report, and the hour of holds begins again after it."""
+        marks, now, outcome = self._of(label)['report_marks'], self.now(), self.last[label]
+        if outcome not in HOLDS:
+            if outcome == 'nudge submitted':
+                marks.pop('held:nudge-held', None)
+            marks['held:other'] = anchor(now)
+            return
+        other = marks.get('held:other')
+        if other is not None and cooldown_state(other, now) == 'recover':
+            other = marks['held:other'] = anchor(now)
+        if due_an_hour(events, now) and cooldown_state(other, now) in ('none', 'over') \
+                and self._due(marks, 'held:nudge-held'):
+            self.say('!', label, 'nudge-held ' + outcome)
 
     def _nudge(self, label, events):
         """Type the fixed line and press Enter once. True when an attempt was begun, whatever became of it."""

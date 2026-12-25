@@ -126,8 +126,10 @@ The first pass that finds the harness in the target's pane binds that pane; from
 that goes away or is replaced stays `down` until you run `--enroll`. A state file that is missing or damaged stops all
 typing (lanes included) and is never reset for you.
 
-Each report is one line of JSON on stdout; `! ` begins an alert, `- ` a notice. What is not in a report (the pane was
-busy, scrolled, too narrow, or someone was at the keyboard) is `last_outcome` in the status file. `state-write-failed`
+Each report is one line of JSON on stdout; `! ` begins an alert, `- ` a notice. When nothing can be typed for
+now, `last_outcome` in the status file says why: `busy`, `blocked` (scrolled, or its input is off), `narrow-pane` or
+`human-active`. Once an item has been due for an hour and every attempt was held like that, `nudge-held <code>` is said,
+and again every six hours; leave copy mode, widen the pane, or run the intake yourself. `state-write-failed`
 is also said when only the status file could not be written. `pane-unreadable` with no nudge due means that tmux has not
 answered for that pane twice in a row: nothing is known about it.
 

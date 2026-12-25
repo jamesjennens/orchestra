@@ -70,6 +70,7 @@ MESSAGES = {
     '!': r'down \((no-pane|identity-changed|no-process)\) since \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z'
          r'|NOT-SUBMITTED ' + WHY + '|possible-send|submit-unknown|submit-unconfirmed ' + WHY +
          r'|BLOCKED-ON-DIALOG|INPUT-HELD|duplicate-pane|pane-unreadable|classifier-unknown|human-unknown'
+         r'|nudge-held (busy|blocked|narrow-pane|human-active)'
          r'|snooze-file-unreadable|due-file-unreadable|items-unreadable n=\d+|intake-unchecked missing'
          r'|intake-unchecked unreadable:' + WHY + r'|intake-bad n=\d+|intake-unterminated|intake-future n=\d+'
          r'|state-unreadable|state-write-failed|clock-stepped|cooldown-recovered|lock-busy holder=[A-Za-z0-9_.:-]+'}
@@ -176,6 +177,12 @@ class DecideTests(unittest.TestCase):
             with self.subTest(mono=mono, wall=wall, boot=boot):
                 self.assertEqual(want, coordinators.cooldown_state(
                     record, coordinators.Now(WALL + wall, 1000.0 + mono, boot)))
+        # K9: no boot id then or now. A reboot shows only in clocks that disagree, or in one that ran backwards.
+        for mono, wall, want in ((3599, 3599, 'running'), (3600, 3660, 'over'), (3600, 3661, 'recover'),
+                                 (-900, 7200, 'recover'), (4000, 7200, 'recover'), (7200, 4000, 'recover')):
+            with self.subTest(boot=None, mono=mono, wall=wall):
+                self.assertEqual(want, coordinators.cooldown_state(
+                    dict(record, boot_id=None), coordinators.Now(WALL + wall, 1000.0 + mono, None)))
         self.assertEqual('none', coordinators.cooldown_state(None, coordinators.Now(WALL, 1.0, None)))
 
 
@@ -926,6 +933,19 @@ class StateTests(Rig):
         self.assertEqual(1, len(self.tick(after=21600)))
         self.assertEqual(1, len(self.tick()))
 
+    def test_a_reboot_without_a_boot_id_starts_the_hour_again_once(self):
+        self.clocks.boot = None
+        self.enrolled()
+        self.tick(after=600)
+        self.assertEqual([TEXT, 'Enter'], self.pane.keys)
+        # Uptime 4500 s again, but three hours have passed: that hour was not measured by this clock.
+        self.clocks.wall, self.clocks.mono = self.clocks.wall + 10800, 9500.0
+        self.due({'.9002': PAST})
+        self.assertEqual(['! kitco: cooldown-recovered'], self.tick(self.new_watch(), after=3590))
+        self.assertEqual([], self.tick(after=10))
+        self.assertEqual(2, len(self.pane.keys))
+        self.assertEqual(['- kitco: nudge submitted'], self.tick())
+
     def test_a_watch_that_lost_its_lock_writes_nothing_more(self):
         self.enrolled()
         def other():
@@ -1165,10 +1185,10 @@ class SequenceTests(Rig):
         captures = {name: (FIXTURES / name).read_text(encoding='utf-8') for name in os.listdir(str(FIXTURES))
                     if name.startswith('S')}
         for change, message in (
-                ({'box': 'half a thought'}, 'INPUT-HELD'), ({'busy': True}, None), ({'blocked': '1'}, None),
-                ({'blocked': ''}, None), ({'fields_after': '100|%9|201|0|0|120|claude'}, None),
+                ({'box': 'half a thought'}, 'INPUT-HELD'), ({'busy': True}, 'nudge-held busy'), ({'blocked': '1'}, 'nudge-held blocked'),
+                ({'blocked': ''}, 'nudge-held blocked'), ({'fields_after': '100|%9|201|0|0|120|claude'}, None),
                 ({'gap': '\t'}, 'classifier-unknown'), ({'gap': '\u2007'}, 'classifier-unknown'),
-                ({'width': 63}, None),
+                ({'width': 63}, 'nudge-held narrow-pane'),
                 ({'unreadable': True}, 'pane-unreadable'), ({'clients': ['x']}, 'human-unknown'),
                 ({'clients': [-1]}, 'human-unknown'),
                 ({'screen': captures['S10-permission-dialog.txt']}, 'BLOCKED-ON-DIALOG'),
@@ -1177,8 +1197,8 @@ class SequenceTests(Rig):
                 ({'screen': captures['S13-bash-mode.txt']}, 'classifier-unknown'),
                 ({'screen': captures['S07-pasted-placeholder.txt']}, 'INPUT-HELD'),
                 ({'screen': captures['S12-slash-popup.txt']}, 'INPUT-HELD'),
-                ({'screen': captures['S08-busy-above-empty-box.txt']}, None),
-                ({'screen': captures['S09-busy-queued-message.txt']}, None)):
+                ({'screen': captures['S08-busy-above-empty-box.txt']}, 'nudge-held busy'),
+                ({'screen': captures['S09-busy-queued-message.txt']}, 'nudge-held busy')):
             with self.subTest(change=str(change)[:60]):
                 self.setUp()
                 for name, value in change.items():
@@ -1197,7 +1217,7 @@ class SequenceTests(Rig):
     def test_a_blocked_pane_is_not_even_classified(self):
         self.pane.blocked, self.pane.box = '1', 'typed'
         with mock.patch.object(coordinators.pane_classifier, 'classify', wraps=coordinators.pane_classifier.classify) as classify:
-            self.assertEqual([], self.tick())
+            self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
         self.assertEqual(0, classify.call_count)
         self.assertEqual('blocked', self.status()['last_outcome'])
 
@@ -1483,6 +1503,122 @@ class SequenceTests(Rig):
         self.assertEqual(TEXT, nudge_messages.COORDINATOR_TEXTS['intake'])
         self.assertTrue(len(TEXT) == 56 and TEXT.isascii() and TEXT.isprintable())
         self.assertIsNone(nudge_messages.text_for('intake', nudge_messages.MESSAGE_SET))
+
+
+class HeldTests(Rig):
+    """K7: a nudge that nothing lets through is said, once the item has been due for an hour."""
+    HOLDS = (('busy', 'busy', True), ('blocked', 'blocked', '1'), ('narrow-pane', 'width', 63),
+             ('human-active', 'clients', 'now'))
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(hasattr(coordinators.Watch, '_nudge'), 'nothing is typed yet')
+        self.enrolled()
+
+    def held(self, name='blocked', value='1'):
+        setattr(self.pane, name, [int(self.clocks.wall)] if value == 'now' else value)
+
+    def free(self):
+        self.pane.busy, self.pane.blocked, self.pane.width, self.pane.clients = False, '0', 120, []
+
+    def due_since(self, seconds, **more):
+        self.due(dict({'.9001': iso(self.clocks.wall - seconds)}, **more))
+
+    def test_each_hold_is_said_at_the_hour_with_its_code_and_never_before(self):
+        for code, name, value in self.HOLDS:
+            with self.subTest(code=code):
+                self.setUp()
+                self.due_since(3540)
+                for _ in range(2):
+                    self.held(name, value)
+                    self.assertEqual([], self.tick())
+                    self.assertEqual(code, self.status()['last_outcome'])
+                self.held(name, value)
+                self.assertEqual(['! kitco: nudge-held ' + code], self.tick())
+                self.held(name, value)
+                self.assertEqual([], self.tick(self.new_watch()))
+                self.assertEqual([], self.pane.keys)
+
+    def test_a_hold_that_begins_after_the_intent_counts_too(self):
+        # The first look finds a free box, the second one a person: nothing was typed, so this is a hold.
+        self.pane.hooks[2] = self.held
+        self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
+        self.assertEqual(('refused-before-send', None, []), (self.attempt('phase'), self.disk()['cooldown'], self.pane.keys))
+
+    def test_it_is_said_again_every_six_hours_with_the_last_code(self):
+        self.held()
+        self.assertEqual(['! kitco: nudge-held blocked'], self.tick(after=600))
+        self.free()
+        self.held('busy', True)
+        self.assertEqual([], self.tick(after=20999))
+        self.assertEqual([], self.tick(self.new_watch(), after=1))
+        self.assertEqual(['! kitco: nudge-held busy'], self.tick(after=21599))
+        self.assertEqual([], self.tick(after=1))
+        self.assertEqual(['! kitco: nudge-held busy'], self.tick())
+
+    def test_a_submitted_nudge_ends_it(self):
+        self.held()
+        self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
+        self.free()
+        # A second item is due as well, and one that comes later: neither may inherit the old mark.
+        self.assertEqual(['- kitco: nudge submitted'], self.tick(after=3600))
+        self.assertNotIn('held:nudge-held', self.disk()['report_marks'])
+        self.due_since(3600)
+        self.held()
+        self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
+
+    def test_a_submitted_nudge_ends_it_at_once(self):
+        # The item that came due while the nudge was under way is older than an hour when the next hold is seen.
+        self.held()
+        self.assertEqual(1, len(self.tick()))
+        self.free()
+        self.pane.hooks['enter'] = lambda: self.due({'.9001': PAST, '.9002': PAST})
+        self.assertEqual(['- kitco: nudge submitted'], self.tick(after=3600))
+        self.held()
+        self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
+
+    def test_an_item_that_is_no_longer_due_ends_it(self):
+        def intake():
+            self.log(iso(self.clocks.wall) + ' INTAKE\n')
+        for how in (intake, lambda: self.due({}), lambda: self.due_since(600)):
+            self.setUp()
+            self.held()
+            self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
+            how()
+            self.assertEqual([], self.tick(after=3700))
+            self.due_since(3600)
+            self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
+
+    def test_a_source_that_cannot_be_read_does_not_end_it(self):
+        self.held()
+        self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
+        self.due('{')
+        self.assertEqual(['! kitco: due-file-unreadable'], self.tick())
+        self.due({'.9001': PAST})
+        self.assertEqual([], self.tick())
+
+    def test_only_an_unbroken_hour_of_holds_counts(self):
+        # A held box has its own report. The hour of holds begins after it.
+        self.pane.box = 'mine'
+        self.assertEqual(['! kitco: INPUT-HELD'], self.tick(after=1800))
+        self.pane.box = ''
+        self.held()
+        self.assertEqual([], self.tick(after=1799))
+        self.assertEqual([], self.tick(self.new_watch(), after=1))
+        self.assertEqual(['! kitco: nudge-held blocked'], self.tick())
+
+    def test_no_text_of_the_pane_is_in_it(self):
+        screen = (FIXTURES / 'S08-busy-above-empty-box.txt').read_text(encoding='utf-8')
+        self.pane.screen = 'tok-1 /secret/path\n' + screen
+        self.assertEqual(['! kitco: nudge-held busy'], self.tick())
+        self.assertNotIn('tok-1', (self.dir / 'watch.status').read_text() + (self.dir / 'watch.state').read_text())
+
+    def test_no_attempt_no_message(self):
+        # During the hour after a clock step nothing is tried, so nothing is held.
+        self.held()
+        self.clocks.wall += 7200
+        self.assertEqual(['! kitco: clock-stepped'], self.tick())
+        self.assertEqual([], self.tick())
 
 
 class TwoCoordinatorsTests(Rig):

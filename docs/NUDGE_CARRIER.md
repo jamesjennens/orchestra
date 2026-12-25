@@ -90,6 +90,11 @@ enrolled one, at an empty input box (a grey suggestion counts as empty). Before 
 the pane is looked at again after that write. It never presses Enter twice and never clears a box. It reports
 `down (no-pane|identity-changed|no-process)` once per episode and every six hours.
 
+A nudge that nothing lets through is not silent either: when an item has been due for an hour and every attempt was held
+because the pane is busy, blocked (copy mode, input off), too narrow, or in use by a person, it says
+`nudge-held <busy|blocked|narrow-pane|human-active>`, once and then every six hours, until a nudge is submitted or the
+item is no longer due.
+
 What the pane shows is judged by `tools/nudge/pane_classifier.py`, pinned to captures of Claude Code 2.1.357. Any
 screen it does not know is `unknown`, and nothing is typed there.
 
