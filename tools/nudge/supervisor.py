@@ -276,10 +276,10 @@ class TmuxTerminal(Terminal):
             return 'error', ''
         if done.returncode == 0:
             return 'ok', out
-        # After a reboot there is no socket at all, and tmux says so in other words. Only that error, and only for the
-        # socket this program uses, is an absence; any other failure to connect proves nothing.
-        if err.startswith('no server running on ') \
-                or err == 'error connecting to %s (No such file or directory)' % (self.socket or default_socket()):
+        # After a reboot there is no socket at all, and tmux says so in other words. Only these two sentences, and only
+        # about the socket this program uses, are an absence; any other failure to connect proves nothing.
+        socket = self.socket or default_socket()
+        if err in ('no server running on ' + socket, 'error connecting to %s (No such file or directory)' % socket):
             return 'no-server', ''
         return ('absent' if re.match("can't find (session|window|pane)", err) else 'error'), ''
 
@@ -657,11 +657,13 @@ def main(argv=None):
         watch = coordinators.Watch(
             config, args.config, {label: TmuxTerminal(entry['target'])
                                   for label, entry in coordinators.tmux_entries(config).items()},
-            clock=time.time, lanes=terminals, log=lambda line: supervisor.say(line))
+            clock=time.time, lanes=terminals)
     if args.init_coordinator_state or args.enroll is not None:
         return change_state(watch, args)
     api = Api(config['server'], config['token']) if config['lanes'] else None
     supervisor = Supervisor(api, config, terminals, watch=watch)
+    if watch is not None:
+        watch.log = supervisor.say  # which keeps the token out of every line
     interval = max(POLL_FLOOR, args.interval)
     while True:
         supervisor.run_once()

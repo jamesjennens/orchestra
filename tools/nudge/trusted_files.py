@@ -145,9 +145,10 @@ def fsync_directory(fd):
     os.fsync(fd)
 
 
-def write_atomic(path, data, forbidden=()):
+def write_atomic(path, data, forbidden=(), allowed=lambda: True):
     """Replace ``path`` by a file that holds ``data``: a new file beside it, fsync, rename, fsync of the directory,
-    then the bytes are read back. ``forbidden``: identities the destination must not have (another role's file)."""
+    then the bytes are read back. ``forbidden``: identities the destination must not have (another role's file).
+    ``allowed`` is asked right before the rename: when it says no, the old file stays."""
     parent, temp, renamed = None, None, False
     try:
         parent = open_parent(path)
@@ -165,6 +166,8 @@ def write_atomic(path, data, forbidden=()):
             fsync_file(fd)
         finally:
             os.close(fd)
+        if not allowed():
+            raise WriteFailed('lease-lost')
         os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
         temp, renamed = None, True
         fsync_directory(parent)

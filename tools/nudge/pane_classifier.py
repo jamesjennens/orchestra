@@ -34,14 +34,24 @@ RULE = re.compile('[\u256d\u256e\u2570\u256f\u250c\u2510\u2514\u2518\u250f\u2513
 ESCAPE = re.compile('\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b\n]*(?:\x07|\x1b\\\\)|[ -/]+[0-~]|[^\n]?)')
 SGR = re.compile('\x1b\\[([0-9;:]*)m')
 
+#: The corners of a box: left and right of its top, left and right of its bottom.
+CORNERS = ('\u256d\u250c\u250f\u2554', '\u256e\u2510\u2513\u2557', '\u2570\u2514\u2517\u255a', '\u256f\u2518\u251b\u255d')
+#: A box is as wide as its pane, so two rules shorter than this are not one.
+MIN_RULE = 20
+
 #: A menu with the cursor on a numbered choice, or the key help of a menu (a folder trust menu has no numbers).
 DIALOG_MENU = re.compile('[\\s' + BORDERS + ']*' + PROMPT_GLYPH + r'\s*[0-9]+[.)](?:\s|$)')
 #: Every "esc to ..." but the one of a running turn: a panel with a box of its own names its way out like that.
 DIALOG_KEYS = re.compile(r'\besc to (?!interrupt\b)\w+|\benter to (?:confirm|select)\b', re.IGNORECASE)
 BUSY_KEYS = re.compile(r'\b(?:esc|ctrl\+c) to interrupt\b|\bpress up to edit queued messages\b', re.IGNORECASE)
-#: The line of a running turn, ``* Thinking...`` with one of the spinner's glyphs and a real ellipsis. A finished turn
-#: has no ellipsis. Looked for only outside the box, where it cannot be the user's own list.
-BUSY_SPINNER = re.compile('\\s*[\u00b7\u2722\u2733\u2736\u273b\u273d*] \\S[^\u2026]*\u2026\\s*(?:\\(.*)?')
+#: The line of a running turn: one of the spinner's glyphs, then a real ellipsis, whatever stands between and after. A
+#: finished turn has no ellipsis. Looked for only outside the box, where it cannot be the user's own list.
+SPINNER = '\\s*[\u00b7\u2722\u2733\u2736\u273b\u273d*]'
+BUSY_SPINNER = re.compile(SPINNER + '.*\u2026')
+#: The line of a finished turn as 2.1.357 draws it. What stands above it belongs to that turn.
+FINISHED = re.compile(SPINNER + ' \\S+ for [0-9][^\u2026]* \u00b7 done\\b[^\u2026]*')
+#: A spinner's glyph before a word. Unless it is a finished turn, nobody knows what the harness is doing.
+SPINNER_LIKE = re.compile(SPINNER + '\\s*\\w')
 #: Text the user pasted, shown as a placeholder: typed input in any style.
 PLACEHOLDER = re.compile(r'\[(?:Pasted text|Image|\.*Truncated text) #', re.IGNORECASE)
 
@@ -148,7 +158,34 @@ def _is_dialog(row):
 
 def _is_busy(row, in_box):
     return (BUSY_KEYS.search(' '.join(row.split())) is not None
-            or not in_box and BUSY_SPINNER.fullmatch(row) is not None)
+            or not in_box and BUSY_SPINNER.match(row) is not None)
+
+
+def _is_spinner_like(row):
+    """A row that may be a running turn drawn in a way this module does not know: a spinner's glyph before a word, or any
+    symbol that is not ASCII before a text with an ellipsis."""
+    first = row.strip()[:1]
+    return (SPINNER_LIKE.match(row) is not None
+            or '\u2026' in row and first > '\x7f' and unicodedata.category(first)[0] == 'S')
+
+
+def _is_intact(plain, box):
+    """Whether the box is whole: two rules of one width, the widest on the screen, at one place; corners and side borders
+    all there and in line, or none at all, which is how 2.1.357 draws it. And no earlier rule may have a prompt right
+    under it: the last rule but one could then be text that was typed into that box."""
+    top, bottom = (plain[row].rstrip() for row in box)
+    rules = [index for index, row in enumerate(plain) if is_rule(row)]
+    if len(top) != len(bottom) or len(top) - len(top.lstrip()) != len(bottom) - len(bottom.lstrip()) \
+            or len(top.strip()) < MIN_RULE or any(len(plain[index].strip()) > len(top.strip()) for index in rules):
+        return False
+    if any(plain[index + 1].lstrip(' ' + BORDERS).startswith(PROMPT_GLYPH) for index in rules[:-2]):
+        return False
+    ends = (top.lstrip()[0], top[-1], bottom.lstrip()[0], bottom[-1])
+    corners = [end in allowed for end, allowed in zip(ends, CORNERS)]
+    inside = [row.rstrip() for row in plain[box[0] + 1:box[1]]]
+    if all(corners):
+        return all(len(row) == len(top) and row.lstrip()[0] in BORDERS and row[-1] in BORDERS for row in inside)
+    return all(end in '\u2500\u2501\u2550' for end in ends) and not any(row[:1] and row[0] in BORDERS for row in inside)
 
 
 def _box_state(rows, box):
@@ -169,7 +206,7 @@ def _box_state(rows, box):
 
 def classify(styled_screen, harness):
     """The ``Classification`` of a styled capture. A dialog wins over a busy turn, and both win over the box; without
-    an intact box the state is ``unknown``. ``harness`` is accepted for a later harness with other rules; today one
+    an intact box, or with a row that may be a running turn, the state is ``unknown``. ``harness`` is accepted for a later harness with other rules; today one
     table of structural rules serves all, so it changes nothing."""
     rows = _cells(styled_screen)
     plain = [''.join(char for char, _grey in cells) for cells, _known in rows]
@@ -183,4 +220,10 @@ def classify(styled_screen, harness):
             return Classification('busy', box, plain[index])
     if box is None:
         return Classification('unknown', None, plain[region[-1]] if region else '')
+    finished = [index for index in region if index < box[0] and FINISHED.fullmatch(plain[index].rstrip())]
+    for index in region:
+        if index > max(finished, default=-1) and not box[0] < index < box[1] and _is_spinner_like(plain[index]):
+            return Classification('unknown', box, plain[index])
+    if not _is_intact(plain, box):
+        return Classification('unknown', box, plain[box[0]])
     return Classification(_box_state(rows, box), box, plain[box[0] + 1])

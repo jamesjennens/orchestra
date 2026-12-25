@@ -551,8 +551,9 @@ def report_line(wall, prefix, label, message, items=1):
 #: What a refused observation is called in a report. Those in ``HOLDS`` are said only when they last.
 PANE_REPORTS = {'dialog': 'BLOCKED-ON-DIALOG', 'input-typed': 'INPUT-HELD', 'unknown': 'classifier-unknown',
                 'human-unknown': 'human-unknown', 'pane-unreadable': 'pane-unreadable'}
-#: Nothing is wrong with the pane, but nothing may be typed now (K7).
-HOLDS = ('busy', 'blocked', 'narrow-pane', 'human-active')
+#: Nothing may be typed now, and no other report says so (K7). ``guard``: tmux itself refused the text, because the pane
+#: was not the bound one, or not ready, at that moment. ``box-changed``: two looks at the box did not agree.
+HOLDS = ('busy', 'blocked', 'narrow-pane', 'human-active', 'guard', 'box-changed')
 #: Holds are timed for this many items of one coordinator, the oldest ones, so that the state stays small.
 HELD_ITEMS = 20
 #: One look at the pane during a nudge: ``reason`` (it proves nothing), or the state, the box rows, the count of the
@@ -650,7 +651,12 @@ class Watch:
             lease.release()
 
     def _write(self, path, data):
-        trusted_files.write_atomic(path, data, {key for other, key in self.identities.items() if other != path})
+        # Every file this program writes goes through here. Without the lock someone else may write them by now, and what
+        # they wrote must not be undone.
+        if not self.lease.valid():
+            raise WriteFailed('lease-lost')
+        trusted_files.write_atomic(path, data, {key for other, key in self.identities.items() if other != path},
+                                   allowed=self.lease.valid)
         found = trusted_files.identity(path)
         if found is not None:
             self.identities[path] = found.key
@@ -661,9 +667,6 @@ class Watch:
     def _save(self):
         """Put the whole state on disk. False: it may not be there, and no key is sent by anyone from now on."""
         try:
-            if not self.lease.valid():
-                # Someone else may hold the lock by now, and what they wrote must not be undone.
-                raise WriteFailed('lease-lost')
             data = state_bytes(self.state)
             self._write(self.state_path, data)
         except (WriteFailed, Missing, Unsafe, OSError) as error:
@@ -751,7 +754,7 @@ class Watch:
         self._observe()
         for label, decision in self._decisions(hold):
             if decision.fire and not quiet:
-                # One attempt per tick; the next label waits for the next one.
+                # One attempt per tick; the next label waits for the next one. A refusal before any key is no attempt.
                 quiet = self._nudge(label, decision.pending)
                 if self.broken:
                     return
@@ -1040,7 +1043,9 @@ class Watch:
         marks.update({'told:' + key: anchor(now) for key in told})
 
     def _nudge(self, label, events):
-        """Type the fixed line and press Enter once. True when an attempt was begun, whatever became of it."""
+        """Type the fixed line and press Enter once. True when a key was sent or may have been, or
+        nothing more can be done in this tick; False when it is proved that none was: then the next coordinator has its
+        turn, with a time of its own."""
         entry, terminal, deadline = self._of(label), self.terminals[label], self.mono() + SEQUENCE_BUDGET
         # 2: look, and write nothing.
         seen = self._see(label, deadline)
@@ -1068,12 +1073,12 @@ class Watch:
                                      else 'box-changed' if seen.rows != empty else 'pane-unreadable')
             self._report_pane(label, reason)
             self._refused_before_send(label, reason)
-            return True
+            return False
         # 5: the text.
         answer = terminal.type_text(entry['binding'], self.text, min(CALL_LIMIT, deadline - self.mono()))
         if answer == REFUSED:
             self._refused_before_send(label, 'guard')
-            return True
+            return False
         if answer != TYPED:
             self.last[label] = 'possible-send'
             if self._phase(label, 'text-ambiguous', said=True):
