@@ -298,6 +298,20 @@ class EmptyWakeRecordTests(unittest.TestCase):
                          sorted('t%d' % index for index in indexes))
         self.assertEqual(wake_log.read(self.root, A)['empty_wakes_24h'], len(indexes))
 
+    def test_admin_is_loaded_before_the_lane_lock_is_taken(self):
+        # In a fresh process its import takes far longer than the append itself, and every other writer waits meanwhile.
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import wake_log\n'
+                'loaded, enter = ["admin" in sys.modules], wake_log._Lock.__enter__\n'
+                'def entered(lock):\n'
+                '    loaded.append("admin" in sys.modules)\n'
+                '    return enter(lock)\n'
+                'wake_log._Lock.__enter__ = entered\n'
+                'new = wake_log.append(sys.argv[2], "a", [{"task": "t", "fingerprint": "wait1:1", "empty": True}])\n'
+                'print(loaded, new)\n')
+        run = subprocess.run([sys.executable, '-c', code, str(KIT), str(self.root)], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True, timeout=CHILD_TIMEOUT)
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (0, '[False, True] 1\n', ''))
+
     def test_a_held_lane_lock_never_stalls_the_wait(self):
         import fcntl
         directory = self.root / wake_log.DIRECTORY
