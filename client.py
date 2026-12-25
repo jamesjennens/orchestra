@@ -2703,21 +2703,275 @@ def premerge_decision(block, head):
                % (head.lower(), shown))
 
 
-def premerge(args, cli):
-    """``premerge TASK --head COMMIT [--json]``: the approval step (kittrial-5bb.750, slice 2).
+#: kittrial-5bb.750 slice 3 (PLAN-k750-r11 §3.4): the bounds of each git call premerge makes.
+PREMERGE_GIT_TIMEOUT = 60
+PREMERGE_DIFF_MAX = 4 * 1024 * 1024
+PREMERGE_ANSWER_MAX = 4096
+#: The file names a warning shows, and the longest name, ref or reason shown, in characters.
+PREMERGE_NAMES_SHOWN = 10
+PREMERGE_TEXT_MAX = 200
+PREMERGE_OBJECT_ID = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 
-    It reads ``review TASK`` through the endpoint and uses only its ``merge_gate`` block.
-    Every refusal exits 3 before any git runs; the tests/ comparison is a later step.
+
+class PremergeUncheckable(Exception):
+    """A comparison that could not be made: ``stage`` names where it stopped, ``reason`` says why."""
+
+    def __init__(self, stage, reason):
+        super().__init__('%s: %s' % (stage, reason))
+        self.stage = stage
+        self.reason = reason
+
+
+def _premerge_shown(text):
+    """``text`` as ONE printable line of at most PREMERGE_TEXT_MAX characters (before the escapes)."""
+    if len(text) > PREMERGE_TEXT_MAX:
+        text = text[:PREMERGE_TEXT_MAX - 3] + '...'
+    text = text.encode('utf-8', 'replace').decode('utf-8')
+    return server_text(text).replace('\n', '\\n').replace('\t', '\\t')
+
+
+def _premerge_git_env():
+    """The caller's environment without any ``GIT_*`` variable, plus the offline controls of
+    interface_schema_source._git, GIT_OPTIONAL_LOCKS, and no grafts (--no-replace-objects leaves those on)."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='',
+               GIT_PROTOCOL_FROM_USER='0', GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0',
+               GIT_GRAFT_FILE=os.devnull)
+    return env
+
+
+def _premerge_git(repo, args, limit, step):
+    """``(returncode, stdout, stderr)`` of one read-only, offline git call in ``repo``.
+
+    No shell; at most PREMERGE_GIT_TIMEOUT seconds; at most ``limit`` bytes of stdout, and git is
+    killed as soon as it prints more. stderr is read to its end but only its start is kept.
+    """
+    import threading
+    command = ['git', '--no-pager', '--no-replace-objects', '--no-optional-locks', '--literal-pathspecs',
+               '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devnull, '-c', 'protocol.allow=never',
+               '-c', 'diff.external=', '-c', 'gc.auto=0', '-C', repo, *args]
+    posix = os.name == 'posix'
+    deadline = time.monotonic() + PREMERGE_GIT_TIMEOUT
+    try:
+        # Its own session on POSIX, so that a kill also reaches a child git may have started.
+        process = subprocess.Popen(command, env=_premerge_git_env(), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=posix,
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except OSError as exc:
+        raise PremergeUncheckable('git-missing', 'git could not be started for %s: %s'
+                                  % (step, exc.strerror or type(exc).__name__)) from None
+    kept = {}
+
+    def read(name, stream, bound):
+        try:
+            kept[name] = stream.read(bound)
+            while name == 'stderr' and stream.read(65536):
+                pass
+        except (OSError, ValueError):
+            pass
+    readers = [threading.Thread(target=read, args=each, daemon=True)
+               for each in (('stdout', process.stdout, limit + 1), ('stderr', process.stderr, PREMERGE_ANSWER_MAX))]
+    ended = False
+    try:
+        for reader in readers:
+            reader.start()
+        readers[0].join(max(0, deadline - time.monotonic()))
+        if len(kept.get('stdout', b'')) > limit:
+            raise PremergeUncheckable('output-bound', '%s printed more than %d bytes' % (step, limit))
+        try:
+            if readers[0].is_alive():
+                raise subprocess.TimeoutExpired(command, PREMERGE_GIT_TIMEOUT)
+            returncode = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise PremergeUncheckable('timeout', '%s did not finish in %s seconds'
+                                      % (step, PREMERGE_GIT_TIMEOUT)) from None
+        ended = True
+        if 'stdout' not in kept:
+            raise PremergeUncheckable('malformed-output', 'the output of %s could not be read' % step)
+        readers[1].join(1)
+        return returncode, kept['stdout'], kept.get('stderr', b'')
+    finally:
+        if not ended:
+            try:
+                # Not reaped yet, so the id still names this process (and its group).
+                if posix:
+                    import signal
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except OSError:
+                pass
+            process.wait()
+        for reader, stream in zip(readers, (process.stdout, process.stderr)):
+            if reader.ident is not None:
+                reader.join(1)
+            if not reader.is_alive():
+                stream.close()
+
+
+def _premerge_failed(step, returncode, stderr):
+    """The reason for a git call that failed: its exit status, and git's own line about it.
+
+    git may print hints first (one about grafts, whenever a graft file is named), so those are passed over.
+    """
+    lines = [each for each in stderr.decode('utf-8', 'replace').splitlines()
+             if each.strip() and not each.startswith('hint:')]
+    said = next((each for each in lines if each.startswith(('fatal:', 'error:'))), lines[0] if lines else '')
+    return '%s exited %d%s' % (step, returncode, ': ' + said.strip() if said else '')
+
+
+def _premerge_object_id(output, step):
+    """The one full object id that is the whole output, or the answer is malformed."""
+    text = output.decode('ascii', 'replace')
+    if not text.endswith('\n') or not PREMERGE_OBJECT_ID.fullmatch(text[:-1]):
+        raise PremergeUncheckable('malformed-output', '%s did not print exactly one full object id' % step)
+    return text[:-1]
+
+
+def _premerge_precheck(repo):
+    """Refuse a partial or promisor clone, then anything but the top of a checkout (or a bare repository)."""
+    step = 'the partial-clone check'
+    returncode, output, stderr = _premerge_git(
+        repo, ['config', '--local', '--includes', '--get-regexp',
+               r'^(extensions\.partialclone|remote\..*\.promisor)$'], PREMERGE_ANSWER_MAX, step)
+    if output:
+        raise PremergeUncheckable('partial-clone', 'this checkout fetches missing objects on demand, and premerge '
+                                                   'runs offline')
+    if returncode != 1:
+        raise PremergeUncheckable('partial-clone', 'not a repository, or one owned by another account: '
+                                  + _premerge_failed(step, returncode, stderr))
+    # git reads a literal path relative to --repo, so below the top tests/ would silently match nothing.
+    step = 'the top-level check'
+    returncode, output, stderr = _premerge_git(repo, ['rev-parse', '--show-prefix'], PREMERGE_ANSWER_MAX, step)
+    if returncode:
+        raise PremergeUncheckable('top-level', _premerge_failed(step, returncode, stderr))
+    if output != b'\n':
+        raise PremergeUncheckable('top-level', '--repo is not the top of its checkout but its folder %s; give the top'
+                                  % (output.decode('utf-8', 'replace').rstrip('\n') or '(unknown)'))
+
+
+def _premerge_resolve(repo, ref, name):
+    """The full commit id ``ref`` names now. ``name`` is head, main or release."""
+    step = 'rev-parse of the ' + name
+    returncode, output, stderr = _premerge_git(
+        repo, ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}'], PREMERGE_ANSWER_MAX, step)
+    if returncode:
+        raise PremergeUncheckable('resolve-' + name, _premerge_failed(step, returncode, stderr))
+    found = _premerge_object_id(output, step)
+    if name == 'head' and found != ref:
+        # A branch may bear a name that looks like the id, and a longer hash abbreviates to a shorter one.
+        raise PremergeUncheckable('resolve-head', 'the head names another commit in this checkout, ' + found)
+    return found
+
+
+def _premerge_compare(repo, main_id, tip_id, paths):
+    """``(base, names)``: the merge base of two resolved ids, and what main changed under ``paths`` since it.
+
+    A path goes to git without its trailing slash, so that ``tests/`` also covers a ``tests`` that is a
+    symbolic link or a submodule; no ignore setting of the repository may hide a submodule's change.
+    """
+    returncode, output, stderr = _premerge_git(repo, ['merge-base', main_id, tip_id], PREMERGE_ANSWER_MAX,
+                                               'merge-base')
+    if returncode == 1:
+        raise PremergeUncheckable('merge-base', 'no common ancestor' + (
+            ': ' + _premerge_failed('merge-base', returncode, stderr) if stderr.strip() else ''))
+    if returncode:
+        raise PremergeUncheckable('merge-base', _premerge_failed('merge-base', returncode, stderr))
+    base = _premerge_object_id(output, 'merge-base')
+    returncode, output, stderr = _premerge_git(
+        repo, ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', base, main_id, '--',
+               *[path.rstrip('/') or path for path in paths]], PREMERGE_DIFF_MAX, 'diff')
+    if returncode:
+        raise PremergeUncheckable('diff', _premerge_failed('diff', returncode, stderr))
+    if not output:
+        return base, []
+    names = output.split(b'\0')
+    if names.pop() or not names or not all(names):
+        raise PremergeUncheckable('malformed-output', 'diff did not print a list of names that each end with NUL')
+    return base, [name.decode('utf-8', 'replace') for name in names]
+
+
+def premerge_tests_check(repo, head, main_ref, release, paths):
+    """Check 3 (PLAN-k750-r11 §3.4): is the merge base, or the release's, behind main on ``paths``?
+
+    Read-only and offline, in the caller's checkout ``repo``. Every ref is resolved once, and only
+    object ids reach merge-base and diff. Returns ``{main, release, warnings, checked}``. It never
+    raises for something git did or did not do: a comparison that could not be made is a warning
+    with its stage, never silence.
+    """
+    shown_paths = ', '.join(_premerge_shown(path) for path in paths)
+    result = {'main': None, 'release': None, 'warnings': [],
+              'checked': {'head': False, 'release': None if release is None else False}}
+
+    def attempt(work):
+        """``(value, None)``, or ``(None, the PremergeUncheckable)``: no failure to run git may block a merge."""
+        try:
+            return work(), None
+        except PremergeUncheckable as exc:
+            return None, exc
+        except Exception as exc:
+            return None, PremergeUncheckable('git-run', '%s: %s' % (type(exc).__name__, exc))
+
+    _, blocked = attempt(lambda: _premerge_precheck(repo))
+    if blocked is None:
+        result['main'], blocked = attempt(lambda: _premerge_resolve(repo, main_ref, 'main'))
+    for comparison, ref in (('head', head), ('release', release)):
+        if ref is None:
+            continue
+        found, failed = None, blocked
+        if failed is None:
+            tip, failed = attempt(lambda: _premerge_resolve(repo, ref, comparison))
+            if failed is None:
+                if comparison == 'release':
+                    result['release'] = tip
+                found, failed = attempt(lambda: _premerge_compare(repo, result['main'], tip, paths))
+        if failed is not None:
+            result['warnings'].append({'comparison': comparison, 'stage': failed.stage, 'text': (
+                'WARNING: could not check %s against main%s: %s: %s' % (
+                    shown_paths, ' for release ' + _premerge_shown(ref) if comparison == 'release' else '',
+                    failed.stage, _premerge_shown(failed.reason)))})
+            continue
+        result['checked'][comparison] = True
+        base, names = found
+        if names:
+            result['warnings'].append({'comparison': comparison, 'stage': 'behind', 'text': (
+                'WARNING: the merge base %s%s is behind %s (%s) on %s: %d file(s) changed on main since (first %d: '
+                '%s). Rebase or merge main and rerun the tests before merging.' % (
+                    base[:12], ' of release ' + _premerge_shown(ref) if comparison == 'release' else '',
+                    _premerge_shown(main_ref), result['main'][:12], shown_paths, len(names), PREMERGE_NAMES_SHOWN,
+                    ', '.join(_premerge_shown(name) for name in names[:PREMERGE_NAMES_SHOWN])))})
+    return result
+
+
+def premerge(args, cli):
+    """``premerge TASK --head COMMIT [--repo .] [--main-ref REF] [--release REF] [--tests-path P]... [--json]``.
+
+    The approval step (kittrial-5bb.750, slice 2): it reads ``review TASK`` through the endpoint
+    and uses only its ``merge_gate`` block. Every refusal exits 3 before any git runs.
+    Then, only for an approved head, the ``tests/`` comparison (slice 3, premerge_tests_check):
+    it can only warn, so the exit stays 0.
     r2: a success envelope without a string stdout is the documented refusal (RC item 12),
     and a failed read shows only the first line of its stderr, cut and escaped (C-R750S2-07).
     """
     parser = argparse.ArgumentParser(prog='premerge', allow_abbrev=False)
     parser.add_argument('task')
     parser.add_argument('--head', required=True)
+    parser.add_argument('--repo', default='.', help='the top of the checkout to compare in (never written)')
+    parser.add_argument('--main-ref', default='refs/heads/main')
+    parser.add_argument('--release', help='also compare the merge base of this release ref')
+    parser.add_argument('--tests-path', action='append', help='a literal path to compare; repeatable (tests/)')
     parser.add_argument('--json', action='store_true')
     options = parser.parse_args(args)
     if not CARRY_COMMIT.fullmatch(options.head):
         parser.error('Invalid head: give the full commit id being merged (40 or 64 hex digits, nothing else)')
+    # Slice 3, §3.4 step 1: refused before the read and before any git. The value is not echoed.
+    if '\0' in options.repo:
+        parser.error('Invalid --repo: it contains a NUL')
+    for field, value in (('--main-ref', options.main_ref), ('--release', options.release)):
+        if value is not None and (value.startswith('-') or '\0' in value or '\n' in value):
+            parser.error('Invalid %s: a ref may not start with - or contain a NUL or a newline' % field)
+    if any('\0' in path or '\n' in path for path in options.tests_path or ()):
+        parser.error('Invalid --tests-path: a path may not contain a NUL or a newline')
     if not cli.config or not cli.project:
         parser.error('--config and --project are required')
     document = None
@@ -2760,14 +3014,23 @@ def premerge(args, cli):
             document = None
     block = document.get('merge_gate') if isinstance(document, dict) else None
     code, message = premerge_decision(block, options.head)
+    compared = premerge_tests_check(options.repo, options.head.lower(), options.main_ref, options.release,
+                                    options.tests_path or ['tests/']) if code == 0 else None
     if options.json:
         answer = {'task': options.task, 'head': options.head.lower(), 'approved': code == 0, 'message': message}
         refusal_code, sentence = premerge_refusal(block)
         if refusal_code is not None:
             answer['refusal'] = dict({'code': refusal_code}, **({'sentence': sentence} if sentence is not None else {}))
+        if compared is not None:
+            answer.update(compared)
         output = json.dumps(answer, sort_keys=True) + '\n'
     else:
         output = server_text(message) + '\n'
+        if compared is not None:
+            # Always the full id, so that a stale local main shows.
+            output += 'main is %s at %s\n' % (
+                _premerge_shown(options.main_ref), compared['main'] or '(not resolved)')
+            output += ''.join(each['text'] + '\n' for each in compared['warnings'])
     # --json answers on stdout either way; the plain text of a refusal goes to stderr.
     stream = sys.stdout if code == 0 or options.json else sys.stderr
     emit(output, stream, code)
