@@ -22,7 +22,11 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
   then get the final name. A destination that already exists is a CLASH and is not touched.
 - **On failure** the exit code is not 0, stdout is empty and the reason is on stderr. A partial folder that
   is left in the lane's home is named there. The program never deletes in a lane's home: you remove it. A
-  retry does not need that, as it uses a new partial name.
+  retry does not need that, as it uses a new partial name. Missing folders above the destination are made by the
+  first call, and they too stay when a later call fails (for `pm_deliver.py push` as well). They are not named.
+- **One empty folder may land behind a link.** If the far account swaps a folder on the way for a link while the
+  first call makes the missing ones, one empty folder can be made where the link leads. The run is then
+  refused, and no file is copied.
 - **Refused:** symbolic links, devices and the like, names with a control character or a backslash,
   unreadable files, and a source with no files.
 - **Nothing lands outside the home folder.** On the lane side, a destination outside the home folder (by
