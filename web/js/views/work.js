@@ -1,8 +1,9 @@
 import { h, time, copyButton, confirmDialog } from '../dom.js';
-import { pageHead, reviewChip, statusChip, priority, empty, field, setFieldError, formValues, act, roleTag, waitsOnReader } from '../ui.js';
+import { pageHead, setPageKey, reviewChip, statusChip, priority, empty, field, setFieldError, formValues, act, roleTag, waitsOnReader } from '../ui.js';
 import { agentCard, attentionOf } from './agents.js';
 import { myContributionsPanel } from './proposals.js';
 import { waitingOnYouPanel } from './waiting.js';
+import { encodeProjectFilter, decodeProjectFilter } from './people.js';
 import { notices as interviewNotices } from './interviews.js';
 
 function workTable(ctx, rows, { showProject = true, emptyTitle, emptyBody }) {
@@ -84,8 +85,63 @@ function workNext(ctx, data, revisions, assigned) {
   return h('a', { class: 'btn primary', href: ctx.href(`/p/${t.project_id}/t/${t.id}`), 'data-next-action': t.id }, label);
 }
 
+// My work's optional project filter (kittrial-5bb.522 slice 5, PROJECT_CROSS_SECTION_DESIGN.md §8 Q3). A view filter
+// over the answer already read, never a permission: it is off by default, sends nothing, and narrows the three task
+// tables only, so attention stays whole.
+//
+// The projects GET /v1/me/work reads: the caller's own memberships, not archived, the first 50 in the list's order
+// (http_service.py ME_WORK_MAX_PROJECTS; tests/test_my_work_filter_522s5.py keeps the two equal), less the ones the
+// answer says it could not read. A project outside them has no rows here for a reason that is not "nothing waits".
+const ME_WORK_MAX_PROJECTS = 50;
+function askedProjects(ctx) {
+  const mine = ctx.projects.filter((p) => !p.archived && (p.members || []).includes(ctx.me && ctx.me.id));
+  return mine.slice(0, ME_WORK_MAX_PROJECTS);
+}
+function readProjects(ctx, data) {
+  const failed = new Set((data.unavailable || []).map((u) => u && u.project));
+  return askedProjects(ctx).filter((p) => !failed.has(p.id));
+}
+// Why My work holds nothing of project `pid`, which it did not read. One true reason per case.
+function unreadReason(ctx, pid) {
+  const found = ctx.projects.find((p) => p.id === pid);
+  if (!found) return `${pid} is not one of your projects.`;
+  const name = found.name || pid;
+  const why = !(found.members || []).includes(ctx.me && ctx.me.id) ? `My work reads only projects you are a member of, so it has no tasks for ${name} here.`
+    : found.archived ? 'My work does not read archived projects.'
+      : !askedProjects(ctx).includes(found) ? `My work read your first ${ME_WORK_MAX_PROJECTS} projects; ${name} is not among them.`
+        : `${name} could not be read just now.`;
+  return [why, ' ', h('a', { href: ctx.href('/p/' + pid) }, `Open ${name}'s Tasks page.`)];
+}
+
+const WORK_FILTER_ID = 'work-project-filter';
+// The control under the page head. `filter` is null or { pid, name, read }; `open` shows the select with no filter
+// set; `set(pid, used)` filters (null: all projects), `toggle()` opens or shuts the select.
+function filterControl(ctx, { filter, readable, open, set, toggle }) {
+  const last = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;
+  const offered = filter ? (filter.read ? filter : null) : readable.find((p) => p.id === last);
+  const pid = filter && filter.pid;
+  const select = h('select', { id: WORK_FILTER_ID, 'aria-label': 'Filter by project', 'data-work-filter': 'project', hidden: !filter && !open,
+    onchange: (event) => set(decodeProjectFilter(event.target.value), 'select') },
+    h('option', { value: encodeProjectFilter(null), selected: !filter }, 'All projects'),
+    filter && !filter.read ? h('option', { value: encodeProjectFilter(pid), selected: true }, `${filter.name} (not read by My work)`) : null,
+    readable.map((p) => h('option', { value: encodeProjectFilter(p.id), selected: p.id === pid }, p.name || p.id)));
+  return h('div', { class: 'stack', 'data-work-filter': '' },
+    h('div', { class: 'filters' },
+      offered ? h('button', { type: 'button', 'data-action': 'only-project', 'aria-pressed': String(Boolean(filter)),
+        onclick: () => set(filter ? null : offered.id, 'chip') }, `Only ${offered.name || offered.id}`) : null,
+      filter ? null : h('button', { type: 'button', class: 'link', 'data-action': 'choose-project', 'aria-expanded': String(open), 'aria-controls': WORK_FILTER_ID,
+        onclick: toggle }, offered ? 'Other project…' : 'Filter by project…'),
+      select),
+    filter ? h('p', { class: 'small', 'data-showing': '' }, `Showing: tasks in ${filter.name}${filter.read ? '' : ' (not read by My work)'} · other panels: all projects · `,
+      h('button', { type: 'button', class: 'link', 'data-action': 'change-filters', onclick: () => select.focus() }, 'change'), ' · ',
+      h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => set(null, 'chip') }, 'show all projects')) : null);
+}
+
 export async function home(ctx) {
   if (!ctx.projects.length) return welcome(ctx);
+  // Taken before the reads: the filter in the address, and this render, so a late click writes on no later page.
+  const view = typeof ctx.currentView === 'function' ? ctx.currentView() : undefined;
+  const asked = decodeProjectFilter(ctx.query ? ctx.query.get('project') : null);
   const [data, contributions] = await Promise.all([ctx.api.myWork(), myContributionsPanel(ctx)]);
   const woy = data.waiting_on_you;
   const waitingIncomplete = Boolean(
@@ -119,9 +175,80 @@ export async function home(ctx) {
       h('span', { class: 'small muted' }, 'As of ', new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), ' · ', h('button', { type: 'button', class: 'link', onclick: () => ctx.render() }, 'Refresh'))),
     h('div', { class: 'panel-body agent-grid' }, needed.map((a) => h('div', { class: 'stack', 'data-agent': a.id || a.agent_id || a.name },
       agentCard(ctx, a, { compact: false }))))) : null;
+  const readable = readProjects(ctx, data);
+  const filterOn = (pid) => {
+    if (!pid) return null;
+    const read = readable.some((p) => p.id === pid);
+    return { pid, read, name: (ctx.projects.find((p) => p.id === pid) || {}).name || pid };
+  };
+  let filter = filterOn(asked);
+  let open = false;
+
+  // What a filter changes, each drawn from the answer already read. With none, the words are today's.
+  const lede = () => `Everything waiting on you across ${ctx.projects.filter((p) => !p.archived).length} active project(s). `
+    + (!filter ? 'Opening a task never marks it done.'
+      : filter.read ? `The task lists below show ${filter.name} only.` : `The task lists below are for ${filter.name}, which My work did not read.`);
+  const key = () => {
+    const whole = workKey(ctx, data, incomplete, revisions, assigned);
+    return whole && filter ? { ...whole, label: whole.label + ', all projects' } : whole;
+  };
+  const next = () => {
+    const link = workNext(ctx, data, revisions, assigned);
+    if (link && filter) link.append(' (all projects)');
+    return link;
+  };
+  // Slice 5 (design 2.5, 2.7): empty groups are one line, not an empty-state
+  // block; groups with items keep their panel. Omitting the sections entirely
+  // would hide where Revisions/Waiting/Assigned live.
+  const slot = (rows, title, none, words, note) => {
+    const shown = filter ? rows.filter((t) => t.project_id === filter.pid) : rows;
+    const count = filter ? `${shown.length} in ${filter.name}` : shown.length;
+    if (shown.length) return panel(title, count, workTable(ctx, shown, words), note);
+    return filter ? h('p', { class: 'empty-line' }, `${none} in ${filter.name}. `, h('span', { class: 'nav-count' }, count))
+      : h('p', { class: 'empty-line' }, none + '.');
+  };
+  const reviewNote = data.to_review_note ? h('p', { class: 'small muted', 'data-to-review-note': 'true' }, data.to_review_note) : null;
+  const taskLists = () => (filter && !filter.read
+    ? [h('div', { class: 'banner', 'data-work-unread': filter.pid }, unreadReason(ctx, filter.pid)), reviewNote]
+    : [slot(revisions, 'Revisions requested', 'No revisions requested', { emptyTitle: 'No revisions requested', emptyBody: 'When a reviewer asks for changes to your work, it appears here first.' }),
+      reviewNote,
+      slot(data.to_review, 'Waiting for your review', 'Nothing to review', { emptyTitle: 'Nothing to review', emptyBody: 'Contributions to projects you own appear here until you approve them or request changes.' }, 'Stays here until you act — no reminder needed'),
+      slot(assigned, 'Assigned to you', 'Nothing assigned', { emptyTitle: 'Nothing assigned', emptyBody: 'Claim a task from a project to start work on it.' })]).filter(Boolean);
+  const control = () => filterControl(ctx, { filter, readable, open, set, toggle });
+
+  let nextNode = next();
+  let controlNode = control();
+  let listNodes = taskLists();
+  const head = pageHead({ title: 'My work', lede: lede(), key: key(), actions: nextNode });
+
+  // Draws the filter in place: no read, and every node a filter does not change stays the same node. Focus goes
+  // back to the control used, or to the first button when the select is gone.
+  function redraw(used) {
+    head.querySelector('p').textContent = lede();
+    setPageKey(head, key());
+    if (nextNode) { const drawn = next(); nextNode.replaceWith(drawn); nextNode = drawn; }
+    const drawnLists = taskLists();
+    listNodes.slice(1).forEach((node) => node.remove());
+    listNodes[0].replaceWith(...drawnLists);
+    listNodes = drawnLists;
+    const drawnControl = control();
+    controlNode.replaceWith(drawnControl);
+    controlNode = drawnControl;
+    const wanted = used === 'select' && (filter || open) ? 'select' : 'button';
+    const buttons = controlNode.querySelectorAll('button');
+    (wanted === 'select' ? controlNode.querySelector('select') : buttons[used === 'toggle' ? buttons.length - 1 : 0]).focus();
+  }
+  function set(pid, used) {
+    filter = filterOn(pid);
+    open = false;
+    if (typeof ctx.setQuery === 'function') ctx.setQuery(filter ? { project: encodeProjectFilter(filter.pid) } : {}, view);
+    redraw(used);
+  }
+  function toggle() { open = !open; redraw('toggle'); }
+
   return h('div', { class: 'stack' },
-    pageHead({ title: 'My work', lede: `Everything waiting on you across ${ctx.projects.filter((p) => !p.archived).length} active project(s). Opening a task never marks it done.`,
-      key: workKey(ctx, data, incomplete, revisions, assigned), actions: workNext(ctx, data, revisions, assigned) }),
+    head,
+    controlNode,
     incomplete ? h('div', { class: 'banner' }, 'Some projects could not be read just now, or there is more work than one page shows. Open a project to see all of its tasks.') : null,
     waitingOnYouPanel(ctx, data.waiting_on_you),
     interviewNotices(ctx, data.interview_notices, true),
@@ -139,13 +266,7 @@ export async function home(ctx) {
     agentPromptPanel(ctx, data),
     contributions,
     agentsPanel,
-    // Slice 5 (design 2.5, 2.7): empty groups are one line, not an empty-state
-    // block; groups with items keep their panel. Omitting the sections entirely
-    // would hide where Revisions/Waiting/Assigned live.
-    revisions.length ? panel('Revisions requested', revisions.length, workTable(ctx, revisions, { emptyTitle: 'No revisions requested', emptyBody: 'When a reviewer asks for changes to your work, it appears here first.' })) : h('p', { class: 'empty-line' }, 'No revisions requested.'),
-    data.to_review_note ? h('p', { class: 'small muted', 'data-to-review-note': 'true' }, data.to_review_note) : null,
-    data.to_review.length ? panel('Waiting for your review', data.to_review.length, workTable(ctx, data.to_review, { emptyTitle: 'Nothing to review', emptyBody: 'Contributions to projects you own appear here until you approve them or request changes.' }), 'Stays here until you act — no reminder needed') : h('p', { class: 'empty-line' }, 'Nothing to review.'),
-    assigned.length ? panel('Assigned to you', assigned.length, workTable(ctx, assigned, { emptyTitle: 'Nothing assigned', emptyBody: 'Claim a task from a project to start work on it.' })) : h('p', { class: 'empty-line' }, 'Nothing assigned.'));
+    listNodes);
 }
 
 // "Copy prompt for my agent": one button per agent the person owns. The server builds
