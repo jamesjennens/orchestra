@@ -45,6 +45,7 @@ FAMILIES = ('DONE-', 'BLOCKED-', 'QUESTION-', 'QUESTIONS-')
 #: Some systems lack some of these flags. The import works there all the same, and main() refuses to run.
 ANCESTOR_FLAGS = ('O_PATH', 'O_DIRECTORY', 'O_NOFOLLOW')
 FOLDER_FLAGS = ('O_RDONLY', 'O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK')
+ALARM_PARTS = ('alarm', 'SIGALRM', 'pthread_sigmask')
 
 DEADLINE, OUTPUT_FULL = 'deadline', 'output-full'
 LONGEST_WORD = max([DEADLINE, OUTPUT_FULL, 'LINK', 'NOTDIR', *errno.errorcode.values()], key=len)
@@ -70,7 +71,7 @@ def flags(names):
 
 def closed_path(path):
     """True for an absolute path of plain segments, by the rule of donewatch.py: no ``..``, space or empty part."""
-    return path.startswith('/') and len(path) <= MAX_PATH and \
+    return isinstance(path, str) and path.startswith('/') and len(path) <= MAX_PATH and \
         all(SEGMENT.fullmatch(part) for part in path[1:].split('/'))
 
 
@@ -197,8 +198,6 @@ def read_folder(index, fd, files, in_time):
 
 def refusal(folders):
     """Why the program will not run with these arguments, in one line of printable ASCII, or None."""
-    if any(not hasattr(os, name) for name in ANCESTOR_FLAGS + FOLDER_FLAGS) or not hasattr(signal, 'alarm'):
-        return 'this system lacks what the look needs'
     if not folders:
         return 'no folder is given'
     if len(folders) > MAX_FOLDERS:
@@ -214,22 +213,29 @@ def write_all(data):
     """All of ``data`` to the standard output, or False. No buffer is left that the interpreter would flush later."""
     try:
         while data:
-            data = data[os.write(1, data):]
+            taken = os.write(1, data)
+            if not taken:
+                return False
+            data = data[taken:]
     except OSError:
         return False
     return True
 
 
 def main(folders):
-    reason = refusal(folders)
-    if reason:
-        write_all(b'refused: %s\n' % reason.encode('ascii'))
+    if any(not hasattr(os, name) for name in ANCESTOR_FLAGS + FOLDER_FLAGS) or \
+            any(not hasattr(signal, name) for name in ALARM_PARTS):
+        write_all(b'refused: this system lacks what the look needs\n')  # the one answer without an alarm behind it
         return 2
     # The caller may not be able to end this process, which runs as another user. So the system does, even if the
     # signal was ignored or blocked in the caller, and even in the middle of a system call that hangs.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.alarm(ALARM)
+    reason = refusal(folders)
+    if reason:
+        write_all(b'refused: %s\n' % reason.encode('ascii'))
+        return 2
     answer = []
     listing(folders, answer.append, time.monotonic, FILES)
     return 0 if write_all(b''.join(answer)) else 1
