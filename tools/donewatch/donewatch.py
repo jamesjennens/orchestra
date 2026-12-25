@@ -86,7 +86,7 @@ class Refused(Exception):
 
 
 class NotLaunched(Exception):
-    """No process was started for a call: the user's last one still runs, or the program cannot be executed.
+    """No process was started for a call: the user's last one still runs, or something broke before the start.
 
     Or no child was made for a look. A text, if there is one, says why, for a line of the log.
     """
@@ -279,6 +279,14 @@ class Interrupted(KeyboardInterrupt):
     """An interrupt is pending, so the wait ends. The signal's own handler runs later, when it is let through."""
 
 
+class MaskLost(BaseException):
+    """The signals could not be let through again, not at the second attempt either. The program must end.
+
+    If it went on, no interrupt would ever stop it, and each program it started would be born with them blocked. So this
+    is no Exception: what counts an error and goes on does not catch it.
+    """
+
+
 def interrupts():
     return signal.SIGINT, signal.SIGTERM, signal.SIGHUP
 
@@ -315,22 +323,27 @@ def block():
     before = set_mask(signal.SIG_BLOCK, ())
     try:
         set_mask(signal.SIG_BLOCK, interrupts())
-    except BaseException:
-        unblock(before)
-        raise
+    except BaseException as error:
+        try:
+            unblock(before)
+        except (NotLaunched, MaskLost):
+            if isinstance(error, Exception):
+                raise
+        raise  # an interrupt that was delivered here: it ends the program, whatever became of the mask
     return before
 
 
 def unblock(before):
-    """Block ``before`` and nothing else. A failure is raised, but only after a second attempt.
-
-    If the first were the only one, the signals would stay blocked, the next block() would take that for the caller's
-    own mask, and no interrupt would ever stop this program again.
+    """Block ``before`` and nothing else. A failure is raised, but only after a second attempt: if that fails too, it is
+    MaskLost. The next block() would take the signals that stayed blocked for the caller's own mask.
     """
     try:
         set_mask(signal.SIG_SETMASK, before)
     except NotLaunched:
-        set_mask(signal.SIG_SETMASK, before)
+        try:
+            set_mask(signal.SIG_SETMASK, before)
+        except NotLaunched:
+            raise MaskLost('the signals cannot be let through again')
         raise
 
 
@@ -345,6 +358,17 @@ def stop_if_interrupted(before):
         raise Interrupted
 
 
+def weight(error):
+    """Of two errors guarded() raises the one that weighs more, and of two that weigh the same the first.
+
+    An interrupt that was delivered goes before all others. One that is only announced is not delivered any more once
+    the mask is lost, so MaskLost goes before it.
+    """
+    if isinstance(error, Exception):
+        return 0
+    return 1 if isinstance(error, Interrupted) else 2 if isinstance(error, MaskLost) else 3
+
+
 def guarded(enter, body, *cleanup, alone=True, needed=True):
     """``enter()``, then what ``body(before)`` returns; every step of ``cleanup`` is done, whatever the others do.
 
@@ -355,8 +379,7 @@ def guarded(enter, body, *cleanup, alone=True, needed=True):
     ``alone``: another thread is as bad as a mask that cannot be set. If the mask is not ``needed``, all is done without
     it where it cannot be had, and ``before`` is None.
 
-    The first error is raised in the end, but an interrupt goes before any other error, and the one that was delivered
-    goes before the Interrupted that only announced it.
+    One error is raised in the end: weight() says which.
     """
     try:
         if alone:
@@ -377,7 +400,7 @@ def guarded(enter, body, *cleanup, alone=True, needed=True):
         try:
             step()
         except BaseException as error:
-            if failure is None or isinstance(failure, (Exception, Interrupted)) and not isinstance(error, Exception):
+            if failure is None or weight(error) > weight(failure):
                 failure = error
     if failure is None:
         return result
@@ -415,12 +438,22 @@ class Runner:
         self.left = {}  # each program, from its start until it is known to have gone
 
     def __call__(self, argv, timeout):
+        begun, started = [], []  # whether a program may have been started, and the one that was
+        try:
+            return self.run(argv, timeout, begun, started)
+        except Exception as error:
+            if begun and (started or not isinstance(error, NotLaunched)):
+                raise Unsure(diagnosis(error))  # as for Child: whatever broke, the answer does not count
+            raise error if isinstance(error, NotLaunched) else NotLaunched(diagnosis(error))
+
+    def run(self, argv, timeout, begun, started):
         key = tuple(argv[:argv.index('--')])
+        # If the poll fails, the program stays in ``left``: nobody knows that it has gone.
         if key in self.left and self.left[key].poll() is None:
             raise NotLaunched
         self.left.pop(key, None)
         deadline = time.monotonic() + timeout
-        ignored, started = sigchld_ignored(), []
+        ignored = sigchld_ignored()
 
         def start():
             if ignored:
@@ -429,6 +462,7 @@ class Runner:
         def call(before):
             def check():
                 stop_if_interrupted(before)
+            begun.append(True)
             process = self.left[key] = self.launch(argv, before)
             started.append(process)
             return self.answer(process, deadline, None if before is None else check)
@@ -452,14 +486,9 @@ class Runner:
         def restore():
             if ignored:
                 set_sigchld(signal.SIG_IGN)
-        try:
-            # An ignored SIGCHLD must be changed for the time of the call, which needs the mask. Otherwise the call is
-            # made without the mask where it cannot be had: an interrupt can then leave the program behind.
-            return guarded(start, call, kill, close, bury, restore, needed=ignored)
-        except Exception as error:
-            if isinstance(error, NotLaunched) and not started:
-                raise
-            raise Unsure(diagnosis(error))  # as for Child: whatever broke, the answer does not count
+        # An ignored SIGCHLD must be changed for the time of the call, which needs the mask. Otherwise the call is made
+        # without the mask where it cannot be had: an interrupt can then leave the program behind.
+        return guarded(start, call, kill, close, bury, restore, needed=ignored)
 
     @staticmethod
     def launch(argv, before):
@@ -1253,28 +1282,29 @@ def main(argv=None):
     run.add_argument('--once', action='store_true')
     run.add_argument('--interval', type=int, default=DEFAULT_INTERVAL)
     args = parser.parse_args(argv)
-    try:
-        watcher = Watcher(args.config)
-        watcher.child.alone = True  # this program has one thread; with another one it could not hold a signal back
-        if args.command == 'run':
-            if args.interval > INTERVAL_MAX:
-                raise Refused('the interval must be at most %d seconds' % INTERVAL_MAX)
-            with watcher.run_lock():
-                watcher.watches()  # a state outside the model or over a cap refuses to start
-                interval = effective_interval(args.interval)
-                while True:
-                    counts = watcher.run_pass()
-                    if args.once:
-                        return 4 if counts is None else 0
-                    time.sleep(interval)
-        caps = args.command == 'add'  # list and remove work on a state over a lowered cap
-        watcher.watches(caps)
-    except Refused as error:
-        print('donewatch: refused to start: %s' % error, file=sys.stderr)
-        return 2
-    except FileNotFoundError:
-        print('donewatch: refused to start: the config file cannot be read', file=sys.stderr)
-        return 2
+    with contextlib.ExitStack() as held:  # the run lock, until the program ends, however it ends
+        try:
+            watcher = Watcher(args.config)
+            watcher.child.alone = True  # this program has one thread; with another one it could not hold a signal back
+            if args.command == 'run':
+                if args.interval > INTERVAL_MAX:
+                    raise Refused('the interval must be at most %d seconds' % INTERVAL_MAX)
+                held.enter_context(watcher.run_lock())
+            caps = args.command in ('run', 'add')  # list and remove work on a state over a lowered cap
+            watcher.watches(caps)  # a state outside the model or over a cap refuses to start
+        except Refused as error:
+            print('donewatch: refused to start: %s' % error, file=sys.stderr)
+            return 2
+        except FileNotFoundError:
+            print('donewatch: refused to start: the config file cannot be read', file=sys.stderr)
+            return 2
+        if args.command == 'run':  # it has started: whatever breaks from here on is no refusal to start
+            interval = effective_interval(args.interval)
+            while True:
+                counts = watcher.run_pass()
+                if args.once:
+                    return 4 if counts is None else 0
+                time.sleep(interval)
     try:
         if args.command == 'add':
             print('added %s' % watcher.add(args.user, args.dir, args.done, args.blocked, args.ttl_hours))
@@ -1295,7 +1325,7 @@ def program():
     """main(), but an error that nobody expected is one short line, and not a trace of any length."""
     try:
         return main()
-    except Exception as error:
+    except (Exception, MaskLost) as error:
         print('donewatch: stopped by an unexpected error: %s' % diagnosis(error), file=sys.stderr)
         return 1
 

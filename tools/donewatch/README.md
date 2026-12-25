@@ -111,9 +111,11 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
    **During a call for a lane user** they are held back in the same way, until the call has been ended and its pipe
    closed. `sudo` and `stat` are not born with them held back. Each step of that ending is done even if another one
    fails, and any failure is one error: the answer does not count. If the signals cannot be let through again at the
-   end, that is an error too, and it is tried once more. Where the signals cannot be held back, the call is made all
-   the same, and an interrupt at the wrong moment can leave its `sudo` running. The exception is a program that was
-   started with SIGCHLD ignored: then the call is not made, the pass counts an error, and a line says so.
+   end, that is an error too, and it is tried once more. If that fails as well, here or after a look, the program ends
+   at once (exit 1): it could no longer be stopped, and the next `sudo` would be born with the signals held back.
+   Where the signals cannot be held back, the call is made all the same, and an interrupt at the wrong moment can leave
+   its `sudo` running. The exception is a program that was started with SIGCHLD ignored: then the call is not made, the
+   pass counts an error, and a line says so.
 
    **One thread:** holding a signal back works only in a process with one thread, as this program is. If something gives
    it a second one (a debugger, or a program that imports this file and calls `main()`), that counts as "cannot be held
@@ -132,9 +134,10 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
 
    `calls` counts the calls the pass **attempted**, and `launched` those that really started a process. They differ
    when a user's last call still hangs, or when no process could be started (no such program, no free process or
-   descriptor). After any other error at the start nobody can tell, and the call counts as launched. `sudo` counts the
-   launched calls that went through sudo, which now is all of them. The program's own user counts in `users` but not in
-   `calls`: that look is made by a child of this program, not by a call.
+   descriptor, or an error in this program before the start). After any other error at the start itself nobody can
+   tell, and the call counts as launched. `sudo` counts the launched calls that went through sudo, which now is all of
+   them. The program's own user counts in `users` but not in `calls`: that look is made by a child of this program, not
+   by a call.
 
    `errors` counts the users whose call or look failed in this pass. If the reason is something that broke in this
    program itself, one line before the pass line says what: `donewatch LOOK-FAILED user=USER` and a short sentence of
@@ -150,7 +153,9 @@ A watch is one folder, one `DONE-<tag>` name and up to three sibling names (`BLO
 
    The exit codes are 0, 1, 2, 3 and 4:
    - **1:** an error that nobody expected ended the program. It prints one line, `donewatch: stopped by an unexpected
-     error:` with the type and the place as above, and no Python traceback.
+     error:` with the type and the place as above, and no Python traceback. An error that ends a `run` after its start
+     is always this one, also when a file is missing. `MaskLost` means that Ctrl-C, SIGTERM and SIGHUP could not be let
+     through again.
    - **2, refused to start:** the config, the state, the folder, an option or the run lock was refused before the
      first pass. A state that is already damaged when `run --once` starts gives 2, not 4.
    - **3:** `add` or `remove` was refused.
@@ -288,7 +293,8 @@ One bounded `stat` per lane user per pass is simpler and costs little.
 ## Limits of this reference
 
 - **Tests:** it is tested with a fake counting sudo on temporary trees and the real `stat`
-  (`tests/test_donewatch.py`, `tests/test_donewatch_hardening.py`).
+  (`tests/test_donewatch.py`, `tests/test_donewatch_hardening.py`,
+  `tests/test_donewatch_hardening_r2.py`).
 - **One run per config folder:** it is one instance per config folder, held by a lock file.
 - **No panes:** it reads no tmux pane and types nothing. Pane checks belong with the exact-target fix of
   kittrial-5bb.755.
