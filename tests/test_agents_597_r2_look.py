@@ -1,11 +1,9 @@
 """kittrial-5bb.597 slice 1, round 2, measured in a real headless Chromium.
 
-test_agents_597_look.py (round 1) had never met a browser. Its page loads the app with import() from its script, and
-Chromium's virtual clock does not wait for that: the 30 s budget is spent before the app has loaded, and all four tests
-end in "measurement did not run". This file runs the same page, roster and checks with one line more, which loads the
-app's modules before the clock starts (PRELOAD), so the round 1 file stays as it was.
+The page, the roster and the checks are those of test_agents_597_look.py. Its page loads the app's modules in a static
+module script before its own script runs, because Chromium's virtual clock does not wait for import().
 
-It also measures the page as the captures show it (MATRIX): 1280, 1440 and 390 px, light and dark, the table and the
+This file measures the page as the captures show it (MATRIX): 1280, 1440 and 390 px, light and dark, the table and the
 open panel, with 0, 5 and 200 agents. The list is served in pages of 100, as the service does. Every name is invented.
 tests/capture_agents_597_r2.py writes the pictures. It skips when no browser is found (ORCHESTRA_WEB_TEST_BROWSER).
 
@@ -27,7 +25,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_agents_597_look as look  # noqa: E402
 
-PRELOAD = "<script type=\"module\">import '@@JS@@/app.js'; import '@@JS@@/views/agents.js';</script>\n"
 #: Tall enough that nothing scrolls the page: --screenshot draws from the document's top, so on a scrolled page the fixed
 #: panel would be drawn lower than a reader sees it. On a phone the table starts below the first screen.
 SIZES = ((1280, 1150), (1440, 1150), (390, 1800))
@@ -41,14 +38,8 @@ def swapped(page, old, new):
     return page.replace(old, new)
 
 
-def loaded_page():
-    """The round 1 page with the app's modules loaded before its script runs."""
-    return swapped(look.PAGE, '<body>', '<body>' + PRELOAD)
-
-
 def matrix_page():
-    page = loaded_page()
-    page = swapped(page, "if (route === '/v1/agents') return ok({ items: DATA.agents, total: DATA.agents.length, next_cursor: null,",
+    page = swapped(look.PAGE, "if (route === '/v1/agents') return ok({ items: DATA.agents, total: DATA.agents.length, next_cursor: null,",
                    "if (route === '/v1/agents') return ok({ ...pageOf(path),")
     page = swapped(page, 'function transport(method, path) {', '''function pageOf(path) {
   const query = new URLSearchParams(path.split('?')[1] || ''), from = Number(query.get('cursor') || 0), to = from + Number(query.get('limit') || 100);
@@ -169,30 +160,6 @@ def problems(chosen, data):
                    ('the panel scrolls sideways', False, panel['fits']['scrollWidth'] > panel['fits']['clientWidth']),
                    ('the table was built again', True, data['sameTable'])]
     return ['%s: wanted %r, got %r' % (what, want, got) for what, want, got in wanted if want != got]
-
-
-@unittest.skipUnless(look.find_browser(), 'no headless chromium found (set ORCHESTRA_WEB_TEST_BROWSER)')
-class RoundOnesScenarios(unittest.TestCase):
-    """The four scenarios of test_agents_597_look.py, with its own checks, on the page that waits for the app."""
-    maxDiff = None
-
-    def check(self, name):
-        chosen = look.scenario(name)
-        with round_two(loaded_page()):
-            data = look.run_browser(look.find_browser(), chosen)
-        self.assertEqual([], look.problems(chosen, data))
-
-    def test_thirty_agents_by_default_1280(self):
-        self.check('default')
-
-    def test_a_click_on_a_cell_opens_the_panel_and_the_table_stays_1280(self):
-        self.check('selected')
-
-    def test_filtered_1280(self):
-        self.check('filtered')
-
-    def test_a_click_on_a_cell_opens_the_panel_and_the_table_stays_375(self):
-        self.check('selected-phone')
 
 
 @unittest.skipUnless(look.find_browser(), 'no headless chromium found (set ORCHESTRA_WEB_TEST_BROWSER)')

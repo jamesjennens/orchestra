@@ -234,7 +234,8 @@ PAGE = r'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 // Before the app starts, and without a hashchange event.
 history.replaceState(null, '', '#/agents');
 </script></head>
-<body><div id="app"></div>
+<body><script type="module">import '@@JS@@/app.js'; import '@@JS@@/views/agents.js';</script>
+<div id="app"></div>
 <script type="module">
 const DATA = @@DATA@@;
 const S = DATA.scenario;
