@@ -386,7 +386,10 @@ VERIFY_SCOPE = 'verify'
 #: ``rooms`` grants only ``rooms.post`` (VERIFIED condition 4); rooms slice 3 adds its capabilities to the same
 #: frozenset, and its review checks that none of them reads tasks, boards or comments.
 ROOMS_SCOPE = 'rooms'
-FENCED_SCOPES = frozenset({ROOMS_SCOPE})
+#: kittrial-5bb.674 (INTERVIEW_LINKS_DESIGN 2.6, Q2 of 2026-12-07): a per-interview credential's scope. Fenced like
+#: rooms, never in SCOPE_CAPABILITIES (so never issued by an ordinary path) and holding no project capability.
+INTERVIEW_SCOPE = 'interview'
+FENCED_SCOPES = frozenset({ROOMS_SCOPE, INTERVIEW_SCOPE})
 
 ROLES = ('viewer', 'contributor', 'coordinator', 'owner')
 RANK = {'viewer': 0, 'contributor': 1, 'coordinator': 2, 'owner': 3}
@@ -935,6 +938,10 @@ def credential_capabilities(state, credential, issuer, project_id, *, now=None, 
             agent_credential_expired(credential, now, raw_now, legacy_ttl=legacy_ttl)):
         return frozenset()
     scopes = list(credential.get('scopes') or [])
+    if is_interviewer_credential(state, credential):
+        # kittrial-5bb.674 (I6): a flagged interviewer agent holds no project capability, whatever its credential
+        # lists: its only route is its own interview's, decided by interview_decision, never by these capabilities.
+        return frozenset()
     if NUDGES_SCOPE in scopes:
         # A carrier's credential reads no task, board or comment and holds no project capability,
         # whatever else is on it (a mixed list is damage and fails closed).
@@ -954,11 +961,14 @@ def credential_capabilities(state, credential, issuer, project_id, *, now=None, 
             return frozenset({CAP_STANDARDS_VERIFY})
         return frozenset()
     fenced = FENCED_SCOPES.intersection(credential.get('scopes') or [])
+    if len(fenced) > 1:
+        return frozenset()                      # two fenced scopes on one record is damage: nothing (kittrial-5bb.674)
     if fenced:
         # kittrial-5bb.607: a fenced credential holds its own scope's capabilities and nothing else: no baseline
         # read and no coordinator or release grant, whatever else a damaged record lists beside it. The issuer's
         # role still bounds it, as for any credential.
-        own = frozenset().union(*(SCOPE_CAPABILITIES[scope] for scope in fenced)) - CREDENTIAL_FORBIDDEN_CAPABILITIES
+        own = frozenset().union(*(SCOPE_CAPABILITIES.get(scope, frozenset()) for scope in fenced)) \
+            - CREDENTIAL_FORBIDDEN_CAPABILITIES
         if issuer.get('superuser'):
             return own
         role = state.get('memberships', {}).get(project_id, {}).get(issuer['id'])
@@ -982,14 +992,27 @@ def credential_capabilities(state, credential, issuer, project_id, *, now=None, 
                      | release_grant_capabilities(state, credential, project_id, held))
 
 
+def is_interviewer_agent(agent):
+    """Whether an agent record is live-flagged as an interviewer (kittrial-5bb.674)."""
+    return isinstance(agent, dict) and agent.get('interviews') is True
+
+
+def _agent_is_interviewer(state, agent_id):
+    agents = state.get('agents') if isinstance(state, dict) else None
+    return is_interviewer_agent(agents.get(agent_id) if isinstance(agents, dict) and agent_id else None)
+
+
 def coordinator_grant(state, project_id, agent_id):
     """The coordinator grant of one agent in one project, or None.
 
     Kept with the PROJECT, not on any credential (an agent's scopes sit on its credential,
     one list for all its projects, set by its own account): ``coordinator_grants[project]
     [agent] = {'granted_by', 'granted_at'}``, written by an owner of that project or a
-    superuser. A record of any other shape is no grant: the check fails closed.
+    superuser. A record of any other shape is no grant: the check fails closed. A stored grant of
+    an agent live-flagged as an interviewer is no grant either (kittrial-5bb.674 r2).
     """
+    if _agent_is_interviewer(state, agent_id):
+        return None
     grants = state.get('coordinator_grants')
     grant = (grants.get(project_id) or {}).get(agent_id) if isinstance(grants, dict) and \
         isinstance(grants.get(project_id), dict) else None
@@ -1177,8 +1200,11 @@ def release_grant(state, project_id, agent_id):
     Stored with the PROJECT beside ``coordinator_grants``:
     ``release_grants[project][agent] = {'granted_by', 'granted_at'}``. Only an owner
     (or a superuser) writes it, and a record of any other shape is no grant: the check
-    fails closed. It is not a credential scope and never appears on a worker credential.
+    fails closed. It is not a credential scope and never appears on a worker credential. A stored
+    grant of an agent live-flagged as an interviewer is no grant (kittrial-5bb.674 r2).
     """
+    if _agent_is_interviewer(state, agent_id):
+        return None
     grants = state.get('release_grants')
     grant = (grants.get(project_id) or {}).get(agent_id) if isinstance(grants, dict) and \
         isinstance(grants.get(project_id), dict) else None
@@ -1434,6 +1460,9 @@ def decide(state, request, *, now=None, allow_self_user=None, credential_ttl=CRE
             # whose scopes are EXACTLY ``nudges`` (kittrial-5bb.415); the lane and project checks
             # are the service's, on each record.
             agent = state.get('agents', {}).get(credential.get('agent_id')) if credential.get('agent_id') else None
+            if is_interviewer_agent(agent):
+                # kittrial-5bb.674 r2: the LIVE interviewer flag first, as for every other capability.
+                raise deny(403, 'forbidden', 'An interviewer agent carries no nudges')
             if list(credential.get('scopes') or []) != [NUDGES_SCOPE]:
                 raise deny(403, 'forbidden', 'A carrier credential holds exactly the nudges scope')
             if not isinstance(agent, dict) or not agent.get('enabled'):
@@ -1447,8 +1476,9 @@ def decide(state, request, *, now=None, allow_self_user=None, credential_ttl=CRE
             if not credential.get('agent_id'):
                 raise deny(403, 'forbidden',
                            'An agent credential is required to change its own claim limit')
-            if FENCED_SCOPES.intersection(credential.get('scopes') or []):
-                # kittrial-5bb.607: a fenced credential holds nothing but its scope, not even its own record.
+            if FENCED_SCOPES.intersection(credential.get('scopes') or []) or is_interviewer_credential(state, credential):
+                # kittrial-5bb.607: a fenced credential holds nothing but its scope, not even its own record. Nor does
+                # any credential of a flagged interviewer agent (kittrial-5bb.674, I6: no CAP_AGENT_SELF).
                 raise deny(403, 'forbidden', 'Credential scope does not permit this operation')
             agent = state.get('agents', {}).get(credential.get('agent_id'))
             if not isinstance(agent, dict) or not agent.get('enabled'):
@@ -1616,6 +1646,12 @@ CREDENTIAL_SUSPENDED_MESSAGE = (
     'This credential is suspended: the web service state was written or restored by another kit since it was '
     'issued. An operator confirms or revokes it with admin.py fenced-credentials.')
 SUSPEND_REASON = 'written or restored by another kit'
+
+
+def is_interviewer_credential(state, credential):
+    """Whether ``credential`` belongs to a flagged interviewer agent (kittrial-5bb.674), read from the live state."""
+    agent_id = credential.get('agent_id') if isinstance(credential, dict) else None
+    return _agent_is_interviewer(state, agent_id)
 
 
 def is_fenced(credential):
