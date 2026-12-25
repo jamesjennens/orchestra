@@ -2722,10 +2722,10 @@ class PremergeUncheckable(Exception):
         self.reason = reason
 
 
-def _premerge_shown(text):
-    """``text`` as ONE printable line of at most PREMERGE_TEXT_MAX characters (before the escapes)."""
-    if len(text) > PREMERGE_TEXT_MAX:
-        text = text[:PREMERGE_TEXT_MAX - 3] + '...'
+def _premerge_shown(text, limit=PREMERGE_TEXT_MAX):
+    """``text`` as ONE printable line of at most ``limit`` characters (before the escapes); None: uncut."""
+    if limit is not None and len(text) > limit:
+        text = text[:limit - 3] + '...'
     text = text.encode('utf-8', 'replace').decode('utf-8')
     return server_text(text).replace('\n', '\\n').replace('\t', '\\t')
 
@@ -2989,10 +2989,21 @@ def premerge(args, cli):
         # r3a (C-R750S2-30): --out FILE is written ONLY on exit 0. On a nonzero exit (a failed
         # read or a refusal) FILE is neither created nor truncated (CLI contract, --out), and the
         # --json answer goes to stdout instead.
+        # ANSWER-k750s34 point 2: the approval is already recorded, so when FILE cannot be written the
+        # whole answer goes to stdout first; then one line, and the exit `wait --out` gives for the same.
         if cli.out and stream is sys.stdout and code == 0:
-            Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
+            try:
+                Path(cli.out).write_text(output, encoding='utf-8', newline='\n')
+            except OSError as exc:
+                sys.stdout.write(output)
+                sys.stdout.flush()
+                print('could not write --out %s: %s: %s' % (
+                    _premerge_shown(str(cli.out), None), type(exc).__name__,
+                    _premerge_shown(exc.strerror or str(exc))), file=sys.stderr)
+                return 2
         else:
             stream.write(output)
+        return code
     try:
         config = _local_config(cli.config)
         read = request(config, cli.project, cli.actor, [options.task], 'review')
@@ -3033,8 +3044,7 @@ def premerge(args, cli):
             output += ''.join(each['text'] + '\n' for each in compared['warnings'])
     # --json answers on stdout either way; the plain text of a refusal goes to stderr.
     stream = sys.stdout if code == 0 or options.json else sys.stderr
-    emit(output, stream, code)
-    return code
+    return emit(output, stream, code)
 
 
 def review_carry(args, cli):

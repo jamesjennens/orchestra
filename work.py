@@ -532,10 +532,10 @@ def integration_overdue(row, review, now, terminal_statuses=None):
     ``workflow_state`` is the raw state, which already leaves out a held, withdrawn or re-requested
     revision. The integration evidence is the effective one, so a revert of the last pass restores the alert.
     A task in a terminal status never alerts: ``terminal_statuses`` is the project's list as the waits read
-    it (None: their default), and ``closed`` is always terminal.
+    it (None, and only None: their default), and ``closed`` is always terminal.
     """
     from waits import TERMINAL_STATUSES, _parse_moment
-    ended = ('closed', *(terminal_statuses or TERMINAL_STATUSES))
+    ended = ('closed', *(TERMINAL_STATUSES if terminal_statuses is None else terminal_statuses))
     if row.get('status') in ended or review.get('workflow_state') != 'awaiting-integration':
         return None
     evidence = review.get('integration') or {}
