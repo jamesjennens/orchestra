@@ -12,6 +12,7 @@ Fail first: ``client.premerge`` and ``client.premerge_decision`` are read with g
 asserted in setUp.
 """
 import argparse
+import errno
 import hashlib
 import io
 import json
@@ -335,6 +336,7 @@ class PremergeR2Tests(unittest.TestCase):
         import test_merge_gate_750 as gate_tests
         for label, approved, head, approves in gate_tests.APPROVED_HEAD_ROWS:
             with self.subTest(approved_head=label):
+                self.git.clear()   # first, so that a row that failed leaves nothing to the next (A-R750S34-06)
                 block = {'approved_head': approved, 'refusal': None}
                 server = merge_gate.block_approves(block, head)
                 code, out, err = self.run_block(block, head)
@@ -346,7 +348,6 @@ class PremergeR2Tests(unittest.TestCase):
                 # Slice 3 (PM ruling 2026-12-24): a refusal runs no git; an approval does.
                 if not approves:
                     self.assertEqual(self.git, [])
-                self.git.clear()
 
     # -- r3, RC r2 SHOULD 3 (C-R750S2-22): --json answers on stdout on every refusal ------------
     def test_json_answer_on_failed_reads(self):
@@ -464,6 +465,7 @@ class PremergeR2Tests(unittest.TestCase):
 # ============================================================================ slice 3: the tests/ warning
 REAL_POPEN = subprocess.Popen
 REAL_GIT = shutil.which('git')
+POSIX = os.name == 'posix'   # RULING-k750s34-add1: False skips the nine tests whose fixture Windows cannot make
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 #: PLAN-k750-r11 §3.4 step 2: the argv prefix and the GIT_* environment of EVERY premerge git call.
 GIT_PREFIX = ['git', '--no-pager', '--no-replace-objects', '--no-optional-locks', '--literal-pathspecs',
@@ -521,7 +523,7 @@ def listing(root):
     """``{path: (kind, size, sha256)}`` of everything under ``root``, ``.git`` included."""
     found = {}
     for path in sorted(Path(root).rglob('*')):
-        name = str(path.relative_to(root))
+        name = path.relative_to(root).as_posix()
         if path.is_symlink():
             found[name] = ('link', os.readlink(path))
         elif path.is_dir():
@@ -624,6 +626,8 @@ class TestsWarningBase(unittest.TestCase):
 
     def stub(self, body):
         """A PATH whose ``git`` runs the shell ``body`` and then, unless that exited, the real git."""
+        if not POSIX:
+            self.skipTest('the fake git is a shell script, which this system does not run')
         folder = Path(tempfile.mkdtemp(dir=self.tmp))
         script = folder / 'git'
         script.write_text('#!/bin/sh\n%s\nexec %s "$@"\n' % (body, REAL_GIT))
@@ -657,6 +661,19 @@ class TestsWarningTests(TestsWarningBase):
         self.assertEqual({name: answer[name] for name in ('head', 'main', 'release', 'checked')},
                          {'head': self.h1, 'main': self.m1, 'release': None, 'checked': {'head': True, 'release': None}})
         self.assertEqual([each['comparison'] for each in answer['warnings']], ['head'])
+
+    def test_a_head_given_in_upper_or_mixed_case_is_compared_all_the_same(self):
+        """A-R750S34-01 (agy-M5): the comparison gets the lower-case head, so it is made and it warns."""
+        self.diverged()
+        half = len(self.h1) // 2
+        for label, given in (('upper', self.h1.upper()), ('mixed', self.h1[:half].upper() + self.h1[half:])):
+            with self.subTest(case=label):
+                self.assertNotEqual(given, self.h1, 'the fixture head must have a letter to change')
+                answer, _text = self.single(given)
+                self.assertEqual(answer['warnings'][0]['stage'], 'behind',
+                                 'a head in %s case was not compared (agy-M5) %s' % (label, MARK))
+                self.assertIs(answer['checked']['head'], True)
+                self.assertEqual(answer['head'], self.h1)
 
     def test_a_test_changed_only_on_the_feature_branch_does_not_warn(self):
         """M13: base -> main, never head -> main."""
@@ -717,6 +734,7 @@ class TestsWarningTests(TestsWarningBase):
         self.assertIn('first 10: ' + ', '.join('tests/f%02d.py' % index for index in range(10)) + ')', text)
         self.assertNotIn('f10.py', text)
 
+    @unittest.skipIf(not POSIX, 'git on this system cannot stat the 300-character path')
     def test_a_long_name_is_bounded(self):
         self.repo = Checkout(self.tmp / 'repo')
         base = self.repo.commit(src__y_py='1\n')
@@ -728,6 +746,7 @@ class TestsWarningTests(TestsWarningBase):
         self.assertTrue(shown.startswith(name[:150]))
         self.assertLessEqual(len(shown), 200, 'a file name is not bounded ' + MARK)
 
+    @unittest.skipIf(not POSIX, 'this system cannot hold the file names: the bytes ff fe, a newline')
     def test_a_hostile_file_name_cannot_write_to_the_terminal_or_forge_a_line(self):
         self.repo = Checkout(self.tmp / 'repo')
         base = self.repo.commit(src__y_py='1\n')
@@ -740,6 +759,7 @@ class TestsWarningTests(TestsWarningBase):
             self.assertNotIn(raw, answer['warnings'][0]['text'])
         texts[0].encode('utf-8')
 
+    @unittest.skipIf(not POSIX, 'this system cannot hold a file name with a colon')
     def test_paths_are_literal(self):
         """M40: ``:(exclude)x`` names one path of that very name; repeated paths are each honoured."""
         self.repo = Checkout(self.tmp / 'repo')
@@ -1238,6 +1258,86 @@ class ReadOnlyTests(TestsWarningBase):
         self.assertEqual(len(texts), 2)
         self.both('d' * 40)
         self.assertEqual(listing(self.repo.path), before, 'premerge wrote in the repository ' + MARK)
+
+
+class OutNotWrittenTests(TestsWarningBase):
+    """ANSWER-k750s34 point 2: an approval whose --out FILE cannot be written is still shown, with every warning."""
+    WRITE_FAILED = 2   # as `client.py wait --out` answers a file it cannot write
+
+    def run_out(self, target, *extra):
+        """``(exit, stdout, stderr)`` of the approved run with ``--out target``; an escaping OSError is a failure."""
+        reply = {'returncode': 0, 'stderr': '',
+                 'stdout': json.dumps({'merge_gate': {'approved_head': self.h1, 'refusal': None}})}
+        cli = argparse.Namespace(config=str(self.config), project='pp', actor='coordinator/s', out=str(target))
+        with patch.object(client, 'request', return_value=reply), \
+                patch('sys.stdout', new_callable=io.StringIO) as out, patch('sys.stderr', new_callable=io.StringIO) as err:
+            try:
+                code = client.premerge(['pp-task', '--head', self.h1, '--repo', str(self.repo.path), *extra], cli)
+            except OSError as exc:
+                self.fail('the approval was lost to an --out that cannot be written %s: %r; stdout %r'
+                          % (MARK, exc, out.getvalue()))
+        return code, out.getvalue(), err.getvalue()
+
+    def check(self, target, number, shown=None):
+        """Text and --json: stdout is the whole answer of the run without --out; stderr is the one line."""
+        for extra in ((), ('--json',)):
+            with self.subTest(extra=extra):
+                code, wanted, err = self.premerge(self.h1, '--release', self.release, *extra)
+                self.assertEqual((code, err), (0, ''))
+                self.assertEqual(wanted.count('WARNING: '), 2, 'the fixture must give both warnings')
+                code, out, err = self.run_out(target, '--release', self.release, *extra)
+                self.assertEqual(out, wanted, 'the approval or a warning was not printed ' + MARK)
+                self.assertEqual(code, self.WRITE_FAILED, 'the wrong exit for a failed --out ' + MARK)
+                self.assertEqual((err.count('\n'), err[-1:]), (1, '\n'), 'not exactly one line %s: %r' % (MARK, err))
+                self.assertIn('could not write', err)
+                self.assertIn(shown or str(target), err, 'the line does not name the path ' + MARK)
+                self.assertIn(os.strerror(number), err, 'the line does not give the OSError ' + MARK)
+
+    def test_a_folder(self):
+        self.diverged()
+        self.check(self.tmp, errno.EISDIR if os.name == 'posix' else errno.EACCES)
+
+    def test_a_missing_parent(self):
+        self.diverged()
+        self.check(self.tmp / 'missing' / 'answer.json', errno.ENOENT)
+        self.assertFalse((self.tmp / 'missing').exists())
+
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root may write everywhere')
+    def test_no_rights(self):
+        self.diverged()
+        kept = self.tmp / 'kept.json'
+        kept.write_text('earlier')
+        kept.chmod(0o400)
+        self.addCleanup(kept.chmod, 0o600)
+        self.check(kept, errno.EACCES)
+        if POSIX:   # a folder's mode keeps nobody out on Windows
+            locked = self.tmp / 'locked'
+            locked.mkdir()
+            locked.chmod(0o500)
+            self.addCleanup(locked.chmod, 0o700)
+            self.check(locked / 'answer.json', errno.EACCES)
+        self.assertEqual(kept.read_text(), 'earlier')
+
+    def test_a_full_disk(self):
+        """Faked at the write: the file opens and takes a part, then ENOSPC, whose text names no path."""
+        self.diverged()
+
+        def full(path, data, *args, **kwargs):
+            with open(path, 'w', encoding='utf-8') as stream:
+                stream.write(data[:10])
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        with patch.object(client.Path, 'write_text', full):
+            self.check(self.tmp / 'answer.json', errno.ENOSPC)
+
+    def test_a_hostile_path_stays_on_the_one_line(self):
+        """The failure is faked, because each system has its own error for a name with controls."""
+        self.diverged()
+
+        def missing(path, *args, **kwargs):
+            raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        with patch.object(client.Path, 'write_text', missing):
+            self.check(self.tmp / 'missing\n\x1b[2J' / 'answer.json', errno.ENOENT,
+                       shown=str(self.tmp / 'missing') + '\\n\\x1b[2J')
 
 
 if __name__ == '__main__':

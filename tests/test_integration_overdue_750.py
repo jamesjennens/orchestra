@@ -249,6 +249,16 @@ class ClearingTests(Case):
         self.alert(host_items(row, self.NOW, scopes=[scope(1, 'a' * 40, source='9' * 40)]),
                    'a pass for another commit clears nothing')
 
+    def test_a_pass_that_does_not_match_the_contribution_clears_nothing(self):
+        """A-R750S34-05 (agy-M7): the predicate itself, with evidence that review_state would not give."""
+        overdue = self.predicate()
+        row = approved_row()
+        for matches, wanted in ((False, (APPROVED + DAY, AGE_DUE)), (True, None)):
+            with self.subTest(matches_contribution=matches):
+                review = dict(host_review(row), integration={'fact': 'passed', 'matches_contribution': matches})
+                self.assertEqual(overdue(row, review, self.NOW), wanted,
+                                 'matches_contribution was not read (agy-M7) ' + MARK)
+
     def test_a_hold_clears_it(self):
         row = self.overdue_row()
         record(row, 'hold', at(hours=1), t.COORD, 'hold', contribution='delivery', reason='Not release-ready')
@@ -290,6 +300,17 @@ class ClearingTests(Case):
         self.assertIsNone(overdue(dict(row, status='closed'), review, self.NOW, ('done',)),
                           'closed must always be terminal (M32) ' + MARK)
 
+    def test_an_explicit_empty_terminal_list_is_not_the_default(self):
+        """A-R750S34-04: () leaves only closed terminal; None alone means the waits' default."""
+        overdue = self.predicate()
+        row = approved_row()
+        review = host_review(row)
+        done, closed = dict(row, status='done'), dict(row, status='closed')
+        self.assertEqual(overdue(done, review, self.NOW, ()), (APPROVED + DAY, AGE_DUE),
+                         'an explicit empty list was read as the default (A-R750S34-04) ' + MARK)
+        self.assertIsNone(overdue(closed, review, self.NOW, ()), 'closed must always be terminal (M32) ' + MARK)
+        self.assertIsNone(overdue(done, review, self.NOW, None), 'None must mean the default (X-ended) ' + MARK)
+
     def test_the_host_uses_the_projects_own_terminal_statuses(self):
         """PM ruling 2026-12-25: .escalation-config.json's list replaces the default, as it does for the waits."""
         self.predicate()
@@ -317,20 +338,44 @@ class ClearingTests(Case):
         self.assertEqual(host_review(row)['workflow_state'], 'awaiting-review')
         self.quiet(host_items(row, self.NOW), 'a new contribution')
 
+    def void(self, row, target):
+        """An operator's void of the review record ``target``, one hour after the approval."""
+        text = next(c['text'] for c in row['comments'] if c['id'] == target)
+        payload = dict(schema_version=1, operation='void-record', operation_id='void-1', task=row['id'],
+                       target=target, target_kind='contribution-review', target_sha256=recovery.digest(text),
+                       original=text, reason='Void this record', disposition='void', operator=t.COORD)
+        row['comments'].append(t.make_comment('void', recovery.PREFIX + canonical_bytes(payload).decode(),
+                                              t.COORD, at(hours=1)))
+
     def test_voiding_the_approval_clears_it(self):
-        """An operator void of a contribution-review record, applied after the approval, ends the approval."""
+        """A void ends the approval only this way: it is applied, after the approval, to a CONFLICTING record.
+
+        Here that record is a fork beside the approval. A direct void of the approval is refused: the next test.
+        """
         row = self.overdue_row()
         t.add_review_record(row, 'fork', at(minutes=30), t.OTHER, dict(
             schema_version=1, operation='request-changes', operation_id='op-fork', task=row['id'],
             previous='delivery', contribution='delivery', items=[{'id': 'dup', 'text': 'A forked request'}]))
-        text = row['comments'][-1]['text']
-        payload = dict(schema_version=1, operation='void-record', operation_id='void-1', task=row['id'],
-                       target='fork', target_kind='contribution-review', target_sha256=recovery.digest(text),
-                       original=text, reason='Void this record', disposition='void', operator=t.COORD)
-        row['comments'].append(t.make_comment('void', recovery.PREFIX + canonical_bytes(payload).decode(),
-                                              t.COORD, at(hours=1)))
-        self.assertEqual(host_review(row)['workflow_state'], 'awaiting-review')
+        self.void(row, 'fork')
+        review = host_review(row)
+        self.assertEqual([(each['target'], each['applied'], each['invalidates_approval'])
+                          for each in review['recoveries']], [('fork', True, True)],
+                         'the void must be applied and must end the approval ' + MARK)
+        self.assertEqual(review['workflow_state'], 'awaiting-review')
         self.quiet(host_items(row, self.NOW), 'the approval voided')
+
+    def test_a_refused_direct_void_of_the_approval_does_not_stop_the_alert(self):
+        """A-R750S34-03: the approval is part of the surviving history, so its void is refused and changes nothing."""
+        row = self.overdue_row()
+        before = host_items(row, self.NOW)
+        self.void(row, 'approved')
+        review = host_review(row)
+        self.assertEqual([(each['target'], each['applied'], each['disposition']) for each in review['recoveries']],
+                         [('approved', False, 'refused')], 'the direct void must be refused ' + MARK)
+        self.assertEqual(review['workflow_state'], 'awaiting-integration')
+        self.assertIsNotNone(self.predicate()(row, review, self.NOW), 'a refused void hid the alert ' + MARK)
+        item = self.alert(host_items(row, self.NOW), 'a refused void hid the alert')
+        self.assertEqual(item['due_at'], before[0]['due_at'])
 
 
 class RestoringTests(Case):
@@ -418,6 +463,18 @@ class RoutingTests(Case):
         self.assertFalse(work.attention_for(item, t.LANE_A, False),
                          'the assignee got the coordinator alert (M20) ' + MARK)
         self.assertEqual(host_items(row, self.NOW, actor=t.LANE_A, service=False), [])
+
+
+class DirectCallTests(Case):
+    def test_without_coordinator_named_the_recipient_is_never_the_assignee(self):
+        """A-R750S34-02 (agy-M9): a direct call for the assignee's move that leaves coordinator_named out."""
+        self.predicate()
+        row = comment(approved_row())
+        item = work.deadline_attention(row, host_review(row), 'assignee', {'next_actor_id': t.LANE_A}, [], None,
+                                       at(hours=25))
+        self.assertIn(REASON, item['reasons'])
+        self.assertEqual((item['role'], item['recipient']), ('coordinator', None),
+                         'the assignee got the coordinator alert (agy-M9) ' + MARK)
 
 
 class EarlierApprovalDeadlineTests(Case):
