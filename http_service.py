@@ -16501,7 +16501,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             import wake_delivery
             with self.service.store.lock:
                 self._project(ctx, CAP_READ)
-                wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()
                 bindings = self._owned_wake_bindings(ctx, pid)
                 if bindings:
                     state = {field: copy.deepcopy(self.service.state.get(field, {}))
@@ -16530,6 +16529,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             if project_complete.get(project) is True:
                 if not self._reconcile_attention_owed(ctx.principal, project, now):
                     body['wake_error'] = 'Owed reconciliation is incomplete'
+        with self.service.store.lock:
+            wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()
         if wakes_damaged:
             # The caller's own enrollment may be the damaged one, so the answer cannot say it holds every wake.
             body.update(complete=False, wake_error='Wake enrollment store is damaged')
@@ -23333,10 +23334,9 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _owned_wake_bindings(self, ctx, project):
         """The caller's own sound enrollments. ``_wake_enrollments_damaged`` tells whether that is all of them."""
         import wake_delivery
-        block = self.service.state.get('wake_enrollments')
-        return {entry['recipient']: entry for entry in (block.values() if isinstance(block, dict) else ())
-                if wake_delivery.sound_enrollment(entry)
-                and entry['project'] == project and entry['owner'] == ctx.principal.user_id
+        sound = wake_delivery.sound_enrollments(self.service.state.get('wake_enrollments'))
+        return {entry['recipient']: entry for entry in sound.values()
+                if entry['project'] == project and entry['owner'] == ctx.principal.user_id
                 and self.service.wake_transport_enabled(entry['kind'])
                 and self.service.wake_recipient_live(entry)
                 and (self.service._is_person_session(ctx.principal)
