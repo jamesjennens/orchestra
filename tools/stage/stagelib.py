@@ -332,6 +332,7 @@ physical "${3%/*}"
 if [ -e "$3" ] || [ -L "$3" ]; then no "CLASH: $3 appeared meanwhile"; fi
 mv -T -- "$1" "$3" || exit 1
 physical "$3"
+case $2 in .) ;; *) physical "$3/$2" ;; esac
 printf 'sealed\n%s\nend\n' "$got"
 '''
 

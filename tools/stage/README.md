@@ -28,7 +28,8 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
 - **Nothing lands outside the home folder.** On the lane side, a destination outside the home folder (by
   physical path, `cd -P`), or one with a symbolic link anywhere between the home folder and it, is refused at
   the first call, before anything is made or unpacked. If the lane puts a link in place of the partial
-  folder later, the last call refuses it and nothing gets the final name. A home folder that is itself reached through a link is
+  folder (or its `in/`) later, the last call refuses it: the run fails with no receipt, and whatever the
+  lane left under the final name is named on stderr for you to look at. A home folder that is itself reached through a link is
   fine: paths are taken by their physical form, and that is what the output line and the receipt name.
 
 ## `stage.py type`: the gate before the typing step
