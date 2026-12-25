@@ -1840,6 +1840,11 @@ function showWaitingSecret() {
   else { leaveWaitingSecret(next); showWaitingSecret(); }
 }
 
+// One set-up takes the place of another on the same page: what waits keeps waiting.
+function closeOpenWizards() {
+  for (const wizard of [...activeSetupWizards]) wizard.dispose();
+}
+
 export function closeSetupWizard() {
   const waiting = waitingSecrets.splice(0);
   for (const wizard of [...activeSetupWizards]) wizard.dispose();
@@ -2035,7 +2040,7 @@ function shownSecretStays(ctx, source, options = {}) {
 
 function setupDialog(ctx, source, { secret = null, certificate = null, created = false, issued = null } = {}) {
   if (shownSecretStays(ctx, source, arguments[2])) return null;
-  closeSetupWizard();
+  closeOpenWizards();
   let payload = setupText.secretlessPayload(source, location.origin);
   const hasCertificate = Boolean(certificate);
   const files = () => [['agent.json', setupText.agentJson(payload)], ['AGENT.md', setupText.agentGuide(payload, { hasCertificate, bridge: state.runs !== 'none', noproxy: state.noproxy, wokenExternally: state.runs === 'none' && state.wokenExternally })]];
