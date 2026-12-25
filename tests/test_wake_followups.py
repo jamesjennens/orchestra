@@ -46,7 +46,8 @@ class DamagedEnrollments(FollowUpCase):
     SOUND = {'project': 'p', 'recipient': 'a', 'carrier': 'c', 'owner': 'o', 'kind': 'parked'}
     BLOCKS = ([1], 'x', {'damaged': {}}, {'damaged': 5}, [], '', None, 0,
               {'damaged': {'project': 'p'}}, {'damaged': dict(SOUND, recipient=['a'])},
-              {'damaged': dict(SOUND, owner={})}, {'damaged': dict(SOUND, kind=None)})
+              {'damaged': dict(SOUND, owner={})}, {'damaged': dict(SOUND, kind=None)},
+              {'damaged': dict(SOUND, kind='inbox')}, {'damaged': dict(SOUND, kind='inbox', unix_uid='x')})
 
     def project_attention(self, query='', token=None):
         return self.request('GET', '/v1/projects/%s/attention%s' % (self.project, query), token=token or self.carl)
@@ -198,20 +199,64 @@ class AttemptedWakeKeepsItsRetryTime(FollowUpCase):
             self.owed_offer()
         self.assertEqual('pending', self.service.state['wake_requests'][key]['state'])
 
-    def test_a_wake_in_flight_at_the_switch_ends_as_unknown(self):
+    def in_flight(self):
+        """A wake begun on parked whose recipient then moves to the inbox before the carrier answers."""
+        self.service.state['wake_requests'] = {}
+        self.service.state['wake_retired_requests'] = {}
         self.enroll('parked')
         [key] = self.offered()
         lease = self.step(key, 'claim').data['lease']
         self.assertEqual(200, self.step(key, 'begin', lease=lease).status)
         self.enroll('inbox')
         self.feed()
-        self.assertEqual(409, self.step(key, 'outcome', lease=lease, result='accepted').status)
+        return key, lease
+
+    def test_a_wake_in_flight_at_the_switch_with_no_answer_ends_as_unknown(self):
+        self.in_flight()
         self.later(wake_delivery.LEASE_SECONDS)
         self.feed()
         self.assertEqual(('failed', 'delivery-outcome-unknown'), (self.the_row()['state'], self.the_row().get('issue')))
         self.later(DAY + 60)
         self.enroll('parked')
         self.assertEqual([], self.offered())
+
+    def test_a_wake_in_flight_answered_not_delivered_keeps_its_retry_time(self):
+        for result in ('busy', 'unavailable'):
+            with self.subTest(result=result):
+                key, lease = self.in_flight()
+                self.assertEqual(200, self.step(key, 'outcome', lease=lease, result=result).status)
+                self.assertEqual(('pending', 1, self.clock[0] + 15),
+                                 tuple(self.the_row()[field] for field in ('state', 'attempts', 'eligible_at')))
+                self.assertEqual([], self.offered())
+                self.enroll('parked')
+                self.later(14)
+                self.assertEqual([], self.offered())
+                self.later(1)
+                self.assertEqual([key], self.offered())
+
+    def test_a_wake_in_flight_answered_accepted_is_a_delivered_one(self):
+        key, lease = self.in_flight()
+        # The wake went out on the earlier transport, which cannot append. Only its own lease can answer.
+        self.assertEqual(422, self.step(key, 'outcome', lease=lease, result='appended').status)
+        self.assertEqual(409, self.step(key, 'outcome', lease='0' * 32, result='accepted').status)
+        self.assertEqual('sending', self.the_row()['state'])
+        self.assertEqual(200, self.step(key, 'outcome', lease=lease, result='accepted').status)
+        self.assertEqual('accepted', self.the_row()['state'])
+        self.later(DAY + 60)
+        self.feed()
+        self.enroll('parked')
+        self.assertEqual([], self.offered())
+
+    def test_a_kept_wake_takes_no_new_attempt_on_the_inbox(self):
+        self.enroll('parked')
+        [key] = self.offered()
+        self.deliver(key, 'busy')
+        self.later(15)
+        lease = self.step(key, 'claim').data['lease']
+        self.enroll('inbox')
+        self.assertEqual(409, self.step(key, 'begin', lease=lease).status)
+        self.assertEqual(409, self.step(key, 'outcome', lease=lease, result='accepted').status)
+        self.assertEqual(1, self.the_row()['attempts'])
 
     def test_a_row_ends_when_its_move_ends_during_the_stay(self):
         move = {'project': 'p', 'recipient': 'a', 'task': 'p-1', 'source': 's', 'reason': 'assignment'}
@@ -293,6 +338,35 @@ class DeliveredWakeIsNotRepeated(FollowUpCase):
                 self.feed()
                 self.enroll('parked')
                 self.assertEqual([], self.offered())
+
+
+class DeliveredOverdueAndNoteWakes(unittest.TestCase):
+    """bhyw item 3 for the other ordinary wakes: an overdue one, and a coordinator note."""
+    NOW = 1_800_000_000
+    TASK = {'project': 'p', 'recipient': 'a', 'task': 'p-1', 'source': 's', 'reason': 'delivery',
+            'due_at': '2027-01-15T07:00:00Z'}
+    NOTE = {'project': 'p', 'recipient': 'a', 'note': 'n-1', 'source': 'n-1', 'reason': 'note', 'due_at': None}
+
+    def test_not_repeated_after_a_day_on_the_inbox(self):
+        for move, reasons in ((self.TASK, ['delivery', 'overdue']), (self.NOTE, ['note'])):
+            state = {}
+
+            def read(hours, kind):
+                queue = wake_delivery.Queue(state, self.NOW + 3600 * hours)
+                queue.withdraw_unbound({('p', 'a')})
+                shown = http_service.ApiHandler._inbox_wake_candidates(queue, 'p', {'a': {'kind': kind}}, [move])
+                return queue, queue.observe('p', {'a'}, shown)
+
+            with self.subTest(reasons=reasons):
+                queue, offers = read(0, 'parked')
+                self.assertEqual(reasons, sorted(offer['reason'] for offer in offers))
+                for offer in offers:
+                    lease = queue.claim(offer['id'], 'c')
+                    self.assertTrue(queue.begin(offer['id'], 'c', lease))
+                    self.assertTrue(queue.result(offer['id'], 'c', lease, 'accepted'))
+                for hours in (1, 26, 27):
+                    self.assertEqual([], read(hours, 'inbox')[1])
+                self.assertEqual([], [offer['reason'] for offer in read(28, 'parked')[1]])
 
 
 class PollRates(FollowUpCase):
