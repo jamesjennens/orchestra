@@ -434,6 +434,27 @@ class MigrationTests(Case):
         found = markers(out + 'DONE-t1', out + 'DONE-n', seen=[out + 'DONE-t1'])
         self.assertEqual(['n'], [one.tag for one in found.lines])
 
+    def test_a_seen_done_does_not_end_another_task_of_its_folder(self):
+        out = ROOT + '/shared/out/'
+        for names, tag, number in (
+                (['BLOCKED-k2.md'], 'k2', 2), (['QUESTION-k2.md'], 'k2', 2), (['QUESTION-1-k2.md'], 'k2', 2),
+                (['BLOCKED-k10.md'], 'k10', 2), (['QUESTION-k10.md'], 'k10', 2),
+                # the ended task's names are out before the first BLOCKED, or else the first name, is taken
+                (['BLOCKED-k1.md', 'QUESTION-k2.md'], 'k2', 3), (['QUESTION-1-k1.md', 'QUESTION-k2.md'], 'k2', 3)):
+            with self.subTest(names=names):
+                found = markers(*[out + name for name in ['DONE-k1'] + names], seen=[out + 'DONE-k1'])
+                self.assertEqual([(tag, number)], [(one.tag, one.number) for one in found.lines])
+                self.assertEqual([], found.refused)
+
+    def test_what_is_left_of_an_ended_task_adds_nothing(self):
+        out, seen = ROOT + '/shared/out/', [ROOT + '/shared/out/DONE-k1', ROOT + '/shared/out/DONE-k3']
+        for names in (['BLOCKED-k1.md'], ['BLOCKED-k1'], ['QUESTION-k1.md'], ['BLOCKED-k1-2.md'], ['QUESTION-1-k1.md'],
+                      ['QUESTIONS-k1-2.md'], ['BLOCKED-k1.md', 'QUESTION-2-k3.md', 'BLOCKED-k3.md']):
+            for listed in (seen + [out + name for name in names], [out + name for name in names] + seen):
+                with self.subTest(listed=listed):
+                    found = markers(*listed, seen=seen)
+                    self.assertEqual(([], []), (found.lines, found.refused))
+
     def test_a_user_without_a_row_in_the_lane_register_is_refused(self):
         marker = ROOT + '/t1/out/DONE-t1'
         for rows in ((), ('agy a',), ('codext',), ('xcodext main',), ('main codext',), ('#codext main',)):
