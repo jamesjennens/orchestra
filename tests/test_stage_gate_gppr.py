@@ -4,6 +4,7 @@ An exit code alone is lost under ';', in a pipe and under a suspended `set -e`. 
 receipt, and `stage.py type` starts the typer only with it. The typer here is a stand-in that writes a file:
 "never ran" means that file is absent. See test_stage_gppr.py for the sudo and ssh stand-ins.
 """
+import errno
 import json
 import os
 import shlex
@@ -239,6 +240,63 @@ class ReceiptTests(GateCase):
         self.assertRefused(self.task(name='a/b'), 'task folder name')
         self.assertFalse(self.receipt.exists(), 'the older receipt is still there')
         self.assertEqual(void.read_text(encoding='utf-8'), 'my notes\n')
+
+    def stage_that_cannot(self, calls, number, *words):
+        """Run stage.py with every one of these os functions failing on the receipt R (replace, unlink)."""
+        code = ('import os, sys\n'
+                'sys.path.insert(0, sys.argv[1])\n'
+                'import stage\n'
+                'names, number, receipt = sys.argv[2].split(","), int(sys.argv[3]), sys.argv[4]\n'
+                'def failing(real):\n'
+                '    def call(path, *rest, **options):\n'
+                '        if os.fspath(path) == receipt:\n'
+                '            raise OSError(number, os.strerror(number), path)\n'
+                '        return real(path, *rest, **options)\n'
+                '    return call\n'
+                'for name in names:\n'
+                '    setattr(os, name, failing(getattr(os, name)))\n'
+                'sys.exit(stage.main(sys.argv[5:]))\n')
+        return self.run_program([sys.executable, '-c', code, shared.STAGE, ','.join(calls), number, self.receipt,
+                                 'task', '--user', LANE, '--receipt', self.receipt] + list(words))
+
+    def test_a_receipt_that_cannot_be_renamed_is_removed(self):
+        """r4 M2: ENOSPC and EPERM at os.replace(R, R.void), with and without an R.used, as in the review."""
+        void, used = (Path(str(self.receipt) + end) for end in ('.void', '.used'))
+        for round_, (number, with_used) in enumerate(((errno.ENOSPC, False), (errno.ENOSPC, True),
+                                                      (errno.EPERM, False))):
+            with self.subTest(errno.errorcode[number], used=with_used):
+                old = 'old%d' % round_
+                self.assertRan(self.task(name=old))
+                if with_used:
+                    shutil.copyfile(self.receipt, used)
+                self.forget_calls()
+                ran = self.assertRefused(self.stage_that_cannot(['replace'], number, '--task=a/b', self.source),
+                                         'task folder name')
+                told = [line for line in ran.stderr.splitlines() if os.strerror(number) in line]
+                self.assertEqual(len(told), 1, ran.stderr)
+                self.assertIn('removed instead', told[0])
+                self.assertFalse(os.path.lexists(self.receipt), 'the older receipt is still there')
+                self.assertFalse(void.exists())
+                self.assertNotTyped(self.gate(dest='work/%s/in' % old), 'no receipt')
+
+    def test_a_receipt_that_cannot_be_removed_either_is_refused_and_says_so(self):
+        """r4 M2: for a plain stage (exit 1), after a usage error (exit 2), and when R.void is no receipt."""
+        self.assertRan(self.task(name='old'))
+        self.forget_calls()
+        void = Path(str(self.receipt) + '.void')
+        for name, words, code, taken in (('a plain stage', ['--task=new', self.source], 1, False),
+                                         ('a usage error', ['--task=new', '--bad', self.source], 2, False),
+                                         ('R.void is taken', ['--task=new', self.source], 1, True)):
+            with self.subTest(name):
+                if taken:
+                    void.write_text('my notes\n', encoding='utf-8')
+                ran = self.stage_that_cannot(['replace', 'unlink'], errno.EPERM, *words)
+                self.assertEqual((ran.returncode, ran.stdout), (code, ''), ran.stderr)
+                self.assertIn('%s could not be voided and may still be usable' % self.receipt, ran.stderr)
+                self.assertNotIn('Traceback', ran.stderr)
+                self.assertNotIn('removed instead', ran.stderr)
+                self.assertTrue(self.receipt.exists())
+                self.assertEqual(self.calls('sudo'), [])
 
     def test_a_file_that_is_not_a_receipt_is_never_replaced(self):
         for text in ('my notes\n', '{}', '[]', '{"schema": "kit-stage-receipt-v1"}'):

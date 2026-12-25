@@ -73,7 +73,8 @@ is there stays. Otherwise an older receipt there becomes `R.void`, and only then
 also holds for a command line that is refused with exit 2, such as a misspelled command (`tsak`) or option:
 every `--receipt` value on it is taken, also one that a later `--receipt` overrides. Nothing is renamed inside
 a folder that may have been meant as SRC, so a receipt in there stays usable. A refused `type` voids nothing. If
-`R.void` is there and is no receipt, it is left alone and the older R is removed. Every argument is checked
+`R.void` is there and is no receipt, it is left alone and the older R is removed. R is also removed when it cannot
+be renamed (a full disk, say). If that fails too, the run is refused and says that R may still be usable. Every argument is checked
 before any folder is made, and a run refused later removes every folder it made on this side. A refusal by
 `stagein` itself (the count of arguments, S, `KIT_STAGE_DIR`) comes before `stage.py` runs, so it leaves an
 older `S.receipt` as it is: join the gate with `&&`, as above. Source the file by its absolute path. In a shell other than bash, set `KIT_STAGE_DIR` to this folder first: without it the

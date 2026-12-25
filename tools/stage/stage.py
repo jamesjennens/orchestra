@@ -94,11 +94,26 @@ def void_older_receipt(receipt, sources):
     try:
         stagelib.read_receipt(receipt + VOID)           # never replace anything but a receipt
     except (Refused, OSError):
-        os.unlink(receipt)
+        remove_receipt(receipt)
         stagelib.tell(PROGRAM, '%s is not a receipt and is left alone; the older receipt was removed instead'
                       % (receipt + VOID))
-    else:
+        return
+    try:
         os.replace(receipt, receipt + VOID)
+    except OSError as error:                            # a full disk, or R.void of another account (sticky folder)
+        remove_receipt(receipt)
+        stagelib.tell(PROGRAM, 'the older receipt could not be renamed (%s); it was removed instead' % error)
+
+
+def remove_receipt(receipt):
+    """Remove the older receipt. If even that fails, say what it means: the gate may still take it."""
+    try:
+        os.unlink(receipt)
+    except FileNotFoundError:                           # another stage was faster
+        pass
+    except OSError as error:
+        raise Refused('the older receipt %s could not be voided and may still be usable: remove it by hand (%s)'
+                      % (receipt, error))
 
 
 def receipts_in(argv):
