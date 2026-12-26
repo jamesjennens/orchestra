@@ -1,0 +1,40 @@
+
+
+[2m[37m✻[0m[39m[49m [2m[37mChurned for 0s · done 8:13 AM[0m[39m[49m
+
+[37m[40m❯ [97mLaunch one background subagent (Agent[39m
+  [97mtool, run_in_background true) whose [39m
+  [97monly job is to run the shell command [39m
+  [97msleep 60 in the foreground and then [39m
+  [97mreply ok. Then reply with the word [39m
+  [97mlaunched and end your turn.[39m
+
+[32m[49m●[39m [1mhelper-agent[0m[39m[49m(Run sleep 60)
+[2m[37m  ⎿  [0m[39m[49mBackgrounded agent[2m[37m (↓ to…[0m[39m[49m
+
+[97m●[39m launched
+
+[2m[37m✻[0m[39m[49m [2m[37mWaiting for [0;1m[37m[49m1[0;2m[37m[49m background agent to [0m[39m[49m
+  [2m[37mfinish[0m[39m[49m
+
+[2m[37m›[0m[39m[49m [2m[37mMessage from @helper-agent (ctrl+o to
+[0m[39m[49m  [2m[37mexpand)[0m[39m[49m
+
+[97m●[39m The subagent didn't complete the
+  sleep. Its foreground [97msleep 60[39m was
+  blocked by the same rule that stopped
+  my [97msleep 45[39m earlier, so it returned
+  the error instead of "ok". It ran
+  nothing else and changed nothing.
+
+  If you just need a 60-second
+  background task, I can run [97msleep 60[39m
+  directly with [97mrun_in_background[39m, which
+  worked for the 40-second one.
+
+[32m●[39m Agent "Run sleep 60" finished[2m[37m · 3s[0m[39m[49m
+
+[37m────────────────────────────────────────
+[39m❯ 
+[37m────────────────────────────────────────
+[39m  [93m⏵⏵ auto mode on[2m[37m (shift+tab to cycle)[0m[39m[49m

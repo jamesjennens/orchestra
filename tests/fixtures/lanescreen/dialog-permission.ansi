@@ -1,0 +1,40 @@
+
+[31m ▐[40m▛███▛█[39m[49m   [1mClaude Code[0m[39m[49m [2m[37mv2.1.332[0m[39m[49m
+[31m▝▜[40m█████[49m█▀[39m  [2m[37mHaiku 5.5 · PLAN[0m[39m[49m
+[31m ▝▝   ▝▝ [39m  [2m[37m/TASK/work/probe[0m[39m[49m
+
+[31m▎[39m NOTICE-SCRUBBED
+  [2m[37m1 more notice hidden[0m[39m[49m [2m[37m(ctrl+o to expand)[0m[39m[49m
+
+[37m[40m❯ [97mUse the Bash tool once to run exactly: sleep 25; echo probe-done . Then reply with one word.[39m
+
+[49m  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command · [0m[95m[49m1 failed[2m[37m [0m[39m[49m
+
+[97m●[39m Blocked: the harness refused [97msleep 25; echo probe-done[39m and told me to use Monitor or a background job for waiting. I
+  didn't run it, and I didn't try to get around the block with a shorter sleep.
+
+[2m[37m✻[0m[39m[49m [2m[37mSautéed for 2s · done 7:27 AM[0m[39m[49m
+
+[37m[40m❯ [97mUse the Bash tool to run exactly: touch probe-file.txt . Then reply with one word.[39m
+
+[2m[37m[49m [0m[39m[49m Creating empty probe-file.txt in the working directory
+[2m[37m  ⎿  $ touch probe-file.txt[0m[39m[49m
+
+
+
+
+
+[97m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m [1m[97mBash command[0m[39m[49m
+ [1mTip: auto mode handles these prompts for you — choose "switch to auto mode" below[0m[39m[49m
+ [2m[37mCreate empty probe-file.txt in the working directory[0m[39m[49m
+[30m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m touch probe-file.txt
+[30m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m Do you want to proceed?
+ [97m❯[39m [2m[37m1. [0m[97m[49mYes[39m
+   [2m[37m2. [0m[39m[49mYes, and always allow access to [1m/TASK/work/probe[0m[39m[49m from this project
+   [2m[37m3. [0m[39m[49mYes, and switch to auto mode[2m[37m · auto mode handles these prompts for you[0m[39m[49m
+   [2m[37m4. [0m[39m[49mNo
+
+ [2m[37mEsc to cancel · Tab to amend[0m[39m[49m

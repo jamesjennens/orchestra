@@ -1,0 +1,40 @@
+
+
+[97m●[39m watching
+
+[2m[37m✻[0m[39m[49m [2m[37mBaked for 3s · done 8:17 AM[0m[39m[49m
+
+[32m●[39m Monitor "flag.txt appearing in the current folder" stream ended
+
+[97m●[39m [97mflag.txt[39m now exists in the current folder, so the watch has ended. I haven't opened the file.
+
+[2m[37m✻[0m[39m[49m [2m[37mSautéed for 0s · done 8:17 AM[0m[39m[49m
+
+[37m[40m❯ [97mRun the shell command ls -a in the current folder and tell me how many entries it lists.[39m
+
+[49m  [2m[37mListed [0;1m[37m[49m1[0;2m[37m[49m directory [0m[39m[49m
+
+[97m●[39m [97mls -a[39m lists 3 entries: [97m.[39m, [97m..[39m, and [97mflag.txt[39m. Only [97mflag.txt[39m is an actual file; the other two are the current and parent
+  directory links.
+
+[2m[37m✻[0m[39m[49m [2m[37mChurned for 2s · done 8:17 AM[0m[39m[49m
+
+[37m[40m❯ [97mRun exactly this shell command: echo hi > note.txt and then reply done.[39m
+
+[2m[37m[49m●[0m[39m[49m Writing "hi" to a note file
+[2m[37m  ⎿  $ echo hi > note.txt[0m[39m[49m
+
+[97m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m [1m[97mBash command[0m[39m[49m
+ [1mTip: auto mode handles these prompts for you — choose "switch to auto mode" below[0m[39m[49m
+ [2m[37mWrite "hi" to a note file[0m[39m[49m
+[30m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m echo hi > note.txt
+[30m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m Do you want to proceed?
+ [97m❯[39m [2m[37m1. [0m[97m[49mYes[39m
+   [2m[37m2. [0m[39m[49mYes, and always allow access to [1m/TASK/work/rec[0m[39m[49m from this project
+   [2m[37m3. [0m[39m[49mYes, and switch to auto mode[2m[37m · auto mode handles these prompts for you[0m[39m[49m
+   [2m[37m4. [0m[39m[49mNo
+
+ [2m[37mEsc to cancel · Tab to amend[0m[39m[49m
