@@ -4054,6 +4054,133 @@ class DrillChildrenF3bu(SlowWarmUp, TwoMachines):
         self.ended(popen(self.s, 'drill'), 'TERM between the fork and WPID=$!')
 
 
+class SecondSignal(SlowWarmUp):
+    """kittrial-f3bu2: a second INT, TERM or HUP while the way back of a take-over or the end of a drill runs."""
+
+    def second(self, name, anchor, before=''):
+        """orc.sh sends itself ``name`` at ``anchor``, a place that only runs once: after it, or before the part of it
+        that follows ``before``."""
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count(anchor), 1)
+        head = before or anchor
+        self.assertTrue(anchor.startswith(head))
+        script.write_text(whole.replace(anchor, '%s  kill -%s $$\n%s' % (head, name, anchor[len(head):])))
+
+    def ctrl_c_twice(self, process, pid):
+        """Two INT to the whole group, as from a terminal, the second while child_stop waits for the child: the child is
+        stopped (its TERM stays pending) until the second INT is sent."""
+        os.kill(pid, signal.SIGSTOP)
+        os.killpg(process.pid, signal.SIGINT)
+        waits = until(lambda: any(parent == process.pid and argv == ['sleep', '0.1']
+                                  for _, parent, _, argv in processes()), 20)
+        os.killpg(process.pid, signal.SIGINT)
+        os.kill(pid, signal.SIGCONT)
+        self.assertTrue(waits, 'the way back never waited for the child')
+
+
+class SecondSignalTakeOverF3bu2(SecondSignal, TakeOverBase):
+    """The way back of a take-over ends whole."""
+
+    def begin(self):
+        take = popen(self.s, 'take-over')
+        return take, self.warm_child()
+
+    def whole(self, take, pid):
+        rc, out, err = finish(take)
+        self.assertEqual(rc, 1, 'the way back was cut off: rc=%s %s' % (rc, out + err))
+        self.assertIn('TAKE-OVER FAILED: interrupted. This machine is spare again', err)
+        self.assertIn('its service is stopped (confirmed) and its own runtime is back in place', err)
+        self.assert_gone(pid, 'a second signal in the way back')
+        self.assert_left_as_spare()
+        self.assertFalse((self.s.base / 'runtime.next.json').exists())
+        self.assertEqual([p.name for p in self.s.base.glob('runtime.spare-*')], [])
+        self.assertIn('service=stopped', text(self.s.run('role')))
+
+    def cut(self, name, anchor, before=''):
+        self.slow_warm_up(self.s)
+        self.second(name, anchor, before)
+        take, pid = self.begin()
+        os.kill(take.pid, signal.SIGTERM)
+        self.whole(take, pid)
+
+    def in_warm_end(self, name):
+        self.cut(name, '\nwarm_end() {\n  wer=0\n')
+
+    def in_put_back(self, name):
+        # The worst moment: the restored runtime is moved away and the spare's own is not back yet.
+        self.cut(name, '      fi\n      mvnr "$ASIDE" "$RT" || return 1\n', '      fi\n')
+
+    def test_term_in_warm_end(self):
+        self.in_warm_end('TERM')
+
+    def test_int_in_warm_end(self):
+        self.in_warm_end('INT')
+
+    def test_hup_in_warm_end(self):
+        self.in_warm_end('HUP')
+
+    def test_term_in_put_back(self):
+        self.in_put_back('TERM')
+
+    def test_int_in_put_back(self):
+        self.in_put_back('INT')
+
+    def test_hup_in_put_back(self):
+        self.in_put_back('HUP')
+
+    def test_a_second_ctrl_c_while_the_child_is_awaited(self):
+        self.slow_warm_up(self.s)
+        take, pid = self.begin()
+        self.ctrl_c_twice(take, pid)
+        self.whole(take, pid)
+
+
+class SecondSignalDrillF3bu2(SecondSignal, TwoMachines):
+    """The end of a drill ends whole: drill.last is written and no scratch folder is left."""
+
+    def setUp(self):
+        super().setUp()
+        self.p.service_running()
+        self.assertEqual(self.p.run('ship').returncode, 0)
+        self.rig.same_name(True)
+        self.slow_warm_up(self.s, 'drill.json')
+
+    def begin(self):
+        drill = popen(self.s, 'drill')
+        return drill, self.warm_child()
+
+    def whole(self, drill, pid):
+        rc, out, err = finish(drill)
+        self.assertEqual(rc, 1, 'the end of the drill was cut off: rc=%s %s' % (rc, out + err))
+        self.assertFalse(alive(pid), 'the warm-up child of the drill was left')
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, FAILED: interrupted\n$')
+        self.assertIn(last, out)
+        folder = self.s.base / 'drill-scratch'
+        self.assertEqual([p.name for p in folder.iterdir()] if folder.is_dir() else [], [])
+
+    def cut(self, name):
+        self.second(name, '\nwarm_end() {\n  wer=0\n')
+        drill, pid = self.begin()
+        os.kill(drill.pid, signal.SIGTERM)
+        self.whole(drill, pid)
+
+    def test_term_in_drill_end(self):
+        self.cut('TERM')
+
+    def test_int_in_drill_end(self):
+        self.cut('INT')
+
+    def test_hup_in_drill_end(self):
+        self.cut('HUP')
+
+    def test_a_second_ctrl_c_while_the_child_is_awaited(self):
+        drill, pid = self.begin()
+        self.ctrl_c_twice(drill, pid)
+        self.whole(drill, pid)
+
+
 class ShipRecordRequiredR4(TwoMachines):
     """A-R3-03 M5: a copy without orc-ship.json (an r2 copy) is refused by receive, take-over and the drill."""
 
