@@ -7,7 +7,7 @@ Seven properties, each with a mutant in ``tests/decision_text_mutants.py``:
 * P3 a request is written before each real change of the text and for nothing else;
 * P4 a raw comment of the form is refused, and none counts as activity or as an answer;
 * P5 an answer over the bound is shortened, keeps the newest version and says so;
-* P6 a change of a decision's text with ``--no-history`` is refused;
+* P6 no write through the kit ends the versions of a decision: a flag that does is refused on its own too, and on ``create``;
 * P7 a decision is known by every name bd takes for the type, before and after the write.
 
 The host and the web are driven through the real endpoint over a small scripted bd, which answers as bd 1.2.2 was
@@ -174,6 +174,11 @@ class HostCase(Case):
         with self.tracker() as state:
             return state['rows'][name]
 
+    def stop_keeping(self, name='pp-d1'):
+        """The row's versions ended before: by a flag given past the kit, or through an older kit."""
+        with self.tracker() as state:
+            state['unkept'].append(name)
+
     def fail_at(self, *words):
         with self.tracker() as state:
             state['fail'] = list(words)
@@ -272,7 +277,7 @@ class VersionTests(HostCase):
 
     def test_a_tracker_that_stopped_keeping_versions_is_said(self):
         self.make()
-        self.update('pp-d1', '--status', 'open', '--no-history')
+        self.stop_keeping()
         self.update('pp-d1', '--title', 'Second title')
         read = self.words()
         self.assertEqual(['First title'], [item['title'] for item in read['versions']])
@@ -440,6 +445,107 @@ class RequestTests(HostCase):
                     self.assertIn(flag.split('=')[0], answer['stderr'])
                 self.assertEqual(('First title', []), (self.row()['title'], self.asked()))
         self.assertEqual([], self.written())
+
+    def refused_for_good(self, answer, flag):
+        self.assertEqual((2, 422), (answer['returncode'], answer.get('delegation_status')), answer)
+        self.assertIn(flag.split('=')[0], answer['stderr'])
+        self.assertIn('stop keeping versions of it for good', answer['stderr'])
+
+    def test_a_flag_that_ends_the_versions_is_refused_without_a_change_of_the_text(self):
+        self.make()
+        self.make('pp-l1', issue_type='task', labels=['decision'])
+        self.make('pp-t1', issue_type='task')
+        for flag in ('--no-history', '--no-history=true', '--no-history=false', '--history', '--history=false', '--persistent',
+                     '--persistent=0', '--ephemeral=false'):
+            for args in (['pp-d1', flag], ['pp-l1', flag], ['pp-t1', 'pp-d1', flag], ['pp-d1', '--status', 'open', flag],
+                         ['pp-d1', '--title', 'First title', flag], ['pp-l1', '--remove-label', 'decision', flag],
+                         ['pp-d1', '--type', 'task', flag]):
+                with self.subTest(args=args):
+                    self.refused_for_good(self.bd('update', *args), flag)
+        self.assertEqual([], self.written())
+        self.assertEqual([], self.asked())
+
+    def test_the_flag_is_refused_on_a_row_that_the_same_call_makes_a_decision(self):
+        self.make('pp-t1', issue_type='task')
+        for flag in ('--no-history', '--history', '--persistent', '--ephemeral=false'):
+            for kind in (['--type', 'decision'], ['-t', 'dec'], ['--type=ADR'], ['--add-label', 'decision'], ['--set-labels', 'a,decision']):
+                with self.subTest(flag=flag, kind=kind):
+                    self.refused_for_good(self.bd('update', 'pp-t1', *kind, flag), flag)
+        self.assertEqual(([], 'task'), (self.written(), self.row('pp-t1')['issue_type']))
+
+    def test_an_ephemeral_row_keeps_the_sentence_of_the_older_guard(self):
+        self.make()
+        for flag in ('--ephemeral', '--ephemeral=true'):
+            answer = self.bd('update', 'pp-d1', flag)
+            self.assertEqual(2, answer['returncode'])
+            self.assertIn('making an existing row ephemeral', answer['stderr'])
+        self.refused_for_good(self.bd('update', 'pp-d1', '--ephemeral=false'), '--ephemeral')
+
+    def test_the_flags_stay_allowed_on_other_rows_and_no_ordinary_write_reads_a_row_again(self):
+        self.make()
+        self.make('pp-t1', issue_type='task')
+        for args in (['pp-t1', '--no-history'], ['pp-t1', '--persistent', '--title', 'Another title'], ['pp-d1', '--status', 'open'],
+                     ['pp-d1', '--type', 'task'], ['pp-d1', '--type', 'decision']):
+            self.update(*args)
+        self.assertEqual(['update'] * 5, self.written())
+        with self.tracker() as state:
+            # The attestation guard has a read of its own; this is the one a request needs.
+            self.assertEqual([], [call for call in state['calls'] if call[-2:] == ['--include-comments', '--json']])
+
+    def test_a_decision_whose_versions_ended_before_can_still_be_changed(self):
+        self.make()
+        self.stop_keeping()
+        self.update('pp-d1', '--title', 'Second title')
+        self.update('pp-d1', '--status', 'open')
+        self.assertEqual(('Second title', 1), (self.row()['title'], len(self.asked())))
+        read = self.words()
+        self.assertEqual(['First title'], [item['title'] for item in read['versions']])
+        self.assertIn('stopped keeping versions', read['versions_note'])
+        self.refused_for_good(self.bd('update', 'pp-d1', '--history'), '--history')
+
+    def created(self):
+        with self.tracker() as state:
+            return [call for call in state['calls'] if call[0] == 'create']
+
+    def test_a_new_decision_without_versions_is_refused(self):
+        self.make('pp-p1', issue_type='task', labels=['decision'])
+        for flag in ('--no-history', '--no-history=true', '--ephemeral', '--ephemeral=1'):
+            for kind in (['--type', 'decision'], ['-t', 'dec'], ['--type=ADR'], ['--type', 'task', '--type', 'adr'],
+                         ['-l', 'a,decision'], ['--label', 'decision'], ['--labels', 'a', '--labels', 'decision'],
+                         ['--parent', 'pp-p1'], ['--parent', 'pp-p1', '--no-inherit-labels=false'],
+                         ['--type', 'decision', '--dry-run']):
+                with self.subTest(flag=flag, kind=kind):
+                    answer = self.bd('create', 'A title', *kind, flag)
+                    self.assertEqual((2, 422), (answer['returncode'], answer.get('delegation_status')), answer)
+                    self.assertIn(flag.split('=')[0], answer['stderr'])
+                    self.assertIn('no versions of it', answer['stderr'])
+        self.assertEqual(([], []), (self.created(), self.written()))
+
+    def test_a_parent_that_cannot_be_read_again_makes_no_row(self):
+        words = self.module()
+
+        def locked(argv):
+            raise ValueError('the database is locked')
+        for run in (locked, lambda argv: '[]', lambda argv: '[{"id": "pp-p1"}, {"id": "pp-p2"}]'):
+            try:
+                words.ask(run, ['create', 'A title', '--parent', 'pp-p1', '--no-history'], {}, [])
+                self.fail('the row would have been made')
+            except words.Refusal as refused:
+                self.assertEqual(503, refused.status)
+                self.assertIn('Nothing was written', str(refused))
+
+    def test_every_other_new_row_is_made_as_before(self):
+        self.make('pp-p1', issue_type='task', labels=['decision'])
+        self.make('pp-t1', issue_type='task')
+        calls = (['--no-history'], ['--ephemeral', '--type', 'task'], ['--type', 'decision'], ['--type', 'decision', '--no-history=false'],
+                 ['--type', 'dec', '--no-history', '--no-history=false'], ['--parent', 'pp-p1'], ['--parent', 'pp-t1', '--no-history'],
+                 ['--parent', 'pp-p1', '--no-inherit-labels', '--no-history'], ['--deps', 'pp-p1', '--no-history'],
+                 ['--type', 'decision', '--description', '--no-history'])
+        for args in calls:
+            with self.subTest(args=args):
+                answer = self.bd('create', 'A title', *args)
+                self.assertEqual(0, answer['returncode'], answer)
+        self.assertEqual((len(calls), []), (len(self.created()), self.written()))
 
     def test_a_text_from_standard_input_is_refused_for_a_decision(self):
         self.make()
@@ -806,6 +912,14 @@ class RealBdDecisionTextTests(Case):
         issue = self.make()
         self.assertEqual(2, self.host('bd', 'update', issue, '--title', 'Second title', '--no-history')['returncode'])
         self.assertEqual(['First title'], [item['title'] for item in self.words(issue)['versions']])
+
+    def test_a_flag_that_ends_the_versions_is_refused_alone_and_the_next_change_is_kept(self):
+        issue = self.make()
+        for flag in ('--no-history', '--history', '--persistent', '--ephemeral', '--ephemeral=false'):
+            self.assertEqual(2, self.host('bd', 'update', issue, flag)['returncode'], flag)
+        self.assertEqual(0, self.host('bd', 'update', issue, '--title', 'Second title')['returncode'])
+        read = self.words(issue)
+        self.assertEqual((['Second title', 'First title'], None), ([item['title'] for item in read['versions']], read['versions_note']))
 
     def test_a_row_bd_stopped_keeping_versions_of_is_said(self):
         issue = self.make()
