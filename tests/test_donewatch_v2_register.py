@@ -855,15 +855,15 @@ class CommandTests(Case):
         rig.write(state, json.dumps({'schema': 1, 'watches': []}))
         self.assertEqual(0, rig.main('list')[0])
 
-    def test_run_is_refused_and_changes_nothing(self):
+    def test_run_with_an_interval_out_of_range_changes_nothing(self):
         rig = Rig(self, SAMPLE + '\n')
         before = rig.files()
         with mock.patch.object(donewatch.Watcher, 'run_pass', side_effect=AssertionError('a pass ran')), \
-                mock.patch.object(donewatch.Runner, '__call__', side_effect=AssertionError('a call was made')):
-            for command in (['run'], ['run', '--once'], ['run', '--interval', '60', '--once'],
-                            ['run', '--interval', '99999999']):
+                mock.patch.object(donewatch, 'launch', side_effect=AssertionError('a program was started')):
+            for command in (['run', '--once', '--interval', '59'], ['run', '--once', '--interval', '301'],
+                            ['run', '--once', '--interval', '99999999']):
                 with self.subTest(command=command):
-                    self.check_refused(2, 'run is not part of register mode yet', rig.main(*command))
+                    self.check_refused(2, 'from 60 to 300 seconds', rig.main(*command))
         self.assertEqual(before, rig.files())
 
     def test_list_says_what_is_known_and_what_is_not(self):
