@@ -420,6 +420,10 @@ def merge_slot_sentence(task):
     """What a write on the slot is told, on every path."""
     return '%s is the project\'s merge slot, an internal record, not a task'%task
 
+#: Said to an acquire by the holder itself when the recorded context is not the one asked for.
+HELD_DIFFERENTLY='Already held with different or missing context; inspect before handoff'
+
+
 def merge_slot_missing(state):
     """True when a native merge-slot check reports no slot for this project.
 
@@ -739,7 +743,7 @@ def apply_native(p, actor, run, project, operators=None, coordinator_writes=Fals
     if not state.get('available'):
         if state.get('holder')==actor:
             if not isinstance(context,dict) or context_identity(context)!=context_identity(desired):
-                raise ValueError('Already held with different or missing context; inspect before handoff')
+                raise ValueError(HELD_DIFFERENTLY)
             return {'acquired':True,'reconciled':True,'context':context}
         return {'acquired':False,'holder':state.get('holder')}
     # Validate task exists before reserving; check native state on retry.
