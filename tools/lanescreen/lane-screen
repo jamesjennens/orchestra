@@ -8,6 +8,7 @@ if sys.version_info < (3, 10):
                      'Nothing was carried out. Run it with Python 3.10 or newer.\n'
                      % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
     sys.exit(2)
+sys.dont_write_bytecode = True  # it writes no file: also no .pyc in a writable checkout (A-12)
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))

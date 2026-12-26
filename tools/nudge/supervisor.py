@@ -103,7 +103,8 @@ class Terminal:
         """The processes of the terminal's foreground process group as ``(name, program)`` pairs, or ``None`` when
         they cannot be read. ``name`` is the process's own short name and ``program`` the path of its program file
         (``None`` if unreadable). A read method for tools/lanescreen (kittrial-v0ym R8): a lane's start script is the
-        pane's command, and the harness runs as its child. No command line and no environment is read."""
+        pane's command, and the harness runs as its child. No command line and no environment is read. A process
+        that is stopped or dead (state T, t, Z, X or x) is no member (R11)."""
         return None
 
     def type_line(self, text):
@@ -239,8 +240,10 @@ class TmuxTerminal(Terminal):
 
     #: Where the process table is read; a test points it at a fake one. Without it (not Linux), nothing is read.
     proc = '/proc'
-    #: At most this many processes of the pane are looked at.
+    #: At most this many processes of the pane are looked at, the nearest first.
     GROUP_LIMIT = 512
+    #: The states of a process that can read no input: stopped, traced, zombie, dead (R11).
+    NOT_LIVE = ('T', 't', 'Z', 'X', 'x')
 
     def foreground_group(self):
         found = self._pane()
@@ -255,28 +258,32 @@ class TmuxTerminal(Terminal):
             # Only the pane's own process and its descendants are read: /proc/PID/stat for the name and the groups,
             # /proc/PID/exe for the program file. The foreground group of the pane's terminal is in the stat of
             # the pane's process (its tpgid).
+            # The tree is read the nearest first (A-06), and a child counts only while its parent is the process that
+            # listed it: a number that was used again for another process is not followed.
             first = self._stat(words[2])
-            if first is None or first[2] <= 0:
+            if first is None or first[4] <= 0:
                 return None
-            foreground, seen, todo, members = first[2], set(), [words[2]], []
-            while todo and len(seen) < self.GROUP_LIMIT:
-                pid = todo.pop()
+            foreground, seen, todo, members, position = first[4], set(), [(words[2], None)], [], 0
+            while position < len(todo) and len(seen) < self.GROUP_LIMIT:
+                pid, parent = todo[position]
+                position += 1
                 if pid in seen:
                     continue
                 seen.add(pid)
                 facts = self._stat(pid)
-                if facts is None:
+                if facts is None or (parent is not None and facts[2] != parent):
                     continue
-                name, group, _ = facts
-                if group == foreground:
+                state, name, _, group, _ = facts
+                if group == foreground and state not in self.NOT_LIVE:
                     members.append((name, self._program(pid)))
-                todo.extend(self._children(pid))
+                todo.extend((child, int(pid)) for child in self._children(pid))
             return members
         except OSError:
             return None
 
     def _stat(self, pid):
-        """``(name, process group, foreground group of its terminal)`` from /proc/PID/stat, or ``None``."""
+        """``(state, name, parent, process group, foreground group of its terminal)`` from /proc/PID/stat, or
+        ``None``."""
         try:
             with open(os.path.join(self.proc, pid, 'stat'), 'rb') as handle:
                 text = handle.read().decode('utf-8', 'replace')
@@ -287,7 +294,7 @@ class TmuxTerminal(Terminal):
         if not close or '(' not in head or len(fields) < 6:
             return None
         try:
-            return head.partition('(')[2], int(fields[2]), int(fields[5])
+            return fields[0], head.partition('(')[2], int(fields[1]), int(fields[2]), int(fields[5])
         except ValueError:
             return None
 

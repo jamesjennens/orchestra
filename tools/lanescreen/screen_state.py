@@ -18,10 +18,15 @@ Only Claude Code is confirmed; any other harness reads ``UNKNOWN unconfirmed``.
 
 It reads and nothing else: it calls only the read methods of the terminal, and never prints or returns the text of
 the box, only how many characters it shows. Nothing here imports a POSIX-only module.
+
+Exit code 0 is answered only when the lane is sure to be at an empty prompt; every doubt is UNKNOWN (round 3): the
+pane is held once, an empty prompt needs two equal readings, and an escape that is not known, a blank in the box or a
+pane narrower than 60 columns is UNKNOWN.
 """
 import collections
 import os
 import re
+import time
 
 STATES = ('AT_PROMPT', 'WORKING', 'BACKGROUND', 'DIALOG', 'INPUT_PAUSED', 'UNAVAILABLE', 'PANE_BLOCKED', 'NO_PANE',
           'UNKNOWN')
@@ -44,9 +49,11 @@ DIALOG_ROWS = ('Esc to cancel · Tab to amend',
                'Enter to confirm · Esc to cancel')
 #: A full rule: the box is drawn between the last two of them.
 RULE = re.compile('─{20,}')
-#: The narrowest pane recorded. At 40 columns the footer already drops hints without a "…" (it dropped
-#: "↓ to manage" beside a running agent), so a narrower pane is not read.
-NARROWEST = 40
+#: The narrowest pane read (R16). At 40 columns the footer already drops hints without a "…" (it dropped
+#: "↓ to manage" beside a running agent), so a pane narrower than 60, the next width recorded, is not read.
+NARROWEST = 60
+#: R13: the pause between the two readings that an empty prompt needs, in seconds.
+SECOND_READING = 0.2
 #: The first cell of the box: the prompt, or "!" in shell mode, then a no-break space.
 MARKERS = ('❯', '!')
 NBSP = '\xa0'
@@ -72,7 +79,11 @@ VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 PANEL_HEAD = re.compile(r'  ● main')
 PANEL_ROW = re.compile(r'  [◯●] \S.*')
 SGR = re.compile(r'\x1b\[([0-9;:]*)m')
-OTHER_ESCAPE = re.compile(r'\x1b(\[[0-9;:?]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|.)')
+#: Every other escape: a whole CSI, OSC or two-byte escape is taken out, else the escape character alone. None of
+#: them is known (R10): the dim state after it is not known either.
+OTHER_ESCAPE = re.compile(r'\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[ -/]*[0-~])')
+#: The two kinds of extended colour after 38, 48 or 58, and how many parameters each takes with it (5;N, 2;R;G;B).
+COLOUR_ARGUMENTS = {5: 2, 2: 4}
 
 
 def unknown(reason):
@@ -86,60 +97,87 @@ def exit_code(classification):
 
 
 def cells(styled):
-    """The rows of a ``capture-pane -p -e`` screen as lists of ``(character, dim)``.
+    """The rows of a ``capture-pane -p -e`` screen as lists of ``(character, dim)``; see ``scan``."""
+    return scan(styled)[0]
+
+
+def scan(styled):
+    """``(rows, doubts)`` of a ``capture-pane -p -e`` screen: the rows as lists of ``(character, dim)``, and the
+    numbers of the rows that hold an escape that is not known, or a control character (R10, R14).
 
     tmux writes each attribute change once, so the state carries over from one row to the next. Only the dim
-    attribute (SGR 2, ended by 0 or 22) is followed; colours and other escapes are dropped."""
-    rows, row, dim = [], [], False
+    attribute (SGR 2, ended by 0 or 22) is followed; colours and the other attributes are dropped. After an escape
+    that is not known, ``dim`` is ``None`` (not known) until an SGR sets or ends it."""
+    rows, row, dim, doubts = [], [], False, set()
     position = 0
     while position < len(styled):
         char = styled[position]
         if char == '\x1b':
             found = SGR.match(styled, position)
             if found:
-                dim = _dim_after(found.group(1), dim)
-                position = found.end()
-                continue
-            other = OTHER_ESCAPE.match(styled, position)
-            position = other.end() if other else position + 1
+                known, dim = _dim_after(found.group(1), dim)
+            else:
+                found, known, dim = OTHER_ESCAPE.match(styled, position), False, None
+            position = found.end() if found else position + 1
+            if not known:
+                doubts.add(len(rows))
             continue
         if char == '\n':
             rows.append(row)
             row = []
-        elif char != '\r':
+        elif char < ' ' or '\x7f' <= char <= '\x9f':
+            doubts.add(len(rows))   # a carriage return or another control character: tmux never shows one
+        else:
             row.append((char, dim))
         position += 1
     rows.append(row)
-    return rows
+    return rows, doubts
 
 
 def _dim_after(parameters, dim):
-    codes = [part for part in re.split('[;:]', parameters)] if parameters else ['0']
-    skip = 0
-    for index, code in enumerate(codes):
-        if skip:
-            skip -= 1
+    """``(known, dim)`` after one SGR escape with these parameters (ruling R10).
+
+    The parameters are split at ";". One with ":" is one parameter with its own parts (4:2, 38:2::R:G:B) and never
+    changes dim. Numbers are numbers (022 is 22, 000 is 0) and an empty parameter is 0. 38, 48 and 58 take their
+    arguments (5;N or 2;R;G;B) with them; without them, or of another kind, the escape is not known."""
+    parameters = parameters.split(';')
+    index = 0
+    while index < len(parameters):
+        parameter = parameters[index]
+        index += 1
+        if ':' in parameter:
             continue
-        if code in ('38', '48', '58'):
-            # An extended colour: 5;N or 2;R;G;B follow and are no attributes of their own.
-            follows = codes[index + 1] if index + 1 < len(codes) else ''
-            skip = 2 if follows == '5' else 4 if follows == '2' else 0
-        elif code in ('', '0', '00'):
+        code = int(parameter or '0')
+        if code in (38, 48, 58):
+            kind = parameters[index] if index < len(parameters) else None
+            count = COLOUR_ARGUMENTS.get(int(kind or '0')) if kind is not None and ':' not in kind else None
+            taken = parameters[index:index + count] if count else []
+            if not count or len(taken) != count or any(':' in argument for argument in taken):
+                return False, None
+            index += count
+        elif code in (0, 22):
             dim = False
-        elif code in ('2', '02'):
+        elif code == 2:
             dim = True
-        elif code == '22':
-            dim = False
-    return dim
+    return True, dim
 
 
 def _text(row):
     return ''.join(char for char, _ in row)
 
 
-def classify(terminal, setting):
+def classify(terminal, setting, wait=SECOND_READING):
     """One state for the terminal of one lane. ``setting['harness']`` is the name of the harness's process;
-    ``setting.get('family', setting['harness'])`` says whose signs apply. Only read methods are called."""
+    ``setting.get('family', setting['harness'])`` says whose signs apply. Only read methods are called.
+
+    The pane is held once (R12): every later read is made on what ``terminal.held()`` returned. AT_PROMPT with an
+    empty box is answered only if a second reading, ``wait`` seconds later, gives the same, with the harness checked
+    again after that screen was read (R13); every other answer is given on one reading."""
+    held = getattr(terminal, 'held', None)
+    if callable(held):
+        terminal = held()
+        if terminal is None:
+            return Classification('NO_PANE', None, None)
     if not terminal.exists():
         return Classification('NO_PANE', None, None)
     if terminal.blocked():
@@ -151,6 +189,24 @@ def classify(terminal, setting):
         return unknown('unconfirmed')
     if not harness_in_front(terminal, terminal.foreground(), setting):
         return unknown('not-harness')
+    first = _reading(terminal)
+    if first != EMPTY_PROMPT:
+        return first
+    time.sleep(wait)
+    second = _reading(terminal)
+    if second != first:
+        return unknown('changed')
+    if not harness_in_front(terminal, terminal.foreground(), setting):
+        return unknown('not-harness')
+    if terminal.blocked():
+        return unknown('changed')
+    return first
+
+
+EMPTY_PROMPT = Classification('AT_PROMPT', None, None)
+
+
+def _reading(terminal):
     styled = getattr(terminal, 'styled_screen', None)
     screen = styled() if callable(styled) else None
     if not screen:
@@ -161,7 +217,7 @@ def classify(terminal, setting):
 
 def claude_screen(styled):
     """The state that a Claude Code screen shows, from its footer, its box and a dialog's last row."""
-    rows = cells(styled)
+    rows, doubts = scan(styled)
     plain = [_text(row).rstrip(' ') for row in rows]
     filled = [index for index, text in enumerate(plain) if text.strip()]
     if not filled:
@@ -177,11 +233,17 @@ def claude_screen(styled):
     if len(rules) < 2:
         return unknown('no-box')
     top, bottom = rules[-2], rules[-1]
-    widest = max(len(text) for text in plain)
-    if len(plain[top]) != len(plain[bottom]) or len(plain[bottom]) < widest:
-        return unknown('no-box')
+    if len(plain[top]) != len(plain[bottom]):
+        return unknown('no-box')   # P18: the two rules of a box have one length
+    if len(plain[bottom]) < max(len(text) for text in plain):
+        return unknown('no-box')   # P17: a screen wider than its rules is no box
     if len(plain[bottom]) < NARROWEST:
         return unknown('narrow')
+    inside = range(top + 1, bottom)
+    if any(index in doubts for index in inside) or any(dim is None for index in inside for _, dim in rows[index]):
+        return unknown('box')      # P12: an escape that is not known, or a dim state it left unknown
+    if any(index in doubts for index in range(bottom, len(rows))) or top in doubts:
+        return unknown('footer')
     box = _box(rows[top + 1:bottom])
     if box is None:
         return unknown('box')
@@ -215,11 +277,13 @@ def harness_in_front(terminal, foreground, setting):
     """Whether the harness is in the terminal's foreground (ruling R8). The pane's command is the harness itself, or
     a shell or a version-named process whose foreground process group holds Claude Code. What cannot be read is no."""
     name = os.path.basename(foreground or '')
-    if name and name == setting['harness'] and name not in SHELLS:
-        return True
+    group = getattr(terminal, 'foreground_group', None)
+    if name and name == setting['harness'] and name not in SHELLS and not VERSION.fullmatch(name):
+        # R11: the name decides only when the process table cannot be read; a stopped or dead harness is no member.
+        members = group() if callable(group) else None
+        return members is None or any(member == name or is_claude(member, program) for member, program in members)
     if name not in SHELLS and not VERSION.fullmatch(name):
         return False
-    group = getattr(terminal, 'foreground_group', None)
     members = group() if callable(group) else None
     return any(is_claude(member, program) for member, program in members or ())
 
@@ -255,9 +319,11 @@ def _box(rows):
     marker, marker_dim = rows[0][0]
     for row in rows[1:]:
         if _text(row[:2]).strip(' '):
-            return None  # a wrapped or further line of the box is indented by two spaces
+            return None  # P19: a wrapped or further line of the box is indented by two spaces
     pieces, dim_text = [], []
-    for row in rows:
+    for index, row in enumerate(rows):
+        if _blanks(row, index):
+            return None  # P16 (R14): an empty box cannot be told from blanks that were typed
         lit = ''.join(char for char, dim in row[2:] if not dim).strip(' ')
         if lit:
             pieces.append(lit)
@@ -267,6 +333,17 @@ def _box(rows):
         typed += 1  # the "!" is typed text too: a line typed in shell mode would run as a command
     queued = marker_dim and not pieces and ' '.join(part for part in dim_text if part) == QUEUED_HINT
     return marker, marker_dim, typed, queued
+
+
+def _blanks(row, index):
+    """Whether a row of the box holds lit characters that are only blanks, or is a further row with nothing but
+    blanks (R14). Blanks at the end of a row that tmux does not deliver cannot be seen."""
+    lit = [char for char, dim in row[2:] if not dim]
+    return bool(lit and all(_blank(char) for char in lit)) or bool(index and all(_blank(char) for char, _ in row[2:]))
+
+
+def _blank(char):
+    return char.isspace() or not char.isprintable()
 
 
 def _mode_of(text):
@@ -296,23 +373,31 @@ def _footer(rows):
         if not rest.startswith(' · '):
             return 'footer'
         rest = rest[3:]
-        segment, _, tail = rest.partition(' · ')
-        rest = ' · ' + tail if tail else ''
+        segment, separator, tail = rest.partition(' · ')
+        rest = separator + tail
         if segment not in HINTS + (WORKING_SIGN, BACKGROUND_SIGN) and _counts(segment) is None:
             return 'footer'
         segments.append(segment)
     after = [row for row in rows[index + 1:] if row.strip()]
     panel = False
     if after:
-        if not PANEL_HEAD.fullmatch(after[0]) or not all(PANEL_ROW.fullmatch(row) for row in after[1:]):
+        if not PANEL_HEAD.fullmatch(after[0]):
             return 'footer'
+        if not all(PANEL_ROW.fullmatch(row) for row in after[1:]):
+            return 'footer'   # P20: under the footer stand only rows of the agent panel
         panel = True
     return mode, segments, panel
 
 
 SOCKET = re.compile(r'[A-Za-z0-9_-]{1,64}')
-#: What tmux says when the server or the target is not there: that is NO_PANE, not a failure of tmux.
-ABSENT = ('no server running', "can't find", 'error connecting to')
+#: What tmux says when the server or the target is not there: that is NO_PANE, not a failure of tmux. A socket that
+#: is there but refused (Permission denied) is a failure of tmux (A-11).
+ABSENT = ('no server running', "can't find")
+NO_SOCKET = ('error connecting to', '(No such file or directory)')
+
+
+def _absent(said):
+    return any(phrase in said for phrase in ABSENT) or all(phrase in said for phrase in NO_SOCKET)
 
 
 def _terminal_class():
@@ -324,22 +409,27 @@ def _terminal_class():
 
     class ScreenTerminal(supervisor.TmuxTerminal):
         """The supervisor's tmux adapter on a named server (``tmux -L``). It is used for reading only, and it
-        remembers whether tmux itself failed (not started, timed out, or answered an error other than absence)."""
+        remembers whether tmux itself failed (not started, timed out, or answered an error other than absence).
+        The copy that ``held()`` makes shares that memory."""
 
         def __init__(self, target, tmux='tmux', socket=None):
             super().__init__(target, tmux)
-            self.socket, self.failed = socket, False
+            self.socket, self.failures = socket, []
+
+        @property
+        def failed(self):
+            return bool(self.failures)
 
         def _run(self, *args):
             command = [self.tmux] + (['-L', self.socket] if self.socket else []) + list(args)
             try:
                 done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
             except (OSError, subprocess.SubprocessError):
-                self.failed = True
+                self.failures.append(args[0])
                 raise
             said = done.stderr.decode('utf-8', 'replace')
-            if done.returncode != 0 and not any(phrase in said for phrase in ABSENT):
-                self.failed = True
+            if done.returncode != 0 and not _absent(said):
+                self.failures.append(args[0])
             return done.returncode, done.stdout.decode('utf-8', 'replace')
 
     return supervisor, ScreenTerminal

@@ -4,6 +4,8 @@
 It reads the tmux pane and nothing else. It types nothing, starts nothing again, needs no new permission, writes no
 file, and never prints the text that waits in the input box (only how many characters it shows).
 
+**0 is answered only when the lane is sure to be at an empty prompt; every doubt is UNKNOWN.**
+
 ```
 lane-screen =SESSION: --harness claude [-L SOCKET] [--process NAME] [--json]
 ```
@@ -11,9 +13,18 @@ lane-screen =SESSION: --harness claude [-L SOCKET] [--process NAME] [--json]
 Run it as the lane's user, against that user's own tmux server (`-L` names it). The target is exact: `=SESSION:` or a
 `%N` pane id. `--process` is the name tmux shows as the pane's current command, if it is not the harness's name; a
 shell is never enough by its name (see below).
-In Python, `screen_state.classify(terminal, setting)` gives the same answer as `Classification(state, line, detail)`;
-`terminal` is a `Terminal` of `tools/nudge/supervisor.py`, of which it calls only the read methods (`exists`,
-`blocked`, `blocked_detail`, `foreground`, `foreground_group`, `styled_screen`).
+In Python, `screen_state.classify(terminal, setting, wait=0.2)` gives the same answer as
+`Classification(state, line, detail)`; `terminal` is a `Terminal` of `tools/nudge/supervisor.py`, of which it calls
+only the read methods (`held`, `exists`, `blocked`, `blocked_detail`, `foreground`, `foreground_group`,
+`styled_screen`).
+
+- **One pane.** The pane is held once (`terminal.held()`), and every later read is made on what that returned, so
+  that a session whose active pane changes, or a server started anew, never mixes two panes in one answer. No pane
+  then is `NO_PANE`. A terminal without `held()` is used as it is.
+- **Two readings for a 0.** `AT_PROMPT` with an empty box is answered only if a second reading, `wait` seconds later
+  (0.2 by default) on the held pane, gives the same state, with the harness checked again after that screen was read.
+  Otherwise the answer is `UNKNOWN changed`: a screen caught in the middle of a redraw. Every other answer is given on
+  one reading.
 
 ## States and exit codes
 
@@ -35,13 +46,17 @@ In Python, `screen_state.classify(terminal, setting)` gives the same answer as `
 **Every code but 0 means: do not type.** `--json` prints `{"state", "detail", "line", "exit"}` instead of the line.
 
 The reasons of `UNKNOWN`: `unconfirmed` (a harness whose screens were not recorded: Codex and agy for now),
-`not-harness` (another program is in the foreground, or the harness under a start script cannot be found), `no-style` (the terminal gave no escapes), `cut` (the footer
-was cut off with `…`), `narrow` (a pane narrower than 40 columns, the narrowest recorded), `footer`, `box`, `no-box`
-(a footer, box or layout not recognised), `conflict` (two signs disagree), `blank`.
+`not-harness` (another program is in the foreground, or the harness is stopped, dead or cannot be found),
+`no-style` (the terminal gave no escapes), `cut` (the footer was cut off with `…`), `narrow` (a pane narrower than
+60 columns), `changed` (the second reading differed), `footer`, `box`, `no-box` (a footer, box or layout not
+recognised, or an escape that is not known), `conflict` (two signs disagree), `blank`.
 
 ## Is the harness in the foreground?
 
-tmux names the pane's current command. If that is the harness (`claude`), it is in the foreground. Many lanes are
+tmux names the pane's current command. If that is the harness (`claude`), it is in the foreground, unless the
+process table can be read and shows no live harness in the pane's foreground process group: a harness that was
+stopped (`SIGSTOP`, state `T` or `t`) or is dead (`Z`, `X`, `x`) reads `UNKNOWN not-harness`. A harness name that
+looks like a version is never enough by its name. Many lanes are
 started by a script, so the pane's command is a shell (`sh`, `bash`, `dash`, `zsh`) and the harness runs as its child.
 Then the harness counts only if a process of the pane's **foreground process group** is Claude Code: named `claude`,
 or named by a version number (three numbers with dots, as newer versions name their process) **and** with its program
@@ -50,16 +65,27 @@ pane's command itself is a version number.
 
 Only the pane's own process and its descendants are read, and of them only `/proc/PID/stat` (the name and the process
 groups) and the link `/proc/PID/exe` (the program file): never a command line or an environment, which can hold a
-secret. A shell whose harness has ended reads `UNKNOWN not-harness`, and so does anything that cannot be read. Without
-`/proc` (not Linux) only the name `claude` counts.
+secret. The nearest processes are read first (at most 512), and a child counts only while its parent is the process
+that listed it, so that a process number used again is not followed. A process that is stopped or dead is no member
+of the group. A shell whose harness has ended reads `UNKNOWN not-harness`, and so does anything that cannot be read.
+Without `/proc` (not Linux) only the name `claude` counts.
 
 ## How it reads Claude Code
 
 Only three places decide, and every state needs a positive sign there:
 
-- the **box**: the rows between the last two full-width `─` rules. It starts with `❯` and a no-break space (`!` in
-  shell mode). Text that is not dim is typed; dim text is a suggestion or a hint. The `❯` itself is dim while a turn
-  runs, also when typing has taken `esc to interrupt` out of the footer.
+- the **box**: the rows between the last two full-width `─` rules, which have one length, no shorter than any other
+  row of the screen, and at least 60 columns. It starts with `❯` and a no-break space (`!` in shell mode); every
+  further row is indented by two spaces. Text that is not dim is typed; dim text is a suggestion or a hint. The `❯`
+  itself is dim while a turn runs, also when typing has taken `esc to interrupt` out of the footer.
+- **dim** is the SGR attribute 2 only, ended by 0 or 22. The parameters of an escape are split at `;`; one with `:`
+  (`4:2`, `38:2::R:G:B`) is one parameter with its own parts and never changes dim. Numbers are numbers (`022` is 22,
+  `000` is 0) and an empty parameter is 0. 38, 48 and 58 take their arguments (`5;N` or `2;R;G;B`) with them. Any
+  other escape, one that is cut off, or a control character such as a bare carriage return is not known: in the box,
+  or while the dim state it left is not known, the answer is `UNKNOWN box`; under the box, `UNKNOWN footer`.
+- **blanks in the box**: lit characters that are only blanks, or a further row with nothing but blanks, are
+  `UNKNOWN box`: an empty box cannot be told from blanks that were typed. No recorded empty prompt or suggestion of
+  2.1.332 has such a row.
 - the **footer**: the rows under the lower rule. The row that decides starts with the permission mode
   (`⏸ manual mode on`, `⏵⏵ accept edits on`, `⏸ plan mode on`, `⏵⏵ auto mode on`, `⏵⏵ bypass permissions on`,
   `! for shell mode`); a custom status line stands above it and never decides. `esc to interrupt` is WORKING.
@@ -79,7 +105,18 @@ Text further up (the model's answer, a "1 shell still running" line at the end o
 - Whose text is in the box, or whether text typed while WORKING will be sent as a queued message.
 - An expired login on an idle lane, which shows nothing until something is sent.
 - A footer, box or dialog it has not seen: a new version that moved a sign reads UNKNOWN, never AT_PROMPT.
-- A pane too narrow for its footer: at 40 columns Claude Code already drops hints without a `…`.
+- A pane too narrow for its footer: at 40 columns Claude Code already drops hints without a `…` (it dropped
+  `↓ to manage` beside a running agent), so a pane narrower than 60 columns is `UNKNOWN narrow`. A dialog at 40
+  columns is still a `DIALOG`.
+- Blanks at the end of a row that tmux does not deliver: `capture-pane` can leave out blanks at the end of a row,
+  and what it leaves out cannot be seen; such blanks do not count.
+- A start script that runs the harness in the background (`claude &` and then a `read`) or in a pipe
+  (`cat | claude`): a shell without job control keeps them all in one foreground process group, so another reader of
+  the terminal is not told from the harness. Start the harness in the foreground, without a pipe.
+- The model's own text drawn as a box and a footer while the real ones are missing (cut off, or not drawn yet): only
+  the last two rules and what stands under them are read, and a copy of them in the answer is not told from them.
+- A dialog whose preview holds a row that starts like a footer (a file with `  ⏸ manual mode on` in it) reads
+  `UNKNOWN conflict` instead of `DIALOG`: a wrong UNKNOWN, which is safe.
 
 ## Recording a new version
 
@@ -88,7 +125,8 @@ Text further up (the model's answer, a "1 shell still running" line at the end o
 2. Capture each screen with `tmux -L NAME capture-pane -p -e -t '=rec:' > NAME.ansi`: at the prompt in each
    permission mode (bypass mode needs a start flag: only on a private session in an empty folder, ended right after), with a suggestion, with typed text (one line, several, a long one that wraps), WORKING (also with
    typed text, a queued message and a foreground tool), a turn stopped with Esc, each dialog, a background shell,
-   agent and monitor (one and two of each), a custom status line, and at 60 and 40 columns. Start the harness by a
+   agent and monitor (one and two of each), a custom status line, and at 60 and 40 columns (40 must read
+   `UNKNOWN narrow`). Start the harness by a
    small shell script, as lanes are, and check the answer once more after the harness has ended under it.
 3. Replace user names, home and task paths, the plan name and account notices (also offers of credits); then read every file yourself.
    `tests/test_lanescreen.py` also looks through every fixture for a home path, an account, a plan name and an
