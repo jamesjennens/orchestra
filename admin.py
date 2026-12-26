@@ -6483,12 +6483,18 @@ def initialize_requirements_governance(root,name):
         'project':name,'by':record['by'],'started_at':record['started_at']})
     return requirement_governance.initialize(project_dir(root,name),name,record['by'],operation)
 
-def initialize_project(root,name,stage=None):
+def initialize_project(root,name,stage=None,first_backup=True):
     """The work of ``add-project``: database, settings, backup target, merge slot, first backup.
 
     ``add-project`` calls this and then prints its advice. The web service's project
     creation calls it through ``project_creation.create`` (kittrial-5bb.118 part 2), which
     passes ``stage`` to record which step was running if the work stops.
+
+    ``first_backup=False`` (kittrial-9oyn, ``restore-new --same-name`` only) skips the backup
+    target and the first backup: ``backups/NAME`` is then the SOURCE backup the restore is
+    about to read, which the first backup would overwrite, and restore-new already holds
+    ``backups/NAME.lock``, which the first backup would take a second time and block on for
+    ever. ``finish_restore`` points the backup target at ``backups/NAME`` after the restore.
     """
     at=stage or (lambda label:None)
     path=require_creatable_project(root,name)
@@ -6516,12 +6522,14 @@ def initialize_project(root,name,stage=None):
         run_bd(root,name,['config','set',key,value])
     at('requirements-governance')
     initialize_requirements_governance(root,name)
-    at('backup-target')
-    run_bd(root,name,['backup','init',str(root/'backups'/name)])
+    if first_backup:
+        at('backup-target')
+        run_bd(root,name,['backup','init',str(root/'backups'/name)])
     at('merge-slot')
     provision_merge_slot(root,name)
-    at('first-backup')
-    backup_project(root,name)
+    if first_backup:
+        at('first-backup')
+        backup_project(root,name)
 
 def finish_project_steps(root,name):
     """Complete an initialized project whose creation stopped: every step is safe to repeat.
@@ -6540,7 +6548,7 @@ def finish_project_steps(root,name):
     provision_merge_slot(root,name)
     backup_project(root,name)
 
-def add_project(root,name,requirements_default=True):
+def add_project(root,name,requirements_default=True,first_backup=True):
     """Initialize one project, provision its merge slot and back it up once.
 
     The operator's route keeps the same creation record the web route keeps
@@ -6560,11 +6568,16 @@ def add_project(root,name,requirements_default=True):
     deliberate choice, not a missed case, and it never edits, installs or enables a unit.
     """
     import project_creation
+    initialize=initialize_project
+    if not first_backup:
+        # restore-new --same-name (kittrial-9oyn): see initialize_project.
+        def initialize(root,name,stage=None):
+            return initialize_project(root,name,stage,first_backup=False)
     try:
         if requirements_default:
-            project_creation.host_create(root,name,initialize_project,require_creatable_project)
+            project_creation.host_create(root,name,initialize,require_creatable_project)
         else:
-            project_creation.host_create(root,name,initialize_project,require_creatable_project,
+            project_creation.host_create(root,name,initialize,require_creatable_project,
                                          requirements_default=False)
     except ValueError as error:
         # A name held by a creation that stopped is not a dead end: the record names the
@@ -8913,6 +8926,15 @@ def resolve_http_state_path(root, named=None, *, strict=False):
     if strict and value is not None:
         raise ConfigurationUnreadable('The deployment http_state must be a nonempty path')
     default=root/HTTP_STATE_JSON
+    if strict:
+        # kittrial-9oyn r3 item 8: strict callers take the default as absent only when lstat says nothing is
+        # there. A FIFO, a folder, a link (dangling or not) or an entry lstat cannot reach is returned (or the
+        # OSError raised), so the caller's guarded read refuses it as it refuses a configured path.
+        try:
+            os.lstat(str(default))
+        except FileNotFoundError:
+            return None,None
+        return default,'default'
     if default.is_file():
         return default,'default'
     return None,None
@@ -9501,6 +9523,9 @@ def office_service_lock(root, *, command='--restore-http-state', again=None):
     would reintroduce the loss it exists for). admin.py does not import http_service for it."""
     try:
         import fcntl
+        # CI addendum W-02: an fcntl without a non-blocking flock (a Windows stand-in) is no POSIX lock either.
+        if not (hasattr(fcntl,'flock') and hasattr(fcntl,'LOCK_EX') and hasattr(fcntl,'LOCK_NB')):
+            raise ImportError('fcntl has no non-blocking flock')
     except ImportError:
         if command != '--restore-http-state':
             raise ValueError(command + ' needs the POSIX runtime lock. Nothing was changed.') from None
@@ -9610,19 +9635,238 @@ def http_service_processes(root,live):
             found.append(int(entry))
     return found
 
+#: kittrial-9oyn r3 item 10: the lock files this restore-new run has opened (path relative to the runtime ->
+#: True when this run created the file, False when it was already there). main() empties it at the start and
+#: the end of every run; ``note_restore_new_lock`` adds to it just before each open.
+RESTORE_NEW_LOCKS={}
+INTERFACE_LOCK_NAME='.interface-mutations.lock'
+
+def note_restore_new_lock(root,relative):
+    """Record, just before restore-new opens the lock file ``relative``, whether it is already there (the open
+    that follows creates it otherwise). The first record of a path stands."""
+    RESTORE_NEW_LOCKS.setdefault(relative,not os.path.lexists(str(Path(root)/relative)))
+
+def noting_restore_new_lock(root,relative,manager):
+    """``manager`` unchanged, after ``note_restore_new_lock``: for a lock opened in a ``with`` header."""
+    note_restore_new_lock(root,relative)
+    return manager
+
+def _named(items):
+    return items[0] if len(items)==1 else '%s and %s'%(', '.join(items[:-1]),items[-1])
+
+def same_name_locks_note(name,stage,kept=()):
+    """kittrial-9oyn r2 SN2, r3 item 10: what a restore-new refusal leaves, naming every file.
+
+    ``stage`` is how far restore-new got: None (only the interface lock admin.main takes first), 'office'
+    (and office-service.lock), 'backup' (and backups/NAME.lock) or 'restore' (and backups/NAME.restore.lock).
+    The interface lock is named when this run took it. A lock file this run created is told apart from one
+    that was already there (``RESTORE_NEW_LOCKS``; a lock with no record counts as created). ``kept`` names
+    what this run made and could not remove. "Nothing was changed." only when this run created nothing."""
+    locks=[INTERFACE_LOCK_NAME] if INTERFACE_LOCK_NAME in RESTORE_NEW_LOCKS else []
+    if stage in ('office','backup','restore'):locks.append('office-service.lock')
+    if stage in ('backup','restore'):locks.append('backups/%s.lock'%name)
+    if stage=='restore':locks.append('backups/%s.restore.lock'%name)
+    created=[lock for lock in locks if RESTORE_NEW_LOCKS.get(lock,True)]
+    there=[lock for lock in locks if not RESTORE_NEW_LOCKS.get(lock,True)]
+    kept=list(kept)
+    if not created and not kept:
+        return 'Nothing was changed.'
+    text='Nothing was restored and no project was created'
+    if created:
+        text+=('; the only file restore-new has written is its empty lock file %s' if len(created)==1 else
+               '; the only files restore-new has written are its empty lock files %s')%_named(created)
+    text+='.'
+    if there:
+        text+=(' The lock file %s was already there and was left as it was.' if len(there)==1 else
+               ' The lock files %s were already there and were left as they were.')%_named(there)
+    if kept:
+        text+=(' restore-new could not remove %s, which it made; it is kept.' if len(kept)==1 else
+               ' restore-new could not remove %s, which it made; they are kept.')%_named(kept)
+    return text
+
+def same_name_web_projects(root):
+    """kittrial-9oyn r2 SN2: the project map of the live web state, ``{}`` for a runtime with none, or ValueError.
+
+    Strict: a damaged deployment config, a configured path that is missing, a state that is not a regular
+    readable JSON object, and a project map whose entries are not objects with a text name all refuse, so an
+    archived project is never ruled out on an answer the kit could not read. Only a runtime with no configured
+    path and no default file is empty."""
+    try:
+        live,source=resolve_http_state_path(root,strict=True)
+    except (ValueError,OSError) as error:
+        raise ValueError('restore-new --same-name: the web state cannot be located (the deployment configuration: '
+                         '%s), so an archived project of that name cannot be ruled out. Nothing was changed.'
+                         %str(error)[:160]) from None
+    if live is None:
+        return {}
+    if source!='default' and not os.path.lexists(str(live)):
+        problem='the configured file is missing'
+    else:
+        # read_sidecar_json: the kit's one guarded read of a host JSON file (regular file only, bounded nesting).
+        document,problem=read_sidecar_json(live)
+        if problem is None and document is None:
+            problem='it is missing'
+        elif problem is None:
+            projects=document.get('projects') if isinstance(document,dict) else None
+            if not isinstance(document,dict):
+                problem='it is not a JSON object'
+            elif not isinstance(projects,dict):
+                problem='its projects are not a map'
+            elif not all(isinstance(project,dict) and isinstance(project.get('name'),str)
+                         for project in projects.values()):
+                problem='a project in it is not an object with a text name'
+            elif not all(type(project.get('archived')) is bool for project in projects.values()):
+                # kittrial-9oyn r3 item 8: the web readers take any truthy value as archived; only a JSON
+                # boolean is an answer, anything else (missing included) is refused.
+                problem='a project in it has an archived field that is not true or false'
+            else:
+                return projects
+    raise ValueError('restore-new --same-name: the web state %s cannot be read (%s), so an archived project '
+                     'of that name cannot be ruled out. Nothing was changed.'%(live,problem))
+
+def refuse_same_name_held(root,name,locked=None):
+    """kittrial-9oyn R3 and R5: refuse ``restore-new NAME NAME --same-name`` when this runtime holds NAME.
+
+    R3: a project directory with anything in it, or any creation record of the name (an unfinished,
+    removed or made creation). R5: the live web state lists a project of that name (compared as the
+    web service compares names, case-insensitively) as archived. A live, unarchived registration is
+    not a refusal: a take-over restores the web state with its last project, and every project it
+    restores is registered there. Raises ValueError.
+
+    restore-new runs it twice (r2 SN2): before any lock, where a refusal changes nothing, and again with
+    ``locked`` naming the lock stage once the office lock and the backup lock are held, so a project or an
+    archive that appeared in between is seen; that refusal names the lock files it leaves."""
+    import project_creation
+    tail=same_name_locks_note(name,locked)
+    path=project_dir(root,name)
+    held=path.exists() and (not path.is_dir() or any(path.iterdir()))
+    if held or project_creation.read_record(root,name) is not None:
+        raise ValueError('restore-new --same-name: project %s already exists in this runtime. A same-name restore '
+                         'is only for a runtime that does not hold it. %s'%(name,tail))
+    try:
+        projects=same_name_web_projects(root)
+    except ValueError as error:
+        raise ValueError(str(error).replace('Nothing was changed.',tail)) from None
+    for project in projects.values():
+        if project['name'].lower()==name.lower() \
+                    and project['archived'] is True:
+            raise ValueError('restore-new --same-name: the web state of this runtime lists project %s as '
+                             'archived. Restore into a runtime that does not hold it. %s'%(name,tail))
+
+def refuse_same_name_database(root,name):
+    """kittrial-9oyn R6: the database server already holds a database for NAME (add-project names it NAME)."""
+    try:
+        listing=sql(root,'SHOW DATABASES;')
+    except (subprocess.SubprocessError,OSError,ValueError) as error:
+        raise ValueError('restore-new --same-name: the database server could not be asked which databases it holds '
+                         '(%s). %s'%(str(error)[:160],same_name_locks_note(name,'restore'))) from None
+    import csv
+    names={row[0] for row in csv.reader(io.StringIO(listing)) if row}
+    if name in names:
+        raise ValueError('restore-new --same-name: the database server already holds a database for %s, so a '
+                         'restore would adopt it. %s'%(name,same_name_locks_note(name,'restore')))
+
+#: kittrial-9oyn r2 SN1: the names a project's published backup set has in ``backups/`` (what backup_project and
+#: backup-copy publish): the native directory, the coordination sidecar and its last-complete copy, the journal
+#: snapshot, rooms, interviews and standards with their last-complete copies, and the task files. A staging,
+#: temporary or lock name is never part of it.
+SAME_NAME_FAMILY_SUFFIXES=('','.coordination.json',LAST_COMPLETE_SUFFIX,JOURNAL_STORE_NAME,
+                           ROOMS_SUFFIX,ROOMS_LAST_COMPLETE_SUFFIX,INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX,
+                           STANDARDS_SUFFIX,STANDARDS_LAST_COMPLETE_SUFFIX,'.task-files')
+
+def same_name_source_family(root,name):
+    """The entries of ``backups/`` that belong to NAME's published backup set (SAME_NAME_FAMILY_SUFFIXES)."""
+    validate_name(name)
+    backups=root/'backups'
+    return sorted(backups/(name+suffix) for suffix in SAME_NAME_FAMILY_SUFFIXES
+                  if os.path.lexists(str(backups/(name+suffix))))
+
+def hold_same_name_source(root,name):
+    """kittrial-9oyn R8 and the held copy: copy NAME's backup set to ``restore-held/NAME-<UTC>/``; its path.
+
+    Byte for byte, folders 0700 and files 0600; the kit never removes it. A link anywhere in the set, or any
+    failure, raises the R8 refusal and removes only what this call made (r2 SN1): the folder it created
+    exclusively, never one that was already there (an earlier copy with the same stamp gets a new name,
+    ``NAME-<UTC>-2`` and so on), and ``restore-held/`` itself only when this call created it."""
+    import shutil
+    held=None
+    made_parent=False
+    parent=root/'restore-held'
+    try:
+        family=same_name_source_family(root,name)
+        for entry in family:
+            if entry.is_symlink() or any(path.is_symlink() for path in (entry.rglob('*') if entry.is_dir() else ())):
+                raise ValueError('%s is or holds a symbolic link'%entry.name)
+        if parent.is_symlink():raise ValueError('restore-held is a symbolic link')
+        try:
+            parent.mkdir(mode=0o700)
+            made_parent=True
+        except FileExistsError:
+            if parent.is_symlink() or not parent.is_dir():raise ValueError('restore-held is not a folder') from None
+        stamp='%s-%s'%(name,time.strftime('%Y%m%dT%H%M%SZ',time.gmtime()))
+        for number in range(1,1000):
+            target=parent/(stamp if number==1 else '%s-%d'%(stamp,number))
+            try:
+                target.mkdir(mode=0o700)  # exclusive: an existing folder of that name raises, and is left alone
+            except FileExistsError:
+                continue
+            held=target
+            break
+        else:
+            raise ValueError('no free name for %s in restore-held/'%stamp)
+        for entry in family:
+            if entry.is_dir():shutil.copytree(str(entry),str(held/entry.name))
+            else:shutil.copy2(str(entry),str(held/entry.name))
+        for path in [held]+list(held.rglob('*')):
+            os.chmod(str(path),0o700 if path.is_dir() else 0o600)
+        return held
+    except (OSError,ValueError) as error:
+        # Only what this call created: ``held`` is set only after its own exclusive mkdir succeeded.
+        if held is not None and held.is_dir() and not held.is_symlink():
+            shutil.rmtree(str(held),ignore_errors=True)
+        if made_parent:
+            try:parent.rmdir()  # only while empty
+            except OSError:pass
+        # kittrial-9oyn r3 item 10: what this call made and could not remove is named, never passed over.
+        kept=[str(path.relative_to(root)) for path in (held,parent if made_parent else None)
+              if path is not None and os.path.lexists(str(path))]
+        raise ValueError('restore-new --same-name: could not keep a copy of the source backup in restore-held/ (%s). '
+                         '%s'%(str(error)[:200],same_name_locks_note(name,'restore',kept=kept))) from None
+
 @contextmanager
 def http_restore_hold(root,args):
     """What ``restore-new --restore-http-state`` holds from before anything is created to its end.
 
     kittrial-5bb.500 F3: the office lock (``office_service_lock``) AND a check for a plain
     ``http_service.py`` serving this state, which holds no lock. Nothing without the flag."""
-    if not getattr(args,'restore_http_state',False):
+    same_name=getattr(args,'same_name',False) and not getattr(args,'restore_http_state',False)
+    if not getattr(args,'restore_http_state',False) and not same_name:
         yield
         return
-    fd=office_service_lock(root)
+    # kittrial-9oyn R7: restore-new --same-name needs the web service stopped, with or without the state flag.
+    command='restore-new --same-name' if same_name else '--restore-http-state'
+    again='run restore-new again' if same_name else None
+    # kittrial-9oyn r3 item 10 (A-R2-04): every refusal from here names the lock files this run created (the
+    # office lock included, with --restore-http-state too), never "Nothing was changed." after creating one.
+    note_restore_new_lock(root,'office-service.lock')
+    try:
+        fd=office_service_lock(root,command=command,again=again)
+    except ValueError as error:
+        # Refused before the open (no POSIX lock): the office lock file was not created.
+        if not os.path.lexists(str(root/'office-service.lock')):
+            RESTORE_NEW_LOCKS.pop('office-service.lock',None)
+        stage='office' if 'office-service.lock' in RESTORE_NEW_LOCKS else None
+        raise ValueError(str(error).replace('Nothing was changed.',same_name_locks_note(args.destination,stage))) \
+            from None
     try:
         live,_=resolve_http_state_path(root)
-        refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON)
+        if same_name:
+            refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON,
+                                        again=', then run restore-new again',command=command,
+                                        tail=same_name_locks_note(args.destination,'office'))
+        else:
+            refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON,
+                                        tail=same_name_locks_note(args.destination,'office'))
         yield
     finally:
         import fcntl
@@ -10766,19 +11010,55 @@ def restore_lifecycle_void_family(root,destination,files):
         return voids.restore_files(path,files,native_rows)
 
 
-def restore_web_lifecycle_mark_family(root,destination,files):
+def same_name_mark_files(files,destination,native_rows):
+    """kittrial-9oyn: the mark family a same-name restore installs, and the event ids it drops.
+
+    The family is first checked as a whole (manifest, members, hashes), without the native rows: a
+    damaged family refuses exactly as it does today. Then each mark is kept only when it names this
+    project AND still matches its restored native event (``marks.matches``, the same binding the
+    eligibility reads use); every other mark is dropped, never kept, and named. The manifest is
+    rebuilt over the kept members only, so ``restore_files`` checks them as a complete family."""
+    import web_lifecycle_marks as marks
+    from requirements import content_hash
+    marks.validate_backup(files)
+    members={name:entry for name,entry in files.items() if name.startswith(marks.DIRECTORY+'/')}
+    if not members and marks.MANIFEST not in files:
+        return files,[]
+    native={row.get('id'):row for row in native_rows or () if isinstance(row,dict)}
+    kept={};dropped=[]
+    for name,entry in sorted(members.items()):
+        record=entry['record']
+        if record['project']==destination and marks.matches(entry,destination,native.get(record['event_id'])):
+            kept[name]=entry
+        else:
+            dropped.append(record['event_id'])
+    reduced={name:value for name,value in files.items()
+             if name!=marks.MANIFEST and not name.startswith(marks.DIRECTORY+'/')}
+    reduced.update(kept)
+    reduced[marks.MANIFEST]=dict(schema_version=1,family=marks.DIRECTORY,count=len(kept),
+                                 bytes=sum(len(marks.entry_bytes(entry)) for entry in kept.values()),
+                                 files={name:content_hash(entry) for name,entry in sorted(kept.items())})
+    return reduced,sorted(dropped)
+
+def restore_web_lifecycle_mark_family(root,destination,files,same_name=False):
+    """Install the web integration mark family a restore carries; ``same_name`` (kittrial-9oyn) returns the
+    event ids of the marks it dropped (see ``same_name_mark_files``), otherwise what ``restore_files`` returns."""
     import web_lifecycle_marks as marks
     path=project_dir(root,destination)
     if (marks.MANIFEST not in files and not any(name.startswith(marks.DIRECTORY+'/') for name in files)
             and not os.path.lexists(path/marks.DIRECTORY) and not os.path.lexists(path/marks.RESTORE_MARKER)):
-        return False              # legacy absent family: no extra read, no invented mark
+        return [] if same_name else False  # legacy absent family: no extra read, no invented mark
     import fcntl
     if (path/'.coordination.lock').is_symlink():
         raise ValueError('Coordination restore lock must not be a symlink')
     with (path/'.coordination.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         native_rows=record_json.loads_rows(run_bd(root,destination,['export','--all']))
-        return marks.restore_files(path,files,native_rows)
+        if not same_name:
+            return marks.restore_files(path,files,native_rows)
+        reduced,dropped=same_name_mark_files(files,destination,native_rows)
+        marks.restore_files(path,reduced,native_rows)
+        return dropped
 
 
 def restore_requirement_baseline_family(root,destination,files):
@@ -10796,7 +11076,7 @@ def restore_requirement_baseline_family(root,destination,files):
 
 
 def restore_coordination(root,source,destination,restore_operators=False,restore_verifiers=False,authority=True,
-                         actor=None,reason=None):
+                         actor=None,reason=None,same_name=False,marks_dropped=None):
     from coordination import atomic
     path=project_dir(root,destination)
     files=coordination_backup(root,source)
@@ -10892,7 +11172,11 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
     import lifecycle_voids as voids
     restore_lifecycle_void_family(root,destination,files)
     import web_lifecycle_marks as marks
-    restore_web_lifecycle_mark_family(root,destination,files)
+    if same_name:
+        dropped=restore_web_lifecycle_mark_family(root,destination,files,same_name=True)
+        if marks_dropped is not None:marks_dropped.extend(dropped or [])
+    else:
+        restore_web_lifecycle_mark_family(root,destination,files)
     restore_requirement_baseline_family(root,destination,files)
     for name,record in files.items():
         if name in (voids.MANIFEST,marks.MANIFEST,voids.ABANDON_FILE) or name.startswith((voids.DIRECTORY+'/',marks.DIRECTORY+'/', '.requirements-baselines/')):
@@ -14075,10 +14359,16 @@ def main():
     participating=command in ('interface-apply','interface-reconcile','interface-verify','interface-report',
         'record-reconcile','reference-reconcile','capability-reconcile',
         'void-record','anchor-release','operators','restore-new')
-    if root_arg is not None and participating:
-        with interface_lock.held(Path(root_arg)):
-            return _main()
-    return _main()
+    # kittrial-9oyn r3 item 10: restore-new's refusals name the lock files this run created.
+    RESTORE_NEW_LOCKS.clear()
+    try:
+        if root_arg is not None and participating:
+            if command=='restore-new':note_restore_new_lock(root_arg,INTERFACE_LOCK_NAME)
+            with interface_lock.held(Path(root_arg)):
+                return _main()
+        return _main()
+    finally:
+        RESTORE_NEW_LOCKS.clear()
 
 
 def _main():
@@ -14505,6 +14795,13 @@ def _main():
                         'reason names restore-new and the source project and then this sentence, which must leave '
                         'room for that prefix inside the %d-character ceiling. Given twice, or abbreviated, refused'
                         %AUTHORITY_CHANGES_REASON_MAX)
+    a.add_argument('--same-name',action='store_true',dest='same_name',
+                   help='restore the backup into the project of the SAME name (restore-new NAME NAME --same-name), '
+                        'for a runtime that does not hold that project: no live, archived or retired project, '
+                        'creation record or database of the name, and no web service running. The source backup '
+                        'family is first copied to restore-held/NAME-<UTC>/ (kept), add-project takes no first '
+                        'backup, and web integration marks keep their binding only when each still matches its '
+                        'restored native event (any other mark is dropped and named) (kittrial-9oyn)')
     a.add_argument('--without-coordination',action='store_true',dest='without_coordination',
                    help='restore only the native tracker data of a backup whose coordination sidecar exists but '
                         'cannot be used (restore-new refuses such a backup without this flag); its sessions, '
@@ -15961,11 +16258,27 @@ def _main():
             raise ValueError('--actor/--reason on restore-new record the re-grant that --restore-operators or '
                              '--restore-verifiers makes in the authority-changes audit; without one of those '
                              'flags nothing is re-granted, so they would record nothing')
+        # kittrial-9oyn: --same-name is checked first, before the lock or anything is created.
+        if args.same_name and args.project!=args.destination:
+            raise ValueError('--same-name restores a backup into the project of the same name: give the name twice '
+                             '(restore-new NAME NAME --same-name). '+same_name_locks_note(args.destination,None))
+        if args.same_name and args.without_coordination:
+            raise ValueError('--same-name cannot be combined with --without-coordination: a same-name restore keeps '
+                             'the web integration marks of the coordination sidecar bound to the project, so it '
+                             'needs a usable sidecar. Restore into a new name for a native-only restore. '
+                             +same_name_locks_note(args.destination,None))
         refuse_retired_name(root,args.destination)
         backup=root/'backups'/args.project
         if not backup.is_dir():raise ValueError('Source backup missing')
-        if args.project==args.destination:raise ValueError('Restore requires a different destination')
-        with http_restore_hold(root,args), backup_lock(root,args.project):
+        if args.project==args.destination and not args.same_name:
+            raise ValueError('Restore requires a different destination; to restore into the same name in a runtime '
+                             'that does not hold it, add --same-name.')
+        if args.same_name:refuse_same_name_held(root,args.destination)
+        with http_restore_hold(root,args), \
+                noting_restore_new_lock(root,'backups/%s.lock'%args.project,backup_lock(root,args.project)):
+            # kittrial-9oyn r2 SN2: again under the office lock (and the backup lock), so a project or an
+            # archive written since the check above is seen.
+            if args.same_name:refuse_same_name_held(root,args.destination,locked='backup')
             # The sidecar decides first, before anything is created (kittrial-5bb.152): a copy
             # that exists but cannot be used refuses the restore unless --without-coordination
             # asks for the native tracker data alone; a backup with no copy at all is legacy.
@@ -16050,13 +16363,14 @@ def _main():
             warning=None
             try:
                 with signal_termination_guard():
-                    with temporary_office_dolt(root,holds_office_lock=bool(args.restore_http_state)):
+                    with temporary_office_dolt(root,holds_office_lock=bool(args.restore_http_state or args.same_name)):
                         # From here the destination starts to exist. Hold its restore lock to the end,
                         # so retire-project cannot pull it away mid-restore, and print the notice for
                         # every way the rest can stop (kittrial-5bb.85 review 01a10219): a failure, a
                         # stop or Ctrl-C in add-project, in the native restore, or in what follows it.
                         import fcntl
                         (root/'backups').mkdir(exist_ok=True)
+                        note_restore_new_lock(root,'backups/%s.restore.lock'%args.destination)
                         restoring=restore_lock_path(root,args.destination).open('a')
                         fcntl.flock(restoring,fcntl.LOCK_EX)
                         # ``step`` is a one-word holder: ``finish_restore`` names the provisioning step
@@ -16064,7 +16378,16 @@ def _main():
                         # re-point's (kittrial-5bb.202 review item 4, review F8).
                         step=['add-project']
                         try:
-                            add_project(root,args.destination,requirements_default=False)
+                            if args.same_name:
+                                # kittrial-9oyn: R6 needs the database server, which is up only from here; the
+                                # held copy is made last, so every refusal before it leaves nothing behind.
+                                refuse_same_name_database(root,args.destination)
+                                args.held=hold_same_name_source(root,args.project)
+                                print('Kept a copy of the source backup of %s in %s (it is never removed by the kit).'
+                                      %(args.project,args.held))
+                                add_project(root,args.destination,requirements_default=False,first_backup=False)
+                            else:
+                                add_project(root,args.destination,requirements_default=False)
                             # kittrial-5bb.500 F4: from here until finish_restore has succeeded the project is a
                             # leftover if anything stops: backup_project refuses it (see RESTORE_INCOMPLETE_MARKER).
                             write_restore_marker(root,args.destination,args.project)
@@ -16176,6 +16499,11 @@ def _main():
                           file=sys.stderr)
                     raise
         print('Restored only into the newly created project; retained original issue IDs. Never use this clone as a second live tracker.')
+        if args.same_name:
+            # kittrial-9oyn: no automatic backup after the restore, the same as a restore into a new name.
+            print('Restored %s under its own name. backups/%s still holds the source generation (a copy is kept in '
+                  '%s); the next backup of %s takes the restored project\'s own.'
+                  %(args.destination,args.destination,getattr(args,'held',None),args.destination))
         # kittrial-5bb.331: the HTTP state pair comes back ONLY on the explicit request.
         if http_text is not None:
             print(http_text)
@@ -16288,7 +16616,9 @@ def finish_restore(root,args,snapshot,step=None):
         restore_web_lifecycle_mark_family(root,args.destination,{})
         sidecar=False
     else:
-        sidecar=restore_coordination(root,args.project,args.destination,authority=False)
+        args.marks_dropped=[]
+        sidecar=restore_coordination(root,args.project,args.destination,authority=False,
+                                     same_name=getattr(args,'same_name',False),marks_dropped=args.marks_dropped)
     # Rooms are their own backup file, not coordination: restore them on both the sidecar and
     # --without-coordination paths. A damaged file refused before the destination existed.
     rooms_line=restore_rooms(root,args.project,args.destination,
@@ -16306,7 +16636,14 @@ def finish_restore(root,args,snapshot,step=None):
     args.sidecar_restored=sidecar
     import web_lifecycle_marks as marks
     mark_family=marks.read_journal(project_dir(root,args.destination))
-    if mark_family['entries']:
+    dropped_marks=getattr(args,'marks_dropped',None) or []
+    if getattr(args,'same_name',False) and dropped_marks:
+        print('Dropped %d web integration mark(s) that did not match their restored native event or name another '
+              'project; they were not kept: %s.'%(len(dropped_marks),', '.join(dropped_marks)),file=sys.stderr)
+    if getattr(args,'same_name',False) and mark_family['entries']:
+        print('Restored %d web integration marks under the same project name; each was checked against its '
+              'restored native event, so they keep their binding.'%len(mark_family['entries']))
+    elif mark_family['entries']:
         print('WARNING: restored web integration marks retain their original project binding. '
               'restore-new requires a different project name: these marks DO NOT confer marked '
               'integration eligibility in this destination. Historical marked integrations are '
