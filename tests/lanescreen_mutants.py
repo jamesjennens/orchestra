@@ -162,6 +162,19 @@ MUTANTS = {
                                     'harness_in_it']),
     'mode-width-dropped': ('P32', '    if _hides_a_run(mode, len(plain[bottom])):\n', '    if False:\n',
                            [T + 'ModeWidthTests.test_p32_bypass_mode_needs_63_columns_for_at_prompt']),
+    # The five changes that no test saw in the review of round 4 (CM1 to CM5 of its table, in this order).
+    'zeros-at-both-ends': ('P25', "    return digits.lstrip('0') or '0'\n", "    return digits.strip('0') or '0'\n",
+                           [T + 'LongNumberTests.test_p25_only_leading_zeros_are_dropped']),
+    'group-0-is-a-group': ('P23', '            if first[4] <= 0:\n', '            if first[4] < 0:\n',
+                           [T + 'NoTableTests.test_p23_a_process_of_group_0_is_not_in_front_of_a_terminal_without_a_'
+                            'group'], ADAPTER),
+    'any-word-is-a-number': ('P24', ' or len(words) != 3 or not words[2].isdigit():\n', ' or len(words) != 3:\n',
+                             [T + 'NoTableTests.test_p24_self_is_no_process_number'], ADAPTER),
+    'more-words-are-read': ('P24', ' or len(words) != 3 or ', ' or len(words) < 3 or ',
+                            [T + 'NoTableTests.test_p24_an_answer_with_a_fourth_word_is_not_read'], ADAPTER),
+    'group-code-ignored': ('P24', '            if code != 0 or words[:2] != list(server) or len(words) != 3 or ',
+                           '            if words[:2] != list(server) or len(words) != 3 or ',
+                           [T + 'NoTableTests.test_p24_the_right_words_with_a_failure_code_are_not_read'], ADAPTER),
 }
 
 
