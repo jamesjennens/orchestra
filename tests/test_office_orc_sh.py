@@ -94,6 +94,21 @@ def main():
     def flag(name):
         return (fake / name).exists()
 
+    def padding(name):
+        # kittrial-f3bu3: spaces after a record: valid JSON still, and larger than a bound the test made small.
+        return ' ' * int((fake / name).read_text()) if (fake / name).is_file() else ''
+
+    if cmd[:1] in (['add-project'], ['finish-project'], ['remove-creation']):
+        # kittrial-f3bu3: whether orc.lock is held while the kit changes the runtime.
+        import fcntl
+        with open(root.parent / 'orc.lock', 'a') as lock, open(fake / 'lock.log', 'a') as log:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                log.write(cmd[0] + ' free\n')
+            except OSError:
+                log.write(cmd[0] + ' held\n')
+        print('%s %s (fixture)' % tuple(cmd[:2]))
+        sys.exit(0)
     projects = names('projects')
     incomplete = set(names('incomplete'))
     skip = set(names('skip')) | incomplete
@@ -150,7 +165,7 @@ def main():
         bad = [e for e in entries if e['status'] != 'complete']
         record = {'schema_version': 1, 'scope': 'all', 'generated_at': now(),
                   'status': 'incomplete' if bad else 'complete', 'projects': entries, 'http_state': http}
-        (backups / 'backup-status.json').write_text(json.dumps(record))
+        (backups / 'backup-status.json').write_text(json.dumps(record) + padding('status-padding'))
         sys.exit(1 if bad else 0)
     if cmd[:1] == ['backup-status']:
         record = json.loads((backups / 'backup-status.json').read_text())
@@ -207,7 +222,7 @@ def main():
         run = {'schema_version': 1, 'kind': 'backup-copy-run', 'status': 'partial' if skipped else 'complete',
                'generated_at': now(), 'all_or_nothing': False, 'copied': copied, 'skipped': skipped,
                'full_record': full, 'note': 'fixture run record', 'http_state': http}
-        (dest / 'backup-copy-run.json').write_text(json.dumps(run))
+        (dest / 'backup-copy-run.json').write_text(json.dumps(run) + padding('run-padding'))
         if flag('unreadable-copy'):
             os.chmod(str(dest / projects[0] / 'native.bin'), 0)
         for n in sorted(skip):
@@ -461,6 +476,7 @@ case "$1" in
     unit=${1:?}
     # kittrial-kmzx r3 item 3: a systemd that refuses to enable anything.
     [ "$what" = enable ] && [ -f "$HOME/.fake-systemd-enable-fail" ] && exit 1
+    [ "$what" = disable ] && [ -f "$HOME/.fake-systemd-disable-fail" ] && exit 1
     mkdir -p "$enabled"
     if [ "$what" = enable ]; then : > "$enabled/$unit"; else rm -f "${enabled:?}/$unit"; fi ;;
   is-enabled) [ -f "$enabled/$2" ] && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
@@ -482,6 +498,7 @@ class Machine:
 
     def __init__(self, top, name, rig):
         self.rig = rig
+        self.handover = None      # the HANDOVER line of its orc.conf; None: no such line (Rig.open_handover)
         self.dir = top / name
         self.home = self.dir / 'home'
         self.here = self.home / 'orc'
@@ -513,6 +530,8 @@ class Machine:
     def conf(self, **extra):
         lines = ['BASE=%s' % self.base, 'PORT=7443', 'DBPORT=13307', 'GITDIR=', 'MODE=tunnel',
                  'ADDRESS=localhost', 'OWN_PARTY_RULE=off']
+        if self.handover:
+            lines.append('HANDOVER=%s' % self.handover)
         lines += ['%s=%s' % item for item in extra.items()]
         (self.here / 'orc.conf').write_text('\n'.join(lines) + '\n')
 
@@ -566,6 +585,14 @@ class Rig:
             flag.write_text('')
         elif flag.exists():
             flag.unlink()
+
+    def open_handover(self):
+        """kittrial-f3bu3: HANDOVER=on in both orc.conf, now and whenever a test writes one again."""
+        for machine in (self.primary, self.spare):
+            machine.handover = 'on'
+            conf = machine.here / 'orc.conf'
+            if conf.is_file():
+                conf.write_text(conf.read_text() + 'HANDOVER=on\n')
 
     def projects(self, *names, incomplete=(), skip=()):
         (self.fake / 'projects').write_text('\n'.join(names) + '\n')
@@ -1047,6 +1074,7 @@ class Gate(TwoMachines):
 class TakeOver(TwoMachines):
     def setUp(self):
         super().setUp()
+        self.rig.open_handover()
         self.rig.same_name(True)
         self.p.service_running()
         result = self.p.run('ship')
@@ -1502,6 +1530,7 @@ class TakeOverBase(TwoMachines):
 
     def setUp(self):
         super().setUp()
+        self.rig.open_handover()
         self.rig.same_name(True)
         self.p.service_running()
         result = self.p.run('ship')
@@ -2039,7 +2068,7 @@ class ManifestR2(ShipRig):
         self.addCleanup(watch.close)
         with (self.copy_dir() / 'SHA256SUMS').open('a') as sums:
             sums.write('0' * 64 + '  ../outside-fifo\n')
-        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh', HANDOVER='on')
         self.rig.same_name(True)
         result = self.s.run('take-over', '--primary-is-off', 'fixture')
         time.sleep(0.3)
@@ -2061,7 +2090,7 @@ class ManifestR2(ShipRig):
         copy = self.copy_dir()
         self.assertIn('./alpha/SHA256SUMS', read(copy / 'SHA256SUMS'))
         (copy / 'alpha' / 'SHA256SUMS').write_text('changed after arrival\n')
-        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh', HANDOVER='on')
         self.rig.same_name(True)
         result = self.s.run('take-over', '--primary-is-off', 'fixture')
         self.assertNotEqual(result.returncode, 0)
@@ -2095,7 +2124,7 @@ class ManifestR2(ShipRig):
         copy = self.copy_dir()
         (copy / 'http-state.json').unlink()
         resum(copy, drop=('./http-state.json',))
-        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh', HANDOVER='on')
         self.rig.same_name(True)
         result = self.s.run('take-over', '--primary-is-off', 'fixture')
         self.assertNotEqual(result.returncode, 0)
@@ -2109,7 +2138,7 @@ class ManifestR2(ShipRig):
                                    'pair': {'native': 'backups/*', 'coordination': 'backups/*.coordination.json'}})
         (copy / 'backup-status.json').write_text(json.dumps(status))
         resum(copy)
-        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh', HANDOVER='on')
         self.rig.same_name(True)
         result = self.s.run('take-over', '--primary-is-off', 'fixture')
         self.assertNotEqual(result.returncode, 0)
@@ -2151,7 +2180,7 @@ class ManifestR2(ShipRig):
         self.assertEqual(self.ship().returncode, 0)
         copy = self.copy_dir()
         (self.rig.fake / 'run-alters-file').write_text(str(copy / 'alpha' / 'native.bin'))
-        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh')
+        self.s.conf(PEER='nowhere', PEER_ORC='/nowhere/orc.sh', HANDOVER='on')
         self.rig.same_name(True)
         result = self.s.run('take-over', '--primary-is-off', 'fixture')
         self.assertNotEqual(result.returncode, 0)
@@ -2716,7 +2745,7 @@ class StopEvidenceR3(TwoMachines):
         wrapper = self.rig.top / 'fence-reply.sh'
         wrapper.write_text('case "$1" in fence) sh %s "$@" > /dev/null 2>&1; printf "%%s\\n" %s; exit 0 ;; esac\n'
                            'exec sh %s "$@"\n' % (self.p.here / 'orc.sh', shlex_quote(reply), self.p.here / 'orc.sh'))
-        self.s.conf(PEER='primary', PEER_ORC=str(wrapper))
+        self.s.conf(PEER='primary', PEER_ORC=str(wrapper), HANDOVER='on')
         self.rig.same_name(True)
         self.p.service_running()
         self.assertEqual(self.p.run('ship').returncode, 0)
@@ -4186,6 +4215,7 @@ class ShipRecordRequiredR4(TwoMachines):
 
     def setUp(self):
         super().setUp()
+        self.rig.open_handover()
         self.rig.same_name(True)
         self.p.service_running()
         result = self.p.run('ship')
@@ -4241,6 +4271,602 @@ class WebAfterCopyR4(ShipRig):
         self.assertNotEqual(result.returncode, 0, text(result))
         self.assertIn('changed while this ship copied it (another backup ran)', text(result))
         self.assertEqual(self.copies(), [])
+
+
+# ---------------------------------------------------------------------------------------------------
+# kittrial-f3bu3: what can hit one machine alone.
+# ---------------------------------------------------------------------------------------------------
+
+HANDOVER_CLOSED = ('handover between two machines is not released yet (HANDOVER in orc.conf); to bring the office back '
+                   'on this machine, use the restore page')
+
+
+def everything(top):
+    """Every path under ``top`` with its kind, size, inode and modification time."""
+    found = {}
+    for path in [Path(top)] + sorted(Path(top).rglob('*')):
+        st = os.lstat(str(path))
+        found[str(path)] = (st.st_mode, st.st_size, st.st_ino, st.st_mtime_ns)
+    return found
+
+
+class LockHolder:
+    """Another process that holds the orc.lock of ``machine`` until ``release``."""
+
+    def __init__(self, test, machine):
+        self.process = subprocess.Popen(['flock', '-x', str(machine.base / 'orc.lock'), 'sh', '-c', 'echo held; read go'],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        test.addCleanup(self.release)
+        test.assertEqual(self.process.stdout.readline().strip(), b'held')
+
+    def release(self):
+        if self.process.poll() is None:
+            self.process.communicate(b'go\n', timeout=60)
+
+
+class HandoverSwitchF3bu3(TakeOverBase):
+    """P1: without HANDOVER=on in orc.conf take-over changes nothing, whatever the role and the peer."""
+
+    def setUp(self):
+        super().setUp()
+        self.p.handover = self.s.handover = None
+        (self.s.base / 'orc.lock').unlink()          # taken by the commands of the rig: a refusal makes no new one
+
+    def refused(self, why, said, *args, **conf):
+        self.s.conf(PEER='primary', PEER_ORC=str(self.p.here / 'orc.sh'), **conf)
+        before, calls = everything(self.s.dir), self.rig.calls()
+        result = self.s.run('take-over', *args)
+        self.assertNotEqual(result.returncode, 0, '%s: %s' % (why, text(result)))
+        self.assertIn(said, result.stderr.decode(), why)
+        self.assertEqual(everything(self.s.dir), before, '%s: something changed' % why)
+        self.assertEqual(self.rig.calls(), calls, '%s: something was asked or run' % why)
+
+    def test_without_the_line_it_is_off(self):
+        self.refused('no HANDOVER line', HANDOVER_CLOSED)
+
+    def test_off_is_off_for_every_role_and_peer(self):
+        for role in ('spare 1', 'fenced 3', 'primary 2', None):
+            if role:
+                self.s.role(role + ' 2026-12-22T00:00:00Z')
+            else:
+                (self.s.base / 'role').unlink()
+            self.refused('role %s' % role, HANDOVER_CLOSED, HANDOVER='off')
+        self.s.role('spare 1 2026-12-22T00:00:00Z')
+        self.unreachable(self.p)
+        self.refused('the peer does not answer', HANDOVER_CLOSED, '--primary-is-off', 'fixture', HANDOVER='off')
+
+    def test_any_other_word_is_refused(self):
+        for word in ('yes', 'ON', 'On', '1', 'true', "'on '", "''"):
+            self.refused('HANDOVER=%s' % word, 'HANDOVER in orc.conf must be on or off', HANDOVER=word)
+
+    def test_the_environment_does_not_open_it(self):
+        self.s.conf(PEER='primary', PEER_ORC=str(self.p.here / 'orc.sh'))
+        done = subprocess.run([SH, str(self.s.here / 'orc.sh'), 'take-over'], cwd=str(self.s.here),
+                              env=dict(machine_env(self.s), HANDOVER='on'), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=120)
+        self.assertNotEqual(done.returncode, 0, text(done))
+        self.assertIn(HANDOVER_CLOSED, done.stderr.decode())
+        self.assertEqual(self.s.role_now(), ['spare', '1'])
+
+    def test_on_opens_it(self):
+        self.s.conf(PEER='primary', PEER_ORC=str(self.p.here / 'orc.sh'), HANDOVER='on')
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.s.role_now(), ['primary', '2'])
+
+    def test_a_fresh_orc_conf_says_off_and_the_readme_names_the_switch(self):
+        self.assertEqual(dict(heredoc_defaults(ORC.read_text())).get('HANDOVER'), 'off')
+        readme = README.read_text()
+        for heading in ('## Take-over', '**Failing back,**'):
+            section = readme[readme.index(heading):][:900]
+            self.assertIn('HANDOVER=on', section, heading)
+
+
+class ManagedStartF3bu3(TwoMachines):
+    """P2: a start removes no admission record but its own."""
+
+    def setUp(self):
+        super().setUp()
+        self.service_on(self.p)
+        self.ga = self.p.base / 'gate.admit'
+
+    def waiting(self):
+        """A start that gave orc.lock back and waits for the health of the service (which never says it is up)."""
+        kit = self.p.base / 'install' / 'current' / 'kit' / 'office_service.py'
+        whole = kit.read_text()
+        self.assertEqual(whole.count("print('version=fixture db=%s web=up' % db)"), 1)
+        kit.write_text(whole.replace("print('version=fixture db=%s web=up' % db)", "print('db=%s web=down' % db)"))
+        start = popen(self.p, 'start')
+        self.addCleanup(lambda: start.poll() is None and (os.killpg(start.pid, signal.SIGKILL), start.communicate()))
+        asked = 'office_service health'
+        self.assertTrue(until(lambda: any(line.startswith(asked) for line in self.rig.calls())),
+                        'the start never asked for the health')
+        return start
+
+    def test_a_start_that_waits_for_the_health_leaves_the_record_of_a_later_start(self):
+        start = self.waiting()
+        stop = self.p.run('stop')
+        self.assertEqual(stop.returncode, 0, text(stop))
+        self.ga.write_text('4242 1\n')               # as a later start leaves it
+        rc, out, err = finish(start)
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn('the service stopped at once', err)
+        self.assertEqual(read(self.ga), '4242 1\n', 'the first start removed the record of a later start')
+
+    def test_a_signal_in_that_wait_leaves_the_record_too(self):
+        start = self.waiting()
+        self.ga.write_text('4242 1\n')
+        os.kill(start.pid, signal.SIGTERM)
+        finish(start)
+        self.assertEqual(read(self.ga), '4242 1\n', 'the interrupted start removed the record of a later start')
+
+    def test_a_stale_record_that_cannot_be_removed_ends_the_start(self):
+        self.ga.mkdir()                              # rm -f does not remove a folder
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('cannot be removed: nothing started', result.stderr.decode())
+        self.assertFalse(self.p.is_running())
+        self.assertFalse(any(line.startswith(('ssh ', 'systemctl --user start')) for line in self.rig.calls()[-5:]),
+                         self.rig.calls()[-5:])
+
+
+FAKE_RELEASE = r"""
+import fcntl, os, sys
+from pathlib import Path
+root = Path(sys.argv[sys.argv.index('--install-root') + 1])
+with open(root.parent / 'orc.lock', 'a') as lock, open(Path(os.environ['FAKE_DIR']) / 'lock.log', 'a') as log:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        log.write(sys.argv[1] + ' free\n')
+    except OSError:
+        log.write(sys.argv[1] + ' held\n')
+if sys.argv[1] == 'install':
+    (root / 'aside').rename(root / 'current')
+"""
+
+
+class OneLockF3bu3(TwoMachines):
+    """P3: setup, project, finish and unstick hold orc.lock from their first look at the state."""
+
+    def setUp(self):
+        super().setUp()
+        (self.rig.fake / 'operators').write_text('coord\n')
+
+    def lock_log(self):
+        return read(self.rig.fake / 'lock.log').splitlines()
+
+    def waits(self, *args):
+        """``args`` run while another command holds orc.lock: it must wait, and have said and done nothing."""
+        self.holder = LockHolder(self, self.p)
+        calls = self.rig.calls()
+        process = popen(self.p, *args)
+        self.addCleanup(lambda: process.poll() is None and (os.killpg(process.pid, signal.SIGKILL), process.communicate()))
+        until(lambda: process.poll() is not None or waits_for_the_lock(process))
+        if process.poll() is not None:
+            self.fail('%s did not wait for orc.lock: %r' % (args[0], finish(process)))
+        self.assertEqual([c for c in self.rig.calls()[len(calls):]], [], '%s looked before it had the lock' % args[0])
+        return process
+
+    def project_command(self, command, kit_command, said):
+        self.p.service_running()
+        process = self.waits(command, 'gamma')
+        (self.p.home / '.fake-systemd-active').unlink()       # the holder of the lock stops the service
+        self.holder.release()
+        rc, out, err = finish(process)
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertIn('start the service first', err, '%s went on with what it saw before it had the lock' % command)
+        self.assertEqual(self.lock_log(), [])
+        (self.p.home / '.fake-systemd-active').write_text('')
+        result = self.p.run(command, 'gamma')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIn(said, text(result))
+        self.assertEqual(self.lock_log(), [kit_command + ' held'])
+
+    def test_project(self):
+        self.project_command('project', 'add-project', 'PROJECT gamma CREATED')
+
+    def test_finish(self):
+        self.project_command('finish', 'finish-project', 'PROJECT gamma FINISHED')
+
+    def test_unstick(self):
+        self.project_command('unstick', 'remove-creation', 'CREATION OF gamma SET ASIDE')
+
+    def test_setup(self):
+        (self.p.here / 'orchestra-office-fixture-1.tar.gz').write_bytes(b'fixture')
+        (self.p.here / 'orchestra-office-fixture-1.tar.gz.sha256').write_text('0' * 64 + '  fixture\n')
+        (self.p.here / 'office_release.py').write_text(FAKE_RELEASE)
+        write_exec(self.p.base / 'runtime' / 'bin' / 'bd', '#!/bin/sh\nexit 0\n')
+        install = self.p.base / 'install'
+        process = self.waits('setup')
+        self.assertEqual(self.lock_log(), [])
+        (install / 'current').rename(install / 'aside')       # what is installed changes while the lock is held
+        self.holder.release()
+        rc, out, err = finish(process)
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn('already installed', out, 'setup went on with what it saw before it had the lock')
+        self.assertIn('SETUP DONE', out)
+        self.assertEqual(self.lock_log(), ['install held', 'verify held'])
+
+
+# Put before the text of HELPER_PY: os.write to a file (never to a pipe or a terminal) takes at most 3 bytes, and
+# after %(after)d such writes it does %(then)s.
+SHORT_WRITES = """import os as _o, stat as _s
+_write, _count = _o.write, [0]
+def _short(fd, data):
+    if not _s.S_ISREG(_o.fstat(fd).st_mode):
+        return _write(fd, data)
+    _count[0] += 1
+    if _count[0] > %(after)d:
+        %(then)s
+    return _write(fd, bytes(data)[:3])
+_o.write = _short
+"""
+NO_SPACE = "raise OSError(28, 'No space left on device')"
+TAKES_NOTHING = 'return 0'
+ONLY_SHORT = SHORT_WRITES % {'after': 10 ** 6, 'then': 'pass'}
+
+
+class WholeRecordsF3bu3(TwoMachines):
+    """P4: a record is published whole or not at all."""
+
+    def helper(self, prelude, path, *args, data=b'a new record of some length\n'):
+        return subprocess.run([sys.executable, '-I', '-c', prelude + helper_text(self.p.here / 'orc.sh'), 'write',
+                               str(path)] + list(args), input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=60)
+
+    def prelude_for_writes(self, prelude):
+        """orc.sh itself runs every  helper write  with ``prelude`` before it."""
+        script = self.p.here / 'orc.sh'
+        whole = script.read_text()
+        old = '\nhelper() { "$HPY" -I -c "$HELPER_PY" "$@"; }\n'
+        self.assertEqual(whole.count(old), 1)
+        folder = self.rig.top / 'prelude'
+        folder.write_text(prelude)
+        script.write_text(whole.replace(old, '\nhelper() { if [ "$1" = write ]; then "$HPY" -I -c "$(cat %s)\n$HELPER_PY" "$@"; '
+                                             'else "$HPY" -I -c "$HELPER_PY" "$@"; fi; }\n' % shlex_quote(str(folder))))
+
+    def one_sentence(self, done):
+        err = done.stderr.decode()
+        self.assertEqual(done.returncode, 1, err)
+        self.assertNotIn('Traceback', err)
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        self.assertRegex(err, r'^orc: could not write ')
+
+    def test_short_writes_are_continued_to_the_last_byte(self):
+        for mode in ('create', 'replace'):
+            path = self.rig.top / ('record-' + mode)
+            done = self.helper(ONLY_SHORT, path, mode)
+            self.assertEqual(done.returncode, 0, done.stderr.decode())
+            self.assertEqual(path.read_bytes(), b'a new record of some length\n', mode)
+
+    def test_a_write_that_fails_or_takes_nothing_leaves_the_old_record_and_no_temporary_file(self):
+        folder = self.rig.top / 'records'
+        folder.mkdir()
+        old, absent = folder / 'old', folder / 'absent'
+        old.write_bytes(b'the record that was there\n')
+        for then in (NO_SPACE, TAKES_NOTHING):
+            for after in (0, 2):
+                prelude = SHORT_WRITES % {'after': after, 'then': then}
+                self.one_sentence(self.helper(prelude, old, 'replace'))
+                self.one_sentence(self.helper(prelude, absent, 'create'))
+                self.assertEqual(old.read_bytes(), b'the record that was there\n')
+                self.assertEqual(os.listdir(str(folder)), ['old'], '%s after %d' % (then, after))
+
+    @unittest.skipIf(root_here(), 'root writes into a read-only folder')
+    def test_a_folder_that_cannot_be_written_gives_one_sentence(self):
+        folder = self.rig.top / 'closed'
+        folder.mkdir(mode=0o500)
+        self.one_sentence(self.helper('', folder / 'record', 'replace'))
+
+    def test_the_role_marker_and_the_admission_record_survive_short_writes(self):
+        self.prelude_for_writes(ONLY_SHORT)
+        (self.p.base / 'role').unlink()
+        result = self.p.run('role', 'primary')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertRegex(read(self.p.base / 'role'), r'^primary 1 [0-9T:-]+Z\n$')
+        self.service_on(self.p)
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertNotIn('does not count', read(self.p.base / 'logs' / 'role.log'))
+
+    def test_a_role_marker_that_cannot_be_written_whole_is_not_published(self):
+        self.prelude_for_writes(SHORT_WRITES % {'after': 2, 'then': NO_SPACE})
+        before = read(self.p.base / 'role')
+        result = self.p.run('fence', '5')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertEqual(read(self.p.base / 'role'), before)
+        self.assertNotIn('Traceback', text(result))
+        self.assertEqual([n for n in os.listdir(str(self.p.base)) if '.tmp-' in n], [])
+
+    def test_an_admission_record_that_cannot_be_written_whole_is_not_published(self):
+        self.service_on(self.p)
+        self.prelude_for_writes(SHORT_WRITES % {'after': 1, 'then': NO_SPACE})
+        calls = len(self.rig.calls())
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('could not write %s' % (self.p.base / 'gate.admit'), text(result))
+        self.assertNotIn('Traceback', text(result))
+        self.assertFalse(self.p.is_running())
+        self.assertEqual([c for c in self.rig.calls()[calls:] if c.startswith('systemctl --user start')], [])
+        self.assertEqual([n for n in os.listdir(str(self.p.base)) if n.startswith('gate.admit')], [])
+
+
+class StopAfterPortChangeF3bu3(TwoMachines):
+    """P5: stop ends the background service also after PORT was changed in orc.conf."""
+
+    def change_port(self, port):
+        conf = self.p.here / 'orc.conf'
+        self.assertEqual(conf.read_text().count('\nPORT=7443\n'), 1)
+        conf.write_text(conf.read_text().replace('\nPORT=7443\n', '\nPORT=%s\n' % port))
+
+    def test_stop_ends_the_service_that_was_started_on_the_old_port(self):
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        pid = run_pids(self.rig, self.p.base / 'runtime')[0]
+        self.addCleanup(SlowChild.end, pid)
+        self.change_port(7555)
+        self.assertIn('service=running', text(self.p.run('role')))
+        result = self.p.run('stop')
+        self.assertFalse(alive(pid), 'stop left the service: %s' % text(result))
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIn('STOPPED', text(result))
+
+    def process(self, **changed):
+        """A process with the arguments of the service, but for the words in ``changed``; it holds no lock."""
+        words = {'--root': str(self.p.base / 'runtime'), '--logs': str(self.p.base / 'logs'),
+                 '--config': str(self.p.base / 'office.json'), '--port': '7555', '--stop-seconds': '5'}
+        words.update({'--' + key.replace('_', '-'): value for key, value in changed.items()})
+        program = self.p.base / 'install' / 'current' / 'kit' / 'office_service.py'
+        program.write_text('import time\nprint("up", flush=True)\ntime.sleep(120)\n')
+        found = subprocess.Popen([sys.executable, str(program), 'run'] + [w for pair in words.items() for w in pair],
+                                 stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (found.kill(), found.communicate()))
+        self.assertEqual(found.stdout.readline().strip(), b'up')
+        (self.p.base / 'service.pid').write_text('%d\n' % found.pid)
+        return found
+
+    def test_everything_but_the_port_must_still_match(self):
+        for changed in ({'root': '/elsewhere'}, {'logs': '/elsewhere'}, {'config': '/elsewhere'}, {'port': '7443x'},
+                        {'port': 'any'}, {'port': ''}, {'stop_seconds': '6'}):
+            decoy = self.process(**changed)
+            self.p.run('stop')
+            self.assertIsNone(decoy.poll(), 'a process with another %s was signalled' % changed)
+        named = self.process()                       # the control: only the port differs
+        self.p.run('stop')
+        self.assertTrue(until(lambda: named.poll() is not None, 10), 'the service was not signalled')
+
+    def test_the_check_of_the_running_runtime_still_asks_for_the_exact_port(self):
+        found = self.process()
+        words = [sys.executable, '-I', '-c', helper_text(self.p.here / 'orc.sh'), 'argv', str(found.pid)]
+        with open('/proc/%d/cmdline' % found.pid) as handle:
+            argv = handle.read().split('\0')[1:-1]
+        self.assertEqual(subprocess.run(words + argv).returncode, 0)
+        self.assertEqual(subprocess.run(words + ['7443' if w == '7555' else w for w in argv]).returncode, 1)
+        ok = ORC.read_text()
+        ok = ok[ok.index('\nruntime_ok() {'):]
+        self.assertIn('--port "$PORT" --stop-seconds 5', ok[:ok.index('\n}\n')])
+
+
+@unittest.skipIf(root_here(), 'root enters every folder')
+class CannotLookF3bu3(TwoMachines):
+    """P6: a folder that cannot be looked into is never taken for a stopped service."""
+
+    shut = None
+
+    def tearDown(self):
+        if self.shut:
+            os.chmod(str(self.shut), 0o700)          # before the rig is removed
+        super().tearDown()
+
+    def closed(self, folder):
+        self.shut = folder
+        os.chmod(str(folder), 0o600)
+
+    def looks(self):
+        """What rt_lock, child_lock, the lock of the warm-up child and svc_state say."""
+        whole = (self.p.here / 'orc.sh').read_text()
+        head = whole[:whole.index('\ncase "$1" in\nsetup)')]
+        probe = self.p.here / 'probe.sh'
+        probe.write_text(head + '\necho "$(rt_lock) $(child_lock) $(child_lock "$WARMF") $(svc_state)"\n')
+        done = subprocess.run([SH, str(probe)], cwd=str(self.p.here), env=machine_env(self.p), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=60)
+        return done.stdout.decode().split()
+
+    def test_nothing_there_is_free(self):
+        self.assertEqual(self.looks(), ['free', 'free', 'free', 'stopped'])
+        (self.p.base / 'runtime').rmdir()
+        self.assertEqual(self.looks(), ['free', 'free', 'free', 'stopped'])
+        self.p.base.rename(self.p.home / 'aside')    # before the first setup there is no BASE at all
+        self.assertEqual(self.looks(), ['free', 'free', 'free', 'stopped'])
+
+    def test_a_runtime_that_cannot_be_entered_is_unknown(self):
+        self.closed(self.p.base / 'runtime')
+        self.assertEqual(self.looks(), ['unknown', 'free', 'free', 'unknown'])
+        self.assertIn('service=unknown', text(self.p.run('role')))
+        for command in (('stop',), ('fence', '5')):
+            result = self.p.run(*command)
+            self.assertNotEqual(result.returncode, 0, text(result))
+            self.assertNotRegex(text(result), r'not running|STOPPED\n|stopped \(confirmed\)')
+
+    def test_a_base_that_cannot_be_entered_is_unknown(self):
+        self.closed(self.p.base)
+        self.assertEqual(self.looks(), ['unknown'] * 4)
+
+    def test_a_folder_above_base_that_cannot_be_entered_is_unknown(self):
+        inner = self.p.home / 'closed'
+        inner.mkdir()
+        conf = self.p.here / 'orc.conf'
+        conf.write_text(conf.read_text().replace('BASE=%s\n' % self.p.base, 'BASE=%s/none/office\n' % inner))
+        self.assertEqual(self.looks(), ['free', 'free', 'free', 'stopped'])
+        self.closed(inner)
+        self.assertEqual(self.looks(), ['unknown'] * 4)
+
+
+class MarkerDecidesF3bu3(TwoMachines):
+    """P7: a role that was written is reported as written although its log line failed."""
+
+    def written(self, result, role):
+        self.assertEqual(self.p.role_now(), role)
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertNotIn('could not write the role marker', text(result))
+        self.assertRegex(result.stderr.decode(), r'WARNING: the role is %s \(epoch %s\), but its line in \S*role\.log' % tuple(role))
+
+    @unittest.skipIf(root_here(), 'root writes into a read-only folder')
+    def test_role_with_a_log_folder_that_cannot_be_written(self):
+        (self.p.base / 'role').unlink()
+        os.chmod(str(self.p.base / 'logs'), 0o500)
+        try:
+            result = self.p.run('role', 'primary')
+        finally:
+            os.chmod(str(self.p.base / 'logs'), 0o700)
+        self.written(result, ['primary', '1'])
+        self.assertIn('ROLE primary', result.stdout.decode())
+
+    def test_role_with_a_file_where_the_log_folder_should_be(self):
+        (self.p.base / 'role').unlink()
+        (self.p.base / 'logs').rmdir()
+        (self.p.base / 'logs').write_text('')
+        self.written(self.p.run('role', 'primary'), ['primary', '1'])
+
+    def test_a_fence_still_stops_the_service_and_acknowledges(self):
+        self.p.service_running()
+        (self.p.base / 'logs' / 'role.log').mkdir()
+        result = self.p.run('fence', '5')
+        self.written(result, ['fenced', '5'])
+        self.assertEqual(result.stdout.decode(), ACK % 5 + '\n')
+        self.assertFalse(self.p.is_running())
+
+
+class TimerFilesF3bu3(TwoMachines):
+    """P8: a timer whose file could not be written is never reported as on; nor a refused disable as off."""
+
+    def setUp(self):
+        super().setUp()
+        self.units = self.p.home / '.config' / 'systemd' / 'user'
+        self.name = 'orchestra-office-ship'
+
+    def failed(self, result, said):
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn(said, text(result))
+        self.assertNotRegex(text(result), r'TIMER O(N|FF)')
+
+    def test_each_unit_file_that_cannot_be_written(self):
+        for ending in ('.service', '.timer'):
+            blocked = self.units / (self.name + ending)
+            blocked.mkdir(parents=True)
+            self.failed(self.p.run('timer', 'on'), 'could not write %s' % blocked)
+            self.assertFalse(enabled(self.p, self.name + '.timer'), ending)
+            blocked.rmdir()
+
+    def test_a_unit_file_that_is_written_in_part_is_not_published(self):
+        self.assertEqual(self.p.run('timer', 'on').returncode, 0)
+        before = {n: read(self.units / (self.name + n)) for n in ('.service', '.timer')}
+        WholeRecordsF3bu3.prelude_for_writes(self, SHORT_WRITES % {'after': 2, 'then': NO_SPACE})
+        self.failed(self.p.run('timer', 'on'), 'could not write %s' % (self.units / (self.name + '.service')))
+        self.assertEqual({n: read(self.units / (self.name + n)) for n in before}, before)
+
+    def test_a_reload_that_fails_when_the_timer_is_turned_on(self):
+        systemd_flag(self.p, 'reload-fail')
+        self.failed(self.p.run('timer', 'on'), 'systemd did not accept')
+
+    def test_a_reload_that_fails_when_the_timer_is_turned_off(self):
+        self.assertEqual(self.p.run('timer', 'on').returncode, 0)
+        systemd_flag(self.p, 'reload-fail')
+        self.failed(self.p.run('timer', 'off'), 'systemd did not reload')
+
+    def test_a_disable_that_systemd_refuses_keeps_the_name_of_the_file(self):
+        self.assertEqual(self.p.run('timer', 'on').returncode, 0)
+        systemd_flag(self.p, 'disable-fail')
+        self.failed(self.p.run('timer', 'off'), 'systemd could not disable %s.timer' % self.name)
+        self.assertTrue((self.units / (self.name + '.timer')).is_file())
+        self.assertFalse((self.units / (self.name + '.timer.off')).exists())
+        (self.p.home / '.fake-systemd-disable-fail').unlink()
+        result = self.p.run('timer', 'off')          # and it can be tried again
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertFalse(enabled(self.p, self.name + '.timer'))
+
+
+class ShipBoundsF3bu3(ShipRig):
+    """P9: ship reads no record of the web state or the copy before its size was checked. The bound of the script under
+    test is made small, and the records are padded with spaces: valid, so what reads them unbounded goes on."""
+    BOUND = 65536
+
+    def setUp(self):
+        super().setUp()
+        script = self.p.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('\nWEB_MAX = 1024 * 1024 * 1024\n'), 1)
+        script.write_text(whole.replace('\nWEB_MAX = 1024 * 1024 * 1024\n', '\nWEB_MAX = %d\n' % self.BOUND))
+
+    def refused(self, name, never):
+        calls = len(self.rig.calls())
+        result = self.ship()
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('%s is larger than %d bytes' % (name, self.BOUND), text(result))
+        self.assertIn('NOT SHIPPED', text(result))
+        self.assertEqual(self.copies(), [])
+        self.assertEqual([c for c in self.rig.calls()[calls:] if never in c], [], 'read before its size was checked')
+
+    def test_a_ship_within_the_bound(self):
+        self.assertEqual(self.ship().returncode, 0)
+
+    def test_the_last_status_record_is_checked_before_the_backup_reads_it(self):
+        backups = self.p.base / 'runtime' / 'backups'
+        backups.mkdir()
+        (backups / 'backup-status.json').write_text('{}' + ' ' * self.BOUND)
+        self.refused('backup-status.json', ' backup --all')
+
+    def test_the_new_status_record_is_checked_before_backup_status_reads_it(self):
+        (self.rig.fake / 'status-padding').write_text(str(self.BOUND))
+        self.refused('backup-status.json', ' backup-status ')
+
+    def test_the_record_of_the_copy_run_is_checked_before_ship_reads_it(self):
+        (self.rig.fake / 'run-padding').write_text(str(self.BOUND))
+        self.refused('backup-copy-run.json', ' never ')
+        self.assertEqual(os.listdir(str(self.p.base / 'ship')), [])
+
+    def test_the_readme_forbids_a_backup_by_hand_during_a_ship(self):
+        readme = README.read_text()
+        section = readme[readme.index('## Shipping copies'):readme.index('## Timers')]
+        self.assertRegex(section, r'While a ship runs, nobody starts `admin\.py backup` by hand')
+
+
+class RightTodayF3bu3(TwoMachines):
+    """C-R4-12: two rules that held already and had no test of their own."""
+
+    def test_an_admission_in_a_base_of_another_user_is_refused_for_its_owner_alone(self):
+        # The control first: the same call admits. Then only the owner of BASE differs (its mode is 0700).
+        self.service_on(self.p)
+        hold = StartHold(self.rig)
+        start = popen(self.p, 'start')
+        self.assertTrue(hold.wait(), 'the start never reached systemctl start')
+        try:
+            words = ['admit', str(self.p.base / 'gate.admit'), str(self.p.base / 'orc.lock'), str(self.p.here / 'orc.sh')]
+            prelude = (OTHER_OWNER_PRELUDE % str(self.p.base)).replace('_real = _o.fstat', '_real = _o.lstat') \
+                .replace('_o.fstat = _fstat', '_o.lstat = _fstat')
+            found = [subprocess.run([sys.executable, '-I', '-c', before + helper_text(self.p.here / 'orc.sh')] + words,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+                     for before in ('', prelude)]
+        finally:
+            hold.release()
+            finish(start)
+        self.assertEqual([f.returncode for f in found], [0, 1], [f.stdout for f in found])
+        self.assertIn('is not a folder of this user that only this user can write (owner %d, mode 700)'
+                      % (os.geteuid() + 1), found[1].stdout.decode())
+
+    def test_stop_while_systemd_does_not_answer_says_so_and_stops_nothing(self):
+        self.service_on(self.p)
+        self.assertEqual(self.p.run('start').returncode, 0)
+        pid = run_pids(self.rig, self.p.base / 'runtime')[0]
+        self.addCleanup(SlowChild.end, pid)
+        systemd_flag(self.p, 'unknown')
+        calls = len(self.rig.calls())
+        result = self.p.run('stop')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('systemd did not answer', result.stderr.decode())
+        self.assertIn('nothing was stopped', result.stderr.decode())
+        self.assertTrue(alive(pid), 'the service was stopped')
+        self.assertEqual([c for c in self.rig.calls()[calls:] if ' stop ' in c], [])
 
 
 # CI addendum W-03: the module is imported on Windows, where os.getuid and the rest do not exist. The import must not
