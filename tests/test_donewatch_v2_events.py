@@ -16,6 +16,7 @@ import signal
 import sys
 import tempfile
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -297,6 +298,37 @@ class FileTests(Case):
         self.assertEqual([('write', 'events'), ('fsync', 'events'), ('write', 'other'), ('fsync', 'other'),
                           ('replace', STATE)], order[:5])
         self.assertEqual([('fsync', 'other')], order[5:])  # the folder
+
+    def test_after_an_append_that_failed_the_shortened_file_is_synced(self):
+        """Or a power failure could bring back what no reader was given."""
+        rig, order = Rig(self), []
+        rig.add(marker())
+        inode, size = os.stat(rig.home / EVENTS).st_ino, os.stat(rig.home / EVENTS).st_size
+        for name in ('ftruncate', 'fsync'):
+            real = getattr(os, name)
+
+            def noted(fd, *rest, real=real, name=name):
+                if os.fstat(fd).st_ino == inode:
+                    order.append((name, os.fstat(fd).st_size))
+                return real(fd, *rest)
+            patched = mock.patch.object(donewatch.os, name, noted)
+            patched.start()
+            self.addCleanup(patched.stop)
+        with mock.patch.object(donewatch.os, 'write', Failing(os.write, 'short')), self.assertRaises(OSError):
+            rig.add(marker(number=2))
+        self.assertEqual('ftruncate', order[0][0] if order else None)
+        self.assertEqual([('fsync', size)], order[1:])
+
+    def test_a_whole_number_has_at_most_64_bits(self):
+        for number in (2 ** 63 - 1, -2 ** 63, 0):
+            with self.subTest(number=number):
+                self.assertIsNone(donewatch.event_fault(marker(size=number)))
+        for number in (2 ** 63, -2 ** 63 - 1, int('9' * 4299)):
+            with self.subTest(digits=len(str(number))):
+                rig = Rig(self)
+                self.assertIsNotNone(donewatch.event_fault(marker(size=number)))
+                self.check_refused(3, 'at most 64 bits', rig.emit(report(size=number)))
+                self.assertFalse((rig.home / EVENTS).exists())
 
     def test_nobody_writes_past_the_last_size(self):
         self.assertEqual((48 << 20, 64 << 20), (donewatch.EVENTS_ROTATE, donewatch.EVENTS_STOP))
@@ -707,6 +739,48 @@ class ReplayTests(Case):
         again.catch_up()
         self.assertEqual(({}, {ID}), (again.progress.dropped, set(again.progress.lines)))
 
+    def test_a_done_of_another_round_does_not_end_its_line(self):
+        rig = Rig(self)
+        ledger = rig.ledger()
+        ledger.record([marker('DONE-zz', tag_match=False)])
+        self.assertIsNone(ledger.progress.lines[ID]['done'])
+        ledger.record([marker()])
+        self.assertEqual(ledger.progress.applied, ledger.progress.lines[ID]['done'])
+
+    def test_a_line_removed_during_a_pass_gets_no_event_of_its_own(self):
+        rig = Rig(self)
+        ledger = rig.ledger()
+        ledger.record([marker()])
+        self.assertEqual(0, rig.main('remove', ID)[0])
+        counts = {'line': ID, 'copies_register': 1, 'copies_migration_list': 0}
+        events = [ledger.event('WATCH-STALE', 'stale', lane='codext', task='t1', path=FOLDER, evidence=counts),
+                  marker(number=2), ledger.event('SLOW-PASS', 'slow')]
+        self.assertEqual(['SLOW-PASS'], [event['kind'] for event in called(ledger.record, events)])
+        self.assertEqual(['MARKER', 'WATCH-REMOVED', 'SLOW-PASS'], rig.kinds())
+
+    def test_many_damaged_lines_take_no_memory(self):
+        """Each place that passes over damaged lines: run, emit and remove."""
+        def peak(action):
+            tracemalloc.start()
+            try:
+                action()
+                return tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        actions = {'run': lambda rig: rig.ledger().catch_up(), 'emit': lambda rig: rig.emit(report()),
+                   'remove': lambda rig: rig.main('remove', ID)}
+        for name, action in actions.items():
+            with self.subTest(name=name), mock.patch.object(donewatch, 'PIECE', 4096):
+                peaks = []
+                for lines in (100, 100, 100000):  # the first one fills the caches of the interpreter
+                    rig = Rig(self)
+                    rig.add(marker())
+                    with open(rig.home / EVENTS, 'ab') as handle:
+                        handle.write(b'xx\n' * lines)
+                    peaks.append(peak(lambda: action(rig)))
+                self.assertLess(peaks[2], 6000000)  # 4 MB are the buffer for one of the files of the config folder
+                self.assertLess(peaks[2] - peaks[1], 300000)  # a token of each would be 7 MB
+
     def test_a_damaged_state_is_refused(self):
         rig = Rig(self)
         rig.ledger().record([marker()])
@@ -895,6 +969,22 @@ class EmitTests(Case):
                     self.assertEqual([1], [json.loads(raw)['evidence']['count'] for raw in rig.lines(EVENTS)
                                            if b'CANNOT-CHECK' in raw])
 
+    def test_a_parser_that_takes_more_than_the_writer_changes_nothing(self):
+        """A newer Python may read a deeper nesting than it writes. The values are checked before the key is made."""
+        deep = []
+        for _ in range(3000):
+            deep = [deep]
+        for place in ('session', 'subkey', 'lane', 'path'):
+            with self.subTest(place=place):
+                rig, given = Rig(self), report()
+                given['evidence' if place in ('session', 'subkey') else place] = \
+                    {place: deep} if place in ('session', 'subkey') else deep
+                with mock.patch.object(donewatch, 'strict_json', side_effect=[rig.document, given]):
+                    self.check_refused(3, 'donewatch: refused: ', rig.emit(b'{}'))
+                self.assertFalse((rig.home / EVENTS).exists())
+        while deep:  # one by one, or the end of it would nest as deeply
+            deep = deep[0]
+
     def test_every_value_is_checked(self):
         rig = Rig(self)
         long_name = 'a' * 33
@@ -1068,6 +1158,14 @@ class RepeatTests(Case):
                 self.check_said('written', rig.emit(report()))
                 self.check_said('unchanged', rig.emit(report()))
 
+    def test_a_clock_that_was_set_back_starts_a_new_hour_of_a_budget(self):
+        rig = Rig(self)
+        for number in range(12):
+            self.check_said('written', rig.emit(report('LANE-EXTRA', subkey='%d' % number)))
+        self.check_said('rate-limited', rig.emit(report('LANE-EXTRA', subkey='x')))
+        rig.now = NOW - 7200
+        self.check_said('written', rig.emit(report('LANE-EXTRA', subkey='y')))
+
     def test_lane_ok_ends_the_conditions_of_its_lane_only(self):
         for lost in (False, True):
             with self.subTest(lost=lost):
@@ -1238,6 +1336,32 @@ class RemoveTests(Case):
         for name in ('r-000000000000', 'w-000000000000', 'x', ''):
             self.check_refused(3, 'no line that is watched has that id', rig.main('remove', name))
         self.assertEqual([], rig.events())
+
+    def test_a_refusal_makes_and_changes_no_file(self):
+        def everything(rig):
+            return {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in rig.home.iterdir()}
+        rig = Rig(self)
+        before = everything(rig)
+        self.check_refused(3, 'no line that is watched', rig.main('remove', 'r-000000000000'))
+        self.assertEqual(before, everything(rig))
+        self.assertEqual(0, rig.main('remove', ID)[0])
+        with open(rig.home / EVENTS, 'ab') as handle:
+            handle.write(b'torn')  # the next writer cuts it off, and this is none
+        before = everything(rig)
+        for name in ('r-000000000000', ID):
+            self.check_refused(3, 'no line that is watched', rig.main('remove', name))
+            self.assertEqual(before, everything(rig))
+
+    def test_it_says_that_it_passed_over_damaged_lines(self):
+        rig = Rig(self)
+        rig.add(marker())
+        size = os.stat(rig.home / EVENTS).st_size
+        with open(rig.home / EVENTS, 'ab') as handle:
+            handle.write(b'a\nb\n')
+        code, out, err = rig.main('remove', ID)
+        self.assertEqual((0, 'removed %s\n' % ID), (code, out))
+        self.assertEqual('donewatch: 2 damaged lines of the events files were passed over, the first at %s:%d\n'
+                         % (rig.header()['gen'], size), err)
 
     def test_a_second_remove_is_refused_before_and_after_run_applied_the_first(self):
         rig = Rig(self)
