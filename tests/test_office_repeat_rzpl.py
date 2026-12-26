@@ -220,6 +220,22 @@ class PrepareAgain(unittest.TestCase):
         self.assert_finished(13411)
         self.assertEqual(self.password(), password)
 
+    def test_answer7_an_empty_answer_or_another_value_of_get_counts_as_missing(self):
+        """Answer 7: not the exit code of `dolt config --global --get` alone."""
+        self.assertIsNone(self.attempt())
+        store = self.root/'dolt-home'/'.dolt'/'config_global.json'
+        data = json.loads(store.read_text())
+        data['user.name'] = ''                                  # --get answers nothing, with exit code 0
+        data['user.email'] = 'someone@else.invalid'             # --get answers another value
+        store.write_text(json.dumps(data))
+        (self.root/MARK).write_text('unfinished (fixture)\n')
+        before = len(self.calls())
+        self.assertIsNone(self.attempt())
+        self.assert_finished()
+        added = [c for c in self.calls()[before:] if c.startswith('dolt config --global --add')]
+        self.assertEqual(added, ['dolt config --global --add user.name Orchestra service',
+                                 'dolt config --global --add user.email orchestra@localhost'])
+
     def test_p1_another_port_is_refused_once_something_is_in_the_runtime(self):
         self.break_at('bd-metrics')
         self.assertIsNotNone(self.attempt(13399))
