@@ -652,6 +652,8 @@ class BootstrapPinTests(unittest.TestCase):
         self.install(root, self.release)
         receipt = root/'bin'/'bd.receipt.json'
         receipt.unlink()
+        # kittrial-rzpl: a program without a receipt that is exactly the archive's gets its receipt; any other is refused.
+        (root/'bin'/'bd').write_bytes(b'somebody else')
         with self.assertRaisesRegex(SystemExit, 'unmanaged binary'):
             self.install(root, self.release)
         receipt.write_text('{not json', encoding='utf-8')
