@@ -100,11 +100,12 @@ class Terminal:
         return None
 
     def foreground_group(self):
-        """The processes of the terminal's foreground process group as ``(name, program)`` pairs, or ``None`` when
-        they cannot be read. ``name`` is the process's own short name and ``program`` the path of its program file
-        (``None`` if unreadable). A read method for tools/lanescreen (kittrial-v0ym R8): a lane's start script is the
-        pane's command, and the harness runs as its child. No command line and no environment is read. A process
-        that is stopped or dead (state T, t, Z, X or x) is no member (R11)."""
+        """The processes of the terminal's foreground process group as ``(name, program)`` pairs. ``None`` has one
+        meaning: there is no process table here (not Linux). Whatever else cannot be read or found is the empty list:
+        no process was seen in front (kittrial-v0ym R19). ``name`` is the process's own short name and ``program``
+        the path of its program file (``None`` if unreadable). A read method for tools/lanescreen (R8): a lane's
+        start script is the pane's command, and the harness runs as its child. No command line and no environment is
+        read. A process that is stopped or dead (state T, t, Z, X or x) is no member (R11)."""
         return None
 
     def type_line(self, text):
@@ -238,7 +239,8 @@ class TmuxTerminal(Terminal):
             return None
         return 'dead' if out.split()[2:] == ['1'] else 'mode'
 
-    #: Where the process table is read; a test points it at a fake one. Without it (not Linux), nothing is read.
+    #: Where the process table is read; a test points it at a fake one. Only where it is no folder (not Linux) does
+    #: foreground_group() answer None.
     proc = '/proc'
     #: At most this many processes of the pane are looked at, the nearest first.
     GROUP_LIMIT = 512
@@ -246,23 +248,34 @@ class TmuxTerminal(Terminal):
     NOT_LIVE = ('T', 't', 'Z', 'X', 'x')
 
     def foreground_group(self):
-        found = self._pane()
-        if found is None:
-            return None
-        pane, server = found
-        code, out = self._run('display-message', '-p', '-t', pane, SERVER_FORMAT + ' #{pane_pid}')
-        words = out.split()
-        if code != 0 or words[:2] != list(server) or len(words) != 3 or not words[2].isdigit():
-            return None
+        # None only when there is no process table, and that is asked first (R19). Every other failure is the empty
+        # list, also a table that is there and cannot be looked at: a harness that cannot be seen is not in front.
         try:
+            if not stat.S_ISDIR(os.stat(self.proc).st_mode):
+                return None
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            return []
+        try:
+            found = self._pane()
+            if found is None:
+                return []
+            pane, server = found
+            code, out = self._run('display-message', '-p', '-t', pane, SERVER_FORMAT + ' #{pane_pid}')
+            words = out.split()
+            if code != 0 or words[:2] != list(server) or len(words) != 3 or not words[2].isdigit():
+                return []
             # Only the pane's own process and its descendants are read: /proc/PID/stat for the name and the groups,
             # /proc/PID/exe for the program file. The foreground group of the pane's terminal is in the stat of
             # the pane's process (its tpgid).
             # The tree is read the nearest first (A-06), and a child counts only while its parent is the process that
             # listed it: a number that was used again for another process is not followed.
             first = self._stat(words[2])
-            if first is None or first[4] <= 0:
-                return None
+            if first is None:
+                return []   # the entry of the pane's process is gone or cannot be read
+            if first[4] <= 0:
+                return []   # its terminal has no foreground group
             foreground, seen, todo, members, position = first[4], set(), [(words[2], None)], [], 0
             while position < len(todo) and len(seen) < self.GROUP_LIMIT:
                 pid, parent = todo[position]
@@ -278,8 +291,8 @@ class TmuxTerminal(Terminal):
                     members.append((name, self._program(pid)))
                 todo.extend((child, int(pid)) for child in self._children(pid))
             return members
-        except OSError:
-            return None
+        except (OSError, subprocess.SubprocessError):
+            return []
 
     def _stat(self, pid):
         """``(state, name, parent, process group, foreground group of its terminal)`` from /proc/PID/stat, or

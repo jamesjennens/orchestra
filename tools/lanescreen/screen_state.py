@@ -21,7 +21,8 @@ the box, only how many characters it shows. Nothing here imports a POSIX-only mo
 
 Exit code 0 is answered only when the lane is sure to be at an empty prompt; every doubt is UNKNOWN (round 3): the
 pane is held once, an empty prompt needs two equal readings, and an escape that is not known, a blank in the box or a
-pane narrower than 60 columns is UNKNOWN.
+pane narrower than 60 columns is UNKNOWN. So is a harness that cannot be seen where there is a process table, and a
+pane too narrow for the sign of a background run in its mode (round 4).
 """
 import collections
 import os
@@ -83,7 +84,7 @@ SGR = re.compile(r'\x1b\[([0-9;:]*)m')
 #: them is known (R10): the dim state after it is not known either.
 OTHER_ESCAPE = re.compile(r'\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[ -/]*[0-~])')
 #: The two kinds of extended colour after 38, 48 or 58, and how many parameters each takes with it (5;N, 2;R;G;B).
-COLOUR_ARGUMENTS = {5: 2, 2: 4}
+COLOUR_ARGUMENTS = {'5': 2, '2': 4}
 
 
 def unknown(reason):
@@ -107,7 +108,8 @@ def scan(styled):
 
     tmux writes each attribute change once, so the state carries over from one row to the next. Only the dim
     attribute (SGR 2, ended by 0 or 22) is followed; colours and the other attributes are dropped. After an escape
-    that is not known, ``dim`` is ``None`` (not known) until an SGR sets or ends it."""
+    that is not known, or a control character of the upper range (7f to 9f, where 9b starts an escape too: R23),
+    ``dim`` is ``None`` (not known) until an SGR sets or ends it."""
     rows, row, dim, doubts = [], [], False, set()
     position = 0
     while position < len(styled):
@@ -127,11 +129,18 @@ def scan(styled):
             row = []
         elif char < ' ' or '\x7f' <= char <= '\x9f':
             doubts.add(len(rows))   # a carriage return or another control character: tmux never shows one
+            if char >= '\x7f':
+                dim = None
         else:
             row.append((char, dim))
         position += 1
     rows.append(row)
     return rows, doubts
+
+
+def _number(digits):
+    """A number as text without its leading zeros (R20). It is never made an int: Python refuses a very long one."""
+    return digits.lstrip('0') or '0'
 
 
 def _dim_after(parameters, dim):
@@ -147,17 +156,17 @@ def _dim_after(parameters, dim):
         index += 1
         if ':' in parameter:
             continue
-        code = int(parameter or '0')
-        if code in (38, 48, 58):
+        code = _number(parameter)
+        if code in ('38', '48', '58'):
             kind = parameters[index] if index < len(parameters) else None
-            count = COLOUR_ARGUMENTS.get(int(kind or '0')) if kind is not None and ':' not in kind else None
+            count = COLOUR_ARGUMENTS.get(_number(kind)) if kind is not None and ':' not in kind else None
             taken = parameters[index:index + count] if count else []
             if not count or len(taken) != count or any(':' in argument for argument in taken):
                 return False, None
             index += count
-        elif code in (0, 22):
+        elif code in ('0', '22'):
             dim = False
-        elif code == 2:
+        elif code == '2':
             dim = True
     return True, dim
 
@@ -270,7 +279,15 @@ def claude_screen(styled):
         return Classification('WORKING', None, ' '.join((['queued'] if queued else []) + words) or None)
     if background:
         return Classification('BACKGROUND', None, ' '.join(sorted(set(kinds)) + words) or None)
+    if _hides_a_run(mode, len(plain[bottom])):
+        return unknown('narrow')
     return Classification('AT_PROMPT', None, ' '.join(words) or None)
+
+
+def _hides_a_run(mode, columns):
+    """Whether a pane of this width is too narrow for the sign of a background run in this mode (R22). The footer
+    ends two columns before the pane does, and drops what does not fit without a "…" (see NARROWEST)."""
+    return len('  ' + mode + CYCLE + ' · ' + BACKGROUND_SIGN) > columns - 2
 
 
 def harness_in_front(terminal, foreground, setting):
@@ -279,7 +296,8 @@ def harness_in_front(terminal, foreground, setting):
     name = os.path.basename(foreground or '')
     group = getattr(terminal, 'foreground_group', None)
     if name and name == setting['harness'] and name not in SHELLS and not VERSION.fullmatch(name):
-        # R11: the name decides only when the process table cannot be read; a stopped or dead harness is no member.
+        # R11, R19: the name decides only where there is no process table (None). A harness that is stopped, dead or
+        # cannot be seen is no member.
         members = group() if callable(group) else None
         return members is None or any(member == name or is_claude(member, program) for member, program in members)
     if name not in SHELLS and not VERSION.fullmatch(name):
