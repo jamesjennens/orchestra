@@ -10,6 +10,11 @@ tmux server with neutral prompts (``capture-pane -p -e``), and scrubbed. Each te
   P5  a background run of any kind is BACKGROUND, not WORKING and not AT_PROMPT
   P6  a dialog is never read as a box, also when its options stand between two rules
   P7  nothing is typed, restarted or written, and the text of the box is never printed
+  P8  a screen in bypass mode reads like the same screen in the other modes (round 2, R6)
+  P9  a count above one is a background run, and detail names it without the s (R7)
+  P10 a shell in the foreground counts as the harness only while the harness runs in the same foreground process
+      group (R8)
+  P11 a process that is only named like a version is not the harness (R8)
 """
 import getpass
 import json
@@ -85,6 +90,23 @@ EXPECTED = {
     'unknown-cut-40col': ('UNKNOWN', 'cut', None, 'P4'),
     'unknown-cut-40col-plan': ('UNKNOWN', 'cut', None, 'P4'),
     'unknown-ctrl-c': ('UNKNOWN', 'footer', None, 'P4'),
+    # Round 2: bypass mode (R6) and counts above one (R7), recorded on a session started by a shell script.
+    'bypass-start': ('AT_PROMPT', None, None, 'P8'),
+    'bypass-suggestion': ('AT_PROMPT', None, None, 'P8 P3'),
+    'bypass-empty': ('AT_PROMPT', None, None, 'P8'),
+    'bypass-typed': ('AT_PROMPT', 'typed chars=12', None, 'P8 P2'),
+    'bypass-working': ('WORKING', None, None, 'P8'),
+    'bypass-working-typed': ('WORKING', 'typed chars=16', None, 'P8'),
+    'bypass-background-shell': ('BACKGROUND', 'shell', None, 'P8 P5'),
+    'bypass-background-2-shells': ('BACKGROUND', 'shell', None, 'P8 P9'),
+    'bypass-background-2-shells-typed': ('BACKGROUND', 'shell typed chars=13', None, 'P8 P9'),
+    'background-2-shells-auto': ('BACKGROUND', 'shell', None, 'P9'),
+    'background-2-shells-manual': ('BACKGROUND', 'shell', None, 'P9'),
+    'background-2-shells-accept-edits': ('BACKGROUND', 'shell', None, 'P9'),
+    'background-2-shells-plan': ('BACKGROUND', 'shell', None, 'P9'),
+    'background-2-shells-2-monitors': ('BACKGROUND', 'monitor shell', None, 'P9'),
+    'background-2-monitors': ('BACKGROUND', 'monitor', None, 'P9'),
+    'background-2-monitors-typed': ('BACKGROUND', 'monitor typed chars=18', None, 'P9'),
 }
 #: Read by the PANE_BLOCKED tests: the screen behind them must not matter.
 BLOCKED = ('blocked-copymode', 'blocked-dead')
@@ -106,9 +128,13 @@ def rows_of(text):
 class FakeTerminal(supervisor.Terminal):
     """A terminal that only shows: typing or restarting is a failure of P7."""
 
-    def __init__(self, styled, foreground='claude', present=True, blocked=False, why=None, plain_only=False):
+    def __init__(self, styled, foreground='claude', present=True, blocked=False, why=None, plain_only=False,
+                 group=None):
         self.styled, self.running, self.present, self.stuck, self.why = styled, foreground, present, blocked, why
-        self.plain_only = plain_only
+        self.plain_only, self.group = plain_only, group
+
+    def foreground_group(self):
+        return self.group
 
     def exists(self):
         return self.present
@@ -153,7 +179,7 @@ if state.get('broken'):
     sys.stderr.write('server exited unexpectedly\n')
     sys.exit(1)
 values = {'session_name': 'lane', 'pane_id': '%7', 'pid': '100', 'start_time': '200',
-          'pane_current_command': state.get('foreground', 'claude'), 'pane_in_mode': state.get('mode', '0'),
+          'pane_current_command': state.get('foreground', 'claude'), 'pane_pid': state.get('pane_pid', '100'), 'pane_in_mode': state.get('mode', '0'),
           'pane_dead': state.get('dead', '0'), 'pane_input_off': '0', 'pane_synchronized': '0'}
 commands, current = [], []
 for arg in args:
@@ -288,8 +314,8 @@ class UnknownTests(Needed):
     def test_p4_what_is_not_recognised_is_unknown(self):
         cases = {
             'a hint of another version': self.changed('prompt-manual', '? for shortcuts', '? for help'),
-            'a mode of another version': self.changed('prompt-auto', 'auto mode on', 'bypass permissions on'),
-            'a count that was not recorded': self.changed('background-shell', '\x1b[49m1 shell\x1b', '\x1b[49m2 shells\x1b'),
+            'a mode of another version': self.changed('prompt-auto', 'auto mode on', 'turbo mode on'),
+            'a count that was not recorded': self.changed('background-shell', '\x1b[49m1 shell\x1b', '\x1b[49m0 shells\x1b'),
             'a run of a kind not recorded': self.changed('background-shell', '\x1b[49m1 shell\x1b', '\x1b[49m1 tunnel\x1b'),
             'a row under the footer': fixture('prompt-manual').rstrip('\n') + '\n  something new\n',
             'a box without its prompt': self.changed('prompt-typed', '❯\xa0hello', '>\xa0hello'),
@@ -519,6 +545,193 @@ class PlatformTests(Needed):
                               timeout=60)
         self.assertEqual((done.returncode, done.stdout.strip(), done.stderr),
                          (0, "('AT_PROMPT', None, 'typed chars=11')", ''))
+
+
+CLAUDE_PROGRAM = '/opt/USER/.local/share/claude/versions/2.1.357'
+
+
+class BypassTests(Needed):
+    """P8: bypass mode is a mode like the other four (R6)."""
+
+    def test_p8_a_bypass_screen_reads_like_the_same_screen_in_auto_mode(self):
+        for name, (state, detail, line, _) in EXPECTED.items():
+            if name.startswith('bypass-'):
+                styled = fixture(name)
+                with self.subTest(fixture=name):
+                    self.assertEqual(styled.count('⏵⏵ bypass permissions on'), 1, 'P8 %s' % name)
+                    got = screen_state.claude_screen(styled)
+                    same = screen_state.claude_screen(styled.replace('bypass permissions on', 'auto mode on'))
+                    self.assertEqual(tuple(got), tuple(same), 'P8 %s' % name)
+                    self.assertEqual(tuple(got), (state, line, detail), 'P8 %s' % name)
+
+    def test_p8_each_of_the_five_modes_reads_the_same(self):
+        styled = fixture('bypass-background-2-shells')
+        for mode in ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on',
+                     '⏵⏵ bypass permissions on'):
+            with self.subTest(mode=mode):
+                got = screen_state.claude_screen(styled.replace('⏵⏵ bypass permissions on', mode))
+                self.assertEqual(tuple(got), ('BACKGROUND', None, 'shell'), 'P8 %s' % mode)
+
+
+class CountTests(Needed):
+    """P9: a count above one is a background run; detail keeps the word without the s (R7)."""
+
+    def variant(self, count):
+        styled = fixture('background-2-shells-auto')
+        self.assertEqual(styled.count('\x1b[49m2 shells\x1b'), 1)
+        return styled.replace('\x1b[49m2 shells\x1b', '\x1b[49m%s\x1b' % count)
+
+    def test_p9_counts_above_one(self):
+        for count, detail in (('2 shells', 'shell'), ('3 shells', 'shell'), ('12 shells', 'shell'),
+                              ('2 monitors', 'monitor'), ('3 shells, 2 monitors', 'monitor shell'),
+                              ('1 shell, 1 monitor', 'monitor shell')):
+            with self.subTest(count=count):
+                got = screen_state.claude_screen(self.variant(count))
+                self.assertEqual(tuple(got), ('BACKGROUND', None, detail), 'P9 %s' % count)
+                self.assertEqual(screen_state.exit_code(got), 11, 'P9 %s' % count)
+
+    def test_p9_a_count_that_does_not_fit_its_word_is_unknown(self):
+        for count in ('2 shell', '1 shells', '0 shells', '2 tunnels', '2 shells,2 monitors', '2 shells, '):
+            with self.subTest(count=count):
+                self.assertEqual(screen_state.claude_screen(self.variant(count)).state, 'UNKNOWN', 'P9 P4 %s' % count)
+
+
+class StartScriptTests(Needed):
+    """P10, P11: a lane whose start script is the pane's command, with the harness as its child (R8)."""
+
+    def classify(self, foreground, group, setting=CLAUDE):
+        return tuple(screen_state.classify(FakeTerminal(fixture('prompt-manual'), foreground=foreground,
+                                                        group=group), setting))
+
+    def test_p10_a_shell_counts_only_while_the_harness_is_in_its_foreground_group(self):
+        running = [('bash', '/usr/bin/bash'), ('claude', '/opt/USER/.local/share/claude/versions/2.1.332')]
+        for shell in ('sh', 'bash', 'dash', 'zsh'):
+            with self.subTest(shell=shell):
+                self.assertEqual(self.classify(shell, running), ('AT_PROMPT', None, None), 'P10 %s' % shell)
+                self.assertEqual(self.classify(shell, [('bash', '/usr/bin/bash')]),
+                                 ('UNKNOWN', None, 'not-harness'), 'P10 the harness has ended under %s' % shell)
+                self.assertEqual(self.classify(shell, []), ('UNKNOWN', None, 'not-harness'), 'P10')
+                self.assertEqual(self.classify(shell, None), ('UNKNOWN', None, 'not-harness'),
+                                 'P10 nothing could be read (no /proc)')
+
+    def test_p10_process_bash_does_not_make_a_shell_enough(self):
+        setting = dict(CLAUDE, harness='bash', family='claude')   # what --process bash gives
+        self.assertEqual(self.classify('bash', [('bash', '/usr/bin/bash')], setting),
+                         ('UNKNOWN', None, 'not-harness'), 'P10')
+
+    def test_p10_only_a_shell_or_a_version_name_opens_the_group(self):
+        running = [('claude', CLAUDE_PROGRAM)]
+        for foreground in ('python3', 'node', 'tmux', 'sudo'):
+            with self.subTest(foreground=foreground):
+                self.assertEqual(self.classify(foreground, running), ('UNKNOWN', None, 'not-harness'), 'P10')
+
+    def test_p10_the_name_claude_needs_no_group(self):
+        self.assertEqual(self.classify('claude', None), ('AT_PROMPT', None, None), 'P10')
+
+    def test_p11_a_version_name_counts_only_with_its_program_in_claude_versions(self):
+        self.assertEqual(self.classify('bash', [('bash', '/usr/bin/bash'), ('2.1.357', CLAUDE_PROGRAM)]),
+                         ('AT_PROMPT', None, None), 'P11')
+        self.assertEqual(self.classify('2.1.357', [('2.1.357', CLAUDE_PROGRAM)]), ('AT_PROMPT', None, None), 'P11')
+        for program in ('/usr/bin/2.1.357', '/opt/tool/versions/2.1.357', '/opt/claude/2.1.357', None, '',
+                        '/opt/claude/versions/x/2.1.357'):
+            for foreground in ('bash', '2.1.357'):
+                with self.subTest(program=program, foreground=foreground):
+                    self.assertEqual(self.classify(foreground, [('2.1.357', program)]),
+                                     ('UNKNOWN', None, 'not-harness'), 'P11 %s' % program)
+        for name in ('2.1', '2.1.357a', 'v2.1.357', '2.1.357.1'):
+            with self.subTest(name=name):
+                self.assertEqual(self.classify('bash', [(name, CLAUDE_PROGRAM)]), ('UNKNOWN', None, 'not-harness'),
+                                 'P11 %s' % name)
+
+
+class ProcessTableTests(Needed):
+    """The tmux adapter reads the pane's own process tree from a fake /proc: names, groups, program files only."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(hasattr(supervisor.TmuxTerminal, 'foreground_group'),
+                        'P10 P11 the tmux adapter has no foreground_group()')
+        self.root = Path(tempfile.mkdtemp(prefix='lanescreen-proc-'))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.proc = self.root / 'proc'
+
+    def process(self, pid, name, group, foreground, program, children=()):
+        folder = self.proc / str(pid)
+        (folder / 'task' / str(pid)).mkdir(parents=True)
+        (folder / 'stat').write_text('%d (%s) S 1 %d %d 34816 %d 4194560 0 0 0\n' % (pid, name, group, group, foreground),
+                                     encoding='utf-8')
+        (folder / 'task' / str(pid) / 'children').write_text(''.join('%d ' % child for child in children),
+                                                              encoding='ascii')
+        if program:
+            os.symlink(program, str(folder / 'exe'))
+
+    def terminal(self, tmux):
+        terminal = supervisor.TmuxTerminal('=lane:', str(tmux))
+        terminal.proc = str(self.proc)
+        return terminal
+
+    def table(self, harness=True):
+        self.process(100, 'bash', 100, 100, '/usr/bin/bash', [101, 300] if harness else [300])
+        if harness:
+            self.process(101, 'claude', 100, 100, '/opt/USER/.local/share/claude/versions/2.1.332', [102])
+            self.process(102, 'bash', 102, -1, '/usr/bin/bash', [103])   # a background shell of the harness
+            self.process(103, 'claude', 102, -1, CLAUDE_PROGRAM)        # in another group: never counts
+        self.process(300, 'sl (x) y', 300, 100, '/usr/bin/sl')         # a name with ")" in it, another group
+        self.process(500, 'claude', 100, 100, CLAUDE_PROGRAM)           # not in the pane's tree: never counts
+
+    def fake_tmux(self, **state):
+        tmux = self.root / 'tmux'
+        tmux.write_text(FAKE_TMUX.replace('PYTHON', sys.executable), encoding='utf-8')
+        tmux.chmod(stat.S_IRWXU)
+        state.setdefault('screen', str(FIXTURES / 'prompt-manual.ansi'))
+        (self.root / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+        for key, value in (('FAKE_TMUX_STATE', self.root / 'state.json'), ('FAKE_TMUX_LOG', self.root / 'log')):
+            os.environ[key] = str(value)
+            self.addCleanup(os.environ.pop, key)
+        return tmux
+
+    def test_p10_p11_the_foreground_group_of_the_pane_only(self):
+        self.table()
+        members = self.terminal(self.fake_tmux(foreground='bash')).foreground_group()
+        self.assertEqual(sorted(members), [('bash', '/usr/bin/bash'),
+                                           ('claude', '/opt/USER/.local/share/claude/versions/2.1.332')], 'P10')
+
+    def test_p10_after_the_harness_ended(self):
+        self.table(harness=False)
+        terminal = self.terminal(self.fake_tmux(foreground='bash'))
+        self.assertEqual(terminal.foreground_group(), [('bash', '/usr/bin/bash')], 'P10')
+        self.assertEqual(tuple(screen_state.classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P10')
+
+    def test_p10_unreadable_is_none(self):
+        terminal = self.terminal(self.fake_tmux(foreground='bash'))
+        self.assertIsNone(terminal.foreground_group(), 'P10 no process table')
+        self.assertEqual(tuple(screen_state.classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P10')
+        self.assertIsNone(supervisor.Terminal().foreground_group())
+
+    def test_p10_through_the_command(self):
+        self.table()
+        tmux = self.fake_tmux(foreground='bash')
+        command = [sys.executable, str(TOOL / 'lane-screen'), '=lane:', '--harness', 'claude', '--tmux', str(tmux),
+                   '--proc', str(self.proc)]
+        done = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (0, 'AT_PROMPT\n'), 'P10 %s' % done.stderr)
+        shutil.rmtree(str(self.proc / '101'))
+        (self.proc / '100' / 'task' / '100' / 'children').write_text('300 ', encoding='ascii')
+        done = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (40, 'UNKNOWN not-harness\n'), 'P10')
+
+    def test_p7_r8_no_command_line_and_no_environment_is_read(self):
+        import ast
+        tree = ast.parse((KIT / 'tools' / 'nudge' / 'supervisor.py').read_text(encoding='utf-8'))
+        adapter = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'TmuxTerminal')
+        readers = [node for node in adapter.body if isinstance(node, ast.FunctionDef)
+                   and node.name in ('foreground_group', '_stat', '_program', '_children')]
+        self.assertEqual(len(readers), 4, 'P7')
+        for node in readers:
+            source = ast.unparse(node)
+            for word in ('cmdline', 'environ', 'maps', 'fd', 'mem', 'cwd', 'status'):
+                with self.subTest(function=node.name, word=word):
+                    self.assertNotIn("'%s'" % word, source, 'P7 %s reads %s' % (node.name, word))
 
 
 class OldInterpreterTests(Needed):
