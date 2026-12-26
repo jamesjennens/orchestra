@@ -265,6 +265,15 @@ FAKE_SERVICE = r'''
 # (allow_plaintext_on_network: this fake release supports MODE=https and MODE=http too)
 import json, os, sys
 from pathlib import Path
+REAL_KIT = @REAL_KIT@
+
+
+def read_pids_for(root):
+    path = Path(os.environ['FAKE_DIR']) / 'run-pids'
+    return [line for line in (path.read_text().splitlines() if path.is_file() else [])
+            if line.partition(' ')[2] == str(root)]
+
+
 with open(Path(os.environ['FAKE_DIR']) / 'calls.log', 'a') as log:
     log.write('office_service ' + ' '.join(sys.argv[1:]) + '\n')
 if sys.argv[1:2] == ['health']:
@@ -277,7 +286,14 @@ if sys.argv[1:2] == ['health']:
         settings = json.loads(server.read_text())
         if settings.get('data_dir') != str(root / 'data') or not (root / 'data').is_dir():
             db = 'down'
-    print('version=fixture db=%s web=up' % db)
+    web = 'up'
+    logs = root.parent / 'logs'
+    if (Path(os.environ['FAKE_DIR']) / 'run-hard').is_file() and (logs / 'warm-up.pid').is_file():
+        # kittrial-q2yk: a drill's scratch service (its warm-up has ended) is up only once it has its two children.
+        warm = (logs / 'warm-up.pid').read_text().strip()
+        if not os.path.exists('/proc/%s' % warm) and not (logs / 'hard-ready').is_file():
+            web = 'down'
+    print('version=fixture db=%s web=%s' % (db, web))
 if sys.argv[1:2] == ['run']:
     import time
     # kittrial-kmzx r3 items 4/5: as office_service.py run does, the supervisor holds <root>/office-service.lock
@@ -308,6 +324,28 @@ if sys.argv[1:2] == ['run']:
         with open(alter.read_text().strip(), 'ab') as handle:
             handle.write(b'changed after it was selected')
         alter.unlink()
+    hard = Path(os.environ['FAKE_DIR']) / 'run-hard'
+    if hard.is_file() and len(read_pids_for(run_root)) > 1:
+        # kittrial-q2yk: the drill's scratch service (a later run on its root than the warm-up) has a database and a
+        # web child, started as the real supervisor starts them (the REAL kit's office_dolt.spawn_process: their own
+        # session, PDEATHSIG), and then: "children" does nothing more, "ignore" ignores TERM, "stop" stops itself.
+        import signal
+        mode = hard.read_text().strip()
+        if mode == 'ignore':
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if REAL_KIT not in sys.path:
+            sys.path.insert(0, REAL_KIT)
+        import office_dolt
+        logs = Path(sys.argv[sys.argv.index('--logs') + 1])
+        loop = ('import os, sys, time\nfor _ in range(480):\n    if not os.path.isdir(sys.argv[1]):\n        break\n'
+                '    time.sleep(0.25)\n')
+        kids = [office_dolt.spawn_process([sys.executable, '-c', loop, os.environ['FAKE_DIR'], name], run_root,
+                                          logs / (name + '.log'), dict(os.environ)) for name in ('fake-db', 'fake-web')]
+        with open(Path(os.environ['FAKE_DIR']) / 'run-children', 'a') as pids:
+            pids.write('%s\n' % ' '.join(str(kid.pid) for kid in kids))
+        (logs / 'hard-ready').write_text('')
+        if mode == 'stop':
+            os.kill(os.getpid(), signal.SIGSTOP)
     # Up to 120 s, and not past the end of the test rig (a process of a finished test does not linger).
     for _ in range(480):
         if not Path(os.environ['FAKE_DIR']).is_dir():
@@ -332,8 +370,7 @@ if sys.argv[1:2] == ['prepare']:
     # As office_service.py prepare does: absolute paths of THIS root.
     (root / 'server.json').write_text(json.dumps({'listener': {'socket': str(root / 'mysql.sock')},
                                                   'data_dir': str(root / 'data'),
-                                                  'cfg_dir': str(root / 'data' / '.doltcfg')}))
-'''
+                                                  'cfg_dir': str(root / 'data' / '.doltcfg')}))'''.replace('@REAL_KIT@', repr(str(KIT)))
 
 # ssh [options] HOST COMMAND: runs COMMAND with sh in FAKE_SSH_HOSTS/HOST (HOME there too), stdin passed
 # through. A host with no folder is unreachable (exit 255, as ssh does).
@@ -4129,6 +4166,14 @@ class SecondSignalTakeOverF3bu2(SecondSignal, TakeOverBase):
     def test_hup_in_put_back(self):
         self.in_put_back('HUP')
 
+    def test_hup_first_to_the_group_then_term_in_warm_end(self):
+        # kittrial-q2yk: HUP as the first signal, to the whole group as a hang-up sends it.
+        self.slow_warm_up(self.s)
+        self.second('TERM', '\nwarm_end() {\n  wer=0\n')
+        take, pid = self.begin()
+        os.killpg(take.pid, signal.SIGHUP)
+        self.whole(take, pid)
+
     def test_a_second_ctrl_c_while_the_child_is_awaited(self):
         self.slow_warm_up(self.s)
         take, pid = self.begin()
@@ -4175,10 +4220,155 @@ class SecondSignalDrillF3bu2(SecondSignal, TwoMachines):
     def test_hup_in_drill_end(self):
         self.cut('HUP')
 
+    def test_hup_first_to_the_group_then_term_in_drill_end(self):
+        # kittrial-q2yk: HUP as the first signal, to the whole group as a hang-up sends it.
+        self.second('TERM', '\nwarm_end() {\n  wer=0\n')
+        drill, pid = self.begin()
+        os.killpg(drill.pid, signal.SIGHUP)
+        self.whole(drill, pid)
+
     def test_a_second_ctrl_c_while_the_child_is_awaited(self):
         drill, pid = self.begin()
         self.ctrl_c_twice(drill, pid)
         self.whole(drill, pid)
+
+
+class DrillBoundQ2yk(TwoMachines):
+    """kittrial-q2yk: the end of a drill has a time limit: TERM, 30 seconds, KILL. A scratch service that ignores TERM
+    or is stopped does not hold orc.lock; after its KILL its database and web children are gone too (PDEATHSIG), the
+    scratch folder is deleted and the lock is free. No hook shortens the 30 seconds: these tests wait them. Each has its
+    own limit, under the 120 s a fake service lives, so on a head without the bound it fails by assertion."""
+
+    LIMIT = 90
+
+    def setUp(self):
+        super().setUp()
+        self.p.service_running()
+        self.assertEqual(self.p.run('ship').returncode, 0)
+        self.rig.same_name(True)
+        self.drill = None
+
+    def tearDown(self):
+        if self.drill is not None and self.drill.poll() is None:
+            os.killpg(self.drill.pid, signal.SIGKILL)
+            self.drill.communicate()
+        for pid in self.ours():
+            os.kill(pid, signal.SIGKILL)
+        super().tearDown()
+
+    def service_pids(self):
+        return [int(line.partition(' ')[0]) for line in read(self.rig.fake / 'run-pids').splitlines()
+                if '/drill-scratch/' in line.partition(' ')[2]]
+
+    def child_pids(self):
+        return [int(word) for word in read(self.rig.fake / 'run-children').split()]
+
+    def ours(self):
+        """The drill's services and their children that still live (each checked by its argv: this rig's)."""
+        mine = set(self.service_pids()) | set(self.child_pids())
+        return [pid for pid, _, _, argv in processes()
+                if pid in mine and alive(pid) and any(str(self.rig.top) in word for word in argv)]
+
+    def start(self, mode, hold=False):
+        """The drill, with a scratch service in ``mode`` (FAKE_SERVICE run-hard). ``hold``: the drill keeps asking
+        for health and does not go on to the check, so a test can signal it while the scratch service runs."""
+        (self.rig.fake / 'run-hard').write_text(mode)
+        if hold:
+            script = self.s.here / 'orc.sh'
+            whole = script.read_text()
+            self.assertEqual(whole.count('*db=up*web=up*) up=yes; break ;;'), 1)
+            script.write_text(whole.replace('*db=up*web=up*) up=yes; break ;;', '*db=up*web=up*) : ;;'))
+        self.began = time.monotonic()
+        self.drill = popen(self.s, 'drill')
+
+    def scratch_service(self):
+        """The pid of the scratch service, once it has started its two children."""
+        self.assertTrue(until(lambda: len(self.child_pids()) == 2 and len(self.service_pids()) >= 2, 60),
+                        'the scratch service never started its children')
+        return self.service_pids()[-1]
+
+    def ended(self):
+        try:
+            out, err = self.drill.communicate(timeout=self.LIMIT)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.drill.pid, signal.SIGKILL)
+            out, err = self.drill.communicate()
+            self.fail('the drill did not end within %d seconds: %s' % (self.LIMIT, (out + err).decode()))
+        return self.drill.returncode, out.decode(), err.decode(), time.monotonic() - self.began
+
+    def assert_nothing_left(self, why):
+        self.assertEqual(len(self.child_pids()), 2, 'the scratch service started no children')
+        self.assertTrue(until(lambda: not self.ours(), 10), '%s: left running: %s' % (why, self.ours()))
+        folder = self.s.base / 'drill-scratch'
+        self.assertEqual([p.name for p in folder.iterdir()] if folder.is_dir() else [], [], why)
+        lock = self.s.base / 'orc.lock'
+        self.assertTrue(lock.is_file())
+        free = subprocess.run(['flock', '-n', '-E', '75', str(lock), 'true'])
+        self.assertEqual(free.returncode, 0, '%s: orc.lock is still held' % why)
+
+    def killed(self, out, pid):
+        self.assertIn('orc: WARNING: the scratch service (pid %d) did not stop within 30 seconds of TERM: it was '
+                      'killed\n' % pid, out)
+
+    def child_stop_waits(self):
+        return any(parent == self.drill.pid and argv == ['sleep', '0.1'] for _, parent, _, argv in processes())
+
+    def passed_although_killed(self, mode):
+        self.start(mode)
+        pid = self.scratch_service()
+        rc, out, err, seconds = self.ended()
+        self.assertEqual(rc, 0, out + err)
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, 2 projects restored, check PASSED\n$')
+        self.assertIn(last, out)
+        self.killed(out, pid)
+        self.assertGreaterEqual(seconds, 30, 'killed before the 30 seconds')
+        self.assert_nothing_left('a scratch service that %s' % mode)
+
+    def test_a_scratch_service_that_ignores_term_is_killed_after_30_seconds(self):
+        self.passed_although_killed('ignore')
+
+    def test_a_stopped_scratch_service_is_killed_after_30_seconds(self):
+        self.passed_although_killed('stop')
+
+    def interrupted(self, out, pid):
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, FAILED: interrupted\n$')
+        self.assertIn(last, out)
+        self.killed(out, pid)
+
+    def test_a_second_term_while_the_drill_waits_for_the_scratch_service(self):
+        self.start('ignore', hold=True)
+        pid = self.scratch_service()
+        os.kill(self.drill.pid, signal.SIGTERM)
+        self.assertTrue(until(self.child_stop_waits, 30), 'the end of the drill never waited for the scratch service '
+                                                          'with a limit')
+        os.kill(self.drill.pid, signal.SIGTERM)
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        self.interrupted(out, pid)
+        self.assert_nothing_left('a second TERM')
+
+    def test_hup_first_to_the_group_while_the_scratch_service_ignores_term(self):
+        # As a hang-up does: to the whole group. The scratch service runs under nohup: HUP does not reach it.
+        self.start('ignore', hold=True)
+        pid = self.scratch_service()
+        os.killpg(self.drill.pid, signal.SIGHUP)
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        self.interrupted(out, pid)
+        self.assert_nothing_left('HUP first')
+
+    def test_a_scratch_service_that_stops_at_term_ends_the_drill_as_before(self):
+        self.start('children')
+        self.scratch_service()
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 0, out + err)
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, 2 projects restored, check PASSED\n$')
+        self.assertIn(last, out)
+        self.assertNotIn('WARNING', out + err)
+        self.assert_nothing_left('a scratch service that stops at TERM')
 
 
 class ShipRecordRequiredR4(TwoMachines):
