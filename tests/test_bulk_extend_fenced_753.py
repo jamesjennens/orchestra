@@ -21,6 +21,8 @@ import test_http_state_restore_truth as truth  # noqa: E402
 HOUR = 3600
 INTERVIEW = http_authority.INTERVIEW_SCOPE
 ROOMS = http_authority.ROOMS_SCOPE
+#: The public answer for a fenced key, written out here: a changed sentence in the service has to fail these tests.
+FENCED_MESSAGE = 'A credential with a fenced scope is never extended; it ends at its expiry.'
 
 
 class BulkFencedCase(truth.BulkAgentCredentialExtensionTests):
@@ -183,11 +185,33 @@ class BulkFencedTests(BulkFencedCase):
         self.assertIn('The credential targets changed.', error)
         self.assertEqual(before, self.path.read_bytes())
 
+    def test_the_preview_binds_which_key_is_refused(self):
+        """Two older keys of one agent swap places: the eligible key and the number of refusals stay the same."""
+        agent, first = self.pair('Plain worker')
+        second, ordinary = self.another(agent), self.another(agent)
+        previews = []
+        for fenced, plain in ((first, second), (second, first)):
+            self.service.state['credentials'][fenced]['scopes'] = [ROOMS]
+            self.service.state['credentials'][plain]['scopes'] = ['read']
+            self.store.save()
+            preview = self.result('--dry-run')
+            self.assertEqual([ordinary], [row['credential_id'] for row in preview['eligible']])
+            self.assertEqual({fenced: 'ineligible', plain: 'superseded'},
+                             {row['credential_id']: row['reason'] for row in preview['refused']})
+            previews.append(preview['preview'])
+        stale, fresh = previews
+        self.assertNotEqual(stale, fresh)
+        before = self.path.read_bytes()
+        code, _out, error = self.command('--apply', stale)
+        self.assertNotEqual(0, code)
+        self.assertIn('The credential targets changed.', error)
+        self.assertEqual(before, self.path.read_bytes())
+
 
 class HttpFencedTests(followups.ExtensionRouteBase):
     def refused(self, answer, credential_id, before):
         self.assertEqual(409, answer.status, answer.data)
-        self.assertEqual(http_auth.Service.FENCED_NO_EXTENSION, answer.data['error']['message'])
+        self.assertEqual(FENCED_MESSAGE, answer.data['error']['message'])
         self.assertEqual(before, self.service.state['credentials'][credential_id])
 
     def test_a_fenced_key_is_refused_to_everyone_and_the_ordinary_key_still_extends(self):
@@ -418,16 +442,18 @@ class HttpUnusableScopesTests(followups.ExtensionRouteBase):
         fenced = made['credential']['id']
         before = dict(self.service.state['credentials'][fenced])
         self.tick[0] += 60
-        self.assertNotEqual(self.MESSAGE, http_auth.Service.FENCED_NO_EXTENSION)
         for caller, project in ((token, None), (admin, pid)):
             answer = self.extend(caller, agent, fenced, project)
             self.assertEqual(409, answer.status, answer.data)
-            self.assertEqual(http_auth.Service.FENCED_NO_EXTENSION, answer.data['error']['message'])
+            self.assertEqual(FENCED_MESSAGE, answer.data['error']['message'])
             self.assertEqual(before, self.service.state['credentials'][fenced])
 
     def test_the_message_names_no_scope(self):
-        words = set(self.MESSAGE.lower().replace(';', ' ').replace('.', ' ').split())
-        self.assertEqual(set(), words & (set(http_authority.CREDENTIAL_SCOPES) | http_authority.FENCED_SCOPES))
+        """Neither sentence does. The tests above hold the service to exactly these two texts."""
+        for message in (self.MESSAGE, FENCED_MESSAGE):
+            with self.subTest(message=message):
+                words = set(message.lower().replace(';', ' ').replace('.', ' ').split())
+                self.assertEqual(set(), words & (set(http_authority.CREDENTIAL_SCOPES) | http_authority.FENCED_SCOPES))
 
     def test_a_retry_with_the_same_idempotency_key_is_refused_again(self):
         _admin, _uid, token, _pid, aid, _secret, key = self.setup_target()
