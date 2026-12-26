@@ -241,6 +241,222 @@ class HttpFencedTests(followups.ExtensionRouteBase):
         self.assertEqual(200, allowed.status, allowed.data)
 
 
+#: Round 3: ``scopes`` values that are not a list of known, ordinary scope names, and with which the store still loads.
+MISSING = object()
+UNUSABLE_SCOPES = (
+    ('a bare string', 'rooms'),
+    ('an object', {'scope': 'rooms'}),
+    ('an object keyed by an ordinary scope', {'read': True}),
+    ('an empty list', []),
+    ('null', None),
+    ('no field', MISSING),
+    ('one unknown name', ['future']),
+    ('an unknown name beside a known one', ['read', 'zz']),
+)
+#: Scopes that stand alone on their key but are not fenced.
+STANDALONE_SCOPES = (http_authority.NUDGES_SCOPE, http_authority.VERIFY_SCOPE)
+
+
+def set_scopes(record, scopes):
+    if scopes is MISSING:
+        record.pop('scopes', None)
+    else:
+        record['scopes'] = scopes
+
+
+class OrdinaryScopesTests(unittest.TestCase):
+    """The rule itself, on records the store would not load too."""
+
+    def test_only_a_list_of_known_ordinary_names_passes(self):
+        rule = getattr(http_authority, 'has_ordinary_scopes', None)
+        self.assertIsNotNone(rule, 'http_authority.has_ordinary_scopes is missing')
+        ordinary = sorted(set(http_authority.CREDENTIAL_SCOPES) - http_authority.FENCED_SCOPES)
+        for scopes in [ordinary] + [[name] for name in ordinary]:
+            with self.subTest(scopes=scopes):
+                self.assertIs(True, rule({'scopes': scopes}))
+        others = [value for _label, value in UNUSABLE_SCOPES] + [
+            [ROOMS], [INTERVIEW], ['read', ROOMS], 123, True, [['rooms']], ['rooms', ['x']], ['read', None],
+            ['read', {}], ('read',)]
+        for scopes in others:
+            record = {}
+            set_scopes(record, scopes)
+            with self.subTest(record=record):
+                self.assertIs(False, rule(record))
+        for record in (None, 'read', ['read'], ['scopes']):
+            with self.subTest(record=record):
+                self.assertIs(False, rule(record))
+
+
+class BulkUnusableScopesTests(BulkFencedCase):
+    """Round 3, the planner: a key is extended only when every one of its scopes is known and ordinary."""
+
+    def damaged(self, agent_id, scopes):
+        """A live key whose ``scopes`` in the state file is exactly ``scopes``."""
+        self.tick[0] += 1
+        key = self.plant(agent_id, ['read'])
+        set_scopes(self.service.state['credentials'][key], scopes)
+        self.store.save()
+        self.assertEqual(scopes, self.stored()['credentials'][key].get('scopes', MISSING))
+        return key
+
+    def on_disk(self, credential_id):
+        """The key's record exactly as the file spells it."""
+        text = self.path.read_text(encoding='utf-8')
+        name = truth.json.dumps(credential_id) + ':'
+        self.assertEqual(1, text.count(name))
+        start = text.index('{', text.index(name))
+        return text[start:truth.json.JSONDecoder().raw_decode(text, start)[1]]
+
+    def test_unusable_scopes_are_ineligible_and_hold_back_no_ordinary_key(self):
+        _other, elsewhere = self.pair('Another worker')
+        rows = []
+        for label, scopes in UNUSABLE_SCOPES:
+            agent, ordinary = self.pair('Worker with ' + label)
+            rows.append((label, ordinary, self.damaged(agent, scopes)))
+        self.tick[0] += 60
+        ordinary_keys = sorted([elsewhere] + [ordinary for _label, ordinary, _bad in rows])
+        before = {bad: self.on_disk(bad) for _label, _ordinary, bad in rows}
+        whole = self.path.read_bytes()
+        preview = self.result('--dry-run')
+        self.assertEqual(whole, self.path.read_bytes())
+        eligible = [row['credential_id'] for row in preview['eligible']]
+        reasons = {row['credential_id']: row['reason'] for row in preview['refused']}
+        for label, ordinary, bad in rows:
+            with self.subTest(step='dry run', scopes=label):
+                self.assertNotIn(bad, eligible)
+                self.assertEqual('ineligible', reasons.get(bad))
+                self.assertIn(ordinary, eligible)
+        applied = self.result('--apply', preview['preview'])
+        self.assertIs(False, applied['replayed'])
+        extended = [row['credential_id'] for row in applied['extended']]
+        after = self.disk_keys()
+        for label, ordinary, bad in rows:
+            with self.subTest(step='apply', scopes=label):
+                self.assertNotIn(bad, extended)
+                self.assertEqual(before[bad], self.on_disk(bad))
+                self.assertEqual(self.tick[0] + 90 * self.DAY, after[ordinary]['expires_at'])
+        self.assertEqual(ordinary_keys, sorted(extended))
+        self.assertEqual(self.tick[0] + 90 * self.DAY, after[elsewhere]['expires_at'])
+
+    def test_an_unusable_key_that_cannot_be_ordered_does_not_block_its_agent(self):
+        agent, ordinary = self.pair('Plain worker')
+        bad = self.damaged(agent, ['future'])
+        for stamp in ('agent_issued_raw', 'issued_raw'):
+            self.service.state['credentials'][bad].pop(stamp, None)
+        self.store.save()
+        self.check(refused=[bad], extended=[ordinary])
+
+    def test_the_preview_binds_the_refusal_of_an_unusable_key(self):
+        """The eligible target is the same in both states; only the refusal goes away."""
+        _agent, ordinary = self.pair('Plain worker')
+        other, second = self.pair('Damaged worker')
+        self.service.state['credentials'][second]['revoked'] = True
+        bad = self.damaged(other, ['read', 'zz'])
+        stale = self.result('--dry-run')
+        self.service.state['credentials'][bad]['revoked'] = True
+        self.store.save()
+        fresh = self.result('--dry-run')
+        for preview in (stale, fresh):
+            self.assertEqual([ordinary], [row['credential_id'] for row in preview['eligible']])
+        self.assertNotEqual(stale['preview'], fresh['preview'])
+        before = self.path.read_bytes()
+        code, _out, error = self.command('--apply', stale['preview'])
+        self.assertNotEqual(0, code)
+        self.assertIn('The credential targets changed.', error)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_scopes_that_stand_alone_but_are_not_fenced_extend_as_before(self):
+        keys = [self.damaged(self.pair('Carrier of ' + scope)[0], [scope]) for scope in STANDALONE_SCOPES]
+        self.tick[0] += 60
+        preview = self.result('--dry-run')
+        self.assertEqual(sorted(keys), sorted(row['credential_id'] for row in preview['eligible']))
+        applied = self.result('--apply', preview['preview'])
+        self.assertEqual(sorted(keys), sorted(row['credential_id'] for row in applied['extended']))
+        for key in keys:
+            self.assertEqual(self.tick[0] + 90 * self.DAY, self.disk_keys()[key]['expires_at'])
+
+
+class HttpUnusableScopesTests(followups.ExtensionRouteBase):
+    """Round 3, HTTP: the same shapes on the agent route and on the project route."""
+
+    MESSAGE = 'A credential whose scopes are missing or not recognised is never extended; it ends at its expiry.'
+
+    def on_disk(self, credential_id):
+        return truth.json.loads(Path(self.store.path).read_text(encoding='utf-8'))['credentials'][credential_id]
+
+    def damage(self, credential_id, scopes):
+        set_scopes(self.service.state['credentials'][credential_id], scopes)
+        self.store.save()
+        return truth.json.dumps(self.on_disk(credential_id))
+
+    def refused(self, answer, credential_id, before, message):
+        self.assertEqual(409, answer.status, answer.data)
+        self.assertEqual(message, answer.data['error']['message'])
+        self.assertEqual(before, truth.json.dumps(self.service.state['credentials'][credential_id]))
+        self.assertEqual(before, truth.json.dumps(self.on_disk(credential_id)))
+
+    def test_unusable_scopes_are_refused_on_both_routes_and_an_ordinary_key_extends(self):
+        admin, _uid, token, pid, aid, _secret, ordinary = self.setup_target()
+        agent, _secret, made = self.agent_secret(token, name='Damaged worker', projects=[pid], scopes=['read'])
+        bad = made['credential']['id']
+        self.tick[0] += 60
+        for label, scopes in UNUSABLE_SCOPES:
+            before = self.damage(bad, scopes)
+            for route, caller, project in (('agent', token, None), ('project', admin, pid)):
+                with self.subTest(scopes=label, route=route):
+                    self.refused(self.extend(caller, agent, bad, project), bad, before, self.MESSAGE)
+        for route, caller, project in (('agent', token, None), ('project', admin, pid)):
+            with self.subTest(scopes='ordinary', route=route):
+                self.tick[0] += 60
+                allowed = self.extend(caller, aid, ordinary, project)
+                self.assertEqual(200, allowed.status, allowed.data)
+                self.assertEqual(self.tick[0] + 30 * followups.DAY, self.on_disk(ordinary)['expires_at'])
+
+    def test_a_fenced_key_keeps_the_message_of_its_own(self):
+        admin, _uid, token, pid, _aid, _secret, _ordinary = self.setup_target()
+        agent, _secret, made = self.agent_secret(token, name='Room poster', projects=[pid], scopes=[ROOMS])
+        fenced = made['credential']['id']
+        before = dict(self.service.state['credentials'][fenced])
+        self.tick[0] += 60
+        self.assertNotEqual(self.MESSAGE, http_auth.Service.FENCED_NO_EXTENSION)
+        for caller, project in ((token, None), (admin, pid)):
+            answer = self.extend(caller, agent, fenced, project)
+            self.assertEqual(409, answer.status, answer.data)
+            self.assertEqual(http_auth.Service.FENCED_NO_EXTENSION, answer.data['error']['message'])
+            self.assertEqual(before, self.service.state['credentials'][fenced])
+
+    def test_the_message_names_no_scope(self):
+        words = set(self.MESSAGE.lower().replace(';', ' ').replace('.', ' ').split())
+        self.assertEqual(set(), words & (set(http_authority.CREDENTIAL_SCOPES) | http_authority.FENCED_SCOPES))
+
+    def test_a_retry_with_the_same_idempotency_key_is_refused_again(self):
+        _admin, _uid, token, _pid, aid, _secret, key = self.setup_target()
+        self.tick[0] += 60
+        before = self.damage(key, ['future'])
+        for attempt in ('first', 'retry'):
+            with self.subTest(attempt=attempt):
+                self.refused(self.extend(token, aid, key, key='refused-753-r3'), key, before, self.MESSAGE)
+
+    def test_a_completed_extension_is_not_replayed_once_the_scopes_are_unusable(self):
+        _admin, _uid, token, _pid, aid, _secret, key = self.setup_target()
+        self.tick[0] += 60
+        first = self.extend(token, aid, key, key='completed-753-r3')
+        self.assertEqual(200, first.status, first.data)
+        before = self.damage(key, ['read', 'zz'])
+        self.tick[0] += 60
+        self.refused(self.extend(token, aid, key, key='completed-753-r3'), key, before, self.MESSAGE)
+
+    def test_scopes_that_stand_alone_but_are_not_fenced_extend_as_before(self):
+        _admin, _uid, token, _pid, aid, _secret, key = self.setup_target()
+        for scope in STANDALONE_SCOPES:
+            with self.subTest(scope=scope):
+                self.damage(key, [scope])
+                self.tick[0] += 60
+                allowed = self.extend(token, aid, key)
+                self.assertEqual(200, allowed.status, allowed.data)
+                self.assertEqual(self.tick[0] + 30 * followups.DAY, self.on_disk(key)['expires_at'])
+
+
 # The fixture class brings its own tests along; they run in their own module.
 for name in unittest.defaultTestLoader.getTestCaseNames(truth.BulkAgentCredentialExtensionTests):
     setattr(BulkFencedCase, name, None)
