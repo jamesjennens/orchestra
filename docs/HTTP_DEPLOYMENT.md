@@ -1928,6 +1928,17 @@ ID --claim`), which checks and writes in one step, so:
 A refusal keeps nothing: the idempotency key is free and no audit entry of outcome
 `unknown` is written.
 
+**A claim sent again with the same key** is answered with the stored answer only while the
+caller still holds the task (kittrial-xdik). The holder is read from the tracker at that
+moment, also when the first outcome was unknown and the stored answer comes from the
+endpoint's journal:
+
+- the caller holds it, closed by now or not: the stored answer, and nothing is written;
+- somebody else holds it: 409, with the sentence and `held_by` a claim with a new key gets;
+- nobody holds it: 409 "You no longer hold this task: nobody holds it now. To claim it
+  again, send a new claim with a new Idempotency-Key.";
+- the task cannot be read: an error, and the stored answer is kept for the next try.
+
 **Taking a task over** is a separate, explicit act and has no web route today. An
 owner who needs a task moved asks the project's coordinator, who reassigns it on the
 host route (`update TASK --assignee ACTOR --status in_progress`); that plain update

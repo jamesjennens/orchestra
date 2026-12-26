@@ -671,6 +671,9 @@ SERVER_TIME_HEADER = 'X-Server-Time'
 
 #: The endpoint's ``server_time`` of the write the current thread's request carried out, if
 #: any (set by ``EndpointBackend._checked``, read and cleared by ``ApiHandler._mutate``).
+#: ``stored`` is set True by a backend whose answer is one it kept from an earlier request and not the
+#: result of a write now: the endpoint's journal and the service's result store (kittrial-xdik). It is
+#: never cleared here; a route that asks clears it before its call.
 WRITTEN = threading.local()
 
 
@@ -943,6 +946,7 @@ class InProcessBackend:
                     authorize()
                 if result_key is not None and self.service.has_result(result_key):
                     WRITTEN.at = self.service.result_written_at(result_key) or False
+                    WRITTEN.stored = True
                     return self.service.result_get(result_key)
                 std_ro = self._standards_store(project_id, writable=False)
                 if std_ro.inspect_register_raw()[0] == 'active':
@@ -997,6 +1001,7 @@ class InProcessBackend:
                 # A stored answer: the time kept with it, and none where none was kept. Never
                 # the clock now, which is the time of the retry (kittrial-5bb.97).
                 WRITTEN.at = self.service.result_written_at(result_key) or False
+                WRITTEN.stored = True
                 return self.service.result_get(result_key)
             # The at-use rule the endpoint applies, applied here too (kittrial-5bb.188 item 4):
             # this backend has no endpoint, so without this an earlier credential under a name
@@ -5776,6 +5781,8 @@ class EndpointBackend:
             # A stored answer from before the time was kept: no time is known, and the
             # service's clock now would be the time of the retry.
             WRITTEN.at = False
+        if code == 0 and reply.get('replayed') is True:
+            WRITTEN.stored = True                 # the journal's kept envelope, whether or not it has a time
         stderr = (reply.get('stderr') or '') if isinstance(reply, dict) else ''
         stdout = (reply.get('stdout') or '') if isinstance(reply, dict) else ''
         if isinstance(reply, dict) and reply.get('fault') == 'tracker':
@@ -6108,6 +6115,7 @@ class EndpointBackend:
                 self.interface_verification_replay_guard(principal,project_id,body,trusted=route=='interfaces.verify')
             # Keep the original time and response after the current native hold check.
             WRITTEN.at = cached[1] or False
+            WRITTEN.stored = True
             return cached[0]
         # The row rule for a credential issued before it is settled ONCE, here, before the
         # write is sent: the credential then carries the outcome and no later write reads
@@ -21481,6 +21489,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         payload['task_id'] = ctx.params['tid']
         actor = self.service.bind_actor(ctx.principal, payload.pop('actor', None))
         payload['actor'] = actor
+        answered_from_store = []
 
         def claim():
             # The per-project claiming setting (kittrial-5bb.352): under 'assigned' a
@@ -21513,10 +21522,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                 with self.service.claim_gate(ctx.principal.agent_id or actor):
                     current_task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
                     self._refuse_claim_over_limit(ctx, current_task, actor)
+                    WRITTEN.stored = False
                     result = self.backend.invoke('tasks.claim', ctx.principal, ctx.params['pid'],
                                                  payload, ctx.idempotency_key,
                                                  target=ctx.route_target, authorize=ctx.authorize,
                                                  capability=CAP_TASKS)
+                    if WRITTEN.stored:
+                        answered_from_store.append(True)
             except HttpError as refusal:
                 held_by = getattr(refusal, 'held_by', None)
                 if held_by is None and refusal.code != 'conflict':
@@ -21566,11 +21578,57 @@ class ApiHandler(BaseHTTPRequestHandler):
                     raise conflict(refusal.message, detail) from None
                 # Somebody else has it. Nobody takes a task over through a claim, an owner
                 # included (kittrial-5bb.187); said with the holder's name as people know it.
-                shown = self._actor_names([held_by], ctx.params['pid']).get(held_by) or held_by
-                raise conflict('Task is already claimed by %s' % shown, detail) from None
+                raise self._claimed_by(held_by, ctx.params['pid'], detail) from None
             return result, result
-        return self._mutate(ctx, 'tasks.claim', ctx.params['pid'], claim,
-                            capability=CAP_TASKS, serialize=False, canonical=True)
+
+        def still_held():
+            self._refuse_claim_not_held(ctx.params['pid'], ctx.params['tid'], actor)
+        status, answer = self._mutate(ctx, 'tasks.claim', ctx.params['pid'], claim,
+                                      capability=CAP_TASKS, serialize=False, canonical=True,
+                                      replay_check=still_held)
+        if answered_from_store:
+            # After an unknown outcome (or with the idempotency record gone) the claim went to the
+            # backend again, and what came back is the answer kept under its operation identity: as old
+            # as a replay, so judged as one (kittrial-xdik). Judged here and not inside ``claim``: a
+            # refusal in there releases the key's record, and with it which request the key belongs to.
+            written, self._written_at = self._written_at, None      # a refusal carries no time of a write
+            still_held()
+            self._written_at = written
+        return status, answer
+
+    def _claimed_by(self, held_by, pid, detail):
+        """The 409 of a claim of somebody else's task, naming the holder as people know them; a holder
+        that is not an actor label (``held_by`` None) is not named."""
+        if held_by is None:
+            return conflict('Task is already claimed', detail)
+        shown = self._actor_names([held_by], pid).get(held_by) or held_by
+        return conflict('Task is already claimed by %s' % shown, detail)
+
+    #: Said to a repeated claim whose task nobody holds any more (kittrial-xdik).
+    CLAIM_NOT_HELD = ('You no longer hold this task: nobody holds it now. To claim it again, send a new claim '
+                      'with a new Idempotency-Key.')
+
+    def _refuse_claim_not_held(self, pid, tid, actor):
+        """Before a claim's stored answer goes out again: the caller must hold the task NOW (kittrial-xdik).
+
+        The stored answer says "yours" as of the first claim. If its answer was lost and somebody else was
+        given the task meanwhile, two workers would work on it. The holder is read fresh from the tracker,
+        never taken from the stored answer. The names are compared exactly, as bd's own claim does. A task
+        that is closed by now and still the caller's passes. A row that cannot be read is an error, never
+        a holder.
+        """
+        row = self.backend.get_task(pid, tid)
+        if isinstance(row, dict) and row.get('malformed'):
+            raise unreadable_row(tid)
+        holder = row.get('assignee') if isinstance(row, dict) else None
+        if not isinstance(row, dict) or not isinstance(row.get('id'), str) or not row['id'] \
+                or not isinstance(holder, (str, type(None))):
+            raise EndpointBackend._unread()
+        if not holder:
+            raise conflict(self.CLAIM_NOT_HELD)
+        if holder != actor:
+            held_by = holder if bd_refusals.LABEL.match(holder) else None
+            raise self._claimed_by(held_by, pid, {'held_by': held_by})
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/checkpoints')
     def checkpoints_add(self, ctx):
