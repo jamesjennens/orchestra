@@ -13,6 +13,8 @@ P10 a damaged or missing attachment makes its project degraded, and every comman
 P11 health gives the reason when the backup is incomplete.
 P12 restore-new says that the task files of the backup failed, and does not end with 0.
 P13 backup ends with 0, with 3 when only a part beside the pairs failed, and with 1 when a pair or the web state did.
+P14 restore-new ends with 4 when a part of the backup failed or could not be placed, with 3 for rights alone.
+P15 the nightly unit copies after 0, 1 and 3: a bad project does not keep the healthy ones from being copied.
 
 Everything goes through the commands (admin.py, office_service.health, office_verify) on a scratch runtime;
 bd and the native sync are stood in, so no database is needed.
@@ -23,7 +25,10 @@ import hashlib
 import io
 import json
 import os
+import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -881,7 +886,7 @@ class RestoreSaysTheAge(Runtime):
                 elif state == 'half':
                     (folder / task_files.MANIFEST).unlink()
                 out, err = self.restore()
-                self.assertNotEqual(0, self.code)
+                self.assertEqual(4, self.code)
                 self.assertRegex(err, r'alpha.*task files.*failed.*no space left')
         self.write_record()
         folder.rmdir()
@@ -901,6 +906,198 @@ class RestoreSaysTheAge(Runtime):
                 raise RuntimeError('sync failed')
         out, _ = self.restore()
         self.assertIn('40 h 00 min old', out)
+
+
+class RestoreCodes(RestoreSaysTheAge):
+    """P14: the exit codes of restore-new, and the lines orc.sh reads."""
+
+    def failed(self, **parts):
+        record = self.write_record()
+        record['projects'][0].update({part: {'status': 'failed', 'reason': reason} for part, reason in parts.items()})
+        self.write_record(projects=record['projects'], status='incomplete')
+
+    def again(self, *extra):
+        shutil.rmtree(str(self.root / 'projects' / 'fresh'), ignore_errors=True)
+        return self.restore(*extra)
+
+    def assert_parts(self, err, *lines):
+        self.assertEqual(4, self.code, err)
+        self.assertEqual(list(lines), [line for line in err.splitlines() if line.startswith('failed part of ')])
+        self.assertIn('restore-new exits 4', err.splitlines()[-1])
+        self.assertNotIn('restore-new exits 3', err)
+
+    def bad_files(self):
+        """Task files of alpha that do not match their manifest."""
+        import task_files
+        folder = self.backups / 'alpha.task-files'
+        folder.mkdir()
+        task_files._write_json(folder / task_files.MANIFEST, {
+            'schema_version': 1, 'blobs': [{'sha256': 'a' * 64, 'bytes': 3}], 'record_files': []})
+
+    def interviews(self, *names):
+        import interview_store
+        project = Path(self.temp.name) / 'elsewhere' / 'alpha'
+        project.mkdir(parents=True)
+        interview_store.create(project, {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}, 'Desk', 'Intro.')
+        text = json.dumps(interview_store.backup_record(project))
+        for name in names:
+            (self.backups / name).write_text(text, encoding='utf-8')
+
+    def test_failed_interviews_without_an_older_copy(self):
+        self.failed(interviews='interview.json is damaged')
+        _, err = self.restore()
+        self.assert_parts(err, 'failed part of alpha: interviews (interview.json is damaged)')
+        self.assertRegex(err, r'WARNING: .*alpha.*interviews failed \(interview.json is damaged\)')
+
+    def test_failed_interviews_with_an_older_copy_restored_in_their_place(self):
+        self.failed(interviews='interview.json is damaged')
+        self.interviews('alpha.interviews.last-complete.json')
+        out, err = self.restore()
+        self.assertIn('Restored 2 interview files from backups/alpha.interviews.last-complete.json', out)
+        self.assert_parts(err, 'failed part of alpha: interviews (interview.json is damaged)')
+
+    def test_without_interviews_is_the_choice_of_the_person(self):
+        self.failed(interviews='interview.json is damaged')
+        _, err = self.restore('--without-interviews')
+        self.assertEqual(0, self.code, err)
+        self.assertNotIn('failed part of', err)
+
+    def test_interviews_that_are_in_the_backup_end_with_0(self):
+        self.write_record()
+        self.interviews('alpha.interviews.json')
+        out, err = self.restore()
+        self.assertIn('(current generation)', out)
+        self.assertEqual(0, self.code, err)
+
+    def test_failed_task_files(self):
+        self.failed(task_files='no space left')
+        self.assert_parts(self.restore()[1], 'failed part of alpha: task files (no space left)')
+
+    def test_both_parts_are_named(self):
+        self.failed(task_files='no space left', interviews='interview.json is damaged')
+        self.assert_parts(self.restore()[1], 'failed part of alpha: interviews (interview.json is damaged)',
+                          'failed part of alpha: task files (no space left)')
+        self.assert_parts(self.again('--without-interviews')[1], 'failed part of alpha: task files (no space left)')
+
+    def test_files_that_do_not_match_their_manifest(self):
+        self.write_record()
+        self.bad_files()
+        _, err = self.restore()
+        self.assertEqual(4, self.code, err)
+        self.assertRegex(err, r'(?m)^failed part of alpha: task files \(.*does not match its manifest.*a{64} is missing')
+        self.assertFalse((self.root / 'projects' / 'fresh' / '.task-files').exists())
+
+    def test_a_reason_stays_on_its_line(self):
+        self.failed(task_files='one\nfailed part of beta: interviews (x)')
+        self.assert_parts(self.restore()[1], 'failed part of alpha: task files (one failed part of beta: interviews (x))')
+
+    def rights(self):
+        """The backup records an operator this runtime does not list, and the re-grant finds the lock busy."""
+        bundle = self.backups / 'alpha.coordination.json'
+        bundle.write_text(json.dumps(dict(json.loads(bundle.read_text(encoding='utf-8')), operators=['ops-recorded'])),
+                          encoding='utf-8')
+        patcher = mock.patch.object(admin, 'merge_authority', side_effect=admin.DeploymentLockBusy('busy'))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_rights_alone_end_with_3(self):
+        self.write_record()
+        self.rights()
+        _, err = self.restore('--restore-operators')
+        self.assertEqual(3, self.code, err)
+        self.assertNotIn('failed part of', err)
+        self.assertRegex(err.splitlines()[-1], r'restore-new exits 3: ')
+
+    def test_a_failed_part_wins_over_rights_and_both_are_said(self):
+        self.failed(interviews='interview.json is damaged')
+        self.rights()
+        _, err = self.restore('--restore-operators')
+        self.assert_parts(err, 'failed part of alpha: interviews (interview.json is damaged)')
+        self.assertRegex(err, r'NOT re-granted: operators .*ops-recorded')
+        self.assertNotIn('the restore is complete', err)
+
+    def test_the_help_states_the_codes(self):
+        code, out, _ = self.admin('restore-new', '--help')
+        self.assertEqual(0, code)
+        self.assertRegex(' '.join(out.split()), r'0 restored; 3 restored, but .*; 4 restored, but a part of the backup .*; 1 failed')
+
+
+class NightlyUnit(CopyLeavesWhatIsBad):
+    """P15: the shell line of the unit in docs/OPERATIONS.md, and backup-copy after a backup that ended with 1."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / 'projects' / 'gamma' / '.beads').mkdir(parents=True)
+        (self.root / 'projects' / 'gamma' / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        self.day = b'first '
+
+    def pair(self, name):
+        super().pair(name)
+        (self.backups / name / 'native.bin').write_bytes(self.day + name.encode())
+
+    @unittest.skipUnless(shutil.which('sh'), 'the unit runs a POSIX sh')
+    def test_the_line_copies_after_0_1_and_3_only(self):
+        text = (KIT / 'docs' / 'OPERATIONS.md').read_text(encoding='utf-8')
+        lines = re.findall(r"(?m)^ExecStopPost=/bin/sh -c '(.*)'\r?$", text)
+        self.assertEqual(1, len(lines))
+        command = lines[0].replace('$$', '$')
+        self.assertEqual(1, command.count('exec /usr/bin/python3 '))
+        command = command.replace('exec /usr/bin/python3 ', 'echo ')
+        copied = {}
+        for status in ('0', '1', '3', '2', 'TERM', '', None):
+            env = {key: value for key, value in os.environ.items() if key != 'EXIT_STATUS'}
+            if status is not None:
+                env['EXIT_STATUS'] = status
+            done = subprocess.run(['sh', '-c', command], env=env, capture_output=True, text=True)
+            self.assertEqual((0, ''), (done.returncode, done.stderr), status)
+            copied[status] = ' backup-copy ' in done.stdout
+        self.assertEqual({'0': True, '1': True, '3': True, '2': False, 'TERM': False, '': False, None: False}, copied)
+
+    def test_a_bad_pair_costs_only_its_own_copy(self):
+        self.good_copy()
+        kept = ('alpha', 'alpha.coordination.json', admin.BACKUP_STATUS_NAME)
+        before = self.tree(*kept)
+        self.assertEqual(b'first alpha', before['alpha/native.bin'])
+        self.day = b'second '
+
+        def project(root, name):
+            if name == 'alpha':
+                raise RuntimeError('native sync failed')
+            self.pair(name)
+            return 'native output for ' + name
+        with mock.patch.object(admin, 'backup_project', side_effect=project), \
+                mock.patch.object(admin, 'backup_task_files', return_value={'files': 0, 'bytes': 0, 'records': 0,
+                                                                            'problems': [], 'absent': True}):
+            self.assertEqual(1, self.admin('backup', '--all')[0])
+        code, _, err = self.admin('backup-copy', str(self.target))
+        self.assertNotEqual(0, code)
+        self.assertRegex(err, r'(?m)^backup-copy skipped alpha: ')
+        self.assertRegex(err.splitlines()[-1], 'alpha')
+        for name in ('beta', 'gamma'):
+            self.assertEqual(b'second ' + name.encode(), (self.target / name / 'native.bin').read_bytes())
+        self.assertEqual(before, self.tree(*kept))
+
+    def test_a_degraded_web_state_costs_only_its_own_copy(self):
+        self.good_copy()
+        kept = (JSON_HALF, RECORDS_HALF, admin.BACKUP_STATUS_NAME)
+        before = self.tree(*kept)
+        self.assertEqual(3, len(before))
+        self.day = b'second '
+        self.web_state('{"schema_version": 1, "day": "second"}', records=False)
+        self.assertFalse((self.root / RECORDS_HALF).exists())
+        self.assertEqual(1, self.backup('--all')[0])
+        code, _, err = self.admin('backup-copy', str(self.target))
+        self.assertNotEqual(0, code)
+        self.assertRegex(err, r'(?m)^backup-copy skipped the web state: ')
+        for name in ('alpha', 'beta', 'gamma'):
+            self.assertEqual(b'second ' + name.encode(), (self.target / name / 'native.bin').read_bytes())
+        self.assertEqual(before, self.tree(*kept))
+
+
+# The two classes reuse the helpers of their parents, not their tests.
+for _case, _parent in ((RestoreCodes, RestoreSaysTheAge), (NightlyUnit, CopyLeavesWhatIsBad)):
+    for _name in [name for name in dir(_parent) if name.startswith('test_') and name not in vars(_case)]:
+        setattr(_case, _name, None)
 
 
 if __name__ == '__main__':

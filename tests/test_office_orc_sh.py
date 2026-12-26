@@ -249,10 +249,17 @@ def main():
             data = Path(json.loads((root / 'server.json').read_text())['data_dir']) / dst
             data.mkdir(parents=True, exist_ok=True)
             (data / 'rows').write_text('the rows of %s\n' % src)
+        part = {line.split(': ', 1)[0]: line.split(': ', 1)[1] for line in
+                ((fake / 'restore-part').read_text().splitlines() if (fake / 'restore-part').is_file() else [])}
         if '--restore-http-state' in cmd:
             print('HTTP state restored; came back enabled since the copy: agent fixture-agent (fixture)')
         print('restored %s into %s' % (src, dst))
-        sys.exit(0)
+        if src in part:
+            # kittrial-qq4o: the project is restored, a part of its backup is not (admin.py failed_part_line).
+            for one in part[src].split(' + '):
+                print('failed part of %s: %s' % (src, one), file=sys.stderr)
+            sys.exit(4)
+        sys.exit(3 if src in names('restore-rights') else 0)
     print('fake admin.py: unexpected command %r' % cmd, file=sys.stderr)
     sys.exit(2)
 
@@ -1760,6 +1767,97 @@ class DrillCleanupR2(TwoMachines):
         self.assertIn('check PASSED', line)
         self.assertIn('NOT deleted', line)
         self.assertEqual(sorted(p.name for p in outside.iterdir()), [], 'the delete followed the link')
+
+
+class FailedPartsQq4o(TakeOver):
+    """kittrial-qq4o: a copy in which a part of a project failed (restore-new ends with 4)."""
+
+    PARTS = 'alpha: task files (no space left on the disk) + interviews (interview.json is damaged)\nbeta: task files (x)\n'
+    NAMED = ('alpha: task files (no space left on the disk), interviews (interview.json is damaged); '
+             'beta: task files (x)')
+
+    def parts(self, lines=PARTS):
+        (self.rig.fake / 'restore-part').write_text(lines)
+
+    def last(self, result):
+        return text(result).strip().splitlines()[-1]
+
+    def role_lines(self):
+        return (self.s.base / 'logs' / 'role.log').read_text()
+
+    def test_it_stops_and_names_every_part_and_the_way_on(self):
+        self.parts()
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.restores()), 2, 'every project is tried before it stops')
+        self.assertIn(self.NAMED, self.last(result))
+        self.assertTrue(self.last(result).endswith('sh orc.sh take-over --accept-failed-parts'), self.last(result))
+        self.assert_left_as_spare()
+        self.assertEqual(self.p.role_now(), ['primary', '1'], 'the other machine is not fenced')
+        self.assertFalse(any(' fence ' in line for line in self.rig.calls()))
+
+    def test_the_way_on_repeats_what_was_typed(self):
+        self.parts()
+        self.unreachable(self.p)
+        result = self.s.run('take-over', '--revoke-credentials', '--primary-is-off', "it's dead")
+        self.assertNotEqual(result.returncode, 0)
+        way = self.last(result).split('sh orc.sh ')[-1]
+        self.assertEqual(['take-over', '--primary-is-off', "it's dead", '--revoke-credentials', '--accept-failed-parts'],
+                         __import__('shlex').split(way))
+        result = self.s.run(*__import__('shlex').split(way))
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.s.role_now(), ['primary', '2'])
+
+    def test_with_the_option_it_goes_on_and_names_what_is_missing(self):
+        self.parts()
+        result = self.s.run('take-over', '--accept-failed-parts')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.s.role_now(), ['primary', '2'])
+        self.assertTrue(self.s.is_running())
+        self.assertEqual(self.p.role_now(), ['fenced', '2'])
+        self.assertIn(self.NAMED, '\n'.join(result.stdout.decode().strip().splitlines()[-2:]))
+        self.assertIn('TAKE-OVER DONE WITHOUT', self.last(result))
+        self.assertIn(self.NAMED, self.role_lines())
+
+    def test_the_option_accepts_no_other_failure(self):
+        for flag in ('restore-fail', 'restore-rights'):
+            for parts in ('', 'alpha: task files (x)\n'):
+                with self.subTest(failure=flag, parts=parts):
+                    self.parts(parts)
+                    (self.rig.fake / flag).write_text('beta\n')
+                    result = self.s.run('take-over', '--accept-failed-parts')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('the restore of beta (with the web state) failed', self.last(result))
+                    self.assertEqual('alpha: task files (x)' in self.last(result), bool(parts))
+                    self.assertNotIn('--accept-failed-parts', self.last(result))
+                    self.assert_left_as_spare()
+                    self.assertEqual(self.p.role_now(), ['primary', '1'])
+                    (self.rig.fake / flag).unlink()
+
+    def test_without_a_failed_part_the_option_changes_nothing(self):
+        self.take_over_works('--accept-failed-parts')
+        self.assertNotIn('failed-parts', self.role_lines())
+        self.assertNotIn('WITHOUT', self.last_done)
+
+    def take_over_works(self, *args):
+        result, restores = super().take_over_works(*args)
+        self.last_done = self.last(result)
+        return result, restores
+
+    def test_the_drill_says_failed_with_project_and_part(self):
+        self.parts()
+        result = self.s.run('drill')
+        self.assertNotEqual(result.returncode, 0)
+        line = (self.s.base / 'drill.last').read_text().strip()
+        self.assertIn('FAILED', line)
+        self.assertIn(self.NAMED, line)
+        self.assertEqual(len(line.splitlines()), 1)
+        self.assertEqual(list((self.s.base / 'drill-scratch').iterdir()), [])
+
+
+# FailedPartsQq4o uses the helpers of TakeOver, not its tests.
+for _name in [name for name in dir(TakeOver) if name.startswith('test_') and name not in vars(FailedPartsQq4o)]:
+    setattr(FailedPartsQq4o, _name, None)
 
 
 class CredentialReportR2(TakeOverBase):

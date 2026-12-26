@@ -1,7 +1,7 @@
 """Mutant runner for a backup that tells the truth (kittrial-qq4o).
 
 Copies this checkout once (without .git) into a new folder, then for each mutant writes its exact text
-changes into that copy, runs the named classes of tests/test_backup_truth_qq4o.py there, expects them to
+changes into that copy, runs the named classes of tests/test_backup_truth_qq4o.py (or ORC) there, expects them to
 FAIL, and puts the file back. A mutant whose text is not found exactly once is reported NOT APPLIED. Exit 0
 only when the unmutated copy passes and every mutant is killed by a failing assertion.
 
@@ -16,6 +16,7 @@ from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[1]
 MODULE = 'tests.test_backup_truth_qq4o'
+ORC = 'tests.test_office_orc_sh.FailedPartsQq4o'      # a class of another module is named in full
 
 # name: (property, file, classes, [(old, new), ...])
 MUTANTS = {
@@ -84,13 +85,32 @@ MUTANTS = {
     'copied-sidecar-looks-new': ('ruling 5: a sidecar that is put back has the time of the copying', 'admin.py',
                                  'RestoreSaysTheAge',
                                  [("    os.utime(str(destination),ns=(when.st_atime_ns,when.st_mtime_ns))\n", "")]),
+    'failed-interviews-end-with-0': ('P14: failed interviews of the backup end with 0', 'admin.py', 'RestoreCodes',
+                                     [("    failed=None if without_interviews else recorded_failed_part(root,source,'interviews')\n",
+                                       "    failed=None\n")]),
+    'a-failed-part-ends-with-3': ('P14: a failed part ends with 3, as rights do', 'admin.py', 'RestoreCodes',
+                                  [("RESTORE_PART_FAILED=4\n", "RESTORE_PART_FAILED=3\n")]),
+    'left-out-interviews-end-with-4': ('P14: --without-interviews does not count as a choice', 'admin.py', 'RestoreCodes',
+                                       [("    failed=None if without_interviews else recorded", "    failed=recorded")]),
+    'the-line-names-no-way': ('take-over: the last line does not say how to go on', 'office-install/orc.sh', ORC,
+                              [('      GOON="$GOON --accept-failed-parts"\n', '      GOON=\n')]),
+    'stops-at-the-first-part': ('take-over: only the first project is named', 'office-install/orc.sh', ORC,
+                                [('missing_add "$n" "$LOGS/take-over-restore.out" ;;',
+                                  'missing_add "$n" "$LOGS/take-over-restore.out"; [ "$ACCEPT" = yes ] || break ;;')]),
+    'every-failure-is-accepted': ('take-over: the option accepts every failure', 'office-install/orc.sh', ORC,
+                                  [('      *) failed "the restore of $n$web failed;', '      *) [ "$ACCEPT" = yes ] || failed "the restore of $n$web failed;')]),
+    'accepted-parts-are-not-said': ('take-over: the role log does not name what is missing', 'office-install/orc.sh', ORC,
+                                    [('    role_log "take-over: --accept-failed-parts: goes', '    : "take-over: --accept-failed-parts: goes')]),
+    'no-copy-after-1': ('P15: the nightly unit does not copy after 1', 'docs/OPERATIONS.md', 'NightlyUnit',
+                        [('"$$EXIT_STATUS" in 0|1|3)', '"$$EXIT_STATUS" in 0|3)')]),
 }
 
 
 def run(copy, classes):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
-    env.pop('PYTHONPATH', None)
-    done = subprocess.run([sys.executable, '-m', 'unittest'] + ['%s.%s' % (MODULE, name) for name in classes],
+    for name in ('PYTHONPATH', 'ORC_SH_UNDER_TEST'):
+        env.pop(name, None)
+    done = subprocess.run([sys.executable, '-m', 'unittest'] + [name if '.' in name else '%s.%s' % (MODULE, name) for name in classes],
                           cwd=str(copy), env=env, capture_output=True, text=True)
     return done.returncode, done.stderr
 
