@@ -29,6 +29,7 @@ from pathlib import Path
 from urllib.request import urlopen
 
 import admin
+import bootstrap
 import office_dolt
 import record_json
 import regular_file
@@ -483,6 +484,19 @@ def _writable_root(root):
 def prepare(root, db_port):
     if not 1024 <= db_port <= 65535:
         raise ValueError('Database port must be unprivileged')
+    if not root.exists():
+        _writable_root(root)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # kittrial-rzpl: one prepare at a time in a runtime, from the first look at its state to the last write.
+    try:
+        with bootstrap.runtime_lock(root):
+            _prepare(root, db_port)
+    except bootstrap.RuntimeBusy as error:
+        raise RuntimeError(str(error)) from None
+
+
+def _prepare(root, db_port):
+    """prepare, under the runtime's lock."""
     vendor = Path(__file__).resolve().parent/'vendor'
     assets = vendor if vendor.is_dir() else None
     mark = root/UNFINISHED
@@ -495,7 +509,6 @@ def prepare(root, db_port):
         _verify_bd_starts(root)
         return
     _writable_root(root)
-    root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o700)
     if mark.is_symlink() or (mark.exists() and not mark.is_file()):
         raise ValueError('%s is not a file of this kit: remove it by hand and prepare again' % mark)

@@ -954,6 +954,8 @@ warm_end() {
   fi
   return $wer
 }
+# kittrial-rzpl: the admin.py command as it is printed for a person to type: every path as one shell word.
+admin_cmd() { printf '%s %s --root %s' "$(shq "$PY")" "$(shq "$KIT/admin.py")" "$(shq "$RT")"; }
 need_install() { [ -x "$PY" ] || die "not installed yet: run  sh orc.sh setup"; }
 # kittrial-rzpl: INDEPENDENT_APPROVAL in orc.conf. on switches the host rule independent_approval on in the data folder
 # (deployment.private.json, through admin.py installation-rule: the lock and the audit entry); off or no line changes
@@ -986,7 +988,7 @@ except ValueError: print("unknown")' 2>/dev/null)
   fi
   say "approval rules: OWN_PARTY_RULE ${own:-unknown}, INDEPENDENT_APPROVAL ${ind:-unknown} (what the service runs with)"
   if [ "${ind%% *}" = on ] && [ "${INDEPENDENT_APPROVAL:-off}" != on ]; then
-    say "INDEPENDENT_APPROVAL is on in the data folder although orc.conf does not say on: orc.sh never switches it off; an operator does, with  admin.py --root $RT coordinator-rules off --rule independent_approval --actor NAME"
+    say "INDEPENDENT_APPROVAL is on in the data folder although orc.conf does not say on: orc.sh never switches it off; an operator does, with  $(admin_cmd) coordinator-rules off --rule independent_approval --actor NAME"
   fi
 }
 hc() { [ -f "$CFG" ] || die "no settings file yet: run  sh orc.sh setup"; if [ "$MODE" = tunnel ]; then "$@"; else "$@" --config "$CFG"; fi; }
@@ -1388,6 +1390,9 @@ setup)
   case "$(df -PT "$HOME" 2>/dev/null | awk 'NR==2{print $2}')" in nfs*|cifs|smb*|lustre|gpfs|afs) say "WARNING: $HOME looks like a network share; BASE should be on a local disk" ;; esac
   release_file
   mkdir -p "$BASE" "$LOGS" || die "cannot create $BASE"
+  # kittrial-rzpl: setup writes under the one lock too. It may run while the service runs: a finished data folder stays
+  # as it is, and the approval rule of orc.conf is written whole, under the lock of the data folder's settings.
+  lock_take
   if [ -e "$IR/current" ]; then say "already installed; skipping install (use upgrade for a newer release)"
   else "$INSTPY" "$HERE/office_release.py" install --archive "$REL" --sha256 "$SHA" --install-root "$IR" || die "install failed"; fi
   "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed"
@@ -1396,7 +1401,7 @@ setup)
   # kittrial-rzpl: prepare runs at every setup. It finishes a prepare that stopped halfway, and leaves a finished
   # data folder as it is (it checks the two programs again).
   "$PY" "$KIT/office_service.py" prepare --root "$RT" --db-port "$DBPORT" || die "prepare failed; run  sh orc.sh setup  again once the line above is dealt with"
-  "$RT/bin/bd" --version >/dev/null 2>&1 || die "the bd program in $RT/bin does not start on this machine"
+  "$RT/bin/bd" --version >/dev/null 2>&1 9>&- || die "the bd program in $RT/bin does not start on this machine"
   approval_apply "orc.sh setup"
   write_config
   say "SETUP DONE. Next:  sh orc.sh role primary  (or spare; a one-machine installation sets SINGLE_MACHINE=yes in orc.conf and says primary), then  sh orc.sh user NAME, then  sh orc.sh start" ;;
@@ -1412,6 +1417,7 @@ user)
   fi ;;
 start)
   need_install
+  approval_word   # kittrial-rzpl: before anything is written, the lock file included
   # kittrial-kmzx r3 item 1: under the lock from the first read to the registration of the service. start makes the
   # admission itself (gate_check); systemd's ExecStartPre gate then takes the one-use record start leaves (admit_take).
   lock_take
@@ -1910,15 +1916,16 @@ take-over)
 try: print(", ".join(json.load(sys.stdin).get("operators") or []))
 except (ValueError, AttributeError, TypeError): print("")' 2>/dev/null)
   if [ "$CRED" = revoke ]; then
-    echo "Operators: NOT restored (--revoke-credentials leaves them out). This runtime lists ${OPS:-none}; add one with  $PY $KIT/admin.py --root $RT operators add NAME  (the names the copy records are in $LOGS/take-over-restore.out)."
+    echo "Operators: NOT restored (--revoke-credentials leaves them out). This runtime lists ${OPS:-none}; add one with  $(admin_cmd) operators add NAME --actor OPERATOR --reason 'TEXT'  (the names the copy records are in $LOGS/take-over-restore.out)."
   else
     echo "Operators restored from copy $C (the re-grant and its reason are in the audit): ${OPS:-none}."
+    echo "Not in it: an operator removed on the former primary after copy $C was taken is an operator again here. Remove one with  $(admin_cmd) operators remove NAME --confirm-revoke --actor OPERATOR --reason 'TEXT'"
     [ -n "$OPNOT" ] && echo "WARNING: for${OPNOT} the operators were NOT re-granted; $LOGS/take-over-restore.out says why and gives the command."
   fi
   if [ "${INDEPENDENT_APPROVAL:-off}" = on ]; then
     echo "INDEPENDENT_APPROVAL: on in this runtime (orc.conf here says on)."
   else
-    echo "INDEPENDENT_APPROVAL: orc.conf here does not switch it on, and the copy does not record whether the former primary had it on. To have it: INDEPENDENT_APPROVAL=on in orc.conf and  sh orc.sh stop; sh orc.sh start, or an operator:  admin.py --root $RT coordinator-rules on --rule independent_approval --actor NAME."
+    echo "INDEPENDENT_APPROVAL: orc.conf here does not switch it on, and the copy does not record whether the former primary had it on. To have it: INDEPENDENT_APPROVAL=on in orc.conf and  sh orc.sh stop; sh orc.sh start, or an operator:  $(admin_cmd) coordinator-rules on --rule independent_approval --actor NAME."
   fi
   say "TAKE-OVER DONE: this machine is the primary (epoch $NEW), from copy $C. The old runtime is kept as $(basename "${ASIDE:-none}"). Point each agent's Bridge here." ;;
 recover)
