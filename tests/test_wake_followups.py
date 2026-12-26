@@ -108,7 +108,8 @@ class DamagedEnrollments(FollowUpCase):
             with self.subTest(damage=damage):
                 self.assertEqual({}, owned(damage))
                 if isinstance(damage, dict):
-                    self.assertEqual({'a': self.SOUND}, owned(dict(damage, sound=self.SOUND)))
+                    self.assertEqual({'a': self.SOUND}, owned(dict(damage, **{
+                        wake_delivery.identity('p', 'a', 'enrollment', None, 'recipient'): self.SOUND})))
 
 
 class AcceptedWakeClearsTheMark(FollowUpCase):

@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from client import server_text
 from http_client import Client, HttpApiError
 from tools.nudge.supervisor import Refused, open_config
 from wake_delivery import Carrier, Desktop, ParkedLane
@@ -47,8 +48,37 @@ def carrier_lock(path):
         os.close(fd)
 
 
-def foreground(carrier, *, sleep=time.sleep):
-    """Keep the foreground carrier running at the feed's bounded cadence."""
+def tell(line):
+    """One line for the operator. A stderr that is gone does not stop the carrier."""
+    try:
+        print('Wake carrier: ' + line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def one_line(text, secret=None):
+    """Server text as one bounded line of what the client prints of a server, without this carrier's credential."""
+    text = str(text)
+    if secret:
+        text = text.replace(secret, '(credential)')
+    return server_text(' '.join(text.split())[:200]).encode('ascii', 'backslashreplace').decode('ascii')
+
+
+def foreground(carrier, *, sleep=time.sleep, secret=None):
+    """Keep the foreground carrier running at the feed's bounded cadence.
+
+    What the service cannot serve or take is said on stderr when it begins and when it is over, not at each pass.
+    """
+    told = set()
+
+    def report(name, error, begins, over):
+        if error and name not in told:
+            told.add(name)
+            tell(begins % one_line(error, secret))
+        elif not error and name in told:
+            told.remove(name)
+            tell(over)
+
     while True:
         delay = 30
         try:
@@ -58,6 +88,9 @@ def foreground(carrier, *, sleep=time.sleep):
                 raise
         except OSError:
             pass
+        report('feed', carrier.feed_error, 'the feed is incomplete: %s', 'the feed names no error any more')
+        report('outcome', carrier.outcome_error, 'an outcome is refused for now, kept and tried again: %s',
+               'no outcome is refused any more')
         sleep(delay)
 
 
@@ -81,7 +114,7 @@ def main(argv=None):
     client = Client(config['server'], timeout=25).use_credential(config['token'])
     carrier = Carrier(client.request, config['project'], adapters)
     with carrier_lock(path.with_name(path.name + '.lock')):
-        foreground(carrier)
+        foreground(carrier, secret=config['token'])
 
 
 if __name__ == '__main__':

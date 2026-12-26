@@ -24,13 +24,42 @@ STORE_FIELDS = ('wake_requests', 'wake_heartbeats', 'wake_retired_requests', 'wa
                 'wake_undelivered')
 RESUME_SIGNAL = 'Orchestra has a move for you. Read your Kit attention and act under your own identity.'
 DELIVERY_RESULTS = frozenset({'accepted', 'appended', 'inactive', 'busy', 'unavailable', 'unsupported', 'unknown'})
+ENROLLMENTS_DAMAGED = 'Wake enrollment store is damaged'
+ENROLLMENT_KINDS = ('desktop', 'parked', 'inbox')
+INBOX_UIDS = range(1, 2147483647 + 1)     # never root
 
 
-def sound_enrollment(entry):
-    """Whether a stored enrollment has every field its readers index, each of the right type."""
-    return isinstance(entry, dict) and all(
-        isinstance(entry.get(field), str) for field in ('project', 'recipient', 'carrier', 'owner', 'kind')
-    ) and (entry['kind'] != 'inbox' or type(entry.get('unix_uid')) is int)
+def inbox_uid(uid):
+    """Whether this is the Unix user ID of an inbox enrollment: a whole number, and no boolean."""
+    return type(uid) is int and uid in INBOX_UIDS
+
+
+def sound_enrollment(key, entry):
+    """Whether a stored enrollment is one that the enrollment write makes, under the one key it gives it.
+
+    So an agent has at most one sound entry in a project. A member that is not known here is no damage.
+    """
+    return (isinstance(entry, dict)
+            and all(isinstance(entry.get(field), str) and entry[field]
+                    for field in ('project', 'recipient', 'carrier', 'owner'))
+            and entry.get('kind') in ENROLLMENT_KINDS
+            and (entry['kind'] != 'inbox' or inbox_uid(entry.get('unix_uid')))
+            and key == identity(entry['project'], entry['recipient'], 'enrollment', None, 'recipient'))
+
+
+def enrollments_damaged(block):
+    """Whether a stored ``wake_enrollments`` block, or any entry in it, is not one this kit wrote.
+
+    The caller passes ``{}`` for an absent block. While this holds nothing may write the block or withdraw a
+    request for want of an enrollment: the unreadable entry may be the one that is missing (kittrial-3czk).
+    """
+    return not isinstance(block, dict) or not all(sound_enrollment(*item) for item in block.items())
+
+
+def sound_enrollments(block):
+    """The entries of a stored block that can be read. ``enrollments_damaged`` tells whether that is all of them."""
+    return {key: entry for key, entry in (block.items() if isinstance(block, dict) else ())
+            if sound_enrollment(key, entry)}
 
 
 def identity(project, recipient, source, task, reason):
@@ -378,7 +407,11 @@ class ParkedLane:
 
 
 class Carrier:
-    """One bounded pass of the existing HTTP carrier credential's wake lane."""
+    """One bounded pass of the existing HTTP carrier credential's wake lane.
+
+    ``feed_error`` is the ``wake_error`` of the last feed that was read, and ``outcome_error`` the error of an outcome
+    that the service last refused with 503. Each is None when there is none.
+    """
 
     def __init__(self, request, project, adapters):
         self.request = request
@@ -386,23 +419,33 @@ class Carrier:
         self.adapters = adapters
         self.cursor = None
         self.unreported = {}
+        self.feed_error = self.outcome_error = None
 
     def pass_once(self):
         from http_client import HttpApiError
         from urllib.parse import quote
         path = '/v1/projects/%s/wake-requests' % quote(self.project, safe='')
         feed = self.request('GET', path + ('?since=' + quote(self.cursor, safe='') if self.cursor else ''))
+        self.feed_error = feed.get('wake_error')
+        refused = None
         for key, receipt in list(self.unreported.items()):
             try:
                 self.request('POST', path + '/' + key + '/outcome', receipt)
             except HttpApiError as error:
+                if error.status == 503:
+                    # The service cannot take it now. It is kept, and the other wakes go on (kittrial-3czk, M2).
+                    refused = refused or error
+                    continue
                 if error.status not in (404, 409):
                     raise
             del self.unreported[key]
+        self.outcome_error = refused and refused.message
         for offer in feed['items']:
             key = offer['id']
             if not re.fullmatch(r'wake-[a-f0-9]{64}', key):
                 raise ValueError('Wake request id is invalid')
+            if key in self.unreported:
+                continue        # it was delivered, and only its outcome is owed
             step = path + '/' + key
             try:
                 lease = self.request('POST', step + '/claim', {})['lease']
@@ -425,7 +468,12 @@ class Carrier:
                 raise ValueError('Adapter returned an unknown outcome')
             receipt = {'lease': lease, 'result': outcome}
             self.unreported[key] = receipt
-            self.request('POST', step + '/outcome', receipt)
+            try:
+                self.request('POST', step + '/outcome', receipt)
+            except HttpApiError as error:
+                if error.status == 503:
+                    self.outcome_error = error.message
+                raise
             del self.unreported[key]
         self.cursor = feed['cursor']
         delay = feed.get('poll_after')
