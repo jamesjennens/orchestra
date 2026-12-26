@@ -25,6 +25,17 @@ tmux server with neutral prompts (``capture-pane -p -e``), and scrubbed. Each te
   P19 every further row of the box is indented (R15)
   P20 under the footer stand only rows of the agent panel (R15)
   P21 below 60 columns there is no 0 (R16)
+  P22 only a missing process table lets the name decide (round 4, R19)
+  P23 no foreground group is no harness in front (R19)
+  P24 a tmux failure in the group question is no harness in front (R19)
+  P25 a number of any length is read without a crash (R20)
+  P26 a control character of the upper range is a doubt and leaves dim unknown (R21, R23)
+  P27 an unknown escape on the upper rule is a doubt (R21)
+  P28 an unknown escape in the footer is a doubt (R21)
+  P29 a pane blocked during the wait gives no 0 (R21)
+  P30 a tmux failure on the held copy ends in 50 (R21)
+  P31 a pane named after the harness counts with a version-named live harness in it (R21)
+  P32 a pane too narrow for the background sign of its mode gives no AT_PROMPT (R22)
 """
 import getpass
 import inspect
@@ -146,14 +157,14 @@ def rows_of(text):
 
 
 class FakeTerminal(supervisor.Terminal):
-    """A terminal that only shows: typing or restarting is a failure of P7. ``styled`` and ``group`` may be lists
-    (``Readings``): one item per read, the last one again after that."""
+    """A terminal that only shows: typing or restarting is a failure of P7. ``styled``, ``group`` and ``blocked`` may
+    be lists (``Readings``): one item per read, the last one again after that."""
 
     def __init__(self, styled, foreground='claude', present=True, blocked=False, why=None, plain_only=False,
                  group=None):
         self.styled, self.running, self.present, self.stuck, self.why = styled, foreground, present, blocked, why
         self.plain_only, self.group = plain_only, group
-        self.reads = {'styled_screen': 0, 'foreground_group': 0}
+        self.reads = {'styled_screen': 0, 'foreground_group': 0, 'blocked': 0}
 
     def _next(self, value, method):
         taken = self.reads[method]
@@ -167,7 +178,7 @@ class FakeTerminal(supervisor.Terminal):
         return self.present
 
     def blocked(self):
-        return self.stuck
+        return self._next(self.stuck, 'blocked')
 
     def blocked_detail(self):
         return self.why
@@ -217,9 +228,21 @@ for key, said in (('absent', "can't find session: lane"), ('broken', 'server exi
     if state.get(key):
         sys.stderr.write(said + '\n')
         sys.exit(1)
+# fail_after: every call after that many fails. fail_on: only a call that holds this word fails (its text is
+# fail_said, its code 1), or is answered with fail_answer.
+counts = state.setdefault('counts', {})
+counts['calls'] = counts.get('calls', 0) + 1
+if counts['calls'] > state.get('fail_after', 10 ** 9):
+    sys.stderr.write('server exited unexpectedly\n')
+    sys.exit(1)
+if state.get('fail_on') and any(state['fail_on'] in arg for arg in args):
+    if 'fail_answer' in state:
+        sys.stdout.write(state['fail_answer'])
+        sys.exit(0)
+    sys.stderr.write(state.get('fail_said', ''))
+    sys.exit(1)
 # The session's active pane is %7, or %8 ("other") once the name was looked up switch_after times. A screen may be
 # a list: one item per capture of that pane, the last one again after that.
-counts = state.setdefault('counts', {})
 panes = {'%7': state, '%8': state.get('other', {})}
 commands, current = [], []
 for arg in args:
@@ -1263,6 +1286,310 @@ class SmallRulingTests(Needed):
         self.assertEqual(screen_state._footer(['  ⏸ manual mode on · ']), 'footer', 'R17 A-10')
         self.assertEqual(screen_state._footer(['  ⏸ manual mode on · ? for shortcuts']),
                          ('⏸ manual mode on', ['? for shortcuts'], False), 'R17 A-10')
+
+
+class NoTableTests(Needed):
+    """P22 to P24 (R19): foreground_group() answers None only when there is no process table. Every other failure is
+    the empty list, and the pane's name never stands in for a harness that was not seen."""
+
+    NOT_HARNESS = ('UNKNOWN', None, 'not-harness')
+
+    def named(self, state='S', foreground=101, **tmux):
+        """A pane whose command is the harness's own name, over a process table that is there."""
+        table = ProcessTable(self)
+        table.process(101, 'claude', 101, foreground, CLAUDE_PROGRAM, state=state)
+        self.tmux = table.fake_tmux(foreground='claude', pane_pid='101', **tmux)
+        return table
+
+    def refused(self, prop, terminal):
+        """The empty list, and no harness in front, also when a terminal raises instead (then the test fails)."""
+        try:
+            members, got = terminal.foreground_group(), tuple(classify(terminal, CLAUDE))
+        except (OSError, subprocess.SubprocessError) as error:
+            members, got = None, repr(error)
+        self.assertEqual((members, got), ([], self.NOT_HARNESS), '%s R19' % prop)
+
+    def command(self, proc):
+        done = subprocess.run([sys.executable, str(TOOL / 'lane-screen'), '=lane:', '--harness', 'claude', '--tmux',
+                               str(self.tmux), '--proc', str(proc)], capture_output=True, text=True, encoding='utf-8',
+                              timeout=60)
+        return done.returncode, done.stdout, done.stderr
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p22_an_entry_that_is_gone_or_unreadable_is_no_harness_in_front(self):
+        for case in ('gone', 'no stat', 'stat cut off', 'stat of no numbers', 'an empty table'):
+            with self.subTest(case=case):
+                table = self.named()
+                entry = table.proc / '101'
+                if case == 'gone':
+                    shutil.rmtree(str(entry))
+                elif case == 'no stat':
+                    (entry / 'stat').unlink()
+                elif case == 'an empty table':
+                    shutil.rmtree(str(table.proc))
+                    table.proc.mkdir()
+                else:
+                    (entry / 'stat').write_text('101 (claude) S 1' if case == 'stat cut off' else
+                                                '101 (claude) S a b c d e f', encoding='utf-8')
+                self.refused('P22 %s' % case, table.terminal(self.tmux))
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p22_a_table_that_cannot_be_looked_at_is_not_a_missing_one(self):
+        table = self.named()
+        loop = table.root / 'loop'
+        os.symlink('loop', str(loop))   # stat() fails, and not because there is nothing
+        terminal = table.terminal(self.tmux)
+        terminal.proc = str(loop)
+        self.refused('P22 a link to itself', terminal)
+
+    @NEEDS_TMUX
+    def test_p22_no_folder_is_no_table_and_the_name_decides(self):
+        table = ProcessTable(self)
+        self.tmux = table.fake_tmux(foreground='claude', pane_pid='101')
+        a_file = table.root / 'a-file'
+        a_file.write_text('', encoding='ascii')
+        for proc in (table.proc, a_file, a_file / 'proc'):
+            with self.subTest(proc=proc.name):
+                terminal = table.terminal(self.tmux)
+                terminal.proc = str(proc)
+                self.assertIsNone(terminal.foreground_group(), 'P22 R19')
+                self.assertEqual(tuple(classify(terminal, CLAUDE)), ('AT_PROMPT', None, None), 'P22 R19')
+        self.assertEqual(self.command(table.proc), (0, 'AT_PROMPT\n', ''), 'P22 R19 through the command')
+
+    @NEEDS_TMUX
+    def test_p22_the_table_is_asked_for_first(self):
+        """Without a table the answer is None also when tmux fails: that question comes first."""
+        table = ProcessTable(self)
+        terminal = table.terminal(table.fake_tmux(broken=True))
+        self.assertIsNone(terminal.foreground_group(), 'P22 R19')
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p23_no_foreground_group_is_no_harness_in_front(self):
+        for state, foreground in (('Z', -1), ('T', -1), ('S', -1), ('S', 0), ('Z', 0), ('T', 0)):
+            with self.subTest(state=state, foreground=foreground):
+                table = self.named(state, foreground)
+                self.refused('P23 %s %d' % (state, foreground), table.terminal(self.tmux))
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p24_a_tmux_failure_in_the_group_question_is_no_harness_in_front(self):
+        cases = {'answers 1': {}, 'the pane is gone': {'fail_said': "can't find pane: %7\n"},
+                 'nothing': {'fail_answer': ''}, 'no number': {'fail_answer': '100 200 x\n'},
+                 'a number missing': {'fail_answer': '100 200\n'}, 'another server': {'fail_answer': '100 201 101\n'}}
+        for case, state in cases.items():
+            with self.subTest(case=case):
+                table = self.named(fail_on='pane_pid', **state)
+                self.refused('P24 %s' % case, table.terminal(self.tmux))
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p24_no_pane_and_a_tmux_that_cannot_be_run(self):
+        table = self.named()
+        for case, answer in (('no pane', unittest.mock.Mock(return_value=None)),
+                             ('not started', unittest.mock.Mock(side_effect=FileNotFoundError('tmux'))),
+                             ('timed out', unittest.mock.Mock(side_effect=subprocess.TimeoutExpired('tmux', 15)))):
+            with self.subTest(case=case):
+                terminal = table.terminal(self.tmux)
+                with unittest.mock.patch.object(terminal, '_pane', answer):
+                    try:
+                        members = terminal.foreground_group()
+                    except (OSError, subprocess.SubprocessError) as error:
+                        members = repr(error)
+                self.assertEqual(members, [], 'P24 R19 %s' % case)
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p22_p23_p24_through_the_command(self):
+        """The table is there (--proc names a folder), and the pane's command bears the harness's name."""
+        cases = (('P22 entry gone', {}, {}, True), ('P23 Z -1', dict(state='Z', foreground=-1), {}, False),
+                 ('P23 T -1', dict(state='T', foreground=-1), {}, False), ('P23 S 0', dict(foreground=0), {}, False),
+                 ('P24 pane gone', {}, dict(fail_on='pane_pid', fail_said="can't find pane: %7\n"), False))
+        for case, process, tmux, gone in cases:
+            with self.subTest(case=case):
+                table = self.named(**process, **tmux)
+                if gone:
+                    shutil.rmtree(str(table.proc / '101'))
+                self.assertEqual(self.command(table.proc), (40, 'UNKNOWN not-harness\n', ''), '%s R19' % case)
+        table = self.named(fail_on='pane_pid', fail_said='server exited unexpectedly\n')
+        self.assertEqual(self.command(table.proc), (50, 'TMUX_FAILED\n', ''), 'P24 R19 tmux itself failed')
+        table = self.named()
+        self.assertEqual(self.command(table.proc), (0, 'AT_PROMPT\n', ''), 'P22 P23 P24 a live harness is still a 0')
+
+
+class LongNumberTests(Needed):
+    """P25 (R20): a number on a screen is compared as text without its leading zeros, however long it is."""
+
+    def read(self, styled):
+        try:
+            return tuple(screen_state.claude_screen(styled))
+        except ValueError as error:
+            self.fail('P25 a long number ended the reading: %s' % error)
+
+    def test_p25_a_number_of_any_length_is_read(self):
+        zeros, typed, grey = '0' * 5000, ('AT_PROMPT', None, 'typed chars=11'), '\x1b[2mrun the probe again'
+        for escape in (zeros, zeros + '22', '9' * 5000, zeros + '38;5;2', '38;' + zeros + '5;2', '38;5;' + '9' * 5000,
+                       '48;' + zeros + '2;1;2;' + zeros + '2', zeros + '4:2'):
+            with self.subTest(escape='%s...%s' % (escape[:8], escape[-8:])):
+                styled = edited('prompt-typed', '❯\xa0hello draft', '❯\xa0\x1b[%smhello draft' % escape)
+                self.assertEqual(self.read(styled), typed, 'P25')
+        self.assertEqual(self.read(edited('prompt-suggestion', grey, grey.replace('[2m', '[%s2m' % zeros))),
+                         ('AT_PROMPT', None, None), 'P25 a long 2 is dim')
+        self.assertEqual(self.read(edited('prompt-suggestion', grey, grey.replace('[2m', '[2m\x1b[%s22m' % zeros))),
+                         ('AT_PROMPT', None, 'typed chars=19'), 'P25 a long 22 ends dim')
+        self.assertEqual(self.read(edited('prompt-typed', '❯\xa0hello', '❯\xa0\x1b[38;%smhello' % ('9' * 5000))),
+                         ('UNKNOWN', None, 'box'), 'P25 a long colour of no known kind')
+
+    def test_p25_above_the_box_and_in_a_count(self):
+        self.assertEqual(self.read('\x1b[%smhello\n' % ('0' * 5000) + fixture('prompt-manual')),
+                         ('AT_PROMPT', None, None), 'P25 above the box')
+        styled = edited('background-shell', '\x1b[49m1 shell\x1b', '\x1b[49m%s shells\x1b' % ('9' * 5000))
+        self.assertEqual(self.read(styled)[0], 'UNKNOWN', 'P25 a long count')
+
+    @NEEDS_TMUX
+    def test_p25_through_the_command(self):
+        table = ProcessTable(self)
+        screen = table.root / 'long.ansi'
+        screen.write_text('\x1b[%smhello\n' % ('0' * 5000) + fixture('prompt-manual'), encoding='utf-8')
+        tmux = table.fake_tmux(screen=str(screen))
+        done = subprocess.run([sys.executable, str(TOOL / 'lane-screen'), '=lane:', '--harness', 'claude', '--tmux',
+                               str(tmux), '--proc', str(table.proc), '--json'], capture_output=True, text=True,
+                              encoding='utf-8', timeout=60)
+        self.assertEqual((done.returncode, done.stderr[-200:]), (0, ''), 'P25')
+        self.assertEqual(json.loads(done.stdout), {'state': 'AT_PROMPT', 'detail': None, 'line': None, 'exit': 0}, 'P25')
+
+
+class GuardTests(Needed):
+    """P26 to P31 (R21): guards of round 3 that had no test. All but the last test of P26 (R23) held before."""
+
+    UPPER = ('\x7f', '\x80', '\x85', '\x9b', '\x9f')
+
+    def with_row(self, name, which, change):
+        rows = rows_of(fixture(name))
+        top, bottom = box_rule_rows(rows)
+        index = {'above': top - 1, 'top': top, 'box': top + 1, 'bottom': bottom, 'under': bottom + 1}[which]
+        rows[index] = change(rows[index])
+        # The dim state is known again in the box, so that only the doubt about the row itself is left.
+        if which in ('above', 'top'):
+            rows[top + 1] = '\x1b[0m' + rows[top + 1]
+        return tuple(screen_state.claude_screen('\n'.join(rows)))
+
+    def test_p26_an_upper_control_character_is_a_doubt(self):
+        for char in self.UPPER:
+            with self.subTest(char=ascii(char)):
+                styled = edited('prompt-typed', '❯\xa0hello draft', '❯\xa0hello%s draft' % char)
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P26 box')
+                # A status line may hold any text, so only the doubt refuses it.
+                got = self.with_row('prompt-status-line', 'under', lambda row: row + char)
+                self.assertEqual(got, ('UNKNOWN', None, 'footer'), 'P26 under the box')
+
+    def test_p26_r23_dim_is_not_known_after_an_upper_control_character(self):
+        rows = rows_of(fixture('prompt-after-turn'))
+        top, _ = box_rule_rows(rows)
+        for char in self.UPPER:
+            with self.subTest(char=ascii(char)):
+                styled = '\n'.join(rows[:top] + ['\x1b[2mold text%s0m' % char] + rows[top:])
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P26 R23')
+                styled = '\n'.join(rows[:top] + ['old text%s0m' % char, '\x1b[0mnew text'] + rows[top:])
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('AT_PROMPT', None, None),
+                                 'P26 R23 a known reset after it ends the doubt')
+        self.assertEqual([dim for _, dim in screen_state.cells('\x1b[2ma\x9bb\x1b[22mc')[0]], [True, None, False],
+                         'P26 R23')
+
+    def test_p27_an_unknown_escape_on_the_upper_rule_is_a_doubt(self):
+        for escape in ('\x1b[1K', '\x1b(B', '\x1b]0;t\x07', '\x1b[38;5m'):
+            with self.subTest(escape=escape):
+                for change in (lambda row: row + escape, lambda row: escape + row):
+                    got = self.with_row('prompt-after-turn', 'top', change)
+                    self.assertEqual(got, ('UNKNOWN', None, 'footer'), 'P27')
+                got = self.with_row('prompt-after-turn', 'above', lambda row: row + escape)
+                self.assertEqual(got, ('AT_PROMPT', None, None), 'P27 one row higher it is the text above the box')
+
+    def test_p28_an_unknown_escape_in_the_footer_is_a_doubt(self):
+        for escape in ('\x1b[1K', '\x1b(B', '\x1b]0;t\x07', '\x1b[38;5m'):
+            for name, which in (('prompt-manual', 'bottom'), ('prompt-manual', 'under'), ('prompt-status-line', 'under')):
+                with self.subTest(escape=escape, fixture=name, row=which):
+                    got = self.with_row(name, which, lambda row: row + escape)
+                    self.assertEqual(got, ('UNKNOWN', None, 'footer'), 'P28')
+            with self.subTest(escape=escape, row='last'):
+                got = tuple(screen_state.claude_screen(fixture('prompt-manual') + escape))
+                self.assertEqual(got, ('UNKNOWN', None, 'footer'), 'P28 a row under the footer')
+
+    def test_p29_a_pane_blocked_during_the_wait_gives_no_0(self):
+        terminal = FakeTerminal(fixture('prompt-manual'), blocked=Readings([False, True]), why='mode')
+        got = classify(terminal, CLAUDE)
+        self.assertEqual((tuple(got), screen_state.exit_code(got)), (('UNKNOWN', None, 'changed'), 40), 'P29')
+        self.assertEqual((terminal.reads['blocked'], terminal.reads['styled_screen']), (2, 2), 'P29')
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p30_a_tmux_failure_on_the_held_copy_ends_in_50(self):
+        """held() is the first call. tmux fails from the second call on, then from the third, up to the last."""
+        table = ProcessTable(self)
+        table.process(101, 'claude', 101, 101, CLAUDE_PROGRAM)
+
+        def run(**state):
+            tmux = table.fake_tmux(foreground='claude', pane_pid='101', **state)
+            done = subprocess.run([sys.executable, str(TOOL / 'lane-screen'), '=lane:', '--harness', 'claude',
+                                   '--tmux', str(tmux), '--proc', str(table.proc)], capture_output=True, text=True,
+                                  encoding='utf-8', timeout=60)
+            return done.returncode, done.stdout
+        self.assertEqual(run(), (0, 'AT_PROMPT\n'), 'P30 without a failure')
+        calls = json.loads((table.root / 'state.json').read_text(encoding='utf-8'))['counts']['calls']
+        self.assertGreater(calls, 10, 'P30')
+        for after in range(1, calls):
+            with self.subTest(fails_after=after):
+                self.assertEqual(run(fail_after=after), (50, 'TMUX_FAILED\n'), 'P30 after %d calls' % after)
+
+    def test_p31_a_pane_named_after_the_harness_with_a_version_named_harness_in_it(self):
+        for group, expected in (([('2.1.357', CLAUDE_PROGRAM)], ('AT_PROMPT', None, None)),
+                                ([('bash', '/usr/bin/bash'), ('2.1.357', CLAUDE_PROGRAM)], ('AT_PROMPT', None, None)),
+                                ([('2.1.357', '/usr/bin/2.1.357')], ('UNKNOWN', None, 'not-harness')),
+                                ([('2.1.357', None)], ('UNKNOWN', None, 'not-harness'))):
+            with self.subTest(group=group):
+                got = classify(FakeTerminal(fixture('prompt-manual'), foreground='claude', group=group), CLAUDE)
+                self.assertEqual(tuple(got), expected, 'P31')
+
+
+class ModeWidthTests(Needed):
+    """P32 (R22): where the mode, its hint and "↓ to manage" need more than the pane's width less 2, the footer may
+    have dropped the sign of a background run, and AT_PROMPT becomes UNKNOWN narrow."""
+
+    MODES = ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on', '⏵⏵ bypass permissions on')
+
+    @staticmethod
+    def screen(mode, width, box='❯\xa0', behind=' (shift+tab to cycle)', dim=''):
+        rule = '─' * width
+        return '\n'.join([rule, dim + box + '\x1b[0m', rule, '  ' + mode + behind, ''])
+
+    def test_p32_bypass_mode_needs_63_columns_for_at_prompt(self):
+        bypass = self.MODES[-1]
+        for width in (60, 61, 62):
+            for box in ('❯\xa0', '❯\xa0hello', '❯\xa0\x1b[2mTry this'):
+                for behind in (' (shift+tab to cycle)', ''):
+                    with self.subTest(width=width, box=box, behind=behind):
+                        got = screen_state.claude_screen(self.screen(bypass, width, box, behind))
+                        self.assertEqual(tuple(got), ('UNKNOWN', None, 'narrow'), 'P32 %d' % width)
+        for width in (63, 64, 120):
+            with self.subTest(width=width):
+                self.assertEqual(tuple(screen_state.claude_screen(self.screen(bypass, width))),
+                                 ('AT_PROMPT', None, None), 'P32 %d' % width)
+                self.assertEqual(tuple(screen_state.claude_screen(self.screen(bypass, width, '❯\xa0hello'))),
+                                 ('AT_PROMPT', None, 'typed chars=5'), 'P32 %d' % width)
+
+    def test_p32_every_other_mode_is_read_from_60_columns(self):
+        for mode in self.MODES[:-1]:
+            with self.subTest(mode=mode):
+                self.assertEqual(tuple(screen_state.claude_screen(self.screen(mode, 60))), ('AT_PROMPT', None, None),
+                                 'P32 %s' % mode)
+                self.assertEqual(tuple(screen_state.claude_screen(self.screen(mode, 59))), ('UNKNOWN', None, 'narrow'),
+                                 'P32 P21 %s' % mode)
+
+    def test_p32_every_other_answer_stays_as_it_is(self):
+        bypass = self.MODES[-1]
+        for behind, dim, expected in ((' · esc to interrupt', '\x1b[2m', ('WORKING', None, None)),
+                                      ('', '\x1b[2m', ('WORKING', None, None)),
+                                      (' · 1 shell', '', ('BACKGROUND', None, 'shell')),
+                                      (' · ↓ to manage', '', ('BACKGROUND', None, None)),
+                                      (' (shift+tab to…', '', ('UNKNOWN', None, 'cut'))):
+            with self.subTest(behind=behind):
+                got = screen_state.claude_screen(self.screen(bypass, 60, behind=behind, dim=dim))
+                self.assertEqual(tuple(got), expected, 'P32 %s' % behind)
 
 
 class OldInterpreterTests(Needed):

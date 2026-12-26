@@ -1,4 +1,4 @@
-"""Run the lane-screen mutants (kittrial-v0ym S1, one per property P1-P21) against disposable copies.
+"""Run the lane-screen mutants (kittrial-v0ym S1, at least one per property P1-P32) against disposable copies.
 
 Example from the kit checkout (the output folder must be new)::
 
@@ -7,7 +7,7 @@ Example from the kit checkout (the output folder must be new)::
 The committed HEAD of this checkout is cloned (a local path: no network) into OUTDIR/repo, so uncommitted edits are
 neither used nor touched. The control run (every named test, no mutant) runs in a worktree of that clone and must be
 OK first. Then, one at a time, each mutant gets a worktree of its own (OUTDIR/mutant): it replaces exact text in one
-file (the old string must occur exactly once), runs its named tests in one process with PYTHONDONTWRITEBYTECODE=1,
+file (the old string must occur exactly once; a mutant with several places has a tuple of old and one of new strings), runs its named tests in one process with PYTHONDONTWRITEBYTECODE=1,
 PYTHONPATH unset and HOME and TMPDIR under OUTDIR, is judged, and its worktree is removed before the next one. A
 mutant is KILLED only when the run fails, nothing ERRORs, at least one test FAILs, and the text after an
 AssertionError names the mutant's property. Each log and the skipped count of each run go to OUTDIR (results.json
@@ -104,6 +104,64 @@ MUTANTS = {
     'forty-is-enough': ('P21', 'NARROWEST = 60\n', 'NARROWEST = 40\n',
                         [T + 'NarrowPaneTests.test_p21_below_60_columns_there_is_no_0',
                          T + 'FixtureTests.test_p1_to_p6_each_recorded_screen_gives_its_state']),
+    # Round 4 (RULING-kv0yms1r4 R19-R23). P26 to P31 are the guards of round 3 that had no test.
+    'gone-entry-is-no-table': ('P22', "                return []   # the entry of the pane's process is gone or cannot be read\n",
+                               '                return None\n',
+                               [T + 'NoTableTests.test_p22_an_entry_that_is_gone_or_unreadable_is_no_harness_in_front',
+                                T + 'NoTableTests.test_p22_p23_p24_through_the_command'], ADAPTER),
+    'unseen-table-is-no-table': ('P22', '        except OSError:\n            return []\n        try:\n            found =',
+                                 '        except OSError:\n            return None\n        try:\n            found =',
+                                 [T + 'NoTableTests.test_p22_a_table_that_cannot_be_looked_at_is_not_a_missing_one'],
+                                 ADAPTER),
+    'no-group-is-no-table': ('P23', '                return []   # its terminal has no foreground group\n',
+                             '                return None\n',
+                             [T + 'NoTableTests.test_p23_no_foreground_group_is_no_harness_in_front',
+                              T + 'NoTableTests.test_p22_p23_p24_through_the_command'], ADAPTER),
+    'tmux-failure-is-no-table': ('P24', 'not words[2].isdigit():\n                return []\n',
+                                 'not words[2].isdigit():\n                return None\n',
+                                 [T + 'NoTableTests.test_p24_a_tmux_failure_in_the_group_question_is_no_harness_in_front',
+                                  T + 'NoTableTests.test_p22_p23_p24_through_the_command'], ADAPTER),
+    'no-pane-is-no-table': ('P24', '            if found is None:\n                return []\n',
+                            '            if found is None:\n                return None\n',
+                            [T + 'NoTableTests.test_p24_no_pane_and_a_tmux_that_cannot_be_run'], ADAPTER),
+    'raised-is-no-table': ('P24', '            return members\n        except (OSError, subprocess.SubprocessError):\n'
+                           '            return []\n',
+                           '            return members\n        except (OSError, subprocess.SubprocessError):\n'
+                           '            return None\n',
+                           [T + 'NoTableTests.test_p24_no_pane_and_a_tmux_that_cannot_be_run'], ADAPTER),
+    'digits-become-int': ('P25', "    return digits.lstrip('0') or '0'\n", "    return str(int(digits or '0'))\n",
+                          [T + 'LongNumberTests.test_p25_a_number_of_any_length_is_read',
+                           T + 'LongNumberTests.test_p25_above_the_box_and_in_a_count',
+                           T + 'LongNumberTests.test_p25_through_the_command']),
+    'upper-controls-dropped': ('P26', "        elif char < ' ' or '\\x7f' <= char <= '\\x9f':\n",
+                               "        elif char < ' ':\n",
+                               [T + 'GuardTests.test_p26_an_upper_control_character_is_a_doubt',
+                                T + 'GuardTests.test_p26_r23_dim_is_not_known_after_an_upper_control_character']),
+    'upper-controls-keep-dim': ('P26', "            if char >= '\\x7f':\n", '            if False:\n',
+                                [T + 'GuardTests.test_p26_r23_dim_is_not_known_after_an_upper_control_character']),
+    'upper-rule-doubt-dropped': ('P27', '    if any(index in doubts for index in range(bottom, len(rows))) or top in doubts:\n',
+                                 '    if any(index in doubts for index in range(bottom, len(rows))):\n',
+                                 [T + 'GuardTests.test_p27_an_unknown_escape_on_the_upper_rule_is_a_doubt']),
+    'footer-doubts-dropped': ('P28', '    if any(index in doubts for index in range(bottom, len(rows))) or top in doubts:\n',
+                              '    if False:\n',
+                              [T + 'GuardTests.test_p28_an_unknown_escape_in_the_footer_is_a_doubt']),
+    'second-blocked-dropped': ('P29', "    if terminal.blocked():\n        return unknown('changed')\n",
+                               "    if False:\n        return unknown('changed')\n",
+                               [T + 'GuardTests.test_p29_a_pane_blocked_during_the_wait_gives_no_0']),
+    'failures-not-shared': ('P30', ('            self.socket, self.failures = socket, []\n\n        @property\n'
+                                    '        def failed(self):\n            return bool(self.failures)\n',
+                                    'SubprocessError):\n                self.failures.append(args[0])\n',
+                                    '_absent(said):\n                self.failures.append(args[0])\n'),
+                            ('            self.socket, self.failed = socket, False\n',
+                             'SubprocessError):\n                self.failed = True\n',
+                             '_absent(said):\n                self.failed = True\n'),
+                            [T + 'GuardTests.test_p30_a_tmux_failure_on_the_held_copy_ends_in_50']),
+    'is-claude-fallback-dropped': ('P31', 'any(member == name or is_claude(member, program) for member, program in members)\n',
+                                   'any(member == name for member, program in members)\n',
+                                   [T + 'GuardTests.test_p31_a_pane_named_after_the_harness_with_a_version_named_'
+                                    'harness_in_it']),
+    'mode-width-dropped': ('P32', '    if _hides_a_run(mode, len(plain[bottom])):\n', '    if False:\n',
+                           [T + 'ModeWidthTests.test_p32_bypass_mode_needs_63_columns_for_at_prompt']),
 }
 
 
@@ -174,10 +232,13 @@ def main(argv=None):
         try:
             path = copy / target
             text = path.read_text(encoding='utf-8')
-            if text.count(old) != 1:
+            places = list(zip(old, new)) if isinstance(old, tuple) else [(old, new)]
+            if any(text.count(before) != 1 for before, _ in places):
                 results['mutants'][name] = {'property': prop, 'file': target, 'verdict': 'NOT-APPLIED'}
                 continue
-            path.write_text(text.replace(old, new), encoding='utf-8')
+            for before, after in places:
+                text = text.replace(before, after)
+            path.write_text(text, encoding='utf-8')
             code, said = run(copy, out, tests)
         finally:
             remove(repo, copy)
