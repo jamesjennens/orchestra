@@ -90,6 +90,15 @@ class Terminal:
         """True when typed keys would not reach the program (a scroll or copy mode, a dead pane, input turned off)."""
         return False
 
+    def styled_screen(self):
+        """The visible text with its colour and attribute escapes, or ``None`` when the terminal cannot give them.
+        A read method for tools/lanescreen (kittrial-v0ym): a grey suggestion differs from typed text only there."""
+        return None
+
+    def blocked_detail(self):
+        """Why ``blocked()`` is true: ``'dead'`` for a dead pane, ``'mode'`` for anything else, ``None`` if unknown."""
+        return None
+
     def type_line(self, text):
         """Type ``text`` as the terminal's next input, then Enter. True only if it was typed; False if the
         terminal refused at the moment of typing (it was blocked then), in which case nothing was typed."""
@@ -197,6 +206,29 @@ class TmuxTerminal(Terminal):
         code, out = self._run('display-message', '-p', '-t', pane,
                               SERVER_FORMAT + ' #{pane_in_mode} #{pane_dead} #{pane_input_off} #{pane_synchronized}')
         return code != 0 or out.split() != list(server) + ['0', '0', '0', '0']
+
+    def styled_screen(self):
+        # As screen(), with -e: the escapes stay in, and the server line is checked the same way.
+        found = self._pane()
+        if found is None:
+            return ''
+        pane, server = found
+        code, out = self._run('capture-pane', '-p', '-e', '-t', pane, ';',
+                              'display-message', '-p', '-t', pane, SERVER_FORMAT)
+        if code != 0 or not out.endswith('\n'):
+            return ''
+        shown, end, last = out[:-1].rpartition('\n')
+        return shown + end if last.split() == list(server) else ''
+
+    def blocked_detail(self):
+        found = self._pane()
+        if found is None:
+            return None
+        pane, server = found
+        code, out = self._run('display-message', '-p', '-t', pane, SERVER_FORMAT + ' #{pane_dead}')
+        if code != 0 or out.split()[:2] != list(server):
+            return None
+        return 'dead' if out.split()[2:] == ['1'] else 'mode'
 
     @staticmethod
     def _quoted(text):
