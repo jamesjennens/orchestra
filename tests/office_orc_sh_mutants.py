@@ -378,6 +378,10 @@ MUTANTS = {
     'f3bu2-drill-end-second-signal': ('signals: a second signal cuts off the end of a drill',
                                       [('\n  drill_end() {\n    trap "" INT TERM HUP',
                                         '\n  drill_end() {\n    trap - INT TERM HUP')]),
+    # kittrial-q2yk: the end of a drill has a time limit.
+    'q2yk-drill-end-unbounded': ('signals: the end of a drill waits without a limit for its scratch service',
+                                 [('      child_stop "$DPID" 30; dsr=$?\n',
+                                   '      kill -TERM "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; dsr=$?\n')]),
 }
 
 
