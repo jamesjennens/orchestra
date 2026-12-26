@@ -1218,7 +1218,7 @@ rollback_epoch() {
   return 0
 }
 failed() {
-  trap - INT TERM HUP
+  trap "" INT TERM HUP   # f3bu2: a second signal does not cut this off (trap - would let it)
   warm_end
   if [ -n "${UC:-}" ] && [ -e "$UC" ]; then
     rm_tree "$UC"
@@ -1946,7 +1946,7 @@ drill)
   RUN=$SCR/runtime; DPID=
   # O4: a drill whose scratch is not deleted is a FAILED drill, and the line says where the scratch is.
   drill_end() {
-    trap - INT TERM HUP
+    trap "" INT TERM HUP   # f3bu2: a second signal does not cut this off (trap - would let it)
     # r3 item 3: the warm-up and the scratch service are stopped, and seen stopped, before the scratch goes.
     warm_end || { printf 'drill %s: copy %s, %s; FAILED: the warm-up service did not stop, the scratch is kept at %s\n' "$WHEN" "$C" "$1" "$SCR" > "$BASE/drill.last"; cat "$BASE/drill.last"; return 1; }
     if [ -n "$DPID" ]; then

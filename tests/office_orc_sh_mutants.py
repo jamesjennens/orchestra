@@ -261,7 +261,7 @@ MUTANTS = {
                                             [('  timers_set primary || say "$TIMERS_WARN"\n  rm -f "$JOURNAL" "$BASE/take-over.names"',
                                               '  timers_set primary || failed "the timers could not be set"\n  rm -f "$JOURNAL" "$BASE/take-over.names"')]),
     'r3-3-warm-up-orphaned': ('r3 item 3: an interrupted take-over leaves the warm-up child running',
-                              [('  trap - INT TERM HUP\n  warm_end\n', '  trap - INT TERM HUP\n')]),
+                              [('  warm_end\n  if [ -n "${UC:-}" ]', '  if [ -n "${UC:-}" ]')]),
     'r3-4-no-runtime-lock-evidence': ('r3 item 4: "stopped" without the runtime lock as evidence',
                                       [('  case "$rlk" in free) echo stopped ;; held) echo running ;; *) echo unknown ;; esac', '  echo stopped')]),
     'r3-4-signal-any-pid': ('r3 item 4: the stop signals a pid file without checking it names this service',
@@ -372,6 +372,12 @@ MUTANTS = {
                                          [('  WPID=starting\n', '  WPID=\n')]),
     'f3bu-4-own-lock-kept': ('signals: the rollback takes its own copy of the lock for a living child',
                              [('  wer=0\n  exec 8>&-\n', '  wer=0\n')]),
+    # kittrial-f3bu2: a second signal does not cut off a way back.
+    'f3bu2-failed-second-signal': ('signals: a second signal cuts off the way back of a take-over',
+                                   [('\nfailed() {\n  trap "" INT TERM HUP', '\nfailed() {\n  trap - INT TERM HUP')]),
+    'f3bu2-drill-end-second-signal': ('signals: a second signal cuts off the end of a drill',
+                                      [('\n  drill_end() {\n    trap "" INT TERM HUP',
+                                        '\n  drill_end() {\n    trap - INT TERM HUP')]),
 }
 
 
