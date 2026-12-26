@@ -584,7 +584,15 @@ class DeadlineTests(Tree):
         self.assertEqual((-signal.SIGALRM, b'', b'blocked'), (done.returncode, done.stdout, done.stderr))
 
     def test_a_refusal_into_a_full_pipe_ends_itself(self):
-        """As above, about 10 s: nobody reads the pipe, so the one line of the refusal waits for ever."""
+        """As above, about 10 s: nobody reads the pipe, so the one line of the refusal waits for ever. The caller has
+        SIGALRM blocked and ignored here too, so the refusal must come after both are put right.
+        """
+        code = ('import signal, sys\n'
+                'sys.path.insert(0, %r)\n'
+                'import donewatch_list as helper\n'
+                'signal.signal(signal.SIGALRM, signal.SIG_IGN)\n'
+                'signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})\n'
+                'sys.exit(helper.main(sys.argv[1:]))\n' % str(PROGRAM.parent))
         reader, writer = os.pipe()
         self.addCleanup(os.close, reader)
         os.set_blocking(writer, False)
@@ -593,7 +601,7 @@ class DeadlineTests(Tree):
                 while True:
                     os.write(writer, b'x' * size)
         os.set_blocking(writer, True)  # the helper shares this setting
-        process = subprocess.Popen([sys.executable, '-I', '-B', str(PROGRAM), 'relative'], stdin=subprocess.DEVNULL,
+        process = subprocess.Popen([sys.executable, '-I', '-B', '-c', code, 'relative'], stdin=subprocess.DEVNULL,
                                    stdout=writer, stderr=subprocess.DEVNULL)
         os.close(writer)
         try:
@@ -633,6 +641,14 @@ class ProgramTests(Tree):
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=LIMIT)
                 self.assertEqual((2, b''), (done.returncode, done.stderr))
                 self.assertRegex(done.stdout, rb'\Arefused: [ -~]{1,120}\n\Z')
+
+    @unittest.skipUnless(os.path.exists('/dev/full'), 'needs /dev/full')
+    def test_a_refusal_that_cannot_be_written_is_exit_2_all_the_same(self):
+        for arguments in ([], ['relative']):
+            with self.subTest(arguments=arguments), open('/dev/full', 'wb') as full:
+                done = subprocess.run([sys.executable, '-I', '-B', str(PROGRAM)] + arguments, stdin=subprocess.DEVNULL,
+                                      stdout=full, stderr=subprocess.PIPE, timeout=LIMIT)
+                self.assertEqual((2, b''), (done.returncode, done.stderr))
 
     def test_a_path_has_the_rule_of_donewatch(self):
         import donewatch
