@@ -1928,6 +1928,25 @@ ID --claim`), which checks and writes in one step, so:
 A refusal keeps nothing: the idempotency key is free and no audit entry of outcome
 `unknown` is written.
 
+**A claim sent again with the same key** is answered with the stored answer only while the
+caller still holds the task (kittrial-xdik). The holder is read from the tracker at that
+moment, also when the first outcome was unknown and the stored answer comes from the
+endpoint's journal or the service's result store:
+
+- the caller holds it, closed by now or not: the stored answer, and nothing is written;
+- somebody else holds it: 409, with the sentence and `held_by` a claim with a new key gets,
+  but **without `candidates`**: the refusal of a repeat lists no other tasks to claim;
+- nobody holds it: 409 "You no longer hold this task: nobody holds it now. To claim it
+  again, send a new claim with a new Idempotency-Key.";
+- the task cannot be read: an error, and the stored answer is kept for the next try.
+
+The service asks first whether an answer to the request is kept. If one is, the holder alone
+decides: the checks of a new claim (an open dependency, the `assigned` setting, the agent's
+claim limit, a requirement record) are not made by the web route. A refused repeat writes no
+audit entry and no wake receipt, and keeps the key. An answer with 60 seconds or less left of
+its time counts as none, and the request is then a new claim. If the stored answers cannot be
+read, the claim is answered 503 and nothing is written.
+
 **Taking a task over** is a separate, explicit act and has no web route today. An
 owner who needs a task moved asks the project's coordinator, who reassigns it on the
 host route (`update TASK --assignee ACTOR --status in_progress`); that plain update
