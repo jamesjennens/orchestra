@@ -29,7 +29,7 @@ orc.conf is written mode 0600. Its values are quoted, so a value with a space or
 
 **Copies shipped before this release have no `orc-ship.json`,** and are refused. Upgrade both machines, then ship once.
 
-**One command at a time.** Every `orc.sh` command that reads and then changes this machine's state takes `orchestra-office/orc.lock` (`flock`) first, and holds it to its end. A second one waits. This covers `start` (until systemd has the service), `fence`, `ship`, `receive`, `take-over`, `recover`, `role`, `timer`, `drill` and `backup`. The lock covers only the backups `orc.sh` runs. A kit backup started some other way can still write the web-state pair during a ship; ship then sees the sha256 change and stops.
+**One command at a time.** Every `orc.sh` command that reads and then changes this machine's state takes `orchestra-office/orc.lock` (`flock`) first, and holds it to its end. A second one waits. This covers `setup`, `start` (until systemd has the service), `project`, `finish`, `unstick`, `fence`, `ship`, `receive`, `take-over`, `recover`, `role`, `timer`, `drill` and `backup`. The lock covers only the backups `orc.sh` runs. A kit backup started some other way can still write the web-state pair during a ship; ship then sees the sha256 change and stops. While a ship runs, nobody starts `admin.py backup` by hand: the copy could then hold the halves of two backups.
 
 Every copy holds the web-state pair, which holds password and credential hashes. Copies are kept mode 0700 and 0600, under the spare user's own folder.
 
@@ -74,7 +74,7 @@ Each machine carries a role marker, `orchestra-office/role`: `primary`, `spare` 
 
 ## Take-over (James only)
 
-On the spare, when the primary is down: `sh orc.sh take-over`.
+On the spare, when the primary is down: `sh orc.sh take-over`. Handover between two machines is not released yet: take-over refuses, and changes nothing, unless `orc.conf` on that machine says `HANDOVER=on` (the default is `off`).
 
 1. **It asks the primary over ssh.**
    - If the primary answers, its service must be stopped. Otherwise take-over refuses.
@@ -96,7 +96,7 @@ Then point each agent's Bridge at this machine.
 
 **A second take-over is refused** while this machine is the primary.
 
-**Failing back,** at a quiet time:
+**Failing back,** at a quiet time. It is a take-over too, so `orc.conf` on the old primary must say `HANDOVER=on`:
 1. Run `sh orc.sh ship` on the acting primary. The fenced old primary takes the copy.
 2. Run `sh orc.sh stop` on the acting primary.
 3. Run `sh orc.sh take-over` on the old primary. It fences the acting primary at a new epoch.

@@ -60,10 +60,14 @@ SINGLE_MACHINE=no
 # The weekly drill's scratch service, on this machine only: its web port and database port.
 DRILL_PORT=7453
 DRILL_DBPORT=13317
+# Handover between two machines (take-over): off until it is released. take-over runs only when this says on.
+HANDOVER=off
 EOF
   echo "Wrote $CONF with the defaults. Read it, change what is wrong, then run the command again."
   exit 0
 fi
+# kittrial-f3bu3: only orc.conf opens the handover: without its line it is off, whatever the environment says.
+HANDOVER=off
 . "$CONF"
 
 IR=$BASE/install; RT=$BASE/runtime; LOGS=$BASE/logs; CFG=$BASE/office.json; PIDF=$BASE/service.pid
@@ -109,10 +113,12 @@ logline() { printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(id -un)" "$(
 #   unit-check SELF PY KIT RT LOGS CFG PORT   reads systemctl show output on stdin: exactly one ExecStartPre that is
 #                                       /bin/sh SELF gate and exactly one ExecStart that is the office service, both
 #                                       with failures not ignored
-#   argv PID WORD...                    the process PID runs exactly WORD... (its argv after the program)
+#   argv PID WORD...                    the process PID runs exactly WORD... (its argv after the program); the word
+#                                       any  after  --port  stands for any whole number
 #   serves PID RT RTID                  PID holds RT/office-service.lock open and RT is the folder RTID
-#   web-snapshot BACKUPS                the sha256 and size of backup-status.json and the web-state pair, as JSON;
-#                                       each file read to its end, up to WEB_MAX bytes; a larger one is refused by name
+#   web-snapshot BACKUPS [NAME...]      the sha256 and size of backup-status.json and the web-state pair (or of the
+#                                       files NAME), as JSON; each file read to its end, up to WEB_MAX bytes; a larger
+#                                       one is refused by name
 #   admit RECORD LOCKF SELF             the admission record (gate.admit, renamed to RECORD) checked: BASE and RECORD
 #                                       of this user, BASE writable by no one else, and its pid an  orc.sh start
 #                                       (SELF) that itself holds the flock on LOCKF; prints PID EPOCH
@@ -249,14 +255,23 @@ elif cmd == "write":
         if have != (want_role, want_epoch):
             fail(6, "the role marker changed while this command ran (it says %s %s, this command read %s %s)"
                  % (have[0], have[1], want_role, want_epoch))
+    # kittrial-f3bu3: published only when every byte is written; else the record that was there stays.
     temp = "%s.tmp-%d" % (path, os.getpid())
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        fail(1, "could not write %s (%s)" % (path, error.strerror))
     try:
+        try:
+            left = memoryview(data)
+            while left:
+                taken = os.write(fd, left)
+                if taken < 1:
+                    raise OSError(errno.EIO, "a write took nothing")
+                left = left[taken:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         if mode == "create":
             os.link(temp, path, follow_symlinks=False)
             os.unlink(temp)
@@ -265,7 +280,10 @@ elif cmd == "write":
     except OSError as error:
         os.unlink(temp)
         fail(1, "could not write %s (%s)" % (path, error.strerror))
-    fsync_dir(folder)
+    try:
+        fsync_dir(folder)
+    except OSError as error:
+        fail(1, "%s is written, but its folder could not be synced (%s)" % (path, error.strerror))
 elif cmd == "move":
     try:
         move(args[0], args[1])
@@ -390,7 +408,11 @@ elif cmd == "argv":
             argv = handle.read().split(b"\0")[:-1]
     except OSError:
         fail(2)
-    sys.exit(0 if [os.fsdecode(word) for word in argv[1:]] == words else 1)
+    argv = [os.fsdecode(word) for word in argv[1:]]
+    for at in range(1, min(len(words), len(argv))):
+        if words[at - 1:at + 1] == ["--port", "any"]:
+            words[at] = argv[at] if re.fullmatch(r"[0-9]+", argv[at]) else None
+    sys.exit(0 if argv == words else 1)
 elif cmd == "serves":
     pid, rt, rtid = args
     try:
@@ -410,10 +432,10 @@ elif cmd == "serves":
 elif cmd == "web-snapshot":
     folder = args[0]
     snap = {}
-    for name in ("backup-status.json", "http-state.json", "http-state.json.records.sqlite3"):
+    for name in args[1:] or ("backup-status.json", "http-state.json", "http-state.json.records.sqlite3"):
         code, got = read_nofollow(os.path.join(folder, name), WEB_MAX, digest=True)
         if code == 7:
-            fail(1, "%s is larger than %d bytes, the bound for a web-state file or the completeness record: "
+            fail(1, "%s is larger than %d bytes, the bound for a web-state file or a record of the backup: "
                     "refused (it is never measured in part)" % (name, WEB_MAX))
         # a missing file is recorded as missing (null); the check of the copy then names it
         snap[name] = None if code else {"sha256": got[0], "bytes": got[1]}
@@ -503,8 +525,10 @@ lock_busy() { [ -f "$LOCKF" ] && ! flock -n "$LOCKF" true 2>/dev/null 9>&-; }
 managed() { [ -f "$UNIT" ]; }
 # kittrial-kmzx r3 item 4: the background service's pid, printed only when it is a valid positive pid of a live
 # process (not one awaiting collection) whose argv is exactly this office service's.
-svc_pid() { pid_named "$PIDF" "$LOGS" "$CFG"; }
-# The pid in the file $1, by the same rule, for a run on $RT with the log folder $2 and the settings file $3.
+# kittrial-f3bu3: on any port: PORT in orc.conf may have changed since that service was started.
+svc_pid() { pid_named "$PIDF" "$LOGS" "$CFG" any; }
+# The pid in the file $1, by the same rule, for a run on $RT with the log folder $2, the settings file $3 and the
+# port $4 (any: whatever number).
 pid_named() {
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
   sp=$(head -c 32 "$1" 2>/dev/null | tr -d '\n')
@@ -512,16 +536,23 @@ pid_named() {
   [ "$sp" -gt 1 ] 2>/dev/null || return 1
   [ -r "/proc/$sp/stat" ] || return 1
   [ "$(sed 's/.*) //' "/proc/$sp/stat" 2>/dev/null | cut -d' ' -f1)" != Z ] || return 1
-  helper argv "$sp" "$KIT/office_service.py" run --root "$RT" --logs "$2" --config "$3" --port "$PORT" --stop-seconds 5 || return 1
+  helper argv "$sp" "$KIT/office_service.py" run --root "$RT" --logs "$2" --config "$3" --port "$4" --stop-seconds 5 || return 1
   printf '%s\n' "$sp"
+}
+# kittrial-f3bu3: 0 when it can be seen that nothing is at $1: the folder above it can be looked into (or is itself
+# seen to be missing) and $1 is not in it. A path that cannot be looked at is not "not there".
+not_there() {
+  [ ! -e "$1" ] && [ ! -L "$1" ] || return 1
+  [ -d "${1%/*}/." ] && return 0
+  case "${1%/*}" in */*) not_there "${1%/*}" ;; *) return 1 ;; esac
 }
 # The kit's runtime lock, $RT/office-service.lock, which the office service holds for its whole life: free (no service
 # serves $RT: positive evidence it is stopped), held, or unknown (it cannot be tried). No runtime folder at all: free.
 rt_lock() {
-  if [ ! -e "$RT" ] && [ ! -L "$RT" ]; then echo free; return 0; fi
+  if not_there "$RT"; then echo free; return 0; fi
   [ -d "$RT" ] && [ ! -L "$RT" ] || { echo unknown; return 0; }
   rl=$RT/office-service.lock
-  if [ ! -e "$rl" ] && [ ! -L "$rl" ]; then echo free; return 0; fi
+  if not_there "$rl"; then echo free; return 0; fi
   [ -f "$rl" ] && [ ! -L "$rl" ] || { echo unknown; return 0; }
   flock -n -E 75 "$rl" true 2>/dev/null 9>&-
   case $? in 0) echo free ;; 75) echo held ;; *) echo unknown ;; esac
@@ -534,7 +565,7 @@ rt_lock() {
 CHILDF=$BASE/child.lock
 child_lock() {
   clf=${1:-$CHILDF}
-  if [ ! -e "$clf" ] && [ ! -L "$clf" ]; then echo free; return 0; fi
+  if not_there "$clf"; then echo free; return 0; fi
   [ -f "$clf" ] && [ ! -L "$clf" ] || { echo unknown; return 0; }
   flock -n -s -E 75 "$clf" true 2>/dev/null 8>&- 9>&-
   case $? in 0) echo free ;; 75) echo held ;; *) echo unknown ;; esac
@@ -545,7 +576,7 @@ child_lock() {
 # (warm_pid). So a take-over that was KILLed leaves no child that counts as stopped, and none that no command can name.
 # A drill's children run on the scratch runtime: they hold neither lock and are not this machine's service.
 WARMF=$BASE/warm-up.lock; WARMLOGS=$LOGS/take-over-warm-up; WARMCFG=$BASE/runtime.next.json
-warm_pid() { pid_named "$WARMLOGS/warm-up.pid" "$WARMLOGS" "$WARMCFG"; }
+warm_pid() { pid_named "$WARMLOGS/warm-up.pid" "$WARMLOGS" "$WARMCFG" "$PORT"; }
 # kittrial-kmzx r2 O8, r3 item 4: running, stopped, or unknown. "stopped" needs positive evidence: systemd says inactive
 # (or no unit and no process of this service), AND no background child (r4c) and no warm-up child (f3bu) holds its lock,
 # AND the runtime lock is free. Missing or unreadable information is unknown, never stopped.
@@ -593,7 +624,7 @@ must_be_stopped() {
   ms=$(svc_state)
   [ "$ms" = stopped ] && return 0
   [ "$ms" = running ] && die "$1"
-  die "cannot tell whether the service runs here (systemd did not answer): $1"
+  die "cannot tell whether the service runs here (systemd did not answer, or a lock of the service cannot be looked at): $1"
 }
 # Stop the service; 0 only when it is then CONFIRMED stopped (O8). Without systemd, only a pid that svc_pid confirms is
 # this service is ever signalled (r3 item 4); a service this script cannot name is not stopped here. r4c: a child whose
@@ -648,12 +679,15 @@ role_get() {
 role_read() { role_get || die "$RGWHY"; }
 # $1 role, $2 epoch, $3 why. Only under the lock, and only while the marker still says what this command read under
 # it (ROLE and EPOCH); written durably. 1 when it was not written (the caller decides: die, or roll back).
+# kittrial-f3bu3: the marker decides: once it is written this is 0, and a log line that failed is a warning.
 role_write() {
   [ "${ORC_LOCK_HELD:-}" = "$LOCKF" ] || { say "the role marker is written only under $LOCKF"; return 1; }
-  mkdir -p "$BASE" "$LOGS" || return 1
+  mkdir -p "$BASE" || return 1
   printf '%s %s %s\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | helper write "$ROLEF" replace "$ROLE:$EPOCH" || return 1
   ROLE=$1; EPOCH=$2
-  logline "role $1 epoch $2: $3" "$LOGS/role.log"
+  mkdir -p "$LOGS" && logline "role $1 epoch $2: $3" "$LOGS/role.log" \
+    || say "WARNING: the role is $1 (epoch $2), but its line in $LOGS/role.log could not be written" >&2
+  return 0
 }
 role_log() { mkdir -p "$LOGS"; logline "$*" "$LOGS/role.log"; }
 # KMZX-03: the other machine's ssh name can never be read as an ssh option, and the remote path holds no quote.
@@ -1098,7 +1132,7 @@ timer_enable() {
     echo "Type=oneshot"
     echo "Environment=$tpath"
     echo "ExecStart=/bin/sh $tself $TWHAT"
-  } > "$UNITDIR/$TNAME.service"
+  } | helper write "$UNITDIR/$TNAME.service" replace || { say "could not write $UNITDIR/$TNAME.service"; return 1; }
   {
     echo "# Written by orc.sh timer on. Times are Toronto time, whatever this machine's clock zone."
     echo "[Unit]"
@@ -1110,7 +1144,7 @@ timer_enable() {
     echo
     echo "[Install]"
     echo "WantedBy=timers.target"
-  } > "$UNITDIR/$TNAME.timer"
+  } | helper write "$UNITDIR/$TNAME.timer" replace || { say "could not write $UNITDIR/$TNAME.timer"; return 1; }
   rm -f "$UNITDIR/$TNAME.timer.off"
   systemctl --user daemon-reload || { say "systemd did not accept $UNITDIR/$TNAME.timer"; return 1; }
   systemctl --user enable --now "$TNAME.timer" || { say "could not enable $TNAME.timer"; return 1; }
@@ -1135,9 +1169,9 @@ timer_disable() {
     fi
     return 0
   fi
-  systemctl --user disable --now "$TNAME.timer" >/dev/null 2>&1 || say "WARNING: systemd could not disable $TNAME.timer"
+  systemctl --user disable --now "$TNAME.timer" >/dev/null 2>&1 || { say "systemd could not disable $TNAME.timer: it is still on"; return 1; }
   mv "$UNITDIR/$TNAME.timer" "$UNITDIR/$TNAME.timer.off" || { say "could not rename $TNAME.timer"; return 1; }
-  systemctl --user daemon-reload
+  systemctl --user daemon-reload || { say "$TNAME.timer is disabled and kept as $TNAME.timer.off, but systemd did not reload: run  systemctl --user daemon-reload"; return 1; }
   say "TIMER OFF: $TNAME.timer (kept as $TNAME.timer.off)"
 }
 # Whether this machine uses the timers: $TIMERS says on or off; without it (r3 item 3: an installation from before
@@ -1350,6 +1384,7 @@ setup)
   command -v git >/dev/null || die "no git found; set GITDIR in orc.conf to the folder that holds it"
   case "$(df -PT "$HOME" 2>/dev/null | awk 'NR==2{print $2}')" in nfs*|cifs|smb*|lustre|gpfs|afs) say "WARNING: $HOME looks like a network share; BASE should be on a local disk" ;; esac
   release_file
+  lock_take
   mkdir -p "$BASE" "$LOGS" || die "cannot create $BASE"
   if [ -e "$IR/current" ]; then say "already installed; skipping install (use upgrade for a newer release)"
   else "$INSTPY" "$HERE/office_release.py" install --archive "$REL" --sha256 "$SHA" --install-root "$IR" || die "install failed"; fi
@@ -1376,6 +1411,7 @@ start)
   # admission itself (gate_check); systemd's ExecStartPre gate then takes the one-use record start leaves (admit_take).
   lock_take
   rm -f "$BASE/gate.admit"   # r4c A-R4-02: a stale record (its start was killed) must not count for this start's pid
+  if [ -e "$BASE/gate.admit" ] || [ -L "$BASE/gate.admit" ]; then die "a stale admission record $BASE/gate.admit cannot be removed: nothing started"; fi
   [ -L "$CHILDF" ] && die "$CHILDF is a symbolic link: refused (it is never followed)"
   journal_blocks && die "a take-over did not finish here (its record is $JOURNAL): run  sh orc.sh recover  first"
   sst0=$(svc_state)
@@ -1397,6 +1433,8 @@ start)
     printf '%s %s\n' "$$" "$EPOCH" | helper write "$BASE/gate.admit" replace || die "could not write $BASE/gate.admit"
     systemctl --user start "$UNITNAME.service" || die "systemd could not start it; see  systemctl --user status $UNITNAME.service"
     rm -f "$BASE/gate.admit"
+    # kittrial-f3bu3: before the lock is given back: from then on a record there is another start's.
+    trap - EXIT INT TERM HUP
   else
     # kittrial-kmzx r4c A-R4-01: the child's lock, before the child exists. svc_state has just seen it free, under
     # orc.lock, so only a command that looks at it (role, status) can hold it now, for a moment: hence 5 seconds.
@@ -1435,7 +1473,7 @@ stop)
   lock_take
   sst=$(svc_state)
   [ "$sst" = stopped ] && { say "not running"; exit 0; }
-  [ "$sst" = unknown ] && die "cannot tell whether the service runs (systemd did not answer): nothing was stopped"
+  [ "$sst" = unknown ] && die "cannot tell whether the service runs (systemd did not answer, or a lock of the service cannot be looked at): nothing was stopped"
   stop_service || {
     [ "$(svc_state)" = running ] && die "still running after 30 seconds (or systemd could not stop it; see  systemctl --user status $UNITNAME.service)"
     die "the stop could not be confirmed: systemd does not say the service is stopped"
@@ -1474,6 +1512,7 @@ check)
 project)
   need_install; [ -n "$2" ] || die "give a project name:  sh orc.sh project NAME"
   project_name "$2"
+  lock_take
   running || die "start the service first:  sh orc.sh start"
   command -v git >/dev/null || die "no git found; set GITDIR in orc.conf"
   "$PY" "$KIT/admin.py" --root "$RT" add-project "$2" > "$LOGS/add-project-$2.out" 2>&1 || { tail -5 "$LOGS/add-project-$2.out"; die "project not created; see $LOGS/add-project-$2.out"; }
@@ -1484,6 +1523,7 @@ stuck)
 finish)
   need_install; [ -n "$2" ] || die "give the project name:  sh orc.sh finish NAME"
   project_name "$2"
+  lock_take
   running || die "start the service first:  sh orc.sh start"
   command -v git >/dev/null || die "no git found; set GITDIR in orc.conf"
   "$PY" "$KIT/admin.py" --root "$RT" finish-project "$2" > "$LOGS/finish-project-$2.out" 2>&1 || { tail -5 "$LOGS/finish-project-$2.out"; die "not finished; see $LOGS/finish-project-$2.out  (if it says the project was not initialized:  sh orc.sh unstick $2 )"; }
@@ -1491,6 +1531,7 @@ finish)
 unstick)
   need_install; [ -n "$2" ] || die "give the project name:  sh orc.sh unstick NAME"
   project_name "$2"
+  lock_take
   running || die "start the service first:  sh orc.sh start"
   # The kit wants a listed operator's name on this command; the coordinator made by coord.sh is one.
   OP=$("$PY" "$KIT/admin.py" --root "$RT" operators list 2>/dev/null | "$PY" -c 'import sys,json; o=json.load(sys.stdin).get("operators") or []; print(o[0] if o else "")' 2>/dev/null)
@@ -1567,7 +1608,11 @@ ship)
     say "the other machine was a stale primary (epoch $PEPOCH): it is now fenced at epoch $EPOCH"
   fi
   running || die "the service is not running here, so there is nothing to back up: NOT SHIPPED"
+  # kittrial-f3bu3: the bound before anything reads these files: the kit's backup reads the last record, and its
+  # backup-status the new one. A file that is missing is fine here.
+  helper web-snapshot "$RT/backups" > /dev/null || die "a record of the last backup cannot be used (see the line above): NOT SHIPPED"
   "$PY" "$KIT/admin.py" --root "$RT" backup --all > "$LOGS/ship-backup.out" 2>&1; brc=$?
+  helper web-snapshot "$RT/backups" > /dev/null || die "a record of this backup cannot be used (see the line above): NOT SHIPPED"
   "$PY" "$KIT/admin.py" --root "$RT" backup-status --require-complete > "$LOGS/ship-status.out" 2> "$LOGS/ship-status.err"; src=$?
   if [ $brc -ne 0 ] || [ $src -ne 0 ]; then
     names=$("$PY" -c 'import json,sys
@@ -1589,6 +1634,7 @@ print(" ".join(p["name"] for p in r.get("projects",[]) if p.get("status")!="comp
     grep '^backup-copy skipped' "$LOGS/ship-copy.out" >&2
     unship "backup-copy did not copy every project (see the lines above and $LOGS/ship-copy.out)"
   fi
+  helper web-snapshot "$OUT" backup-copy-run.json > /dev/null || unship "the record of the copy run cannot be used (see the line above)"
   if ! "$PY" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("status")!="complete")' "$OUT/backup-copy-run.json" 2>/dev/null; then
     unship "the copy run did not record itself complete (see $LOGS/ship-copy.out)"
   fi
@@ -1731,6 +1777,12 @@ fence)
   } >&2
   printf 'FENCED at epoch %s; service stopped (confirmed)\n' "$E" ;;
 take-over)
+  # kittrial-f3bu3: closed until orc.conf opens it: before the lock, and before the other machine is asked anything.
+  case "$HANDOVER" in
+    on) ;;
+    off) die "handover between two machines is not released yet (HANDOVER in orc.conf); to bring the office back on this machine, use the restore page" ;;
+    *) die "HANDOVER in orc.conf must be on or off" ;;
+  esac
   need_install
   OFF=; CRED=keep; shift
   while [ $# -gt 0 ]; do
@@ -1912,7 +1964,8 @@ timer)
     timer_names "$TWHAT"
     [ -f "$UNITDIR/$TNAME.timer" ] || die "no $TNAME.timer here"
     echo off > "$TIMERS" || die "could not write $TIMERS"
-    timer_disable ship; timer_disable drill
+    toff=0; timer_disable ship || toff=1; timer_disable drill || toff=1
+    [ $toff -eq 0 ] || die "the timers could not be turned off (see the lines above)"
     say "TIMER OFF. The unit is kept as $TNAME.timer.off" ;;
   *) die "say  sh orc.sh timer on  or  sh orc.sh timer off" ;;
   esac ;;
