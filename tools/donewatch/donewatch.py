@@ -785,9 +785,10 @@ def event_fault(event, path_limit=1024):
         return 'its key is not plain text'
     if not isinstance(evidence, dict) or len(evidence) > 16 or not all(fits(MEMBER, name) for name in evidence):
         return 'evidence is not an object of at most 16 members with plain names'
-    if not all(isinstance(value, int) or plain(value, 200) for value in evidence.values()):
-        return ('a value in evidence is no whole number, no boolean and no string of at most 200 printable ASCII '
-                'characters')
+    if not all(-2 ** 63 <= value < 2 ** 63 if isinstance(value, int) else plain(value, 200)
+               for value in evidence.values()):
+        return ('a value in evidence is no whole number of at most 64 bits, no boolean and no string of at most 200 '
+                'printable ASCII characters')
     if not isinstance(reasons, list) or len(reasons) > 4 or \
             not all(isinstance(reason, str) and reason in CHECK_REASONS for reason in reasons):
         return 'cannot_check is not a list of at most 4 known reasons'
@@ -835,6 +836,22 @@ def token_text(generation, offset):
 def token_parts(token):
     generation, offset = TOKEN.fullmatch(token).groups()
     return generation, int(offset)
+
+
+class Damage:
+    """The damaged lines that a replay passed over: the first, and how many. There may be very many of them."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.first, self.count = None, 0
+
+    def __call__(self, token):
+        self.first, self.count = self.first or token, self.count + 1
+
+    def __bool__(self):
+        return self.count > 0
 
 
 class EventsFile:
@@ -1234,7 +1251,7 @@ class Ledger:
         self.journal, self.clock = Journal(home), clock
         self.progress = Progress.load(self.journal)
         #: What was wrong with the files and is in no event yet: the token that is no place in them, and damaged lines.
-        self.replaced, self.damage = None, []
+        self.replaced, self.damage = None, Damage()
 
     def event(self, kind, key, **more):
         return make_event(self.clock(), 'watcher', kind, key, **more)
@@ -1267,7 +1284,7 @@ class Ledger:
     def record(self, events):
         """Append the events of a pass, then save the state. Returns the events that were written.
 
-        A line that was removed by hand since the pass began gets no marker event any more.
+        A line that was removed by hand since the pass began gets no event of its own any more.
         """
         with self.journal.lock():
             with self.journal.files(writing=True) as files:
@@ -1275,7 +1292,7 @@ class Ledger:
                 found = self._take_in(files)
                 gone = set(self.progress.dropped) - known
                 kept = [event for event in events
-                        if not (event['kind'] in MARKER_KINDS and event['evidence'].get('line') in gone)]
+                        if not (event['kind'] in NEEDED and event['evidence'].get('line') in gone)]
                 self._write(files, found + kept)
         self.save()
         return kept
@@ -1295,14 +1312,14 @@ class Ledger:
         if progress.applied and not place:
             self.replaced = progress.applied
             progress.forget_unread(self.journal.read_record())
-        progress.applied = self.journal.replay(files, place, self._apply, self.damage.append)
+        progress.applied = self.journal.replay(files, place, self._apply, self.damage)
         wrong = []
         if self.replaced:
             wrong.append((['watcher', 'events-replaced', self.replaced],
                           {'state': 'files-replaced', 'applied': self.replaced}))
         if self.damage:  # one event for all of them, however many there are
-            wrong.append((['watcher', 'events-damaged', self.damage[0]],
-                          {'state': 'damaged-line', 'first': self.damage[0], 'count': len(self.damage)}))
+            wrong.append((['watcher', 'events-damaged', self.damage.first],
+                          {'state': 'damaged-line', 'first': self.damage.first, 'count': self.damage.count}))
         name = shown(self.journal.path(EVENTS_NAME), 512)
         return [self.event('CANNOT-CHECK', compact(key), path=name, evidence=evidence, reasons=['events-replaced'])
                 for key, evidence in wrong]
@@ -1311,7 +1328,7 @@ class Ledger:
         """Take in an event. One that says what was wrong speaks of all that stands before it, so that is said."""
         state = event['evidence'].get('state') if event['kind'] == 'CANNOT-CHECK' else None
         if event['source'] == 'watcher' and state == 'damaged-line':
-            self.damage.clear()
+            self.damage.clear()  # the same object: a replay may be at work with it
         elif event['source'] == 'watcher' and state == 'files-replaced' and \
                 event['evidence'].get('applied') == self.replaced:
             self.replaced = None
@@ -1345,12 +1362,13 @@ def read_report(raw, source, now):
     # It ends every open condition of its lane. For one good session of several, each check would write them all again.
     if kind == 'LANE-OK' and (report['lane'] is None or 'session' in evidence or 'subkey' in evidence):
         raise Refused('LANE-OK speaks for all sessions of one lane user: name the lane, and no session or subkey')
-    parts = [report['lane'], report['path'], evidence.get('session'), evidence.get('subkey')]
-    key = compact([source, kind] + ['' if part is None else part for part in parts])
-    event = dict(report, v=EVENTS_VERSION, at=stamp(now), source=source, key=key)
+    # The values first, the key after them: what the parser takes may be nested too deeply to be written again.
+    event = dict(report, v=EVENTS_VERSION, at=stamp(now), source=source, key='')
     fault = event_fault(event, path_limit=512)
     if fault:
         raise Refused(fault)
+    parts = [report['lane'], report['path'], evidence.get('session'), evidence.get('subkey')]
+    event['key'] = compact([source, kind] + ['' if part is None else part for part in parts])
     event_line(event)  # it refuses one that is too long
     return event
 
@@ -1416,10 +1434,10 @@ class Memory:
         place = self.applied and journal.find(files, self.applied)
         if not place:
             self.keys, self.budgets = {}, {}
-        damage, taken = [], itertools.count(1)
+        damage, taken = Damage(), itertools.count(1)
 
         def damaged(token):
-            damage.append(token)
+            damage(token)
             self.keys.clear()  # it may have been a LANE-OK: a report too many is better than one too few
 
         def take(event, _):
@@ -1522,23 +1540,26 @@ def emit(home, clock, event):
 
 def dropped_lines(journal, files, now):
     """``({ID: copies}, damaged lines)`` of the lines that are dropped, by the saved state and the events after it."""
-    progress, damage = Progress.load(journal), []
+    progress, damage = Progress.load(journal), Damage()
     place = progress.applied and journal.find(files, progress.applied)
-    journal.replay(files, place, lambda event, token: progress.apply(event, token, now), damage.append)
+    journal.replay(files, place, lambda event, token: progress.apply(event, token, now), damage)
     return progress.dropped, damage
 
 
 def remove_line(config, home, clock, name):
-    """Drop one line by an event, which ``run`` applies: the state is ``run``'s alone. Returns the damaged lines."""
-    journal = Journal(home)
+    """Drop one line by an event, which ``run`` applies: the state is ``run``'s alone. Returns the Damage."""
+    journal, unknown = Journal(home), 'no line that is watched has that id'
+    if name not in counts_of(read_lines(config)):
+        raise Refused(unknown)  # before any file is made, the lock's too
     with journal.lock():
         readings = read_lines(config)
         counts = counts_of(readings).get(name)
-        with journal.files(writing=True) as files:
+        with journal.files() as files:  # so a refusal changes nothing in them
             now = clock()
             dropped, damage = dropped_lines(journal, files, now)
-            if counts is None or (name in dropped and not higher(counts, dropped[name])):
-                raise Refused('no line that is watched has that id')
+        if counts is None or (name in dropped and not higher(counts, dropped[name])):
+            raise Refused(unknown)
+        with journal.files(writing=True) as files:
             line = next(one for one in merged(readings) if line_id(one) == name)
             # A copy that is appended from now on is one more than this, so it opens the line again.
             evidence = {'line': name, 'copies_register': counts[FROM_REGISTER],
@@ -3206,7 +3227,7 @@ def register_command(watcher, args):
 def say_damage(damage):
     if damage:
         print('donewatch: %d damaged lines of the events files were passed over, the first at %s'
-              % (len(damage), damage[0]), file=sys.stderr)
+              % (damage.count, damage.first), file=sys.stderr)
 
 
 def not_written(error):
