@@ -380,8 +380,19 @@ MUTANTS = {
                                         '\n  drill_end() {\n    trap - INT TERM HUP')]),
     # kittrial-q2yk: the end of a drill has a time limit.
     'q2yk-drill-end-unbounded': ('signals: the end of a drill waits without a limit for its scratch service',
-                                 [('      child_stop "$DPID" 30; dsr=$?\n',
-                                   '      kill -TERM "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; dsr=$?\n')]),
+                                 [('      child_stop "$DPID" 30\n',
+                                   '      kill -TERM "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null\n')]),
+    # kittrial-q2yk round 2: P1 to P4.
+    'q2yk2-warn-on-137': ('P1: the warning goes by the status 137, whoever sent the KILL',
+                          [('      child_stop "$DPID" 30\n', '      child_stop "$DPID" 30; dsr=$?\n'),
+                           ('      [ -z "$CSKILL" ] || say "WARNING: the scratch',
+                            '      [ $dsr -ne 137 ] || say "WARNING: the scratch')]),
+    'q2yk2-no-starting': ('P2: between the fork and DPID=$! the scratch service is not found',
+                          [('  DPREV=$!; DPID=starting\n', '  DPREV=$!; DPID=\n')]),
+    'q2yk2-old-pid': ('P3: before the fork the pid in $! (the warm-up child, long ended) is signalled',
+                      [('DPID=$!; [ "$DPID" != "$DPREV" ] || DPID=; fi\n', 'DPID=$!; fi\n')]),
+    'q2yk2-25-seconds': ('P4: the limit is 25 seconds',
+                         [('      child_stop "$DPID" 30\n', '      child_stop "$DPID" 25\n')]),
 }
 
 
