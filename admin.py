@@ -59,6 +59,8 @@ BACKUP_PARTS=(('task_files','task files'),('interviews','interviews'))
 #: ``backup-status --require-complete`` fails: a daily backup and two hours. ``backup_max_age_hours`` in
 #: deployment.private.json changes it. A run up to BACKUP_FUTURE_SECONDS in the future passes (two clocks).
 BACKUP_MAX_AGE_HOURS=26
+#: The exit code of a run whose pairs and web state are complete and in which only another part failed.
+BACKUP_PART_FAILED=3
 BACKUP_MAX_AGE_RANGE=(1,8760)
 BACKUP_FUTURE_SECONDS=600
 
@@ -10747,9 +10749,15 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
     if http_state.get('status')=='degraded':
         raise SystemExit('backup incomplete for: '+' '.join(unfinished+['the HTTP state'])+
                          ' (see %s)'%(root/'backups'/BACKUP_STATUS_NAME)+unfinished_creation_hint(root,incomplete))
-    if unfinished:
+    if incomplete:
         raise SystemExit('backup incomplete for: '+' '.join(unfinished)+
                          ' (see %s)'%(root/'backups'/BACKUP_STATUS_NAME)+unfinished_creation_hint(root,incomplete))
+    if unfinished:
+        # kittrial-qq4o ruling 14: every pair and the web state are complete, only a part beside them failed. A
+        # code of its own, so that a nightly unit can still copy the pairs off the machine.
+        print('backup incomplete for: %s (see %s)'%(' '.join(unfinished),root/'backups'/BACKUP_STATUS_NAME),
+              file=sys.stderr)
+        raise SystemExit(BACKUP_PART_FAILED)
 
 def unfinished_creation_hint(root,names):
     """What to do when a project that failed its backup is a web creation that did not finish.
