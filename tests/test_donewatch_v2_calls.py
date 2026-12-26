@@ -994,7 +994,8 @@ class ListingTests(Case):
         for word, expected in cases.items():
             with self.subTest(word=word):
                 look = self.read('E 0 %s\nE 1 ENOENT\nEND 2\n' % word)[self.A]
-                self.assertEqual(expected + (False, {}), (look.reason, look.error, look.whole, look.markers))
+                # What is not there has no entries, so that look is whole. No other one of these is.
+            self.assertEqual(expected + (word == 'ENOENT', {}), (look.reason, look.error, look.whole, look.markers))
         for reason in set(donewatch.E_REASONS.values()) - {'missing'}:
             self.assertIn(reason, donewatch.CHECK_REASONS)
 
@@ -1106,7 +1107,8 @@ class StatTests(Case):
                 self.assertEqual({name: (info.st_ino, HALF, 3)}, look.markers)
                 self.assertEqual((None, LATER), (look.reason, look.mtime))
                 self.assertFalse(look.whole, 'a name without a record may be hidden, and is not shown to be gone')
-                self.assertEqual('missing', looks[str(self.root / 'k1' / 'work' / 'out')].reason)
+                absent = looks[str(self.root / 'k1' / 'work' / 'out')]
+                self.assertEqual(('missing', False), (absent.reason, absent.whole))
             (self.out / name).unlink()
 
     def test_exit_code_0_needs_every_record(self):

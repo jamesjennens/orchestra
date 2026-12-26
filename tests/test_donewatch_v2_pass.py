@@ -253,6 +253,10 @@ def reasons(events):
     return [reason for event in events for reason in event['cannot_check']]
 
 
+def stamped(at):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at))
+
+
 @NEEDS_LINUX
 class Case(unittest.TestCase):
     def setUp(self):
@@ -268,6 +272,23 @@ class Case(unittest.TestCase):
 
     def rig(self, *lines, **more):
         return Rig(self, *lines, **more)
+
+
+    @contextlib.contextmanager
+    def before_record(self, action):
+        """``action`` happens once: after a pass has judged, and before it holds the events lock to write."""
+        real, left = donewatch.Ledger.record, [action]
+
+        def record(*args, **more):
+            if left:
+                left.pop()()
+            return real(*args, **more)
+        with mock.patch.object(donewatch.Ledger, 'record', record):
+            yield
+        self.assertEqual([], left, 'the pass did not come to its record')
+
+    def removing(self, rig, *names):
+        return self.before_record(lambda: [self.assertEqual(0, rig.main('remove', name)[0]) for name in names])
 
 
 class MarkerTests(Case):
@@ -339,6 +360,55 @@ class MarkerTests(Case):
         self.assertEqual([('new', True)], [(event['evidence']['change'], event['evidence']['terminal'])
                                            for event in rig.pass_()])
 
+    def test_a_marker_that_is_written_with_its_folder_is_new(self):
+        """The folder was missing at one look, and holds the marker at the next one. A question must end a wait then."""
+        names = ('QUESTION-t1.md', 'BLOCKED-t1.md', 'DONE-t1')
+        for name, tail, restart in itertools.product(names, ('out', 'work/out'), (False, True)):
+            with self.subTest(name=name, tail=tail, restart=restart):
+                rig = self.rig()
+                rig.make(tail='')
+                self.assertEqual([], rig.pass_())
+                rig.put(name, tail=tail)
+                if restart:
+                    rig.restart()
+                kind = 'MARKER' if tail == 'out' else 'DONE-IN-WRONG-FOLDER'
+                self.assertEqual([(kind, 'new', True)], [
+                    (event['kind'], event['evidence']['change'], event['evidence']['terminal'])
+                    for event in rig.pass_()])
+
+    def test_a_look_that_failed_or_was_cut_short_is_no_look(self):
+        for word in ('deadline', 'output-full', 'EACCES', 'LINK', 'EIO'):
+            with self.subTest(word=word):
+                rig = self.rig()
+                rig.answers['lane1'] = lambda rig, user, folders: Said(
+                    rig, user, 1, ('E 0 %s\nE 1 ENOENT\nEND 2\n' % word).encode())
+                rig.pass_()
+                rig.answers.clear()
+                rig.put('QUESTION-t1.md')
+                self.assertEqual([('present-at-start', False)], [
+                    (event['evidence']['change'], event['evidence']['terminal'])
+                    for event in of_kind(rig.pass_(), 'MARKER')])
+
+    def test_the_markers_of_a_folder_that_went_are_gone_with_it(self):
+        rig = self.rig()
+        rig.put('DONE-t1')
+        rig.pass_()
+        rig.folder('t1').rename(rig.base / 'away')
+        self.assertEqual([('MARKER', 'DONE-t1', 'removed')], brief(rig.pass_()))
+        self.assertEqual([], rig.passes(2))
+        (rig.base / 'away').rename(rig.folder('t1'))
+        self.assertEqual([('MARKER', 'DONE-t1', 'new')], brief(rig.pass_()))
+
+    def test_a_question_of_the_start_that_goes_and_comes_back_at_once_is_new(self):
+        rig = self.rig()
+        path = rig.put('QUESTION-t1.md')
+        rig.pass_()
+        away = path.rename(path.parent / 'away')
+        self.assertEqual(['removed'], [event['evidence']['change'] for event in rig.pass_()])
+        away.rename(path)
+        self.assertEqual([('new', True)], [(event['evidence']['change'], event['evidence']['terminal'])
+                                           for event in rig.pass_()])
+
     def test_a_marker_that_goes_and_comes_back(self):
         rig = self.rig()
         path = rig.put('BLOCKED-t1.md')
@@ -387,6 +457,17 @@ class MarkerTests(Case):
         rig.folder('t1').symlink_to(rig.base / 'elsewhere')
         events = rig.pass_()
         self.assertEqual([('CANNOT-CHECK', 'out', 'symlink'), ('MARKER', 'DONE-t1', 'new')], sorted(brief(events)))
+
+    def test_a_fallback_beside_a_folder_that_was_not_read_to_its_end_is_a_plain_marker(self):
+        rig = self.rig()
+        rig.make()
+        rig.make(tail='work/out')
+        rig.pass_()
+        for number in range(1030):
+            (rig.folder('t1') / ('n%04d' % number)).touch()
+        rig.put('DONE-t1', tail='work/out')
+        self.assertEqual([('CANNOT-CHECK', 'out', 'too-many-entries'), ('MARKER', 'DONE-t1', 'new')],
+                         sorted(brief(rig.pass_())))
 
     def test_a_marker_that_is_a_link_is_cannot_check_and_ends_no_wait(self):
         """MC1a."""
@@ -480,6 +561,67 @@ class SharedFolderTests(Case):
         self.assertEqual([('k1-b', 'removed')], [(event['task'], event['evidence']['change'])
                                                 for event in rig.pass_()])
 
+    def test_a_marker_whose_line_is_removed_before_the_record_is_told_to_the_other(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                rig = self.shared('k1', 'k2')
+                rig.make()
+                rig.pass_()
+                rig.put('QUESTION-other.md')
+                with self.removing(rig, rig.id(tag='k2')):
+                    self.assertEqual(['WATCH-REMOVED'], [event['kind'] for event in rig.pass_()])
+                if restart:
+                    rig.restart()
+                self.assertEqual([('MARKER', 'k1', 'new', True)], [
+                    (event['kind'], event['task'], event['evidence']['change'], event['evidence']['terminal'])
+                    for event in rig.passes(3)])
+
+    def test_a_line_that_takes_a_marker_over_and_is_removed_before_the_record_leaves_it_told(self):
+        rig = self.shared('k1')
+        rig.put('DONE-k1-b')
+        self.assertEqual(['k1'], [event['task'] for event in rig.pass_()])
+        rig.set(rig.line('t1', tag='k1'), rig.line('t1', tag='k1-b'))
+        with self.removing(rig, rig.id(tag='k1-b')):
+            self.assertEqual(['WATCH-REMOVED'], [event['kind'] for event in rig.pass_()])
+        self.assertEqual([], rig.passes(3))
+
+    def test_a_marker_that_was_told_is_no_news_for_a_line_that_came_later(self):
+        rig = self.shared('k1-b')
+        rig.make()
+        rig.pass_()
+        rig.put('DONE-k1-b')
+        self.assertEqual(['k1-b'], [event['task'] for event in rig.pass_()])
+        rig.set(rig.line('t1', tag='k1-b'), rig.line('t1', tag='k1'))
+        self.assertEqual([], rig.passes(2))
+        self.assertEqual(0, rig.main('remove', rig.id(tag='k1-b'))[0])
+        self.assertEqual([], of_kind(rig.passes(2), 'MARKER'))
+
+    def test_a_marker_that_went_and_comes_back_is_new_for_the_line_that_is_left(self):
+        """What the other lines know of a marker goes when it goes."""
+        rig = self.shared('k1', 'k1-b')
+        rig.make()
+        rig.pass_()
+        path = rig.put('DONE-k1-b')
+        rig.pass_()
+        away = path.rename(rig.base / 'away')
+        self.assertEqual([('k1-b', 'removed')], [(event['task'], event['evidence']['change'])
+                                                 for event in rig.pass_()])
+        self.assertEqual(0, rig.main('remove', rig.id(tag='k1-b'))[0])
+        away.rename(path)
+        self.assertEqual([('k1', 'new')], [(event['task'], event['evidence']['change'])
+                                           for event in of_kind(rig.passes(2), 'MARKER')])
+
+    def test_a_marker_that_was_taken_over_belongs_to_the_older_line_no_more(self):
+        rig = self.shared('k1')
+        rig.put('DONE-k1-b')
+        rig.pass_()
+        rig.set(rig.line('t1', tag='k1'), rig.line('t1', tag='k1-b'))
+        self.assertEqual(['k1-b'], [event['task'] for event in rig.pass_()])
+        self.assertEqual(0, rig.main('remove', rig.id(tag='k1-b'))[0])
+        self.assertEqual([], of_kind(rig.passes(2), 'MARKER'))
+        rig.replace('DONE-k1-b', 'later')
+        self.assertEqual([('k1', 'new')], [(event['task'], event['evidence']['change']) for event in rig.pass_()])
+
     def test_a_folder_that_fails_is_one_event_for_all_of_its_lines(self):
         rig = self.shared('k1', 'k2')
         rig.make(tail='')
@@ -512,6 +654,114 @@ class CannotCheckTests(Case):
             rig.restart()
             found += rig.pass_()
         self.assertEqual(['parent-missing'], reasons(found))
+
+    def test_a_clock_that_jumps_ahead_makes_no_missing_folder_old(self):
+        """In this process the monotonic clock says how old a line is, also of one that an earlier ``run`` saw first."""
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                rig = self.rig()
+                rig.pass_()
+                if restart:
+                    rig.restart()
+                    rig.pass_()
+                rig.now += 5 * HOUR
+                self.assertEqual([], rig.pass_())
+                rig.set('t1', 't2')
+                self.assertEqual([], rig.pass_())
+                rig.now += 5 * HOUR
+                self.assertEqual([], rig.passes(5))
+                self.assertEqual(['t1', 't2'], [event['task'] for event in rig.passes(5)])
+                self.assertEqual([], rig.passes(20))
+
+    def test_a_line_that_was_dropped_and_written_again_is_young(self):
+        rig = self.rig()
+        rig.make()
+        rig.passes(12)
+        self.assertEqual(0, rig.main('remove', rig.id())[0])
+        rig.pass_()
+        rig.folder('t1').rmdir()
+        rig.set('t1', 't1')
+        self.assertEqual([], rig.passes(9))
+        self.assertEqual(['parent-missing'], reasons(rig.passes(3)))
+
+    def test_a_missing_folder_that_is_not_looked_at_for_once_is_not_said_again(self):
+        for word in ('deadline', 'output-full'):
+            with self.subTest(word=word):
+                rig = self.rig()
+                self.assertEqual(['parent-missing'], reasons(rig.passes(12)))
+                rig.answers['lane1'] = lambda rig, user, folders: Said(
+                    rig, user, 1, ('E 0 %s\nE 1 %s\nEND 2\n' % (word, word)).encode())
+                self.assertEqual([word], reasons(rig.pass_()))
+                rig.answers.clear()
+                self.assertEqual([], reasons(rig.passes(15)))
+
+    def test_a_line_that_is_removed_during_a_pass_gets_no_event_of_any_kind(self):
+        def missing(rig):
+            rig.passes(10)
+
+        def link(rig):
+            rig.make(tail='')
+            rig.folder('t1').symlink_to(rig.base)
+
+        def crowded(rig):
+            for number in range(1030):
+                rig.put('n%04d' % number)
+
+        def changed(rig):
+            rig.make()
+            rig.pass_()
+            rig.put('review.md')
+            os.utime(rig.folder('t1'), ns=(1, 10 ** 18))
+            rig.passes(15)
+
+        def deep(rig):
+            rig.set('lane1 %s/a/b/c t1' % rig.base.joinpath('lane1'))
+            rig.base.joinpath('lane1/a/b/c').mkdir(parents=True)
+
+        def hanging(rig):
+            rig.answers['lane1'] = Rig.hanging
+
+        def cut(rig):
+            rig.answers['lane1'] = lambda rig, user, folders: Said(rig, user, 1, b'E 0 deadline\nE 1 deadline\nEND 2\n')
+        cases = (('parent-missing', missing), ('symlink', link), ('too-many-entries', crowded), ('too-deep', deep),
+                 ('bad-name', lambda rig: rig.put('DONE- x')), ('call-timeout', hanging), ('deadline', cut),
+                 ('not-regular', lambda rig: rig.make(tail='out/DONE-t1')), ('OUT-FOLDER-CHANGED', changed))
+        for what, prepare in cases:
+            for remove in (False, True):
+                with self.subTest(what=what, remove=remove):
+                    rig = self.rig()
+                    prepare(rig)
+                    name = donewatch.line_id(donewatch.Line(*rig.register.read_text().split(), 'register', 1))
+                    with self.removing(rig, name) if remove else contextlib.nullcontext():
+                        events = rig.passes(1 if remove else 2)
+                    found = {what for event in events for what in event['cannot_check'] or [event['kind']]}
+                    self.assertEqual({'WATCH-REMOVED'} if remove else {what}, found - {'SLOW-PASS'})
+
+    def test_the_calls_that_the_fallback_leaves_out_are_no_event_of_a_removed_line(self):
+        self.change('helper_fault', lambda: ('absent', '/usr/local'))
+        self.change('CEILINGS', dict(donewatch.CEILINGS, markers=1))
+        rig = self.rig()
+        with self.removing(rig, rig.id()):
+            self.assertEqual(['GLOB-UNAVAILABLE', 'WATCH-REMOVED'], sorted(event['kind'] for event in rig.pass_()))
+
+    def test_what_is_of_another_line_too_or_of_none_is_written(self):
+        rig = self.rig()
+        rig.make(tail='')
+        rig.folder('t1').symlink_to(rig.base)
+        rig.set(rig.line('t1', tag='k1'), rig.line('t1', tag='k2'), 'lane1 relative t9')
+        with self.removing(rig, rig.id(tag='k1')):
+            events = rig.pass_()
+        self.assertEqual({'WATCH-REMOVED', 'CANNOT-CHECK', 'REGISTER-REFUSED'}, {event['kind'] for event in events})
+        self.assertEqual(['symlink'], reasons(events))
+
+    def test_what_names_a_removed_line_is_said_of_the_next_one(self):
+        rig = self.rig()
+        rig.set(rig.line('t1', tag='k1'), rig.line('t1', tag='k2'))
+        rig.passes(10)
+        with self.removing(rig, rig.id(tag='k1')):
+            self.assertEqual(['WATCH-REMOVED'], [event['kind'] for event in rig.pass_()])
+        self.assertEqual([('parent-missing', 'k2')], [(*event['cannot_check'], event['task'])
+                                                      for event in rig.passes(12)])
 
     @unittest.skipIf(hasattr(os, 'getuid') and os.getuid() == 0, 'root may look anywhere')
     def test_a_folder_that_may_not_be_read(self):
@@ -689,6 +939,33 @@ class RegisterTests(Case):
         self.assertEqual({}, rig.state()['conditions'])
         rig.set('t1', bad)
         self.assertEqual(['REGISTER-REFUSED'], [event['kind'] for event in rig.pass_()])
+
+    def test_a_refused_line_is_not_said_again_after_the_register_could_not_be_read(self):
+        rig = self.rig()
+        rig.make()
+        rig.set('t1', 'lane1 relative t9')
+        self.assertEqual(['REGISTER-REFUSED'], [event['kind'] for event in rig.pass_()])
+        self.broken(rig)
+        rig.restart()
+        self.assertEqual(['register-unreadable'], reasons(rig.passes(2)))
+        rig.register.chmod(0o600)
+        self.assertEqual([], rig.passes(2))
+
+    def test_a_register_that_cannot_be_read_now_makes_no_line_stale(self):
+        """How often the line stands there may have changed since, and by that number it would be opened again."""
+        rig = self.rig(ttl_hours=1)
+        rig.make()
+        rig.set('t1', 't1')
+        rig.pass_()
+        self.broken(rig)
+        self.assertEqual(['CANNOT-CHECK'], [event['kind'] for event in rig.pass_(HOUR)])
+        rig.write(rig.register, rig.line('t1') + '\n')
+        events = rig.pass_()
+        self.assertEqual([('WATCH-STALE', 1)], [(event['kind'], event['evidence'].get('copies_register'))
+                                                for event in events])
+        rig.set('t1', 't1')
+        rig.pass_()
+        self.assertEqual([rig.id()], list(rig.state()['lines']))
 
     def test_the_conditions_do_not_grow(self):
         rig = self.rig()
@@ -877,6 +1154,65 @@ class LimitTests(Case):
                 self.assertEqual([], rig.passes(3))
                 self.assertEqual(12, rig.state()['budgets']['lane1']['written'])
 
+    def test_events_that_wait_over_the_end_of_an_hour_count_in_the_next_one(self):
+        """They are judged in the last second of the hour and let through in the first one of the next."""
+        for lost in (None, False, True):
+            with self.subTest(lost=lost):
+                rig = self.rig()
+                self.links(rig, 12)
+                self.assertEqual(12, len(rig.pass_()))
+                over = rig.state()['budgets']['lane1']['start'] + HOUR
+
+                def renew(start, count):
+                    for path in rig.folder('t1').iterdir():
+                        path.unlink()
+                    self.links(rig, count, start)
+                renew(20, 20)
+                judge = rig.patrol.judge
+
+                def late(lines):
+                    rig.now = over - 1
+                    judge(lines)
+                    self.assertEqual({stamped(over - 1)}, {event['at'] for event in rig.patrol.events})
+                    rig.now = over
+                rig.patrol.judge = late
+                events = rig.pass_(1800)
+                del rig.patrol.judge
+                self.assertEqual({'CANNOT-CHECK': 12, 'RATE-LIMITED': 1},
+                                 collections.Counter(event['kind'] for event in events))
+                self.assertEqual({stamped(over)}, {event['at'] for event in events})
+                self.assertEqual((over, 12), tuple(rig.state()['budgets']['lane1'][name]
+                                                   for name in ('start', 'written')))
+                if lost is not None:
+                    if lost:
+                        (rig.home / STATE).unlink()
+                    rig.restart()
+                renew(50, 12)
+                self.assertEqual([], of_kind(rig.passes(3), 'CANNOT-CHECK'))
+
+    def test_the_end_of_a_line_is_never_dropped(self):
+        rig = self.rig(ttl_hours=1)
+        rig.make()
+        rig.pass_()
+        self.links(rig, 20)
+        self.assertEqual('RATE-LIMITED', rig.pass_(HOUR // 2)[-1]['kind'])
+        self.assertEqual(['WATCH-STALE'], [event['kind'] for event in rig.pass_(HOUR // 2)])
+
+    def test_the_counts_of_an_hour_are_said_when_nothing_else_happens(self):
+        rig = self.rig()
+        self.links(rig, 20)
+        rig.put('DONE-t1')
+        rig.pass_()
+        for path in rig.folder('t1').glob('DONE-l*'):
+            path.unlink()
+        rig.pass_()
+        judged = []
+        judge = rig.patrol.judge
+        rig.patrol.judge = lambda lines: (judge(lines), judged.extend(rig.patrol.events))
+        self.assertEqual([('RATE-LIMITED', 'end')], [(event['kind'], event['evidence']['state'])
+                                                     for event in rig.pass_(HOUR)])
+        self.assertEqual([], judged)
+
     def test_a_clock_that_was_set_back_begins_a_new_hour(self):
         rig = self.rig()
         self.links(rig, 20)
@@ -924,6 +1260,102 @@ class BeatTests(Case):
         self.assertIn('ABORTED', rig.said[-1])
         self.assertEqual(done, rig.beat()['pass_done'])
         self.assertEqual([('MARKER', 'DONE-t1', 'new')], brief(rig.pass_()))
+
+    def test_after_a_pass_that_breaks_only_what_is_in_the_files_is_known(self):
+        """A marker went, and this could not be written. So the line that is left still knows it from its event."""
+        rig = self.rig()
+        rig.set(rig.line('t1', tag='k1'), rig.line('t1', tag='k1-b'))
+        rig.make()
+        rig.pass_()
+        path = rig.put('DONE-k1-b')
+        self.assertEqual(['k1-b'], [event['task'] for event in rig.pass_()])
+        away = path.rename(rig.base / 'away')
+        rig.pass_time(60)
+        real, wanted = donewatch.Journal.append, []
+
+        def full(files, events):
+            wanted.extend(events)
+            if events:
+                raise OSError(errno.ENOSPC, 'x')
+            return real(files, events)
+        with mock.patch.object(donewatch.Journal, 'append', staticmethod(full)):
+            self.assertFalse(rig.patrol.run_pass())
+        self.assertEqual([('MARKER', 'DONE-k1-b', 'removed')], brief(wanted))
+        away.rename(path)
+        self.assertEqual(0, rig.main('remove', rig.id(tag='k1-b'))[0])
+        self.assertEqual([], of_kind(rig.passes(2), 'MARKER'))
+
+    def test_a_pass_is_one_record_also_when_the_interval_changes(self):
+        rig = self.rig()
+        rig.answers['lane1'] = Rig.hanging
+        records, real = [], donewatch.Ledger.record
+
+        def noted(ledger, events, *args):
+            records.append([event['kind'] for event in events])
+            return real(ledger, events, *args)
+        with mock.patch.object(donewatch.Ledger, 'record', noted):
+            rig.pass_()
+        self.assertEqual([['CANNOT-CHECK', 'SLOW-PASS']], records)
+
+    def test_a_record_that_fails_changes_no_interval(self):
+        rig = self.rig()
+        rig.answers['lane1'] = Rig.hanging
+        real = donewatch.Ledger.record
+
+        def failing(ledger, events, *args):
+            if any(event['kind'] == 'SLOW-PASS' for event in events):
+                raise OSError(errno.ENOSPC, 'x')
+            return real(ledger, events, *args)
+        rig.start()
+        with mock.patch.object(donewatch.Ledger, 'record', failing):
+            for _ in range(2):
+                rig.pass_time(60)
+                self.assertFalse(rig.patrol.run_pass())
+                self.assertEqual((60, 60, 0), (rig.patrol.beat.interval, rig.beat()['interval'],
+                                               rig.patrol.good_passes))
+        self.assertEqual([], of_kind(rig.events(), 'SLOW-PASS'))
+        self.assertEqual([120], [event['evidence']['interval'] for event in of_kind(rig.pass_(), 'SLOW-PASS')])
+        rig.answers.clear()
+        self.assertEqual([], of_kind(rig.passes(2), 'SLOW-PASS'))
+        with mock.patch.object(donewatch.Ledger, 'record', side_effect=OSError(errno.ENOSPC, 'x')):
+            rig.pass_time(60)
+            self.assertFalse(rig.patrol.run_pass())
+        self.assertEqual((120, 2), (rig.patrol.beat.interval, rig.patrol.good_passes))
+        self.assertEqual([60], [event['evidence']['interval'] for event in of_kind(rig.pass_(), 'SLOW-PASS')])
+
+    def test_a_change_of_the_interval_that_was_written_counts_though_the_state_was_not_saved(self):
+        rig = self.rig()
+        rig.pass_()
+        rig.answers['lane1'] = Rig.hanging
+        rig.pass_time(60)
+        with mock.patch.object(donewatch.Progress, 'save', side_effect=OSError(errno.ENOSPC, 'x')):
+            self.assertFalse(rig.patrol.run_pass())
+        self.assertEqual(60, rig.patrol.beat.interval)
+        rig.answers.clear()
+        self.assertEqual([], of_kind(rig.pass_(), 'SLOW-PASS'))
+        self.assertEqual(120, rig.beat()['interval'])
+        self.assertEqual([120], [event['evidence']['interval'] for event in of_kind(rig.events(), 'SLOW-PASS')])
+
+    def test_a_slow_pass_is_said_once(self):
+        rig = self.rig()
+        rig.make()
+        rig.pass_()
+        real = donewatch.Ledger.catch_up
+        with mock.patch.object(donewatch.Ledger, 'catch_up', lambda ledger: (rig.pass_time(35), real(ledger))):
+            self.assertEqual([120], [event['evidence']['interval'] for event in rig.pass_()])
+        self.assertEqual([], rig.passes(2))
+        self.assertEqual(120, rig.beat()['interval'])
+
+    def test_the_time_of_a_slow_record_is_said_once_by_the_next_pass(self):
+        rig = self.rig()
+        rig.make()
+        rig.pass_()
+        with self.before_record(lambda: rig.pass_time(40)):
+            events = rig.pass_()
+        events += rig.passes(2)
+        self.assertEqual([('SLOW-PASS', 'slower', 40)], [(event['kind'], *(event['evidence'][name] for name in (
+            'state', 'seconds'))) for event in events])
+        self.assertEqual(120, rig.beat()['interval'])
 
     def test_a_damaged_heartbeat_is_made_anew(self):
         for text in ('{', '[]', '{"interval": 1}'):
@@ -1061,6 +1493,70 @@ class RunTests(Case):
             rig.patrol.run(rig.start())
         self.assertEqual([60] * 6, [round(b - a, 6) for a, b in zip(starts, starts[1:])])
 
+    def test_after_a_long_stop_the_passes_that_were_missed_are_not_made_up_for(self):
+        rig, starts = self.rig(), []
+
+        def stalled():
+            starts.append(rig.mono)
+            if len(starts) == 6:
+                raise End
+            rig.pass_time(1000 if len(starts) == 2 else 1)
+            return True
+        rig.patrol.run_pass = stalled
+        with self.assertRaises(End):
+            rig.patrol.run(rig.start())
+        self.assertEqual([60, 1000, 60, 60], [round(b - a, 6) for a, b in zip(starts, starts[1:])][:4])
+
+    def test_a_refused_start_changes_no_file(self):
+        """Neither the heartbeat, which would then look like that of a watcher that is alive, nor the log."""
+        for name in (STATE, EVENTS):
+            with self.subTest(name=name):
+                rig = self.rig()
+                rig.put('DONE-t1')
+                rig.pass_()
+                rig.write(rig.home / name, '{"bad": true}\n')
+                with rig.watcher.run_lock():
+                    pass  # a ``run`` before this one has made its file
+                before = {path.name: path.read_bytes() for path in rig.home.iterdir()}
+                for _ in range(2):
+                    rig.pass_time(60)
+                    code, out, err = rig.main('run', '--once')
+                    self.assertEqual((2, '', 1), (code, out, len(err.splitlines())), err)
+                    self.assertTrue(err.startswith('donewatch: refused to start: '), err)
+                self.assertEqual(before, {path.name: path.read_bytes() for path in rig.home.iterdir()})
+
+    def full(self):
+        """A rig whose events file is full, and in which the start of ``run`` has something to write."""
+        rig = self.rig()
+        rig.make()
+        rig.pass_()
+        with open(rig.home / EVENTS, 'ab') as handle:
+            handle.write(b'damaged\n')
+        self.change('EVENTS_STOP', os.stat(rig.home / EVENTS).st_size + 1)
+        rig.restart()
+        return rig
+
+    def test_a_full_events_file_at_the_start_waits_for_the_pass_that_is_due(self):
+        rig = self.full()
+        try:
+            due = rig.start()
+        except donewatch.EventsFull:
+            self.fail('it ended before the first pass was due')
+        self.assertGreater(due, 50)
+        self.assertTrue(any('start ABORTED the events file has reached' in line for line in rig.said), rig.said)
+        self.assertEqual(1, rig.beat()['starts'])
+        begun = rig.mono
+        with self.assertRaises(donewatch.EventsFull):
+            rig.patrol.run(due)
+        self.assertGreaterEqual(rig.mono - begun, due)
+
+    def test_a_full_events_file_at_the_start_is_logged_as_later_in_the_run(self):
+        rig = self.full()
+        rig.pass_time(60)
+        code, out, err = rig.main('run', '--once')
+        self.assertEqual((7, '', 1), (code, err, sum('STOPPED' in line for line in out.splitlines())), out)
+        self.assertIn('STOPPED', (rig.home / LOG).read_text())
+
     def test_a_full_events_file_is_one_sentence_and_exit_code_7_and_loses_nothing(self):
         """Point 13."""
         rig = self.rig()
@@ -1130,6 +1626,190 @@ class OwnUserTests(Case):
         donewatch_list.listing(folders, theirs.append, time.monotonic, donewatch_list.FILES)
         own = donewatch.own_listing([str(rig.base / 'lane1')], folders)
         self.assertEqual(sorted(b''.join(theirs).split(b'\n')), sorted(own.split(b'\n')))
+
+
+    def own(self, lanes, child):
+        """A rig with a line of the own user, whose look ``child`` stands in for, and one of each of ``lanes`` lanes."""
+        rig = self.rig(users=max(lanes, 1))
+        rig.users[Rig.ME] = [str(rig.base / Rig.ME)]
+        rig.write(rig.home / 'donewatch.json', json.dumps(rig.document))
+        tasks = [Rig.ME + '/t1'] + ['lane%d/t1' % number for number in range(1, lanes + 1)]
+        rig.make(*tasks)
+        rig.set(*tasks)
+        rig.restart()
+
+        class Child:
+            alone, left, broke = False, None, None
+
+            def __call__(self, work, limit):
+                return child(rig, self, work, limit)
+        rig.watcher.child = Child()
+        return rig
+
+    def test_a_look_that_fails_counts_for_the_back_off_like_a_call(self):
+        def hangs(rig, child, work, limit):
+            rig.pass_time(limit)
+
+        def cut(rig, child, work, limit):
+            return b'F 0 41c0 1 5 7 0 0 whole\nE 1 deadline\nEND 2\n'
+
+        def breaks(rig, child, work, limit):
+            child.broke = 'x'
+
+        def unread(rig, child, work, limit):
+            return b'?'
+
+        def left(rig, child, work, limit):
+            child.left = 1
+        for child, lanes, reason, interval in (
+                (hangs, 0, 'call-timeout', 120), (hangs, 1, 'call-timeout', 120), (hangs, 2, 'call-timeout', 60),
+                (cut, 0, 'deadline', 120), (cut, 2, 'deadline', 60), (breaks, 0, 'io-error', 60),
+                (unread, 0, 'bad-output', 60), (left, 0, 'call-outstanding', 60)):
+            with self.subTest(child=child.__name__, lanes=lanes):
+                rig = self.own(lanes, child)
+                events = rig.pass_()
+                self.assertEqual([reason], reasons(events))
+                self.assertEqual(interval, rig.beat()['interval'])
+                self.assertEqual(interval > 60, bool(of_kind(events, 'SLOW-PASS')))
+
+    def test_a_good_look_of_the_own_user_counts_as_a_call_in_time(self):
+        rig = self.own(2, lambda rig, child, work, limit: work())
+        rig.answers['lane1'] = Rig.hanging
+        self.assertEqual(['call-timeout'], reasons(rig.pass_()))
+        self.assertEqual(60, rig.beat()['interval'])
+
+    def test_a_look_for_which_no_time_is_left_is_an_overrun(self):
+        rig = self.own(0, lambda rig, child, work, limit: work())
+        rig.pass_()
+        self.change('SLOW', 1000)
+        real = donewatch.Ledger.catch_up
+        with mock.patch.object(donewatch.Ledger, 'catch_up', lambda ledger: (rig.pass_time(45), real(ledger))):
+            self.assertEqual(['pass-deadline'], reasons(rig.pass_()))
+        self.assertEqual(120, rig.beat()['interval'])
+
+    def both(self, roots, folders, step=0.0):
+        """``[(answer, [(name, flags, is it below a folder?) of each open])]`` of the helper and of the own look.
+
+        Each reading of the clock is ``step`` seconds after the one before.
+        """
+        found = []
+        for own in (False, True):
+            opened, times = [], itertools.count()
+            real = os.open
+
+            def noted(name, flags, *args, **more):
+                opened.append((name, flags & ~os.O_CLOEXEC, more.get('dir_fd') is not None))
+                return real(name, flags, *args, **more)
+
+            def clock():
+                return next(times) * step
+            if own:
+                with mock.patch.object(donewatch, 'time', types.SimpleNamespace(monotonic=clock)), \
+                        mock.patch.object(donewatch.os, 'open', noted):
+                    answer = donewatch.own_listing(roots, folders)
+            else:
+                parts, files = [], donewatch_list.FILES
+                donewatch_list.listing(folders, parts.append, clock, types.SimpleNamespace(
+                    open=noted, stat=files.stat, scandir=files.scandir, close=files.close))
+                answer = b''.join(parts)
+            found.append((answer, opened))
+        return found
+
+    def tree(self):
+        """``(base, {what: (root, folder)})``."""
+        base = Path(os.path.realpath(tempfile.mkdtemp(prefix='dw')))
+
+        def clean():
+            for folder in ('hidden', 'closed', 'blind/out'):
+                os.chmod(base / 'root' / folder, 0o700)
+            shutil.rmtree(base)
+        root = base / 'root'
+        for folder in ('good/out', 'hidden/out', 'closed/out', 'blind/out', 'many/out', 'full/out', 'empty/out'):
+            (root / folder).mkdir(parents=True)
+        self.addCleanup(clean)
+        for name in ('DONE-t1', 'QUESTION-t1.md', 'DONE- x', 'BLOCKED-\x1b', 'other'):
+            (root / 'good/out' / name).write_text('123')
+        (root / 'good/out/BLOCKED-l').symlink_to('DONE-t1')
+        (root / 'good/out/BLOCKED-d').mkdir()
+        (root / 'hidden/out/DONE-t1').touch()
+        for number in range(1030):
+            (root / 'many/out' / ('n%04d' % number)).touch()
+        for number in range(70):
+            (root / 'full/out' / ('DONE-%02d' % number)).touch()
+        (root / 'file').touch()
+        os.mkfifo(root / 'pipe')
+        (root / 'link').symlink_to('good')
+        (root / 'loop').symlink_to('loop')
+        (root / 'good/away').symlink_to('out')
+        (base / 'above').symlink_to('root')
+        os.chmod(root / 'hidden', 0o111)
+        os.chmod(root / 'closed', 0)
+        os.chmod(root / 'blind/out', 0o300)
+        cases = {name: (root, root / name / 'out') for name in (
+            'good', 'hidden', 'closed', 'blind', 'many', 'full', 'empty', 'none', 'file', 'pipe', 'link', 'loop')}
+        cases.update({'no root': (base / 'none', base / 'none/t1/out'), 'a last link': (root, root / 'good/away'),
+                      'a last file': (root, root / 'file'), 'a last pipe': (root, root / 'pipe'),
+                      'a link above the root': (base / 'above/good', base / 'above/good/out'),
+                      'the root is a link': (base / 'above', base / 'above/good/out'),
+                      'the root is a file': (root / 'file', root / 'file/t1/out'),
+                      'the root is of another user': (Path('/usr'), Path('/usr/bin'))})
+        return base, cases
+
+    def test_the_walk_and_the_answer_are_those_of_the_helper(self):
+        """The same parts of the path are opened with the same flags, and the bytes of the answer are the same."""
+        _, cases = self.tree()
+        words = {}
+        for what, (root, folder) in cases.items():
+            with self.subTest(what=what):
+                theirs, own = self.both([str(root)], [str(folder)])
+                self.assertEqual(theirs, own)
+                words[what] = theirs[0].split(b'\n')[0].split()[-1].decode()
+        if os.getuid():
+            self.assertEqual({'hidden': 'whole', 'closed': 'EACCES', 'blind': 'EACCES'},
+                             {what: words.get(what) for what in ('hidden', 'closed', 'blind')})
+        self.assertEqual({'good': 'whole', 'many': 'entries', 'full': 'markers', 'none': 'ENOENT', 'no root': 'ENOENT',
+                          'link': 'LINK', 'loop': 'LINK', 'a link above the root': 'LINK', 'the root is a link': 'LINK',
+                          'pipe': 'NOTDIR', 'a last pipe': 'NOTDIR', 'the root is a file': 'NOTDIR'},
+                         {what: words.get(what) for what in (
+                             'good', 'many', 'full', 'none', 'no root', 'link', 'loop', 'a link above the root',
+                             'the root is a link', 'pipe', 'a last pipe', 'the root is a file')})
+
+    def test_the_time_is_looked_at_where_the_helper_does(self):
+        base, cases = self.tree()
+        folders = [str(folder) for what, (root, folder) in cases.items() if root == base / 'root' and what != 'many']
+        seen = collections.Counter()
+        for step in list(range(3, 40)) + [150, 400, 810]:  # hundredths of a second
+            with self.subTest(step=step):
+                theirs, own = self.both([str(base / 'root')], folders, step / 100)
+                self.assertEqual(theirs, own)
+                seen[theirs[0].count(b'deadline')] += 1
+        self.assertGreater(len(seen), 5, seen)
+        first = self.both([str(base / 'root')], folders[:1], 1.5)[1]
+        self.assertEqual((b'E 0 deadline\nEND 1\n', True), (first[0], len(first[1]) < len(Path(folders[0]).parts)))
+
+    def test_the_answer_is_never_longer_than_its_bound(self):
+        base, cases = self.tree()
+        folders = [str(cases[what][1]) for what in ('good', 'full', 'none', 'good', 'empty', 'hidden')]
+        whole = len(self.both([str(base / 'root')], folders)[0][0])
+        self.assertEqual(donewatch_list.OUTPUT_CAP, donewatch.OWN_OUTPUT)
+        cut = 0
+        for bound in range(200, whole + 200, 37):
+            self.change('OWN_OUTPUT', bound)
+            self.change('OUTPUT_CAP', bound, donewatch_list)
+            theirs, own = self.both([str(base / 'root')], folders)
+            self.assertEqual(theirs[0], own[0], bound)
+            self.assertLessEqual(len(own[0]), bound)
+            cut += b'output-full' in own[0]
+        self.assertGreater(cut, 5)
+
+    def test_a_folder_below_no_root_is_not_looked_at(self):
+        _, cases = self.tree()
+        _, folder = cases['good']
+        try:
+            answer = donewatch.own_listing(['/no-such-root'], [str(folder)])
+        except Exception as error:
+            answer = repr(error)
+        self.assertEqual(b'E 0 EPERM\nEND 1\n', answer)
 
 
 class FakeFiles:
@@ -1408,6 +2088,20 @@ class StopTests(Case):
             self.assertEqual([False], [event['evidence']['terminal'] for event in rig.events()
                                        if event['evidence'].get('state') == 'QUESTION'])
         self.every_stop(prepare, lambda rig: (rig.start(), rig.patrol.run_pass()), after, 15)
+
+    def test_a_question_that_comes_after_a_stop_in_a_look_at_a_missing_folder(self):
+        """If the state holds that look, the question is new. If not, there was none."""
+        seen = collections.Counter()
+
+        def after(rig):
+            looked = (rig.home / STATE).exists() and str(rig.folder('t1')) in \
+                [folder for line in rig.state()['lines'].values() for folder in line['listed']]
+            rig.put('QUESTION-t1.md')
+            rig.passes(2)
+            self.assertEqual([('QUESTION-t1.md', 'new' if looked else 'present-at-start')], self.markers(rig))
+            seen[looked] += 1
+        self.every_stop(lambda rig: rig.start(), lambda rig: rig.patrol.run_pass(), after, 5)
+        self.assertEqual({False, True}, set(seen))
 
     def test_a_question_that_comes_after_a_stop_in_the_first_pass_is_new(self):
         """The first look was saved before its events were written. So the next ``run`` knows what was there then."""
