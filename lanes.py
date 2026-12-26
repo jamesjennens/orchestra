@@ -226,12 +226,14 @@ def lane_writes(rows, registry, actor):
     The registry half counts a run start/heartbeat/end and a resume, so a session that
     has only heartbeat activity is still aged correctly.
     """
+    from reserved_comments import is_text_change_request
     stamps = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         for comment in row.get('comments') or []:
-            if isinstance(comment, dict) and comment.get('author') == actor:
+            if isinstance(comment, dict) and comment.get('author') == actor \
+                    and not is_text_change_request(comment.get('text')):
                 stamps.append(comment.get('created_at'))
     for key in ('runs', 'resumes'):
         for item in (registry.get(key) or {}).values():
@@ -296,8 +298,10 @@ def local_fact(payload):
 
 def holder_last_write(row, actor):
     """The timestamp text of the holder's newest comment on the task, or the task's own write time."""
+    from reserved_comments import is_text_change_request
     stamps = [comment.get('created_at') for comment in row.get('comments') or []
-              if isinstance(comment, dict) and comment.get('author') == actor]
+              if isinstance(comment, dict) and comment.get('author') == actor
+              and not is_text_change_request(comment.get('text'))]
     newest = None
     best = None
     for text in stamps:
@@ -317,8 +321,10 @@ def holder_idle_seconds(row, actor, now):
     The newest comment by the holder on the task; when it never wrote one, the task's own
     ``updated_at`` (then ``created_at``) is the age of the hold.
     """
+    from reserved_comments import is_text_change_request
     stamps = [comment.get('created_at') for comment in row.get('comments') or []
-              if isinstance(comment, dict) and comment.get('author') == actor]
+              if isinstance(comment, dict) and comment.get('author') == actor
+              and not is_text_change_request(comment.get('text'))]
     newest = _newest(stamps)
     if newest is not None:
         return max(0, int((now - newest).total_seconds()))

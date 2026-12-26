@@ -1693,6 +1693,7 @@ class InProcessBackend:
         if not isinstance(version, int) or version != task['version']:
             raise conflict('Task was modified; reread it before updating',
                            {'expected_version': task['version']})
+        changed = {}
         for field in ('title', 'description', 'status', 'priority'):
             if field in payload and payload[field] is not None:
                 value = payload[field]
@@ -1704,10 +1705,46 @@ class InProcessBackend:
                     raise invalid('Task status must be open or closed')
                 if field == 'priority' and (type(value) is not int or not 0 <= value <= 4):
                     raise invalid('Task priority must be an integer 0-4')
-                task[field] = value.strip() if isinstance(value, str) else value
+                changed[field] = value.strip() if isinstance(value, str) else value
+        self._decision_text_change(principal, task, changed, payload.get('actor'))
+        task.update(changed)
         task['version'] += 1
         self._event(project_id, task['id'], 'task-updated', principal)
         return dict(task)
+
+    def _decision_text_change(self, principal, task, changed, actor=None):
+        """Before a decision's text changes: the request, as the endpoint writes it, and the version that this backend
+        keeps itself (kittrial-ebjl). The request makes no event of its own, so it is no activity here either."""
+        import decision_text
+        before = decision_text.texts(task)
+        after = decision_text.texts(dict(task, **changed))
+        if before == after or not decision_text.is_decision(task):
+            return
+        moment = now_iso(self.service._now())
+        kept = self.state.setdefault('decision_texts', {}).setdefault(
+            task['id'], {'versions': [dict(before, at=task['created_at'])], 'older': False})
+        task.setdefault('comments', []).append({
+            'id': 'comment_' + secrets.token_hex(8), 'issue_id': task['id'], 'author': actor or principal.actor,
+            'text': decision_text.body(before, after), 'created_at': moment})
+        kept['versions'].insert(0, dict(after, at=moment))
+        if len(kept['versions']) > decision_text.VERSIONS_MAX:
+            del kept['versions'][decision_text.VERSIONS_MAX:]
+            kept['older'] = True
+
+    def decision_text(self, project_id, task_id):
+        """The versions and requests of one decision, from memory (kittrial-ebjl)."""
+        import copy
+        import decision_text
+        from field_history import commit_moment
+        with self.service.store.lock:
+            task = copy.deepcopy(self._task(project_id, task_id))
+            kept = copy.deepcopy((self.state.get('decision_texts') or {}).get(task_id)) or {
+                'versions': [dict(decision_text.texts(task), at=task['created_at'])], 'older': False}
+
+        def read():
+            return decision_text.versions([(commit_moment(item['at']), decision_text.texts(item))
+                                           for item in kept['versions']], kept['older'])
+        return decision_text.answer(task, read)
 
     def _task_claim(self, principal, project_id, payload):
         task = self._task(project_id, payload.get('task_id'))
@@ -7290,6 +7327,14 @@ class EndpointBackend:
                 'this history mode; install the same kit for both'
             )
         return self._checked(reply, 'history', reading=True)
+
+    def decision_text(self, project_id, task_id):
+        """The versions and requests of one decision (kittrial-ebjl), through ``history TASK --decision-text``."""
+        payload = self._history_endpoint_call(project_id, self.actor_namespace + '/read',
+                                              [str(task_id), '--decision-text', '--json'], opt_in=True)
+        if not isinstance(payload, dict) or 'versions' not in payload or 'requests' not in payload:
+            raise uncertain('Canonical decision text read returned an unexpected shape')
+        return payload
 
     def task_history_entry(self, project_id, task_id, entry_id):
         """Fetch one logical history entry by exact ``entry_id`` from the canonical snapshot."""
@@ -22231,6 +22276,25 @@ class ApiHandler(BaseHTTPRequestHandler):
         if selection['whole_set']:
             bound['whole'] = 'true' if selection['whole'] else 'false'
         return bound
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/decision-text')
+    def tasks_decision_text(self, ctx):
+        """The old words of a decision and who asked for a change of them (kittrial-ebjl), at CAP_READ.
+
+        Two lists with no claim that one explains the other (decision_text.py): ``versions`` name no author, and a
+        request proves no change. 404 for a task that is not a decision.
+        """
+        import decision_text
+        self._project(ctx, CAP_READ)
+        pid, tid = ctx.params['pid'], ctx.params['tid']
+        row = self.backend.get_task(pid, tid)
+        self._refuse_record_anchor(row)
+        if not decision_text.is_decision(row):
+            raise not_found('Decision not found')
+        result = self.backend.decision_text(pid, tid)
+        names = self._actor_names([item.get('asked_by') for item in result['requests']], pid)
+        return 200, dict(result, requests=[dict(item, asked_by_name=names.get(item.get('asked_by')))
+                                           for item in result['requests']])
 
     #: Every field a recommendation may carry over HTTP (``task_id`` is set by the route).
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/history/entry')

@@ -14,6 +14,7 @@ import json
 import re
 
 from briefing import PREFIX as CHECKPOINT_PREFIX
+from decision_text import PREFIX as DECISION_TEXT_CHANGE_PREFIX
 from export_requirements import (ACCEPTANCE_PREFIX,
                                  REVISION_PREFIX as REQUIREMENT_PREFIX)
 from handoff import (
@@ -323,6 +324,8 @@ RESERVED = (
     (DECISION_ATTEST_PREFIX, 'decision attestation',
      "the attest route (POST /v1/projects/PID/decisions/ID/attest, the author's own web session or agent) or "
      'admin.py decision-attest on the coordination host'),
+    (DECISION_TEXT_CHANGE_PREFIX, 'decision text change request',
+     'update TASK --title|--description|--body-file|--acceptance (the server writes it before the change)'),
     (DESIGN_INDEX_PREFIX, 'design document index',
      'ref propose|revise of a design.<scope> entry with its document (the server writes the index)'),
     (DESIGN_VERIFICATION_PREFIX, 'design document verification',
@@ -366,6 +369,9 @@ _RECORD_KIND_RESERVATIONS = {
     'owner-answer': ('owner answer', 'questions answer on the coordination host or in the web interface'),
     'coordinator-decision': ('coordinator decision',
                              'decisions record on the coordination host or in the web interface'),
+    'decision-text-change': ('decision text change request',
+                             'update TASK --title|--description|--body-file|--acceptance (the server writes it before '
+                             'the change)'),
 }
 # Reserve all versions of EVERY declared envelope, including kinds whose only
 # reader is currently v1. A rolled-back kit must not admit future structured text.
@@ -1002,7 +1008,7 @@ RECORD_COMMENT_FAMILIES = ('Kind: reference-', 'Kind: requirement-proposal-',
                            'Kind: proposal-disposition-', 'Kind: contribution-settings-',
                            'Kind: capability-', 'Kind: interface-', 'Kind: open-item-', 'Kind: item-resolution-',
                            'Kind: owner-answer-', 'Kind: coordinator-decision-', 'Kind: design-index-',
-                           'Kind: design-verification-')
+                           'Kind: design-verification-', 'Kind: decision-text-change-')
 # kittrial-5bb.469 item 2. Lookalikes of the delegation and attestation prefixes that carry no newline
 # (`Kind: delegation-v1` alone, `-vx`, `Kind: decision-attest-`) are refused on the raw write path
 # by reserved_match ONLY. They are deliberately NOT in RECORD_COMMENT_FAMILIES: that list also hides
@@ -1017,6 +1023,13 @@ def is_wait_meta_comment(text):
     return isinstance(text, str) and (
         text.startswith(WAIT_SNOOZE_PREFIX) or text.startswith(WAIT_ESCALATION_PREFIX)
     )
+
+
+def is_text_change_request(text):
+    """True for a request to change a decision's text, any version (decision_text.py): it is nobody's activity and no answer."""
+    return isinstance(text, str) and text.startswith('Kind: decision-text-change-')
+
+
 _RECORD_KIND = re.compile(r'Kind: ([a-z][a-z-]*?)-v([1-9][0-9]{0,5})\n')
 # Versions after 1 that this kit reads, as (kind, version).
 SUPPORTED_LATER_VERSIONS = frozenset({('reference-entry', 2), ('reference-entry', 3), ('capability-entry', 2)})

@@ -109,6 +109,7 @@ _NON_ANSWER_PREFIXES = (
     'Kind: wait-overdue-v1',
     'Kind: wait-snooze-v1',
     'Kind: wait-escalation-v1',
+    'Kind: decision-text-change-v1',
 )
 
 ESCALATION_CONFIG_FILE = '.escalation-config.json'
@@ -884,12 +885,13 @@ def holder_activity_timestamp(row, assignee, registry=None, project=None):
        notice naming ``assignee``, else ``row['created_at']``.
     """
     from briefing import same_activity_actor
+    from reserved_comments import is_text_change_request
     task_id = str(row.get('id') or '')
     best = None
     for comment in row.get('comments') or []:
         if not isinstance(comment, dict):
             continue
-        if not same_activity_actor(comment.get('author'), assignee):
+        if not same_activity_actor(comment.get('author'), assignee) or is_text_change_request(comment.get('text')):
             continue
         dt = _parse_moment(comment.get('created_at'))
         if dt is not None and (best is None or dt > best):

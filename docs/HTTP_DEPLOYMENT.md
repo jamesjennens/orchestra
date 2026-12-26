@@ -2356,6 +2356,11 @@ previous page did not return, at any page size).
   - On **both backends**, `/history/entry` matches `entry_id` without stripping whitespace (blank or
     NUL input answers `400`; a trailing-space spelling such as `<task>-c7 ` answers `404`, never
     comment `7`). Pass an `entry_id` to `/history/entry` exactly as `/history` listed it.
+- **The old words of a decision (`GET /v1/projects/{id}/tasks/{task}/decision-text`, kittrial-ebjl):**
+  the object of `history TASK --decision-text` (docs/CLI_CONTRACT.md), under `/history`'s gate, with
+  `asked_by_name` beside each `asked_by`. A task that is not a decision answers `404`. The task's page
+  shows it in a section that is closed at first. The in-memory backend keeps the versions itself, from
+  the first change on.
 - **Old-server detection (kittrial-5bb.529):** unknown query keys on `/history` remain ignored for
   compatibility with released clients. When any new selector (`order`, `since`, or `whole`) is
   passed, a supporting server includes `history_capabilities: ["order", "since", "whole", "entry"]`

@@ -231,7 +231,7 @@ class NoUnguardedParseTests(unittest.TestCase):
     GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'context_find.py', 'feedback.py', 'guidance.py',
                     'jjbp_interface_drafts.py', 'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
                     'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
-                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'interview_store.py', 'lookup.py', 'lookup_metrics.py', 'owner_ledger.py', 'work.py')
+                    'decision_attest.py', 'decision_text.py', 'delegations.py', 'host_notes.py', 'interview_store.py', 'lookup.py', 'lookup_metrics.py', 'owner_ledger.py', 'work.py')
 
     def bare(self, path):
         return len(re.findall(r'(?<![A-Za-z_.])json\.loads\(', path.read_text(encoding='utf-8')))
@@ -297,6 +297,8 @@ class NoUnguardedParseTests(unittest.TestCase):
             'context_find.py': 1,  # bounded, duplicate-field-refusing continuation token
             # kittrial-5bb.668 r2 (Neon 1): the operator-kept external lane list, refusing a name given twice.
             'external_lanes.py': 1,
+            # kittrial-ebjl: a request's comment, bd's answers around it, and whether bd keeps a history at all.
+            'decision_text.py': 4,
             # D2: bounded native history, review VOID and preserved target payload.
             'lifecycle_audit.py': 3,
             # kittrial-5bb.385: rooms.py parses the room record, the index, and each stored

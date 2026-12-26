@@ -410,6 +410,9 @@ def _comment_author_holds(comment, actor):
     if not actor or not isinstance(comment, dict):
         return False
     from claim_limit import actor_holds
+    from reserved_comments import is_text_change_request
+    if is_text_change_request(comment.get('text')):
+        return False
     author = comment.get('author')
     return isinstance(author, str) and bool(author) and actor_holds(author, actor)
 

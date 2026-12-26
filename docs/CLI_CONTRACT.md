@@ -530,6 +530,32 @@ silence. `brief --full` adds `full_context` with the same additive rule; its
 `omission_counts` are the compact read's clips and its `full_omitted_chars`/`truncated`/
 `complete` are the bound's own, with `full_omitted_chars` counting source characters.
 
+### `history` of a decision: its old words (kittrial-ebjl)
+
+On the host, `history TASK` without a selector carries one more key, `decision_text`, when the
+task is a decision (type `decision`, or `dec`/`adr` in any case, or the label `decision`).
+`history TASK --decision-text --json` gives that object alone and takes no other selector.
+It holds two lists, and the one does not explain the other:
+
+- `versions`: title, description and acceptance as the tracker kept them, uncut, newest first,
+  each with `at` and the SHA-256 of its three texts. The tracker records no author for a version.
+- `requests`: who asked through the kit for a change (`asked_by`, `asked_at`, `comment_id`) and
+  for each of the three texts the SHA-256 before and after. A request does not prove that the
+  change was made, or by whom, and a change made past the kit has no entry.
+
+At most 100 versions and 1 MB of text, and the newest 100 requests. `older_versions_exist` and
+`older_requests_exist` say that some were left out, `versions_note` and `requests_note` say it in
+words. The newest version is always there and whole. `versions_note` also says when the tracker
+has stopped keeping versions of the decision.
+
+The endpoint writes the request, a `Kind: decision-text-change-v1` comment, before an `update`
+that really changes one of these texts of a decision, in every project. A request that cannot be
+written leaves the text as it was. The form is reserved: a raw comment of it is refused, and a
+request counts as no activity and as no answer to a wait. Two kinds of `update` of a decision are
+refused with exit code 2: a change of the text together with `--no-history`, `--history`,
+`--ephemeral` or `--persistent` (whatever value the flag is given, the tracker keeps no version
+from then on), and `--stdin`, whose text is not known before the write.
+
 The web service's `GET /v1/projects/{id}/tasks/{task}/history` gives the same reads
 (kittrial-5bb.353 and kittrial-5bb.244):
 - its `recent=N` (1..100) is this `--recent`/`--last`, read newest first over the same

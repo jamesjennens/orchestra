@@ -614,6 +614,8 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     tasks: (pid, params) => call('GET', `/v1/projects/${pid}/tasks`, { params }),
     task: (pid, tid) => call('GET', `/v1/projects/${pid}/tasks/${tid}`),
     brief: (pid, tid) => call('GET', `/v1/projects/${pid}/tasks/${tid}/brief`),
+    // kittrial-ebjl: the old words of a decision, and who asked for a change of them.
+    decisionText: (pid, tid) => call('GET', `/v1/projects/${pid}/tasks/${tid}/decision-text`),
     history: (pid, tid, params) => call('GET', `/v1/projects/${pid}/tasks/${tid}/history`, { params }),
     createTask: (pid, body) => mutate('POST', `/v1/projects/${pid}/tasks`, body),
     updateTask: (pid, tid, body) => mutate('PATCH', `/v1/projects/${pid}/tasks/${tid}`, body),
