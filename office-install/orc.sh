@@ -503,14 +503,16 @@ lock_busy() { [ -f "$LOCKF" ] && ! flock -n "$LOCKF" true 2>/dev/null 9>&-; }
 managed() { [ -f "$UNIT" ]; }
 # kittrial-kmzx r3 item 4: the background service's pid, printed only when it is a valid positive pid of a live
 # process (not one awaiting collection) whose argv is exactly this office service's.
-svc_pid() {
-  [ -f "$PIDF" ] && [ ! -L "$PIDF" ] || return 1
-  sp=$(head -c 32 "$PIDF" 2>/dev/null | tr -d '\n')
+svc_pid() { pid_named "$PIDF" "$LOGS" "$CFG"; }
+# The pid in the file $1, by the same rule, for a run on $RT with the log folder $2 and the settings file $3.
+pid_named() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  sp=$(head -c 32 "$1" 2>/dev/null | tr -d '\n')
   case "$sp" in ''|0*|*[!0-9]*) return 1 ;; esac
   [ "$sp" -gt 1 ] 2>/dev/null || return 1
   [ -r "/proc/$sp/stat" ] || return 1
   [ "$(sed 's/.*) //' "/proc/$sp/stat" 2>/dev/null | cut -d' ' -f1)" != Z ] || return 1
-  helper argv "$sp" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port "$PORT" --stop-seconds 5 || return 1
+  helper argv "$sp" "$KIT/office_service.py" run --root "$RT" --logs "$2" --config "$3" --port "$PORT" --stop-seconds 5 || return 1
   printf '%s\n' "$sp"
 }
 # The kit's runtime lock, $RT/office-service.lock, which the office service holds for its whole life: free (no service
@@ -531,14 +533,22 @@ rt_lock() {
 # commands that look at once never take each other for a child.
 CHILDF=$BASE/child.lock
 child_lock() {
-  if [ ! -e "$CHILDF" ] && [ ! -L "$CHILDF" ]; then echo free; return 0; fi
-  [ -f "$CHILDF" ] && [ ! -L "$CHILDF" ] || { echo unknown; return 0; }
-  flock -n -s -E 75 "$CHILDF" true 2>/dev/null 8>&- 9>&-
+  clf=${1:-$CHILDF}
+  if [ ! -e "$clf" ] && [ ! -L "$clf" ]; then echo free; return 0; fi
+  [ -f "$clf" ] && [ ! -L "$clf" ] || { echo unknown; return 0; }
+  flock -n -s -E 75 "$clf" true 2>/dev/null 8>&- 9>&-
   case $? in 0) echo free ;; 75) echo held ;; *) echo unknown ;; esac
 }
+# kittrial-f3bu: the warm-up child of a take-over (warm_up on $RT) is another process than the service: its log folder
+# and settings file differ, so svc_pid never names it. It has a lock of its own, $BASE/warm-up.lock, held from before it
+# exists until it ends, looked at by child_lock, and a pid file of its own, which it writes before anything else
+# (warm_pid). So a take-over that was KILLed leaves no child that counts as stopped, and none that no command can name.
+# A drill's children run on the scratch runtime: they hold neither lock and are not this machine's service.
+WARMF=$BASE/warm-up.lock; WARMLOGS=$LOGS/take-over-warm-up; WARMCFG=$BASE/runtime.next.json
+warm_pid() { pid_named "$WARMLOGS/warm-up.pid" "$WARMLOGS" "$WARMCFG"; }
 # kittrial-kmzx r2 O8, r3 item 4: running, stopped, or unknown. "stopped" needs positive evidence: systemd says inactive
-# (or no unit and no process of this service), AND no background child holds its lock (r4c), AND the runtime lock is
-# free. Missing or unreadable information is unknown, never stopped.
+# (or no unit and no process of this service), AND no background child (r4c) and no warm-up child (f3bu) holds its lock,
+# AND the runtime lock is free. Missing or unreadable information is unknown, never stopped.
 svc_state() {
   rlk=$(rt_lock)
   if managed; then
@@ -552,6 +562,7 @@ svc_state() {
     echo running; return 0
   fi
   case "$(child_lock)" in free) ;; held) echo running; return 0 ;; *) echo unknown; return 0 ;; esac
+  case "$(child_lock "$WARMF")" in free) ;; held) echo running; return 0 ;; *) echo unknown; return 0 ;; esac
   case "$rlk" in free) echo stopped ;; held) echo running ;; *) echo unknown ;; esac
 }
 running() { [ "$(svc_state)" = running ]; }
@@ -570,11 +581,11 @@ child_up() {
   done
   return 2
 }
-# kittrial-kmzx r4c A-R4-01: end the background child $1 of this start: TERM, 5 seconds, KILL, and collect it, so it is
-# gone when this returns.
+# kittrial-kmzx r4c A-R4-01: end the child $1 of this command: TERM, $2 seconds (5), KILL, and collect it, so it is gone
+# when this returns.
 child_stop() {
   kill -TERM "$1" 2>/dev/null; ki=0
-  while [ $ki -lt 50 ] && pid_live "$1"; do sleep 0.1; ki=$((ki+1)); done
+  while [ $ki -lt $((${2:-5} * 10)) ] && pid_live "$1"; do sleep 0.1; ki=$((ki+1)); done
   if pid_live "$1"; then kill -KILL "$1" 2>/dev/null; fi
   wait "$1" 2>/dev/null
 }
@@ -587,7 +598,9 @@ must_be_stopped() {
 # Stop the service; 0 only when it is then CONFIRMED stopped (O8). Without systemd, only a pid that svc_pid confirms is
 # this service is ever signalled (r3 item 4); a service this script cannot name is not stopped here. r4c: a child whose
 # start was killed is not the service yet: wait until it is (svc_pid names it) or is gone, about CHILD_UP_SECONDS.
+# f3bu: first the warm-up child of a take-over that was killed, with systemd too (systemd does not know it).
 stop_service() {
+  warm_stop      # when it could not end the child, the child's lock is held and svc_state below does not say stopped
   if managed; then systemctl --user stop "$UNITNAME.service" || return 1
   else
     ci=0
@@ -598,6 +611,18 @@ stop_service() {
   fi
   si=0; while [ "$(svc_state)" = running ] && [ $si -lt 30 ]; do sleep 1; si=$((si+1)); done
   [ "$(svc_state)" = stopped ]
+}
+# kittrial-f3bu: end the warm-up child that a KILLed take-over left: wait until it can be named or is gone, TERM, wait
+# until its lock is free, and KILL what still has its name. Each wait is about CHILD_UP_SECONDS. Only a pid that
+# warm_pid confirms is ever signalled.
+warm_stop() {
+  wi=0
+  while [ "$(child_lock "$WARMF")" = held ] && ! warm_pid > /dev/null && [ $wi -lt $CHILD_UP_SECONDS ]; do sleep 1; wi=$((wi+1)); done
+  for wsig in TERM KILL; do
+    [ "$(child_lock "$WARMF")" = held ] && wp=$(warm_pid) || return 0
+    kill -$wsig "$wp" 2>/dev/null; wi=0
+    while [ "$(child_lock "$WARMF")" = held ] && [ $wi -lt $CHILD_UP_SECONDS ]; do sleep 1; wi=$((wi+1)); done
+  done
 }
 # The role marker: one line, ROLE EPOCH UTC. ROLE is primary, spare or fenced (a primary the other machine
 # took over from). The epoch grows by one at every take-over. KMZX-01: never read through a link, and a marker
@@ -880,13 +905,25 @@ number() { case "$2" in ''|*[!0-9]*) die "$1 in orc.conf must be a whole number"
 # $3 config file (written here, local only, removed after), $4 log folder.
 # kittrial-kmzx r3 item 3: the warm-up child (WPID) and its settings file (WCFG) belong to every cleanup handler, so an
 # interrupt at any point stops the child and removes the file (warm_end).
+# kittrial-f3bu: WPID says "starting" from before the child exists until its pid is known, so warm_end finds it through
+# $! in between. On $RT (a take-over, never a drill) the child holds $WARMF from before it exists (descriptor 8, closed
+# here at once), and every child writes its own pid to $4/warm-up.pid before it does anything else, or ends.
 warm_up() {
   number PORT "$2"
   WCFG=$3
   "$PY" -I -c "$CONFIG_PY" tunnel "" "$2" "$1" "$BASE" off "" "" > "$3" || return 1
-  mkdir -p "$4" || return 1
-  nohup "$PY" "$KIT/office_service.py" run --root "$1" --logs "$4" --config "$3" --port "$2" --stop-seconds 5 > "$4/warm-up.out" 2>&1 9>&- &
+  mkdir -p "$4" && rm -f "$4/warm-up.pid" || return 1
+  if [ "$1" = "$RT" ]; then
+    # (tried in a subshell first: a failed exec would end the shell, and with it the rollback)
+    ( : >> "$WARMF" ) 2>/dev/null || { say "cannot open $WARMF"; return 1; }
+    exec 8>>"$WARMF"
+    flock -w 5 8 || { say "a warm-up child of an earlier take-over holds $WARMF"; return 1; }
+  fi
+  WPID=starting
+  sh -c 'echo "$$" > "$1" || exit 1; shift; exec "$@"' sh "$4/warm-up.pid" \
+    nohup "$PY" "$KIT/office_service.py" run --root "$1" --logs "$4" --config "$3" --port "$2" --stop-seconds 5 > "$4/warm-up.out" 2>&1 9>&- &
   WPID=$!; wok=no; wi=0
+  exec 8>&-
   while [ $wi -lt 30 ]; do
     sleep 2; wi=$((wi+1))
     kill -0 "$WPID" 2>/dev/null || break
@@ -896,11 +933,14 @@ warm_up() {
   [ "$wok" = yes ]
 }
 # Stop the warm-up child and remove its settings file; 1 (said) when the child is still there or the file stays.
+# f3bu: this command's own copy of the lock first (else the rollback takes itself for the child); and a bounded wait, as
+# a TERM that reaches the child in the moment after the fork can be lost.
 warm_end() {
   wer=0
+  exec 8>&-
+  [ "${WPID:-}" != starting ] || WPID=$!
   if [ -n "${WPID:-}" ]; then
-    kill -TERM "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null
-    if kill -0 "$WPID" 2>/dev/null; then kill -KILL "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null; fi
+    child_stop "$WPID" 30
     if kill -0 "$WPID" 2>/dev/null; then say "WARNING: the warm-up service (pid $WPID) did not stop"; wer=1; fi
     WPID=
   fi
@@ -1710,6 +1750,7 @@ take-over)
     primary) die "this machine is already the primary (epoch $EPOCH): a second take-over is refused; fail back first" ;;
     *) die "no role set on this machine" ;;
   esac
+  [ -L "$WARMF" ] && die "$WARMF is a symbolic link: refused (it is never followed). Nothing was changed."
   must_be_stopped "the service runs here: stop it first"
   [ -n "$PEER" ] && [ -n "$PEER_ORC" ] || die "set PEER and PEER_ORC in orc.conf to the other machine"
   peer_check || die "the other machine is not named safely in orc.conf. Nothing was changed."
