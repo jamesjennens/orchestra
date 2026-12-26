@@ -9653,10 +9653,11 @@ def _agent_credential_bulk_plan(service, moment, raw, days):
             # expired either; main's generic not-live branch below would call it 'expired'.
             refused.append(dict(row, reason='suspended'))
             continue
-        # kittrial-5bb.753 (R6-01): a flagged interviewer's key, and any key with a fenced scope, is never extended.
+        # kittrial-5bb.753 (R6-01): a flagged interviewer's key, and any key whose scopes are not all known and
+        # ordinary (r3: fenced, unknown, empty, missing or of a wrong type), is never extended.
         # Checked before liveness and issuance, so such a key is no candidate and does not block its agent's others.
         # The refusal is bound into the preview, so apply answers for the same refusals the operator saw.
-        if http_authority.is_interviewer_agent(agent) or http_authority.is_fenced(key):
+        if http_authority.is_interviewer_agent(agent) or not http_authority.has_ordinary_scopes(key):
             refused.append(dict(row, reason='ineligible'))
             barred.append((agent_id, credential_id, 'ineligible'))
             continue
