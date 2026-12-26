@@ -37,6 +37,8 @@ NEEDED = ('Batch', 'CallRecords', 'ListCall', 'StatCall', 'Program', 'launch', '
 #: Seconds until a test gives up. Nothing here takes more than a few; a busy machine may.
 LIMIT = 60
 ROOT = '/home/lane1/rev'
+#: Two times in ns that a floating-point number holds exactly: the stat of uutils passes a time through one.
+HALF, LATER = 1700000000500000000, 1700000100500000000
 
 
 def eventually(what, limit=LIMIT):
@@ -905,14 +907,17 @@ class StatTests(Case):
     def test_the_stat_fallback_accepts_a_missing_marker(self):
         for name in ('DONE-k1', 'BLOCKED-k1.md', 'BLOCKED-k1', 'QUESTION-k1.md'):
             (self.out / name).write_text('123')
+            os.utime(self.out / name, ns=(HALF, HALF))
+            os.utime(self.out, ns=(LATER, LATER))
             code, looks = self.looked()
             info = os.lstat(self.out / name)
             with self.subTest(name=name):
                 self.assertEqual(1, code)
                 self.assertIsInstance(looks, dict)
                 look = looks[str(self.out)]
-                self.assertEqual({name: (info.st_ino, info.st_mtime_ns, 3)}, look.markers)
-                self.assertEqual((None, os.stat(self.out).st_mtime_ns), (look.reason, look.mtime))
+                self.assertEqual((HALF, LATER), (info.st_mtime_ns, os.stat(self.out).st_mtime_ns))
+                self.assertEqual({name: (info.st_ino, HALF, 3)}, look.markers)
+                self.assertEqual((None, LATER), (look.reason, look.mtime))
                 self.assertFalse(look.whole, 'a name without a record may be hidden, and is not shown to be gone')
                 self.assertEqual('missing', looks[str(self.root / 'k1' / 'work' / 'out')].reason)
             (self.out / name).unlink()
@@ -952,12 +957,22 @@ class StatTests(Case):
         (self.out / 'DONE-k1').symlink_to('/etc/passwd')
         (self.out / 'BLOCKED-k1').mkdir()
         (self.out / 'QUESTION-k1.md').write_text('')
-        os.utime(self.out / 'QUESTION-k1.md', ns=(-1, -1))
+        os.utime(self.out / 'QUESTION-k1.md', ns=(-86400 * 10 ** 9,) * 2)  # a whole second: see HALF
         (self.out / 'BLOCKED-k1.md').write_text('')
         look = self.looked()[1][str(self.out)]
         self.assertEqual({'DONE-k1': 'symlink', 'BLOCKED-k1': 'not-regular', 'QUESTION-k1.md': 'bad-output'},
                          look.faults)
         self.assertEqual({'BLOCKED-k1.md'}, set(look.markers))
+
+    def test_a_time_just_before_1970_is_refused(self):
+        """Written here, for it depends on the tool whether stat says it so."""
+        call, name = self.call(), str(self.out / 'DONE-k1')
+        for said, fault in (('-0.000000001', 'bad-output'), ('-1.999999999', 'bad-output'), ('0.000000000', None)):
+            with self.subTest(said=said):
+                folders = ''.join('41c0 5 4096 1.000000000 %s\n' % one for one in call.chains[str(self.out)])
+                look = self.read(call, 1, ('%s81a4 7 0 %s %s\n' % (folders, said, name)).encode())[str(self.out)]
+                self.assertEqual({'DONE-k1': fault} if fault else {}, look.faults)
+                self.assertEqual({} if fault else {'DONE-k1': (7, 0, 0)}, look.markers)
 
     def test_v1s_ceiling_and_the_size_of_a_call_hold(self):
         config = {'users': {'lane1': ['/r'], 'lane2': ['/s']}, 'limits': {'arg_bytes': 32768}}

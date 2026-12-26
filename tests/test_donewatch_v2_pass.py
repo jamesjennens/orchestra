@@ -18,6 +18,7 @@ import signal
 import stat
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -96,6 +97,7 @@ class Rig:
         self.set(*(lines or ('t1',)))
         self.answers, self.calls, self.most, self.said, self.programs = {}, [], 0, [], []
         self.config = str(self.home / 'donewatch.json')
+        self.check_alone = lambda: None  # main() sets ``alone``, and the suite may have other threads
         self.restart()
 
     def clean(self):
@@ -205,6 +207,7 @@ class Rig:
             return real(path, clock=lambda: self.now, monotonic=lambda: self.mono, own_user=self.ME)
         with mock.patch.object(donewatch, 'Watcher', watcher), \
                 mock.patch.object(donewatch, 'Batch', lambda home: self.batch), \
+                mock.patch.object(donewatch, 'check_alone', self.check_alone), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = donewatch.main(['--config', self.config] + list(args))
@@ -1001,6 +1004,22 @@ class RunTests(Case):
         self.assertEqual([('MARKER', 'DONE-t1', 'present-at-start')], brief(rig.events()))
         self.assertTrue(rig.batch.alone)
 
+    def test_a_second_thread_is_refused(self):
+        """The mask of this thread would not hold a signal back, so no call is made."""
+        rig, go = self.rig(), threading.Event()
+        rig.check_alone = donewatch.check_alone
+        rig.put('DONE-t1')
+        thread = threading.Thread(target=go.wait, daemon=True)
+        thread.start()
+        try:
+            code, out, err = rig.main('run', '--once')
+        finally:
+            go.set()
+            thread.join()
+        self.assertEqual((0, ''), (code, err), out)
+        self.assertEqual({('CANNOT-CHECK', 'route-failed')}, {(kind, what) for kind, _, what in brief(rig.events())})
+        self.assertEqual([], rig.calls)
+
     def test_a_pass_that_was_aborted_is_exit_code_4(self):
         rig = self.rig()
         rig.put('DONE-t1')
@@ -1072,8 +1091,7 @@ class RunTests(Case):
         sudo.chmod(0o700)
         rig.batch = donewatch.Batch(str(rig.home))
         self.change('SUDO', str(sudo))
-        with mock.patch.object(donewatch, 'check_alone', lambda: None):  # the suite may have other threads
-            code, out, err = rig.main('run', '--once')
+        code, out, err = rig.main('run', '--once')
         self.assertEqual((0, ''), (code, err), out)
         self.assertEqual({'DONE-t1', 'BLOCKED-t1.md'}, {name for _, name, _ in brief(rig.events())})
         self.assertEqual([], [path.name for path in rig.home.iterdir() if path.name.startswith('donewatch.call.')])
