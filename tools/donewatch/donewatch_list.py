@@ -18,8 +18,8 @@ The answer is ASCII lines. INDEX is the folder's position in the arguments, from
     END NUMBER_OF_FOLDERS
 
 Each folder has exactly one F or E line, in the order of the arguments, and its M lines come right after its F. Exit
-code 0 goes with a whole answer, 1 with an answer that could not be written, and 2 is a refusal: one line and no END,
-if the standard output takes the line. No reader may count on it.
+code 0 goes with a whole answer and 2 with a whole refusal, which is one line and no END. 1 says that the answer or the
+refusal could not be written, or only a part of it. Only what comes with 0 is an answer.
 """
 import errno
 import os
@@ -47,6 +47,7 @@ FAMILIES = ('DONE-', 'BLOCKED-', 'QUESTION-', 'QUESTIONS-')
 ANCESTOR_FLAGS = ('O_PATH', 'O_DIRECTORY', 'O_NOFOLLOW')
 FOLDER_FLAGS = ('O_RDONLY', 'O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK')
 ALARM_PARTS = ('alarm', 'SIGALRM', 'pthread_sigmask')
+LACKING = 'this system lacks what the look needs'
 
 DEADLINE, OUTPUT_FULL = 'deadline', 'output-full'
 LONGEST_WORD = max([DEADLINE, OUTPUT_FULL, 'LINK', 'NOTDIR', *errno.errorcode.values()], key=len)
@@ -223,11 +224,14 @@ def write_all(data):
     return True
 
 
+def refuse(reason):
+    """Write the one line of a refusal; returns the exit code: 2 if all of it was written, otherwise 1."""
+    return 2 if write_all(b'refused: %s\n' % reason.encode('ascii')) else 1
+
+
 def main(folders):
-    if any(not hasattr(os, name) for name in ANCESTOR_FLAGS + FOLDER_FLAGS) or \
-            any(not hasattr(signal, name) for name in ALARM_PARTS):
-        write_all(b'refused: this system lacks what the look needs\n')  # the one answer without an alarm behind it
-        return 2
+    if any(not hasattr(signal, name) for name in ALARM_PARTS):
+        return refuse(LACKING)  # the one line without an alarm behind it: this system has none
     # The caller may not be able to end this process, which runs as another user. So the system does, even if the
     # signal was ignored or blocked in the caller, and even in the middle of a system call that hangs.
     # Nobody switches the alarm off: it stays armed until the process is gone, for the writing of the answer and the end
@@ -237,10 +241,11 @@ def main(folders):
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.alarm(ALARM)
+    if any(not hasattr(os, name) for name in ANCESTOR_FLAGS + FOLDER_FLAGS):
+        return refuse(LACKING)
     reason = refusal(folders)
     if reason:
-        write_all(b'refused: %s\n' % reason.encode('ascii'))
-        return 2
+        return refuse(reason)
     answer = []
     listing(folders, answer.append, time.monotonic, FILES)
     return 0 if write_all(b''.join(answer)) else 1
