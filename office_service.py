@@ -567,13 +567,20 @@ def health_report(root, port, settings=None):
     try:
         status = admin.read_backup_status(root)
         backup = status['status']
-        if admin.require_complete_problems(root, status):
+        problems = admin.require_complete_problems(root, status)
+        if problems or backup != 'complete':
+            # kittrial-qq4o ruling 12: the first project or part, and why.
             backup = 'incomplete'
+            backup_reason = _bounded(problems[0] if problems else 'the last run was recorded incomplete, for a project '
+                                     'that is not here any more')
         backup_time = status.get('generated_at', 'unknown')
         if backup == 'complete':
             backup_reason = admin.backup_age_problem(root, status) or ''
             if backup_reason:
                 backup = 'stale'
+            else:
+                # Ruling 11: damaged attachments are said, and change neither the word nor the exit code.
+                backup_reason = _bounded('; '.join(admin.missing_attachments(root, status)))
     except (OSError, ValueError, KeyError) as failed:
         backup, backup_time = 'unknown', 'unknown'
         backup_reason = _bounded(failed)

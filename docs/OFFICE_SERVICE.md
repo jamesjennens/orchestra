@@ -624,7 +624,9 @@ when the backup status is unknown or stale; `tools/office_verify.py` returns the
 same line, so it reports the same reason. `backup=stale` is a complete backup
 that is too old (more than 26 hours, or `backup_max_age_hours` in
 `deployment.private.json`) or from the future; `health` then exits 1, as for
-every backup that is not complete. A machine that was off for a weekend is stale
+every backup that is not complete. For `incomplete` and `stale` the reason names
+the first project or part and why. A backup in which attachments are missing
+stays `complete`, with the project and the number after it. A machine that was off for a weekend is stale
 until its next backup. `tools/office_verify.py` is about the installed service,
 so `stale` alone does not make it exit non-zero: it writes the line and
 `health_exit` 1 into its record, and says so on stderr (kittrial-qq4o). The web service's `/healthz` answer carries
