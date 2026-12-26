@@ -51,6 +51,14 @@ except ImportError:
     screen_state = None
 import supervisor  # noqa: E402
 
+#: For exactly the tests that start the fake tmux or need links in a fake /proc. The tests of the reading itself
+#: (screens in, state out) carry neither and run everywhere.
+NEEDS_TMUX = unittest.skipIf(os.name != 'posix', 'the fake tmux is a script with a #! line, which only POSIX starts; '
+                             'there is no tmux on Windows')
+NEEDS_TMUX_AND_LINKS = unittest.skipIf(os.name != 'posix', 'needs the fake tmux (a script with a #! line, which only '
+                                       'POSIX starts) and links in a fake /proc, which Windows does not let every '
+                                       'account make; there is no tmux on Windows')
+
 PERMISSION = 'Esc to cancel · Tab to amend'
 QUESTION = 'Enter to select · ↑/↓ to navigate · Esc to cancel'
 CONFIRM = 'Enter to confirm · Esc to cancel'
@@ -511,6 +519,7 @@ class CommandTests(Needed):
                                '--tmux', str(self.tmux), '--proc', str(self.root / 'no-proc')] + list(extra),
                               capture_output=True, text=True, encoding='utf-8', cwd=str(self.cwd), env=env, timeout=60)
 
+    @NEEDS_TMUX
     def test_p2_the_exit_codes_of_the_command(self):
         for name, code, line in (('prompt-manual', 0, 'AT_PROMPT\n'), ('prompt-typed', 12, 'AT_PROMPT typed chars=11\n'),
                                  ('working-typed', 10, 'WORKING typed chars=18\n'),
@@ -521,6 +530,7 @@ class CommandTests(Needed):
                 done = self.run_command(name)
                 self.assertEqual((done.returncode, done.stdout, done.stderr), (code, line, ''), 'P2 %s' % name)
 
+    @NEEDS_TMUX
     def test_pane_states_of_the_command(self):
         cases = ((dict(absent=True), 31, 'NO_PANE\n'), (dict(dead='1'), 30, 'PANE_BLOCKED dead\n'),
                  (dict(mode='1'), 30, 'PANE_BLOCKED mode\n'), (dict(foreground='bash'), 40, 'UNKNOWN not-harness\n'),
@@ -533,6 +543,7 @@ class CommandTests(Needed):
         done = self.run_command('prompt-manual')
         self.assertEqual((done.returncode, done.stdout), (50, 'TMUX_FAILED\n'), 'P4')
 
+    @NEEDS_TMUX
     def test_p4_codex_and_agy_are_unconfirmed(self):
         for harness in ('codex', 'agy'):
             with self.subTest(harness=harness):
@@ -552,6 +563,7 @@ class CommandTests(Needed):
                                       text=True, encoding='utf-8', timeout=60)
                 self.assertEqual((done.returncode, done.stdout), (2, ''))
 
+    @NEEDS_TMUX
     def test_p7_the_command_prints_no_text_of_the_box_and_only_reads(self):
         for name in list(EXPECTED) + list(BLOCKED):
             for extra in ((), ('--json',)):
@@ -574,6 +586,7 @@ class CommandTests(Needed):
             self.assertTrue(set(words) <= {'display-message', 'capture-pane'}, 'P7 %s' % call)
         self.assertEqual(sorted(os.listdir(self.cwd)), [], 'P7 the command wrote a file')
 
+    @NEEDS_TMUX
     def test_p7_the_supervisor_tmux_adapter_reads_the_escapes(self):
         os.environ['FAKE_TMUX_STATE'], os.environ['FAKE_TMUX_LOG'] = str(self.state), str(self.log)
         self.addCleanup(os.environ.pop, 'FAKE_TMUX_STATE')
@@ -587,6 +600,7 @@ class CommandTests(Needed):
         self.assertIsNone(supervisor.Terminal().styled_screen())
 
 
+    @NEEDS_TMUX
     def test_p14_the_command_holds_the_pane_it_found_first(self):
         """The session's active pane changes after the first look-up: every later read is made on that pane."""
         other = {'screen': str(FIXTURES / 'working-60col.ansi'), 'foreground': 'bash'}
@@ -597,6 +611,7 @@ class CommandTests(Needed):
         self.assertEqual(targets[0], '=lane:', 'P14')
         self.assertEqual(set(targets[1:]), {'%7'}, 'P14 %s' % targets)
 
+    @NEEDS_TMUX
     def test_p15_the_command_reads_twice_for_a_0(self):
         screens = [str(FIXTURES / 'prompt-manual.ansi'), str(FIXTURES / 'working-60col.ansi')]
         done = self.run_command(None, screen=screens)
@@ -607,12 +622,14 @@ class CommandTests(Needed):
                     if 'capture-pane' in call]
         self.assertEqual(len(captures), 4, 'P15 two readings each')
 
+    @NEEDS_TMUX
     def test_r17_a11_a_refused_socket_is_a_failure_of_tmux_not_no_pane(self):
         done = self.run_command('prompt-manual', denied=True)
         self.assertEqual((done.returncode, done.stdout), (50, 'TMUX_FAILED\n'), 'R17 A-11')
         done = self.run_command('prompt-manual', no_socket=True)
         self.assertEqual((done.returncode, done.stdout), (31, 'NO_PANE\n'), 'R17 A-11')
 
+    @NEEDS_TMUX
     def test_r17_a12_no_pyc_is_written_in_a_writable_checkout(self):
         copy = self.root / 'kit'
         files = ('nudge_messages.py', 'tools/nudge/supervisor.py', 'tools/lanescreen/screen_state.py',
@@ -790,24 +807,28 @@ class ProcessTableTests(Needed):
             self.addCleanup(os.environ.pop, key)
         return tmux
 
+    @NEEDS_TMUX_AND_LINKS
     def test_p10_p11_the_foreground_group_of_the_pane_only(self):
         self.table()
         members = self.terminal(self.fake_tmux(foreground='bash')).foreground_group()
         self.assertEqual(sorted(members), [('bash', '/usr/bin/bash'),
                                            ('claude', '/opt/USER/.local/share/claude/versions/2.1.332')], 'P10')
 
+    @NEEDS_TMUX_AND_LINKS
     def test_p10_after_the_harness_ended(self):
         self.table(harness=False)
         terminal = self.terminal(self.fake_tmux(foreground='bash'))
         self.assertEqual(terminal.foreground_group(), [('bash', '/usr/bin/bash')], 'P10')
         self.assertEqual(tuple(classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P10')
 
+    @NEEDS_TMUX
     def test_p10_unreadable_is_none(self):
         terminal = self.terminal(self.fake_tmux(foreground='bash'))
         self.assertIsNone(terminal.foreground_group(), 'P10 no process table')
         self.assertEqual(tuple(classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P10')
         self.assertIsNone(supervisor.Terminal().foreground_group())
 
+    @NEEDS_TMUX_AND_LINKS
     def test_p10_through_the_command(self):
         self.table()
         tmux = self.fake_tmux(foreground='bash')
@@ -930,6 +951,7 @@ class StoppedHarnessTests(Needed):
                 got = classify(FakeTerminal(fixture('prompt-manual'), foreground='claude', group=group), CLAUDE)
                 self.assertEqual(tuple(got), expected, 'P13 %s' % (group,))
 
+    @NEEDS_TMUX_AND_LINKS
     def test_p13_a_stopped_or_dead_harness_under_a_start_script(self):
         for state in ('T', 't', 'Z', 'X', 'x'):
             with self.subTest(state=state):
@@ -945,6 +967,7 @@ class StoppedHarnessTests(Needed):
                 terminal = table.terminal(table.fake_tmux(foreground='bash'))
                 self.assertEqual(tuple(classify(terminal, CLAUDE)), ('AT_PROMPT', None, None), 'P13 %s' % state)
 
+    @NEEDS_TMUX_AND_LINKS
     def test_p13_a_stopped_or_dead_harness_that_is_the_pane_s_command(self):
         for state, expected in (('T', ('UNKNOWN', None, 'not-harness')), ('Z', ('UNKNOWN', None, 'not-harness')),
                                 ('t', ('UNKNOWN', None, 'not-harness')), ('S', ('AT_PROMPT', None, None))):
@@ -954,6 +977,7 @@ class StoppedHarnessTests(Needed):
                 terminal = table.terminal(table.fake_tmux(foreground='claude', pane_pid='101'))
                 self.assertEqual(tuple(classify(terminal, CLAUDE)), expected, 'P13 %s' % state)
 
+    @NEEDS_TMUX_AND_LINKS
     def test_p13_through_the_command(self):
         table = ProcessTable(self)
         table.process(101, 'claude', 101, 101, CLAUDE_PROGRAM, state='T')
@@ -1202,6 +1226,7 @@ class NarrowPaneTests(Needed):
 class SmallRulingTests(Needed):
     """R17: A-06 (nearest processes first, the parent compared), A-09, A-10 points 1 and 2."""
 
+    @NEEDS_TMUX_AND_LINKS
     def test_r17_a06_the_nearest_processes_are_read_first(self):
         table = ProcessTable(self)
         table.process(100, 'bash', 100, 100, '/usr/bin/bash', [101, 200])
@@ -1213,6 +1238,7 @@ class SmallRulingTests(Needed):
         self.assertEqual(sorted(terminal.foreground_group()), [('bash', '/usr/bin/bash'), ('claude', CLAUDE_PROGRAM)],
                          'R17 A-06 P10')
 
+    @NEEDS_TMUX_AND_LINKS
     def test_r17_a06_a_number_used_again_is_not_followed(self):
         table = ProcessTable(self)
         table.process(100, 'bash', 100, 100, '/usr/bin/bash', [101])
@@ -1281,8 +1307,37 @@ class PrivacyTests(unittest.TestCase):
                                  re.I),
     }
 
-    def test_no_fixture_holds_a_home_path_an_account_a_plan_name_or_an_address(self):
+    @staticmethod
+    def user_name(text):
+        """Where ``text`` shows the name of the account that runs the test, or ``None``. The name counts only where it
+        shows an account: as a whole word in a path (/home/NAME, /Users/NAME, ~NAME) or before an @. Elsewhere it may
+        be a plain word: CI's account is called runner, and a recorded answer holds that word."""
         user = getpass.getuser()
+        if len(user) < 4:
+            return None
+        name = re.escape(user)
+        return re.search(r'(?:/home/|/Users/|~)%s(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_-])%s@' % (name, name), text)
+
+    def test_the_user_name_is_found_where_it_shows_an_account(self):
+        with unittest.mock.patch.object(getpass, 'getuser', return_value='madeupname'):
+            for text in ('in /home/madeupname/kit', '/home/madeupname', '/home/madeupname.', 'in /Users/madeupname/kit',
+                         '/Users/madeupname', 'cd ~madeupname/kit', '~madeupname', 'madeupname@box',
+                         'mail <madeupname@box.example>', '\nmadeupname@box:~$ '):
+                with self.subTest(found=text):
+                    self.assertIsNotNone(self.user_name(text), 'the user name is not found in %r' % text)
+
+    def test_the_user_name_as_a_plain_word_passes(self):
+        with unittest.mock.patch.object(getpass, 'getuser', return_value='madeupname'):
+            for text in ('the Latin for "madeupname", and had', 'madeupname', 'a madeupname ran', 'kit/madeupname/x',
+                         '/home/madeupnames/kit', '~madeupname2', 'notmadeupname@box', 'madeupname @box'):
+                with self.subTest(passes=text):
+                    self.assertIsNone(self.user_name(text), 'a plain word is taken for the user name in %r' % text)
+        with unittest.mock.patch.object(getpass, 'getuser', return_value='runner'):   # CI's account
+            text = fixture('unknown-ctrl-c')
+            self.assertIn('runner', text)
+            self.assertIsNone(self.user_name(text), 'a plain word of a recorded answer is taken for the user name')
+
+    def test_no_fixture_holds_a_home_path_an_account_a_plan_name_or_an_address(self):
         files = sorted(FIXTURES.glob('*'))
         self.assertGreaterEqual(len(files), 40)
         for path in files:
@@ -1291,8 +1346,8 @@ class PrivacyTests(unittest.TestCase):
                 with self.subTest(file=path.name, what=what):
                     found = pattern.search(text)
                     self.assertIsNone(found, '%s in %s: %r' % (what, path.name, found and found.group()))
-            if len(user) >= 4:
-                self.assertNotIn(user, text, 'the user name in %s' % path.name)
+            with self.subTest(file=path.name, what='the user name'):
+                self.assertIsNone(self.user_name(text), 'the user name in %s' % path.name)
 
 
 if __name__ == '__main__':
