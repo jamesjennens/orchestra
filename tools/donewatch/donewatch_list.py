@@ -18,7 +18,8 @@ The answer is ASCII lines. INDEX is the folder's position in the arguments, from
     END NUMBER_OF_FOLDERS
 
 Each folder has exactly one F or E line, in the order of the arguments, and its M lines come right after its F. Exit
-code 0 goes with a whole answer, 2 with a refusal (one line, no END), 1 with an output that could not be written.
+code 0 goes with a whole answer, 1 with an answer that could not be written, and 2 is a refusal: one line and no END,
+if the standard output takes the line. No reader may count on it.
 """
 import errno
 import os
@@ -229,6 +230,10 @@ def main(folders):
         return 2
     # The caller may not be able to end this process, which runs as another user. So the system does, even if the
     # signal was ignored or blocked in the caller, and even in the middle of a system call that hangs.
+    # Nobody switches the alarm off: it stays armed until the process is gone, for the writing of the answer and the end
+    # of the interpreter can hang too. So whoever calls main() in a process of his own must switch it off afterwards.
+    # An alarm that comes after a whole answer was written ends this process with -14. For the watcher that answer is no
+    # evidence, for only exit code 0 counts, and its next pass looks again.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.alarm(ALARM)

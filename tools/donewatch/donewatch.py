@@ -24,6 +24,7 @@ output is bounded while it is read, and it counts only when it is whole. Nothing
 module level.
 """
 import argparse
+import bisect
 import calendar
 import collections
 import contextlib
@@ -1706,6 +1707,28 @@ def sigchld_ignored():
     return signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
 
 
+def launch(argv, before=None, record=None):
+    """The one place where this program starts another. stdout is a pipe; stderr is never collected.
+
+    ``before`` is the mask that the program is born with, for the one that is held here must not be passed on to it;
+    None if none is held. The new process does the rest itself, still masked and before it becomes the program: it calls
+    ``record()``, if that is given, and gives up its handlers, which are this program's. Whatever breaks in it arrives
+    here as subprocess.SubprocessError, without its number, and the program is not started.
+
+    It holds copies of this program's descriptors until it becomes the program, and none after that: Popen closes them.
+    So a lock that is held here is not kept by a program that is left over.
+    """
+    def prepare():
+        if record:
+            record()
+        for number in interrupts():
+            if callable(signal.getsignal(number)):  # or one that comes now would run in the copy of this program
+                signal.signal(number, signal.SIG_DFL)
+        unblock(before)
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            env=dict(ENV), preexec_fn=None if before is None else prepare)
+
+
 class Runner:
     """Runs one call: ``(exit code, stdout)``, or None when it ran out of time or printed more than OUTPUT_LIMIT.
 
@@ -1774,8 +1797,7 @@ class Runner:
     def launch(argv, before):
         """The program, born with the mask ``before``: the one that is held here must not be passed on to it."""
         try:
-            return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    env=dict(ENV), preexec_fn=None if before is None else lambda: unblock(before))
+            return launch(argv, before)
         except OSError as error:
             raise NotLaunched(diagnosis(error))
 
@@ -1822,6 +1844,597 @@ class Runner:
                 if size > OUTPUT_LIMIT:
                     return None
                 chunks.append(chunk)
+
+
+# ------------------------------------------------------------------------------------- the calls of register mode
+
+#: What the process that is to become sudo reads of itself, and a new ``run`` of a process that it finds recorded.
+PROC, BOOT_ID = '/proc', '/proc/sys/kernel/random/boot_id'
+CALL_NAME = 'donewatch.call.%s.json'
+PID_MAX = 2 ** 31 - 1
+#: Calls at once; seconds for all calls of a pass; and how many of these must remain for one more to be started. The
+#: helper ends itself within 10.
+CALLS_AT_ONCE, CALLS_SECONDS, CALL_NEEDS = 8, 50, 11
+#: How soon a program that has closed its output is asked again whether it has ended; it doubles up to POLL.
+FIRST_PAUSE = 0.001
+
+
+def process_state(pid):
+    """``(state letter, start time)`` of a process from /proc. An OSError or a ValueError if that cannot be read."""
+    with open('%s/%s/stat' % (PROC, pid), 'rb') as handle:
+        fields = handle.read(4096).rpartition(b')')[2].split()  # the name before it may hold spaces and brackets
+    if len(fields) < 20:
+        raise ValueError('that is no line of a process')
+    return fields[0].decode('latin-1'), int(fields[19])
+
+
+def boot_id():
+    with open(BOOT_ID, encoding='ascii') as handle:
+        return handle.read(64).strip()
+
+
+class CallRecords:
+    """One small file for each lane user whose call was started and is not known to have ended.
+
+    The new process writes it itself, before it becomes sudo; its number and its start time stay the same then. So a
+    watcher that is stopped at any moment, and started again, still knows of the call.
+    """
+
+    def __init__(self, home):
+        self.journal = Journal(home)
+
+    def path(self, user):
+        return self.journal.path(CALL_NAME % user)
+
+    def write(self, user):
+        """For the calling process. It still holds a copy of the run lock, so no new ``run`` can begin before this."""
+        record = {'pid': os.getpid(), 'start': process_state('self')[1], 'boot': boot_id(), 'at': int(time.time())}
+        self.journal.replace(CALL_NAME % user, compact(record).encode('ascii') + b'\n')
+
+    def remove(self, user):
+        with contextlib.suppress(OSError):  # one that stays names a process that has gone, and is seen to be that
+            os.unlink(self.path(user))
+
+    def outstanding(self, user):
+        """None if no recorded call of ``user`` still runs; then no record is left. Otherwise ``{'pid': number}``, or
+        ``{}`` if the record does not say. Whatever cannot be told counts as running.
+        """
+        try:
+            record = read_json(self.path(user), 'the record of a call', 4096)
+        except FileNotFoundError:
+            return None
+        except (Refused, OSError):
+            return {}
+        if not isinstance(record, dict) or set(record) != {'pid', 'start', 'boot', 'at'} \
+                or not whole(record['pid'], 1) or record['pid'] > PID_MAX or not whole(record['start']) \
+                or not plain(record['boot'], 64):
+            return {}
+        if self.runs(record):
+            return {'pid': record['pid']}
+        self.remove(user)
+        return None
+
+    @staticmethod
+    def runs(record):
+        with contextlib.suppress(OSError, ValueError):
+            if boot_id() != record['boot']:
+                return False
+        try:
+            os.kill(record['pid'], 0)  # it sends nothing
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass  # it is there, and another user's
+        try:
+            state, start = process_state(record['pid'])
+        except (OSError, ValueError):
+            return True  # as with a /proc that hides the processes of others
+        return start == record['start'] and state not in 'ZX'
+
+
+class Program:
+    """A started program, as Batch uses it. The tests of the caps give one that only pretends to run."""
+
+    def __init__(self, process):
+        self.process, self.stream = process, process.stdout
+
+    def begin(self):
+        os.set_blocking(self.stream.fileno(), False)
+
+    def read(self):
+        """What is there, at most 64 KiB; b'' at the end of the output; None if there is nothing now."""
+        try:
+            return os.read(self.stream.fileno(), 65536)
+        except BlockingIOError:
+            return None
+
+    def close(self):
+        stream, self.stream = self.stream, None  # forgotten first: a close that fails has freed the number all the same
+        if stream is not None:
+            stream.close()
+
+    def poll(self):
+        return self.process.poll()
+
+    def kill(self):
+        with contextlib.suppress(OSError):  # as with sudo, which is root's
+            self.process.kill()
+
+
+def launch_program(argv, before, record):
+    return Program(launch(argv, before, record))
+
+
+def readable(programs, seconds):
+    """Those of ``programs`` that have output, or have closed it, after a wait of at most ``seconds``."""
+    if not programs:
+        time.sleep(seconds)
+        return []
+    with selectors.PollSelector() as selector:
+        for one in programs:
+            selector.register(one.stream, selectors.EVENT_READ, one)
+        return [key.data for key, _ in selector.select(seconds)]
+
+
+#: What became of one call: ``reason`` is None if the program ended by itself in time, with its exit code and output.
+#: Otherwise there is no evidence. ``path`` and ``evidence`` are for the event that says so, ``text`` for the log.
+Answer = collections.namedtuple('Answer', 'reason code output path evidence text')
+
+
+def no_answer(reason, path=None, text='', **evidence):
+    return Answer(reason, None, None, path, evidence, text)
+
+
+def errno_name(error):
+    return errno.errorcode.get(getattr(error, 'errno', None), 'unknown')
+
+
+class Slot:
+    """One call: its program, its time limit, and what it has said so far."""
+
+    def __init__(self, user, program, deadline):
+        self.user, self.program, self.deadline = user, program, deadline
+        self.chunks, self.size, self.ended, self.pause = [], 0, False, FIRST_PAUSE
+
+
+class Batch:
+    """Runs one call for each lane user, at most CALLS_AT_ONCE together: ``{user: Answer}``. One object for all passes.
+
+    It runs once per pass under guarded(), so every start, read and end is masked, and an interrupt throws all of the
+    answers away. No other program is started meanwhile, and no lock but the run lock may be held by the caller. There
+    are no threads.
+
+    What goes wrong with one call is no evidence for its lane and does nothing to the others. A program that cannot be
+    ended is outstanding: its user gets no new call until it has gone, in this process by ``left`` and in the next one
+    by its record.
+    """
+
+    def __init__(self, home, launch=launch_program, ready=readable, monotonic=time.monotonic):
+        self.records = CallRecords(home)
+        self.launch, self.ready, self.monotonic = launch, ready, monotonic
+        self.left = {}  # each program, from its start until it is known to have gone
+        self.alone = False  # as for Child: main() sets it
+
+    def __call__(self, jobs, seconds=CALLS_SECONDS):
+        """``jobs`` is {user: argument list}, in the order in which they are to start."""
+        answers, slots, ignored = {}, [], sigchld_ignored()
+
+        def start():
+            if ignored:
+                set_sigchld(signal.SIG_DFL)
+
+        def each(action, chosen=lambda slot: True):
+            """Do it for every slot. An error of one is no evidence for its lane; what is no Exception goes on up."""
+            failure = None
+            for slot in slots:
+                try:
+                    if chosen(slot):
+                        action(slot)
+                except Exception as error:
+                    answers[slot.user] = no_answer('io-error', None, diagnosis(error), errno=errno_name(error))
+                except BaseException as error:
+                    if failure is None or weight(error) > weight(failure):
+                        failure = error
+            if failure is not None:
+                raise failure
+
+        def runs(slot):
+            return self.left.get(slot.user) is slot.program
+
+        def bury():
+            deadline, pause = self.monotonic() + KILL_WAIT, FIRST_PAUSE  # for all of them together
+            while True:
+                each(self.bury, runs)
+                remaining = deadline - self.monotonic()
+                if remaining <= 0 or not any(map(runs, slots)):
+                    return
+                self.ready([], min(pause, remaining))
+                pause = min(pause * 2, POLL)
+
+        def restore():
+            if ignored:
+                set_sigchld(signal.SIG_IGN)
+        try:
+            guarded(start, lambda before: self.run(jobs, seconds, before, slots, answers),
+                    lambda: each(lambda slot: slot.program.kill(), runs),
+                    lambda: each(lambda slot: slot.program.close()), bury, restore, alone=self.alone)
+        except Exception as error:  # the signals cannot be held back, or something of the batch itself broke
+            return {user: no_answer('route-failed', None, diagnosis(error)) for user in jobs}
+        return {user: answers[user] for user in jobs}
+
+    def bury(self, slot):
+        """Is it gone? Then its record goes too. It is known to be gone only when its end was seen."""
+        if slot.program.poll() is not None:
+            del self.left[slot.user]
+            self.records.remove(slot.user)
+
+    def outstanding(self, user):
+        """As CallRecords.outstanding(), but a program of this process is asked itself."""
+        program = self.left.get(user)
+        if program is not None:
+            if program.poll() is None:
+                return self.records.outstanding(user) or {}
+            del self.left[user]
+            self.records.remove(user)
+        return self.records.outstanding(user)
+
+    def run(self, jobs, seconds, before, slots, answers):
+        end, waiting, running = self.monotonic() + seconds, collections.deque(jobs.items()), []
+        for user in list(self.left):
+            with contextlib.suppress(Exception):  # one that cannot be asked is still running
+                self.outstanding(user)  # also those that get no call in this pass
+        while waiting or running:
+            while waiting and len(running) < CALLS_AT_ONCE:
+                stop_if_interrupted(before)
+                user, argv = waiting.popleft()
+                if end - self.monotonic() < CALL_NEEDS:
+                    answers[user] = no_answer('pass-deadline')
+                    continue
+                slot = self.start(user, argv, end, before, slots, answers)
+                if slot:
+                    running.append(slot)
+            stop_if_interrupted(before)
+            if running:
+                self.round(running, answers)
+                running = [slot for slot in running if slot.user not in answers]
+
+    def start(self, user, argv, end, before, slots, answers):
+        """The Slot of the call, or None: then its answer says why there is none."""
+        path = shown(self.records.path(user), 512)
+        try:
+            found = self.outstanding(user)
+            if found is not None:
+                answers[user] = no_answer('call-outstanding', path, **found)
+                return None
+            program = self.launch(argv, before, lambda: self.records.write(user))
+        except subprocess.SubprocessError as error:  # from before it became sudo: the number of the error is lost
+            answers[user] = no_answer('io-error', path, diagnosis(error))
+        except Exception as error:
+            answers[user] = no_answer('route-failed', None, diagnosis(error), errno=errno_name(error))
+        else:
+            self.left[user] = program
+            slot = Slot(user, program, min(self.monotonic() + CALL_TIMEOUT, end))
+            slots.append(slot)
+            try:
+                program.begin()
+                return slot
+            except Exception as error:
+                answers[user] = no_answer('io-error', None, diagnosis(error), errno=errno_name(error))
+            return None
+        with contextlib.suppress(Exception):
+            self.records.outstanding(user)  # the program has gone, so this removes its record
+        return None
+
+    def round(self, running, answers):
+        """One wait, then at most one read of each program, so that one that floods does not hold up the others."""
+        now = self.monotonic()
+        wait = min([POLL] + [slot.deadline - now for slot in running] + [slot.pause for slot in running if slot.ended])
+        ready = self.ready([slot.program for slot in running if not slot.ended], max(0, wait))
+        for slot in running:
+            try:
+                if slot.program in ready:
+                    self.read(slot, answers)
+                if slot.ended and slot.user not in answers:
+                    self.finish(slot, answers)
+                if slot.user not in answers and self.monotonic() >= slot.deadline:
+                    answers[slot.user] = no_answer('call-timeout')
+            except Exception as error:
+                answers[slot.user] = no_answer('io-error', None, diagnosis(error), errno=errno_name(error))
+            if slot.user in answers and slot.user in self.left:  # it ends alone, and the others go on
+                with contextlib.suppress(Exception):  # the answer does not count already
+                    slot.program.kill()
+                    slot.program.close()
+
+    @staticmethod
+    def read(slot, answers):
+        chunk = slot.program.read()
+        if chunk is None:
+            return
+        slot.size += len(chunk)
+        slot.chunks.append(chunk)
+        if not chunk:
+            slot.ended = True
+            slot.program.close()
+        elif slot.size > OUTPUT_LIMIT:
+            answers[slot.user] = no_answer('bad-output', bytes=slot.size)
+
+    def finish(self, slot, answers):
+        """It has closed its output. Its answer counts once it has ended too."""
+        code = slot.program.poll()
+        if code is None:
+            slot.pause = min(slot.pause * 2, POLL)
+            return
+        self.bury(slot)
+        answers[slot.user] = Answer(None, code, b''.join(slot.chunks), None, {}, '')
+
+
+# ------------------------------------------------------------------------------------------- what the calls say
+
+#: A listing's lines, as donewatch_list.py writes them. A time may be one that no file should have: in_time().
+F_LINE = re.compile(rb'F ([0-9]{1,3}) ([0-9a-f]{1,8}) ([0-9]{1,10}) ([0-9]{1,20}) (-?[0-9]{1,30}) ([0-9]{1,4}) '
+                    rb'([0-9]{1,4}) (whole|entries|markers)')
+M_LINE = re.compile(rb'M ([0-9]{1,3}) ([0-9a-f]{1,8}) ([0-9]{1,20}) (-?[0-9]{1,30}) ([0-9]{1,19}) '
+                    rb'((?:DONE|BLOCKED|QUESTION|QUESTIONS)-[A-Za-z0-9][A-Za-z0-9._-]{0,95})')
+E_LINE = re.compile(rb'E ([0-9]{1,3}) (E[A-Z0-9]{1,30}|LINK|NOTDIR|deadline|output-full)')
+FOLDER_NAMES, FOLDER_MARKERS = 1024, 64
+#: What an E line means, by its word; every other errno name is an io-error. A folder that is not there is a fact, and
+#: not a reason of the closed set: MISSING.
+MISSING = 'missing'
+E_REASONS = {'ENOENT': MISSING, 'EACCES': 'no-permission', 'EPERM': 'no-permission', 'LINK': 'symlink',
+             'NOTDIR': 'not-directory', 'ENOTDIR': 'not-directory', 'ELOOP': 'symlink', 'deadline': 'deadline',
+             'output-full': 'output-full'}
+UNFINISHED = ('deadline', 'output-full')
+#: The fallback without the helper. Its format has the inode, the size and the whole time, which v1's has not.
+STAT_FORMAT = '--printf=%f %i %s %.9Y %n\\n'
+STAT_LINE = re.compile(rb'([0-9a-f]{1,8}) ([0-9]{1,20}) ([0-9]{1,19}) (-?[0-9]{1,20})\.([0-9]{9}) (/.*)')
+
+#: What is known of one folder. ``reason``: None if it was looked into, else MISSING or one of the closed set, with the
+#: errno's name in ``error`` for an io-error. ``whole``: every name in it was read, so one that is not here is gone.
+#: ``markers``: {name: Marker}, regular files only. ``faults``: {name: reason} of what is there and is no marker, and
+#: under None the folder's own. ``limited``: the names or the markers were too many. ``odd``: how many bad names.
+Look = collections.namedtuple('Look', 'reason error whole mtime markers faults limited odd')
+Marker = collections.namedtuple('Marker', 'inode mtime size')
+
+
+class NoEvidence(Exception):
+    """A call ended, but its answer does not count. What it said is not shown: ``evidence`` has numbers only."""
+
+    def __init__(self, reason, code, output):
+        super().__init__(reason)
+        self.reason, self.evidence = reason, {'code': code, 'bytes': len(output)}
+
+
+def no_look(reason, error=None):
+    return Look(reason, error, False, None, {}, {}, False, 0)
+
+
+def in_time(mtime):
+    """A lane can give a file any time. One before 1970, or of more than 63 bits, is not used; the rest still counts."""
+    return 0 <= mtime <= MTIME_MAX
+
+
+def known_mode(mode):
+    return mode <= MODE_MAX and stat.S_IFMT(mode) in FILE_TYPES
+
+
+def file_fault(mode, mtime):
+    """Why what has a marker's name is no marker, or None."""
+    if not stat.S_ISREG(mode):
+        return 'symlink' if stat.S_ISLNK(mode) else 'not-regular'
+    return None if in_time(mtime) else 'bad-output'
+
+
+class ListCall:
+    """The call of the helper for one lane user, and the strict reading of its answer."""
+
+    def __init__(self, user, folders):
+        self.user, self.folders = user, list(folders)
+        self.argv = [SUDO, '-n', '-u', user, '--', LIST_HELPER] + self.folders
+
+    def read(self, code, output):
+        """``{folder: Look}``, or NoEvidence. Only exit code 0 counts, whatever the output looks like.
+
+        The helper ends itself by an alarm that nobody switches off, so even a whole answer can come with -14. And what
+        it prints with another code is not looked at: the line of a refusal may be there or not.
+        """
+        if code != 0:  # sudo ends with 1 if it refuses, and says so on stderr
+            raise NoEvidence('route-failed' if code == 1 and not output else 'bad-output', code, output)
+        looks = self.parse(output)
+        if looks is None:
+            raise NoEvidence('bad-output', code, output)
+        return dict(zip(self.folders, looks))
+
+    def parse(self, output):
+        *lines, last, rest = output.split(b'\n') if output.count(b'\n') > 1 else (b'', b'', b'?')
+        if rest or last != b'END %d' % len(self.folders):
+            return None
+        looks = []
+        for line in lines:
+            marker = M_LINE.fullmatch(line)
+            if marker:
+                index, inode, mtime, size = (int(marker.group(n)) for n in (1, 3, 4, 5))
+                mode, name = int(marker.group(2), 16), marker.group(6).decode('ascii')
+                if not looks or index != len(looks) - 1 or looks[-1].reason:
+                    return None  # it does not follow the F line of its folder
+                markers, faults = looks[-1].markers, looks[-1].faults
+                if not known_mode(mode) or inode >= 2 ** 64 or size > MTIME_MAX or name in markers or name in faults \
+                        or len(markers) + len(set(faults) - {None}) >= FOLDER_MARKERS:
+                    return None
+                fault = file_fault(mode, mtime)
+                if fault:
+                    faults[name] = fault
+                else:
+                    markers[name] = Marker(inode, mtime, size)
+                continue
+            look = self.folder_look(line, len(looks))
+            if look is None:
+                return None
+            looks.append(look)
+        return looks if len(looks) == len(self.folders) else None
+
+    @staticmethod
+    def folder_look(line, index):
+        """The Look of an F or E line that must be that of folder ``index``, or None."""
+        failed, found = E_LINE.fullmatch(line), F_LINE.fullmatch(line)
+        if not (failed or found) or int((failed or found).group(1)) != index:
+            return None
+        if failed:
+            word = failed.group(2).decode('ascii')
+            if word not in E_REASONS and word not in errno.errorcode.values():
+                return None
+            reason = E_REASONS.get(word, 'io-error')
+            return no_look(reason, word if reason == 'io-error' else None)
+        uid, inode, mtime, names, odd = (int(found.group(n)) for n in (3, 4, 5, 6, 7))
+        mode = int(found.group(2), 16)
+        if mode > MODE_MAX or not stat.S_ISDIR(mode) or uid >= 2 ** 32 or inode >= 2 ** 64 \
+                or not odd <= names <= FOLDER_NAMES:
+            return None
+        ended, good = found.group(8), in_time(mtime)
+        return Look(None, None, ended == b'whole', mtime if good else None, {}, {} if good else {None: 'bad-output'},
+                    ended != b'whole', odd)
+
+
+def list_folders(folders, cursor):
+    """The folders of one user's call, in its order: the alphabet's, from ``cursor`` on and round.
+
+    The cursor is the name of a folder. If that one is not watched any more, the call starts at the one after it.
+    """
+    ordered = sorted(set(folders))
+    start = bisect.bisect_left(ordered, cursor) if cursor else 0
+    return ordered[start:] + ordered[:start]
+
+
+def next_cursor(folders, looks):
+    """Where the next call of this user starts, or None: at the beginning, for this one finished every folder.
+
+    It is the first folder that was not finished. If that one was the first of this call, it had a whole call to itself,
+    and the next one starts after it: otherwise it would hide all the others for good.
+    """
+    for place, folder in enumerate(folders):
+        if looks[folder].reason in UNFINISHED:
+            return folders[place or 1 % len(folders)]
+    return None
+
+
+class StatCall:
+    """Without the helper: one call of stat for the exact names of one user's lines, and the reading of its answer."""
+
+    def __init__(self, user):
+        self.user, self.chains, self.names = user, {}, {}
+
+    @staticmethod
+    def marker_names(tag):
+        return ['DONE-' + tag, 'BLOCKED-%s.md' % tag, 'BLOCKED-' + tag, 'QUESTION-%s.md' % tag]
+
+    def with_line(self, users, line):
+        """A copy of this call that looks for the markers of ``line`` too."""
+        other = StatCall(self.user)
+        other.chains, other.names = dict(self.chains), {folder: dict(names) for folder, names in self.names.items()}
+        for folder in watched_folders(users, line)[0]:
+            other.chains[folder] = Watcher.chain(root_below(users[line.user], folder), folder)
+            other.names.setdefault(folder, {}).update(dict.fromkeys(self.marker_names(line.tag)))
+        return other
+
+    def count(self):
+        return sum(map(len, self.names.values()))
+
+    @property
+    def folders(self):
+        return list(self.chains)
+
+    @property
+    def argv(self):
+        paths = [chain[0] for chain in self.chains.values()]
+        for folder, chain in self.chains.items():
+            paths += chain[1:] + [folder + '/' + name for name in self.names[folder]]
+        return [SUDO, '-n', '-u', self.user, '--', STAT, STAT_FORMAT, '--'] + list(dict.fromkeys(paths))
+
+    def read(self, code, output):
+        """``{folder: Look}``, or NoEvidence. v1's rules: exit code 0 or 1, for a marker that is not there gives 1.
+
+        No Look is whole: a name without a record may be there and hidden, so nothing is ever shown to be gone.
+        """
+        asked = set(self.argv[self.argv.index(STAT_FORMAT) + 2:])
+        if code == 1 and not output:  # a refused sudo; if a root had been there, it would have a record
+            raise NoEvidence('route-failed', code, output)
+        seen = self.records(output, asked) if code in (0, 1) and output.endswith(b'\n') else None
+        if seen is None or not all(chain[0] in seen for chain in self.chains.values()) \
+                or (code == 0 and len(seen) != len(asked)):
+            raise NoEvidence('bad-output', code, output)
+        return {folder: self.look(folder, chain, seen) for folder, chain in self.chains.items()}
+
+    @staticmethod
+    def records(output, asked):
+        """``{path: (mode, inode, size, mtime)}``, or None."""
+        seen = {}
+        for line in output[:-1].split(b'\n'):
+            match = STAT_LINE.fullmatch(line)
+            path = match and match.group(6).decode('utf-8', 'replace')
+            if not match or path not in asked or path in seen:
+                return None
+            mode, inode, size = int(match.group(1), 16), int(match.group(2)), int(match.group(3))
+            seconds, rest = match.group(4), int(match.group(5))
+            if not known_mode(mode) or inode >= 2 ** 64 or size > MTIME_MAX:
+                return None
+            # Before 1970 the sign may stand before a zero. Which way the rest counts does not matter: it is not used.
+            seen[path] = mode, inode, size, -1 if seconds.startswith(b'-') else int(seconds) * 10 ** 9 + rest
+        return seen
+
+    def look(self, folder, chain, seen):
+        for one in chain:  # root first
+            if one not in seen:
+                return no_look(MISSING)
+            if not stat.S_ISDIR(seen[one][0]):
+                return no_look('symlink' if stat.S_ISLNK(seen[one][0]) else 'not-directory')
+        mtime, markers, faults = seen[folder][3], {}, {}
+        if not in_time(mtime):
+            mtime, faults[None] = None, 'bad-output'
+        for name in self.names[folder]:
+            found = seen.get(folder + '/' + name)
+            if found:
+                fault = file_fault(found[0], found[3])
+                if fault:
+                    faults[name] = fault
+                else:
+                    markers[name] = Marker(found[1], found[3], found[2])
+        return Look(None, None, False, mtime, markers, faults, False, 0)
+
+
+def stat_calls(config, lines):
+    """``({user: StatCall}, {user: how many of its lines are left out})``: v1's ceiling holds for all calls together."""
+    calls, left_out = {}, collections.Counter()
+    total = 0
+    for line in lines:
+        call = calls.get(line.user, StatCall(line.user))
+        wider = call.with_line(config['users'], line)
+        count = total - call.count() + wider.count()
+        if count > CEILINGS['markers'] or sum(len(one) + 1 for one in wider.argv) > config['limits']['arg_bytes']:
+            left_out[line.user] += 1
+        else:
+            calls[line.user], total = wider, count
+    return calls, dict(left_out)
+
+
+def helper_fault(path=LIST_HELPER, lstat=os.lstat):
+    """None if the installed helper may be run, or ``('absent' or 'unsafe', the path that shows it)``.
+
+    Every folder above it must be a real one of root's that nobody else can write: whoever can change a name on the way
+    chooses the program. A sticky folder is no exception.
+    """
+    parts = path[1:].split('/')
+    for count in range(len(parts) + 1):
+        here = '/' + '/'.join(parts[:count])
+        try:
+            info = lstat(here)
+        except FileNotFoundError:
+            return 'absent', here
+        except OSError:
+            return 'unsafe', here
+        good = stat.S_ISDIR(info.st_mode) if count < len(parts) else \
+            stat.S_ISREG(info.st_mode) and info.st_mode & stat.S_IXOTH
+        if not good or info.st_uid != 0 or info.st_mode & 0o022:
+            return 'unsafe', here
+    return None
 
 
 # ------------------------------------------------------------------------------------- the own user's lookup
