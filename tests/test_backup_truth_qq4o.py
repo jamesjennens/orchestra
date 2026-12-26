@@ -6,6 +6,12 @@ P3  a run older than the limit, or from the future, is not green in health and i
 P4  if the second half of the web state cannot be copied, the old pair stays byte for byte.
 P5  two halves of the web state from different runs are found by --require-complete.
 P6  restore-new says the time and the age of the backup every time, and warns when it lies in the future.
+P7  a degraded web state is not complete, and backup-copy does not write it over the one at the destination.
+P8  what is on disk counts, not the word of the record: task files without a manifest, recorded files.
+P9  a link, a broken link or a folder at the usual place of the web state is degraded, never absent.
+P10 a damaged or missing attachment makes its project degraded, and every command says how many.
+P11 health gives the reason when the backup is incomplete.
+P12 restore-new says that the task files of the backup failed, and does not end with 0.
 
 Everything goes through the commands (admin.py, office_service.health, office_verify) on a scratch runtime;
 bd and the native sync are stood in, so no database is needed.
@@ -204,7 +210,26 @@ class FailedPart(Runtime):
         self.backup('--all', interviews=['alpha'])
         line, code = self.health()
         self.assertIn(' backup=incomplete ', line)
+        self.assertRegex(line, r'reason=backup: alpha: .*interviews.*damaged')
         self.assertEqual(1, code)
+
+    def test_health_gives_the_reason_of_a_project_that_failed(self):
+        def project(root, name):
+            self.pair(name)
+            if name == 'beta':
+                raise RuntimeError('the sync was refused')
+            return 'native'
+        with mock.patch.object(admin, 'backup_project', side_effect=project):
+            self.admin('backup', '--all')
+        line, code = self.health()
+        self.assertEqual(1, code)
+        self.assertRegex(line, r'backup=incomplete .*reason=backup: beta: .*the sync was refused')
+        with mock.patch.object(admin, 'backup_project', side_effect=project):
+            self.admin('backup', 'beta')
+        self.assertRegex(self.health()[0], r'reason=backup: beta: ', 'a project comes before the scope of the run')
+        self.write_record(scope='named')
+        self.assertRegex(self.health()[0], r'backup=incomplete .*reason=backup: the last run was a named run')
+        self.assertLess(len(self.health()[0]), 400)
 
     def test_a_record_of_an_older_kit_is_read_and_its_failed_part_reported(self):
         record = self.write_record()
@@ -227,27 +252,75 @@ class FailedPart(Runtime):
             admin.write_backup_status(self.root, record)
 
 
-class LeftOutTaskFiles(Runtime):
-    """Ruling 2."""
+class DamagedAttachments(Runtime):
+    """P10 and ruling 11, which replaces ruling 2."""
 
-    def test_their_number_is_said_and_the_run_stays_complete(self):
-        self.pair('alpha')
-        summary = {'files': 3, 'bytes': 30, 'records': 5,
-                   'problems': [{'sha256': 'a' * 64, 'problem': 'damaged'}, {'sha256': 'b' * 64, 'problem': 'damaged'}]}
+    def setUp(self):
+        super().setUp()
+        import task_files
+        project = self.root / 'projects' / 'alpha'
+        self.blobs = []
+        for content in (b'good', b'to be damaged', b'to be lost'):
+            digest, size, _ = task_files.receive(io.BytesIO(content).read, len(content), project)
+            task_files._write_entry(project, {
+                'schema_version': 1, 'task': 't1', 'sha256': digest, 'name': 'a.bin', 'bytes': size,
+                'media_type': task_files.OPAQUE, 'direction': 'to-worker', 'note': None, 'by': 'coord',
+                'at': '2026-10-22T08:00:00Z', 'record_comment': 'c1', 'withdrawn': None})
+            stored = task_files.blob_path(project, digest)
+            self.blobs.append(stored)
+        self.blobs[1].write_bytes(b'TO BE DAMAGED')
+        self.blobs[2].unlink()
 
-        def files(root, name):
-            return summary if name == 'alpha' else {'files': 0, 'bytes': 0, 'records': 0, 'problems': [], 'absent': True}
-        with mock.patch.object(admin, 'backup_project', side_effect=lambda root, name: self.pair(name) or 'native'), \
-                mock.patch.object(admin, 'backup_task_files', side_effect=files):
-            code, out, err = self.admin('backup', '--all')
+    def run_all(self, *argv):
+        with mock.patch.object(admin, 'backup_project', side_effect=lambda root, name: self.pair(name) or 'native'):
+            return self.admin('backup', *(argv or ['--all']))
+
+    def test_the_project_is_degraded_and_the_run_complete(self):
+        code, out, err = self.run_all()
         self.assertEqual(0, code, err)
         self.assertEqual('complete', self.record()['status'])
+        self.assertIn('2 task files', self.record()['projects'][0].get('degraded', ''))
+        summary = next(line for line in out.splitlines() if line.startswith('Backed up'))
+        self.assertRegex(summary, r'1 degraded \(alpha: 2 task files')
+        self.assertIn('is complete.', summary)
+        self.web_state()
+        code, out, err = self.run_all('alpha')
+        self.assertEqual(0, code, err)
+        self.assertRegex(out.splitlines()[-1], r'alpha.*2 task files')
+
+    def test_backup_status_names_them_and_require_clean_refuses(self):
+        self.run_all()
         for argv in (['backup-status'], ['backup-status', '--require-complete']):
             code, out, err = self.admin(*argv)
             self.assertEqual(0, code, err)
             json.loads(out)                                                # stdout stays one JSON document
-            self.assertRegex(err, r'alpha: 2 task file')
-            self.assertNotIn('beta', err)
+            self.assertRegex(err, r'alpha: 2 task files')
+        code, _, err = self.admin('backup-status', '--require-clean')
+        self.assertNotEqual(0, code)
+        self.assertIn('alpha', err.splitlines()[-1])
+        target = Path(self.temp.name) / 'copy'
+        self.assertNotEqual(0, self.admin('backup-copy', str(target), '--require-clean')[0])
+        code, _, err = self.admin('backup-copy', str(target))
+        self.assertEqual(0, code, err)
+
+    def test_a_record_of_an_older_kit_that_only_counted_them(self):
+        record = self.write_record()
+        record['projects'][0]['task_files'] = {'status': 'complete', 'files': 1, 'bytes': 4, 'problems': 2,
+                                               'path': 'backups/alpha.task-files'}
+        self.write_record(projects=record['projects'])
+        self.assertRegex(self.admin('backup-status')[2], r'alpha: 2 task files')
+        self.assertNotEqual(0, self.admin('backup-status', '--require-clean')[0])
+
+    def test_health_stays_complete_and_says_the_number(self):
+        self.run_all()
+        line, code = self.health()
+        self.assertEqual(0, code)
+        self.assertIn(' backup=complete ', line)
+        self.assertRegex(line, r'alpha: 2 task files')
+
+    def test_a_restore_says_it(self):
+        self.run_all()
+        self.assertRegex(admin.restore_degraded_note(self.root, 'alpha', 'fresh') or '', r'2 task files')
 
 
 class CopyWithAFailedPart(Runtime):
@@ -464,8 +537,10 @@ class WebStatePair(Runtime):
 
     def test_without_an_older_records_copy_the_json_half_is_copied_as_before(self):
         self.web_state(records=False)
-        code, _, err = self.backup('--all')
-        self.assertEqual(0, code, err)
+        code, _, err = self.backup('--all')                                # ruling 10: at the usual place too
+        self.assertNotEqual(0, code, err)
+        self.assertEqual('degraded', self.record()['http_state']['status'])
+        self.assertIn('has no records file beside it', self.record()['http_state']['reason'])
         self.assertEqual([JSON_HALF], list(self.halves()))
         lone = self.web_state('{"day": "named"}', records=False, folder=Path(self.temp.name) / 'named')
         code, _, err = self.backup('--all', '--http-state', str(lone))
@@ -526,9 +601,175 @@ class WebStatePair(Runtime):
         for item in record['http_state']['files']:
             item.pop('sha256', None)
         (self.backups / admin.BACKUP_STATUS_NAME).write_text(json.dumps(record), encoding='utf-8')
-        (self.backups / JSON_HALF).write_bytes(b'other bytes')
+        kept = (self.backups / JSON_HALF).read_bytes()
+        (self.backups / JSON_HALF).write_bytes(bytes(reversed(kept)))
         code, _, err = self.admin('backup-status', '--require-complete')
         self.assertEqual(0, code, err)
+        (self.backups / JSON_HALF).write_bytes(kept + b' ')                # ruling 9: the size it does have counts
+        self.assertNotEqual(0, self.admin('backup-status', '--require-complete')[0])
+        for item in record['http_state']['files']:
+            item.pop('bytes', None)
+        (self.backups / admin.BACKUP_STATUS_NAME).write_text(json.dumps(record), encoding='utf-8')
+        code, _, err = self.admin('backup-status', '--require-complete')
+        self.assertEqual(0, code, err)
+
+
+class UsualPlace(WebStatePair):
+    """P9 and ruling 10: what lies at <root>/http-state.json and is no regular file."""
+
+    def assert_degraded(self, words):
+        code, _, err = self.backup('--all')
+        self.assertNotEqual(0, code)
+        entry = self.record()['http_state']
+        self.assertEqual('degraded', entry['status'])
+        self.assertRegex(entry['reason'], words)
+
+    def test_a_link_a_broken_link_and_a_folder(self):
+        before = self.first_pair()
+        live = self.root / JSON_HALF
+        elsewhere = self.root / 'elsewhere.json'
+        live.rename(elsewhere)
+        live.symlink_to(elsewhere)
+        self.assert_degraded('link')
+        elsewhere.unlink()
+        self.assert_degraded('link')
+        live.unlink()
+        live.mkdir()
+        self.assert_degraded('not a regular file')
+        self.assertEqual(before, self.halves())
+        live.rmdir()
+        code, _, err = self.backup('--all')
+        self.assertEqual(0, code, err)
+        self.assertEqual('absent', self.record()['http_state']['status'])
+        self.assertEqual(0, self.admin('backup-status', '--require-complete')[0], 'absent is no problem')
+
+
+for _name in [name for name in dir(WebStatePair) if name.startswith('test_')]:
+    setattr(UsualPlace, _name, None)                                       # its fixtures only
+
+
+class CopyLeavesWhatIsBad(Runtime):
+    """P7, P8 and rulings 8 and 9."""
+
+    def good_copy(self):
+        self.web_state()
+        self.assertEqual(0, self.backup('--all')[0])
+        self.target = Path(self.temp.name) / 'off-machine'
+        code, _, err = self.admin('backup-copy', str(self.target))
+        self.assertEqual(0, code, err)
+
+    def tree(self, *names):
+        return {str(path.relative_to(self.target)): path.read_bytes() for name in names
+                for path in ([self.target / name] if (self.target / name).is_file() else sorted((self.target / name).rglob('*')))
+                if path.is_file()}
+
+    def assert_left(self, words, *kept):
+        """backup-copy copies both pairs, leaves ``kept`` and the completeness record, says so, is not 0."""
+        for name in ('alpha', 'beta'):
+            (self.backups / name / 'native.bin').write_bytes(b'new native ' + name.encode())
+        before = self.tree(admin.BACKUP_STATUS_NAME, *kept)
+        code, out, err = self.admin('backup-copy', str(self.target))
+        self.assertNotEqual(0, code)
+        self.assertRegex(err, r'(?m)^backup-copy skipped .*' + words)
+        self.assertRegex(err.splitlines()[-1], words)
+        self.assertEqual(before, self.tree(admin.BACKUP_STATUS_NAME, *kept))
+        for name in ('alpha', 'beta'):
+            self.assertEqual(b'new native ' + name.encode(), (self.target / name / 'native.bin').read_bytes())
+        run = json.loads((self.target / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+        self.assertEqual(('partial', ['alpha', 'beta'], []),
+                         (run['status'], [item['name'] for item in run['copied']], run['skipped']))
+        self.assertRegex(json.dumps(run['left']), words)
+        admin.validate_backup_copy_run(run)
+        code, _, err = self.admin('backup-status', '--require-complete')
+        self.assertNotEqual(0, code)
+        self.assertRegex(err, words)
+        for argv in (['backup-status', '--require-clean'], ['backup-copy', str(self.target), '--all-or-nothing']):
+            self.assertNotEqual(0, self.admin(*argv)[0], argv)
+        self.assertEqual(before, self.tree(admin.BACKUP_STATUS_NAME, *kept))
+
+    def test_a_degraded_web_state_is_not_copied(self):
+        self.good_copy()
+        named = self.web_state('{"day": "bad"}', records=False, folder=Path(self.temp.name) / 'named')
+        for name in (JSON_HALF, RECORDS_HALF):
+            (self.backups / name).unlink()
+        self.assertNotEqual(0, self.backup('--all', '--http-state', str(named))[0])
+        self.assertTrue((self.backups / JSON_HALF).is_file())
+        self.assert_left('web state', JSON_HALF, RECORDS_HALF)
+
+    def test_a_web_state_that_is_not_the_recorded_one_is_not_copied(self):
+        self.good_copy()
+        (self.backups / RECORDS_HALF).write_bytes(b'x' * (self.backups / RECORDS_HALF).stat().st_size)
+        self.assert_left('web state', JSON_HALF, RECORDS_HALF)
+
+    def task_files_folder(self, manifest=True, content=b'one'):
+        folder = self.backups / 'alpha.task-files'
+        folder.mkdir(exist_ok=True)
+        (folder / 'blob').write_bytes(content)
+        path = folder / 'manifest.json'
+        if manifest:
+            path.write_text(json.dumps({'schema_version': 1, 'blobs': [], 'record_files': []}), encoding='utf-8')
+        elif path.exists():
+            path.unlink()
+
+    def test_task_files_without_a_manifest_are_left(self):
+        self.task_files_folder()
+        self.good_copy()
+        self.assertTrue((self.target / 'alpha.task-files' / 'manifest.json').is_file())
+        self.task_files_folder(manifest=False, content=b'half')
+        self.assert_left('task files', 'alpha.task-files')
+
+    def record_family(self, part):
+        """alpha gets a ROOMS, INTERVIEWS or STANDARDS family that its record names, and the good copy is made."""
+        self.web_state()
+        self.assertEqual(0, self.backup('--all')[0])
+        names = ['alpha.%s.json' % part, 'alpha.%s.last-complete.json' % part]
+        for name in names:
+            (self.backups / name).write_text('{"generation": 1}', encoding='utf-8')
+        record = self.record()
+        record['projects'][0][part] = {'file': 'backups/' + names[0], 'sha256': sha(self.backups / names[0]),
+                                       'last_complete': {'file': 'backups/' + names[1], 'sha256': sha(self.backups / names[1])}}
+        (self.backups / admin.BACKUP_STATUS_NAME).write_text(json.dumps(record), encoding='utf-8')
+        self.target = Path(self.temp.name) / 'off-machine'
+        code, _, err = self.admin('backup-copy', str(self.target))
+        self.assertEqual(0, code, err)
+        self.assertEqual(0, self.admin('backup-status', '--require-complete')[0])
+        return names
+
+    def assert_family(self, part):
+        names = self.record_family(part)
+        for name in names:
+            path = self.backups / name
+            good = path.read_bytes()
+            with self.subTest(file=name, fault='other bytes'):
+                path.write_text('{"generation": 2}', encoding='utf-8')
+                self.assert_left(part, *names)
+            with self.subTest(file=name, fault='missing'):
+                path.unlink()
+                self.assert_left(part, *names)
+            with self.subTest(file=name, fault='a link'):
+                (self.backups / 'real').write_bytes(good)
+                path.symlink_to(self.backups / 'real')
+                self.assert_left(part, *names)
+            path.unlink()
+            path.write_bytes(good)
+
+    def test_recorded_rooms_that_are_not_there(self):
+        self.assert_family('rooms')
+
+    def test_recorded_interviews_that_are_not_there(self):
+        self.assert_family('interviews')
+
+    def test_recorded_standards_that_are_not_there(self):
+        self.assert_family('standards')
+
+    def test_a_record_that_names_less_is_no_fault(self):
+        names = self.record_family('rooms')
+        record = self.record()
+        del record['projects'][0]['rooms']
+        (self.backups / admin.BACKUP_STATUS_NAME).write_text(json.dumps(record), encoding='utf-8')
+        (self.backups / names[0]).write_text('{"generation": 2}', encoding='utf-8')
+        self.assertEqual(0, self.admin('backup-status', '--require-complete')[0])
+        self.assertEqual(0, self.admin('backup-copy', str(self.target))[0])
 
 
 class RestoreSaysTheAge(Runtime):
@@ -550,6 +791,7 @@ class RestoreSaysTheAge(Runtime):
                 mock.patch.object(admin, 'run_bd', side_effect=lambda root, name, args, **more: 'restored'):
             code, out, err = self.admin('restore-new', 'alpha', 'fresh', *extra)
         self.assertIn('Restored only into the newly created project', out, err)
+        self.code = code
         return out, err
 
     def entry_at(self, when):
@@ -599,6 +841,32 @@ class RestoreSaysTheAge(Runtime):
         text = admin.restore_http_state(self.root, credentials='keep', now=when + 2 * HOUR)
         self.assertIn('2 h 00 min old', text)
         self.assertNotIn('in the future', text)
+
+    def test_failed_task_files_of_the_backup_are_said_and_the_restore_does_not_end_with_0(self):
+        """P12 and ruling 13: with no folder, with the files of an earlier backup, and with half a folder."""
+        import task_files
+        record = self.write_record()
+        record['projects'][0]['task_files'] = {'status': 'failed', 'reason': 'no space left'}
+        self.write_record(projects=record['projects'], status='incomplete')
+        folder = self.backups / 'alpha.task-files'
+        for state in ('absent', 'earlier', 'half'):
+            with self.subTest(folder=state):
+                import shutil
+                shutil.rmtree(str(self.root / 'projects' / 'fresh'), ignore_errors=True)
+                if state == 'earlier':
+                    folder.mkdir()
+                    task_files._write_json(folder / task_files.MANIFEST,
+                                           {'schema_version': 1, 'blobs': [], 'record_files': []})
+                elif state == 'half':
+                    (folder / task_files.MANIFEST).unlink()
+                out, err = self.restore()
+                self.assertNotEqual(0, self.code)
+                self.assertRegex(err, r'alpha.*task files.*failed.*no space left')
+        self.write_record()
+        folder.rmdir()
+        shutil.rmtree(str(self.root / 'projects' / 'fresh'), ignore_errors=True)
+        self.restore()
+        self.assertEqual(0, self.code)
 
     def test_a_later_run_that_failed_does_not_make_the_old_backup_look_new(self):
         """The guard puts the last complete sidecar back; its file time stays that of the backup it belongs to."""
