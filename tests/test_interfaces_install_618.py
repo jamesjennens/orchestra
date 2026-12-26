@@ -402,6 +402,59 @@ class TheInstaller(office.ReleaseFixture):
         self.assertIn('interfaces.json', back.stdout)
         self.assertIsNone(self.record())
 
+    # -- the tool alone, without its companion (C1; kittrial-rzpl) ------------------------
+
+    def two_installed_and_the_tool_alone(self):
+        """r1 then r2 installed (r2 current, r1 previous), and office_release.py copied to a folder of its own."""
+        import shutil
+        for build_id in ('r1', 'r2'):
+            done = self.install(self.release(build_id))
+            self.assertEqual(0, done.returncode, done.stderr)
+        self.assertEqual(('releases/r2', 'releases/r1'), self.both_links())
+        alone = self.base / 'alone'
+        alone.mkdir()
+        shutil.copy(str(ROOT / 'tools' / 'office_release.py'), str(alone / 'office_release.py'))
+        return alone / 'office_release.py'
+
+    def run_alone(self, tool, *args):
+        import subprocess
+        return subprocess.run([sys.executable, '-I', str(tool), *map(str, args)], capture_output=True, text=True,
+                              env=dict(os.environ, TMPDIR=str(self.scratch)))
+
+    def both_links(self):
+        return tuple(os.readlink(str(self.root / name)) for name in ('current', 'previous'))
+
+    def test_the_tool_alone_says_it_needs_its_companion_and_still_rolls_back(self):
+        # The docs publish "this installation tool" as a file: without interfaces_manifest.py beside it, an install
+        # is refused with a sentence (no traceback) and the way back still works (C1), to a release that can be used
+        # (kittrial-rzpl: rollback checks it first).
+        tool = self.two_installed_and_the_tool_alone()
+        needing = self.base / 'im2.json'
+        needing.write_text(json.dumps(needs()), encoding='utf-8')
+        said = self.run_alone(tool, 'check-interfaces', '--release', needing, '--installed', self.records)
+        self.assertEqual(1, said.returncode)
+        self.assertIn('interfaces_manifest.py', said.stderr)
+        self.assertNotIn('Traceback', said.stderr)
+        record = self.record()
+        back = self.run_alone(tool, 'rollback', '--install-root', self.root)
+        self.assertEqual(0, back.returncode, back.stderr)
+        self.assertEqual(('releases/r1', 'releases/r2'), self.both_links())
+        self.assertIn('record was not updated', back.stdout)
+        self.assertEqual(record, self.record())                  # as the warning says
+
+    def test_the_tool_alone_does_not_go_back_to_a_release_without_a_manifest(self):
+        # The other side (kittrial-rzpl): the check of the release gone back to needs no companion either.
+        tool = self.two_installed_and_the_tool_alone()
+        (self.root / 'releases' / 'r1' / 'manifest.json').unlink()
+        refused = self.run_alone(tool, 'rollback', '--install-root', self.root)
+        self.assertEqual(('releases/r2', 'releases/r1'), self.both_links(), 'rollback switched to a release without a manifest')
+        self.assertEqual(1, refused.returncode, refused.stdout + refused.stderr)
+        self.assertIn('Nothing was changed: the release to go back to, r1, cannot be used', refused.stderr)
+        self.assertIn('the release has no manifest', refused.stderr)
+        self.assertIn('manifest.json is missing', refused.stderr)
+        self.assertNotIn('Errno', refused.stderr)
+        self.assertNotIn('Traceback', refused.stderr)
+
 
 class TheCommands(unittest.TestCase):
     def setUp(self):
@@ -457,34 +510,6 @@ class TheCommands(unittest.TestCase):
         bad.write_text('{"schema_version": 1}')
         self.assertNotEqual(0, self.run_tool('register-installed', '--interfaces', bad, '--installed', self.base / 'x').returncode)
         self.assertFalse((self.base / 'x').exists())
-
-    @unittest.skipUnless(sys.platform.startswith('linux'),
-                         'the installer switches releases with symlink renames (current, previous): Linux only, '
-                         'as the office release tests')
-    def test_the_tool_alone_says_it_needs_its_companion_and_still_rolls_back(self):
-        # The docs publish "this installation tool" as a file: without interfaces_manifest.py beside it, an install
-        # is refused with a sentence (no traceback) and the way back still works (C1).
-        import shutil
-        alone = self.base / 'alone'
-        alone.mkdir()
-        shutil.copy(str(ROOT / 'tools' / 'office_release.py'), str(alone / 'office_release.py'))
-        import subprocess
-        said = subprocess.run([sys.executable, '-I', str(alone / 'office_release.py'), 'check-interfaces',
-                               '--release', self.file('im2.json', needs()), '--installed', self.records],
-                              capture_output=True, text=True)
-        self.assertEqual(1, said.returncode)
-        self.assertIn('interfaces_manifest.py', said.stderr)
-        self.assertNotIn('Traceback', said.stderr)
-        root = self.base / 'root'
-        (root / 'releases' / 'r1').mkdir(parents=True)
-        (root / 'releases' / 'r2').mkdir(parents=True)
-        os.symlink('releases/r2', str(root / 'current'))
-        os.symlink('releases/r1', str(root / 'previous'))
-        back = subprocess.run([sys.executable, '-I', str(alone / 'office_release.py'), 'rollback', '--install-root', root],
-                              capture_output=True, text=True)
-        self.assertEqual(0, back.returncode, back.stderr)
-        self.assertEqual('releases/r1', os.readlink(str(root / 'current')))
-        self.assertIn('record was not updated', back.stdout)
 
     def test_no_vector_runner_in_the_check(self):
         # Q3: check-interfaces never runs vectors; the kit ships none, so its installer runs none (C2 dropped).

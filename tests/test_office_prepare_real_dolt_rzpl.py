@@ -4,9 +4,10 @@ prepare asks ``dolt config --global --get KEY`` and adds a setting when the answ
 an empty answer or another value. tests/test_office_repeat_rzpl.py checks that with a stand-in dolt; this module
 runs the same steps with a real dolt, so the stand-in's answers are checked against the program itself.
 
-Start it as it is: ``python3 -m unittest -v tests.test_office_prepare_real_dolt_rzpl``. It takes the dolt on PATH,
-or the one named in ORCHESTRA_REAL_DOLT, and is skipped without one. bd stays a stand-in. Nothing is written
-outside a temporary folder: HOME and DOLT_ROOT_PATH are the runtime's own (admin.environment).
+Start it as it is: ``python3 -m unittest -v tests.test_office_prepare_real_dolt_rzpl``. It takes the dolt
+named in ORCHESTRA_REAL_DOLT, else the one beside the bd that ORCHESTRA_BD_BIN names (CI has it there), else the one
+on PATH, and is skipped without one. bd stays a stand-in. Nothing is written outside a temporary folder: HOME and
+DOLT_ROOT_PATH are the runtime's own (admin.environment).
 """
 import contextlib
 import io
@@ -26,11 +27,24 @@ if str(ROOT) not in sys.path:
 
 from tests.test_office_repeat_rzpl import DOLT_SETTINGS, FAKE_BD, MARK  # noqa: E402
 
-DOLT = os.environ.get('ORCHESTRA_REAL_DOLT') or shutil.which('dolt')
+
+def real_dolt():
+    named = os.environ.get('ORCHESTRA_REAL_DOLT')
+    if named:
+        return named
+    bd = os.environ.get('ORCHESTRA_BD_BIN')
+    if bd:
+        beside = Path(bd).expanduser().resolve().with_name('dolt')       # as tests/run_ci.py finds it
+        if beside.is_file() and os.access(str(beside), os.X_OK):
+            return str(beside)
+    return shutil.which('dolt')
+
+
+DOLT = real_dolt()
 
 
 @unittest.skipUnless(sys.platform.startswith('linux') and DOLT,
-                     'needs a real dolt: put it on PATH, or name it in ORCHESTRA_REAL_DOLT')
+                     'needs a real dolt: name it in ORCHESTRA_REAL_DOLT, have it beside ORCHESTRA_BD_BIN, or put it on PATH')
 class RealDoltSettings(unittest.TestCase):
     def setUp(self):
         import office_service

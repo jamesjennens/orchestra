@@ -657,8 +657,12 @@ class BootstrapPinTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'unmanaged binary'):
             self.install(root, self.release)
         receipt.write_text('{not json', encoding='utf-8')
-        with self.assertRaises(ValueError):
-            self.install(root, self.release)
+        try:
+            answer = self.install(root, self.release)
+        except (Exception, SystemExit) as error:               # noqa: BLE001 - what it raised is judged below
+            answer = error
+        self.assertIsInstance(answer, SystemExit, repr(answer))
+        self.assertRegex(str(answer), 'receipt .* is damaged')
         if not hasattr(os, 'mkfifo'):
             self.skipTest('FIFOs unavailable')
         receipt.unlink()
@@ -674,7 +678,8 @@ class BootstrapPinTests(unittest.TestCase):
         worker.join(3)
         self.assertFalse(worker.is_alive(), 'an installed receipt FIFO blocked bootstrap')
         self.assertEqual(len(result), 1)
-        self.assertIsInstance(result[0], ValueError)
+        self.assertIsInstance(result[0], SystemExit)
+        self.assertIn('not a regular file', str(result[0]))
 
     def test_a_download_is_only_ever_the_release_pin(self):
         """With no bundled archives the url of "bd" is fetched; the static pin has none and is never accepted for it."""

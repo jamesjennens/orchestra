@@ -259,6 +259,9 @@ def main():
             sys.exit('Source backup missing')
         if src in names('restore-fail'):
             sys.exit('restore of %s failed (fixture)' % src)
+        if src in names('restore-exit'):
+            print('restored %s, and something after it was not done (fixture)' % src)
+            sys.exit(int((fake / 'restore-exit-code').read_text()))
         if src in names('restore-hang'):
             (fake / 'restore-started').write_text(src)
             time.sleep(60)
@@ -4376,6 +4379,12 @@ with open(os.path.join(os.environ['FAKE_DIR'], 'calls.log'), 'a') as log:
 """
 
 
+def names_of_copy(copy):
+    """The complete projects a stored copy lists, in their order."""
+    record = json.loads((Path(copy) / 'backup-status.json').read_text())
+    return sorted(entry['name'] for entry in record['projects'])
+
+
 def snapshot(top):
     """Every entry under ``top``: its kind, bytes and inode (a finished data folder must come out the same)."""
     found = {}
@@ -4476,6 +4485,34 @@ class SetupAgainRzpl(SetupRig):
         self.assertIn('one person and their agents', explained)
 
 
+class SetupUnderTheLockRzpl(SetupRig):
+    """Round 2, point 8: setup holds BASE/orc.lock; it may run while the service runs."""
+
+    def test_8_setup_waits_for_another_command(self):
+        import fcntl
+        fd = os.open(str(self.m.base / 'orc.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            setup = popen(self.m, 'setup')
+            time.sleep(2)
+            waited, calls = setup.poll() is None, self.rig.calls()
+        finally:
+            os.close(fd)
+        rc, out, err = finish(setup)
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(waited, 'setup did not wait for the command that holds orc.lock')
+        self.assertEqual(calls, [], 'setup worked while another command held orc.lock')
+
+    def test_8_setup_while_the_service_runs_switches_the_rule_on(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.service_running()
+        self.m.conf(INDEPENDENT_APPROVAL='on')
+        result = self.m.run('setup')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIs(self.deployment().get('independent_approval'), True)
+        self.assertTrue(self.m.is_running())
+
+
 class ApprovalStatusRzpl(SetupRig):
     """P9: status says which approval rule is on, from what runs, not from orc.conf."""
 
@@ -4516,6 +4553,17 @@ class ApprovalStatusRzpl(SetupRig):
 
 class ApprovalAtStartRzpl(SetupRig):
     """P7: start switches the rule on before the service answers its first request."""
+
+    def test_8_start_refuses_another_word_before_it_writes_anything(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.role('primary 1 2026-12-22T00:00:00Z')
+        self.m.conf(INDEPENDENT_APPROVAL='maybe', SINGLE_MACHINE='yes')
+        (self.m.base / 'orc.lock').unlink(missing_ok=True)
+        before = snapshot(self.m.base)
+        result = self.m.run('start', '--spare-is-stopped', 'fixture')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('INDEPENDENT_APPROVAL in orc.conf must be on or off', text(result))
+        self.assertEqual(snapshot(self.m.base), before)
 
     def test_p7_start_switches_it_on_before_the_service_starts(self):
         self.assertEqual(self.m.run('setup').returncode, 0)
@@ -4565,10 +4613,58 @@ class TakeOverRuleAndOperatorsRzpl(TakeOverBase):
         for line in self.restores():
             self.assertIn('--restore-operators', line)
             self.assertIn('--reason take-over from copy %s' % self.stamp, line)
-        last = result.stdout.decode().strip().splitlines()[-6:]
+        last = result.stdout.decode().strip().splitlines()[-7:]
         named = [line for line in last if 'Operators restored' in line]
         self.assertEqual(len(named), 1, last)
         self.assertIn('opsone, opstwo', named[0])
+
+    def printed(self, action):
+        """The admin.py commands with ``action`` in what take-over printed, as a shell would read them."""
+        import shlex
+        base = str(self.s.base)
+        head = [base + '/install/current/python-runtime/python/bin/python3.12', base + '/install/current/kit/admin.py',
+                '--root', base + '/runtime']
+        found = []
+        for line in self.out.splitlines():
+            at = line.find("'%s' '%s' --root '%s' %s " % (head[0], head[1], head[3], action))
+            if at >= 0:
+                words = shlex.split(line[at:].split('  (')[0].rstrip('.'))
+                self.assertEqual(words[:4], head)
+                found.append(words[4:])
+        return found
+
+    def test_6_an_operator_removed_after_the_copy_is_named_with_the_command_that_removes_one(self):
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.out = result.stdout.decode()
+        lines = [line for line in self.out.splitlines()
+                 if 'an operator removed on the former primary after copy %s' % self.stamp in line]
+        self.assertEqual(len(lines), 1, self.out)
+        self.assertEqual(self.printed('operators remove'),
+                         [['operators', 'remove', 'NAME', '--confirm-revoke', '--actor', 'OPERATOR', '--reason', 'TEXT']])
+        self.assertEqual(self.printed('coordinator-rules on'),
+                         [['coordinator-rules', 'on', '--rule', 'independent_approval', '--actor', 'NAME']])
+
+    def test_6_the_command_that_adds_an_operator_is_complete(self):
+        result = self.s.run('take-over', '--revoke-credentials')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.out = result.stdout.decode()
+        self.assertEqual(self.printed('operators add'),
+                         [['operators', 'add', 'NAME', '--actor', 'OPERATOR', '--reason', 'TEXT']])
+
+    def test_m6_only_exit_3_of_a_restore_is_accepted_and_only_when_operators_were_asked_for(self):
+        listed = names_of_copy(self.s.base / 'copies' / self.stamp)
+        self.assertGreaterEqual(len(listed), 2, listed)
+        # 3: the operators were not re-granted. 4: a part of the project (files, interviews) was not restored.
+        for args, code in ((['--revoke-credentials'], 3), (['--revoke-credentials'], 4), ([], 4), ([], 1)):
+            for name in (listed[0], listed[-1]):                # the last one also restores the web state: a line of its own
+                with self.subTest(args=args, code=code, project=name):
+                    (self.rig.fake / 'restore-exit').write_text(name + '\n')
+                    (self.rig.fake / 'restore-exit-code').write_text(str(code))
+                    result = self.s.run('take-over', *args)
+                    self.assertNotEqual(result.returncode, 0, text(result))
+                    self.assertIn('the restore of %s' % name, text(result))
+                    self.assert_left_as_spare()
 
     def test_p8_revoke_credentials_leaves_the_operators_out_and_says_so(self):
         result = self.s.run('take-over', '--revoke-credentials')

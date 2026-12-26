@@ -13,7 +13,6 @@ The orc.sh side (P1 through setup, P7, P8, P9) is in tests/test_office_orc_sh.py
 stand-in programs in a temporary folder; nothing needs a real bd or dolt.
 """
 import contextlib
-import fcntl
 import hashlib
 import io
 import json
@@ -25,6 +24,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+try:
+    import fcntl
+except ImportError:                 # Windows: the module loads, and its classes are skipped
+    fcntl = None
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -32,6 +36,7 @@ if str(ROOT) not in sys.path:
 from tests.test_office_release import ReleaseFixture, sha, tar_bytes  # noqa: E402
 
 LINUX = sys.platform.startswith('linux')
+AS_ROOT = hasattr(os, 'geteuid') and os.geteuid() == 0      # asked in skip decorators, on every platform
 MARK = 'prepare.unfinished'
 DOLT_SETTINGS = {'metrics.disabled': 'true', 'user.name': 'Orchestra service', 'user.email': 'orchestra@localhost'}
 
@@ -239,12 +244,28 @@ class PrepareAgain(unittest.TestCase):
     def test_p1_another_port_is_refused_once_something_is_in_the_runtime(self):
         self.break_at('bd-metrics')
         self.assertIsNotNone(self.attempt(13399))
-        (self.root/'projects'/'alpha').mkdir()
-        refused = self.attempt(13411)
+        for folder in ('projects', 'data'):                      # one of the two is enough
+            with self.subTest(folder=folder):
+                (self.root/folder/'alpha').mkdir()
+                refused = self.attempt(13411)
+                self.assertIsInstance(refused, ValueError)
+                self.assertIn('13399', str(refused))
+                self.assertTrue((self.root/MARK).is_file())
+                self.assertEqual(json.loads((self.root/'deployment.private.json').read_text())['port'], 13399)
+                (self.root/folder/'alpha').rmdir()
+
+    def test_m4_a_mark_that_is_a_link_to_nowhere_still_says_unfinished(self):
+        self.assertIsNone(self.attempt())
+        (self.root/MARK).symlink_to(self.base/'nowhere')
+        self.assertIn('did not finish', str(self.office_service.unfinished(self.root)))
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = self.office_service.main(['health', '--root', str(self.root), '--port', '10999'])
+        self.assertEqual(code, 1)
+        self.assertIn('did not finish', err.getvalue())
+        refused = self.attempt()
         self.assertIsInstance(refused, ValueError)
-        self.assertIn('13399', str(refused))
-        self.assertTrue((self.root/MARK).is_file())
-        self.assertEqual(json.loads((self.root/'deployment.private.json').read_text())['port'], 13399)
+        self.assertIn('is not a file of this kit', str(refused))
 
     def test_p1_run_and_health_refuse_an_unfinished_runtime_with_one_sentence(self):
         self.break_at('bd-version')
@@ -489,6 +510,442 @@ class OtherBuildOfBd(PinnedArchives, unittest.TestCase):
         self.assertEqual(json.loads(store.read_text()) if store.is_file() else {}, DOLT_SETTINGS)
 
 
+def no_raw_error(test, text):
+    """No answer shows a traceback or a bare error number."""
+    test.assertNotIn('Traceback', text)
+    test.assertNotRegex(text, r'\[Errno -?\d+\]')
+
+
+@unittest.skipUnless(LINUX, 'bootstrap installs Linux binaries only')
+class BootstrapRig(PinnedArchives, unittest.TestCase):
+    """bootstrap.install in this process; no tests of its own."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.pins()
+        self.root = self.base/'runtime'
+        self.first = self.assets(self.base/'release-1', self.release)
+        self.second = self.assets(self.base/'release-2', self.static)
+
+    def attempt(self, assets):
+        """As install, and any other exception is the answer too: (what it printed, the exception or None)."""
+        printed = io.StringIO()
+        with self.lock_patch(), contextlib.redirect_stdout(printed):
+            try:
+                self.bootstrap.install(self.root, asset_dir=assets)
+            except (Exception, SystemExit) as error:           # noqa: BLE001 - what it raised is the test's to judge
+                return printed.getvalue(), error
+        return printed.getvalue(), None
+
+    def refused(self, assets):
+        said, error = self.attempt(assets)
+        self.assertIsInstance(error, SystemExit, 'not refused with a sentence: %r %s' % (error, said))
+        no_raw_error(self, str(error))
+        self.assertEqual(len(str(error).splitlines()), 1, error)
+        return str(error)
+
+    def slow(self, *names):
+        """The programs called ``names`` do not answer in time: subprocess.run says so without the wait."""
+        real = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if Path(str(command[0])).name in names and list(command[1:]) == ['--version']:
+                raise subprocess.TimeoutExpired(command, kwargs.get('timeout'))
+            return real(command, *args, **kwargs)
+        return mock.patch.object(subprocess, 'run', run)
+
+
+class SlowBd(BootstrapRig):
+    """Round 2, P1: three answers of a bd that is tried. Only "cannot start" replaces."""
+
+    def test_p1_a_bd_that_does_not_answer_in_time_is_kept(self):
+        self.assertIsNone(self.attempt(self.first)[1])
+        before = tree(self.root)
+        with self.slow('bd'):
+            said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        self.assertEqual(tree(self.root), before, 'a bd that is only slow was replaced')
+        about = [line for line in said.splitlines() if 'did not answer in time' in line]
+        self.assertEqual(len(about), 1, said)
+        self.assertIn('kept', about[0])
+
+    def test_p1_a_new_bd_that_does_not_answer_in_time_replaces_nothing(self):
+        self.assertIsNone(self.attempt(self.first)[1])
+        before = tree(self.root)
+        with self.slow('.bd.new'):
+            said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        after = tree(self.root)
+        after.pop('office-service.lock', None)
+        self.assertEqual(after, before)
+        about = [line for line in said.splitlines() if 'did not answer in time' in line]
+        self.assertEqual(len(about), 1, said)
+        self.assertIn('kept', about[0])
+
+    def test_p1_a_machine_without_room_for_a_process_says_nothing_about_bd(self):
+        self.assertIsNone(self.attempt(self.first)[1])
+        before = tree(self.root)
+        real = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if Path(str(command[0])).name == 'bd':
+                raise OSError(11, 'Resource temporarily unavailable (fixture)')
+            return real(command, *args, **kwargs)
+        with mock.patch.object(subprocess, 'run', run):
+            said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        self.assertEqual(tree(self.root), before, 'a bd that could not be tried was replaced')
+
+    def test_p1_the_try_leaves_the_runtime_as_it_was_its_times_too(self):
+        self.pins(release=self.STARTS + b'# release\n')
+        first = self.assets(self.base/'release-a', self.release)
+        second = self.assets(self.base/'release-b', self.static)
+        self.assertIsNone(self.attempt(first)[1])
+
+        def times():
+            return {str(p): p.lstat().st_mtime_ns for p in [self.root] + sorted(self.root.rglob('*'))}
+        old = 1_600_000_000
+        for path in [self.root] + sorted(self.root.rglob('*')):
+            os.utime(str(path), (old, old))
+        before = times()
+        self.assertIsNone(self.attempt(second)[1])            # the old bd is tried, and starts
+        self.assertEqual(times(), before)
+
+    def test_m1_the_other_build_of_another_version_replaces_nothing(self):
+        self.lock['bd_static']['version'] = '1.2.3'
+        self.assertIsNone(self.attempt(self.first)[1])
+        before = tree(self.root)
+        said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        self.assertEqual(tree(self.root), before, 'bd 1.2.2 was replaced by a bd of another version')
+
+
+class ServiceLockDuringReplacement(BootstrapRig):
+    """Round 2, P3: office-service.lock is held from the first look until the receipt is written."""
+
+    def test_p3_the_lock_is_held_at_every_step_of_a_replacement(self):
+        self.assertIsNone(self.attempt(self.first)[1])
+        lock = self.root/'office-service.lock'
+        self.assertFalse(lock.exists())
+        steps = []
+
+        def look(step):
+            free = True
+            if lock.is_file():
+                fd = os.open(str(lock), os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    free = False
+                finally:
+                    os.close(fd)
+            steps.append((step, 'free' if free else 'held'))
+        real_replace, real_run = os.replace, subprocess.run
+
+        def replace(source, target, *args, **kwargs):
+            look('before ' + Path(str(target)).name)
+            done = real_replace(source, target, *args, **kwargs)
+            look('after ' + Path(str(target)).name)
+            return done
+
+        def run(command, *args, **kwargs):
+            if Path(str(command[0])).name == '.bd.new':
+                look('try')
+            return real_run(command, *args, **kwargs)
+        with mock.patch.object(os, 'replace', replace), mock.patch.object(subprocess, 'run', run):
+            said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        self.assertEqual((self.root/'bin'/'bd').read_bytes(), self.STARTS)
+        self.assertEqual(steps, [('try', 'held'), ('before bd', 'held'), ('after bd', 'held'),
+                                 ('before bd.receipt.json', 'held'), ('after bd.receipt.json', 'held')])
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        steps.clear()
+        look('end')
+        self.assertEqual(steps, [('end', 'free')])
+
+
+class NoLinkIsFollowed(BootstrapRig):
+    """Round 2, P4: a link, or anything that is no regular file, gets no receipt and is refused."""
+
+    def test_p4_a_link_in_the_place_of_a_program_is_refused(self):
+        body = {'bd': self.STARTS, 'dolt': self.DOLT}
+        for name in ('bd', 'dolt'):
+            for how in ('to the right bytes', 'to nowhere', 'with a valid receipt'):
+                with self.subTest(program=name, link=how):
+                    import shutil
+                    shutil.rmtree(str(self.root), ignore_errors=True)
+                    self.assertIsNone(self.attempt(self.second)[1])
+                    program, receipt = self.root/'bin'/name, self.root/'bin'/(name + '.receipt.json')
+                    program.unlink()
+                    if how != 'with a valid receipt':
+                        receipt.unlink()
+                    outside = self.base/('outside-' + name)
+                    outside.write_bytes(body[name])
+                    outside.chmod(0o755)
+                    program.symlink_to(self.base/'nowhere' if how == 'to nowhere' else outside)
+                    before = tree(self.root)
+                    self.assertIn('symbolic link', self.refused(self.second))
+                    self.assertEqual(tree(self.root), before)
+                    self.assertFalse((self.base/'nowhere').exists())
+
+    def test_p4_a_link_in_the_place_of_a_receipt_is_refused(self):
+        self.assertIsNone(self.attempt(self.second)[1])
+        receipt = self.root/'bin'/'bd.receipt.json'
+        outside = self.base/'outside.json'
+        os.replace(str(receipt), str(outside))
+        for target in (outside, self.base/'nowhere'):
+            with self.subTest(target=target.name):
+                if os.path.lexists(str(receipt)):
+                    receipt.unlink()
+                receipt.symlink_to(target)
+                before = tree(self.root)
+                self.assertIn('symbolic link', self.refused(self.second))
+                self.assertEqual(tree(self.root), before)
+
+    def test_p4_a_folder_or_a_socket_in_the_place_of_a_program_is_refused(self):
+        import socket
+        for how in ('folder', 'socket'):
+            with self.subTest(what=how):
+                import shutil
+                shutil.rmtree(str(self.root), ignore_errors=True)
+                (self.root/'bin').mkdir(parents=True)
+                if how == 'folder':
+                    (self.root/'bin'/'bd').mkdir()
+                else:
+                    here = os.getcwd()
+                    os.chdir(str(self.root/'bin'))                       # a socket's path is short
+                    try:
+                        with socket.socket(socket.AF_UNIX) as made:
+                            made.bind('bd')
+                    finally:
+                        os.chdir(here)
+                self.assertIn('not a regular file', self.refused(self.second))
+                self.assertFalse((self.root/'bin'/'bd.receipt.json').exists())
+
+    def test_p4_the_right_bytes_with_the_wrong_rights_get_755_and_the_receipt(self):
+        self.assertIsNone(self.attempt(self.second)[1])
+        program, receipt = self.root/'bin'/'bd', self.root/'bin'/'bd.receipt.json'
+        for mode, keep in ((0o600, False), (0o777, False), (0o644, True)):
+            with self.subTest(mode=oct(mode), receipt=keep):
+                program.chmod(mode)
+                if not keep:
+                    receipt.unlink()
+                said, error = self.attempt(self.second)
+                self.assertIsNone(error, said)
+                self.assertEqual(program.stat().st_mode & 0o7777, 0o755)
+                self.assertEqual(self.receipt(self.root)['pin'], 'bd_static')
+
+    def test_p4_a_temporary_name_that_is_a_link_is_not_written_through(self):
+        outside = self.base/'outside'
+        outside.write_bytes(b'mine')
+        (self.root/'bin').mkdir(parents=True)
+        for name in ('bd.tmp', '.bd.receipt.json.tmp'):
+            (self.root/'bin'/name).symlink_to(outside)
+        said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        self.assertEqual(outside.read_bytes(), b'mine')
+        self.assertFalse((self.root/'bin'/'bd').is_symlink())
+
+
+class DamagedReceipt(BootstrapRig):
+    """Round 2, point 7."""
+
+    DAMAGE = (b'{}', b'[]', b'{not json', b'', b'\xff\xfe', b'{"archive_sha256": 1, "binary_sha256": null}')
+
+    def test_7_a_damaged_receipt_of_the_program_at_hand_is_written_again(self):
+        self.assertIsNone(self.attempt(self.second)[1])
+        whole = self.receipt(self.root)
+        for raw in self.DAMAGE:
+            with self.subTest(receipt=raw):
+                (self.root/'bin'/'bd.receipt.json').write_bytes(raw)
+                said, error = self.attempt(self.second)
+                self.assertIsNone(error, 'refused: %r' % error)
+                self.assertEqual(self.receipt(self.root), whole)
+
+    def test_7_a_damaged_receipt_of_another_program_is_one_sentence(self):
+        self.assertIsNone(self.attempt(self.second)[1])
+        (self.root/'bin'/'bd').write_bytes(b'#!/bin/sh\necho somebody else\n')
+        for raw in self.DAMAGE:
+            with self.subTest(receipt=raw):
+                (self.root/'bin'/'bd.receipt.json').write_bytes(raw)
+                before = tree(self.root)
+                self.assertIn('bd.receipt.json is damaged', self.refused(self.second))
+                self.assertEqual(tree(self.root), before)
+
+
+#: A bd that does as FAKE_BD, and at its first --version after ctl/hold was made says ctl/held and waits for ctl/release.
+HOLDING_BD = FAKE_BD.replace("if args[:1] == ['--version']:\n", """if args[:1] == ['--version']:
+    import time
+    try:
+        os.rename(str(ctl / 'hold'), str(ctl / 'held'))
+    except OSError:
+        pass
+    else:
+        until = time.time() + 60
+        while not (ctl / 'release').exists() and time.time() < until:
+            time.sleep(0.02)
+""")
+
+
+@unittest.skipUnless(LINUX, 'prepare and its stand-in programs are Linux only')
+class TwoPreparesAtOnce(PinnedArchives, unittest.TestCase):
+    """Round 2, P2: real processes of office_service.py prepare and bootstrap.py, from a copy of the kit that bundles
+    stand-ins of bd and dolt."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        cls.kits = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.kits.cleanup)
+        cls.kit = Path(cls.kits.name)/'kit'
+        cls.kit.mkdir()
+        for source in ROOT.glob('*.py'):
+            shutil.copyfile(str(source), str(cls.kit/source.name))
+        for name in ('VERSION', 'provenance.json'):
+            if (ROOT/name).is_file():
+                shutil.copyfile(str(ROOT/name), str(cls.kit/name))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.ctl = self.base/'ctl'
+        self.ctl.mkdir()
+        self.root = self.base/'runtime'
+        body = HOLDING_BD.replace('@PY@', sys.executable).encode()
+        self.pins(static=body, dolt=FAKE_DOLT.replace('@PY@', sys.executable).encode())
+        (self.kit/'versions.json').write_text(json.dumps(self.lock))
+        self.env = dict(os.environ, FAKE_CTL=str(self.ctl), HOME=str(self.base), TMPDIR=str(self.base),
+                        PYTHONDONTWRITEBYTECODE='1')
+
+    def bundle(self, bd):
+        self.assets(self.kit/'vendor', bd)
+
+    def start(self, *command):
+        command = command or ('office_service.py', 'prepare', '--root', self.root, '--db-port', '13399')
+        return subprocess.Popen([sys.executable, str(self.kit/command[0])] + [str(c) for c in command[1:]],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
+                                cwd=str(self.base))
+
+    def end(self, process):
+        out, err = process.communicate(timeout=120)
+        return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+
+    def ready(self, state):
+        """The runtime as the two prepares meet it."""
+        if state == 'fresh':
+            self.bundle(self.static)
+        elif state == 'unfinished':
+            self.bundle(self.static)
+            (self.ctl/'fail-dolt-user.name').write_text('')
+            self.assertEqual(self.end(self.start()).returncode, 1)
+            self.assertTrue((self.root/MARK).is_file())
+        else:                                                  # the bd that is there cannot start; the release brings one that does
+            self.bundle(self.release)
+            self.assertEqual(self.end(self.start()).returncode, 1)
+            self.bundle(self.static)
+
+    def assert_finished(self):
+        self.assertFalse((self.root/MARK).exists())
+        self.assertEqual(self.receipt(self.root)['pin'], 'bd_static')
+        self.assertEqual(hashlib.sha256((self.root/'bin'/'bd').read_bytes()).hexdigest(),
+                         self.receipt(self.root)['binary_sha256'])
+        store = self.root/'dolt-home'/'.dolt'/'config_global.json'
+        self.assertEqual(json.loads(store.read_text()), DOLT_SETTINGS)
+        self.assertTrue((self.root/'home'/'bd-metrics-off').is_file())
+        left = [str(p) for p in self.root.rglob('*') if p.name.endswith(('.tmp', '.new'))]
+        self.assertEqual(left, [])
+
+    def wait_held(self, process):
+        import time
+        until = time.time() + 60
+        while not (self.ctl/'held').exists():
+            if process.poll() is not None or time.time() > until:
+                self.fail('the first prepare never tried bd: %s' % (process.communicate(timeout=60),))
+            time.sleep(0.02)
+
+    def second_while_first_waits(self, state, *command):
+        self.ready(state)
+        (self.ctl/'hold').write_text('')
+        first = self.start()
+        try:
+            self.wait_held(first)
+            before = tree(self.root)
+            second = self.end(self.start(*command))
+            after = tree(self.root)
+        finally:
+            (self.ctl/'release').write_text('')
+            done = self.end(first)
+        self.assertEqual(second.returncode, 1, 'the second one ran too: %s' % second.stdout)
+        no_raw_error(self, second.stderr)
+        self.assertEqual(len(second.stderr.strip().splitlines()), 1, second.stderr)
+        self.assertIn('Another prepare is running', second.stderr)
+        self.assertEqual(after, before, 'the second one changed something')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_finished()
+
+    def test_p2_a_second_prepare_in_a_fresh_runtime(self):
+        self.second_while_first_waits('fresh')
+
+    def test_p2_a_second_prepare_in_an_unfinished_runtime(self):
+        self.second_while_first_waits('unfinished')
+
+    def test_p2_a_second_prepare_during_a_replacement(self):
+        self.second_while_first_waits('replacement')
+
+    def test_p2_bootstrap_during_a_prepare(self):
+        self.second_while_first_waits('fresh', 'bootstrap.py', '--root', self.root)
+
+    def test_p2_several_at_the_same_moment_one_runs_and_the_others_say_so(self):
+        import shutil
+        for state in ('fresh', 'unfinished', 'replacement'):
+            for turn in range(3):
+                with self.subTest(state=state, turn=turn):
+                    shutil.rmtree(str(self.root), ignore_errors=True)
+                    self.ready(state)
+                    done = [self.end(process) for process in [self.start() for _ in range(3)]]
+                    self.assertIn(0, [one.returncode for one in done], [one.stderr for one in done])
+                    for one in done:
+                        if one.returncode:
+                            self.assertEqual(one.returncode, 1)
+                            self.assertEqual(len(one.stderr.strip().splitlines()), 1, one.stderr)
+                            self.assertIn('Another prepare is running', one.stderr)
+                    self.assert_finished()
+
+    def test_p3_a_service_that_starts_during_a_replacement_is_refused_by_the_lock(self):
+        self.ready('replacement')
+        # Finished, but for the bd that cannot start: the state in which a service may be started.
+        for name in ('data', 'projects', 'backups', 'config', 'dolt-home', 'home'):
+            (self.root/name).mkdir(exist_ok=True)
+        (self.root/MARK).unlink()
+        config = self.base/'office.json'
+        config.write_text('{"schema_version":1}')
+        (self.ctl/'hold').write_text('')
+        first = self.start()
+        try:
+            self.wait_held(first)
+            service = self.end(self.start('office_service.py', 'run', '--root', self.root, '--config', config,
+                                          '--logs', self.base/'logs', '--port', '10999', '--stop-seconds', '1'))
+        finally:
+            (self.ctl/'release').write_text('')
+            done = self.end(first)
+        self.assertEqual(service.returncode, 1, service.stdout)
+        self.assertIn('Office service is already running for this runtime', service.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.receipt(self.root)['pin'], 'bd_static')
+
+    def test_p6_bootstrap_answers_in_one_sentence(self):
+        self.bundle(self.static)
+        blocked = self.base/'a-file'
+        blocked.write_text('')
+        for root in (blocked, blocked/'runtime', self.root):        # the last one: nothing answers at the download address
+            with self.subTest(root=root.name):
+                line = one_sentence(self, self.end(self.start('bootstrap.py', '--root', root)))
+                no_raw_error(self, line)
+
+
 def held(path):
     """Hold ``path`` with flock, as another install, activate or rollback would."""
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
@@ -533,7 +990,7 @@ class StepBack(ReleaseFixture):
         release = root/'releases'/'build-a'
         if how == 'python-cannot-load-the-service':
             python = release/'python-runtime'/'bin'/'python3'
-            python.write_text('#!/bin/sh\nif [ "$1" = -c ]; then echo "ModuleNotFoundError: No module named \'admin\'" >&2; '
+            python.write_text('#!/bin/sh\nif [ "$4" = -c ]; then echo "ModuleNotFoundError: No module named \'admin\'" >&2; '
                               'exit 1; fi\necho Python 3.10.0\n')
             python.chmod(0o755)
         elif how == 'python-missing':
@@ -569,6 +1026,129 @@ class StepBack(ReleaseFixture):
     def repo_reset(self):
         (self.repo/'client.py').write_text('pass\n', encoding='utf-8')
         self.commit()
+
+    def with_a_real_python(self, modules):
+        """build-a then build-b, whose interpreter is this one, with ``modules`` in both kits."""
+        self.python_archive.write_bytes(tar_bytes('bin/python3', ('#!/bin/sh\nexec %s "$@"\n' % sys.executable).encode(),
+                                                  mode=0o755))
+        for name in modules:
+            (self.repo/(name + '.py')).write_text('', encoding='utf-8')
+        self.commit()
+        return self.two_installed()[0]
+
+    def tool_with_pythonpath(self, folder, *args):
+        return subprocess.run([sys.executable, str(ROOT/'tools'/'office_release.py'), *map(str, args)],
+                              capture_output=True, text=True,
+                              env=dict(os.environ, TMPDIR=str(self.scratch), PYTHONPATH=str(folder)))
+
+    def test_p5_the_modules_of_pythonpath_do_not_count(self):
+        """Round 2, point 5: the release lacks two modules, and PYTHONPATH has all three."""
+        root = self.with_a_real_python(['admin'])
+        elsewhere = self.base/'elsewhere'
+        elsewhere.mkdir()
+        for name in ('admin', 'office_service', 'http_service'):
+            (elsewhere/(name + '.py')).write_text('')
+        before = self.links(root)
+        line = one_sentence(self, self.tool_with_pythonpath(elsewhere, 'rollback', '--install-root', root))
+        self.assertIn('Nothing was changed', line)
+        self.assertIn("No module named 'office_service'", line)
+        self.assertEqual(self.links(root), before)
+        line = one_sentence(self, self.tool_with_pythonpath(elsewhere, 'verify', '--install-root', root))
+        self.assertIn("No module named 'office_service'", line)
+
+    def test_p5_a_broken_module_on_pythonpath_spoils_nothing_and_no_byte_code_is_written(self):
+        root = self.with_a_real_python(['admin', 'office_service', 'http_service'])
+        elsewhere = self.base/'elsewhere'
+        elsewhere.mkdir()
+        (elsewhere/'json.py').write_text('raise SystemExit("taken from PYTHONPATH")\n')
+        (elsewhere/'sitecustomize.py').write_text('raise SystemExit("taken from PYTHONPATH")\n')
+        before = tree(root/'releases')
+        # The tool itself is started with -I: the release's Python is what is asked here, and gets the same environment.
+        env = dict(os.environ, TMPDIR=str(self.scratch), PYTHONPATH=str(elsewhere))
+        env.pop('PYTHONDONTWRITEBYTECODE', None)
+        for action in ('verify', 'rollback'):
+            with self.subTest(action=action):
+                done = subprocess.run([sys.executable, '-I', str(ROOT/'tools'/'office_release.py'), action,
+                                       '--install-root', str(root)], capture_output=True, text=True, env=env)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(tree(root/'releases'), before, 'something was written into an installed release')
+
+    def test_9_a_damaged_archive_in_the_release_gone_back_to_changes_nothing(self):
+        for name, damage in (('bd', lambda data: data[:len(data) // 2]), ('dolt', lambda data: b'no archive at all')):
+            with self.subTest(archive=name):
+                import shutil
+                shutil.rmtree(str(self.base/'installation'), ignore_errors=True)
+                shutil.rmtree(str(self.base/'installed-interfaces'), ignore_errors=True)
+                for build in ('build-a.tar.gz', 'build-b.tar.gz'):
+                    (self.base/build).exists() and (self.base/build).unlink()
+                self.repo_reset()
+                root = self.two_installed()[0]
+                kit = root/'releases'/'build-a'/'kit'
+                archive = kit/'vendor'/(name + '.tar.gz')
+                archive.write_bytes(damage(archive.read_bytes()))
+                pins = json.loads((kit/'versions.json').read_text())
+                pins[name]['sha256'] = sha(archive.read_bytes())     # damaged before it was pinned: the digest is right
+                (kit/'versions.json').write_text(json.dumps(pins))
+                before = self.links(root)
+                line = one_sentence(self, self.run_tool('rollback', '--install-root', root))
+                self.assertIn('Nothing was changed', line)
+                self.assertIn('activate --release', line)
+                self.assertEqual(self.links(root), before)
+
+    def test_9_a_link_in_the_place_of_the_lock_is_not_followed(self):
+        root, first, second = self.two_installed()
+        lock = root/'.office-release.lock'
+        for target in (self.base/'outside', self.base/'outside-new'):
+            with self.subTest(target=target.name):
+                if target.name == 'outside':
+                    target.write_text('mine')
+                if lock.is_symlink() or lock.exists():
+                    lock.unlink()
+                lock.symlink_to(target)
+                before = self.links(root)
+                line = one_sentence(self, self.run_tool('rollback', '--install-root', root))
+                self.assertIn('symbolic link', line)
+                self.assertIn('nothing was changed', line)
+                self.assertEqual(self.links(root), before)
+        self.assertFalse((self.base/'outside-new').exists())
+
+    def test_m3_the_lock_is_exclusive(self):
+        """A shared lock elsewhere already stops a switch: LOCK_SH in the tool would let two run at once."""
+        root, first, second = self.two_installed()
+        fd = os.open(str(root/'.office-release.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        before = self.links(root)
+        self.assertIn('Another', one_sentence(self, self.run_tool('rollback', '--install-root', root)))
+        self.assertEqual(self.links(root), before)
+
+    @unittest.skipIf(AS_ROOT, 'root may read anything')
+    def test_p6_a_record_that_cannot_be_read_is_said_in_words(self):
+        root, first, second = self.two_installed()
+        record = self.base/'installed-interfaces'/'other.json'
+        record.write_text('{}')
+        record.chmod(0)
+        self.addCleanup(record.chmod, 0o600)
+        back = self.run_tool('rollback', '--install-root', root)
+        self.assertEqual(back.returncode, 0, back.stderr)
+        self.assertIn('record was not updated', back.stdout)
+        no_raw_error(self, back.stdout + back.stderr)
+
+    @unittest.skipIf(AS_ROOT, 'root may read anything')
+    def test_p6_a_file_that_cannot_be_read_or_written_is_said_in_words(self):
+        root, first, second = self.two_installed()
+        manifest, before = root/'releases'/'build-a'/'manifest.json', self.links(root)
+        manifest.chmod(0)
+        for argv in (('rollback', '--install-root', root), ('activate', '--install-root', root, '--release', 'build-a')):
+            with self.subTest(action=argv[0], unreadable='manifest.json'):
+                self.assertIn('Permission denied', one_sentence(self, self.run_tool(*argv)))
+                self.assertEqual(self.links(root), before)
+        manifest.chmod(0o644)
+        lock = root/'.office-release.lock'
+        lock.chmod(0)
+        with self.subTest(unreadable=lock.name):
+            self.assertIn('Permission denied', one_sentence(self, self.run_tool('rollback', '--install-root', root)))
+            self.assertEqual(self.links(root), before)
 
     def test_p5_a_whole_release_is_still_gone_back_to(self):
         root, first, second = self.two_installed()
@@ -620,7 +1200,7 @@ class StepBack(ReleaseFixture):
                 self.assertIn('does not exist', line)
                 self.assertFalse(missing.exists(), '%s made the install root' % argv[0])
 
-    @unittest.skipIf(os.geteuid() == 0, 'root may write anywhere')
+    @unittest.skipIf(AS_ROOT, 'root may write anywhere')
     def test_r4_a_folder_without_the_right_to_write_is_one_sentence(self):
         archive = self.build('build-a')
         locked = self.base/'locked'
@@ -682,7 +1262,19 @@ class PlainErrors(unittest.TestCase):
                                                   '--root', self.base/'runtime', '--port', '10999'))
         self.assertIn('nothing', line)
 
-    @unittest.skipIf(os.geteuid() == 0, 'root may write anywhere')
+    def test_m5_office_verify_refuses_a_runtime_whose_prepare_did_not_finish(self):
+        release = self.base/'install'/'releases'/'r1'
+        (release/'kit').mkdir(parents=True)
+        (release/'manifest.json').write_text(json.dumps({'build_id': 'r1', 'source_commit': 'unknown'}))
+        (self.base/'install'/'current').symlink_to('releases/r1')
+        root = self.base/'runtime'
+        root.mkdir()
+        (root/MARK).write_text('unfinished (fixture)\n')
+        line = one_sentence(self, self.run_script('tools/office_verify.py', '--install-root', self.base/'install',
+                                                  '--root', root, '--port', '10999'))
+        self.assertIn('did not finish', line)
+
+    @unittest.skipIf(AS_ROOT, 'root may write anywhere')
     def test_r4_prepare_in_a_folder_without_the_right_to_write(self):
         locked = self.base/'locked'
         locked.mkdir()
@@ -765,10 +1357,11 @@ class ApprovalRule(unittest.TestCase):
     def test_r5_the_switch_takes_the_deployment_lock(self):
         import admin
         with admin.deployment_config_lock(self.root):
-            with mock.patch.object(admin, 'DEPLOYMENT_LOCK_WAIT_SECONDS', 0.3):
-                result = self.admin('installation-rule', 'on', '--rule', 'independent_approval', '--by', 'orc.sh setup')
-        # The child has its own wait: it must not have written while the lock was held here.
+            # Another process, with its own wait (DEPLOYMENT_LOCK_WAIT_SECONDS, 10 seconds): it gives up and says why.
+            result = self.admin('installation-rule', 'on', '--rule', 'independent_approval', '--by', 'orc.sh setup')
         self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('another change to deployment.private.json', result.stderr)
+        self.assertIn('still holds its lock', result.stderr)
         self.assertNotIn('independent_approval', self.deployment())
 
 
