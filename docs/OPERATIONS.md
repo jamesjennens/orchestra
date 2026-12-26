@@ -632,11 +632,13 @@ to held."
   `PUT /v1/projects/PID/task-writes` with `{"task_writes": "open"}` and the rights of the claiming setting (an owner or
   a coordinator). Each write records who, when and by which route, and keeps the last 20 settings.
 - **A file that says `held`,** for example from the backup of a newer kit, is kept as it is. A file that is not a valid
-  record reads as `held` too, never as `open`. Every answer that shows either says that it is not enforced by this kit.
-  Setting `open` replaces it.
+  record reads as `held` too, never as `open`: one wrong field is enough, also in an earlier setting that it keeps, and
+  so is a file over 64 KiB. Every answer that shows either says that it is not enforced by this kit. Setting `open`
+  replaces it.
 - **Backup and restore:** `admin.py backup` carries the file byte for byte, valid or not, and `restore-new` writes the
-  same bytes back. A backup without the file restores a project without it, which reads `open`; a restore never
-  writes `held` of its own.
+  same bytes back. A file over 1 MiB, or a link or a folder in its place, stops the backup with a sentence, and a
+  restore replaces nothing but a regular file. A backup without the file restores a project without it, which reads
+  `open`; a restore never writes `held` of its own.
 
 **Rollback:** an older kit ignores `.task-writes.json`, and refuses to restore a backup that holds it (`Invalid
 coordination backup path`), as with `.claiming.json`. Restore such a backup with this kit or a newer one. A backup

@@ -9839,7 +9839,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 owner_write = route_name in {'owner_steward_provision', 'owner_facts_draft',
                                              'owner_facts_change', 'owner_facts_import', 'project_lookup'}
                 req_path = urlsplit(self.path).path
-                if (owner_write
+                if (owner_write or route_name == 'project_task_writes'
                         or re.fullmatch(r'/v1/projects/[^/]+/requirements(?:/.*)?', req_path)
                         or re.fullmatch(r'/v1/projects/[^/]+/tasks/[^/]+/reviews', req_path)):
                     from export_requirements import _unique

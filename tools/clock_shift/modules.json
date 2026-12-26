@@ -680,7 +680,7 @@
     "requirement_records.py": "evidence/apply at stamps (:396, :409, :782)",
     "rooms.py": "now_iso() record stamp (:139)",
     "sessions.py": "timestamp=, now=, created_at= stamps; no comparison against stored dates (:200, :220, :280)",
-    "task_writes.py": "UTC stamp for the setting's set_at (:135); never compared",
+    "task_writes.py": "UTC stamp for the setting's set_at (:162); never compared",
     "worker_gate.py": "registered_utc stamp (:305)",
     "tools/interfaces_manifest.py": "install-log.jsonl at stamp (:337)"
   },

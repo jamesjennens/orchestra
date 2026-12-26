@@ -11,12 +11,14 @@ history. No file reads as ``open``. A file that is not a valid record reads as `
 open a project that was closed. A file that says ``held``, or a damaged one, can come from the backup of a newer
 kit; it is kept as it is, and every answer that shows it says that it is not enforced by this kit.
 
-A backup carries the file's own bytes, valid or not, so a restore brings back exactly what was there.
+A backup carries the file's own bytes, valid or not, so a restore brings back exactly what was there. Only a file
+over :data:`BACKUP_LIMIT`, and what is no regular file, stops it.
 """
 import base64
 import datetime
 import json
 import os
+import stat
 from pathlib import Path
 
 import record_json
@@ -30,6 +32,13 @@ DAMAGED = 'held'
 HISTORY_LIMIT = 20
 MAX_TEXT = 200
 FIELDS = ('task_writes', 'set_by', 'set_at', 'set_via')
+#: The routes by which a setting is made.
+ROUTES = ('web', 'host')
+#: The most bytes a read takes; a larger file is damaged. The largest record that :func:`write` can make has 36828
+#: bytes with texts of characters that take four bytes each, and 54428 with control characters, which JSON escapes.
+READ_LIMIT = 64 * 1024
+#: The most bytes a backup carries, so that a damaged setting that is too large for a read stops no backup.
+BACKUP_LIMIT = 1024 * 1024
 
 #: Whether this kit checks who writes to a task. The slice that brings the guard turns it.
 HAS_GUARD = False
@@ -47,22 +56,34 @@ def refusal(value):
 
 
 def _text(value):
-    return value.strip()[:MAX_TEXT] if isinstance(value, str) and value.strip() else None
+    """A text as it is shown, or None for what is none: blank, of another type, or half a character."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        value.encode('utf-8')
+    except UnicodeError:
+        return None
+    return value.strip()[:MAX_TEXT]
 
 
 def _entry(record):
     """The bounded public shape of one setting, never an arbitrary payload."""
-    return dict({key: _text(record.get(key)) for key in FIELDS}, task_writes=record.get('task_writes'))
+    return {key: _text(record[key]) for key in FIELDS}
+
+
+def _valid_entry(entry):
+    """One setting: the record itself, its ``previous``, or an entry of its ``history``. A field that this kit does
+    not know may come from a newer one; it is ignored here and never shown."""
+    return (isinstance(entry, dict) and entry.get('task_writes') in VALUES and entry.get('set_via') in ROUTES
+            and all(_text(entry.get(key)) for key in ('set_by', 'set_at')))
 
 
 def _valid(record):
-    return (isinstance(record, dict)
+    return (_valid_entry(record)
             and type(record.get('schema_version')) is int and record['schema_version'] == SCHEMA_VERSION
-            and record.get('task_writes') in VALUES
-            and all(_text(record.get(key)) for key in ('set_by', 'set_at', 'set_via'))
-            and (record.get('previous') is None or isinstance(record['previous'], dict))
+            and (record.get('previous') is None or _valid_entry(record['previous']))
             and isinstance(record.get('history', []), list)
-            and all(isinstance(item, dict) and item.get('task_writes') in VALUES for item in record.get('history', [])))
+            and all(_valid_entry(item) for item in record.get('history', [])))
 
 
 def _once(pairs):
@@ -72,10 +93,14 @@ def _once(pairs):
     return fields
 
 
+def _no_constant(word):
+    raise ValueError('%s is no JSON' % word)
+
+
 def _parse(raw):
     """The file's bytes as JSON, or None (never a valid record) for what is not JSON that can be written again."""
     try:
-        record = record_json.loads(raw.decode('utf-8'), object_pairs_hook=_once)
+        record = record_json.loads(raw.decode('utf-8'), object_pairs_hook=_once, parse_constant=_no_constant)
         json.dumps(record, ensure_ascii=False).encode('utf-8')
     except (ValueError, RecursionError):
         return None
@@ -110,10 +135,10 @@ def shown(record):
 
 
 def read(project_dir):
-    """The setting as a public block: no file is ``open``, and one that cannot be read is ``held``."""
+    """The setting as a public block: no file is ``open``; one that cannot be read, or is too large, is ``held``."""
     from regular_file import read_regular_text
     try:
-        raw = read_regular_text(path(project_dir), raw=True)
+        raw = read_regular_text(path(project_dir), limit=READ_LIMIT, raw=True)
     except FileNotFoundError:
         return default()
     except (OSError, ValueError):
@@ -129,11 +154,13 @@ def new_record(current, value, actor, via='host', at=None):
         raise ValueError(refusal(value))
     if not _text(actor):
         raise ValueError('Setting task_writes needs the actor who sets it')
+    if via not in ROUTES:
+        raise ValueError("The setting task_writes is made by 'web' or 'host'")
     previous = {key: current[key] for key in FIELDS} if current['source'] == 'record' else None
     history = current['history'] + ([previous] if previous else [])
     return {'schema_version': SCHEMA_VERSION, 'task_writes': value, 'set_by': _text(actor),
             'set_at': _text(at) or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'set_via': _text(via) or 'host', 'previous': previous, 'history': history[-HISTORY_LIMIT:]}
+            'set_via': via, 'previous': previous, 'history': history[-HISTORY_LIMIT:]}
 
 
 def write(project_dir, value, actor, via='host', at=None):
@@ -149,15 +176,17 @@ def backup_record(project_dir):
     """The entry a coordination backup carries, or None when there is no file: the file's own bytes.
 
     They are carried without being judged, as ``{"text"}``, or ``{"base64"}`` when they are not UTF-8. So a record of
-    a newer kit and a damaged one come back as they were, and neither stops a backup.
+    a newer kit and a damaged one come back as they were, and neither stops a backup. ``ValueError`` for a file over
+    :data:`BACKUP_LIMIT` and for what is no regular file: a backup without it would restore a project that is open.
     """
     from regular_file import read_regular_text
     try:
-        raw = read_regular_text(path(project_dir), raw=True)
+        raw = read_regular_text(path(project_dir), limit=BACKUP_LIMIT, raw=True)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as error:
-        raise ValueError('The task-writes setting file cannot be read: %s' % error) from None
+        raise ValueError('The task-writes setting file cannot be read: %s. A backup carries a regular file of at most '
+                         '%d bytes.' % (error, BACKUP_LIMIT)) from None
     try:
         return {'text': raw.decode('utf-8')}
     except UnicodeError:
@@ -165,7 +194,7 @@ def backup_record(project_dir):
 
 
 def restore_bytes(entry):
-    """The bytes a backup entry stands for; ``ValueError`` for what :func:`backup_record` could not have made."""
+    """The bytes a backup entry stands for; ``ValueError`` for what has not the form :func:`backup_record` gives."""
     try:
         if isinstance(entry, dict) and set(entry) == {'text'} and isinstance(entry['text'], str):
             return entry['text'].encode('utf-8')
@@ -176,10 +205,31 @@ def restore_bytes(entry):
     raise ValueError('Invalid task-writes backup')
 
 
-def restore_write(project_dir, entry):
-    """Write a backup entry back, byte for byte."""
-    raw = restore_bytes(entry)
+def restore_target(project_dir):
+    """The path a restore writes, where nothing or a regular file stands; ``ValueError`` for anything else."""
+    from regular_file import _is_reparse_point
     target = path(project_dir)
-    temporary = target.with_suffix('.tmp')
-    temporary.write_bytes(raw)
-    os.replace(temporary, target)
+    try:
+        found = os.lstat(target)
+    except FileNotFoundError:
+        return target
+    if not stat.S_ISREG(found.st_mode) or _is_reparse_point(found):
+        raise ValueError('The task-writes setting cannot be restored: %s is not a regular file' % target)
+    return target
+
+
+def restore_write(project_dir, entry):
+    """Write a backup entry back, byte for byte: through no link, and in one rename of a flushed file."""
+    raw = restore_bytes(entry)
+    target = restore_target(project_dir)
+    from coordination import _discard, _unique_temporary
+    temporary, descriptor = _unique_temporary(target)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        _discard(temporary)
+        raise

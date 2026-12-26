@@ -10837,6 +10837,10 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
     for name in files:
         target=path/name
         if target.is_symlink() or target.parent.is_symlink() or target.with_suffix('.tmp').is_symlink():raise ValueError('Coordination restore paths must not be symlinks')
+        if name=='.task-writes.json':
+            # Whatever else stands there would stop the restore half way (kittrial-ebjl).
+            from task_writes import restore_target as task_writes_restore_target
+            task_writes_restore_target(target.parent)
     # Validate every requirement receipt before the first write, so a malformed
     # one cannot create a journal directory or a partial restore. The host-issued
     # integration revert journal (kittrial-5bb.52 P1) is validated the same way:
@@ -14066,6 +14070,8 @@ class _OnceFlag(argparse.Action):
     ABBREVIATED spelling never reaches this action: the subparsers that take these flags
     (``operators``, ``verifiers``, ``restore-new`` and ``adopt-actor``) are built with
     ``allow_abbrev=False``, so argparse refuses ``--act``/``--reas`` itself with exit 2.
+    ``project-setting --task-writes`` keeps its abbreviations: they set the same value, so a
+    second one is refused here too.
 
     The ONE mechanism for every admin.py flag that may be named at most once
     (kittrial-5bb.218, N4 of the .223 review): ``adopt-actor``'s flags used to be
@@ -14120,7 +14126,7 @@ def _main():
     a.add_argument('project')
     which=a.add_mutually_exclusive_group()
     which.add_argument('--claiming',choices=['open','assigned'],default=None)
-    which.add_argument('--task-writes',choices=['open','held'],default=None,
+    which.add_argument('--task-writes',choices=['open','held'],default=None,action=_OnceFlag,
                        help='who may write to a task (kittrial-ebjl); this kit has no guard for held yet and refuses it')
     which.add_argument('--show',choices=['task-writes'],default=None,help='print this setting instead of the claiming setting')
     a.add_argument('--actor')
@@ -14726,6 +14732,9 @@ def _main():
             from keyed_records import require_configured_operator
             require_configured_operator(args.actor,operators(root,strict=True),
                                         'set the project task-writes setting')
+            # Before the lock file is made, so that a refused call leaves nothing behind.
+            refused=task_writes.refusal(args.task_writes)
+            if refused:raise ValueError(refused)
             with (path/'.coordination.lock').open('a') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX)
                 result=task_writes.write(path,args.task_writes,args.actor,via='host')
