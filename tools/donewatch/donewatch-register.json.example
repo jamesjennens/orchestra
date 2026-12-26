@@ -1,0 +1,8 @@
+{
+  "register": "/home/replace_watcher_user/.config/donewatch/register.txt",
+  "users": {
+    "replace_lane_user": ["/home/replace_lane_user/work"]
+  },
+  "limits": {"lines": 500, "users": 20, "arg_bytes": 32768},
+  "ttl_hours": 24
+}
