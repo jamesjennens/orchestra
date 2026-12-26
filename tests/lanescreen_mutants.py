@@ -1,15 +1,17 @@
-"""Run the lane-screen mutants (kittrial-v0ym S1, one per property P1-P11) against a disposable clone.
+"""Run the lane-screen mutants (kittrial-v0ym S1, one per property P1-P21) against disposable copies.
 
 Example from the kit checkout (the output folder must be new)::
 
     nice -n 10 python3 tests/lanescreen_mutants.py ~/work/v0ym-mutants
 
-The committed HEAD of this checkout is cloned (a local path: no network) into OUTDIR/checkout, so uncommitted edits
-are neither used nor touched. Each mutant replaces exact text in tools/lanescreen/screen_state.py (the old string must
-occur exactly once), runs its named tests in one process with PYTHONDONTWRITEBYTECODE=1, PYTHONPATH unset and HOME
-and TMPDIR under OUTDIR, then restores the file. A mutant is KILLED only when the run fails, nothing ERRORs, at least
-one test FAILs, and the text after an AssertionError names the mutant's property. The control run (every named test,
-no mutant) must be OK first. Results go to OUTDIR/results.json and a table on stdout.
+The committed HEAD of this checkout is cloned (a local path: no network) into OUTDIR/repo, so uncommitted edits are
+neither used nor touched. The control run (every named test, no mutant) runs in a worktree of that clone and must be
+OK first. Then, one at a time, each mutant gets a worktree of its own (OUTDIR/mutant): it replaces exact text in one
+file (the old string must occur exactly once), runs its named tests in one process with PYTHONDONTWRITEBYTECODE=1,
+PYTHONPATH unset and HOME and TMPDIR under OUTDIR, is judged, and its worktree is removed before the next one. A
+mutant is KILLED only when the run fails, nothing ERRORs, at least one test FAILs, and the text after an
+AssertionError names the mutant's property. Each log and the skipped count of each run go to OUTDIR (results.json
+and a table on stdout).
 """
 import argparse
 import json
@@ -21,6 +23,7 @@ from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[1]
 MODULE = 'tools/lanescreen/screen_state.py'
+ADAPTER = 'tools/nudge/supervisor.py'
 T = 'tests.test_lanescreen.'
 
 #: name: (property, old, new, [test ids]); the names are the ones of the brief.
@@ -70,6 +73,37 @@ MUTANTS = {
                                "    return name == 'claude' or VERSION.fullmatch(name or '') is not None\n",
                                [T + 'StartScriptTests.test_p11_a_version_name_counts_only_with_its_program_in_'
                                 'claude_versions']),
+    # Round 3 (RULING-kv0yms1r3 R10-R16). A fifth item names the file when it is not screen_state.py.
+    'colon-parts-are-codes': ('P12', "    parameters = parameters.split(';')\n",
+                              "    parameters = re.split('[;:]', parameters)\n",
+                              [T + 'DimTests.test_p12_parameters_with_parts_never_make_typed_text_dim',
+                               T + 'DimTests.test_p12_a_parameter_with_parts_does_not_end_dim_either']),
+    'process-state-ignored': ('P13', '                if group == foreground and state not in self.NOT_LIVE:\n',
+                              '                if group == foreground:\n',
+                              [T + 'StoppedHarnessTests.test_p13_a_stopped_or_dead_harness_under_a_start_script',
+                               T + 'StoppedHarnessTests.test_p13_a_stopped_or_dead_harness_that_is_the_pane_s_command',
+                               T + 'StoppedHarnessTests.test_p13_through_the_command'], ADAPTER),
+    'pane-not-held': ('P14', '        terminal = held()\n', '        terminal = terminal if held() is not None else None\n',
+                      [T + 'HeldPaneTests.test_p14_every_read_is_made_on_the_held_pane',
+                       T + 'CommandTests.test_p14_the_command_holds_the_pane_it_found_first']),
+    'one-reading-is-enough': ('P15', '    if second != first:\n', '    if False:\n',
+                              [T + 'SecondReadingTests.test_p15_a_screen_that_changed_between_two_readings_is_unknown',
+                               T + 'CommandTests.test_p15_the_command_reads_twice_for_a_0']),
+    'blank-rows-are-empty': ('P16', '        if _blanks(row, index):\n', '        if False:\n',
+                             [T + 'BlankBoxTests.test_p16_blank_rows_in_the_box',
+                              T + 'BlankBoxTests.test_p16_lit_blanks_in_the_box']),
+    'widest-check-dropped': ('P17', '    if len(plain[bottom]) < max(len(text) for text in plain):\n', '    if False:\n',
+                             [T + 'BoxShapeTests.test_p17_a_screen_wider_than_the_rules_is_no_box']),
+    'rule-length-dropped': ('P18', '    if len(plain[top]) != len(plain[bottom]):\n', '    if False:\n',
+                            [T + 'BoxShapeTests.test_p18_the_two_rules_of_the_box_have_one_length']),
+    'indent-dropped': ('P19', "        if _text(row[:2]).strip(' '):\n", '        if False:\n',
+                       [T + 'BoxShapeTests.test_p19_every_further_row_of_the_box_is_indented']),
+    'panel-rows-dropped': ('P20', '        if not all(PANEL_ROW.fullmatch(row) for row in after[1:]):\n',
+                           '        if False:\n',
+                           [T + 'BoxShapeTests.test_p20_under_the_footer_stand_only_rows_of_the_agent_panel']),
+    'forty-is-enough': ('P21', 'NARROWEST = 60\n', 'NARROWEST = 40\n',
+                        [T + 'NarrowPaneTests.test_p21_below_60_columns_there_is_no_0',
+                         T + 'FixtureTests.test_p1_to_p6_each_recorded_screen_gives_its_state']),
 }
 
 
@@ -79,6 +113,21 @@ def run(checkout, out, tests):
     done = subprocess.run([sys.executable, '-m', 'unittest'] + tests, cwd=str(checkout), env=env,
                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=1800)
     return done.returncode, done.stdout + done.stderr
+
+
+def skipped(said):
+    found = re.search(r'skipped=([0-9]+)', said.strip().splitlines()[-1] if said.strip() else '')
+    return int(found.group(1)) if found else 0
+
+
+def worktree(repo, path):
+    subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', '--detach', str(path), 'HEAD'], check=True)
+
+
+def remove(repo, path):
+    subprocess.run(['git', '-C', str(repo), 'worktree', 'remove', '--force', str(path)], check=True)
+    if path.exists():
+        raise SystemExit('the worktree %s is still there' % path)
 
 
 def verdict(code, said, prop):
@@ -101,38 +150,47 @@ def main(argv=None):
     out.mkdir(parents=True)
     for name in ('home', 'tmp'):
         (out / name).mkdir()
-    checkout = out / 'checkout'
-    subprocess.run(['git', 'clone', '-q', '--no-hardlinks', str(KIT), str(checkout)], check=True)
-    head = subprocess.run(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], capture_output=True, text=True,
+    repo = out / 'repo'
+    subprocess.run(['git', 'clone', '-q', '--no-hardlinks', str(KIT), str(repo)], check=True)
+    head = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], capture_output=True, text=True,
                           check=True).stdout.strip()
     chosen = args.only.split(',') if args.only else list(MUTANTS)
     every = sorted({test for name in chosen for test in MUTANTS[name][3]})
-    code, said = run(checkout, out, every)
+    copy = out / 'mutant'
+    worktree(repo, copy)
+    try:
+        code, said = run(copy, out, every)
+    finally:
+        remove(repo, copy)
     (out / 'control.log').write_text(said, encoding='utf-8')
     if code != 0:
         print('control run failed; see control.log')
         return 1
-    path = checkout / MODULE
-    original = path.read_bytes()
-    results = {'head': head, 'control': 'OK', 'mutants': {}}
+    results = {'head': head, 'control': 'OK', 'control_skipped': skipped(said), 'mutants': {}}
     for name in chosen:
-        prop, old, new, tests = MUTANTS[name]
-        text = original.decode('utf-8')
-        if text.count(old) != 1:
-            results['mutants'][name] = {'property': prop, 'verdict': 'NOT-APPLIED'}
-            continue
-        path.write_bytes(text.replace(old, new).encode('utf-8'))
+        prop, old, new, tests = MUTANTS[name][:4]
+        target = MUTANTS[name][4] if len(MUTANTS[name]) > 4 else MODULE
+        worktree(repo, copy)
         try:
-            code, said = run(checkout, out, tests)
+            path = copy / target
+            text = path.read_text(encoding='utf-8')
+            if text.count(old) != 1:
+                results['mutants'][name] = {'property': prop, 'file': target, 'verdict': 'NOT-APPLIED'}
+                continue
+            path.write_text(text.replace(old, new), encoding='utf-8')
+            code, said = run(copy, out, tests)
         finally:
-            path.write_bytes(original)
+            remove(repo, copy)
         (out / ('%s.log' % name)).write_text(said, encoding='utf-8')
-        results['mutants'][name] = {'property': prop, 'verdict': verdict(code, said, prop), 'tests': tests,
+        results['mutants'][name] = {'property': prop, 'file': target, 'verdict': verdict(code, said, prop),
+                                    'tests': tests, 'failures': len(re.findall(r'^FAIL: ', said, re.M)),
+                                    'skipped': skipped(said),
                                     'summary': said.strip().splitlines()[-1] if said.strip() else ''}
     (out / 'results.json').write_text(json.dumps(results, indent=2), encoding='utf-8')
-    print('head %s, control OK' % head)
+    print('head %s, control OK, skipped %d' % (head, results['control_skipped']))
     for name, result in results['mutants'].items():
-        print('%-18s %-3s %-12s %s' % (name, result['property'], result['verdict'], result.get('summary', '')))
+        print('%-22s %-3s %-12s skipped=%s %s' % (name, result['property'], result['verdict'],
+                                                  result.get('skipped', '-'), result.get('summary', '')))
     return 0 if all(result['verdict'] == 'KILLED' for result in results['mutants'].values()) else 1
 
 

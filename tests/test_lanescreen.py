@@ -15,8 +15,19 @@ tmux server with neutral prompts (``capture-pane -p -e``), and scrubbed. Each te
   P10 a shell in the foreground counts as the harness only while the harness runs in the same foreground process
       group (R8)
   P11 a process that is only named like a version is not the harness (R8)
+  P12 only a plain SGR 2 makes text dim, and a cut or unknown escape in the box is no 0 (round 3, R10)
+  P13 a stopped or dead harness is not in front, also when the pane's command bears its name (R11)
+  P14 all reads of one answer come from one held pane (R12)
+  P15 an answer 0 needs two equal readings (R13)
+  P16 blanks and blank rows in the box are no 0 (R14)
+  P17 a screen wider than the rules is no box (R15)
+  P18 the two rules of the box have one length (R15)
+  P19 every further row of the box is indented (R15)
+  P20 under the footer stand only rows of the agent panel (R15)
+  P21 below 60 columns there is no 0 (R16)
 """
 import getpass
+import inspect
 import json
 import os
 import re
@@ -26,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[1]
@@ -57,11 +69,11 @@ EXPECTED = {
     'prompt-plan': ('AT_PROMPT', None, None, 'P2 P3'),
     'prompt-auto': ('AT_PROMPT', None, None, 'P2 P3'),
     'prompt-60col': ('AT_PROMPT', None, None, 'P2 P3'),
-    'prompt-40col': ('AT_PROMPT', None, None, 'P2 P3'),
-    'prompt-40col-accept-edits': ('AT_PROMPT', None, None, 'P2 P3'),
+    'prompt-40col': ('UNKNOWN', 'narrow', None, 'P21 P4'),  # R16; was AT_PROMPT, None, None
+    'prompt-40col-accept-edits': ('UNKNOWN', 'narrow', None, 'P21 P4'),  # R16; was AT_PROMPT, None, None
     'prompt-after-turn': ('AT_PROMPT', None, None, 'P2'),
     'prompt-after-esc': ('AT_PROMPT', None, None, 'P2'),
-    'prompt-40col-agent-done': ('AT_PROMPT', None, None, 'P2 P5'),
+    'prompt-40col-agent-done': ('UNKNOWN', 'narrow', None, 'P21 P4'),  # R16; was AT_PROMPT, None, None
     'prompt-status-line': ('AT_PROMPT', None, None, 'P1 P2 P3'),
     'prompt-suggestion': ('AT_PROMPT', None, None, 'P3'),
     'prompt-suggestion-after-reply': ('AT_PROMPT', None, None, 'P3'),
@@ -71,7 +83,7 @@ EXPECTED = {
     'prompt-shell-mode-typed': ('AT_PROMPT', 'typed chars=9', None, 'P2'),
     'prompt-typed-agent-done': ('AT_PROMPT', 'typed chars=16', None, 'P2'),
     'prompt-status-line-typed': ('AT_PROMPT', 'typed chars=22', None, 'P1 P2'),
-    'working-40col': ('WORKING', None, None, 'P2'),
+    'working-40col': ('UNKNOWN', 'narrow', None, 'P21 P4'),  # R16; was WORKING, None, None
     'working-60col': ('WORKING', None, None, 'P2'),
     'working-foreground-shell': ('WORKING', None, None, 'P2'),
     'working-with-shell': ('WORKING', None, None, 'P2 P5'),
@@ -82,13 +94,13 @@ EXPECTED = {
     'background-shell-line-above': ('BACKGROUND', 'shell', None, 'P1 P5'),
     'background-shell-typed': ('BACKGROUND', 'shell typed chars=13', None, 'P5'),
     'background-agent': ('BACKGROUND', 'agent', None, 'P5'),
-    'background-agent-40col': ('BACKGROUND', 'agent', None, 'P5'),
+    'background-agent-40col': ('UNKNOWN', 'narrow', None, 'P21 P4'),  # R16; was BACKGROUND, agent, None
     'background-agent-typed': ('BACKGROUND', 'agent typed chars=16', None, 'P5'),
     'background-monitor': ('BACKGROUND', 'monitor', None, 'P5'),
     'background-monitor-typed': ('BACKGROUND', 'monitor typed chars=18', None, 'P5'),
     'unknown-cut-60col': ('UNKNOWN', 'cut', None, 'P4'),
-    'unknown-cut-40col': ('UNKNOWN', 'cut', None, 'P4'),
-    'unknown-cut-40col-plan': ('UNKNOWN', 'cut', None, 'P4'),
+    'unknown-cut-40col': ('UNKNOWN', 'narrow', None, 'P21 P4'),  # R16; was UNKNOWN, cut, None
+    'unknown-cut-40col-plan': ('UNKNOWN', 'narrow', None, 'P21 P4'),  # R16; was UNKNOWN, cut, None
     'unknown-ctrl-c': ('UNKNOWN', 'footer', None, 'P4'),
     # Round 2: bypass mode (R6) and counts above one (R7), recorded on a session started by a shell script.
     'bypass-start': ('AT_PROMPT', None, None, 'P8'),
@@ -126,15 +138,22 @@ def rows_of(text):
 
 
 class FakeTerminal(supervisor.Terminal):
-    """A terminal that only shows: typing or restarting is a failure of P7."""
+    """A terminal that only shows: typing or restarting is a failure of P7. ``styled`` and ``group`` may be lists
+    (``Readings``): one item per read, the last one again after that."""
 
     def __init__(self, styled, foreground='claude', present=True, blocked=False, why=None, plain_only=False,
                  group=None):
         self.styled, self.running, self.present, self.stuck, self.why = styled, foreground, present, blocked, why
         self.plain_only, self.group = plain_only, group
+        self.reads = {'styled_screen': 0, 'foreground_group': 0}
+
+    def _next(self, value, method):
+        taken = self.reads[method]
+        self.reads[method] += 1
+        return value[min(taken, len(value) - 1)] if isinstance(value, Readings) else value
 
     def foreground_group(self):
-        return self.group
+        return self._next(self.group, 'foreground_group')
 
     def exists(self):
         return self.present
@@ -149,10 +168,10 @@ class FakeTerminal(supervisor.Terminal):
         return self.running
 
     def screen(self):
-        return re.sub(r'\x1b\[[0-9;:]*m', '', self.styled)
+        return re.sub(r'\x1b\[[0-9;:]*m', '', self.styled[0] if isinstance(self.styled, Readings) else self.styled)
 
     def styled_screen(self):
-        return None if self.plain_only else self.styled
+        return None if self.plain_only else self._next(self.styled, 'styled_screen')
 
     def type_line(self, text):
         raise AssertionError('P7 classify typed into the terminal')
@@ -161,7 +180,18 @@ class FakeTerminal(supervisor.Terminal):
         raise AssertionError('P7 classify restarted the terminal')
 
 
+class Readings(list):
+    """What a fake terminal gives on its first, second, ... read."""
+
+
 CLAUDE = {'harness': 'claude', 'target': '=lane:', 'prompt': '.*'}
+
+
+def classify(terminal, setting, wait=0):
+    """screen_state.classify without the pause before its second reading (R13: the wait is a parameter)."""
+    if 'wait' not in inspect.signature(screen_state.classify).parameters:
+        raise AssertionError('P15 classify() has no wait for a second reading')
+    return screen_state.classify(terminal, setting, wait=wait)
 
 FAKE_TMUX = r'''#!PYTHON
 import json, os, re, sys
@@ -170,17 +200,19 @@ with open(os.environ['FAKE_TMUX_LOG'], 'a', encoding='utf-8') as log:
     log.write(json.dumps(args) + '\n')
 if args[:1] == ['-L']:
     args = args[2:]
-with open(os.environ['FAKE_TMUX_STATE'], encoding='utf-8') as handle:
+path = os.environ['FAKE_TMUX_STATE']
+with open(path, encoding='utf-8') as handle:
     state = json.load(handle)
-if state.get('absent'):
-    sys.stderr.write("can't find session: lane\n")
-    sys.exit(1)
-if state.get('broken'):
-    sys.stderr.write('server exited unexpectedly\n')
-    sys.exit(1)
-values = {'session_name': 'lane', 'pane_id': '%7', 'pid': '100', 'start_time': '200',
-          'pane_current_command': state.get('foreground', 'claude'), 'pane_pid': state.get('pane_pid', '100'), 'pane_in_mode': state.get('mode', '0'),
-          'pane_dead': state.get('dead', '0'), 'pane_input_off': '0', 'pane_synchronized': '0'}
+for key, said in (('absent', "can't find session: lane"), ('broken', 'server exited unexpectedly'),
+                  ('no_socket', 'error connecting to /tmp/tmux-0/lane (No such file or directory)'),
+                  ('denied', 'error connecting to /tmp/tmux-0/lane (Permission denied)')):
+    if state.get(key):
+        sys.stderr.write(said + '\n')
+        sys.exit(1)
+# The session's active pane is %7, or %8 ("other") once the name was looked up switch_after times. A screen may be
+# a list: one item per capture of that pane, the last one again after that.
+counts = state.setdefault('counts', {})
+panes = {'%7': state, '%8': state.get('other', {})}
 commands, current = [], []
 for arg in args:
     if arg == ';':
@@ -191,15 +223,33 @@ for arg in args:
 commands.append(current)
 out = []
 for command in commands:
+    target = command[command.index('-t') + 1] if '-t' in command else '=lane:'
+    if target == '=lane:':
+        looked = counts.get('lookups', 0)
+        counts['lookups'] = looked + 1
+        target = '%7' if looked < state.get('switch_after', 10 ** 9) else '%8'
+    if target not in panes:
+        sys.stderr.write("can't find pane: " + target + '\n')
+        sys.exit(1)
+    own = panes[target]
+    values = {'session_name': 'lane', 'pane_id': target, 'pid': '100', 'start_time': '200',
+              'pane_current_command': own.get('foreground', 'claude'), 'pane_pid': own.get('pane_pid', '100'),
+              'pane_in_mode': own.get('mode', '0'), 'pane_dead': own.get('dead', '0'), 'pane_input_off': '0',
+              'pane_synchronized': '0'}
     if command[0] == 'display-message':
         out.append(re.sub(r'#\{(\w+)\}', lambda m: values[m.group(1)], command[-1]) + '\n')
     elif command[0] == 'capture-pane':
-        with open(state['screen'], encoding='utf-8') as handle:
+        screens = own['screen'] if isinstance(own['screen'], list) else [own['screen']]
+        taken = counts.get(target, 0)
+        counts[target] = taken + 1
+        with open(screens[min(taken, len(screens) - 1)], encoding='utf-8') as handle:
             shown = handle.read()
         out.append(shown if '-e' in command else re.sub(r'\x1b\[[0-9;:]*m', '', shown))
     else:
         sys.stderr.write('the fake tmux does not know ' + command[0] + '\n')
         sys.exit(3)
+with open(path, 'w', encoding='utf-8') as handle:
+    json.dump(state, handle)
 sys.stdout.write(''.join(out))
 '''
 
@@ -219,13 +269,13 @@ class FixtureTests(Needed):
     def test_p1_to_p6_each_recorded_screen_gives_its_state(self):
         for name, (state, detail, line, guards) in EXPECTED.items():
             with self.subTest(fixture=name):
-                got = screen_state.classify(FakeTerminal(fixture(name)), CLAUDE)
+                got = classify(FakeTerminal(fixture(name)), CLAUDE)
                 self.assertEqual(tuple(got), (state, line, detail), '%s %s' % (guards, name))
 
     def test_p2_exit_code_0_only_at_the_prompt_with_an_empty_box(self):
         for name, (state, detail, line, guards) in EXPECTED.items():
             with self.subTest(fixture=name):
-                code = screen_state.exit_code(screen_state.classify(FakeTerminal(fixture(name)), CLAUDE))
+                code = screen_state.exit_code(classify(FakeTerminal(fixture(name)), CLAUDE))
                 if state == 'AT_PROMPT' and detail is None:
                     self.assertEqual(code, 0, 'P2 %s' % name)
                 elif state == 'AT_PROMPT':
@@ -277,7 +327,7 @@ class AboveTheBoxTests(Needed):
 
     def test_p1_the_old_footer_of_a_dead_pane_is_not_read(self):
         terminal = FakeTerminal(fixture('blocked-dead'), foreground='env', blocked=True, why='dead')
-        self.assertEqual(tuple(screen_state.classify(terminal, CLAUDE)), ('PANE_BLOCKED', None, 'dead'), 'P1')
+        self.assertEqual(tuple(classify(terminal, CLAUDE)), ('PANE_BLOCKED', None, 'dead'), 'P1')
 
 
 class GreyTextTests(Needed):
@@ -295,7 +345,7 @@ class GreyTextTests(Needed):
 
     def test_p3_without_the_escapes_nothing_is_guessed(self):
         terminal = FakeTerminal(fixture('prompt-suggestion'), plain_only=True)
-        self.assertEqual(tuple(screen_state.classify(terminal, CLAUDE)), ('UNKNOWN', None, 'no-style'), 'P3 P4')
+        self.assertEqual(tuple(classify(terminal, CLAUDE)), ('UNKNOWN', None, 'no-style'), 'P3 P4')
 
     def test_p3_the_dim_attribute_is_followed_across_rows_and_codes(self):
         cells = screen_state.cells('\x1b[2ma\nb\x1b[0mc\x1b[0;2md\x1b[22me\x1b[38;5;2mf\x1b[2;37mg\x1b[mh')
@@ -332,24 +382,25 @@ class UnknownTests(Needed):
 
     def test_p4_a_pane_narrower_than_any_recorded_is_unknown(self):
         rows = [row.replace('─' * 40, '─' * 39) for row in rows_of(fixture('prompt-40col'))]
-        self.assertEqual(tuple(screen_state.claude_screen('\n'.join(rows))), ('UNKNOWN', None, 'narrow'), 'P4')
+        self.assertEqual(tuple(screen_state.claude_screen('\n'.join(rows))), ('UNKNOWN', None, 'narrow'), 'P4 P21')
 
     def test_p4_a_cut_footer_is_unknown_also_when_it_shows_a_run(self):
-        for name in ('unknown-cut-40col', 'unknown-cut-60col', 'unknown-cut-40col-plan'):
+        self.assertEqual(screen_state.claude_screen(fixture('unknown-cut-60col')).detail, 'cut', 'P4')
+        for name in ('unknown-cut-40col', 'unknown-cut-40col-plan'):   # narrower than 60 columns: R16
             with self.subTest(fixture=name):
-                self.assertEqual(screen_state.claude_screen(fixture(name)).detail, 'cut', 'P4 %s' % name)
+                self.assertEqual(screen_state.claude_screen(fixture(name)).state, 'UNKNOWN', 'P4 %s' % name)
 
     def test_p4_codex_agy_and_any_other_harness_are_unconfirmed(self):
         for harness in ('codex', 'agy', 'copilot'):
             with self.subTest(harness=harness):
-                got = screen_state.classify(FakeTerminal(fixture('prompt-manual'), foreground=harness),
+                got = classify(FakeTerminal(fixture('prompt-manual'), foreground=harness),
                                             {'harness': harness})
                 self.assertEqual(tuple(got), ('UNKNOWN', None, 'unconfirmed'), 'P4')
 
     def test_p4_another_program_in_the_pane_is_not_the_harness(self):
         for foreground in ('bash', None, ''):
             with self.subTest(foreground=foreground):
-                got = screen_state.classify(FakeTerminal(fixture('prompt-manual'), foreground=foreground), CLAUDE)
+                got = classify(FakeTerminal(fixture('prompt-manual'), foreground=foreground), CLAUDE)
                 self.assertEqual(tuple(got), ('UNKNOWN', None, 'not-harness'), 'P4')
 
     def test_p4_r5_two_signs_that_disagree_give_unknown(self):
@@ -365,7 +416,7 @@ class BackgroundTests(Needed):
 
     def test_p5_every_kind_of_background_run_is_background(self):
         for name in ('background-shell', 'background-shell-typed', 'background-agent', 'background-agent-typed',
-                     'background-agent-40col', 'background-monitor', 'background-monitor-typed'):
+                     'background-monitor', 'background-monitor-typed'):   # background-agent-40col: R16, P21
             with self.subTest(fixture=name):
                 got = screen_state.claude_screen(fixture(name))
                 self.assertEqual(got.state, 'BACKGROUND', 'P5 %s' % name)
@@ -410,11 +461,11 @@ class DialogTests(Needed):
 class TerminalTests(Needed):
 
     def test_no_pane_and_a_blocked_pane(self):
-        self.assertEqual(tuple(screen_state.classify(FakeTerminal('', present=False), CLAUDE)),
+        self.assertEqual(tuple(classify(FakeTerminal('', present=False), CLAUDE)),
                          ('NO_PANE', None, None))
         for why, detail in (('dead', 'dead'), ('mode', 'mode'), (None, 'mode')):
             with self.subTest(why=why):
-                got = screen_state.classify(FakeTerminal(fixture('blocked-copymode'), blocked=True, why=why), CLAUDE)
+                got = classify(FakeTerminal(fixture('blocked-copymode'), blocked=True, why=why), CLAUDE)
                 self.assertEqual(tuple(got), ('PANE_BLOCKED', None, detail), 'P4')
 
     def test_p7_classify_only_reads(self):
@@ -422,7 +473,7 @@ class TerminalTests(Needed):
         for name in list(EXPECTED) + list(BLOCKED):
             for blocked in (False, True):
                 with self.subTest(fixture=name, blocked=blocked):
-                    screen_state.classify(FakeTerminal(fixture(name), blocked=blocked), CLAUDE)
+                    classify(FakeTerminal(fixture(name), blocked=blocked), CLAUDE)
 
     def test_p7_the_source_holds_no_call_that_types_or_restarts(self):
         for path in (TOOL / 'screen_state.py', TOOL / 'lane-screen'):
@@ -455,15 +506,17 @@ class CommandTests(Needed):
         env = dict(os.environ, FAKE_TMUX_STATE=str(self.state), FAKE_TMUX_LOG=str(self.log),
                    HOME=str(self.cwd), TMPDIR=str(self.cwd), PYTHONDONTWRITEBYTECODE='1')
         env.pop('PYTHONPATH', None)
+        # --proc: a process table that is not there, so that the name decides (R11) and no real process is read.
         return subprocess.run([sys.executable, str(TOOL / 'lane-screen'), '=lane:', '--harness', 'claude',
-                               '--tmux', str(self.tmux)] + list(extra),
+                               '--tmux', str(self.tmux), '--proc', str(self.root / 'no-proc')] + list(extra),
                               capture_output=True, text=True, encoding='utf-8', cwd=str(self.cwd), env=env, timeout=60)
 
     def test_p2_the_exit_codes_of_the_command(self):
         for name, code, line in (('prompt-manual', 0, 'AT_PROMPT\n'), ('prompt-typed', 12, 'AT_PROMPT typed chars=11\n'),
                                  ('working-typed', 10, 'WORKING typed chars=18\n'),
                                  ('background-monitor', 11, 'BACKGROUND monitor\n'),
-                                 ('dialog-question', 20, 'DIALOG\n'), ('unknown-cut-40col', 40, 'UNKNOWN cut\n')):
+                                 ('dialog-question', 20, 'DIALOG\n'), ('unknown-cut-60col', 40, 'UNKNOWN cut\n'),
+                                 ('prompt-40col', 40, 'UNKNOWN narrow\n')):
             with self.subTest(fixture=name):
                 done = self.run_command(name)
                 self.assertEqual((done.returncode, done.stdout, done.stderr), (code, line, ''), 'P2 %s' % name)
@@ -534,6 +587,52 @@ class CommandTests(Needed):
         self.assertIsNone(supervisor.Terminal().styled_screen())
 
 
+    def test_p14_the_command_holds_the_pane_it_found_first(self):
+        """The session's active pane changes after the first look-up: every later read is made on that pane."""
+        other = {'screen': str(FIXTURES / 'working-60col.ansi'), 'foreground': 'bash'}
+        done = self.run_command('prompt-manual', switch_after=1, other=other)
+        self.assertEqual((done.returncode, done.stdout), (0, 'AT_PROMPT\n'), 'P14 %s' % done.stderr)
+        calls = [json.loads(line) for line in self.log.read_text(encoding='utf-8').splitlines()]
+        targets = [call[index + 1] for call in calls for index, word in enumerate(call) if word == '-t']
+        self.assertEqual(targets[0], '=lane:', 'P14')
+        self.assertEqual(set(targets[1:]), {'%7'}, 'P14 %s' % targets)
+
+    def test_p15_the_command_reads_twice_for_a_0(self):
+        screens = [str(FIXTURES / 'prompt-manual.ansi'), str(FIXTURES / 'working-60col.ansi')]
+        done = self.run_command(None, screen=screens)
+        self.assertEqual((done.returncode, done.stdout), (40, 'UNKNOWN changed\n'), 'P15 %s' % done.stderr)
+        done = self.run_command(None, screen=screens[:1])
+        self.assertEqual((done.returncode, done.stdout), (0, 'AT_PROMPT\n'), 'P15 %s' % done.stderr)
+        captures = [call for call in map(json.loads, self.log.read_text(encoding='utf-8').splitlines())
+                    if 'capture-pane' in call]
+        self.assertEqual(len(captures), 4, 'P15 two readings each')
+
+    def test_r17_a11_a_refused_socket_is_a_failure_of_tmux_not_no_pane(self):
+        done = self.run_command('prompt-manual', denied=True)
+        self.assertEqual((done.returncode, done.stdout), (50, 'TMUX_FAILED\n'), 'R17 A-11')
+        done = self.run_command('prompt-manual', no_socket=True)
+        self.assertEqual((done.returncode, done.stdout), (31, 'NO_PANE\n'), 'R17 A-11')
+
+    def test_r17_a12_no_pyc_is_written_in_a_writable_checkout(self):
+        copy = self.root / 'kit'
+        files = ('nudge_messages.py', 'tools/nudge/supervisor.py', 'tools/lanescreen/screen_state.py',
+                 'tools/lanescreen/lane-screen')
+        for name in files:
+            (copy / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(KIT / name), str(copy / name))
+        self.state.write_text(json.dumps({'screen': str(FIXTURES / 'prompt-typed.ansi')}), encoding='utf-8')
+        env = dict(os.environ, FAKE_TMUX_STATE=str(self.state), FAKE_TMUX_LOG=str(self.log), HOME=str(self.cwd),
+                   TMPDIR=str(self.cwd))
+        for name in ('PYTHONDONTWRITEBYTECODE', 'PYTHONPATH', 'PYTHONPYCACHEPREFIX'):
+            env.pop(name, None)
+        done = subprocess.run([sys.executable, str(copy / 'tools/lanescreen/lane-screen'), '=lane:', '--harness',
+                               'claude', '--tmux', str(self.tmux), '--proc', str(self.root / 'no-proc')],
+                              capture_output=True, text=True, encoding='utf-8', cwd=str(self.cwd), env=env, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (12, 'AT_PROMPT typed chars=11\n'), done.stderr)
+        written = sorted(str(path.relative_to(copy)) for path in copy.rglob('*') if path.is_file())
+        self.assertEqual(written, sorted(files), 'R17 A-12 P7 the command wrote a file')
+
+
 class PlatformTests(Needed):
 
     def test_it_imports_and_classifies_without_posix_only_modules(self):
@@ -600,7 +699,7 @@ class StartScriptTests(Needed):
     """P10, P11: a lane whose start script is the pane's command, with the harness as its child (R8)."""
 
     def classify(self, foreground, group, setting=CLAUDE):
-        return tuple(screen_state.classify(FakeTerminal(fixture('prompt-manual'), foreground=foreground,
+        return tuple(classify(FakeTerminal(fixture('prompt-manual'), foreground=foreground,
                                                         group=group), setting))
 
     def test_p10_a_shell_counts_only_while_the_harness_is_in_its_foreground_group(self):
@@ -655,11 +754,11 @@ class ProcessTableTests(Needed):
         self.addCleanup(shutil.rmtree, self.root)
         self.proc = self.root / 'proc'
 
-    def process(self, pid, name, group, foreground, program, children=()):
+    def process(self, pid, name, group, foreground, program, children=(), state='S', parent=1):
         folder = self.proc / str(pid)
         (folder / 'task' / str(pid)).mkdir(parents=True)
-        (folder / 'stat').write_text('%d (%s) S 1 %d %d 34816 %d 4194560 0 0 0\n' % (pid, name, group, group, foreground),
-                                     encoding='utf-8')
+        (folder / 'stat').write_text('%d (%s) %s %d %d %d 34816 %d 4194560 0 0 0\n'
+                                     % (pid, name, state, parent, group, group, foreground), encoding='utf-8')
         (folder / 'task' / str(pid) / 'children').write_text(''.join('%d ' % child for child in children),
                                                               encoding='ascii')
         if program:
@@ -670,14 +769,15 @@ class ProcessTableTests(Needed):
         terminal.proc = str(self.proc)
         return terminal
 
-    def table(self, harness=True):
+    def table(self, harness=True, state='S'):
         self.process(100, 'bash', 100, 100, '/usr/bin/bash', [101, 300] if harness else [300])
         if harness:
-            self.process(101, 'claude', 100, 100, '/opt/USER/.local/share/claude/versions/2.1.332', [102])
-            self.process(102, 'bash', 102, -1, '/usr/bin/bash', [103])   # a background shell of the harness
-            self.process(103, 'claude', 102, -1, CLAUDE_PROGRAM)        # in another group: never counts
-        self.process(300, 'sl (x) y', 300, 100, '/usr/bin/sl')         # a name with ")" in it, another group
-        self.process(500, 'claude', 100, 100, CLAUDE_PROGRAM)           # not in the pane's tree: never counts
+            self.process(101, 'claude', 100, 100, '/opt/USER/.local/share/claude/versions/2.1.332', [102],
+                         state=state, parent=100)
+            self.process(102, 'bash', 102, -1, '/usr/bin/bash', [103], parent=101)   # a background shell of the harness
+            self.process(103, 'claude', 102, -1, CLAUDE_PROGRAM, parent=102)        # in another group: never counts
+        self.process(300, 'sl (x) y', 300, 100, '/usr/bin/sl', parent=100)        # a name with ")" in it, another group
+        self.process(500, 'claude', 100, 100, CLAUDE_PROGRAM)                      # not in the pane's tree: never counts
 
     def fake_tmux(self, **state):
         tmux = self.root / 'tmux'
@@ -700,12 +800,12 @@ class ProcessTableTests(Needed):
         self.table(harness=False)
         terminal = self.terminal(self.fake_tmux(foreground='bash'))
         self.assertEqual(terminal.foreground_group(), [('bash', '/usr/bin/bash')], 'P10')
-        self.assertEqual(tuple(screen_state.classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P10')
+        self.assertEqual(tuple(classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P10')
 
     def test_p10_unreadable_is_none(self):
         terminal = self.terminal(self.fake_tmux(foreground='bash'))
         self.assertIsNone(terminal.foreground_group(), 'P10 no process table')
-        self.assertEqual(tuple(screen_state.classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P10')
+        self.assertEqual(tuple(classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P10')
         self.assertIsNone(supervisor.Terminal().foreground_group())
 
     def test_p10_through_the_command(self):
@@ -732,6 +832,411 @@ class ProcessTableTests(Needed):
             for word in ('cmdline', 'environ', 'maps', 'fd', 'mem', 'cwd', 'status'):
                 with self.subTest(function=node.name, word=word):
                     self.assertNotIn("'%s'" % word, source, 'P7 %s reads %s' % (node.name, word))
+
+
+def edited(name, old, new):
+    """A fixture with ``old`` (which must stand in it once) replaced by ``new``."""
+    styled = fixture(name)
+    if styled.count(old) != 1:
+        raise AssertionError('the test needs %r once in %s' % (old, name))
+    return styled.replace(old, new)
+
+
+def box_rule_rows(rows):
+    rules = [index for index, row in enumerate(rows) if '─' * 20 in row]
+    return rules[-2], rules[-1]
+
+
+EMPTY_BOX = '\x1b[39m❯\xa0\n'   # the box of prompt-after-turn: at the prompt, nothing in it
+
+
+class DimTests(Needed):
+    """P12 (R10): parameters split at ";" first; a parameter with ":" never changes dim; numbers are numbers; an
+    escape that is cut off or not known in the box is UNKNOWN box."""
+
+    def test_p12_parameters_with_parts_never_make_typed_text_dim(self):
+        for escape in ('4:2', '38:2::100:100:2', '48:2::100:100:2', '58:2::100:100:2', '38:2:0:100:100:2', '4:2;4:2'):
+            with self.subTest(escape=escape):
+                styled = edited('prompt-typed', '❯\xa0hello draft', '❯\xa0\x1b[%smhello draft' % escape)
+                got = screen_state.claude_screen(styled)
+                self.assertEqual(tuple(got), ('AT_PROMPT', None, 'typed chars=11'), 'P12 %s' % escape)
+                self.assertNotEqual(screen_state.exit_code(got), 0, 'P12 %s' % escape)
+
+    def test_p12_numbers_are_compared_as_numbers(self):
+        for escape in ('038;5;2', '38;05;2', '38;02;100;100;2', '048;5;2', '38;5;002', '1;038;5;2'):
+            with self.subTest(escape=escape):
+                styled = edited('prompt-typed', '❯\xa0hello draft', '❯\xa0\x1b[%smhello draft' % escape)
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('AT_PROMPT', None, 'typed chars=11'),
+                                 'P12 %s' % escape)
+        for escape in ('022', '000', '0', '', '00;1', '1;022'):
+            with self.subTest(escape=escape):
+                styled = edited('prompt-suggestion', '\x1b[2mrun the probe again',
+                                '\x1b[2m\x1b[%smrun the probe again' % escape)
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('AT_PROMPT', None, 'typed chars=19'),
+                                 'P12 %s ends dim' % escape)
+        for escape in ('002', '2', '1;2', '4:0;2', '02'):
+            with self.subTest(escape=escape):
+                styled = edited('prompt-suggestion', '\x1b[2mrun the probe again', '\x1b[%smrun the probe again' % escape)
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('AT_PROMPT', None, None),
+                                 'P12 %s is dim' % escape)
+
+    def test_p12_a_parameter_with_parts_does_not_end_dim_either(self):
+        styled = edited('prompt-suggestion', '\x1b[2mrun the probe again', '\x1b[2m\x1b[4:0mrun the probe again')
+        self.assertEqual(tuple(screen_state.claude_screen(styled)), ('AT_PROMPT', None, None), 'P12')
+        cells = screen_state.cells('a\x1b[4:2mb\x1b[2mc\x1b[4:0;38:2::1:2:0md\x1b[;mf\x1b[38;2;0;0;0mg')
+        self.assertEqual([[dim for _, dim in row] for row in cells], [[False, False, True, True, False, False]],
+                         'P12')
+
+    def test_p12_a_cut_or_unknown_escape_in_the_box_is_unknown(self):
+        cases = {'a cut-off reset': '\x1b[2m \x1b[0hello draft', 'a cut-off 22': '\x1b[2mx\x1b[22hello draft',
+                 'a private parameter': '\x1b[>4;2m', 'an intermediate byte': '\x1b[2 q', 'a title': '\x1b]0;t\x07',
+                 'a cut title': '\x1b]0;cut', 'an extended colour without its arguments': '\x1b[38;5m',
+                 'an extended colour of no known kind': '\x1b[38;7;1m', 'parts in an argument': '\x1b[38;5;1:2m',
+                 'a character set': '\x1b(B', 'a lone escape': '\x1b', 'another CSI': '\x1b[1K'}
+        for case, text in cases.items():
+            with self.subTest(case=case):
+                styled = edited('prompt-after-turn', EMPTY_BOX, EMPTY_BOX[:-1] + text + '\n')
+                got = screen_state.claude_screen(styled)
+                self.assertEqual(tuple(got), ('UNKNOWN', None, 'box'), 'P12 %s' % case)
+
+    def test_p12_a_cut_escape_above_the_box_leaves_its_dim_unknown(self):
+        rows = rows_of(fixture('prompt-after-turn'))
+        top, _ = box_rule_rows(rows)
+        for row in ('\x1b[2mold text\x1b[0', '\x1b[2mold \x1b[2;38;5m'):
+            with self.subTest(row=row):
+                styled = '\n'.join(rows[:top] + [row] + rows[top:])
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P12')
+        styled = '\n'.join(rows[:top] + ['\x1b[2mold text\x1b[0', '\x1b[0mnew text'] + rows[top:])
+        self.assertEqual(tuple(screen_state.claude_screen(styled)), ('AT_PROMPT', None, None),
+                         'P12 a known reset after it ends the doubt')
+
+    def test_p12_no_recorded_screen_holds_an_escape_that_is_not_known(self):
+        for name in list(EXPECTED) + list(BLOCKED):
+            with self.subTest(fixture=name):
+                rest = re.sub(r'\x1b\[[0-9;]*m', '', fixture(name))
+                self.assertNotIn('\x1b', rest, 'P12 %s' % name)
+
+
+class StoppedHarnessTests(Needed):
+    """P13 (R11): a process in state T, t, Z, X or x is no member of the foreground group, and the group is checked
+    also when the pane's command is the harness's own name; only an unreadable table lets the name decide."""
+
+    def test_p13_the_name_decides_only_without_a_process_table(self):
+        program = '/opt/USER/.local/share/claude/versions/2.1.332'
+        for group, expected in ((None, ('AT_PROMPT', None, None)), ([('claude', program)], ('AT_PROMPT', None, None)),
+                                ([], ('UNKNOWN', None, 'not-harness')),
+                                ([('bash', '/usr/bin/bash')], ('UNKNOWN', None, 'not-harness'))):
+            with self.subTest(group=group):
+                got = classify(FakeTerminal(fixture('prompt-manual'), foreground='claude', group=group), CLAUDE)
+                self.assertEqual(tuple(got), expected, 'P13 %s' % (group,))
+
+    def test_p13_a_stopped_or_dead_harness_under_a_start_script(self):
+        for state in ('T', 't', 'Z', 'X', 'x'):
+            with self.subTest(state=state):
+                table = ProcessTable(self)
+                table.table(state=state)
+                terminal = table.terminal(table.fake_tmux(foreground='bash'))
+                self.assertEqual(terminal.foreground_group(), [('bash', '/usr/bin/bash')], 'P13 %s' % state)
+                self.assertEqual(tuple(classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P13 %s' % state)
+        for state in ('S', 'R', 'D'):
+            with self.subTest(state=state):
+                table = ProcessTable(self)
+                table.table(state=state)
+                terminal = table.terminal(table.fake_tmux(foreground='bash'))
+                self.assertEqual(tuple(classify(terminal, CLAUDE)), ('AT_PROMPT', None, None), 'P13 %s' % state)
+
+    def test_p13_a_stopped_or_dead_harness_that_is_the_pane_s_command(self):
+        for state, expected in (('T', ('UNKNOWN', None, 'not-harness')), ('Z', ('UNKNOWN', None, 'not-harness')),
+                                ('t', ('UNKNOWN', None, 'not-harness')), ('S', ('AT_PROMPT', None, None))):
+            with self.subTest(state=state):
+                table = ProcessTable(self)
+                table.process(101, 'claude', 101, 101, CLAUDE_PROGRAM, state=state)
+                terminal = table.terminal(table.fake_tmux(foreground='claude', pane_pid='101'))
+                self.assertEqual(tuple(classify(terminal, CLAUDE)), expected, 'P13 %s' % state)
+
+    def test_p13_through_the_command(self):
+        table = ProcessTable(self)
+        table.process(101, 'claude', 101, 101, CLAUDE_PROGRAM, state='T')
+        tmux = table.fake_tmux(foreground='claude', pane_pid='101')
+        command = [sys.executable, str(TOOL / 'lane-screen'), '=lane:', '--harness', 'claude', '--tmux', str(tmux),
+                   '--proc', str(table.proc)]
+        done = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (40, 'UNKNOWN not-harness\n'), 'P13 %s' % done.stderr)
+        stat_file = table.proc / '101' / 'stat'
+        stat_file.write_text(stat_file.read_text(encoding='utf-8').replace(') T ', ') S '), encoding='utf-8')
+        done = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (0, 'AT_PROMPT\n'), 'P13 %s' % done.stderr)
+
+
+class ProcessTable:
+    """A fake /proc and a fake tmux in a folder of their own, for a test that needs several (P13, R17)."""
+
+    def __init__(self, test):
+        self.root = Path(tempfile.mkdtemp(prefix='lanescreen-proc-'))
+        test.addCleanup(shutil.rmtree, self.root)
+        self.test, self.proc = test, self.root / 'proc'
+
+    process, terminal, table = ProcessTableTests.process, ProcessTableTests.terminal, ProcessTableTests.table
+
+    def fake_tmux(self, **state):
+        tmux = self.root / 'tmux'
+        tmux.write_text(FAKE_TMUX.replace('PYTHON', sys.executable), encoding='utf-8')
+        tmux.chmod(stat.S_IRWXU)
+        state.setdefault('screen', str(FIXTURES / 'prompt-manual.ansi'))
+        (self.root / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+        for key, value in (('FAKE_TMUX_STATE', self.root / 'state.json'), ('FAKE_TMUX_LOG', self.root / 'log')):
+            previous = os.environ.get(key)
+            os.environ[key] = str(value)
+            self.test.addCleanup(os.environ.__setitem__ if previous else os.environ.pop, key,
+                                 *([previous] if previous else []))
+        return tmux
+
+
+class Unheld(supervisor.Terminal):
+    """A terminal whose name has come to mean another pane: only what held() returned may be read (P14)."""
+
+    def __init__(self, held):
+        self.holds = held
+
+    def held(self):
+        return self.holds
+
+    def _unheld(self, *args):
+        raise AssertionError('P14 classify read the terminal it did not hold')
+
+    exists = blocked = blocked_detail = foreground = foreground_group = screen = styled_screen = _unheld
+    type_line = restart = _unheld
+
+
+class PlainTerminal:
+    """A terminal with the read methods only, without held() (R12: it is used as it is)."""
+
+    def __init__(self, styled):
+        self.styled = styled
+
+    def exists(self):
+        return True
+
+    def blocked(self):
+        return False
+
+    def foreground(self):
+        return 'claude'
+
+    def styled_screen(self):
+        return self.styled
+
+
+class HeldPaneTests(Needed):
+    """P14 (R12): classify() holds the pane once, and every later read is made on what held() returned."""
+
+    def test_p14_every_read_is_made_on_the_held_pane(self):
+        for name in ('prompt-manual', 'prompt-typed', 'working-60col', 'dialog-question', 'background-shell'):
+            with self.subTest(fixture=name):
+                state, detail, line, _ = EXPECTED[name]
+                got = classify(Unheld(FakeTerminal(fixture(name))), CLAUDE)
+                self.assertEqual(tuple(got), (state, line, detail), 'P14 %s' % name)
+        got = classify(Unheld(FakeTerminal(fixture('prompt-manual'), blocked=True, why='dead')), CLAUDE)
+        self.assertEqual(tuple(got), ('PANE_BLOCKED', None, 'dead'), 'P14')
+
+    def test_p14_no_held_pane_is_no_pane(self):
+        self.assertEqual(tuple(classify(Unheld(None), CLAUDE)), ('NO_PANE', None, None), 'P14')
+
+    def test_p14_a_terminal_without_held_is_used_as_it_is(self):
+        self.assertEqual(tuple(classify(PlainTerminal(fixture('prompt-manual')), CLAUDE)), ('AT_PROMPT', None, None),
+                         'P14')
+        self.assertEqual(tuple(classify(PlainTerminal(fixture('prompt-typed')), CLAUDE)),
+                         ('AT_PROMPT', None, 'typed chars=11'), 'P14')
+
+
+class SecondReadingTests(Needed):
+    """P15 (R13): AT_PROMPT with an empty box needs a second reading of the held pane that gives the same, with the
+    harness checked again after that screen was read. Every other answer is given on one reading."""
+
+    def test_p15_a_screen_that_changed_between_two_readings_is_unknown(self):
+        for later in ('working-60col', 'prompt-typed', 'background-shell', 'dialog-permission', 'prompt-40col'):
+            with self.subTest(later=later):
+                terminal = FakeTerminal(Readings([fixture('prompt-manual'), fixture(later)]))
+                got = classify(terminal, CLAUDE)
+                self.assertEqual(tuple(got), ('UNKNOWN', None, 'changed'), 'P15 %s' % later)
+                self.assertEqual(terminal.reads['styled_screen'], 2, 'P15')
+
+    def test_p15_two_equal_readings_give_0(self):
+        for name in ('prompt-manual', 'prompt-suggestion', 'bypass-empty'):
+            with self.subTest(fixture=name):
+                terminal = FakeTerminal(Readings([fixture(name), fixture('prompt-after-turn')]))
+                got = classify(terminal, CLAUDE)
+                self.assertEqual((tuple(got), screen_state.exit_code(got)), (('AT_PROMPT', None, None), 0), 'P15')
+                self.assertEqual(terminal.reads['styled_screen'], 2, 'P15 %s' % name)
+
+    def test_p15_every_other_answer_needs_one_reading(self):
+        for name in ('prompt-typed', 'working-60col', 'background-shell', 'dialog-question', 'unknown-ctrl-c'):
+            with self.subTest(fixture=name):
+                terminal = FakeTerminal(Readings([fixture(name), fixture('prompt-manual')]))
+                state, detail, line, _ = EXPECTED[name]
+                self.assertEqual(tuple(classify(terminal, CLAUDE)), (state, line, detail), 'P15 %s' % name)
+                self.assertEqual(terminal.reads['styled_screen'], 1, 'P15 %s' % name)
+
+    def test_p15_the_harness_is_checked_again_after_the_second_screen(self):
+        running = [('bash', '/usr/bin/bash'), ('claude', CLAUDE_PROGRAM)]
+        terminal = FakeTerminal(fixture('prompt-manual'), foreground='bash',
+                                group=Readings([running, [('bash', '/usr/bin/bash')]]))
+        self.assertEqual(tuple(classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'P15')
+        self.assertEqual((terminal.reads['foreground_group'], terminal.reads['styled_screen']), (2, 2), 'P15')
+
+    def test_p15_the_wait_is_a_parameter_of_0_2_seconds(self):
+        wait = inspect.signature(screen_state.classify).parameters.get('wait')
+        self.assertIsNotNone(wait, 'P15 classify() has no wait')
+        self.assertEqual(wait.default, 0.2, 'P15')
+        self.assertTrue(hasattr(screen_state, 'time'), 'P15 screen_state does not wait')
+        with unittest.mock.patch.object(screen_state.time, 'sleep') as sleep:
+            screen_state.classify(FakeTerminal(fixture('prompt-manual')), CLAUDE)
+            self.assertEqual(sleep.call_args_list, [unittest.mock.call(0.2)], 'P15')
+            sleep.reset_mock()
+            screen_state.classify(FakeTerminal(fixture('working-60col')), CLAUDE)
+            self.assertEqual(sleep.call_args_list, [], 'P15 one reading only')
+
+
+class BlankBoxTests(Needed):
+    """P16 (R14): lit characters that are only blanks, a blank row beside the first, or a bare carriage return in
+    the box: UNKNOWN box. No recorded empty prompt or suggestion has such a row."""
+
+    def test_p16_blank_rows_in_the_box(self):
+        for rows in ('  \n', '\n', '  \n  \n', '\n\n\n', '  \x1b[2m \x1b[0m\n'):
+            with self.subTest(rows=rows):
+                styled = edited('prompt-after-turn', EMPTY_BOX, EMPTY_BOX + rows)
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P16 %r' % rows)
+        styled = edited('prompt-typed', '❯\xa0hello draft\n', '❯\xa0hello draft\n  \n')
+        self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P16 after typed text')
+        old = '\x1b[2mrun the probe again\x1b[0m\x1b[39m\x1b[49m\n'
+        styled = edited('prompt-suggestion', old, old + '\n')
+        self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P16 after a suggestion')
+
+    def test_p16_lit_blanks_in_the_box(self):
+        for text in ('\x1b[7m   \x1b[27m', ' ', '   ', '\xa0', '\x1b[7m \x1b[27m', ' \x1b[2mTry this\x1b[0m', '​',
+                     '　', '\x1b[4m \x1b[24m\x1b[2mTry\x1b[0m'):
+            with self.subTest(text=text):
+                styled = edited('prompt-after-turn', EMPTY_BOX, EMPTY_BOX[:-1] + text + '\n')
+                got = screen_state.claude_screen(styled)
+                self.assertEqual(tuple(got), ('UNKNOWN', None, 'box'), 'P16 %r' % text)
+
+    def test_p16_a_bare_carriage_return_in_the_box(self):
+        for text in ('\r', '\rhello', '\x1b[2m\r\x1b[0m'):
+            with self.subTest(text=text):
+                styled = edited('prompt-after-turn', EMPTY_BOX, EMPTY_BOX[:-1] + text + '\n')
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P16 %r' % text)
+
+    def test_p16_typed_text_with_blanks_in_it_is_still_typed(self):
+        styled = edited('prompt-typed', '❯\xa0hello draft', '❯\xa0hello  draft')
+        self.assertEqual(tuple(screen_state.claude_screen(styled)), ('AT_PROMPT', None, 'typed chars=12'), 'P16')
+
+
+class BoxShapeTests(Needed):
+    """P17 to P20 (R15): the four guards of the box and the footer, each with its test."""
+
+    def test_p17_a_screen_wider_than_the_rules_is_no_box(self):
+        rows = rows_of(fixture('prompt-manual'))
+        top, _ = box_rule_rows(rows)
+        for wide in ('x' * 121, '─' * 130, ' ' * 100 + 'y' * 30):
+            with self.subTest(width=len(wide)):
+                styled = '\n'.join(rows[:top] + [wide] + rows[top:])
+                got = screen_state.claude_screen(styled)
+                self.assertEqual(tuple(got), ('UNKNOWN', None, 'no-box'), 'P17 %d' % len(wide))
+        styled = '\n'.join(rows[:top] + ['x' * 120] + rows[top:])
+        self.assertEqual(tuple(screen_state.claude_screen(styled)), ('AT_PROMPT', None, None), 'P17 as wide is fine')
+
+    def test_p18_the_two_rules_of_the_box_have_one_length(self):
+        rows = rows_of(fixture('prompt-manual'))
+        top, bottom = box_rule_rows(rows)
+        for which in (top, bottom):
+            for length in (100, 119):
+                with self.subTest(rule=which, length=length):
+                    changed = list(rows)
+                    changed[which] = changed[which].replace('─' * 120, '─' * length)
+                    got = screen_state.claude_screen('\n'.join(changed))
+                    self.assertEqual(tuple(got), ('UNKNOWN', None, 'no-box'), 'P18 %d' % length)
+
+    def test_p19_every_further_row_of_the_box_is_indented(self):
+        for row in ('X second draft line', ' Xsecond draft line', 'Xx', '❯\xa0second'):
+            with self.subTest(row=row):
+                styled = edited('prompt-typed-lines', '  second draft line', row)
+                self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P19 %r' % row)
+        styled = edited('prompt-after-turn', EMPTY_BOX, EMPTY_BOX + 'abcdef\n')
+        self.assertEqual(tuple(screen_state.claude_screen(styled)), ('UNKNOWN', None, 'box'), 'P19 under an empty box')
+
+    def test_p20_under_the_footer_stand_only_rows_of_the_agent_panel(self):
+        base = fixture('background-agent').rstrip('\n')
+        for row in ('  garbage row', 'garbage', '    ◯ helper', '  ◯', '  esc to interrupt', '  ●main'):
+            with self.subTest(row=row):
+                got = screen_state.claude_screen(base + '\n' + row + '\n')
+                self.assertEqual(tuple(got), ('UNKNOWN', None, 'footer'), 'P20 %r' % row)
+        got = screen_state.claude_screen(base + '\n  ◯ second-agent  Run sleep 9\n')
+        self.assertEqual(tuple(got), ('BACKGROUND', None, 'agent'), 'P20 one more agent row is fine')
+
+
+class NarrowPaneTests(Needed):
+    """P21 (R16): the narrowest pane read is 60 columns; at 40 the footer drops "↓ to manage" without a sign."""
+
+    def test_p21_below_60_columns_there_is_no_0(self):
+        for name in ('prompt-40col', 'prompt-40col-accept-edits', 'prompt-40col-agent-done', 'working-40col',
+                     'background-agent-40col', 'unknown-cut-40col', 'unknown-cut-40col-plan'):
+            with self.subTest(fixture=name):
+                got = classify(FakeTerminal(fixture(name)), CLAUDE)
+                self.assertEqual(tuple(got), ('UNKNOWN', None, 'narrow'), 'P21 %s' % name)
+        rows = [row.replace('─' * 40, '─' * 59) for row in rows_of(fixture('prompt-40col'))]
+        self.assertEqual(tuple(screen_state.claude_screen('\n'.join(rows))), ('UNKNOWN', None, 'narrow'), 'P21 59')
+
+    def test_p21_a_clipped_40_column_panel_is_no_0(self):
+        rows = [row for row in rows_of(fixture('background-agent-40col')) if '● main' not in row and '◯' not in row]
+        got = screen_state.claude_screen('\n'.join(rows))
+        self.assertNotEqual(screen_state.exit_code(got), 0, 'P21 A-08: the panel cut off at 40 columns')
+
+    def test_p21_60_columns_and_a_dialog_at_40_are_read(self):
+        for name in ('prompt-60col', 'working-60col', 'unknown-cut-60col', 'dialog-permission-40col'):
+            with self.subTest(fixture=name):
+                state, detail, line, _ = EXPECTED[name]
+                self.assertEqual(tuple(classify(FakeTerminal(fixture(name)), CLAUDE)), (state, line, detail),
+                                 'P21 %s' % name)
+
+
+class SmallRulingTests(Needed):
+    """R17: A-06 (nearest processes first, the parent compared), A-09, A-10 points 1 and 2."""
+
+    def test_r17_a06_the_nearest_processes_are_read_first(self):
+        table = ProcessTable(self)
+        table.process(100, 'bash', 100, 100, '/usr/bin/bash', [101, 200])
+        table.process(101, 'claude', 100, 100, CLAUDE_PROGRAM, parent=100)
+        table.process(200, 'make', 200, 100, '/usr/bin/make', list(range(201, 801)), parent=100)
+        for pid in range(201, 801):
+            table.process(pid, 'cc', 200, 100, '/usr/bin/cc', parent=200)
+        terminal = table.terminal(table.fake_tmux(foreground='bash'))
+        self.assertEqual(sorted(terminal.foreground_group()), [('bash', '/usr/bin/bash'), ('claude', CLAUDE_PROGRAM)],
+                         'R17 A-06 P10')
+
+    def test_r17_a06_a_number_used_again_is_not_followed(self):
+        table = ProcessTable(self)
+        table.process(100, 'bash', 100, 100, '/usr/bin/bash', [101])
+        table.process(101, 'claude', 100, 100, CLAUDE_PROGRAM, [102], parent=999)   # its parent is another one now
+        table.process(102, 'claude', 100, 100, CLAUDE_PROGRAM, parent=101)
+        terminal = table.terminal(table.fake_tmux(foreground='bash'))
+        self.assertEqual(terminal.foreground_group(), [('bash', '/usr/bin/bash')], 'R17 A-06 P10')
+        self.assertEqual(tuple(classify(terminal, CLAUDE)), ('UNKNOWN', None, 'not-harness'), 'R17 A-06 P10')
+
+    def test_r17_a09_a_harness_name_like_a_version_is_refused(self):
+        setting = {'harness': '2.1.357', 'family': 'claude'}
+        for group in (None, [('2.1.357', '/usr/bin/2.1.357')]):
+            with self.subTest(group=group):
+                got = classify(FakeTerminal(fixture('prompt-manual'), foreground='2.1.357', group=group), setting)
+                self.assertEqual(tuple(got), ('UNKNOWN', None, 'not-harness'), 'R17 A-09 P11')
+        got = classify(FakeTerminal(fixture('prompt-manual'), foreground='2.1.357', group=[('2.1.357', CLAUDE_PROGRAM)]),
+                       setting)
+        self.assertEqual(tuple(got), ('AT_PROMPT', None, None), 'R17 A-09 P11 with its program in claude/versions/')
+
+    def test_r17_a10_a_footer_that_ends_in_its_separator_is_unknown(self):
+        self.assertEqual(screen_state._footer(['  ⏸ manual mode on · ? for shortcuts · ']), 'footer', 'R17 A-10')
+        self.assertEqual(screen_state._footer(['  ⏸ manual mode on · ']), 'footer', 'R17 A-10')
+        self.assertEqual(screen_state._footer(['  ⏸ manual mode on · ? for shortcuts']),
+                         ('⏸ manual mode on', ['? for shortcuts'], False), 'R17 A-10')
 
 
 class OldInterpreterTests(Needed):
