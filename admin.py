@@ -8037,7 +8037,7 @@ def validate_backup_status(record,writing=False):
                 raise ValueError('A complete http_state entry must name the live path it copied')
             for item in http_state['files']:
                 if isinstance(item,dict) and 'sha256' in item and not re.fullmatch(r'[0-9a-f]{64}',str(item['sha256'])):
-                    raise ValueError('An http_state file entry has a sha256 that is none')
+                    raise ValueError('An http_state file entry has a sha256 that is not one')
         if http_state['status']=='degraded' and (not isinstance(http_state.get('reason'),str)
                                                  or not http_state['reason'].strip()):
             raise ValueError('A degraded http_state entry must say why')
@@ -9203,8 +9203,9 @@ def backup_http_state(root, named=None):
     records=Path(str(source)+'.records.sqlite3')
     temporaries=[]
     def temporary(prefix):
+        # Made 0600 and kept: these files hold password and credential hashes from their first byte.
         handle,temp=tempfile.mkstemp(dir=str(backups),prefix=prefix)
-        os.close(handle);os.unlink(temp)
+        os.close(handle)
         temporaries.append(temp)
         return temp
     try:

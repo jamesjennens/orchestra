@@ -1,0 +1,127 @@
+"""Mutant runner for a backup that tells the truth (kittrial-qq4o).
+
+Copies this checkout once (without .git) into a new folder, then for each mutant writes its exact text
+changes into that copy, runs the named classes of tests/test_backup_truth_qq4o.py there, expects them to
+FAIL, and puts the file back. A mutant whose text is not found exactly once is reported NOT APPLIED. Exit 0
+only when the unmutated copy passes and every mutant is killed by a failing assertion.
+
+    python3 tests/backup_truth_mutants.py WORK_DIR [NAME ...]      (WORK_DIR must not exist)
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parents[1]
+MODULE = 'tests.test_backup_truth_qq4o'
+
+# name: (property, file, classes, [(old, new), ...])
+MUTANTS = {
+    'failed-part-is-complete': ('P1: a failed part does not make the run incomplete', 'admin.py', 'FailedPart',
+                                [("    if entry.get('status')!='complete':return []\n    return [(words",
+                                  "    return []\n    return [(words")]),
+    'exit-code-ignores-the-part': ('P1: the exit code does not say it', 'admin.py', 'FailedPart',
+                                   [("for entry in results if failed_backup_parts(entry)]", "for entry in ()]")]),
+    'older-record-not-reported': ('P1: --require-complete goes by the status word of the record', 'admin.py', 'FailedPart',
+                                  [("        failed=failed_parts_text(entry)\n",
+                                    "        failed=failed_parts_text(entry) if record['status']!='complete' else ''\n")]),
+    'failed-part-skips-the-copy': ('P2: backup-copy skips a project with a failed part', 'admin.py', 'CopyWithAFailedPart',
+                                   [("        elif entry['status']!='complete':\n            add(name,'the last run recorded %s, not complete'%entry['status'])\n    return sorted",
+                                     "        elif entry['status']!='complete' or failed_backup_parts(entry):\n            add(name,'the last run recorded %s, not complete'%entry['status'])\n    return sorted")]),
+    'age-is-ignored': ('P3: the age is ignored', 'admin.py', 'Age',
+                       [("    if age>limit*3600:\n", "    if False:\n")]),
+    'future-is-fresh': ('P3: a time in the future is fresh', 'admin.py', 'Age',
+                        [("    if age<-BACKUP_FUTURE_SECONDS:\n", "    if False:\n")]),
+    'bad-setting-is-the-default': ('P3: a bad setting is read as the default', 'admin.py', 'Age',
+                                   [("        raise ValueError('backup_max_age_hours in deployment.private.json must be a whole number from %d to %d, not %s'\n                         %(low,high,ascii(value)[:40]))",
+                                     "        return BACKUP_MAX_AGE_HOURS")]),
+    'age-stops-the-copy': ('ruling 3: the age is part of require_complete_problems', 'admin.py', 'Age',
+                           [("    return problems+web_state_problems(root,record)\n",
+                             "    return problems+web_state_problems(root,record)+[p for p in [backup_age_problem(root,record)] if p]\n")]),
+    'stale-stops-the-drill': ('ruling 3: stale fails office_verify', 'tools/office_verify.py', 'Age',
+                              [("    if only_stale:\n", "    if False:\n")]),
+    'json-first': ('P4: the JSON half is renamed before the records half is made', 'admin.py', 'WebStatePair',
+                   [("            if os.path.lexists(str(records)):\n                made.append",
+                     "            shutil=__import__('shutil');shutil.copy2(made[0][1],str(backups/HTTP_STATE_JSON))\n"
+                     "            if os.path.lexists(str(records)):\n                made.append")]),
+    'first-rename-stays': ('P4: a failed second rename leaves the first', 'admin.py', 'WebStatePair',
+                           [("            if saved is not None:os.replace(saved,str(first))\n            elif len(made)>1:first.unlink()\n",
+                             "            pass\n")]),
+    'default-state-mixes-halves': ('ruling 4: a default state without its records file replaces the JSON half', 'admin.py',
+                                   'WebStatePair',
+                                   [("            elif origin in ('flag','deployment') or os.path.lexists(str(backups/HTTP_STATE_RECORDS)):",
+                                     "            elif origin in ('flag','deployment'):")]),
+    'halves-not-compared': ('P5: the sums are not compared', 'admin.py', 'WebStatePair',
+                            [("            elif file_sha256(path)!=item['sha256']:\n", "            elif False:\n")]),
+    'degraded-web-state-passes': ('ruling 4: --require-complete passes a degraded web state', 'admin.py', 'WebStatePair',
+                                  [("        return ['the web state: the last run recorded it degraded (%s)'%http_state.get('reason')]\n",
+                                    "        return []\n")]),
+    'future-is-zero-age': ('P6: a backup from the future has the age 0', 'admin.py', 'RestoreSaysTheAge',
+                           [("    now=time.time() if now is None else now;ahead=when-now\n",
+                             "    now=time.time() if now is None else now;ahead=0\n")]),
+    'web-state-future-is-zero-age': ('P6: a web state from the future has the age 0', 'admin.py', 'RestoreSaysTheAge',
+                                     [("    stamp=_utc_text(when);ahead=when-now\n", "    stamp=_utc_text(when);ahead=0\n")]),
+    'age-not-said': ('P6: restore-new does not say the age', 'admin.py', 'RestoreSaysTheAge',
+                     [("            print(age_line)\n", "")]),
+    'copied-sidecar-looks-new': ('ruling 5: a sidecar that is put back has the time of the copying', 'admin.py',
+                                 'RestoreSaysTheAge',
+                                 [("    os.utime(str(destination),ns=(when.st_atime_ns,when.st_mtime_ns))\n", "")]),
+    'left-out-files-not-said': ('ruling 2: backup-status does not say the number of files left out', 'admin.py',
+                                'LeftOutTaskFiles',
+                                [("        for name,count in left_out_task_files(root,record):\n", "        for name,count in ():\n")]),
+}
+
+
+def run(copy, classes):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    env.pop('PYTHONPATH', None)
+    done = subprocess.run([sys.executable, '-m', 'unittest'] + ['%s.%s' % (MODULE, name) for name in classes],
+                          cwd=str(copy), env=env, capture_output=True, text=True)
+    return done.returncode, done.stderr
+
+
+def main(argv):
+    if not argv:
+        sys.exit(__doc__)
+    work, names = Path(argv[0]).resolve(), argv[1:] or list(MUTANTS)
+    unknown = [name for name in names if name not in MUTANTS]
+    if unknown:
+        sys.exit('no such mutant: ' + ' '.join(unknown))
+    work.mkdir(parents=True)
+    copy = work / 'kit'
+    shutil.copytree(str(KIT), str(copy), ignore=shutil.ignore_patterns('.git', '__pycache__'))
+    code, err = run(copy, sorted({MUTANTS[name][2] for name in names}))
+    print('unmutated: %s' % ('passes' if code == 0 else 'FAILS\n' + err[-2000:]), flush=True)
+    bad = [] if code == 0 else ['unmutated']
+    for name in names if code == 0 else []:
+        what, rel, classes, changes = MUTANTS[name]
+        path = copy / rel
+        text = changed = path.read_text(encoding='utf-8')
+        applied = True
+        for old, new in changes:
+            applied = applied and changed.count(old) == 1
+            changed = changed.replace(old, new)
+        if not applied:
+            print('NOT APPLIED %s (%s)' % (name, what), flush=True)
+            bad.append(name)
+            continue
+        path.write_text(changed, encoding='utf-8')
+        try:
+            code, err = run(copy, [classes])
+        finally:
+            path.write_text(text, encoding='utf-8')
+        failed = re.findall(r'^FAIL: (\S+)', err, re.M)
+        errors = re.findall(r'^ERROR: (\S+)', err, re.M)
+        killed = code != 0 and failed and not errors
+        print('%s %s (%s): %s' % ('killed' if killed else 'SURVIVED' if code == 0 else 'ERROR, NO VERDICT', name, what,
+                                  ', '.join(sorted(set(failed or errors)))), flush=True)
+        if not killed:
+            bad.append(name)
+    print('%d mutants, %d not killed%s' % (len(names), len(bad), ': ' + ' '.join(bad) if bad else ''))
+    return 1 if bad else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

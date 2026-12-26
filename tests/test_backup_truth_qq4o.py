@@ -472,6 +472,31 @@ class WebStatePair(Runtime):
         self.assertNotEqual(0, code)
         self.assertEqual({JSON_HALF: b'{"day": "named"}'}, self.halves())
 
+    def test_the_temporary_copies_are_private_from_their_first_byte(self):
+        self.first_pair()
+        self.web_state('{"schema_version": 1, "day": "second"}', row='second')
+        import shutil
+        real, sqlite, modes = shutil.copyfile, admin.copy_sqlite_consistently, []
+
+        def copyfile(source, target, **options):
+            if Path(target).parent == self.backups:
+                modes.append(Path(target).stat().st_mode & 0o777 if Path(target).exists() else None)
+            return real(source, target, **options)
+
+        def records(source, target):
+            modes.append(target.stat().st_mode & 0o777 if target.exists() else None)
+            return sqlite(source, target)
+        with mock.patch.object(shutil, 'copyfile', side_effect=copyfile), \
+                mock.patch.object(admin, 'copy_sqlite_consistently', side_effect=records):
+            code, _, err = self.backup('--all')
+        self.assertEqual(0, code, err)
+        self.assertEqual([0o600] * 3, modes, 'the JSON half, the records half and the copy kept of the first one')
+        base = sqlite3.connect(str(self.backups / RECORDS_HALF))
+        try:
+            self.assertEqual([('second',)], base.execute('SELECT value FROM rows').fetchall())
+        finally:
+            base.close()
+
     def test_the_record_carries_the_sha256_of_both_halves(self):
         self.first_pair()
         self.assertEqual({name: sha(self.backups / name) for name in (JSON_HALF, RECORDS_HALF)},
