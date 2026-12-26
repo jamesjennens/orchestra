@@ -235,7 +235,8 @@ class HiddenFamiliesToday(unittest.TestCase):
         self.assertEqual(('Kind: reference-', 'Kind: requirement-proposal-', 'Kind: proposal-disposition-',
                           'Kind: contribution-settings-', 'Kind: capability-', 'Kind: interface-',
                           'Kind: open-item-', 'Kind: item-resolution-', 'Kind: owner-answer-',
-                          'Kind: coordinator-decision-', 'Kind: design-index-', 'Kind: design-verification-'),
+                          'Kind: coordinator-decision-', 'Kind: design-index-', 'Kind: design-verification-',
+                          'Kind: decision-text-change-'),
                          RECORD_COMMENT_FAMILIES)
 
 
