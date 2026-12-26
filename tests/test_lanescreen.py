@@ -229,7 +229,7 @@ for key, said in (('absent', "can't find session: lane"), ('broken', 'server exi
         sys.stderr.write(said + '\n')
         sys.exit(1)
 # fail_after: every call after that many fails. fail_on: only a call that holds this word fails (its text is
-# fail_said, its code 1), or is answered with fail_answer.
+# fail_said, its code 1), or is answered with fail_answer (its code is fail_code, 0 when not given).
 counts = state.setdefault('counts', {})
 counts['calls'] = counts.get('calls', 0) + 1
 if counts['calls'] > state.get('fail_after', 10 ** 9):
@@ -238,7 +238,7 @@ if counts['calls'] > state.get('fail_after', 10 ** 9):
 if state.get('fail_on') and any(state['fail_on'] in arg for arg in args):
     if 'fail_answer' in state:
         sys.stdout.write(state['fail_answer'])
-        sys.exit(0)
+        sys.exit(state.get('fail_code', 0))
     sys.stderr.write(state.get('fail_said', ''))
     sys.exit(1)
 # The session's active pane is %7, or %8 ("other") once the name was looked up switch_after times. A screen may be
@@ -1371,6 +1371,14 @@ class NoTableTests(Needed):
                 self.refused('P23 %s %d' % (state, foreground), table.terminal(self.tmux))
 
     @NEEDS_TMUX_AND_LINKS
+    def test_p23_a_process_of_group_0_is_not_in_front_of_a_terminal_without_a_group(self):
+        """0 is no foreground group, also when the process group of the pane's process is 0 and so equals it."""
+        table = ProcessTable(self)
+        table.process(101, 'claude', 0, 0, CLAUDE_PROGRAM)
+        self.tmux = table.fake_tmux(foreground='claude', pane_pid='101')
+        self.refused('P23 group 0 and foreground group 0', table.terminal(self.tmux))
+
+    @NEEDS_TMUX_AND_LINKS
     def test_p24_a_tmux_failure_in_the_group_question_is_no_harness_in_front(self):
         cases = {'answers 1': {}, 'the pane is gone': {'fail_said': "can't find pane: %7\n"},
                  'nothing': {'fail_answer': ''}, 'no number': {'fail_answer': '100 200 x\n'},
@@ -1379,6 +1387,31 @@ class NoTableTests(Needed):
             with self.subTest(case=case):
                 table = self.named(fail_on='pane_pid', **state)
                 self.refused('P24 %s' % case, table.terminal(self.tmux))
+
+    def answered(self, answer, code=0):
+        """A live harness in front, and a tmux that gives this answer and code to the question for the process number.
+        The same table with the right answer and code 0 shows the harness, so only the answer can refuse it."""
+        right = self.named(fail_on='pane_pid', fail_answer='100 200 101\n')
+        self.assertEqual(right.terminal(self.tmux).foreground_group(), [('claude', CLAUDE_PROGRAM)],
+                         'P24 the right answer shows the harness')
+        return self.named(fail_on='pane_pid', fail_answer=answer, fail_code=code)
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p24_self_is_no_process_number(self):
+        """A real /proc has an entry "self", so the word would be found there."""
+        table = self.answered('100 200 self\n')
+        os.symlink('101', str(table.proc / 'self'))
+        self.refused('P24 self for the process number', table.terminal(self.tmux))
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p24_an_answer_with_a_fourth_word_is_not_read(self):
+        table = self.answered('100 200 101 102\n')
+        self.refused('P24 a fourth word', table.terminal(self.tmux))
+
+    @NEEDS_TMUX_AND_LINKS
+    def test_p24_the_right_words_with_a_failure_code_are_not_read(self):
+        table = self.answered('100 200 101\n', code=1)
+        self.refused('P24 code 1 with the right words', table.terminal(self.tmux))
 
     @NEEDS_TMUX_AND_LINKS
     def test_p24_no_pane_and_a_tmux_that_cannot_be_run(self):
@@ -1435,6 +1468,16 @@ class LongNumberTests(Needed):
                          ('AT_PROMPT', None, 'typed chars=19'), 'P25 a long 22 ends dim')
         self.assertEqual(self.read(edited('prompt-typed', '❯\xa0hello', '❯\xa0\x1b[38;%smhello' % ('9' * 5000))),
                          ('UNKNOWN', None, 'box'), 'P25 a long colour of no known kind')
+
+    def test_p25_only_leading_zeros_are_dropped(self):
+        """20 and 200 are not 2 (dim), and 220 is not 22 (the end of dim)."""
+        for escape in ('20', '200', '220', '020', '1;20'):
+            with self.subTest(escape=escape):
+                got = self.read(edited('prompt-typed', '❯\xa0hello draft', '❯\xa0\x1b[%smhello draft' % escape))
+                self.assertEqual(got, ('AT_PROMPT', None, 'typed chars=11'), 'P25 %s is not dim' % escape)
+        grey = '\x1b[2mrun the probe again'
+        self.assertEqual(self.read(edited('prompt-suggestion', grey, grey.replace('[2m', '[2m\x1b[220m'))),
+                         ('AT_PROMPT', None, None), 'P25 220 does not end dim')
 
     def test_p25_above_the_box_and_in_a_count(self):
         self.assertEqual(self.read('\x1b[%smhello\n' % ('0' * 5000) + fixture('prompt-manual')),
