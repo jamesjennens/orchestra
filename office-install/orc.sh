@@ -1950,8 +1950,10 @@ drill)
     # r3 item 3: the warm-up and the scratch service are stopped, and seen stopped, before the scratch goes.
     warm_end || { printf 'drill %s: copy %s, %s; FAILED: the warm-up service did not stop, the scratch is kept at %s\n' "$WHEN" "$C" "$1" "$SCR" > "$BASE/drill.last"; cat "$BASE/drill.last"; return 1; }
     if [ -n "$DPID" ]; then
-      kill -TERM "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null
-      if kill -0 "$DPID" 2>/dev/null; then kill -KILL "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; fi
+      # q2yk: TERM, 30 seconds, KILL (child_stop, as warm_end), so a scratch service that ignores TERM or is stopped
+      # does not hold orc.lock. Its database and web children have PDEATHSIG (office_dolt.after_fork): a KILL ends them.
+      child_stop "$DPID" 30; dsr=$?
+      [ $dsr -ne 137 ] || say "WARNING: the scratch service (pid $DPID) did not stop within 30 seconds of TERM: it was killed"
       if kill -0 "$DPID" 2>/dev/null; then
         printf 'drill %s: copy %s, %s; FAILED: the scratch service (pid %s) did not stop, the scratch is kept at %s\n' "$WHEN" "$C" "$1" "$DPID" "$SCR" > "$BASE/drill.last"
         cat "$BASE/drill.last"; return 1
