@@ -1782,7 +1782,12 @@ def launch(argv, before=None, record=None):
 
     It holds copies of this program's descriptors until it becomes the program, and none after that: Popen closes them.
     So a lock that is held here is not kept by a program that is left over.
+
+    ``record`` without ``before`` is a ValueError: with no mask to be born with, the new process has no step of its own.
     """
+    if record and before is None:
+        raise ValueError('a call is recorded only where the signals are held back')
+
     def prepare():
         if record:
             record()
@@ -1927,8 +1932,9 @@ FIRST_PAUSE = 0.001
 def process_state(pid):
     """``(state letter, start time)`` of a process from /proc. An OSError or a ValueError if that cannot be read."""
     with open('%s/%s/stat' % (PROC, pid), 'rb') as handle:
-        fields = handle.read(4096).rpartition(b')')[2].split()  # the name before it may hold spaces and brackets
-    if len(fields) < 20:
+        _, bracket, rest = handle.read(4096).rpartition(b')')  # the name before it may hold spaces and brackets
+    fields = rest.split()
+    if not bracket or len(fields) < 20:
         raise ValueError('that is no line of a process')
     return fields[0].decode('latin-1'), int(fields[19])
 
@@ -1972,6 +1978,7 @@ class CallRecords:
             return {}
         if not isinstance(record, dict) or set(record) != {'pid', 'start', 'boot', 'at'} \
                 or not whole(record['pid'], 1) or record['pid'] > PID_MAX or not whole(record['start']) \
+                or not whole(record['at']) or record['boot'] == '' \
                 or not plain(record['boot'], 64):
             return {}
         if self.runs(record):
@@ -2107,14 +2114,22 @@ class Batch:
             return self.left.get(slot.user) is slot.program
 
         def bury():
+            """Wait for the end of each. One that cannot be asked takes nothing from the wait for the others."""
             deadline, pause = self.monotonic() + KILL_WAIT, FIRST_PAUSE  # for all of them together
+            broken = None
             while True:
-                each(self.bury, runs)
+                try:
+                    each(self.bury, runs)
+                except BaseException as error:
+                    if broken is None or weight(error) > weight(broken):
+                        broken = error
                 remaining = deadline - self.monotonic()
                 if remaining <= 0 or not any(map(runs, slots)):
-                    return
+                    break
                 self.ready([], min(pause, remaining))
                 pause = min(pause * 2, POLL)
+            if broken is not None:
+                raise broken
 
         def restore():
             if ignored:
@@ -2185,10 +2200,18 @@ class Batch:
                 return slot
             except Exception as error:
                 answers[user] = no_answer('io-error', None, diagnosis(error), errno=errno_name(error))
+            self.stop(program)
             return None
         with contextlib.suppress(Exception):
             self.records.outstanding(user)  # the program has gone, so this removes its record
         return None
+
+    @staticmethod
+    def stop(program):
+        """End one program at once, whose answer does not count already. bury() sees its end."""
+        for step in (program.kill, program.close):
+            with contextlib.suppress(Exception):
+                step()
 
     def round(self, running, answers):
         """One wait, then at most one read of each program, so that one that floods does not hold up the others."""
@@ -2206,9 +2229,7 @@ class Batch:
             except Exception as error:
                 answers[slot.user] = no_answer('io-error', None, diagnosis(error), errno=errno_name(error))
             if slot.user in answers and slot.user in self.left:  # it ends alone, and the others go on
-                with contextlib.suppress(Exception):  # the answer does not count already
-                    slot.program.kill()
-                    slot.program.close()
+                self.stop(slot.program)
 
     @staticmethod
     def read(slot, answers):
