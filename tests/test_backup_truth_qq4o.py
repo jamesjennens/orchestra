@@ -12,6 +12,7 @@ P9  a link, a broken link or a folder at the usual place of the web state is deg
 P10 a damaged or missing attachment makes its project degraded, and every command says how many.
 P11 health gives the reason when the backup is incomplete.
 P12 restore-new says that the task files of the backup failed, and does not end with 0.
+P13 backup ends with 0, with 3 when only a part beside the pairs failed, and with 1 when a pair or the web state did.
 
 Everything goes through the commands (admin.py, office_service.health, office_verify) on a scratch runtime;
 bd and the native sync are stood in, so no database is needed.
@@ -159,7 +160,7 @@ class FailedPart(Runtime):
 
     def assert_incomplete(self, outcome, project, *parts):
         code, out, err = outcome
-        self.assertNotEqual(0, code, out + err)
+        self.assertEqual(3, code, out + err)
         last = err.rstrip('\n').splitlines()[-1]
         self.assertIn(project, last)
         for part in parts:
@@ -190,7 +191,7 @@ class FailedPart(Runtime):
 
     def test_one_project_by_name_exits_non_zero_too(self):
         code, out, err = self.backup('alpha', task_files=['alpha'])
-        self.assertNotEqual(0, code, out + err)
+        self.assertEqual(3, code, out + err)
         self.assertIn('alpha', err.splitlines()[-1])
         self.assertIn('task files', err.splitlines()[-1])
 
@@ -199,6 +200,25 @@ class FailedPart(Runtime):
         self.assertEqual(0, code, err)
         self.assertEqual('complete', self.record()['status'])
         self.assertEqual(0, self.admin('backup-status', '--require-complete')[0])
+
+    def test_a_failed_pair_wins_over_a_failed_part(self):
+        def project(root, name):
+            self.pair(name)
+            if name == 'beta':
+                raise RuntimeError('the sync was refused')
+            admin._record_interviews_backup_outcome(error='interview.json is damaged')
+            return 'native'
+        with mock.patch.object(admin, 'backup_project', side_effect=project):
+            code, _, err = self.admin('backup', '--all')
+        self.assertEqual(1, code)
+        self.assertRegex(err.splitlines()[-1], r'^backup incomplete for: beta alpha \(interviews\) ')
+        self.assertEqual(['complete', 'failed'], [entry['status'] for entry in self.record()['projects']])
+
+    def test_a_degraded_web_state_wins_over_a_failed_part(self):
+        self.web_state(records=False)
+        code, _, err = self.backup('--all', task_files=['alpha'])
+        self.assertEqual(1, code)
+        self.assertRegex(err.splitlines()[-1], r'alpha \(task files\) the HTTP state')
 
     def test_a_failed_part_carried_forward_keeps_the_record_incomplete(self):
         self.backup('--all', task_files=['alpha'])
