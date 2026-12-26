@@ -38,6 +38,11 @@ try:
 except ImportError:  # pragma: no cover - the endpoint needs fcntl (POSIX)
     gate = None
 
+try:
+    import fcntl  # noqa: F401 - only whether there is one: the write of a project's claiming setting needs it
+except ImportError:  # pragma: no cover - POSIX only
+    fcntl = None
+
 message = held.message
 KEY = 'claim-key-0000000001'
 NOBODY = ('You no longer hold this task: nobody holds it now. To claim it again, send a new claim '
@@ -408,6 +413,7 @@ class AgentCase(Case):
             'projects': [self.pid], 'claim_limit': self.LIMIT}, token=self.tokens['alex'])
         self.assertEqual(201, made.status, made.data)
         self.casey, self.tokens['casey'] = made.data['agent']['id'], made.data['credential']['secret']
+        self.claiming = 'open'
 
     def lose(self, way):
         self.task = self.new(way)
@@ -416,6 +422,7 @@ class AgentCase(Case):
     def set_claiming(self, value):
         answer = self.request('PUT', '/v1/projects/%s/claiming' % self.pid, {'claiming': value}, token=self.tokens['alex'])
         self.assertEqual(200, answer.status, answer.data)
+        self.claiming = value
 
     def reopened_dependency(self):
         """An open task that ``self.task`` depends on."""
@@ -529,7 +536,8 @@ class NoGuardForAKeptAnswerTests(AgentCase):
                 try:
                     body()
                 finally:
-                    self.set_claiming('open')
+                    if self.claiming != 'open':
+                        self.set_claiming('open')
                     for row in self.canonical_rows():
                         self.put(row['id'], assignee=None, status='open')       # the agent holds nothing again
 
@@ -582,6 +590,7 @@ class NoGuardForAKeptAnswerTests(AgentCase):
             self.is_kept()
         self.each_way(body)
 
+    @unittest.skipIf(fcntl is None, 'endpoint imports fcntl (POSIX-only)')
     def test_the_setting_assigned(self):
         def body():
             self.set_claiming('assigned')
@@ -649,7 +658,8 @@ class NewClaimTests(AgentCase):
     def test_an_open_dependency(self):
         self.never_arrived()
         blocker = self.reopened_dependency()
-        self.set_claiming('assigned')                                   # it is asked first, as before
+        if fcntl is not None:
+            self.set_claiming('assigned')                               # the dependency is asked first, as before
         self.refused_by('Task is blocked by an open dependency: `%s`' % blocker)
 
     def test_a_requirement_record(self):
@@ -662,6 +672,7 @@ class NewClaimTests(AgentCase):
         with mock.patch.object(http_service, 'is_record_anchor', lambda row: True):
             self.refused_by('Task not found', status=404)
 
+    @unittest.skipIf(fcntl is None, 'endpoint imports fcntl (POSIX-only)')
     def test_the_setting_assigned(self):
         self.never_arrived()
         self.set_claiming('assigned')
@@ -752,7 +763,8 @@ class EndOfItsTimeTests(AgentCase):
         self.first()
         self.put(assignee=None, status='open')
         self.raw("UPDATE records SET expires_confirmed = ? WHERE kind = 'idempotency'", time.time() + 40)
-        self.set_claiming('assigned')
+        if fcntl is not None:
+            self.set_claiming('assigned')
         self.reopened_dependency()
         self.refused_as_nobodys(self.again())
 
