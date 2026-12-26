@@ -918,6 +918,22 @@ class InProcessBackend:
         result['source'] = 'record'
         return result
 
+    def task_writes_state(self, project_id):
+        """The project's setting ``task_writes`` (kittrial-ebjl), kept in this backend's canonical state."""
+        import task_writes
+        values = self.state.get('task_writes', {})
+        if isinstance(values, dict) and project_id not in values:
+            return task_writes.default()
+        return task_writes.shown(values[project_id] if isinstance(values, dict) else None)
+
+    def set_task_writes(self, project_id, value, actor, via='web'):
+        import task_writes
+        record = task_writes.new_record(self.task_writes_state(project_id), value, actor, via)
+        if not isinstance(self.state.get('task_writes'), dict):
+            self.state['task_writes'] = {}
+        self.state['task_writes'][project_id] = record
+        return task_writes.shown(record)
+
     @property
     def state(self):
         return self.service.state['canonical']
@@ -8117,6 +8133,20 @@ class EndpointBackend:
             fcntl.flock(lock, fcntl.LOCK_EX)
             return claiming_module.write(project_path, value, actor, via=via)
 
+    def task_writes_state(self, project_id):
+        """The project's setting ``task_writes`` (kittrial-ebjl), read fresh from its directory like the one above."""
+        import task_writes
+        return task_writes.read(Path(self.root) / 'projects' / project_id)
+
+    def set_task_writes(self, project_id, value, actor, via='web'):
+        """Record it under the project's coordination lock."""
+        import fcntl
+        import task_writes
+        project_path = Path(self.root) / 'projects' / project_id
+        with (project_path / '.coordination.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return task_writes.write(project_path, value, actor, via=via)
+
     #: How long the host's session names of one project are reused (kittrial-5bb.198). A task
     #: list names its assignees on every read, and a session registered just now may show by
     #: its id for this long.
@@ -14573,6 +14603,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         # project's directory: it lives outside the tracker and is not cached. The
         # Settings page also learns whether this caller may change it.
         result['claiming'] = self._claiming_state(ctx.params['pid'])
+        # Who may write to a task (kittrial-ebjl), read fresh as well. Shown only: no write of a task asks for it.
+        # A backend without the setting (a test double from an older slice) shows none.
+        task_writes_state = getattr(self.backend, 'task_writes_state', None)
+        if task_writes_state is not None:
+            result['task_writes'] = task_writes_state(ctx.params['pid'])
         result['can_coordinate'] = self._guidance_can_coordinate(ctx)
         # How a coordinator agent is judged when it approves (kittrial-5bb.438), and whether this
         # caller may change it: the same live CAP_PROJECT_ADMIN check the PUT route makes.
@@ -14745,6 +14780,35 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'projects.claiming', ctx.params['pid'], update,
                             capability=CAP_COORDINATE,
                             audit_metadata={'claiming': value})
+
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/task-writes')
+    def project_task_writes(self, ctx):
+        """Set who may write to a task (kittrial-ebjl), with the rights of the claiming setting (CAP_COORDINATE).
+
+        ``held`` is answered 409 while this kit has no guard for it (task_writes.HAS_GUARD), after the caller's
+        rights were checked, and nothing is stored.
+        """
+        import task_writes
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        if set(payload) != {'task_writes'}:
+            raise invalid('Send exactly the field to change: task_writes')
+        value = payload['task_writes']
+        if value not in task_writes.VALUES:
+            raise invalid("task_writes must be 'open' or 'held'")
+        actor = self.service.bind_actor(ctx.principal, None)
+        write = getattr(self.backend, 'set_task_writes', None)
+        if write is None:
+            raise not_implemented('This server cannot store the setting task_writes')
+
+        def update():
+            refused = task_writes.refusal(value)
+            if refused:
+                raise conflict(refused)
+            result = write(ctx.params['pid'], value, actor, via='web')
+            return result, result
+        return self._mutate(ctx, 'projects.task_writes', ctx.params['pid'], update,
+                            capability=CAP_COORDINATE,
+                            audit_metadata={'task_writes': value})
 
     @route('PATCH', r'/v1/projects/(?P<pid>' + ID + r')')
     def project_update(self, ctx):
