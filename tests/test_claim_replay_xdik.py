@@ -132,7 +132,16 @@ class Case(held.Members, fixes.EndpointCase):
                 'wakes': copy.deepcopy(self.service.state.get('wake_requests')),
                 'last write': dict(self.service.__dict__.get('_agent_last_write_at') or {}),
                 'key': self.record(),
+                'results': self.results(),
                 'rows': (self.canonical_root / 'canonical.json').read_text(encoding='utf-8')}
+
+    def results(self):
+        """The rows of the service's result store: key, payload and the end of their time."""
+        with sqlite3.connect(str(self.store.records.path)) as connection:
+            found = connection.execute("SELECT key, payload, expires_confirmed FROM records WHERE kind = 'result' "
+                                       'ORDER BY key').fetchall()
+        connection.close()
+        return found
 
     def raw(self, sql, *values):
         """One statement on the service's record store, as nothing in the service would write it."""
@@ -465,9 +474,11 @@ class RefusedRepeatLeavesNothingTests(AgentCase):
                     after = self.again()
                     self.assertEqual((200, self.casey), (after.status, after.data[0]['assignee'] if after.status == 200 else None))
 
-    def in_between(self, change):
-        """The repeat, while the first try ends and the task changes between the question and the reservation."""
-        reserve, seen = self.service.idempotency_reserve, []
+    def in_between(self, change, late=False):
+        """The repeat, while the first try ends and the task changes. That is between the first question and the
+        reservation, so the question is asked again; or, ``late``, after that one too, so the backend finds the answer."""
+        owner, name = (self.service, 'claim_gate') if late else (self.service, 'idempotency_reserve')
+        original, seen = getattr(owner, name), []
 
         def then(*args, **options):
             if not seen:
@@ -477,7 +488,7 @@ class RefusedRepeatLeavesNothingTests(AgentCase):
                 if change is not None:
                     self.put(**change)
                 seen[0] = self.traces()
-            return reserve(*args, **options)
+            return original(*args, **options)
         invoke, get_task = self.backend.invoke, self.backend.get_task
         sent = []
 
@@ -488,26 +499,50 @@ class RefusedRepeatLeavesNothingTests(AgentCase):
             return answer
 
         def read(*args):
-            if change is None and sent:
+            if change is None and seen and seen[0] is not None and (sent or not late):
                 raise http_service.EndpointBackend._unread()
             return get_task(*args)
-        with mock.patch.object(self.service, 'idempotency_reserve', then), \
+        with mock.patch.object(owner, name, then), \
                 mock.patch.object(self.backend, 'invoke', invoked), mock.patch.object(self.backend, 'get_task', read):
             answer = self.again()
-        self.assertEqual([True], sent)
+        self.assertEqual([True] if late else [], sent)
         return seen[0], answer
 
     def test_an_answer_that_was_kept_only_after_the_question(self):
+        for late in (False, True):
+            for name, change, refused in self.shapes():
+                with self.subTest(task=name, late=late):
+                    self.task = self.new('one')
+                    before, answer = self.in_between(change, late)
+                    refused(answer)
+                    self.assertEqual('unknown', before['key']['state'])
+                    self.assertEqual(before, self.traces())
+                    self.put(assignee=self.casey, status='in_progress')
+                    after = self.again()
+                    self.assertEqual((200, self.casey), (after.status, after.data[0]['assignee'] if after.status == 200 else None))
+
+    def test_a_key_that_had_no_record(self):
+        """The repeat reserves the key anew, and the task changes after the holder was judged the first time."""
         for name, change, refused in self.shapes():
             with self.subTest(task=name):
-                self.task = self.new('one')
-                before, answer = self.in_between(change)
-                refused(answer)
-                self.assertEqual('unknown', before['key']['state'])
-                self.assertEqual(before, self.traces())
-                self.put(assignee=self.casey, status='in_progress')
-                after = self.again()
-                self.assertEqual((200, self.casey), (after.status, after.data[0]['assignee'] if after.status == 200 else None))
+                self.lose('lose_the_record')
+                self.assertIsNone(self.record())
+                reserve, get_task, reserved = self.service.idempotency_reserve, self.backend.get_task, []
+
+                def then(*args, **options):
+                    found = reserve(*args, **options)
+                    reserved.append(found[0])
+                    if change is not None:
+                        self.put(**change)
+                    return found
+
+                def read(*args):
+                    if change is None and reserved:
+                        raise http_service.EndpointBackend._unread()
+                    return get_task(*args)
+                with mock.patch.object(self.service, 'idempotency_reserve', then), mock.patch.object(self.backend, 'get_task', read):
+                    refused(self.again())
+                self.assertEqual((['new'], 'unknown'), (reserved, (self.record() or {}).get('state')))
 
     def test_an_answer_given_to_the_holder_does_leave_them(self):
         """The other side: what the refusals above must not leave is left by an answer that goes out."""
@@ -623,6 +658,82 @@ class NoGuardForAKeptAnswerTests(AgentCase):
         self.each_way(body)
 
 
+class EndedAfterTheQuestionTests(AgentCase):
+    """The first try is still on its way when the repeat asks for a kept answer, and ends before the key is reserved."""
+
+    LIMIT = 1
+
+    def repeat(self, *then):
+        reserve, seen = self.service.idempotency_reserve, []
+
+        def in_between(*args, **options):
+            if not seen:
+                seen.append(None)
+                self.lose_the_answer()
+                for step in then:
+                    step()
+                seen[0] = self.traces()
+            return reserve(*args, **options)
+        with mock.patch.object(self.service, 'idempotency_reserve', in_between):
+            return seen, self.again()
+
+    def nobody(self):
+        self.put(assignee=None, status='open')
+
+    @unittest.skipIf(fcntl is None, 'endpoint imports fcntl (POSIX-only)')
+    def test_the_setting_assigned(self):
+        seen, answer = self.repeat(self.nobody, lambda: self.set_claiming('assigned'))
+        self.refused_as_nobodys(answer)
+        self.assertEqual(seen, [self.traces()])
+
+    def test_an_agent_at_its_limit(self):
+        for shape, change, refused in (
+                ('nobody holds it', self.nobody, self.refused_as_nobodys),
+                ('somebody else holds it', lambda: self.put(assignee=self.drew),
+                 lambda answer: self.refused_as_held(answer, self.drew, 'drew'))):
+            with self.subTest(task=shape):
+                self.task, two = self.new('one'), self.new('two')
+                seen, answer = self.repeat(change, lambda: self.put(two, assignee=self.casey, status='in_progress'))
+                refused(answer)
+                self.assertEqual(seen, [self.traces()])
+                self.put(two, assignee=None, status='open')
+
+    def test_the_holder_gets_the_answer(self):
+        _seen, answer = self.repeat()
+        self.assertEqual((200, self.casey), (answer.status, answer.data[0]['assignee'] if answer.status == 200 else None))
+        self.assertEqual('committed', self.record()['state'])
+
+    def test_a_store_that_cannot_be_read_at_the_second_question(self):
+        kept, asked = self.backend.answer_kept, []
+
+        def failing(*args, **options):
+            asked.append(True)
+            if len(asked) > 2:                                          # the first is the repeat's, the second the first try's
+                raise sqlite3.OperationalError('disk I/O error')
+            return kept(*args, **options)
+        with mock.patch.object(self.backend, 'answer_kept', failing):
+            seen, answer = self.repeat()
+        self.assertEqual((3, 503, 'unavailable'), (len(asked), answer.status, answer.data['error']['code']
+                                                   if answer.status != 200 else None))
+        self.assertEqual(seen, [self.traces()])
+
+    def test_only_a_key_that_is_there_already_is_asked_for_twice(self):
+        with mock.patch.object(self.backend, 'answer_kept', wraps=self.backend.answer_kept) as asked:
+            self.first()
+        self.assertEqual(1, asked.call_count)
+        self.nobody()
+        self.task = self.new('never arrived')
+        with mock.patch.object(self.backend, '_run', side_effect=HttpError(503, 'uncertain', 'timed out')):
+            with mock.patch.object(self.backend, 'get_task', return_value={'id': self.task, 'status': 'open'}), \
+                    mock.patch.object(http_service.ApiHandler, '_refuse_claim_over_limit'), \
+                    mock.patch.object(http_service.ApiHandler, '_claiming_mode', return_value='open'):
+                self.assertEqual(503, self.again().status)
+        self.assertEqual('unknown', self.record()['state'])
+        with mock.patch.object(self.backend, 'answer_kept', wraps=self.backend.answer_kept) as asked:
+            self.assertEqual(200, self.again().status)
+        self.assertEqual(2, asked.call_count)
+
+
 class NewClaimTests(AgentCase):
     """Without a kept answer every guard is asked as before, with its sentence and its audit entry."""
 
@@ -730,8 +841,9 @@ class NewClaimTests(AgentCase):
 class EndOfItsTimeTests(AgentCase):
     """An answer that is close to the end of its time counts as none, in each of the three stores."""
 
-    def ends_in(self, seconds, kinds):
-        """The answers of ``kinds`` end in ``seconds``; those of the other stores are gone."""
+    def ends_in(self, seconds, kinds, later=0):
+        """The answers of ``kinds`` end in ``seconds``; those of the other stores are gone. The journal's last
+        write was ``later`` seconds after the claim: with 0, nothing else was written in the project since."""
         now, day = time.time(), http_authority.JOURNAL_COMMITTED_RETENTION_SECONDS
         for kind in ('idempotency', 'result'):
             if kind in kinds:
@@ -742,22 +854,63 @@ class EndOfItsTimeTests(AgentCase):
             if 'journal' in kinds:
                 changed = connection.execute("UPDATE operations SET at = ? WHERE route = 'tasks.claim'", (now + seconds - day,))
                 self.assertLess(0, changed.rowcount)
+                changed = connection.execute("UPDATE meta SET value = ? WHERE key = 'high_water'", (now + seconds - day + later,))
+                self.assertEqual(1, changed.rowcount)
             else:
                 connection.execute('DELETE FROM operations')
         connection.close()
 
     def test_close_to_the_end_it_is_a_new_claim(self):
         for kinds in (('idempotency',), ('result',), ('journal',), ('idempotency', 'result', 'journal')):
-            for seconds, kept in ((40, False), (600, True)):
-                with self.subTest(stores=kinds, seconds=seconds):
+            for seconds, later, kept in ((40, 0, False), (600, 0, True), (-10, 30, False), (40, 80000, False), (600, 80000, True)):
+                if later == 80000 and kinds != ('journal',):
+                    continue                                            # the journal's clock only
+                with self.subTest(stores=kinds, seconds=seconds, later=later):
                     self.task = self.new('one')
                     self.first()
                     blocker = self.reopened_dependency()
                     self.put(assignee=None, status='open')
-                    self.ends_in(seconds, kinds)
+                    self.ends_in(seconds, kinds, later)
                     answer = self.again()
                     self.assertEqual((409, True), (answer.status, (NOBODY if kept else blocker) in message(answer)), answer.data)
                     self.assertEqual(('open', None), self.held(self.task))
+
+    def test_a_clock_in_doubt_that_is_trusted_again_within_the_margin(self):
+        """After a jump the journal's clock goes on from before it, for an hour. The answer ran out an hour ago by
+        the clock of the system: while the doubt lasts it is kept, and not when the doubt ends within the margin."""
+        day, hour = http_authority.JOURNAL_COMMITTED_RETENTION_SECONDS, http_authority.JOURNAL_SUSPECT_SETTLE_SECONDS
+        for since, kept in ((hour - 600, True), (hour - 30, False)):
+            with self.subTest(in_doubt_for=since):
+                self.task = self.new('one')
+                self.lose_the_answer()
+                blocker = self.reopened_dependency()
+                self.put(assignee=None, status='open')
+                now = time.time()
+                with sqlite3.connect(str(self.journal())) as connection:
+                    connection.execute("UPDATE operations SET at = ? WHERE route = 'tasks.claim'", (now - day - hour,))
+                    connection.executemany('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', (
+                        ('high_water', now), ('suspect', 1), ('anchor', now - day - hour), ('suspect_since', now - since)))
+                connection.close()
+                answer = self.again()
+                self.assertEqual((409, True), (answer.status, (NOBODY if kept else blocker) in message(answer)), answer.data)
+                with sqlite3.connect(str(self.journal())) as connection:
+                    connection.execute("UPDATE meta SET value = 0 WHERE key = 'suspect'")
+                connection.close()
+
+    def test_a_refused_repeat_makes_no_answer_last_longer(self):
+        """An answer that counts as none can still come out of the journal. It goes into the result store, with
+        a new time of its own, only when the holder gets it."""
+        self.lose_the_answer()
+        self.put(assignee=None, status='open')
+        self.ends_in(40, ('idempotency', 'journal'))
+        for _ in range(2):
+            self.refused_as_nobodys(self.again())
+            self.assertEqual(([], 'unknown'), (self.results(), self.record()['state']))
+        self.put(assignee=self.casey, status='in_progress')
+        answer = self.again()
+        self.assertEqual((200, self.casey), (answer.status, answer.data[0]['assignee'] if answer.status == 200 else None))
+        self.assertEqual([({'actor': self.casey}, answer.data)],
+                         [(json.loads(payload).get('binding'), json.loads(payload)['result']) for _, payload, _ in self.results()])
 
     def test_one_that_lasts_is_enough(self):
         self.first()
@@ -773,7 +926,9 @@ class OnlyItsOwnRowTests(AgentCase):
     """A journal row counts for this caller, this route and this operation only."""
 
     def test_a_row_of_somebody_else_does_not_count(self):
-        for column, value in (('principal', 'user:usr_other|cred:-|session:-'), ('principal', None), ('route', 'tasks.update'),
+        agent = self.service.authenticate(self.tokens['casey'])
+        another = 'user:%s|cred:%s|session:another' % (agent.user_id, agent.credential_id)
+        for column, value in (('principal', 'user:usr_other|cred:-|session:-'), ('principal', another), ('principal', None), ('route', 'tasks.update'),
                               ('actor', 'somebody-else'), ('state', 'unknown'), ('envelope_omitted', 1),
                               ('envelope', json.dumps({'returncode': 2, 'stdout': '', 'stderr': 'no'}))):
             with self.subTest(column=column, value=value):
@@ -787,6 +942,219 @@ class OnlyItsOwnRowTests(AgentCase):
                 connection.close()
                 answer = self.again()
                 self.assertEqual((409, True), (answer.status, blocker in message(answer)), answer.data)
+
+
+class AnotherSessionTests(Case):
+    """The endpoint gives a journaled answer to the session that asked for it. For another one there is none."""
+
+    def test_a_second_session_gets_the_checks_of_a_new_claim(self):
+        self.lose_the_answer()
+        first = self.tokens['casey']
+        blocker = self.new('blocker')
+        self.put(dependencies=[{'issue_id': self.task, 'depends_on_id': blocker, 'type': 'blocks'}])
+        for change in ({}, dict(assignee=None, status='open')):
+            with self.subTest(change=change):
+                self.put(**change)
+                self.tokens['casey'] = self.login('casey', 'casey-password-1')[0]
+                answer = self.again()
+                self.assertEqual((409, True), (answer.status, blocker in message(answer)), answer.data)
+        self.tokens['casey'] = first
+        self.refused_as_nobodys(self.again())
+
+
+class AnotherNameTests(Case):
+    """A stored claim result belongs to the name it was given to, also when the key's record is gone."""
+
+    def send(self, name):
+        return self.request('POST', '%s/%s/claim' % (self.tasks, self.task), {'actor': name}, token=self.secret, key=KEY)
+
+    def test_the_result_of_one_name_is_not_given_to_another(self):
+        self.secret = self.issue_credential(self.tokens['alex'], self.pid, label='w', actor='worker-a')['secret']
+        first = self.send('worker-a/one')
+        self.assertEqual(200, first.status, first.data)
+        self.new('a task to offer')
+        kept = self.results()
+        for holder in ('worker-a/two', 'worker-a/one', None):
+            with self.subTest(holder=holder):
+                self.put(assignee=holder, status='in_progress' if holder else 'open')
+                self.raw("DELETE FROM records WHERE kind = 'idempotency'")
+                before = self.traces()
+                answer = self.send('worker-a/two')
+                self.assertEqual((409, 'Idempotency key reused with a different request payload'),
+                                 (answer.status, message(answer) if answer.status != 200 else answer.data))
+                self.assertIsNone(answer.data['error'].get('detail'))   # it is about the key: no other tasks are offered
+                self.assertEqual((before['rows'], kept), (self.traces()['rows'], self.results()))
+        self.put(assignee='worker-a/one', status='in_progress')
+        self.raw("DELETE FROM records WHERE kind = 'idempotency'")
+        self.assertEqual((200, first.data), (self.send('worker-a/one').status, self.send('worker-a/one').data))
+
+    def test_another_name_gets_the_checks_of_a_new_claim(self):
+        self.secret = self.issue_credential(self.tokens['alex'], self.pid, label='w', actor='worker-a')['secret']
+        self.assertEqual(200, self.send('worker-a/one').status)
+        self.raw("DELETE FROM records WHERE kind = 'idempotency'")
+        blocker = self.new('blocker')
+        self.put(assignee=None, status='open', dependencies=[{'issue_id': self.task, 'depends_on_id': blocker, 'type': 'blocks'}])
+        self.refused_as_nobodys(self.send('worker-a/one'))
+        answer = self.send('worker-a/two')
+        self.assertEqual((409, True), (answer.status, blocker in message(answer)), answer.data)
+
+    def test_a_row_without_a_name_counts_as_before(self):
+        """As a kit from before the name was kept wrote it."""
+        self.first()
+        payload = json.loads(self.results()[0][1])
+        payload.pop('binding', None)
+        self.raw("UPDATE records SET payload = ? WHERE kind = 'result'", json.dumps(payload))
+        self.raw("DELETE FROM records WHERE kind = 'idempotency'")
+        with sqlite3.connect(str(self.journal())) as connection:
+            connection.execute('DELETE FROM operations')
+        connection.close()
+        with mock.patch.object(self.backend, '_run', wraps=self.backend._run) as asked:
+            answer = self.again()
+        self.assertEqual((200, payload['result']), (answer.status, answer.data))
+        self.assertEqual({'show'}, {call.args[3][0] for call in asked.call_args_list})
+        self.put(assignee=self.drew)
+        self.raw("DELETE FROM records WHERE kind = 'idempotency'")
+        self.refused_as_held(self.again(), self.drew, 'drew')
+
+
+class QuestionWritesNothingTests(AgentCase):
+    """Whether an answer is kept is asked without a write: the journal and its folder stay as they are."""
+
+    def folder(self):
+        """The journal's files with their bytes; of the ``-shm``, an index in memory that readers use too, the name."""
+        path = self.journal()
+        return {name.name: None if name.name.endswith('-shm') else name.read_bytes()
+                for name in path.parent.iterdir() if name.name.startswith('.http-operations')}
+
+    def edit(self, *statements):
+        with sqlite3.connect(str(self.journal())) as connection:
+            for statement in statements:
+                connection.execute(statement)
+        connection.close()
+
+    def gone(self):
+        for name in list(self.journal().parent.glob(self.journal().name + '*')):
+            name.unlink()
+
+    def older(self):
+        """The journal as the kit before the last change of its schema left it."""
+        columns = ', '.join(name for name, _ in http_authority.OperationJournal._COLUMNS if name != 'aged_from')
+        self.edit('CREATE TABLE before AS SELECT %s FROM operations' % columns, 'DROP TABLE operations',
+                  'ALTER TABLE before RENAME TO operations', "UPDATE meta SET value = 5 WHERE key = 'schema'",
+                  "DELETE FROM meta WHERE key = 'jump_credit'")
+
+    def document(self):
+        """The journal as the JSON file that a much older kit wrote."""
+        document = http_authority.OperationJournal(self.journal()).export_document()
+        self.gone()
+        self.journal().with_name(http_authority.LEGACY_JOURNAL_FILENAME).write_text(json.dumps(document), encoding='utf-8')
+
+    def test_the_folder_is_the_same_after_it(self):
+        def as_it_is():
+            pass
+
+        def rollback_mode():
+            connection = sqlite3.connect(str(self.journal()))
+            self.assertEqual('delete', connection.execute('PRAGMA journal_mode = DELETE').fetchone()[0])
+            connection.close()
+
+        def in_use():
+            self.user = sqlite3.connect(str(self.journal()), isolation_level=None)
+            self.addCleanup(self.user.close)
+            self.user.execute("INSERT INTO meta VALUES ('a write that is only in the log', 1)")
+            self.assertIn(self.journal().name + '-wal', self.folder())
+
+        def empty():
+            self.gone()
+            self.journal().write_bytes(b'')
+        for shape, kept in ((as_it_is, True), (rollback_mode, True), (in_use, True), (self.older, False), (self.document, False),
+                            (empty, False), (self.gone, False)):
+            with self.subTest(journal=shape.__name__):
+                self.user = None
+                self.gone()
+                self.task = self.new('one')
+                self.lose_the_answer()
+                blocker = self.reopened_dependency()
+                self.put(assignee=None, status='open')
+                shape()
+                before = self.folder()
+                answer = self.again()
+                self.assertEqual((409, True), (answer.status, (NOBODY if kept else blocker) in message(answer)), answer.data)
+                self.assertEqual(before, self.folder())
+                if self.user is not None:
+                    self.user.close()
+                legacy = self.journal().with_name(http_authority.LEGACY_JOURNAL_FILENAME)
+                if legacy.exists():
+                    legacy.unlink()
+
+    def test_an_answer_of_a_store_from_before_is_judged_when_the_endpoint_has_migrated_it(self):
+        for shape in (self.older, self.document):
+            with self.subTest(journal=shape.__name__):
+                self.gone()
+                self.task = self.new('one')
+                self.lose_the_answer()
+                shape()
+                self.put(assignee=None, status='open')
+                self.refused_as_nobodys(self.again())
+                self.assertEqual(('open', None), self.held(self.task))
+                self.assertEqual(([], 'unknown'), (self.results(), self.record()['state']))
+                self.put(assignee=self.casey, status='in_progress')
+                answer = self.again()
+                self.assertEqual((200, self.casey), (answer.status, answer.data[0]['assignee'] if answer.status == 200 else None))
+                self.raw("DELETE FROM records WHERE kind = 'result'")
+
+    @unittest.skipIf(os.name != 'posix' or not hasattr(os, 'geteuid') or os.geteuid() == 0,
+                     'file modes that keep the owner from writing are POSIX, and do not hold for root')
+    def test_a_journal_that_may_only_be_read(self):
+        self.first()
+        self.put(assignee=None, status='open')
+        self.task = self.new('two')
+        blocker = self.reopened_dependency()
+        path = self.journal()
+        os.chmod(path, 0o444)
+        self.addCleanup(os.chmod, path, 0o644)
+        before = self.folder()
+        answer = self.claim('casey', self.task, key='claim-key-0000000009')
+        self.assertEqual((409, True), (answer.status, blocker in message(answer)), answer.data)
+        self.assertEqual(before, self.folder())
+
+    @unittest.skipIf(os.name != 'posix', 'links need a right of their own on Windows')
+    def test_a_link_is_an_error_and_its_target_is_not_touched(self):
+        path, target = self.journal(), self.tmp / 'somewhere else'
+        self.first()
+        for content in (b'', b'some text', path.read_bytes(), None):
+            with self.subTest(target=content and content[:9]):
+                self.gone()
+                if target.exists():
+                    target.unlink()
+                if content is not None:
+                    target.write_bytes(content)
+                path.symlink_to(target)
+                before = self.traces()
+                answer = self.claim('casey', self.task, key='claim-key-0000000009')
+                self.assertEqual((503, 'unavailable'), (answer.status, answer.data['error']['code']
+                                                        if answer.status != 200 else None))
+                self.assertEqual(content, target.read_bytes() if target.exists() else None)
+                self.assertEqual([path.name], sorted(self.folder() if content is not None else [path.name]))
+                self.assertEqual(before, self.traces())
+
+    def test_a_store_that_stays_busy_is_an_error_after_a_short_wait(self):
+        self.lose_the_answer()
+        user = sqlite3.connect(str(self.journal()), isolation_level=None)
+        self.addCleanup(user.close)
+        user.execute('PRAGMA journal_mode = PERSIST')
+        for begin in ('BEGIN', 'BEGIN EXCLUSIVE'):
+            user.execute(begin)
+            user.execute("UPDATE meta SET value = value WHERE key = 'schema'")
+            if begin == 'BEGIN':
+                user.execute('COMMIT')
+        self.assertTrue(os.path.exists(str(self.journal()) + '-journal'))
+        started = time.monotonic()
+        answer = self.again()
+        self.assertEqual((503, 'unavailable'), (answer.status, answer.data['error']['code'] if answer.status != 200 else None))
+        self.assertLess(time.monotonic() - started, 20)                 # an ordinary use of the journal waits 30 s
+        user.execute('ROLLBACK')
+        self.assertEqual(200, self.again().status)
 
 
 class UnreadableStoreTests(AgentCase):
@@ -881,6 +1249,23 @@ class AnotherRouteTests(gate.WebCase if gate is not None else unittest.TestCase)
         with mock.patch.object(backend, 'merge_acquire_replay_guard', wraps=backend.merge_acquire_replay_guard) as judged:
             self.assertEqual(200, self.acquire('other-route').status)
         self.assertEqual(1, judged.call_count)                          # the committed answer: its replay_check
+
+    def test_its_answer_out_of_the_journal_is_stored_as_before(self):
+        records = self.harness.service.store.records
+        self.assertEqual(200, self.acquire('other-route').status)
+
+        def rows(kind):
+            with sqlite3.connect(str(records.path)) as connection:
+                found = connection.execute('SELECT key FROM records WHERE kind = ?', (kind,)).fetchall()
+            connection.close()
+            return [row[0] for row in found]
+        result, = rows('result')
+        records.delete('result', result)
+        for key in rows('idempotency'):
+            records.delete('idempotency', key)
+        repeat = self.acquire('other-route')
+        self.assertEqual(200, repeat.status, repeat.data)
+        self.assertEqual([result], rows('result'))
 
 
 #: A bd for the real endpoint: the reads and the claim that the claim route needs, over one JSON file.
@@ -1078,26 +1463,55 @@ class InProcessTests(held.Members, fixes.Harness):
                 self.assertEqual(200, self.claim('casey', task, key=KEY).status)
 
     def test_an_answer_that_was_kept_only_after_the_question(self):
-        """The first try ends while the repeat is on its way: the backend hands the kept answer to the repeat,
-        and it is judged before anything counts as a success."""
-        for holder, said in (('drew', 'Task is already claimed by drew'), (None, NOBODY)):
-            with self.subTest(holder=holder):
-                task = self.new('ends in between')
-                reserve, seen = self.service.idempotency_reserve, []
+        """The first try ends while the repeat is on its way, before the key is reserved or after that. Either way
+        the kept answer is judged before anything counts as a success."""
+        for step in ('idempotency_reserve', 'claim_gate'):
+            for holder, said in (('drew', 'Task is already claimed by drew'), (None, NOBODY)):
+                with self.subTest(holder=holder, before=step):
+                    task = self.new('ends in between')
+                    original, seen = getattr(self.service, step), []
 
-                def in_between(*args, **options):
-                    if not seen:
-                        seen.append(True)
-                        self.backend.faults['tasks.claim'] = 1
-                        seen.append(self.claim('casey', task, key=KEY).status)
-                        self.backend._task(self.pid, task)['assignee'] = self.ids.get(holder)
-                        seen.append(self.committed())
-                    return reserve(*args, **options)
-                with mock.patch.object(self.service, 'idempotency_reserve', in_between):
-                    repeat = self.claim('casey', task, key=KEY)
-                self.assertEqual(503, seen[1])
-                self.refused(repeat, said, {'held_by': self.ids[holder]} if holder else None)
-                self.assertEqual(seen[2], self.committed())
+                    def in_between(*args, **options):
+                        if not seen:
+                            seen.append(True)
+                            self.backend.faults['tasks.claim'] = 1
+                            seen.append(self.claim('casey', task, key=KEY).status)
+                            self.backend._task(self.pid, task)['assignee'] = self.ids.get(holder)
+                            seen.append(self.committed())
+                        return original(*args, **options)
+                    with mock.patch.object(self.service, step, in_between):
+                        repeat = self.claim('casey', task, key=KEY)
+                    self.assertEqual(503, seen[1])
+                    self.refused(repeat, said, {'held_by': self.ids[holder]} if holder else None)
+                    self.assertEqual(seen[2], self.committed())
+
+    def test_the_result_of_one_name_is_not_given_to_another(self):
+        secret = self.issue_credential(self.tokens['alex'], self.pid, label='w', actor='worker-a')['secret']
+        task = self.new('named')
+
+        def send(name):
+            for key in self.records('idempotency'):
+                self.store.records.delete('idempotency', key)
+            return self.request('POST', '%s/%s/claim' % (self.tasks, task), {'actor': name}, token=secret, key=KEY)
+        first = send('worker-a/one')
+        self.assertEqual(200, first.status, first.data)
+        self.backend._task(self.pid, task)['assignee'] = 'worker-a/two'
+        answer = send('worker-a/two')
+        self.assertEqual((409, 'Idempotency key reused with a different request payload'),
+                         (answer.status, message(answer) if answer.status != 200 else answer.data))
+        self.refused(send('worker-a/one'), 'Task is already claimed by worker-a/two', {'held_by': 'worker-a/two'})
+        key, = self.records('result')
+        record = self.store.records.get('result', key)
+        record.pop('binding', None)
+        self.store.records.put('result', key, record, ttl=600)          # as an older kit stored it
+        answer = send('worker-a/two')
+        self.assertEqual((200, first.data), (answer.status, answer.data))
+
+    def records(self, kind):
+        with sqlite3.connect(str(self.store.records.path)) as connection:
+            found = connection.execute('SELECT key FROM records WHERE kind = ?', (kind,)).fetchall()
+        connection.close()
+        return [row[0] for row in found]
 
 
 class RealStackTests(held.RealStackTests):
