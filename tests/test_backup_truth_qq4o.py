@@ -1,0 +1,593 @@
+"""kittrial-qq4o: a backup that tells the truth.
+
+P1  a run in which a part failed (task files, interviews) is incomplete: record, exit code, --require-complete.
+P2  a project whose pair is complete is still copied by backup-copy although another part of it failed.
+P3  a run older than the limit, or from the future, is not green in health and in --require-complete.
+P4  if the second half of the web state cannot be copied, the old pair stays byte for byte.
+P5  two halves of the web state from different runs are found by --require-complete.
+P6  restore-new says the time and the age of the backup every time, and warns when it lies in the future.
+
+Everything goes through the commands (admin.py, office_service.health, office_verify) on a scratch runtime;
+bd and the native sync are stood in, so no database is needed.
+"""
+import contextlib
+import fnmatch
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+KIT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(KIT))
+sys.path.insert(0, str(KIT / 'tools'))
+import admin
+
+try:
+    import fcntl
+    POSIX_LOCKS = hasattr(fcntl, 'LOCK_NB')
+except ImportError:
+    POSIX_LOCKS = False
+
+HOUR = 3600
+JSON_HALF, RECORDS_HALF = admin.HTTP_STATE_JSON, admin.HTTP_STATE_RECORDS
+
+
+def stamp(epoch):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+@unittest.skipUnless(POSIX_LOCKS, 'the backup commands need POSIX flock (fcntl with LOCK_NB)')
+class Runtime(unittest.TestCase):
+    """A scratch runtime with two projects, alpha and beta, and a backup_project that writes a complete pair."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / 'runtime'
+        self.backups = self.root / 'backups'
+        self.backups.mkdir(parents=True)
+        for name in ('alpha', 'beta'):
+            (self.root / 'projects' / name / '.beads').mkdir(parents=True)
+            (self.root / 'projects' / name / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+
+    def pair(self, name):
+        (self.backups / name).mkdir(exist_ok=True)
+        (self.backups / name / 'native.bin').write_bytes(b'native ' + name.encode())
+        (self.backups / (name + '.coordination.json')).write_text(
+            json.dumps({'schema_version': 1, 'status': 'complete', 'files': {}}), encoding='utf-8')
+
+    def admin(self, *argv):
+        out, err, code = io.StringIO(), io.StringIO(), 0
+        with mock.patch.object(sys, 'argv', ['admin.py', '--root', str(self.root)] + list(argv)), \
+                mock.patch.object(admin, 'root_path', return_value=self.root), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                admin.run_main()
+            except SystemExit as stopped:
+                code = stopped.code if isinstance(stopped.code, int) else (1 if stopped.code else 0)
+                if isinstance(stopped.code, str):
+                    err.write(stopped.code)
+        return code, out.getvalue(), err.getvalue()
+
+    def backup(self, *argv, task_files=(), interviews=()):
+        """``backup ARGV``; the projects named have that part fail, their pair is complete."""
+        def project(root, name):
+            self.pair(name)
+            if name in interviews:
+                admin._record_interviews_backup_outcome(error='interview.json is damaged')
+            return 'native output for ' + name
+
+        def files(root, name):
+            if name in task_files:
+                raise OSError('no space left on the disk')
+            return {'files': 0, 'bytes': 0, 'records': 0, 'problems': [], 'absent': True}
+        with mock.patch.object(admin, 'backup_project', side_effect=project), \
+                mock.patch.object(admin, 'backup_task_files', side_effect=files):
+            return self.admin('backup', *argv)
+
+    def record(self):
+        return json.loads((self.backups / admin.BACKUP_STATUS_NAME).read_text(encoding='utf-8'))
+
+    def write_record(self, **changes):
+        """A record written straight to its place, as an older kit or a clock left it (complete pairs beside it)."""
+        for name in ('alpha', 'beta'):
+            self.pair(name)
+        now = stamp(time.time())
+        record = {'schema_version': 1, 'scope': 'all', 'generated_at': now, 'status': 'complete',
+                  'projects': [{'name': name, 'status': 'complete', 'completed_at': now,
+                                'pair': {'native': 'backups/' + name,
+                                         'coordination': 'backups/' + name + '.coordination.json'}}
+                               for name in ('alpha', 'beta')]}
+        record.update(changes)
+        (self.backups / admin.BACKUP_STATUS_NAME).write_text(json.dumps(record), encoding='utf-8')
+        return record
+
+    def deployment(self, **settings):
+        (self.root / 'deployment.private.json').write_text(json.dumps(dict({'password': 'x'}, **settings)),
+                                                           encoding='utf-8')
+
+    def health(self):
+        import office_service
+        with mock.patch.object(office_service, '_database_ready', return_value=True), \
+                mock.patch.object(office_service, '_web_probe', return_value=(True, '')):
+            return office_service.health(self.root, 1)
+
+    def web_state(self, text='{"schema_version": 1, "day": "first"}', records=True, row='first', folder=None):
+        live = (folder or self.root) / JSON_HALF
+        live.parent.mkdir(exist_ok=True)
+        live.write_text(text, encoding='utf-8')
+        beside = Path(str(live) + '.records.sqlite3')
+        if beside.exists():
+            beside.unlink()
+        if records:
+            base = sqlite3.connect(str(beside))
+            try:
+                base.execute('CREATE TABLE rows (value TEXT)')
+                base.execute('INSERT INTO rows VALUES (?)', (row,))
+                base.commit()
+            finally:
+                base.close()
+        return live
+
+    def halves(self):
+        return {name: (self.backups / name).read_bytes() for name in (JSON_HALF, RECORDS_HALF)
+                if (self.backups / name).is_file()}
+
+    def assert_no_temporaries(self):
+        self.assertEqual([], [path.name for path in self.backups.iterdir() if path.name.startswith('.http-state')])
+
+
+class FailedPart(Runtime):
+    """P1 and ruling 1."""
+
+    def assert_incomplete(self, outcome, project, *parts):
+        code, out, err = outcome
+        self.assertNotEqual(0, code, out + err)
+        last = err.rstrip('\n').splitlines()[-1]
+        self.assertIn(project, last)
+        for part in parts:
+            self.assertIn(part, last)
+        record = self.record()
+        self.assertEqual('incomplete', record['status'])
+        entry = next(item for item in record['projects'] if item['name'] == project)
+        self.assertEqual('complete', entry['status'], 'the state of the pair is what it was')
+        code, _, err = self.admin('backup-status', '--require-complete')
+        self.assertNotEqual(0, code)
+        self.assertIn(project, err)
+        for part in parts:
+            self.assertIn(part, err)
+        self.assertNotIn('beta', err.splitlines()[-1], 'a project with every part is not named')
+
+    def test_failed_task_files_make_the_run_incomplete(self):
+        outcome = self.backup('--all', task_files=['alpha'])
+        self.assert_incomplete(outcome, 'alpha', 'task files')
+        self.assertNotIn('is complete.', outcome[1])
+        self.assertIn('is incomplete.', outcome[1])
+
+    def test_failed_interviews_make_the_run_incomplete(self):
+        self.assert_incomplete(self.backup('--all', interviews=['alpha']), 'alpha', 'interviews')
+
+    def test_both_parts_of_one_project_are_named(self):
+        self.assert_incomplete(self.backup('--all', task_files=['alpha'], interviews=['alpha']),
+                               'alpha', 'task files', 'interviews')
+
+    def test_one_project_by_name_exits_non_zero_too(self):
+        code, out, err = self.backup('alpha', task_files=['alpha'])
+        self.assertNotEqual(0, code, out + err)
+        self.assertIn('alpha', err.splitlines()[-1])
+        self.assertIn('task files', err.splitlines()[-1])
+
+    def test_a_clean_run_is_complete_as_before(self):
+        code, out, err = self.backup('--all')
+        self.assertEqual(0, code, err)
+        self.assertEqual('complete', self.record()['status'])
+        self.assertEqual(0, self.admin('backup-status', '--require-complete')[0])
+
+    def test_a_failed_part_carried_forward_keeps_the_record_incomplete(self):
+        self.backup('--all', task_files=['alpha'])
+        code, out, err = self.backup('beta')
+        self.assertEqual(0, code, err)
+        self.assertEqual('incomplete', self.record()['status'])
+
+    def test_health_is_not_green_after_a_failed_part(self):
+        self.backup('--all', interviews=['alpha'])
+        line, code = self.health()
+        self.assertIn(' backup=incomplete ', line)
+        self.assertEqual(1, code)
+
+    def test_a_record_of_an_older_kit_is_read_and_its_failed_part_reported(self):
+        record = self.write_record()
+        record['projects'][0]['task_files'] = {'status': 'failed', 'reason': 'no space left'}
+        self.write_record(projects=record['projects'])                     # status: complete, as the older kit wrote
+        self.assertEqual(0, self.admin('backup-status')[0], 'the record can still be read')
+        code, _, err = self.admin('backup-status', '--require-complete')
+        self.assertNotEqual(0, code)
+        self.assertIn('alpha', err)
+        self.assertIn('task files', err)
+        self.assertIn('no space left', err)
+        line, code = self.health()
+        self.assertIn(' backup=incomplete ', line)
+        self.assertEqual(1, code)
+
+    def test_this_kit_does_not_write_complete_beside_a_failed_part(self):
+        record = self.write_record()
+        record['projects'][0]['interviews'] = {'status': 'failed', 'reason': 'damaged'}
+        with self.assertRaisesRegex(ValueError, 'must be incomplete'):
+            admin.write_backup_status(self.root, record)
+
+
+class LeftOutTaskFiles(Runtime):
+    """Ruling 2."""
+
+    def test_their_number_is_said_and_the_run_stays_complete(self):
+        self.pair('alpha')
+        summary = {'files': 3, 'bytes': 30, 'records': 5,
+                   'problems': [{'sha256': 'a' * 64, 'problem': 'damaged'}, {'sha256': 'b' * 64, 'problem': 'damaged'}]}
+
+        def files(root, name):
+            return summary if name == 'alpha' else {'files': 0, 'bytes': 0, 'records': 0, 'problems': [], 'absent': True}
+        with mock.patch.object(admin, 'backup_project', side_effect=lambda root, name: self.pair(name) or 'native'), \
+                mock.patch.object(admin, 'backup_task_files', side_effect=files):
+            code, out, err = self.admin('backup', '--all')
+        self.assertEqual(0, code, err)
+        self.assertEqual('complete', self.record()['status'])
+        for argv in (['backup-status'], ['backup-status', '--require-complete']):
+            code, out, err = self.admin(*argv)
+            self.assertEqual(0, code, err)
+            json.loads(out)                                                # stdout stays one JSON document
+            self.assertRegex(err, r'alpha: 2 task file')
+            self.assertNotIn('beta', err)
+
+
+class CopyWithAFailedPart(Runtime):
+    """P2."""
+
+    def test_the_complete_pair_is_copied_and_the_part_named(self):
+        self.backup('--all', task_files=['alpha'], interviews=['beta'])
+        target = Path(self.temp.name) / 'off-machine'
+        code, out, err = self.admin('backup-copy', str(target))
+        self.assertEqual(0, code, err)
+        for name in ('alpha', 'beta'):
+            self.assertEqual(b'native ' + name.encode(), (target / name / 'native.bin').read_bytes())
+            self.assertTrue((target / (name + '.coordination.json')).is_file())
+        run = json.loads((target / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+        self.assertEqual([], run['skipped'])
+        self.assertEqual('incomplete', json.loads((target / admin.BACKUP_STATUS_NAME).read_text(encoding='utf-8'))['status'])
+        self.assertRegex(out, r'alpha.*task files')
+        self.assertRegex(out, r'beta.*interviews')
+
+    def test_all_or_nothing_refuses_and_names_the_part(self):
+        self.backup('--all', task_files=['alpha'])
+        target = Path(self.temp.name) / 'off-machine'
+        code, _, err = self.admin('backup-copy', str(target), '--all-or-nothing')
+        self.assertNotEqual(0, code)
+        self.assertRegex(err, r'alpha.*task files')
+        self.assertFalse((target / 'alpha').exists())
+
+
+class Age(Runtime):
+    """P3 and ruling 3."""
+
+    def at(self, seconds_ago):
+        return self.write_record(generated_at=stamp(time.time() - seconds_ago))
+
+    def assert_wrong(self, words, *argv):
+        code, _, err = self.admin('backup-status', '--require-complete', *argv)
+        self.assertNotEqual(0, code)
+        self.assertIn(words, err)
+        self.assertNotIn('not every project', err, 'the pairs are complete, and nothing says otherwise')
+
+    def assert_right(self, *argv):
+        code, _, err = self.admin('backup-status', '--require-complete', *argv)
+        self.assertEqual(0, code, err)
+
+    def test_the_default_limit_is_26_hours(self):
+        self.at(26 * HOUR - 120)
+        self.assert_right()
+        self.assertEqual(0, self.health()[1])
+        self.at(26 * HOUR + 120)
+        self.assert_wrong('26 hours')
+        line, code = self.health()
+        self.assertIn(' backup=stale ', line)
+        self.assertIn('26 hours', line)
+        self.assertEqual(1, code)
+
+    def test_a_run_of_sixteen_days_ago_is_stale(self):
+        record = self.at(16 * 24 * HOUR)
+        self.assert_wrong(record['generated_at'])
+        self.assertIn(' backup=stale backup_at=%s' % record['generated_at'], self.health()[0])
+
+    def test_a_time_in_the_future_is_wrong_with_its_own_sentence(self):
+        self.at(-5 * 60)
+        self.assert_right()
+        self.assertEqual(0, self.health()[1])
+        self.at(-20 * 60)
+        self.assert_wrong('in the future')
+        line, code = self.health()
+        self.assertIn(' backup=stale ', line)
+        self.assertIn('in the future', line)
+        self.assertEqual(1, code)
+
+    def test_the_deployment_sets_the_limit(self):
+        self.at(3 * HOUR)
+        self.deployment(backup_max_age_hours=2)
+        self.assert_wrong('2 hours')
+        self.assertIn(' backup=stale ', self.health()[0])
+        self.deployment(backup_max_age_hours=8760)
+        self.assert_right()
+        self.deployment()
+        self.assert_right()
+
+    def test_a_setting_that_is_no_whole_number_in_range_is_refused_with_a_sentence(self):
+        self.at(60)
+        for bad in (0, 8761, -1, 2.5, True, '26', None, [26]):
+            with self.subTest(setting=bad):
+                self.deployment(backup_max_age_hours=bad)
+                self.assert_wrong('backup_max_age_hours in deployment.private.json must be a whole number from 1 to 8760')
+                line, code = self.health()
+                self.assertEqual(1, code)
+                self.assertNotIn(' backup=complete ', line)
+                self.assertIn('backup_max_age_hours', line)
+
+    def test_the_option_sets_the_limit_for_one_call(self):
+        self.at(3 * HOUR)
+        self.assert_wrong('2 hours', '--max-age-hours', '2')
+        self.assert_right('--max-age-hours', '4')
+        self.deployment(backup_max_age_hours=2)
+        self.assert_right('--max-age-hours', '4')
+        for bad in ('0', '8761', '2.5', 'x'):
+            code, _, err = self.admin('backup-status', '--require-complete', '--max-age-hours', bad)
+            self.assertNotEqual(0, code)
+            self.assertIn('whole number from 1 to 8760', err)
+        code, _, err = self.admin('backup-status', '--max-age-hours', '4')
+        self.assertNotEqual(0, code)
+        self.assertIn('--require-complete', err)
+
+    def test_the_age_does_not_stop_a_copy_that_judges_what_is_there(self):
+        self.at(16 * 24 * HOUR)
+        code, _, err = self.admin('backup-copy', str(Path(self.temp.name) / 'copy'), '--all-or-nothing')
+        self.assertEqual(0, code, err)
+
+    def test_health_still_says_the_service_is_up(self):
+        """orc.sh start, the warm-up and the drill wait for this pattern and nothing else."""
+        self.at(16 * 24 * HOUR)
+        line, _ = self.health()
+        self.assertIn(' backup=stale ', line)
+        self.assertTrue(fnmatch.fnmatch(line, '*db=up*web=up*'), line)
+
+    def verify(self):
+        import office_service
+        import office_verify
+        install = Path(self.temp.name) / 'install'
+        release = install / 'releases' / 'r1'
+        if not release.is_dir():
+            (release / 'kit').mkdir(parents=True)
+            (release / 'manifest.json').write_text(json.dumps({'build_id': 'r1', 'source_commit': 'c' * 40}))
+            (install / 'current').symlink_to('releases/r1')
+        out = io.StringIO()
+        with mock.patch.object(office_verify, 'report',
+                               return_value={'source_commit': 'c' * 40, 'build_id': 'r1', 'version': '0'}), \
+                mock.patch.object(office_verify, 'bundled_bd', return_value={'pin': 'bd', 'starts': True, 'says': 'bd'}), \
+                mock.patch.object(office_service, 'private_root', side_effect=Path), \
+                mock.patch.object(office_service, '_database_ready', return_value=True), \
+                mock.patch.object(office_service, '_web_probe', return_value=(True, '')), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = office_verify.main(['--install-root', str(install), '--root', str(self.root), '--port', '1'])
+        return code, json.loads(out.getvalue())
+
+    def test_office_verify_says_stale_and_is_not_stopped_by_it(self):
+        """The drill restores the newest copy, however old, and asks office_verify whether it runs."""
+        self.at(16 * 24 * HOUR)
+        code, record = self.verify()
+        self.assertIn(' backup=stale ', record['health'])
+        self.assertEqual(1, record['health_exit'])
+        self.assertEqual(0, code)
+        self.write_record(scope='named')
+        code, record = self.verify()
+        self.assertIn(' backup=incomplete ', record['health'])
+        self.assertEqual(1, code)
+
+
+class WebStatePair(Runtime):
+    """P4, P5 and ruling 4."""
+
+    def first_pair(self):
+        """A complete run with the first day's web state; its two halves, an hour old."""
+        self.web_state()
+        code, _, err = self.backup('--all')
+        self.assertEqual(0, code, err)
+        self.when = time.time() - HOUR
+        for name in (JSON_HALF, RECORDS_HALF):
+            os.utime(str(self.backups / name), (self.when, self.when))
+        return self.halves()
+
+    def assert_old_pair_stays(self, before, outcome):
+        code, out, err = outcome
+        self.assertNotEqual(0, code, out + err)
+        self.assertEqual(before, self.halves())
+        entry = self.record()['http_state']
+        self.assertEqual('degraded', entry['status'])
+        self.assertIn(stamp(self.when), entry['reason'])
+        self.assertEqual('incomplete', self.record()['status'])
+        self.assert_no_temporaries()
+        code, _, err = self.admin('backup-status', '--require-complete')
+        self.assertNotEqual(0, code)
+        self.assertIn('web state', err)
+
+    def test_a_records_copy_that_fails_leaves_the_old_pair(self):
+        before = self.first_pair()
+        self.web_state('{"schema_version": 1, "day": "second"}', row='second')
+        with mock.patch.object(admin, 'copy_sqlite_consistently', return_value='no sqlite here'):
+            self.assert_old_pair_stays(before, self.backup('--all'))
+        self.assertIn('no sqlite here', self.record()['http_state']['reason'])
+
+    def test_a_records_copy_that_raises_leaves_the_old_pair(self):
+        before = self.first_pair()
+        self.web_state('{"schema_version": 1, "day": "second"}', row='second')
+        with mock.patch.object(admin, 'copy_sqlite_consistently', side_effect=OSError('disk error')):
+            self.assert_old_pair_stays(before, self.backup('--all'))
+
+    def test_a_second_rename_that_fails_puts_the_first_back(self):
+        before = self.first_pair()
+        self.web_state('{"schema_version": 1, "day": "second"}', row='second')
+        real = os.replace
+
+        def replace(source, target, **options):
+            if Path(target).name == RECORDS_HALF:
+                raise OSError('the rename failed')
+            return real(source, target, **options)
+        with mock.patch.object(os, 'replace', side_effect=replace):
+            self.assert_old_pair_stays(before, self.backup('--all'))
+
+    def test_a_named_state_without_records_leaves_the_old_pair(self):
+        before = self.first_pair()
+        lone = self.web_state('{"schema_version": 1, "day": "second"}', records=False,
+                              folder=Path(self.temp.name) / 'named')
+        self.assert_old_pair_stays(before, self.backup('--all', '--http-state', str(lone)))
+        self.assertIn('has no records file beside it', self.record()['http_state']['reason'])
+
+    def test_the_default_state_that_lost_its_records_leaves_the_old_pair(self):
+        before = self.first_pair()
+        self.web_state('{"schema_version": 1, "day": "second"}', records=False)
+        self.assert_old_pair_stays(before, self.backup('--all'))
+
+    def test_without_an_older_records_copy_the_json_half_is_copied_as_before(self):
+        self.web_state(records=False)
+        code, _, err = self.backup('--all')
+        self.assertEqual(0, code, err)
+        self.assertEqual([JSON_HALF], list(self.halves()))
+        lone = self.web_state('{"day": "named"}', records=False, folder=Path(self.temp.name) / 'named')
+        code, _, err = self.backup('--all', '--http-state', str(lone))
+        self.assertNotEqual(0, code)
+        self.assertEqual({JSON_HALF: b'{"day": "named"}'}, self.halves())
+
+    def test_the_record_carries_the_sha256_of_both_halves(self):
+        self.first_pair()
+        self.assertEqual({name: sha(self.backups / name) for name in (JSON_HALF, RECORDS_HALF)},
+                         {item['name']: item.get('sha256') for item in self.record()['http_state']['files']})
+
+    def test_two_halves_of_different_runs_are_found(self):
+        self.first_pair()
+        self.assertEqual(0, self.admin('backup-status', '--require-complete')[0])
+        for name in (JSON_HALF, RECORDS_HALF):
+            with self.subTest(half=name):
+                kept = (self.backups / name).read_bytes()
+                (self.backups / name).write_bytes(kept + b' ')             # as a kill between the renames leaves it
+                code, _, err = self.admin('backup-status', '--require-complete')
+                self.assertNotEqual(0, code)
+                self.assertIn('backups/%s is not' % name, err)
+                self.assertIn(' backup=incomplete ', self.health()[0])
+                (self.backups / name).unlink()
+                code, _, err = self.admin('backup-status', '--require-complete')
+                self.assertNotEqual(0, code)
+                self.assertIn('backups/%s is missing' % name, err)
+                (self.backups / name).write_bytes(kept)
+        self.assertEqual(0, self.admin('backup-status', '--require-complete')[0])
+
+    def test_a_record_without_sums_is_no_fault(self):
+        self.first_pair()
+        record = self.record()
+        for item in record['http_state']['files']:
+            item.pop('sha256', None)
+        (self.backups / admin.BACKUP_STATUS_NAME).write_text(json.dumps(record), encoding='utf-8')
+        (self.backups / JSON_HALF).write_bytes(b'other bytes')
+        code, _, err = self.admin('backup-status', '--require-complete')
+        self.assertEqual(0, code, err)
+
+
+class RestoreSaysTheAge(Runtime):
+    """P6 and ruling 5."""
+
+    def setUp(self):
+        super().setUp()
+        self.deployment(unit='none', port='3306')
+        for name, value in (('backup_lifecycle_void_family', {}), ('restore_lifecycle_void_family', False),
+                            ('sql', '')):
+            patcher = mock.patch.object(admin, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def restore(self, *extra):
+        def made(root, name, **options):
+            (root / 'projects' / name).mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(admin, 'add_project', side_effect=made), \
+                mock.patch.object(admin, 'run_bd', side_effect=lambda root, name, args, **more: 'restored'):
+            code, out, err = self.admin('restore-new', 'alpha', 'fresh', *extra)
+        self.assertIn('Restored only into the newly created project', out, err)
+        return out, err
+
+    def entry_at(self, when):
+        record = self.write_record()
+        record['projects'][0]['completed_at'] = stamp(when)
+        self.write_record(projects=record['projects'])
+
+    def test_the_time_and_the_age_from_the_run_record(self):
+        when = time.time() - 5 * HOUR - 90
+        self.entry_at(when)
+        out, err = self.restore()
+        line = next((line for line in out.splitlines() if stamp(when) in line), '')
+        self.assertIn('5 h 01 min old', line)
+        self.assertIn('backup-status.json', line)
+        self.assertNotIn('in the future', out + err)
+
+    def test_without_a_record_the_file_time_of_the_sidecar(self):
+        self.pair('alpha')
+        when = time.time() - 50 * HOUR - 30
+        os.utime(str(self.backups / 'alpha.coordination.json'), (when, when))
+        out, err = self.restore()
+        line = next((line for line in out.splitlines() if stamp(when) in line), '')
+        self.assertIn('50 h 00 min old', line)
+        self.assertIn('the file time of backups/alpha.coordination.json', line)
+
+    def test_a_time_in_the_future_is_a_warning_and_no_age(self):
+        when = time.time() + 3 * HOUR + 90
+        self.entry_at(when)
+        out, err = self.restore()
+        line = next((line for line in out.splitlines() if stamp(when) in line), '')
+        self.assertNotEqual('', line, out)
+        self.assertNotIn(' old', line)
+        self.assertRegex(err, r'WARNING: .*3 h 01 min in the future')
+
+    def test_the_web_state_from_the_future_has_no_age_either(self):
+        self.web_state()
+        self.backup('--all')
+        when = int((self.backups / JSON_HALF).stat().st_mtime)
+        state = json.dumps({'schema_version': __import__('http_auth').SCHEMA_VERSION})
+        (self.backups / JSON_HALF).write_text(state, encoding='utf-8')
+        os.utime(str(self.backups / JSON_HALF), (when, when))
+        (self.backups / admin.BACKUP_STATUS_NAME).unlink()
+        text = admin.restore_http_state(self.root, credentials='keep', now=when - 2 * HOUR)
+        self.assertNotIn('0 h 00 min old', text)
+        self.assertRegex(text, r'WARNING: .*2 h 00 min in the future')
+        (self.root / JSON_HALF).unlink()
+        text = admin.restore_http_state(self.root, credentials='keep', now=when + 2 * HOUR)
+        self.assertIn('2 h 00 min old', text)
+        self.assertNotIn('in the future', text)
+
+    def test_a_later_run_that_failed_does_not_make_the_old_backup_look_new(self):
+        """The guard puts the last complete sidecar back; its file time stays that of the backup it belongs to."""
+        self.pair('alpha')
+        bundle = self.backups / 'alpha.coordination.json'
+        when = time.time() - 40 * HOUR - 30
+        os.utime(str(bundle), (when, when))
+        with self.assertRaisesRegex(RuntimeError, 'sync failed'):
+            with admin.last_complete_guard(self.root, 'alpha'):
+                bundle.write_text('{"schema_version": 1, "status": "pending"}', encoding='utf-8')
+                raise RuntimeError('sync failed')
+        out, _ = self.restore()
+        self.assertIn('40 h 00 min old', out)
+
+
+if __name__ == '__main__':
+    unittest.main()
