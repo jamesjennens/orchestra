@@ -328,11 +328,17 @@ if sys.argv[1:2] == ['run']:
     if hard.is_file() and len(read_pids_for(run_root)) > 1:
         # kittrial-q2yk: the drill's scratch service (a later run on its root than the warm-up) has a database and a
         # web child, started as the real supervisor starts them (the REAL kit's office_dolt.spawn_process: their own
-        # session, PDEATHSIG), and then: "children" does nothing more, "ignore" ignores TERM, "stop" stops itself.
+        # session, PDEATHSIG), and then: "children" does nothing more, "ignore" ignores TERM, "stop" stops itself,
+        # "note" does not stop at TERM either, and writes when it came (run-term, seconds since the boot).
         import signal
         mode = hard.read_text().strip()
         if mode == 'ignore':
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if mode == 'note':
+            def note(number, frame):
+                with open(Path(os.environ['FAKE_DIR']) / 'run-term', 'a') as came:
+                    came.write('%.2f\n' % time.clock_gettime(time.CLOCK_BOOTTIME))
+            signal.signal(signal.SIGTERM, note)
         if REAL_KIT not in sys.path:
             sys.path.insert(0, REAL_KIT)
         import office_dolt
@@ -4369,6 +4375,153 @@ class DrillBoundQ2yk(TwoMachines):
         self.assertIn(last, out)
         self.assertNotIn('WARNING', out + err)
         self.assert_nothing_left('a scratch service that stops at TERM')
+
+    # kittrial-q2yk round 2. P1: the WARNING only when child_stop itself sent the KILL. P2: a signal between the start of
+    # the scratch service and DPID=$! leaves no service. P3: a signal before that start signals no older pid ($! is the
+    # warm-up child's then, which ended long ago). P4: the limit is 30 seconds, from the TERM.
+    START = '\n  nohup "$PY" "$KIT/office_service.py" run --root "$RUN" --logs "$SCR/logs"'
+    KNOWN = '\n  DPID=$!\n'
+    VERIFY = '\n  if "$PY" "$KIT/tools/office_verify.py"'
+
+    def put(self, anchor, words):
+        """``words`` run in the drill at one exact line: just before the line that ``anchor`` begins, on that line."""
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count(anchor), 1)
+        script.write_text(whole.replace(anchor, '\n  %s; %s' % (words, anchor[1:].lstrip(' '))))
+
+    def log_kills(self):
+        """Every kill of orc.sh is written to the file kills with its arguments, then done. kill is built into the shell,
+        so a function of that name in front of it is what sees them all, also one to a pid that no process has."""
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('\numask 077\n'), 1)
+        self.kills = self.rig.fake / 'kills'
+        script.write_text(whole.replace('\numask 077\n', "\numask 077\nkill() { echo \"$*\" >> '%s'; command kill \"$@\"; }\n"
+                                        % self.kills))
+
+    def kills_after_the_mark(self):
+        """The pid that $! held at the mark, and the kills after it (without  kill -0  and the test's own signal)."""
+        before, mark, after = read(self.kills).partition('mark ')
+        self.assertTrue(mark, 'the drill never came to the line')
+        lines = after.splitlines()
+        own = ['-%s %d' % (name, self.drill.pid) for name in ('TERM', 'INT', 'HUP')]
+        self.assertIn(lines[1], own)
+        return lines[0], [line for line in lines[2:] if not line.startswith('-0 ')], before
+
+    # P1 ------------------------------------------------------------------------------------------------------------
+    def killed_from_outside(self, out, err, rc):
+        self.assertNotIn('did not stop within', out + err)
+        self.assertNotIn('WARNING', out + err)
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(read(self.s.base / 'drill.last'), r'^drill .*: copy [0-9TZ]+, 2 projects restored, check PASSED\n$')
+        self.assert_nothing_left('a scratch service killed from outside')
+
+    def test_a_service_killed_from_outside_before_the_end_is_not_said_to_ignore_term(self):
+        self.put(self.VERIFY, '/bin/kill -KILL "$DPID"')
+        self.start('children')
+        rc, out, err, _ = self.ended()
+        self.killed_from_outside(out, err, rc)
+
+    def test_a_service_killed_from_outside_within_the_30_seconds_is_not_said_to_ignore_term(self):
+        self.start('note')
+        pid = self.scratch_service()
+        self.assertTrue(until(lambda: read(self.rig.fake / 'run-term'), 60), 'the TERM never came')
+        os.kill(pid, signal.SIGKILL)
+        rc, out, err, _ = self.ended()
+        self.killed_from_outside(out, err, rc)
+
+    # P2 ------------------------------------------------------------------------------------------------------------
+    def between(self, name):
+        """The signal comes on the line of DPID=$!, before it, when the service has its two children."""
+        self.put(self.KNOWN, 'while [ ! -e "$SCR/logs/hard-ready" ]; do sleep 0.1; done; kill -%s $$' % name)
+        self.start('children')
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        self.assertRegex(read(self.s.base / 'drill.last'), r'^drill .*: copy [0-9TZ]+, FAILED: interrupted\n$')
+        self.assert_nothing_left('%s between the start of the scratch service and DPID=$!' % name)
+
+    def test_term_between_the_start_and_the_pid(self):
+        self.between('TERM')
+
+    def test_int_between_the_start_and_the_pid(self):
+        self.between('INT')
+
+    def test_hup_between_the_start_and_the_pid(self):
+        self.between('HUP')
+
+    def test_term_at_once_after_the_start_goes_to_the_new_service(self):
+        self.log_kills()
+        self.put(self.KNOWN, 'echo "mark $!" >> "%s"; kill -TERM $$' % self.kills)
+        self.start('children')
+        rc, out, err, _ = self.ended()
+        new, kills, _ = self.kills_after_the_mark()
+        self.assertEqual(kills[:1], ['-TERM %s' % new], 'the new service got no TERM')
+        self.assertEqual({line.split()[1] for line in kills}, {new})
+        self.assertEqual(rc, 1, out + err)
+        self.assertFalse(alive(int(new)), 'the scratch service was left')
+        self.assertEqual(self.ours(), [])
+        self.assertEqual(list((self.s.base / 'drill-scratch').glob('*')), [])
+
+    # P3 ------------------------------------------------------------------------------------------------------------
+    def before(self, name):
+        """The signal comes just before the fork: $! still names the warm-up child, and nobody gets a signal."""
+        self.log_kills()
+        self.put(self.START, 'echo "mark $!" >> "%s"; kill -%s $$' % (self.kills, name))
+        self.start('children')
+        rc, out, err, _ = self.ended()
+        old, kills, earlier = self.kills_after_the_mark()
+        self.assertEqual(old, str(self.service_pids()[0]), '$! is not the warm-up child: nothing is tested')
+        self.assertIn('-TERM %s\n' % old, earlier)        # its own end, when it lived: the log sees such a kill
+        self.assertFalse(alive(int(old)))
+        self.assertEqual(kills, [], 'a signal to an old pid')
+        self.assertEqual(rc, 1, out + err)
+        self.assertRegex(read(self.s.base / 'drill.last'), r'^drill .*: copy [0-9TZ]+, FAILED: interrupted\n$')
+        self.assertEqual(len(self.service_pids()), 1, 'the scratch service was started')
+
+    def test_term_before_the_start_signals_no_older_pid(self):
+        self.before('TERM')
+
+    def test_int_before_the_start_signals_no_older_pid(self):
+        self.before('INT')
+
+    def test_hup_before_the_start_signals_no_older_pid(self):
+        self.before('HUP')
+
+    # P4 ------------------------------------------------------------------------------------------------------------
+    def test_the_limit_is_30_seconds_from_the_term(self):
+        # child_stop waits in steps of  sleep 0.1 . Both are measured from the TERM: the time, and the steps (on a busy
+        # machine 25 seconds of steps can take 30 seconds).
+        steps = self.rig.fake / 'steps'
+        write_exec(self.rig.bin / 'sleep', '#!/bin/sh\n[ "$1" != 0.1 ] || echo "$PPID" >> \'%s\'\n'
+                                           'exec /bin/sleep "$@"\n' % steps)
+        self.put(self.START, ': > "%s"' % steps)          # (not the steps of the end of the warm-up)
+        self.start('note')
+        pid = self.scratch_service()
+        self.assertTrue(until(lambda: read(self.rig.fake / 'run-term'), 60), 'the TERM never came')
+        self.assertTrue(until(lambda: not alive(pid), self.LIMIT), 'never killed')
+        gone = time.clock_gettime(time.CLOCK_BOOTTIME)
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 0, out + err)
+        came = [float(word) for word in read(self.rig.fake / 'run-term').split()]
+        self.assertEqual(len(came), 1, 'TERM came more than once')
+        self.assertGreaterEqual(gone - came[0], 30, 'killed before the 30 seconds')
+        waited = [line for line in read(steps).splitlines() if line == str(self.drill.pid)]
+        self.assertEqual(len(waited), 300, 'not 30 seconds of steps of 0.1')
+        self.killed(out, pid)
+        self.assert_nothing_left('the limit')
+
+    def test_a_drill_whose_check_failed_and_whose_service_ignores_term(self):
+        (self.rig.fake / 'verify-fail').write_text('')
+        self.start('ignore')
+        pid = self.scratch_service()
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, 2 projects restored, check FAILED \(see [^\n]*drill\.out\)\n$')
+        self.assertIn(last, out)
+        self.killed(out, pid)
+        self.assert_nothing_left('a failed check and a service that ignores TERM')
 
 
 class ShipRecordRequiredR4(TwoMachines):
