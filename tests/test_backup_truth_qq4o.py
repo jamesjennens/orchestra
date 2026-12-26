@@ -583,10 +583,11 @@ class WebStatePair(Runtime):
         for name in (JSON_HALF, RECORDS_HALF):
             with self.subTest(half=name):
                 kept = (self.backups / name).read_bytes()
-                (self.backups / name).write_bytes(kept + b' ')             # as a kill between the renames leaves it
-                code, _, err = self.admin('backup-status', '--require-complete')
-                self.assertNotEqual(0, code)
-                self.assertIn('backups/%s is not' % name, err)
+                for other in (kept + b' ', bytes(reversed(kept))):         # as a kill between the renames leaves
+                    (self.backups / name).write_bytes(other)               # it; of the same size only the sum tells
+                    code, _, err = self.admin('backup-status', '--require-complete')
+                    self.assertNotEqual(0, code)
+                    self.assertIn('backups/%s is not' % name, err)
                 self.assertIn(' backup=incomplete ', self.health()[0])
                 (self.backups / name).unlink()
                 code, _, err = self.admin('backup-status', '--require-complete')
