@@ -28,6 +28,7 @@ import bisect
 import calendar
 import collections
 import contextlib
+import copy
 import errno
 import hashlib
 import itertools
@@ -590,13 +591,18 @@ def parse_markers(raw, seen, rows, users):
     return reading(FROM_MIGRATION, found, sorted(refused), unfinished, sorted(counted))
 
 
+def read_source(config, source):
+    """The Reading of the register, or of the migration list with the two files beside it."""
+    if source == FROM_REGISTER:
+        return parse_register(read_listed(config['register'], 'the register'), config['users'])
+    listed, seen, rows = (read_listed(config[field], 'the file of %s' % field) for field in MIGRATION_FIELDS)
+    return parse_markers(listed, seen, rows, config['users'])
+
+
 def read_lines(config):
     """The Readings of the files that the config names: the register, then the migration list."""
-    readings = [parse_register(read_listed(config['register'], 'the register'), config['users'])]
-    if config['marker_list']:
-        listed, seen, rows = (read_listed(config[field], 'the file of %s' % field) for field in MIGRATION_FIELDS)
-        readings.append(parse_markers(listed, seen, rows, config['users']))
-    return readings
+    sources = (FROM_REGISTER, FROM_MIGRATION) if config['marker_list'] else (FROM_REGISTER,)
+    return [read_source(config, source) for source in sources]
 
 
 def merged(readings):
@@ -1097,16 +1103,21 @@ def higher(now, then):
 class Progress:
     """What ``run`` knows of each line: a checkpoint of the events files, true up to the token ``applied``.
 
-    lines: {ID: {first_seen, newest, done, paths, baselines}}, of which ``paths`` is {path: {key, token}}
+    lines: {ID: {first_seen, newest, done, paths, baselines, listed}}, of which ``paths`` is {path: {key, token}},
+        ``baselines`` {path: key} of what was there when its folder was first listed, and ``listed`` these folders
     dropped: {ID: {source: copies}}, how often the line's text stood in each file when it was dropped
     conditions: {key: the time of the last event with it}, for what is not a marker
     cursors, spools: for the passes; the events say nothing of them
+    folders: {folder: {mtime, changed}}, of which ``changed`` is the time since when no marker followed a change
+    budgets: {lane, or '' for none: {start, written, dropped}}: the hour of ``run``, of which ``dropped`` is {hash of
+        the key: kind}. ``emit`` has its own in Memory.
     """
-    FIELDS = ('applied', 'lines', 'dropped', 'conditions', 'cursors', 'spools')
+    FIELDS = ('applied', 'lines', 'dropped', 'conditions', 'cursors', 'spools', 'folders', 'budgets')
 
     def __init__(self):
         self.applied = None
         self.lines, self.dropped, self.conditions, self.cursors, self.spools = {}, {}, {}, {}, {}
+        self.folders, self.budgets = {}, {}
 
     @classmethod
     def load(cls, journal):
@@ -1146,7 +1157,8 @@ class Progress:
             return members(value, first_seen=whole, newest=newest, done=token,
                            paths=lambda v: every(v, text, lambda one: members(one, key=text,
                                                                               token=lambda t: fits(TOKEN, t))),
-                           baselines=lambda v: every(v, text, text))
+                           baselines=lambda v: every(v, text, text),
+                           listed=lambda v: isinstance(v, list) and all(map(text, v)))
         return isinstance(document, dict) and set(document) == {'schema', *cls.FIELDS} \
             and whole(document['schema']) and document['schema'] == PROGRESS_SCHEMA and token(document['applied']) \
             and every(document['lines'], lambda name: fits(LINE_ID, name), line) \
@@ -1156,7 +1168,11 @@ class Progress:
             and every(document['conditions'], text, whole) \
             and every(document['cursors'], lambda name: fits(USER, name), text) \
             and every(document['spools'], lambda name: fits(USER, name),
-                      lambda one: members(one, gen=lambda v: fits(GENERATION, v), read=whole))
+                      lambda one: members(one, gen=lambda v: fits(GENERATION, v), read=whole)) \
+            and every(document['folders'], text, lambda one: members(
+                one, mtime=whole, changed=lambda v: v is None or whole(v))) \
+            and every(document['budgets'], lambda name: name == '' or fits(USER, name), lambda one: members(
+                one, start=whole, written=whole, dropped=lambda v: every(v, text, text)))
 
     def data(self):
         document = dict({field: getattr(self, field) for field in self.FIELDS}, schema=PROGRESS_SCHEMA)
@@ -1172,7 +1188,7 @@ class Progress:
     def line(self, name, now):
         """The record of a line that is watched, made if it is new."""
         return self.lines.setdefault(name, {'first_seen': int(now), 'newest': None, 'done': None, 'paths': {},
-                                            'baselines': {}})
+                                            'baselines': {}, 'listed': []})
 
     def drop(self, name, counts):
         self.lines.pop(name, None)
@@ -1200,24 +1216,45 @@ class Progress:
         kind, evidence, path = event['kind'], event['evidence'], event['path']
         if event['source'] == 'lane-check':
             return
+        self.note(self.budgets, event)
         if kind in DROP_KINDS:
             self.drop(evidence['line'], {FROM_REGISTER: evidence['copies_register'],
                                          FROM_MIGRATION: evidence['copies_migration_list']})
         elif kind in MARKER_KINDS:
             self.dropped.pop(evidence['line'], None)  # record() writes none for a dropped line: it was opened again
             line = self.line(evidence['line'], now)
+            if os.path.dirname(path) not in line['listed']:
+                line['listed'].append(os.path.dirname(path))
             if evidence['change'] == 'removed':
                 line['paths'].pop(path, None)
+                line['baselines'].pop(path, None)  # if it comes back, even as the same file, it is new
                 return
             line['paths'][path] = {'key': event['key'], 'token': token}
-            if evidence['state'] == 'QUESTION' and evidence['change'] == 'present-at-start':
+            if evidence['change'] == 'present-at-start':
                 line['baselines'][path] = event['key']
             line['newest'] = dict({name: evidence[name] for name in ('state', 'change', 'terminal', 'tag_match')},
                                   token=token)
             if evidence['state'] == 'DONE' and evidence['tag_match']:
                 line['done'] = token
         else:
+            if kind == 'OUT-FOLDER-CHANGED' and whole(evidence.get('mtime_ns')):
+                self.folders[path] = {'mtime': evidence['mtime_ns'], 'changed': None}
             self.conditions[event['key']] = seconds_of(event['at'])
+
+    @staticmethod
+    def note(budgets, event):
+        """Count an event of ``run`` that is written, in ``budgets``. A lost state gets the hour back in this way."""
+        kind, lane, at = event['kind'], event['lane'] or '', seconds_of(event['at'])
+        if kind == 'RATE-LIMITED':
+            evidence = event['evidence']
+            if evidence.get('state') == 'end':
+                budgets.pop(lane, None)
+            elif lane in budgets:
+                budgets[lane]['dropped'][str(evidence.get('dropped_key'))] = str(evidence.get('dropped_kind'))
+        elif kind not in NEVER_DROPPED:
+            if lane not in budgets or not Memory.recent(budgets[lane]['start'], at):
+                budgets[lane] = {'start': at, 'written': 0, 'dropped': {}}
+            budgets[lane]['written'] += 1
 
     def forget_unread(self, record):
         """The files that ``applied`` names are gone: forget every marker event that no ``wait`` had read.
@@ -1281,10 +1318,11 @@ class Ledger:
         return [self.event('EVENTS-NEAR-CAP', key,
                            evidence={'state': 'previous-file-not-read', 'size': current.size})]
 
-    def record(self, events):
+    def record(self, events, silent=()):
         """Append the events of a pass, then save the state. Returns the events that were written.
 
-        A line that was removed by hand since the pass began gets no event of its own any more.
+        A line that was removed by hand since the pass began gets no event of its own any more. ``silent`` is that of
+        within_budgets().
         """
         with self.journal.lock():
             with self.journal.files(writing=True) as files:
@@ -1294,6 +1332,12 @@ class Ledger:
                 kept = [event for event in events
                         if not (event['kind'] in NEEDED and event['evidence'].get('line') in gone)]
                 self._write(files, found + kept)
+        now, budgets = self.clock(), self.progress.budgets
+        for lane, name, kind in silent:
+            if lane in budgets:
+                budgets[lane]['dropped'][name] = kind
+        self.progress.budgets = {lane: one for lane, one in budgets.items()
+                                 if one['dropped'] or Memory.recent(one['start'], now)}
         self.save()
         return kept
 
@@ -3174,16 +3218,690 @@ class Watcher:
             os.close(fd)
 
 
+# --------------------------------------------------------------------------------------------- register mode: a pass
+
+NOT_WATCHED = 'not watched by this version: panes, idle lanes, loops, re-arms'
+HEARTBEAT_NAME = 'donewatch.heartbeat.json'
+REGISTER_INTERVAL, REGISTER_INTERVAL_MAX = 60, 300
+#: Seconds: a pass that takes longer is an overrun; how soon after its start a pass is published; how long a declared
+#: folder may be missing, and a change may be without a marker, before that is said.
+SLOW, PUBLISHED, MISSING_FOR, CHANGED_FOR = 30, 55, 600, 900
+GOOD_PASSES = 3
+#: What has no hourly limit.
+NEVER_DROPPED = MARKER_KINDS + DROP_KINDS + ('LOOP-STOPPED', 'REGISTER-REFUSED')
+#: Said once for as long as it lasts, and not again each hour.
+ONCE = ('parent-missing', 'too-deep')
+FAMILIES = ('DONE-', 'BLOCKED-', 'QUESTION-', 'QUESTIONS-')
+#: The bounds of the look for the own user, as in donewatch_list.py.
+OWN_SECONDS, OWN_OUTPUT = 8, 200 * 1024
+
+
+def limited_event(clock, lane, budget, evidence):
+    key = compact(['watcher', 'RATE-LIMITED', lane, evidence['state'], budget['start']])
+    return make_event(clock(), 'watcher', 'RATE-LIMITED', key, lane or None, evidence=evidence)
+
+
+def within_budgets(budgets, events, clock):
+    """``(events to write, [(lane, hash, kind)] of those that are dropped in silence)`` under BUDGET an hour and lane.
+
+    The first drop of an hour is an event itself. When the hour is over, one more gives the counts. What is dropped is a
+    condition that is met again on every pass, so it is counted once, by the hash of its key.
+    """
+    budgets, now, kept, silent = copy.deepcopy(budgets), int(clock()), [], []
+
+    def write(event):
+        kept.append(event)
+        Progress.note(budgets, event)
+    for lane, budget in sorted(budgets.items()):
+        if budget['dropped'] and not Memory.recent(budget['start'], now):
+            counts = collections.Counter(budget['dropped'].values())
+            write(limited_event(clock, lane, budget, dict(
+                {'dropped_' + kind.lower().replace('-', '_'): number for kind, number in counts.items()},
+                state='end', written=budget['written'], dropped=len(budget['dropped']))))
+    for event in events:
+        lane, kind = event['lane'] or '', event['kind']
+        budget = budgets.get(lane)
+        if kind in NEVER_DROPPED or not budget or budget['written'] < BUDGET \
+                or not Memory.recent(budget['start'], now):
+            write(event)
+            continue
+        name = Memory.hash(event)
+        if not budget['dropped']:
+            write(limited_event(clock, lane, budget, {'state': 'begin', 'limit': BUDGET, 'dropped_kind': kind,
+                                                      'dropped_key': name}))
+        elif name not in budget['dropped'] and len(budget['dropped']) < KEYS_MAX:
+            budget['dropped'][name] = kind
+            silent.append((lane, name, kind))
+    return kept, silent
+
+
+class Heartbeat:
+    """The file that shows whether a watcher is alive, and that keeps the back-off across a restart.
+
+    Its times are the wall clock's, for others read them. A start is not a completed pass: ``waiting_since`` is set by
+    the first start and only a completed pass takes it away, so a crash loop is seen.
+    """
+    FIELDS = ('pass_done', 'waiting_since', 'starts', 'pass_started', 'interval', 'pid', 'at')
+
+    def __init__(self, home, clock, interval):
+        self.journal, self.clock, self.configured = Journal(home), clock, interval
+        self.pass_done = self.waiting_since = self.pass_started = None
+        self.starts, self.interval = 0, interval
+
+    @classmethod
+    def read(cls, journal):
+        """The document, or None if there is none that can be used."""
+        try:
+            document = read_json(journal.path(HEARTBEAT_NAME), 'the heartbeat', 4096)
+        except (FileNotFoundError, Refused, OSError):
+            return None
+        good = isinstance(document, dict) and set(document) == set(cls.FIELDS) \
+            and all(document[name] is None or whole(document[name])
+                    for name in ('pass_done', 'waiting_since', 'pass_started')) \
+            and all(whole(document[name]) for name in ('starts', 'pid', 'at')) \
+            and whole(document['interval'], INTERVAL_FLOOR) and document['interval'] <= REGISTER_INTERVAL_MAX
+        return document if good else None
+
+    def write(self):
+        document = {name: getattr(self, name) for name in self.FIELDS[:5]}
+        document.update(pid=os.getpid(), at=int(self.clock()))
+        self.journal.replace(HEARTBEAT_NAME, compact(document).encode('ascii') + b'\n')
+
+    def start(self):
+        """At the start of ``run``; the caller then writes it. Returns the seconds until the first pass is due."""
+        old, now = self.read(self.journal), int(self.clock())
+        if old:
+            self.pass_done, self.waiting_since, self.pass_started = \
+                old['pass_done'], old['waiting_since'], old['pass_started']
+            self.starts, self.interval = old['starts'], max(old['interval'], self.configured)
+        self.waiting_since = now if self.waiting_since is None else self.waiting_since
+        self.starts += 1
+        passed = self.interval if self.pass_started is None else now - self.pass_started
+        return self.interval - passed if 0 <= passed < self.interval else 0  # a time that lies ahead holds up nothing
+
+    def begin(self):
+        self.pass_started = int(self.clock())
+        self.write()
+
+    def complete(self):
+        self.pass_done, self.waiting_since, self.starts = int(self.clock()), None, 0
+        self.write()
+
+
+class Patrol:
+    """``run`` in register mode: passes at a fixed rate. The caller holds the run lock.
+
+    A pass reads the register, looks into the folders of its lines, and appends one event for each thing that is new.
+    The events are appended before the state is saved, so a stop at any moment loses and repeats nothing. What goes
+    wrong is one event with its reason, repeated each hour at most.
+    """
+
+    def __init__(self, watcher, interval, sleep=time.sleep, batch=None):
+        self.watcher, self.config, self.home = watcher, watcher.config, watcher.home
+        self.clock, self.monotonic, self.sleep = watcher.clock, watcher.monotonic, sleep
+        self.batch = batch or Batch(self.home)
+        self.batch.alone = watcher.child.alone
+        self.beat = Heartbeat(self.home, self.clock, interval)
+        self.ledger = None
+        #: The last good Reading of the register and of the migration list, and whether both are of this pass.
+        self.readings, self.fresh = {FROM_REGISTER: None, FROM_MIGRATION: None}, False
+        self.left_out, self.good_passes = [], 0
+        #: Of folders, by the monotonic clock: since when it is missing, and since when it has changed; and those seen.
+        self.missing, self.changed, self.seen = {}, {}, set()
+        self.events, self.true_now = [], set()
+
+    # ------------------------------------------------------------------------------------------------ the loop
+
+    def start(self):
+        """What must be right before the first pass, or a refusal. Returns the seconds until that is due."""
+        due = self.beat.start()
+        self.say(NOT_WATCHED)
+        self.beat_or_say(self.beat.write)  # before anything is looked at, for that may take long or fail
+        if due:
+            self.say('the first pass is due in %d seconds, by the one before this start' % due)
+        try:
+            self.open_ledger()
+            self.ledger.catch_up()
+        except OSError as error:  # a full disk, say: the first pass tries it again
+            self.ledger = None
+            self.say('start ABORTED %s' % diagnosis(error))
+        return due
+
+    def open_ledger(self):
+        if self.ledger is None:
+            self.ledger = Ledger(self.home, self.clock)
+
+    def run(self, wait, once=False):
+        """Pass k starts at the start of the first plus k intervals, by the monotonic clock. Returns an exit code."""
+        due = self.monotonic() + wait
+        while True:
+            rest = due - self.monotonic()
+            if rest > 0:
+                self.sleep(rest)
+                continue
+            completed = self.run_pass()
+            if once:
+                return 0 if completed else 4
+            due = max(due + self.beat.interval, self.monotonic())
+
+    def say(self, text):
+        self.watcher.say('%s donewatch %s' % (stamp(self.clock()), text))
+
+    def beat_or_say(self, write):
+        """A heartbeat that cannot be written goes stale, and that is seen. It stops no pass."""
+        try:
+            write()
+        except OSError as error:
+            self.say('HEARTBEAT-UNWRITABLE %s' % diagnosis(error))
+
+    def run_pass(self):
+        """True if the pass was completed. EventsFull goes on up, and ends the program."""
+        started = self.monotonic()
+        self.beat_or_say(self.beat.begin)
+        try:
+            self.open_ledger()
+            self.ledger.catch_up()
+            lines = self.read_register()
+            late = self.look(lines, started)
+            self.judge(lines)
+            events, silent = within_budgets(self.progress.budgets, self.events, self.clock)
+            written = self.ledger.record(events, silent)
+            elapsed = self.monotonic() - started
+            written += self.back_off(late or elapsed > SLOW, elapsed)
+        except EventsFull:
+            raise
+        except (Refused, OSError) as error:
+            # What is known in memory may be ahead of the files now. The next pass begins with what they hold.
+            self.ledger = None
+            self.say('pass ABORTED %s' % (error if isinstance(error, Refused) else diagnosis(error)))
+            return False
+        self.say('pass lines=%d users=%d calls=%d events=%d cannot_check=%d interval=%d elapsed=%.2fs'
+                 % (len(lines), len({line.user for line in lines}), self.calls, len(written),
+                    sum(json.loads(key)[1] == 'CANNOT-CHECK' for key in self.true_now), self.beat.interval,
+                    self.monotonic() - started))
+        self.beat_or_say(self.beat.complete)
+        return True
+
+    @property
+    def progress(self):
+        return self.ledger.progress
+
+    def back_off(self, overrun, elapsed):
+        """Twice the interval after an overrun; half of it after GOOD_PASSES without one. Each change is an event."""
+        interval, self.good_passes = self.beat.interval, 0 if overrun else self.good_passes + 1
+        if overrun:
+            interval = min(interval * 2, REGISTER_INTERVAL_MAX)
+        elif self.good_passes >= GOOD_PASSES:
+            # 300 is no power of two times 60: from there it goes back by the way that it came.
+            steps = [self.beat.configured]
+            while steps[-1] * 2 < interval:
+                steps.append(steps[-1] * 2)
+            interval, self.good_passes = min(steps[-1], interval), 0
+        if interval == self.beat.interval:
+            return []
+        key = compact(['watcher', 'SLOW-PASS', interval, int(self.clock())])
+        event = self.ledger.event('SLOW-PASS', key, evidence={
+            'state': 'slower' if overrun else 'faster', 'seconds': int(elapsed + 0.5), 'interval': interval,
+            'bound': interval + PUBLISHED})
+        self.beat.interval = interval
+        events, silent = within_budgets(self.progress.budgets, [event], self.clock)
+        return self.ledger.record(events, silent)
+
+    # --------------------------------------------------------------------------------------------- conditions
+
+    def condition(self, kind, reason, lane, *rest, once=False, **event):
+        """An event for what is so in this pass, unless it was said within the hour, or at all if ``once``."""
+        key = compact(['watcher', kind, reason, lane or ''] + list(rest))
+        if key in self.true_now:
+            return
+        self.true_now.add(key)
+        then = self.progress.conditions.get(key)
+        if then is None or not (once or Memory.recent(then, int(self.clock()))):
+            self.events.append(self.ledger.event(kind, key, lane=lane, **event))
+
+    def cannot(self, reason, lane, *rest, path=None, task=None, **evidence):
+        self.condition('CANNOT-CHECK', reason, lane, *rest, once=reason in ONCE, path=path, task=task,
+                       evidence=evidence, reasons=[reason])
+
+    def cannot_folders(self, reason, lane, folders, path=None, **evidence):
+        """One event for all folders of a call that this happened to: how many, and the first five."""
+        some = {'folder_%d' % number: shown(folder, 197) for number, folder in enumerate(folders[:5], 1)}
+        self.cannot(reason, lane, path=path or folders[0], folders=len(folders), **dict(some, **evidence))
+
+    def forget_conditions(self, looks, watching):
+        """Let go of the keys whose condition is over, or nothing would ever leave the state.
+
+        What is repeated each hour goes when its hour has passed. What is said once goes when it is seen to be over, so
+        that it is news again; while a file or a folder could not be looked at, nothing of that is seen.
+        """
+        now, generation = int(self.clock()), token_parts(self.progress.applied)[0] if self.progress.applied else None
+        for key, then in list(self.progress.conditions.items()):
+            if key in self.true_now:
+                continue
+            try:
+                parts = [str(part) for part in json.loads(key)] + [''] * 5
+            except (ValueError, TypeError):
+                parts = [''] * 5
+            kind, reason, lane, folder = parts[1:5]
+            if kind == 'REGISTER-REFUSED':
+                over = self.fresh
+            elif kind == 'CANNOT-CHECK' and reason in ONCE:
+                look = looks.get((lane, folder))
+                over = self.fresh and (reason != 'parent-missing' or (lane, folder) not in watching or
+                                       look is not None and look.reason not in UNFINISHED + (MISSING,))
+            elif kind == 'EVENTS-NEAR-CAP':
+                over = reason != generation
+            else:
+                over = not Memory.recent(then, now)
+            if over:
+                del self.progress.conditions[key]
+
+    # -------------------------------------------------------------------------------------------- the register
+
+    def read_register(self):
+        """The lines to watch in this pass, oldest first. A file that cannot be read stands as it was last read."""
+        self.events, self.true_now, self.fresh = [], set(), True
+        files = {FROM_REGISTER: 'register'}
+        if self.config['marker_list']:
+            files[FROM_MIGRATION] = 'marker_list'
+        self.sources = list(files)
+        for source, field in files.items():
+            try:
+                self.readings[source] = read_source(self.config, source)
+            except Refused:
+                self.fresh = False
+                self.cannot('register-unreadable', None, source, path=self.config[field], file=source,
+                            known=self.readings[source] is not None)
+        progress, now = self.progress, int(self.clock())
+        readings = [one for one in self.readings.values() if one]
+        self.counts = counts_of([one or Reading([], [], {}, False, []) for one in self.readings.values()])
+        if self.fresh:
+            progress.settle(self.counts)
+            for name in set(progress.lines) - set(self.counts):
+                del progress.lines[name]  # it stands nowhere any more: the next line with this text is a new one
+        lines = [line for line in merged(readings) if line_id(line) not in progress.dropped]
+        lines, refused = admit(lines, self.config, set(progress.lines))
+        for one in [bad for part in readings for bad in part.refused] + refused:
+            field = 'marker_list' if one.source == FROM_MIGRATION else 'register'
+            self.condition('REGISTER-REFUSED', one.key, None, once=True, path=self.config[field], evidence={
+                'source': one.source, 'number': one.number, 'reason': one.reason, 'text': one.shown})
+        order = {line_id(line): place for place, line in enumerate(merged(readings))}
+        return sorted(lines, key=lambda line: (progress.line(line_id(line), now)['first_seen'], order[line_id(line)]))
+
+    # -------------------------------------------------------------------------------------------------- the look
+
+    def look(self, lines, started):
+        """Make the calls. ``self.looks`` is then {(user, folder): Look}. Returns whether the calls make an overrun."""
+        self.looks, own, by_user = {}, self.watcher.own_user, {}
+        for line in lines:
+            by_user.setdefault(line.user, []).append(line)
+        users = sorted(by_user, key=lambda user: (user not in self.left_out, user))
+        cursors = self.progress.cursors
+        for user in set(cursors) - set(by_user) if self.fresh else ():
+            del cursors[user]
+        fault, calls = helper_fault(), {}
+        if own in by_user:
+            self.look_as_own(own, self.folders_of(own, by_user), started)
+        lanes = [user for user in users if user != own]
+        if fault is None:
+            calls = {user: ListCall(user, self.folders_of(user, by_user)) for user in lanes}
+        elif lanes:
+            self.say('GLOB-UNAVAILABLE %s %s' % fault)
+            self.condition('GLOB-UNAVAILABLE', fault[0], None, path=fault[1], evidence={'state': fault[0]})
+            found, left_out = stat_calls(self.config, [line for line in lines if line.user != own])
+            calls = {user: found[user] for user in lanes if user in found}
+            for user, number in left_out.items():
+                self.cannot('over-fallback-cap', user, path=self.config['register'], lines=number)
+        # The events lock is not held here, and the time that it was waited for is gone from this pass, not from a call.
+        self.calls = len(calls)
+        answers = self.batch({user: call.argv for user, call in calls.items()},
+                             CALLS_SECONDS - (self.monotonic() - started))
+        self.left_out = [user for user, answer in answers.items() if answer.reason == 'pass-deadline']
+        late = sum(self.read_answer(calls[user], answer) for user, answer in answers.items())
+        return bool(self.left_out) or 0 < len(calls) <= 2 * late
+
+    def folders_of(self, user, by_user):
+        folders = [folder for line in by_user[user] for folder in watched_folders(self.config['users'], line)[0]]
+        return list_folders(folders, self.progress.cursors.get(user))
+
+    def read_answer(self, call, answer):
+        """Take in one lane's answer. Returns whether it came too late, or not from every folder in time."""
+        if answer.text:
+            self.watcher.say_failed(call.user, answer.text)
+        if answer.reason:
+            self.cannot_folders(answer.reason, call.user, call.folders, answer.path, **answer.evidence)
+            return answer.reason == 'call-timeout'
+        try:
+            looks = call.read(answer.code, answer.output)
+        except NoEvidence as error:
+            self.cannot_folders(error.reason, call.user, call.folders, **error.evidence)
+            return False
+        return self.take_looks(call.user, call.folders, looks, isinstance(call, ListCall))
+
+    def take_looks(self, user, folders, looks, listed):
+        self.looks.update({(user, folder): look for folder, look in looks.items()})
+        if listed:
+            cursor = next_cursor(folders, looks)
+            self.progress.cursors.pop(user, None)
+            if cursor:
+                self.progress.cursors[user] = cursor
+        for reason in UNFINISHED:
+            some = [folder for folder in folders if looks[folder].reason == reason]
+            if some:
+                self.cannot_folders(reason, user, some)
+        return any(look.reason == 'deadline' for look in looks.values())
+
+    def look_as_own(self, user, folders, started):
+        """The program's own user is looked at without a call, in v1's child. Its time counts in that of the calls."""
+        child, limit = self.watcher.child, CALLS_SECONDS - (self.monotonic() - started)
+        roots = self.config['users'][user]
+        if limit < CALL_NEEDS:
+            return self.cannot_folders('pass-deadline', user, folders)
+        limit = min(limit, self.watcher.call_timeout)
+        end = self.monotonic() + limit
+        output = child(lambda: own_listing(roots, folders), limit)
+        if output is not None:
+            try:
+                self.take_looks(user, folders, ListCall(user, folders).read(0, output), True)
+            except NoEvidence as error:
+                self.cannot_folders(error.reason, user, folders, **error.evidence)
+            return None
+        if child.broke:
+            self.watcher.say_failed(user, child.broke)
+        self.cannot_folders('io-error' if child.broke else 'call-outstanding' if child.left is not None
+                            else 'call-timeout' if self.monotonic() >= end else 'bad-output', user, folders)
+
+    # ----------------------------------------------------------------------------------------------- the judging
+
+    def judge(self, lines):
+        """Fill ``self.events`` with what is new, and bring up to date what of the state no event speaks of."""
+        watching, first = {}, False
+        for line in lines:
+            folders, too_deep = watched_folders(self.config['users'], line)
+            for folder in folders:
+                watching.setdefault((line.user, folder), []).append(line)
+            for folder in too_deep:
+                self.cannot('too-deep', line.user, folder, path=folder, task=line.tag)
+        self.reported = {}  # {ID of a line: the state of its newest marker event of this pass}
+        for (user, folder), some in watching.items():
+            look = self.looks.get((user, folder))
+            if look is not None:
+                self.judge_folder(user, folder, some, look)
+                if look.reason is None:
+                    appeared = self.judge_markers(user, folder, some, look)
+                    first |= self.now_listed(folder, some)
+                    self.judge_change(user, folder, some, look, appeared)
+        # Several markers of one line may be new in one pass. The last file written is the newest one: a DONE that came
+        # after its QUESTION was answered, say.
+        self.events.sort(key=lambda event: event['evidence'].get('mtime_ns', -1)
+                         if event['kind'] in MARKER_KINDS else -1)
+        self.reported.update((event['evidence']['line'], event['evidence']['state']) for event in self.events
+                             if event['kind'] in MARKER_KINDS and event['evidence']['change'] != 'removed')
+        for line in lines:
+            self.judge_age(line)
+        if self.fresh:
+            folders = {folder for _, folder in watching}
+            for known in (self.progress.folders, self.missing, self.changed):
+                for folder in set(known) - folders:
+                    del known[folder]
+            self.seen &= folders
+        self.forget_conditions(self.looks, watching)
+        if first:
+            # What was there at the start is saved as that before its events are written. So after a stop between the
+            # two it is still known which QUESTION is of an earlier round, and which came while no watcher ran.
+            self.ledger.save()
+
+    def judge_folder(self, user, folder, lines, look):
+        """What could not be checked in it."""
+        if look.reason == MISSING:
+            return self.judge_missing(user, folder, lines)
+        self.missing.pop(folder, None)
+        self.seen.add(folder)
+        if look.reason is not None:
+            if look.reason not in UNFINISHED:  # these are said for the whole call
+                self.cannot(look.reason, user, folder, path=folder, **({'errno': look.error} if look.error else {}))
+            return None
+        if look.limited:
+            self.cannot('too-many-entries', user, folder, path=folder, markers=len(look.markers))
+        if look.odd:
+            self.cannot('bad-name', user, folder, path=folder, names=look.odd)
+        for name, reason in look.faults.items():
+            path = folder if name is None else folder + '/' + name
+            self.cannot(reason, user, path, path=path)
+
+    def judge_missing(self, user, folder, lines):
+        """A folder that a line declares may be made later. An absent fallback is ordinary."""
+        declared = [line for line in lines if line.folder == folder]
+        if not declared:
+            return
+        now = self.monotonic()
+        # After a restart nobody knows how long it was missing. Its line's age stands for that, if it is not known to
+        # have been there: or a program that restarts often would never say it.
+        age = self.clock() - self.record_of(declared[0])['first_seen']
+        since = self.missing.setdefault(folder, now)
+        if now - since >= MISSING_FOR or (folder not in self.seen and age >= MISSING_FOR):
+            self.cannot('parent-missing', user, folder, path=folder, task=declared[0].tag)
+
+    def record_of(self, line):
+        return self.progress.line(line_id(line), self.clock())
+
+    def judge_markers(self, user, folder, lines, look):
+        """An event for each marker that is new, changed or gone, for the one line it belongs to. Was there any?"""
+        appeared = False
+        for name, marker in sorted(look.markers.items()):
+            path, (line, match) = folder + '/' + name, line_of(lines, name)
+            record, key = self.record_of(line), 'm|%s|%d|%d|%d' % ((folder + '/' + name,) + marker)
+            for other in lines:
+                if other is not line:
+                    self.record_of(other)['paths'].pop(path, None)  # it belonged to that one before this line came
+                    # And if this line goes first, the marker falls to the other one. It is no news for that one then.
+                    self.record_of(other)['baselines'][path] = 'other|' + key
+            known = record['paths'].get(path)
+            if known and known['key'] == key or record['baselines'].get(path) == 'other|' + key:
+                continue
+            if known:
+                change = 'modified'
+            elif folder not in record['listed'] or record['baselines'].get(path) == key:
+                change = 'present-at-start'
+                record['baselines'][path] = key
+            else:
+                change = 'new'
+            self.marker_event(user, folder, name, line, match, key, change, {
+                'mtime_ns': marker.mtime, 'size': marker.size,
+                'inode': marker.inode if marker.inode < 2 ** 63 else str(marker.inode)})
+            appeared = True
+        if look.whole:
+            for name in sorted({os.path.basename(path) for line in lines for one in ('paths', 'baselines')
+                                for path in self.record_of(line)[one]
+                                if os.path.dirname(path) == folder} - set(look.markers) - set(look.faults)):
+                self.gone(user, folder, name, lines)
+        return appeared
+
+    def gone(self, user, folder, name, lines):
+        path, (line, match) = folder + '/' + name, line_of(lines, name)
+        for other in lines:
+            known = self.record_of(other)['paths'].get(path)
+            if known and other is line:
+                self.marker_event(user, folder, name, line, match, 'gone|' + known['key'], 'removed', {})
+            else:
+                self.record_of(other)['paths'].pop(path, None)
+                self.record_of(other)['baselines'].pop(path, None)
+
+    def marker_event(self, user, folder, name, line, match, key, change, evidence):
+        family = name.partition('-')[0]
+        state = 'QUESTION' if family == 'QUESTIONS' else family
+        terminal = change != 'removed' and not (state == 'QUESTION' and change == 'present-at-start')
+        kind = 'MARKER'
+        if folder != line.folder:
+            there = self.looks.get((user, line.folder))
+            if there and (there.reason == MISSING or there.reason is None and not there.limited
+                          and name not in there.markers and name not in there.faults):
+                kind = 'DONE-IN-WRONG-FOLDER'
+        evidence = dict(evidence, line=line_id(line), state=state, change=change, terminal=terminal, tag_match=match)
+        self.events.append(self.ledger.event(kind, key, lane=user, task=line.tag, path=folder + '/' + name,
+                                             evidence=evidence))
+        if change != 'removed':
+            self.reported[line_id(line)] = state
+
+    def now_listed(self, folder, lines):
+        """From now on a marker in this folder is new to these lines. Was one of them there for the first time?"""
+        first = False
+        for line in lines:
+            listed = self.record_of(line)['listed']
+            if folder not in listed:
+                listed.append(folder)
+                first = True
+        return first
+
+    def has_marker(self, line):
+        return line_id(line) in self.reported or self.record_of(line)['newest'] is not None
+
+    def judge_change(self, user, folder, lines, look, appeared):
+        """A folder that changed, with no marker within CHANGED_FOR, for a line that has no marker yet."""
+        now, mono, known = int(self.clock()), self.monotonic(), self.progress.folders.get(folder)
+        if look.mtime is None:
+            return
+        if known is None:
+            self.progress.folders[folder] = {'mtime': look.mtime, 'changed': None}
+            return
+        waiting = [line for line in lines if not self.has_marker(line)]
+        if known['mtime'] != look.mtime:
+            known['mtime'] = look.mtime
+            if known['changed'] is None:
+                known['changed'], self.changed[folder] = now, mono
+        if appeared or not waiting:
+            known['changed'] = None
+        if known['changed'] is None:
+            self.changed.pop(folder, None)
+            return
+        # After a restart the wall clock says how long it was; one that was set back or on cannot make it more or less
+        # than the whole time.
+        since = self.changed.setdefault(folder, mono - min(max(now - known['changed'], 0), CHANGED_FOR))
+        if mono - since >= CHANGED_FOR:
+            self.condition('OUT-FOLDER-CHANGED', str(look.mtime), user, folder, path=folder, task=waiting[0].tag,
+                           evidence={'mtime_ns': look.mtime, 'minutes': CHANGED_FOR // 60})
+
+    def judge_age(self, line):
+        """The end of a line that grew too old, unless its newest marker is a QUESTION or a BLOCKED."""
+        name, record, now = line_id(line), self.record_of(line), int(self.clock())
+        record['first_seen'] = min(record['first_seen'], now)  # the clock was ahead then: its age counts from now on
+        if not all(self.readings[source] for source in self.sources):
+            return  # how often it stands in a file is not known, and that is the measure for opening it again
+        newest = self.reported.get(name) or (record['newest'] or {}).get('state')
+        if now - record['first_seen'] < self.config['ttl_hours'] * HOUR or newest in ('QUESTION', 'BLOCKED'):
+            return
+        counts = self.counts[name]
+        key = compact(['watcher', 'WATCH-STALE', name, record['first_seen'], counts[FROM_REGISTER],
+                       counts[FROM_MIGRATION]])
+        evidence = {'line': name, 'copies_register': counts[FROM_REGISTER],
+                    'copies_migration_list': counts[FROM_MIGRATION], 'hours': self.config['ttl_hours']}
+        self.events.append(self.ledger.event('WATCH-STALE', key, lane=line.user, task=line.tag, path=line.folder,
+                                             evidence=evidence))
+
+
+# In the child of Patrol.look_as_own(): the same lines as donewatch_list.py gives, from v1's walk.
+
+def own_listing(roots, folders):
+    """The answer for ``folders`` of this program's own user, each one below a root that is shown to be that user's."""
+    end, size, stopped, answer = time.monotonic() + OWN_SECONDS, 0, None, []
+    for index, folder in enumerate(folders):
+        lines = None
+        if not stopped and time.monotonic() >= end:
+            stopped = 'deadline'
+        if not stopped:
+            lines = own_folder(index, folder, root_below(roots, folder), end)
+            stopped = 'deadline' if lines is None else 'output-full' if size + len(lines) > OWN_OUTPUT else None
+        if stopped:
+            lines = b'E %d %s\n' % (index, stopped.encode('ascii'))
+        size += len(lines)
+        answer.append(lines)
+    return b''.join(answer) + b'END %d\n' % len(folders)
+
+
+def own_folder(index, folder, root, end):
+    """The lines of one folder, or None at the deadline. The walk is that of Watcher.walk()."""
+    def failed(word):
+        return b'E %d %s\n' % (index, word.encode('ascii'))
+
+    def no_folder(name, within=None):
+        mode = os.stat(name, dir_fd=within, follow_symlinks=False).st_mode
+        return failed('LINK' if stat.S_ISLNK(mode) else 'NOTDIR')
+    fd, reason = open_own_root(root)
+    if reason:
+        try:
+            return no_folder(root) if reason == 'refused-not-directory' else failed('EPERM')
+        except OSError:
+            return failed('EPERM')  # it is not shown to be ours
+    held, lines = [fd], None
+    try:
+        device = os.fstat(fd).st_dev
+        for name in folder[len(root) + 1:].split('/'):
+            try:
+                held.append(open_folder(name, held[-1]))
+            except OSError as error:
+                if error.errno not in NOT_A_FOLDER:
+                    raise
+                lines = no_folder(name, held[-1])
+                break
+            if os.fstat(held[-1]).st_dev != device:  # something is mounted here: not the root's own folder
+                lines = failed('NOTDIR')
+                break
+        else:
+            lines = own_names(index, held[-1], end)
+    except OSError as error:
+        lines = failed(errno.errorcode.get(error.errno, 'EIO'))
+    finally:
+        broken = close_all(held)
+    return failed(errno.errorcode.get(broken.errno, 'EIO')) if broken else lines
+
+
+def own_names(index, fd, end):
+    """The F line and the M lines, with the bounds of donewatch_list.py; None at the deadline."""
+    own, read, odd, ended, markers = os.fstat(fd), 0, 0, 'whole', {}
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if time.monotonic() >= end:
+                return None
+            if read == FOLDER_NAMES:
+                ended = 'entries'
+                break
+            read += 1
+            name = entry.name
+            if not LISTED.fullmatch(name):
+                odd += name.startswith(FAMILIES)
+                continue
+            if name in markers:
+                continue
+            if len(markers) == FOLDER_MARKERS:
+                ended = 'markers'
+                break
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            markers[name] = b'M %d %x %d %d %d %s\n' % (index, info.st_mode, info.st_ino, info.st_mtime_ns,
+                                                        info.st_size, name.encode('ascii'))
+    return b'F %d %x %d %d %d %d %d %s\n' % (index, own.st_mode, own.st_uid, own.st_ino, own.st_mtime_ns, read, odd,
+                                             ended.encode('ascii')) + b''.join(markers.values())
+
+
 # ------------------------------------------------------------------------------------------------------- CLI
 
-NOT_YET = '%s is not part of register mode yet: this version keeps the register and the events files, and makes no pass'
+def begin_register(watcher, command, interval, held):
+    """What refuses register mode before a command does anything. The config, and the system, were judged already.
 
-
-def begin_register(watcher, command):
-    """What refuses register mode before a command does anything. The config, and the system, were judged already."""
+    For ``run`` it takes the run lock, and returns the Patrol with the seconds until its first pass is due.
+    """
     check_no_left_over(watcher.path(STATE_NAME))
-    if command == 'run':
-        raise Refused(NOT_YET % command)
+    if command != 'run':
+        return None
+    interval = REGISTER_INTERVAL if interval is None else interval
+    if not INTERVAL_FLOOR <= interval <= REGISTER_INTERVAL_MAX:
+        raise Refused('with a register the interval must be from %d to %d seconds'
+                      % (INTERVAL_FLOOR, REGISTER_INTERVAL_MAX))
+    held.enter_context(watcher.run_lock())
+    patrol = Patrol(watcher, interval)
+    return patrol, patrol.start()
 
 
 def register_command(watcher, args):
@@ -3231,7 +3949,7 @@ def say_damage(damage):
 
 
 def not_written(error):
-    """What stops ``emit`` and ``remove`` when nothing is wrong with what they were given: its exit code."""
+    """What stops ``emit``, ``remove`` or ``run`` when nothing is wrong with what it was given: its exit code."""
     if isinstance(error, EventsFull):
         print('donewatch: %s' % error, file=sys.stderr)
         return 7
@@ -3284,7 +4002,8 @@ def main(argv=None):
     emit.add_argument('--source', required=True, choices=('lane-check',))
     run = sub.add_parser('run', help='one pass every --interval seconds (%d to %d)' % (INTERVAL_FLOOR, INTERVAL_MAX))
     run.add_argument('--once', action='store_true')
-    run.add_argument('--interval', type=int, default=DEFAULT_INTERVAL)
+    run.add_argument('--interval', type=int, help='%d if it is not given; with a register %d, and at most %d'
+                     % (DEFAULT_INTERVAL, REGISTER_INTERVAL, REGISTER_INTERVAL_MAX))
     args = parser.parse_args(argv)
     with contextlib.ExitStack() as held:  # the run lock, until the program ends, however it ends
         try:
@@ -3292,22 +4011,31 @@ def main(argv=None):
             watcher.child.alone = True  # this program has one thread; with another one it could not hold a signal back
             registered = 'register' in watcher.config
             if registered:
-                begin_register(watcher, args.command)  # it lets no run past
+                patrol = begin_register(watcher, args.command, getattr(args, 'interval', None), held)
             elif args.command == 'emit':
                 raise Refused('emit needs register mode, and the config names no register')
             elif args.command == 'run':
+                args.interval = DEFAULT_INTERVAL if args.interval is None else args.interval
                 if args.interval > INTERVAL_MAX:
                     raise Refused('the interval must be at most %d seconds' % INTERVAL_MAX)
                 held.enter_context(watcher.run_lock())
             caps = args.command in ('run', 'add')  # list and remove work on a state over a lowered cap
             if not registered:
                 watcher.watches(caps)  # a state outside the model or over a cap refuses to start
+        except EventsFull as error:
+            return not_written(error)
         except Refused as error:
             print('donewatch: refused to start: %s' % error, file=sys.stderr)
             return 2
         except FileNotFoundError:
             print('donewatch: refused to start: the config file cannot be read', file=sys.stderr)
             return 2
+        if args.command == 'run' and registered:
+            try:
+                return patrol[0].run(patrol[1], args.once)
+            except EventsFull as error:  # nothing was lost: the next run sees the same files, and reports them
+                patrol[0].say('STOPPED %s' % error)
+                return 7
         if args.command == 'run':  # it has started: whatever breaks from here on is no refusal to start
             interval = effective_interval(args.interval)
             while True:
