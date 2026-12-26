@@ -1360,6 +1360,7 @@ start)
   else
     # kittrial-kmzx r4c A-R4-01: the child's lock, before the child exists. svc_state has just seen it free, under
     # orc.lock, so only a command that looks at it (role, status) can hold it now, for a moment: hence 5 seconds.
+    # start never waits for a real child to end: while one lives, svc_state has already refused this start above.
     exec 8>>"$CHILDF" || die "cannot open $CHILDF"
     flock -w 5 8 || die "a service child of an earlier start holds $CHILDF: nothing started"
     # An interrupted start ends its child, and only then gives orc.lock back. $! names it before cpid does.
