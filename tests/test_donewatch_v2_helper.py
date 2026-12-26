@@ -584,33 +584,40 @@ class DeadlineTests(Tree):
         self.assertEqual((-signal.SIGALRM, b'', b'blocked'), (done.returncode, done.stdout, done.stderr))
 
     def test_a_refusal_into_a_full_pipe_ends_itself(self):
-        """As above, about 10 s: nobody reads the pipe, so the one line of the refusal waits for ever. The caller has
-        SIGALRM blocked and ignored here too, so the refusal must come after both are put right.
+        """As above, about 10 s for both cases together: nobody reads the pipe, so the one line of the refusal waits for
+        ever. The caller has SIGALRM blocked and ignored here too, so the refusal must come after both are put right. In
+        the second case the system has the alarm and lacks a flag of the file system.
         """
-        code = ('import signal, sys\n'
+        code = ('import os, signal, sys\n'
                 'sys.path.insert(0, %r)\n'
                 'import donewatch_list as helper\n'
                 'signal.signal(signal.SIGALRM, signal.SIG_IGN)\n'
                 'signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})\n'
-                'sys.exit(helper.main(sys.argv[1:]))\n' % str(PROGRAM.parent))
-        reader, writer = os.pipe()
-        self.addCleanup(os.close, reader)
-        os.set_blocking(writer, False)
-        for size in (4096, 1):
-            with contextlib.suppress(BlockingIOError):
-                while True:
-                    os.write(writer, b'x' * size)
-        os.set_blocking(writer, True)  # the helper shares this setting
-        process = subprocess.Popen([sys.executable, '-I', '-B', '-c', code, 'relative'], stdin=subprocess.DEVNULL,
-                                   stdout=writer, stderr=subprocess.DEVNULL)
-        os.close(writer)
-        try:
-            code = process.wait(donewatch_list.ALARM + 10)
-        except subprocess.TimeoutExpired:
-            code = 'it did not end'
-            process.kill()
-            process.wait()
-        self.assertEqual(-signal.SIGALRM, code)
+                'if sys.argv[1]:\n'
+                '    delattr(os, sys.argv[1])\n'
+                'sys.exit(helper.main(sys.argv[2:]))\n' % str(PROGRAM.parent))
+        started = {}
+        for case, arguments in (('a bad argument', ['', 'relative']), ('a missing flag', ['O_PATH', '/a'])):
+            reader, writer = os.pipe()
+            self.addCleanup(os.close, reader)
+            os.set_blocking(writer, False)
+            for size in (4096, 1):
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        os.write(writer, b'x' * size)
+            os.set_blocking(writer, True)  # the helper shares this setting
+            started[case] = subprocess.Popen([sys.executable, '-I', '-B', '-c', code] + arguments, stdout=writer,
+                                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.close(writer)
+        ends = {}
+        for case, process in started.items():
+            try:
+                ends[case] = process.wait(donewatch_list.ALARM + 10)
+            except subprocess.TimeoutExpired:
+                ends[case] = 'it did not end'
+                process.kill()
+                process.wait()
+        self.assertEqual(dict.fromkeys(started, -signal.SIGALRM), ends)
 
 
 @NEEDS_LINUX
@@ -643,12 +650,12 @@ class ProgramTests(Tree):
                 self.assertRegex(done.stdout, rb'\Arefused: [ -~]{1,120}\n\Z')
 
     @unittest.skipUnless(os.path.exists('/dev/full'), 'needs /dev/full')
-    def test_a_refusal_that_cannot_be_written_is_exit_2_all_the_same(self):
+    def test_a_refusal_that_cannot_be_written_is_exit_1(self):
         for arguments in ([], ['relative']):
             with self.subTest(arguments=arguments), open('/dev/full', 'wb') as full:
                 done = subprocess.run([sys.executable, '-I', '-B', str(PROGRAM)] + arguments, stdin=subprocess.DEVNULL,
                                       stdout=full, stderr=subprocess.PIPE, timeout=LIMIT)
-                self.assertEqual((2, b''), (done.returncode, done.stderr))
+                self.assertEqual((1, b''), (done.returncode, done.stderr))
 
     def test_a_path_has_the_rule_of_donewatch(self):
         import donewatch
@@ -780,6 +787,65 @@ class PlatformTests(unittest.TestCase):
                                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     self.assertEqual((2, b'refused: this system lacks what the look needs\n', b''),
                                      (done.returncode, done.stdout, done.stderr))
+
+
+class RefusalTests(unittest.TestCase):
+    """Every refusal of main(), on a system that is made up: these run everywhere, and no real alarm is set."""
+    #: The arguments, what the system lacks, and the line.
+    CASES = {'no alarm': (['/a'], 'alarm', b'refused: this system lacks what the look needs\n'),
+             'no flag': (['/a'], 'O_PATH', b'refused: this system lacks what the look needs\n'),
+             'bad argument': (['a'], None, b'refused: not an absolute plain path: a\n')}
+    ARMED = [('signal', 'SIGALRM', 'SIG_DFL'), ('pthread_sigmask', 'SIG_UNBLOCK', {'SIGALRM'}), ('alarm', 10)]
+
+    def setUp(self):
+        needs_program(self)
+
+    def refuse(self, arguments, lacks, takes):
+        """``(exit code, what was done in its order)``. Each write takes the next number of bytes of ``takes``, or
+        raises it."""
+        done, takes = [], iter(takes)
+
+        def write(fd, data):
+            taken = next(takes, None)
+            done.append(('write', fd, bytes(data)))
+            if taken is None:
+                raise AssertionError('it writes once more: %r' % done)
+            if isinstance(taken, Exception):
+                raise taken
+            return min(taken, len(data))
+
+        def note(name):
+            return lambda *args: done.append((name,) + args)
+        system = {name: 0 for name in donewatch_list.ANCESTOR_FLAGS + donewatch_list.FOLDER_FLAGS}
+        signals = {name: name for name in ('SIGALRM', 'SIG_DFL', 'SIG_UNBLOCK')}
+        signals.update((name, note(name)) for name in ('signal', 'pthread_sigmask', 'alarm'))
+        for names in (system, signals):
+            names.pop(lacks, None)
+        with mock.patch.object(donewatch_list, 'os', types.SimpleNamespace(write=write, **system)), \
+                mock.patch.object(donewatch_list, 'signal', types.SimpleNamespace(**signals)):
+            return donewatch_list.main(arguments), done
+
+    def test_the_alarm_is_set_before_a_refusal_wherever_there_is_one(self):
+        flags = set(donewatch_list.ANCESTOR_FLAGS + donewatch_list.FOLDER_FLAGS)
+        line = self.CASES['no flag'][2]
+        cases = [(arguments, lacks, [], line) for lacks in donewatch_list.ALARM_PARTS for arguments in (['/a'], ['a'])]
+        cases += [(arguments, lacks, self.ARMED, line) for lacks in sorted(flags) for arguments in (['/a'], ['a'])]
+        cases += [(['a'], None, self.ARMED, self.CASES['bad argument'][2])]
+        for arguments, lacks, before, line in cases:
+            with self.subTest(arguments=arguments, lacks=lacks):
+                self.assertEqual((2, before + [('write', 1, line)]), self.refuse(arguments, lacks, [CAP]))
+
+    def test_a_refusal_is_exit_2_only_if_all_of_it_was_written(self):
+        error = OSError(errno.EIO, 'refused')
+        for name, (arguments, lacks, line) in self.CASES.items():
+            for what, takes, code, left in (
+                    ('whole', [CAP], 2, [line]), ('in two parts', [3, CAP], 2, [line, line[3:]]),
+                    ('nothing', [0], 1, [line]), ('an error', [error], 1, [line]),
+                    ('a part, then an error', [3, error], 1, [line, line[3:]]),
+                    ('a part, then nothing', [3, 0], 1, [line, line[3:]])):
+                with self.subTest(refusal=name, written=what):
+                    ended, done = self.refuse(arguments, lacks, takes)
+                    self.assertEqual((code, left), (ended, [step[2] for step in done if step[0] == 'write']))
 
 
 if __name__ == '__main__':
