@@ -3690,6 +3690,370 @@ class InterruptedTakeOverStartR4c(SlowChild, TakeOverBase):
         self.assertEqual(self.s.role_now(), ['spare', '2'])
 
 
+# ---------------------------------------------------------------------------------------------------
+# kittrial-f3bu: a take-over (or a drill) that ends during its warm-up.
+# ---------------------------------------------------------------------------------------------------
+
+
+class SlowWarmUp(SlowChild):
+    """The warm-up child waits before it becomes the service, until the test lets it go (SlowChild), and only that child:
+    the fake python3.12 of ``machine`` is changed so that slow-exec holds a run with ``settings`` in its arguments."""
+
+    def slow_warm_up(self, machine, settings='runtime.next.json'):
+        wrapper = machine.base / 'install' / 'current' / 'python-runtime' / 'python' / 'bin' / 'python3.12'
+        whole = wrapper.read_text()
+        others = '*runtime.next.json*|*drill.json*) ;; *)\n'
+        self.assertEqual(whole.count(others), 1)
+        wrapper.write_text(whole.replace(others, '*%s*)\n' % settings))
+        self.slow(machine)
+
+    def warm_child(self):
+        """The pid of the warm-up child, once it exists. It is held: it is not the service yet."""
+        self.assertTrue(wait_for(self.started, 90), 'the warm-up child never started')
+        pid = int(self.started.read_text().split()[0])
+        self.addCleanup(self.end, pid)
+        self.assertTrue(alive(pid))
+        return pid
+
+    def signal_at_the_fork(self, machine, name):
+        """orc.sh sends itself ``name`` right after it made the warm-up child, before it knows the child's pid."""
+        script = machine.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('\n  WPID=$!; wok=no; wi=0\n'), 1)
+        script.write_text(whole.replace('\n  WPID=$!; wok=no; wi=0\n', '\n  kill -%s $$; WPID=$!; wok=no; wi=0\n' % name))
+
+    def bound(self, machine, seconds):
+        script = machine.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('\nCHILD_UP_SECONDS=30\n'), 1)
+        script.write_text(whole.replace('\nCHILD_UP_SECONDS=30\n', '\nCHILD_UP_SECONDS=%d\n' % seconds))
+
+    def children(self, words):
+        """The pids of the office service runs with ``words`` in their arguments, on this rig's machines only."""
+        return [pid for pid, _, _, argv in processes()
+                if 'run' in argv and any(word.endswith('/office_service.py') for word in argv)
+                and any(words in word for word in argv) and any(str(self.rig.top) in word for word in argv)]
+
+
+class KilledWarmUpF3bu(SlowWarmUp, TakeOverBase):
+    """Properties 1 and 2: take-over is KILLed in its warm-up. No command says stopped or confirmed while the child
+    lives, and recover, stop and fence each end it. Here the spare runs under systemd, which does not know the child."""
+
+    def setUp(self):
+        super().setUp()
+        self.runtime = self.s.base / 'runtime'
+
+    def killed(self):
+        """A take-over KILLed while its warm-up child is held; the pid of that child."""
+        self.slow_warm_up(self.s)
+        take = popen(self.s, 'take-over')
+        pid = self.warm_child()
+        os.kill(take.pid, signal.SIGKILL)
+        take.communicate(timeout=60)
+        self.assertTrue(alive(pid), 'the child ended with its take-over: nothing is tested')
+        return pid
+
+    def killed_while_it_serves(self):
+        """A take-over KILLed when its warm-up child is the service of the new runtime already."""
+        self.machine = self.s
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('*db=up*web=up*) wok=yes; break ;;'), 1)
+        script.write_text(whole.replace('*db=up*web=up*) wok=yes; break ;;', '*db=up*web=up*) : ;;'))
+        take = popen(self.s, 'take-over')
+        self.assertTrue(until(lambda: run_pids(self.rig, self.runtime), 90), 'the warm-up never started')
+        pid = run_pids(self.rig, self.runtime)[0]
+        self.addCleanup(self.end, pid)
+        os.kill(take.pid, signal.SIGKILL)
+        take.communicate(timeout=60)
+        script.write_text(whole)
+        self.assertTrue(alive(pid) and serving(self.runtime), 'the warm-up child does not serve')
+        return pid
+
+    def ended_by(self, pid, *command):
+        """``command`` ends the child: it never says so while the child lives, and nothing serves afterwards."""
+        rc, out, err = self.finish_waiting(popen(self.s, *command))
+        lived = alive(pid)
+        self.assertFalse(lived and re.search(r'stopped \(confirmed\)|STOPPED\n|not running|RECOVERED', out + err),
+                         '%s said stopped while the child lived: %s' % (command[0], out + err))
+        self.assert_gone(pid, 'a take-over killed in its warm-up, then %s' % command[0])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn('service=stopped', text(self.s.run('role')))
+        return out + err
+
+    def recovered(self, pid):
+        self.assertIn('stopped (confirmed)', self.ended_by(pid, 'recover'))
+        self.assert_left_as_spare()
+        self.assertFalse((self.s.base / 'runtime.next.json').exists())
+
+    def test_recover_ends_a_child_that_is_not_the_service_yet(self):
+        self.recovered(self.killed())
+
+    def test_recover_ends_a_child_that_serves(self):
+        self.recovered(self.killed_while_it_serves())
+
+    def test_fence_ends_a_child_that_is_not_the_service_yet(self):
+        self.assertIn(ACK % 5, self.ended_by(self.killed(), 'fence', '5'))
+
+    def test_fence_ends_a_child_that_serves(self):
+        self.assertIn(ACK % 5, self.ended_by(self.killed_while_it_serves(), 'fence', '5'))
+
+    def test_stop_ends_a_child_that_is_not_the_service_yet(self):
+        self.assertIn('STOPPED', self.ended_by(self.killed(), 'stop'))
+        self.assertEqual(self.s.run('recover').returncode, 0)
+        self.assert_left_as_spare()
+
+    def test_role_and_start_never_take_the_child_for_stopped(self):
+        pid = self.killed()
+        role = text(self.s.run('role'))
+        status = text(self.s.run('status'))
+        start = self.s.run('start')
+        take = self.s.run('take-over')
+        self.assertTrue(alive(pid) and not run_pids(self.rig, self.runtime), 'the child was not held')
+        self.assertNotIn('service=stopped', role)
+        self.assertIn('service=running', role)
+        self.assertNotIn('service is NOT running', status)
+        for refused in (start, take):
+            self.assertNotEqual(refused.returncode, 0, text(refused))
+            self.assertNotRegex(text(refused), r'is stopped|stopped \(confirmed\)|STARTED')
+
+    def test_a_kill_right_after_the_fork_leaves_a_child_that_recover_can_name(self):
+        whole = (self.s.here / 'orc.sh').read_text()
+        self.signal_at_the_fork(self.s, 'KILL')
+        self.slow_warm_up(self.s)
+        take = popen(self.s, 'take-over')
+        pid = self.warm_child()
+        take.communicate(timeout=60)
+        self.assertEqual(take.returncode, -signal.SIGKILL)
+        (self.s.here / 'orc.sh').write_text(whole)
+        self.recovered(pid)
+
+    def another_process(self, changed):
+        """Something holds the child's lock, and the pid file names a process that differs from the child in one word
+        (the value after ``changed``, or the script): it is never signalled, and never taken for stopped."""
+        pid = self.killed()
+        lock, record = self.s.base / 'warm-up.lock', self.s.base / 'logs' / 'take-over-warm-up' / 'warm-up.pid'
+        self.assertTrue(lock.is_file() and record.is_file(), 'the warm-up child is not recorded')
+        self.assertEqual(record.read_text().strip(), str(pid))
+        self.ended_by(pid, 'stop')
+        self.bound(self.s, 1)
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('[ $si -lt 30 ]'), 1)
+        script.write_text(whole.replace('[ $si -lt 30 ]', '[ $si -lt 1 ]'))
+        program = self.s.base / 'install' / 'current' / 'kit' / 'office_service.py'
+        words = ['run', '--root', str(self.runtime), '--logs', str(record.parent), '--config',
+                 str(self.s.base / 'runtime.next.json'), '--port', '7443', '--stop-seconds', '5']
+        if changed == 'the script':
+            program = self.rig.top / 'office_service.py'
+        else:
+            words[words.index(changed) + 1] += 'x'
+        program.write_text('import fcntl, time\nfd = open(%r, "a")\nfcntl.flock(fd, fcntl.LOCK_EX)\n'
+                           'print("held", flush=True)\ntime.sleep(120)\n' % str(lock))
+        decoy = subprocess.Popen([sys.executable, str(program)] + words, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (decoy.kill(), decoy.communicate()))
+        self.assertEqual(decoy.stdout.readline().strip(), b'held')
+        record.write_text('%d\n' % decoy.pid)
+        result = self.s.run('stop')
+        self.assertIsNone(decoy.poll(), 'a process with another %s was signalled' % changed)
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertNotIn('STOPPED\n', text(result))
+
+    def test_a_process_with_another_settings_file_is_never_signalled(self):
+        self.another_process('--config')
+
+    def test_a_process_with_another_runtime_is_never_signalled(self):
+        self.another_process('--root')
+
+    def test_a_process_of_another_script_is_never_signalled(self):
+        self.another_process('the script')
+
+    def test_a_child_that_does_not_end_on_term_is_killed(self):
+        pid = self.killed_while_it_serves()
+        os.kill(pid, signal.SIGSTOP)             # a TERM stays pending
+        self.bound(self.s, 2)
+        self.ended_by(pid, 'stop')
+
+
+class KilledWarmUpUnmanagedF3bu(KilledWarmUpF3bu):
+    """The same on a spare without systemd: the stop goes another way (service.pid, child.lock)."""
+
+    def setUp(self):
+        super().setUp()
+        (self.s.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service').unlink()
+        write_exec(self.rig.bin / 'loginctl', '#!/bin/sh\necho Linger=no\n')
+
+    def test_a_take_over_after_the_recover_starts_its_own_service(self):
+        # The records of the killed warm-up do not stand in the way of the next take-over.
+        self.recovered(self.killed())
+        result = self.s.run('take-over')
+        role = text(self.s.run('role'))
+        self.s.run('stop')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIn('service=running', role)
+
+
+class WarmUpLockFileF3bu(TakeOverBase):
+    def test_a_link_at_the_warm_up_lock_is_refused_and_nothing_is_changed(self):
+        target = self.rig.top / 'elsewhere'
+        os.symlink(str(target), str(self.s.base / 'warm-up.lock'))
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('warm-up.lock is a symbolic link: refused', text(result))
+        self.assertFalse(target.exists(), 'the link was followed')
+        self.assertNotIn('service=stopped', text(self.s.run('role')))
+        (self.s.base / 'warm-up.lock').unlink()
+        self.assert_left_as_spare()
+
+    def test_a_link_at_the_pid_file_is_replaced_and_not_followed(self):
+        target = self.rig.top / 'elsewhere'
+        folder = self.s.base / 'logs' / 'take-over-warm-up'
+        folder.mkdir()
+        os.symlink(str(target), str(folder / 'warm-up.pid'))
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertFalse(target.exists(), 'the link was followed')
+        self.assertTrue((folder / 'warm-up.pid').is_file() and not (folder / 'warm-up.pid').is_symlink())
+
+
+class InterruptedWarmUpF3bu(SlowWarmUp, TakeOverBase):
+    """INT, TERM and HUP in the warm-up of a take-over leave nothing, also between the fork and WPID=$!."""
+
+    def rolled_back(self, take, pid):
+        rc, out, err = finish(take)
+        self.assertFalse(alive(pid), 'the interrupted take-over ended (rc=%s) and left its warm-up child: %s' % (rc, err))
+        self.assert_gone(pid, 'an interrupted warm-up')
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('its service is stopped (confirmed)', err)
+        self.assert_left_as_spare()
+        self.assertFalse((self.s.base / 'runtime.next.json').exists())
+        self.assertIn('service=stopped', text(self.s.run('role')))
+
+    def interrupted(self, sig, group):
+        self.slow_warm_up(self.s)
+        take = popen(self.s, 'take-over')
+        pid = self.warm_child()
+        (os.killpg if group else os.kill)(take.pid, sig)
+        self.rolled_back(take, pid)
+
+    def test_term(self):
+        self.interrupted(signal.SIGTERM, False)
+
+    def test_int_to_the_group(self):
+        self.interrupted(signal.SIGINT, True)
+
+    def test_hup_to_the_group(self):
+        self.interrupted(signal.SIGHUP, True)
+
+    def at_the_fork(self, name):
+        self.slow_warm_up(self.s)
+        self.signal_at_the_fork(self.s, name)
+        rc, out, err = finish(popen(self.s, 'take-over'))
+        left = self.children('runtime.next.json')
+        for pid in left:
+            self.addCleanup(self.end, pid)
+        self.assertEqual(left, [], '%s between the fork and WPID=$!: the child was left' % name)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('TAKE-OVER FAILED: interrupted', err)
+        self.assert_left_as_spare()
+        self.assertIn('service=stopped', text(self.s.run('role')))
+
+    def test_term_between_the_fork_and_the_pid(self):
+        self.at_the_fork('TERM')
+
+    def test_int_between_the_fork_and_the_pid(self):
+        self.at_the_fork('INT')
+
+    def test_hup_between_the_fork_and_the_pid(self):
+        self.at_the_fork('HUP')
+
+
+class DrillChildrenF3bu(SlowWarmUp, TwoMachines):
+    """Property 3: a drill's children run on the scratch runtime. They are not this machine's service."""
+
+    def setUp(self):
+        super().setUp()
+        self.p.service_running()
+        self.assertEqual(self.p.run('ship').returncode, 0)
+        (self.p.home / '.fake-systemd-active').unlink()
+        self.rig.same_name(True)
+
+    def scratch_left(self):
+        folder = self.s.base / 'drill-scratch'
+        return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+    def not_the_service(self, pid):
+        """role says stopped, a fence is confirmed and a start works, and the drill's child is left alone."""
+        self.assertIn('service=stopped', text(self.s.run('role')))
+        self.p.role('fenced 2')                    # as after a take-over: a start is this machine's business now
+        self.s.role('primary 2')
+        start = self.s.run('start')
+        self.assertEqual(start.returncode, 0, text(start))
+        self.assertIn('service=running', text(self.s.run('role')))
+        fence = self.s.run('fence', '5')
+        self.assertEqual((fence.returncode, fence.stdout.decode().strip()), (0, ACK % 5), text(fence))
+        self.assertFalse(serving(self.s.base / 'runtime'))
+        self.assertTrue(alive(pid), 'the child of the drill was signalled')
+
+    def test_the_child_of_a_drill_killed_in_its_warm_up(self):
+        self.slow_warm_up(self.s, 'drill.json')
+        drill = popen(self.s, 'drill')
+        pid = self.warm_child()
+        os.kill(drill.pid, signal.SIGKILL)
+        drill.communicate(timeout=60)
+        self.not_the_service(pid)
+        self.assertEqual(run_pids(self.rig, self.s.base / 'drill-scratch' / self.scratch_left()[0] / 'runtime'), [],
+                         'the child was not held')
+
+    def test_the_scratch_service_of_a_killed_drill(self):
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('*db=up*web=up*) up=yes; break ;;'), 1)
+        script.write_text(whole.replace('*db=up*web=up*) up=yes; break ;;', '*db=up*web=up*) : ;;'))
+        drill = popen(self.s, 'drill')
+        def second():
+            left = self.scratch_left()
+            return run_pids(self.rig, self.s.base / 'drill-scratch' / left[0] / 'runtime')[1:] if left else []
+        self.assertTrue(until(second, 90), 'the scratch service never started')
+        pid = second()[0]
+        self.addCleanup(self.end, pid)
+        os.kill(drill.pid, signal.SIGKILL)
+        drill.communicate(timeout=60)
+        script.write_text(whole)
+        self.not_the_service(pid)
+
+    def ended(self, drill, sig):
+        rc, out, err = finish(drill)
+        left = self.children('drill.json')
+        for pid in left:
+            self.addCleanup(self.end, pid)
+        self.assertEqual(left, [], '%s: the drill ended and left its warm-up child' % sig)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('interrupted', read(self.s.base / 'drill.last'))
+        self.assertEqual(self.scratch_left(), [])
+
+    def interrupted(self, sig, group):
+        self.slow_warm_up(self.s, 'drill.json')
+        drill = popen(self.s, 'drill')
+        self.warm_child()
+        (os.killpg if group else os.kill)(drill.pid, sig)
+        self.ended(drill, sig.name)
+
+    def test_a_drill_that_gets_term_in_its_warm_up_leaves_nothing(self):
+        self.interrupted(signal.SIGTERM, False)
+
+    def test_a_drill_that_gets_int_with_its_group_in_its_warm_up_leaves_nothing(self):
+        self.interrupted(signal.SIGINT, True)
+
+    def test_a_drill_that_gets_hup_with_its_group_in_its_warm_up_leaves_nothing(self):
+        self.interrupted(signal.SIGHUP, True)
+
+    def test_a_drill_that_gets_term_between_the_fork_and_the_pid_leaves_nothing(self):
+        self.slow_warm_up(self.s, 'drill.json')
+        self.signal_at_the_fork(self.s, 'TERM')
+        self.ended(popen(self.s, 'drill'), 'TERM between the fork and WPID=$!')
+
+
 class ShipRecordRequiredR4(TwoMachines):
     """A-R3-03 M5: a copy without orc-ship.json (an r2 copy) is refused by receive, take-over and the drill."""
 
