@@ -53,14 +53,21 @@ NBSP = '\xa0'
 QUEUED_HINT = 'Press up to edit queued messages'
 #: The footer row that decides starts with the permission mode (or shell mode). A custom status line stands above it
 #: and never decides; the last row that starts with a mode is the one.
-MODES = ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on', '! for shell mode')
+MODES = ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on', '⏵⏵ bypass permissions on',
+         '! for shell mode')
 CYCLE = ' (shift+tab to cycle)'
 #: Every segment the mode row may carry after " · ". Anything else is UNKNOWN.
 HINTS = ('? for shortcuts', '← for agents', '/tasks to see subagents')
 WORKING_SIGN = 'esc to interrupt'
 BACKGROUND_SIGN = '↓ to manage'
-#: What the footer says a background run is: only these words go into ``detail`` (ruling R2).
-BACKGROUND_COUNT = re.compile(r'[0-9]{1,3} (shell|monitor)')
+#: What the footer says a background run is: only these words go into ``detail`` (ruling R2), without the s of a
+#: count above one (R7). Several kinds stand in one segment, joined by ", " ("2 shells, 2 monitors").
+BACKGROUND_ITEM = re.compile(r'([0-9]{1,3}) (shell|monitor)(s?)')
+#: R8: the names of a shell that may be the pane's command while the harness runs as its child.
+SHELLS = ('sh', 'bash', 'dash', 'zsh')
+#: R8: a name that looks like a version (three numbers with dots); Claude Code only if its program file is in
+#: a folder claude/versions/.
+VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 #: The agent panel under the mode row while a background agent runs: "● main", then one row per agent.
 PANEL_HEAD = re.compile(r'  ● main')
 PANEL_ROW = re.compile(r'  [◯●] \S.*')
@@ -142,8 +149,7 @@ def classify(terminal, setting):
     family = setting.get('family', setting['harness'])
     if family not in CONFIRMED:
         return unknown('unconfirmed')
-    foreground = terminal.foreground()
-    if not foreground or os.path.basename(foreground) != setting['harness']:
+    if not harness_in_front(terminal, terminal.foreground(), setting):
         return unknown('not-harness')
     styled = getattr(terminal, 'styled_screen', None)
     screen = styled() if callable(styled) else None
@@ -185,7 +191,7 @@ def claude_screen(styled):
     marker, marker_dim, typed, queued = box
     mode, segments, panel = footer
     working = WORKING_SIGN in segments
-    kinds = [segment.split(' ', 1)[1] for segment in segments if BACKGROUND_COUNT.fullmatch(segment)]
+    kinds = [kind for segment in segments for kind in (_counts(segment) or [])]
     if panel:
         kinds.append('agent')
     background = BACKGROUND_SIGN in segments or bool(kinds)
@@ -203,6 +209,43 @@ def claude_screen(styled):
     if background:
         return Classification('BACKGROUND', None, ' '.join(sorted(set(kinds)) + words) or None)
     return Classification('AT_PROMPT', None, ' '.join(words) or None)
+
+
+def harness_in_front(terminal, foreground, setting):
+    """Whether the harness is in the terminal's foreground (ruling R8). The pane's command is the harness itself, or
+    a shell or a version-named process whose foreground process group holds Claude Code. What cannot be read is no."""
+    name = os.path.basename(foreground or '')
+    if name and name == setting['harness'] and name not in SHELLS:
+        return True
+    if name not in SHELLS and not VERSION.fullmatch(name):
+        return False
+    group = getattr(terminal, 'foreground_group', None)
+    members = group() if callable(group) else None
+    return any(is_claude(member, program) for member, program in members or ())
+
+
+def is_claude(name, program):
+    """A process is Claude Code if its name is ``claude``, or if its name is a version number and its program file
+    lies in a folder ``claude/versions/``. A name that only looks like a version is not enough."""
+    return name == 'claude' or (VERSION.fullmatch(name or '') is not None and _in_versions(program))
+
+
+def _in_versions(program):
+    return bool(program) and program.replace('\\', '/').split('/')[-3:-1] == ['claude', 'versions']
+
+
+def _counts(segment):
+    """The kinds of background run that a footer segment counts ("1 shell", "2 shells, 2 monitors"), or ``None``."""
+    kinds = []
+    for item in segment.split(', '):
+        found = BACKGROUND_ITEM.fullmatch(item)
+        if not found:
+            return None
+        count = int(found.group(1))
+        if count < 1 or (count == 1) != (found.group(3) == ''):
+            return None
+        kinds.append(found.group(2))
+    return kinds
 
 
 def _box(rows):
@@ -255,7 +298,7 @@ def _footer(rows):
         rest = rest[3:]
         segment, _, tail = rest.partition(' · ')
         rest = ' · ' + tail if tail else ''
-        if segment not in HINTS + (WORKING_SIGN, BACKGROUND_SIGN) and not BACKGROUND_COUNT.fullmatch(segment):
+        if segment not in HINTS + (WORKING_SIGN, BACKGROUND_SIGN) and _counts(segment) is None:
             return 'footer'
         segments.append(segment)
     after = [row for row in rows[index + 1:] if row.strip()]
@@ -321,6 +364,7 @@ def main(argv=None):
     parser.add_argument('-L', dest='socket', help='the name of your own tmux server (tmux -L)')
     parser.add_argument('--json', action='store_true', help='print one JSON object instead of the line')
     parser.add_argument('--tmux', default='tmux', help=argparse.SUPPRESS)
+    parser.add_argument('--proc', default='/proc', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     supervisor, ScreenTerminal = _terminal_class()
     if not supervisor.exact_target(args.target):
@@ -330,6 +374,7 @@ def main(argv=None):
     if args.process is not None and not SOCKET.fullmatch(args.process):
         parser.error('the process name must be 1 to 64 letters, digits, _ or -')
     terminal = ScreenTerminal(args.target, args.tmux, args.socket)
+    terminal.proc = args.proc
     setting = {'harness': args.process or args.harness, 'family': args.harness}
     try:
         found = classify(terminal, setting)

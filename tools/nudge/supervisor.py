@@ -99,6 +99,13 @@ class Terminal:
         """Why ``blocked()`` is true: ``'dead'`` for a dead pane, ``'mode'`` for anything else, ``None`` if unknown."""
         return None
 
+    def foreground_group(self):
+        """The processes of the terminal's foreground process group as ``(name, program)`` pairs, or ``None`` when
+        they cannot be read. ``name`` is the process's own short name and ``program`` the path of its program file
+        (``None`` if unreadable). A read method for tools/lanescreen (kittrial-v0ym R8): a lane's start script is the
+        pane's command, and the harness runs as its child. No command line and no environment is read."""
+        return None
+
     def type_line(self, text):
         """Type ``text`` as the terminal's next input, then Enter. True only if it was typed; False if the
         terminal refused at the moment of typing (it was blocked then), in which case nothing was typed."""
@@ -229,6 +236,80 @@ class TmuxTerminal(Terminal):
         if code != 0 or out.split()[:2] != list(server):
             return None
         return 'dead' if out.split()[2:] == ['1'] else 'mode'
+
+    #: Where the process table is read; a test points it at a fake one. Without it (not Linux), nothing is read.
+    proc = '/proc'
+    #: At most this many processes of the pane are looked at.
+    GROUP_LIMIT = 512
+
+    def foreground_group(self):
+        found = self._pane()
+        if found is None:
+            return None
+        pane, server = found
+        code, out = self._run('display-message', '-p', '-t', pane, SERVER_FORMAT + ' #{pane_pid}')
+        words = out.split()
+        if code != 0 or words[:2] != list(server) or len(words) != 3 or not words[2].isdigit():
+            return None
+        try:
+            # Only the pane's own process and its descendants are read: /proc/PID/stat for the name and the groups,
+            # /proc/PID/exe for the program file. The foreground group of the pane's terminal is in the stat of
+            # the pane's process (its tpgid).
+            first = self._stat(words[2])
+            if first is None or first[2] <= 0:
+                return None
+            foreground, seen, todo, members = first[2], set(), [words[2]], []
+            while todo and len(seen) < self.GROUP_LIMIT:
+                pid = todo.pop()
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                facts = self._stat(pid)
+                if facts is None:
+                    continue
+                name, group, _ = facts
+                if group == foreground:
+                    members.append((name, self._program(pid)))
+                todo.extend(self._children(pid))
+            return members
+        except OSError:
+            return None
+
+    def _stat(self, pid):
+        """``(name, process group, foreground group of its terminal)`` from /proc/PID/stat, or ``None``."""
+        try:
+            with open(os.path.join(self.proc, pid, 'stat'), 'rb') as handle:
+                text = handle.read().decode('utf-8', 'replace')
+        except OSError:
+            return None
+        head, close, tail = text.rpartition(')')
+        fields = tail.split()
+        if not close or '(' not in head or len(fields) < 6:
+            return None
+        try:
+            return head.partition('(')[2], int(fields[2]), int(fields[5])
+        except ValueError:
+            return None
+
+    def _program(self, pid):
+        try:
+            return os.readlink(os.path.join(self.proc, pid, 'exe'))
+        except OSError:
+            return None
+
+    def _children(self, pid):
+        found = []
+        try:
+            tasks = os.listdir(os.path.join(self.proc, pid, 'task'))
+        except OSError:
+            return found
+        for task in tasks:
+            try:
+                with open(os.path.join(self.proc, pid, 'task', task, 'children'), 'rb') as handle:
+                    found += [word for word in handle.read().decode('ascii', 'replace').split() if word.isdigit()]
+            except OSError:
+                pass
+        return found
 
     @staticmethod
     def _quoted(text):

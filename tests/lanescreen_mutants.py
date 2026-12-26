@@ -1,4 +1,4 @@
-"""Run the lane-screen mutants (kittrial-v0ym S1, one per property P1-P7) against a disposable clone.
+"""Run the lane-screen mutants (kittrial-v0ym S1, one per property P1-P11) against a disposable clone.
 
 Example from the kit checkout (the output folder must be new)::
 
@@ -51,6 +51,25 @@ MUTANTS = {
     'prints-the-text': ('P7', "        print(state + (' ' + detail if detail else ''))\n",
                         "        print(state + (' ' + detail if detail else ''), terminal.styled_screen()[-600:])\n",
                         [T + 'CommandTests.test_p7_the_command_prints_no_text_of_the_box_and_only_reads']),
+    # Round 2 (RULING-kv0yms1r2 R6-R8).
+    'no-bypass-mode': ('P8', "'⏵⏵ auto mode on', '⏵⏵ bypass permissions on',\n", "'⏵⏵ auto mode on',\n",
+                       [T + 'BypassTests.test_p8_a_bypass_screen_reads_like_the_same_screen_in_auto_mode',
+                        T + 'BypassTests.test_p8_each_of_the_five_modes_reads_the_same']),
+    'only-one-shell': ('P9', "        if count < 1 or (count == 1) != (found.group(3) == ''):\n",
+                       "        if count != 1 or found.group(3):\n",
+                       [T + 'CountTests.test_p9_counts_above_one',
+                        T + 'FixtureTests.test_p1_to_p6_each_recorded_screen_gives_its_state']),
+    'shell-is-enough': ('P10', "    if name not in SHELLS and not VERSION.fullmatch(name):\n        return False\n",
+                        "    if name in SHELLS:\n        return True\n    if not VERSION.fullmatch(name):\n"
+                        "        return False\n",
+                        [T + 'StartScriptTests.test_p10_a_shell_counts_only_while_the_harness_is_in_its_foreground_group',
+                         T + 'ProcessTableTests.test_p10_after_the_harness_ended',
+                         T + 'ProcessTableTests.test_p10_through_the_command']),
+    'version-name-is-enough': ('P11', "    return name == 'claude' or (VERSION.fullmatch(name or '') is not None and "
+                               "_in_versions(program))\n",
+                               "    return name == 'claude' or VERSION.fullmatch(name or '') is not None\n",
+                               [T + 'StartScriptTests.test_p11_a_version_name_counts_only_with_its_program_in_'
+                                'claude_versions']),
 }
 
 
