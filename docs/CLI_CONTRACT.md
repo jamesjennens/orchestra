@@ -553,6 +553,8 @@ that really changes one of these texts of a decision, in every project. A reques
 written leaves the text as it was. The form is reserved: a raw comment of it is refused, and a
 request counts as no activity and as no answer to a wait. An `update --stdin` of a decision is
 refused with exit code 2, because its text is not known before the write.
+A new text wakes the assignee of an open decision; a change of a closed or unassigned decision
+wakes nobody.
 
 No write through the kit ends the versions of a decision. An `update` with `--no-history`,
 `--history`, `--ephemeral` or `--persistent` is refused with exit code 2 when the row is a decision
@@ -561,6 +563,8 @@ keeps no version of the row from then on. A `create` with `--no-history` or `--e
 when the new row is a decision, by its type, its labels or a label it inherits from its parent;
 there `=false` is allowed, because the tracker then keeps the versions. A decision whose versions
 ended earlier can still be changed, and `versions_note` says that they are not kept.
+Known and not refused: a change of the decision to another type, then an `update` with `--history`
+or `--persistent`, then the change back to `decision` ends the versions and leaves no mark on the row.
 
 The web service's `GET /v1/projects/{id}/tasks/{task}/history` gives the same reads
 (kittrial-5bb.353 and kittrial-5bb.244):
