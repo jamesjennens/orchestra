@@ -37,6 +37,8 @@ NEEDED = ('Batch', 'CallRecords', 'ListCall', 'StatCall', 'Program', 'launch', '
 #: Seconds until a test gives up. Nothing here takes more than a few; a busy machine may.
 LIMIT = 60
 ROOT = '/home/lane1/rev'
+#: Two times in ns that a floating-point number holds exactly: the stat of uutils passes a time through one.
+HALF, LATER = 1700000000500000000, 1700000100500000000
 
 
 def eventually(what, limit=LIMIT):
@@ -256,6 +258,76 @@ class RecordTests(Case):
             self.assertEqual(('R', 21), donewatch.process_state(77)[:1] + (donewatch.process_state(77)[1],))
 
 
+    def test_a_line_of_a_process_without_a_bracket_is_none(self):
+        """Addition 4, point 6. The name in brackets is what the fields are counted from."""
+        sleeper = self.sleeper()
+        self.write_record(self.record_of(sleeper))
+        with self.proc(sleeper, '%d a S %s' % (sleeper, ' '.join(map(str, range(4, 52))))):
+            try:
+                found = donewatch.process_state(sleeper)
+            except ValueError:
+                found = 'refused'
+            self.assertEqual('refused', found)
+            self.assertEqual({'pid': sleeper}, donewatch.CallRecords(str(self.home)).outstanding('lane1'))
+
+    @contextlib.contextmanager
+    def proc(self, pid, text):
+        """A /proc in which the line of ``pid`` is ``text``."""
+        folder = self.base / 'proc' / str(pid)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'stat').write_text(text)
+        with mock.patch.object(donewatch, 'PROC', str(self.base / 'proc')):
+            yield
+
+    def test_a_damaged_line_of_a_process_counts_as_running(self):
+        """Addition 4, point 7."""
+        sleeper = self.sleeper()
+        record, records = self.record_of(sleeper), donewatch.CallRecords(str(self.home))
+        numbers = ' '.join(map(str, range(4, 52)))
+        for text in ('', '%d (a)' % sleeper, '%d (a) S 1 2 3' % sleeper, '%d (a) S %s' % (sleeper, 'x ' * 48),
+                     '%d (a) S %s' % (sleeper, numbers.replace(' 22 ', ' 2-2 '))):
+            with self.subTest(text=text), self.proc(sleeper, text):
+                self.write_record(record)
+                self.assertEqual({'pid': sleeper}, records.outstanding('lane1'))
+                self.assertTrue(self.record_path().exists())
+
+    def damaged(self, **changed):
+        """A record of a process that has gone, but for ``changed``: only a damaged one still counts as running."""
+        ended = self.sleeper()
+        gone, records = self.record_of(ended), donewatch.CallRecords(str(self.home))
+        os.kill(ended, signal.SIGKILL)
+        os.waitpid(ended, 0)
+        self.write_record(dict(gone, **changed))
+        self.assertEqual(({}, True), (records.outstanding('lane1'), self.record_path().exists()))
+
+    def test_a_record_with_a_start_that_is_no_whole_number_counts_as_running(self):
+        """Addition 4, point 7."""
+        for start in ('1', 1.5, None, True, -1, [1]):
+            with self.subTest(start=start):
+                self.damaged(start=start)
+
+    def test_a_record_with_an_empty_boot_counts_as_running(self):
+        """Addition 4, point 3: it is no other start of the machine."""
+        self.damaged(boot='')
+
+    def test_a_record_with_a_time_that_is_no_whole_number_counts_as_running(self):
+        """Addition 4, point 3."""
+        for at in ('1', 1.5, None, True, -1, [1]):
+            with self.subTest(at=at):
+                self.damaged(at=at)
+
+    def test_a_record_cannot_be_asked_for_where_none_would_be_written(self):
+        """Addition 4, point 4: without a mask to be born with there is no step before the program."""
+        said, noted = self.base / 'ran', []
+        try:
+            process = donewatch.launch(['/bin/sh', '-c', 'echo >"$0"', str(said)], None, lambda: noted.append(True))
+            process.communicate()
+            raised = None
+        except Exception as error:
+            raised = type(error)
+        self.assertEqual((ValueError, False), (raised, said.exists()))
+
+
 @NEEDS_LINUX
 class RestartTests(Case):
     def watcher(self, sudo, prepare=lambda: None):
@@ -471,6 +543,51 @@ class BatchTests(Case):
         self.assertIn(('kill', 'lane1'), world.notes)
         self.assertEqual((None, 0, b'a'), answers['lane2'][:3])
 
+    def steps(self, failing, users=('lane1', 'lane2')):
+        """A batch in which steps of lane1's program fail: its World, the answers, and lane1's steps in their order."""
+        def make(world, user):
+            one = FakeProgram(world, user, 1, [b'a'])
+            one.failing = dict(failing) if user == 'lane1' else {}
+            return one
+        world = World(self, make)
+        answers = world.batch(self.jobs(*users))
+        self.assertEqual('io-error', answers['lane1'].reason)
+        self.assertEqual({(None, 0, b'a')}, {answers[user][:3] for user in users[1:]})
+        return world, [what for what, user in world.notes if user == 'lane1']
+
+    def test_a_program_that_cannot_begin_is_ended_at_once(self):
+        """Addition 4, point 2: not when the batch ends, and each step by itself."""
+        broken = OSError(errno.EIO, 'broken')
+        for more in ({}, {'kill': RuntimeError('x')}, {'close': RuntimeError('x')}):
+            with self.subTest(more=more):
+                world, steps = self.steps(dict(more, begin=broken))
+                self.assertEqual(['begin', 'kill', 'close'], steps[:3])
+                self.assertLess(world.notes.index(('close', 'lane1')), world.notes.index(('begin', 'lane2')))
+                self.assertEqual({}, world.batch.left)
+        world, _ = self.steps({'begin': broken}, ['lane%d' % n for n in range(1, 13)])
+        self.assertEqual(8, world.most)
+
+    def test_the_end_of_a_program_that_cannot_begin_is_seen(self):
+        """Addition 4, point 2, with a real program: it is killed before the next one begins, and no record of it stays."""
+        real, seen = donewatch.Program.begin, []
+
+        def begin(program):
+            if not seen:
+                seen.append(program.process)
+                raise OSError(errno.EIO, 'broken')
+            seen.append(bool(eventually(lambda: donewatch.process_state(seen[0].pid)[0] == 'Z', 5)))
+            real(program)
+        batch = self.batch(self.sudo('[ $user = lane2 ] || exec sleep %d; echo good' % LIMIT))
+        with mock.patch.object(donewatch.Program, 'begin', begin):
+            answers = batch(self.jobs('lane1', 'lane2'))
+        self.assertEqual((['io-error', None], True), ([answers[u].reason for u in ('lane1', 'lane2')], seen[1]))
+        self.assertEqual(([], {}, -signal.SIGKILL), (self.records(), batch.left, seen[0].returncode))
+
+    def test_a_kill_that_fails_does_not_keep_the_pipe_open(self):
+        """Addition 4, point 5: the pipe is closed at once, and not when the batch ends."""
+        _, steps = self.steps({'read': OSError(errno.EIO, 'broken'), 'kill': RuntimeError('x')})
+        self.assertEqual(['begin', 'read', 'kill', 'close'], steps[:4])
+
     def test_a_call_that_times_out_leaves_nothing_if_it_can_be_ended(self):
         before = set(os.listdir('/proc/self/fd'))
         with mock.patch.object(donewatch, 'CALL_TIMEOUT', 3):
@@ -626,6 +743,71 @@ class SignalTests(Case):
                                          {user for name, user in world.notes if name == step}, step)
                     self.assertEqual([1, 1, 1], [one.closed for one in world.made.values()])
                     self.assertEqual(set() if what == 'close' else {'lane1'}, set(world.batch.left))
+
+    def test_a_program_that_cannot_be_asked_does_not_end_the_wait_for_the_others(self):
+        """Addition 4, point 1. lane2 and lane3 end 0.5 and 0.9 seconds after they are killed, lane4 never does."""
+        slow = {'lane2': 0.5, 'lane3': 0.9}
+        for first, then, wanted in ((SystemExit('1'), SystemExit('2'), '1'), (SystemExit('1'), OSError('2'), '1'),
+                                    (donewatch.MaskLost('1'), SystemExit('2'), '2'),
+                                    (SystemExit('1'), donewatch.MaskLost('2'), '1')):
+            with self.subTest(first=first, then=then):
+                errors = iter([first])
+                for name in self.records():
+                    (self.home / name).unlink()
+
+                def make(world, user):
+                    one = FakeProgram(world, user, 1e6, dies=False)
+
+                    def poll():
+                        if user == 'lane1':
+                            raise next(errors, then)
+                        return FakeProgram.poll(one)
+
+                    def kill():
+                        one.end = min(one.end, world.now + slow.get(user, 1e6))
+                    one.poll, one.kill = poll, kill
+                    self.write_record({}, user)
+                    return one
+                world = World(self, make)
+                try:
+                    raised = world.batch(self.jobs('lane1', 'lane2', 'lane3', 'lane4'))
+                except BaseException as error:
+                    raised = error
+                self.assertIsInstance(raised, (SystemExit, donewatch.MaskLost))
+                self.assertEqual(wanted, str(raised))
+                self.assertEqual({'lane1', 'lane4'}, set(world.batch.left))
+                self.assertEqual(['donewatch.call.lane1.json', 'donewatch.call.lane4.json'], self.records())
+                self.assertAlmostEqual(1000 + donewatch.CALL_TIMEOUT + donewatch.KILL_WAIT, world.now, delta=0.01)
+
+    def test_an_interrupt_between_two_starts_stops_the_second(self):
+        """Addition 4, point 7."""
+        def action():
+            world = World(self, lambda world, user: FakeProgram(world, user, 1))
+            real = world.batch.launch
+
+            def launch(argv, before, record):
+                os.kill(os.getpid(), signal.SIGINT)  # masked until the batch has ended
+                return real(argv, before, record)
+            world.batch.launch = launch
+            try:
+                world.batch(self.jobs('lane1', 'lane2', 'lane3'))
+                said = 'it was not interrupted'
+            except KeyboardInterrupt:
+                said = 'interrupted'
+            return [said, list(world.made), len(world.batch.left)]
+        self.assertEqual(['interrupted', ['lane1'], 0], in_child(action))
+
+    def test_an_ignored_signal_stays_ignored_in_the_program(self):
+        """Addition 4, point 7: as under nohup. One that has a handler gets its default."""
+        sudo = self.sudo('exec cat /proc/self/status')
+
+        def action():
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            return self.batch(sudo)(self.jobs('lane1'))['lane1'].output.decode()
+        said = in_child(action)
+        ignored = int(re.search(r'^SigIgn:\s+([0-9a-f]+)$', said, re.M).group(1), 16)
+        self.assertEqual([True, False, False], [bool(ignored >> number - 1 & 1) for number in
+                                                (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)])
 
     def test_the_steps_of_the_cleanup_are_in_order(self):
         world = self.interrupted({})
@@ -816,6 +998,13 @@ class ListingTests(Case):
         for reason in set(donewatch.E_REASONS.values()) - {'missing'}:
             self.assertIn(reason, donewatch.CHECK_REASONS)
 
+    def test_the_names_of_the_system_for_a_link_and_for_no_folder(self):
+        """Addition 4, point 7: a folder may be changed between two looks of the helper, and then the errno says it."""
+        for word, reason in (('ENOTDIR', 'not-directory'), ('ELOOP', 'symlink')):
+            with self.subTest(word=word):
+                look = self.read('E 0 %s\nE 1 ENOENT\nEND 2\n' % word)[self.A]
+                self.assertEqual((reason, None, False), (look.reason, look.error, look.whole))
+
     def test_a_folder_that_was_not_read_to_its_end_is_not_whole(self):
         for word, whole in (('whole', True), ('entries', False), ('markers', False)):
             with self.subTest(word=word):
@@ -905,14 +1094,17 @@ class StatTests(Case):
     def test_the_stat_fallback_accepts_a_missing_marker(self):
         for name in ('DONE-k1', 'BLOCKED-k1.md', 'BLOCKED-k1', 'QUESTION-k1.md'):
             (self.out / name).write_text('123')
+            os.utime(self.out / name, ns=(HALF, HALF))
+            os.utime(self.out, ns=(LATER, LATER))
             code, looks = self.looked()
             info = os.lstat(self.out / name)
             with self.subTest(name=name):
                 self.assertEqual(1, code)
                 self.assertIsInstance(looks, dict)
                 look = looks[str(self.out)]
-                self.assertEqual({name: (info.st_ino, info.st_mtime_ns, 3)}, look.markers)
-                self.assertEqual((None, os.stat(self.out).st_mtime_ns), (look.reason, look.mtime))
+                self.assertEqual((HALF, LATER), (info.st_mtime_ns, os.stat(self.out).st_mtime_ns))
+                self.assertEqual({name: (info.st_ino, HALF, 3)}, look.markers)
+                self.assertEqual((None, LATER), (look.reason, look.mtime))
                 self.assertFalse(look.whole, 'a name without a record may be hidden, and is not shown to be gone')
                 self.assertEqual('missing', looks[str(self.root / 'k1' / 'work' / 'out')].reason)
             (self.out / name).unlink()
@@ -948,16 +1140,49 @@ class StatTests(Case):
                 look = self.looked(self.call(folder, tag))[1][str(folder)]
                 self.assertEqual((reason, {}), (look.reason, look.markers))
 
+    def test_a_root_must_be_a_real_folder_too(self):
+        """Addition 4, point 7."""
+        (self.out / 'DONE-k1').write_text('')
+        link, file = self.base / 'link', self.base / 'file'
+        link.symlink_to(self.root)
+        file.write_text('')
+        for root, reason in ((link, 'symlink'), (file, 'not-directory')):
+            with self.subTest(root=root.name):
+                self.config['users']['lane1'] = [str(root)]
+                folder = root / 'k1' / 'out'
+                look = self.looked(self.call(folder))[1][str(folder)]
+                self.assertEqual((reason, {}), (look.reason, look.markers))
+
+    def test_a_number_that_no_file_has_makes_the_answer_bad(self):
+        """Addition 4, point 7."""
+        call, name = self.call(), str(self.out / 'DONE-k1')
+        folders = ''.join('41c0 5 4096 1.000000000 %s\n' % one for one in call.chains[str(self.out)])
+        for inode, size, good in ((2 ** 64 - 1, 2 ** 63 - 1, True), (2 ** 64, 0, False), (7, 2 ** 63, False)):
+            with self.subTest(inode=inode, size=size):
+                said = self.read(call, 1, ('%s81a4 %d %d 1.000000000 %s\n' % (folders, inode, size, name)).encode())
+                self.assertEqual({'DONE-k1': (inode, 10 ** 9, size)} if good else 'bad-output',
+                                 said[str(self.out)].markers if isinstance(said, dict) else said)
+
     def test_only_a_regular_file_of_a_possible_time_is_a_marker(self):
         (self.out / 'DONE-k1').symlink_to('/etc/passwd')
         (self.out / 'BLOCKED-k1').mkdir()
         (self.out / 'QUESTION-k1.md').write_text('')
-        os.utime(self.out / 'QUESTION-k1.md', ns=(-1, -1))
+        os.utime(self.out / 'QUESTION-k1.md', ns=(-86400 * 10 ** 9,) * 2)  # a whole second: see HALF
         (self.out / 'BLOCKED-k1.md').write_text('')
         look = self.looked()[1][str(self.out)]
         self.assertEqual({'DONE-k1': 'symlink', 'BLOCKED-k1': 'not-regular', 'QUESTION-k1.md': 'bad-output'},
                          look.faults)
         self.assertEqual({'BLOCKED-k1.md'}, set(look.markers))
+
+    def test_a_time_just_before_1970_is_refused(self):
+        """Written here, for it depends on the tool whether stat says it so."""
+        call, name = self.call(), str(self.out / 'DONE-k1')
+        for said, fault in (('-0.000000001', 'bad-output'), ('-1.999999999', 'bad-output'), ('0.000000000', None)):
+            with self.subTest(said=said):
+                folders = ''.join('41c0 5 4096 1.000000000 %s\n' % one for one in call.chains[str(self.out)])
+                look = self.read(call, 1, ('%s81a4 7 0 %s %s\n' % (folders, said, name)).encode())[str(self.out)]
+                self.assertEqual({'DONE-k1': fault} if fault else {}, look.faults)
+                self.assertEqual({} if fault else {'DONE-k1': (7, 0, 0)}, look.markers)
 
     def test_v1s_ceiling_and_the_size_of_a_call_hold(self):
         config = {'users': {'lane1': ['/r'], 'lane2': ['/s']}, 'limits': {'arg_bytes': 32768}}
@@ -1005,6 +1230,15 @@ class HelperPathTests(Case):
                     {'st_mode': 0o40755}, {'st_mode': 0o100754}):
             with self.subTest(bad=bad):
                 self.assertEqual(('unsafe', LIST), self.fault(**{'orchestra-donewatch-list': bad}))
+
+    def test_a_real_link_on_the_way(self):
+        """Addition 4, point 7: by default the path is looked at without following a link."""
+        ways = [path for path in ('/bin/sh', '/sbin/init', '/lib/os-release', '/sys/class/net/lo/address')
+                if os.path.islink(os.path.dirname(path))]
+        self.assertTrue(ways, 'this system has no link that the test knows')
+        for path in ways:
+            with self.subTest(path=path):
+                self.assertEqual(('unsafe', os.path.dirname(path)), donewatch.helper_fault(path))
 
     def test_absent(self):
         gone = FileNotFoundError(errno.ENOENT, 'no')
