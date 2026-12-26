@@ -2208,6 +2208,13 @@ _DB_LOCKS = (0x40000000, 2)
 #: Base's ``lookup`` waits up to 30 s for a busy store; the probe waits the same way.
 PEEK_BUSY_SECONDS = 30.0
 PEEK_BUSY_STEP = 0.05
+#: :meth:`OperationJournal.kept` is asked before a claim is judged, so it waits only shortly for a store
+#: that is locked, or that is opened, written or closed at that moment (kittrial-xdik).
+KEPT_BUSY_SECONDS = 2.0
+KEPT_BUSY_STEP = 0.02
+#: How long of that it waits for a store in use to be closed again before it reads beside its user. One write of
+#: the endpoint opens and closes the store within milliseconds, and a closed store is read without any lock.
+KEPT_QUIET_SECONDS = 0.2
 #: ``struct flock64`` on Linux x86_64, packed by fields with native alignment: l_type,
 #: l_whence, l_start, l_len, l_pid (28 bytes, padded to the kernel's 32). Measured on
 #: x86_64 only; every other machine answers UNKNOWN('unreadable-store') for a store.
@@ -2229,6 +2236,10 @@ class OperationJournalUnknown(OperationRequestConflict):
 
 class _PeekBusy(Exception):
     """Another lock owner holds the journal's write lock: wait and observe again."""
+
+
+class _KeptBusy(Exception):
+    """The store changed, or was being closed, while it was read: read it again."""
 
 
 #: Test seams (M73/M74): a hook at each step boundary, the busy wait's clock and sleep, and a
@@ -3377,6 +3388,88 @@ class OperationJournal:
         if row is not None and not isinstance(row['principal'], str):
             raise OperationJournalUnknown('malformed-record')
         return row
+
+    def kept(self, operation_id, margin, now=None):
+        """The committed record of ``operation_id`` if its answer is kept for longer than ``margin`` seconds.
+
+        ``None`` when there is none. This question writes nothing (kittrial-xdik): it creates, upgrades and
+        migrates no store. So a store that this kit has not upgraded yet, or a legacy document alone, holds
+        no kept answer; the next write migrates it. A store that is no regular file, cannot be read or stays
+        busy for :data:`KEPT_BUSY_SECONDS` raises.
+
+        The answer must outlast the margin by the trusted clock of now, and also by the trusted clock at the
+        end of the margin. The margin alone must not look like a jump of the clock, which would hold the
+        trusted clock back and make an old answer young.
+        """
+        started = time.monotonic()
+        deadline = started + KEPT_BUSY_SECONDS
+        while True:
+            try:
+                found = self._kept_row(operation_id, max(0.0, deadline - time.monotonic()),
+                                       time.monotonic() < started + KEPT_QUIET_SECONDS)
+                break
+            except _KeptBusy:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('The operation journal is busy') from None
+                time.sleep(KEPT_BUSY_STEP)
+        if found is None:
+            return None
+        record, clock = found
+        if record['state'] != 'committed' or record.get('envelope_omitted'):
+            return None
+        moment = time.time() if now is None else now
+
+        def trusted(at):
+            return clock_trusted(clock_advance(clock, at, self.max_skew, self.settle), at, self.max_skew)
+        ends = record['at'] + self.window(record)
+        return record if ends > max(trusted(moment) + margin, trusted(moment + margin)) else None
+
+    def _kept_row(self, operation_id, wait, quiet):
+        """One read of a row and the clock state, as ``(record, clock)``, or ``None``; see :meth:`kept`.
+
+        Even a read-only connection creates the ``-shm`` and ``-wal`` files of a store in WAL mode when they
+        are not there, and leaves them behind; in a folder it may not write to, it fails. They are missing
+        whenever nobody has the store open. Then the store file alone holds everything, and it is read as
+        immutable: without a lock and without another file. If somebody wrote meanwhile, it is read again.
+        With ``quiet`` a store in use is not read yet: its user may be about to close it, and a connection
+        opened at that moment would leave the two files behind.
+        """
+        store = str(self.path)
+        wal, shm, rollback = store + '-wal', store + '-shm', store + '-journal'
+
+        def sample():
+            return {name: _lstat_tuple(name) for name in (store, wal, rollback)}
+        before = sample()
+        if before[store] is None:
+            return None
+        index = _lstat_tuple(shm)
+        if any(found is not None and found[0] != stat.S_IFREG for found in (*before.values(), index)):
+            raise ValueError('The operation journal is not a regular file')
+        logged = before[wal] is not None and before[wal][3] > 0
+        alone = before[rollback] is None and not logged
+        if logged and (quiet or index is None):
+            raise _KeptBusy()                   # without a -shm its last user is closing it: that file goes first
+        uri = '%s?mode=ro%s' % (Path(os.path.abspath(store)).as_uri(), '&immutable=1' if alone else '')
+        try:
+            connection = sqlite3.connect(uri, uri=True, timeout=wait, isolation_level=None)
+            try:
+                connection.row_factory = sqlite3.Row
+                connection.execute('BEGIN')     # one snapshot for the row and the clock
+                schema = self._stored_schema(connection)
+                row = clock = None
+                if schema is not None and schema >= JOURNAL_SCHEMA:
+                    row = connection.execute('SELECT * FROM operations WHERE operation_id = ?',
+                                             (operation_id,)).fetchone()
+                    clock = clock_state(connection)
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            if sample() != before:
+                raise _KeptBusy() from None
+            raise
+        if alone and sample() != before:
+            raise _KeptBusy()
+        return None if row is None else (self._row_record(row), clock)
 
     def lookup(self, operation_id):
         """One indexed point lookup: the live record or its tombstone, else ``None``."""

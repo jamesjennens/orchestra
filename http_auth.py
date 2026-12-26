@@ -8688,10 +8688,13 @@ class Service:
         """Whether the record store holds a result for ``key`` (a stored ``None`` counts)."""
         return self.store.records.get('result', key) is not None
 
-    def result_kept(self, key, margin):
-        """Whether a result for ``key`` is stored for longer than ``margin`` seconds. Changes nothing."""
+    def result_kept(self, key, margin, binding=None):
+        """Whether a result for ``key`` is stored for longer than ``margin`` seconds. Changes nothing.
+
+        With ``binding``, a row that was stored with another one does not count; a row without one does.
+        """
         found = self.store.records.kept('result', key, margin)
-        return found is not None and not found[1]
+        return found is not None and not found[1] and (binding is None or found[0].get('binding', binding) == binding)
 
     def result_put(self, key, value, written_at=None, binding=None):
         """Record one committed canonical result with time-only retention.
@@ -8699,8 +8702,9 @@ class Service:
         ``written_at`` is the server's time of the write, kept with the result: a retry
         that is answered from this row (its idempotency row gone, or never committed) must
         carry the time of the write and not the time of the retry (kittrial-5bb.97).
-        ``binding`` (kittrial-5bb.750) is the request a merge-slot acquire result answers,
-        kept in the same row; the other routes pass none and their rows are unchanged.
+        ``binding`` (kittrial-5bb.750) is the request a merge-slot acquire result answers, or the
+        name a claim was made under (kittrial-xdik), kept in the same row; the other routes pass
+        none and their rows are unchanged.
         """
         record = {'result': value}
         if isinstance(written_at, str):

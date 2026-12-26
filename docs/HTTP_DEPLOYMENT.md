@@ -1945,7 +1945,12 @@ decides: the checks of a new claim (an open dependency, the `assigned` setting, 
 claim limit, a requirement record) are not made by the web route. A refused repeat writes no
 audit entry and no wake receipt, and keeps the key. An answer with 60 seconds or less left of
 its time counts as none, and the request is then a new claim. If the stored answers cannot be
-read, the claim is answered 503 and nothing is written.
+read, the claim is answered 503 and nothing is written. The question itself writes nothing. So an
+endpoint journal that this kit has not migrated yet (an older schema, or only the old JSON file)
+counts as holding no answer; the endpoint migrates it later in the same claim, and an answer it then
+finds there is still judged by the holder. If the key's record is gone, a stored result still belongs
+to the actor name it was given to: a claim under another name with that key gets 409 "Idempotency key
+reused with a different request payload".
 
 **Taking a task over** is a separate, explicit act and has no web route today. An
 owner who needs a task moved asks the project's coordinator, who reassigns it on the
