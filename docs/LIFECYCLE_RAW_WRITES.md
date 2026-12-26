@@ -12,7 +12,8 @@ lifecycle row would vanish from any read that uses one - this kit's own exports
 all pass `--all`, which keeps it (kittrial-5bb.260 F2). Ordinary event creation stays allowed;
 closing a task with facts stays allowed and its facts stay readable.
 Native status changes to `open`, `in_progress`, `blocked`, `deferred` and
-`closed`, `--defer` and `--persistent` also keep the task's facts readable.
+`closed`, `--defer` and `--persistent` also keep the task's facts readable
+(`--persistent` is refused on a decision: `history` of a decision, docs/CLI_CONTRACT.md).
 The pinned native tool rejects `tombstone` and `deleted` as status values;
 the raw interface refuses unsupported `--delete` and deletion verbs before
 writing. References supplied through `--parent`, `--deps` and `--waits-for`

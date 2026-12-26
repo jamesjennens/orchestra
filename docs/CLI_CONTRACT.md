@@ -551,10 +551,16 @@ has stopped keeping versions of the decision.
 The endpoint writes the request, a `Kind: decision-text-change-v1` comment, before an `update`
 that really changes one of these texts of a decision, in every project. A request that cannot be
 written leaves the text as it was. The form is reserved: a raw comment of it is refused, and a
-request counts as no activity and as no answer to a wait. Two kinds of `update` of a decision are
-refused with exit code 2: a change of the text together with `--no-history`, `--history`,
-`--ephemeral` or `--persistent` (whatever value the flag is given, the tracker keeps no version
-from then on), and `--stdin`, whose text is not known before the write.
+request counts as no activity and as no answer to a wait. An `update --stdin` of a decision is
+refused with exit code 2, because its text is not known before the write.
+
+No write through the kit ends the versions of a decision. An `update` with `--no-history`,
+`--history`, `--ephemeral` or `--persistent` is refused with exit code 2 when the row is a decision
+before or after the write, also when no text changes: whatever value the flag is given, the tracker
+keeps no version of the row from then on. A `create` with `--no-history` or `--ephemeral` is refused
+when the new row is a decision, by its type, its labels or a label it inherits from its parent;
+there `=false` is allowed, because the tracker then keeps the versions. A decision whose versions
+ended earlier can still be changed, and `versions_note` says that they are not kept.
 
 The web service's `GET /v1/projects/{id}/tasks/{task}/history` gives the same reads
 (kittrial-5bb.353 and kittrial-5bb.244):

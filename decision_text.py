@@ -43,8 +43,10 @@ UNREAD = 'The versions could not be read just now.'
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 #: What bd takes off both ends of a title before it stores it (Go's strings.TrimSpace). Python's strip() takes more.
 _TITLE_SPACE = '\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'
-#: bd 1.2.2 stores no version of a row from the write on that carries one of these, whatever value the flag is given.
+#: bd 1.2.2 stores no version of a row from the ``update`` on that carries one of these, whatever value the flag is given.
 VERSION_ENDING_FLAGS = ('--no-history', '--history', '--ephemeral', '--persistent')
+#: The two of them ``create`` takes. There the value counts: with ``=false`` bd keeps the versions of the new row.
+UNKEPT_ROW_FLAGS = ('--no-history', '--ephemeral')
 _TEXT_FLAGS = {'--title': 'title', '--description': 'description', '-d': 'description', '--body-file': 'description',
                '--acceptance': 'acceptance_criteria'}
 
@@ -109,7 +111,7 @@ def parse(text):
 
 
 def text_change(args, attachments=None):
-    """What a bd invocation would write into the three texts, or None when it writes none of them.
+    """What an ``update`` would write into the three texts, or None when it writes none of them and ends no versions.
 
     ``{'texts': {field: text as bd stores it}, 'stdin', 'ends_versions', 'type', 'add', 'remove', 'set'}``. A call that
     bd does not carry out (help, read-only) writes nothing. Flags are read by the kit's one structural scan, labels by
@@ -139,7 +141,7 @@ def text_change(args, attachments=None):
             change['add' if name == '--add-label' else 'remove'] += labels(value)
         elif name == '--set-labels':
             change['set'] = (change['set'] or []) + labels(value)
-    return change if change['texts'] or change['stdin'] else None
+    return change if change['texts'] or change['stdin'] or change['ends_versions'] else None
 
 
 def concerns_decision(row, change):
@@ -159,16 +161,67 @@ def _read_again(run, ids):
     return [rows[issue] for issue in ids]
 
 
+def _parent_labels(run, parent):
+    """The labels a new row takes from its parent, which may be named by a part of its id."""
+    rows = record_json.loads(run(['show', parent, '--json']))
+    rows = rows if isinstance(rows, list) else [rows]
+    if len(rows) != 1 or not isinstance(rows[0], dict) or not rows[0].get('id'):
+        raise ValueError('the answer is not one row')
+    return list(rows[0].get('labels') or [])
+
+
+def _refuse_new_decision(run, args, attachments):
+    """Refuse a ``create`` of a decision that bd would keep no versions of.
+
+    The parent is read only when such a flag is on and nothing in the call itself makes the row a decision. A dry run is
+    refused like the call it stands for."""
+    from http_authority import _asks_for_help
+    from raw_lifecycle import labels
+    from reserved_comments import _bd_scan, _true_flag, expand_bd_attachments
+    expanded = expand_bd_attachments(args, attachments or {})
+    flags, _operands, _unknown = _bd_scan(expanded, 'create')
+    ending = [name for name in UNKEPT_ROW_FLAGS if _true_flag(flags, name)]
+    if not ending or _asks_for_help(expanded) or _true_flag(flags, '--readonly'):
+        return
+    new, parent = {'issue_type': 'task', 'labels': []}, None
+    for name, value in flags:
+        if name in ('--type', '-t'):
+            new['issue_type'] = value
+        elif name in ('--labels', '--label', '-l'):
+            new['labels'] += labels(value)
+        elif name == '--parent':
+            parent = value
+    if not is_decision(new) and parent and not _true_flag(flags, '--no-inherit-labels'):
+        try:
+            new['labels'] += _parent_labels(run, parent)
+        except Exception:  # noqa: BLE001 - whatever went wrong, nothing has been written
+            raise Refusal(503, 'The parent of the new task could not be read, so whether it would be a decision is not '
+                               'known. Nothing was written; try again shortly.') from None
+    if is_decision(new):
+        raise Refusal(422, 'Refusing create %s for a decision: the tracker would keep no versions of it, so its old words '
+                           'could never be read. Create it without that flag. Nothing was written.' % ending[0])
+
+
 def ask(run, args, attachments, named):
     """Write one request for each named decision whose text this update really changes, before bd is asked to change it.
+
+    First it refuses every write that would leave a decision without versions: an ``update`` with one of
+    ``VERSION_ENDING_FLAGS``, whether it changes a text or not, and a ``create`` with one of ``UNKEPT_ROW_FLAGS``.
 
     ``run(argv)`` gives bd's standard output or raises; ``named`` are the rows the write names. Returns the ids asked
     for. Raises ``Refusal`` when the text must stay as it is: nothing has been changed then, and only a request that was
     already written stays. Called under the project's lock, after every guard."""
+    if isinstance(args, list) and args[:1] == ['create']:
+        _refuse_new_decision(run, args, attachments)
+        return []
     change = text_change(args, attachments)
     if change is None:
         return []
     ids = list(dict.fromkeys(row['id'] for row in named or [] if concerns_decision(row, change)))
+    if ids and change['ends_versions']:
+        raise Refusal(422, 'Refusing update %s on the decision %s: the tracker would stop keeping versions of it for good, '
+                           'whatever value the flag has, so its old words could not be read after the next change. Leave '
+                           'the flag out. Nothing was written.' % (change['ends_versions'][0], ids[0]))
     if not ids:
         return []
     if change['stdin']:
@@ -185,10 +238,6 @@ def ask(run, args, attachments, named):
         after = dict(before, **change['texts'])
         if after != before:
             wanted.append((row['id'], body(before, after)))
-    if wanted and change['ends_versions']:
-        raise Refusal(422, 'Refusing update %s on the decision %s together with a change of its text: the tracker would keep '
-                           'no version of it any more, so its old words could not be read. Change the text without that '
-                           'flag. Nothing was written.' % (change['ends_versions'][0], wanted[0][0]))
     for issue, text in wanted:
         try:
             comment = record_json.loads(run(['comments', 'add', issue, text, '--json']))

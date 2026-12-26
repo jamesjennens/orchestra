@@ -298,7 +298,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # kittrial-5bb.668 r2 (Neon 1): the operator-kept external lane list, refusing a name given twice.
             'external_lanes.py': 1,
             # kittrial-ebjl: a request's comment, bd's answers around it, and whether bd keeps a history at all.
-            'decision_text.py': 4,
+            'decision_text.py': 5,
             # D2: bounded native history, review VOID and preserved target payload.
             'lifecycle_audit.py': 3,
             # kittrial-5bb.385: rooms.py parses the room record, the index, and each stored
