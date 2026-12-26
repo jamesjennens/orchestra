@@ -20,6 +20,7 @@
 #   sh orc.sh ship       back up every project, check the set is complete, copy it to the spare over ssh
 #   sh orc.sh receive STAMP   (run by ship on the spare) check a copy's checksums, keep the newest 48
 #   sh orc.sh take-over  (spare, primary down) restore every project from the newest good copy and start
+#   sh orc.sh take-over --accept-failed-parts   the same, also when a part of that copy failed (it names what is missing)
 #   sh orc.sh recover    put things back after a take-over that was cut off (its record: take-over.journal)
 #   sh orc.sh start --spare-is-stopped "REASON"   start a primary whose spare does not answer (logged)
 #   sh orc.sh timer on|off   user timer: ship hourly 07:00-19:00 and 19:30 (primary), the drill weekly (spare)
@@ -1217,6 +1218,14 @@ rollback_epoch() {
   [ "$EPOCH" -gt "$RBE" ] && RBE=$EPOCH
   return 0
 }
+# kittrial-qq4o: restore-new ends with this code when the project is restored but a part of its backup is not (task
+# files, interviews), and prints one line for each:  failed part of NAME: PART (REASON).
+PART_FAILED=4
+# Add what project $1 is missing, from its lines in the restore output $2, to MISSING (one line, for a person).
+missing_add() {
+  mparts=$(sed -n "s/^failed part of $1: //p" "$2" | { mj=; while IFS= read -r ml; do mj="${mj:+$mj, }$ml"; done; printf '%s' "$mj"; })
+  MISSING="${MISSING:+$MISSING; }$1: ${mparts:-a part that its restore does not name (see $2)}"
+}
 failed() {
   trap "" INT TERM HUP   # f3bu2: a second signal does not cut this off (trap - would let it)
   warm_end
@@ -1232,12 +1241,12 @@ failed() {
     timers_set "$ROLE0" >&2 || say "$TIMERS_WARN" >&2
     rm -f "$JOURNAL" "$BASE/take-over.names"
     if [ -n "$KEPT" ]; then kept="the restored runtime is kept as $(basename "$KEPT")"; else kept="no restored runtime was left"; fi
-    die "TAKE-OVER FAILED: $1. This machine is $ROLE0 again (epoch $RBE), its service is stopped (confirmed) and its own runtime is back in place; $kept."
+    die "TAKE-OVER FAILED: $1. This machine is $ROLE0 again (epoch $RBE), its service is stopped (confirmed) and its own runtime is back in place; $kept.${GOON:-}"
   fi
   if [ $fok -eq 0 ]; then
-    die "TAKE-OVER FAILED: $1. The service is stopped (confirmed) and this machine's own runtime is back in place, but the role marker $ROLEF could not be set back to $ROLE0 (${RGWHY:-see the line above}). The record is $JOURNAL: once the marker is fixed, run  sh orc.sh recover"
+    die "TAKE-OVER FAILED: $1. The service is stopped (confirmed) and this machine's own runtime is back in place, but the role marker $ROLEF could not be set back to $ROLE0 (${RGWHY:-see the line above}). The record is $JOURNAL: once the marker is fixed, run  sh orc.sh recover.${GOON:-}"
   fi
-  die "TAKE-OVER FAILED: $1. Putting things back did NOT finish (the service could not be confirmed stopped, or a folder could not be moved). The record is $JOURNAL: once the cause is fixed, run  sh orc.sh recover"
+  die "TAKE-OVER FAILED: $1. Putting things back did NOT finish (the service could not be confirmed stopped, or a folder could not be moved). The record is $JOURNAL: once the cause is fixed, run  sh orc.sh recover.${GOON:-}"
 }
 # The runtime that now runs is the one this take-over restored (O1, O2; r3 item 5): the running process (systemd's
 # MainPID, or the confirmed background pid) runs exactly the office service of $RT, holds $RT/office-service.lock open,
@@ -1732,12 +1741,13 @@ fence)
   printf 'FENCED at epoch %s; service stopped (confirmed)\n' "$E" ;;
 take-over)
   need_install
-  OFF=; CRED=keep; shift
+  OFF=; CRED=keep; ACCEPT=no; MISSING=; GOON=; shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --primary-is-off) [ -n "$2" ] || die "say why:  sh orc.sh take-over --primary-is-off \"REASON\""; OFF=$(one_line "$2"); shift 2 ;;
       --revoke-credentials) CRED=revoke; shift ;;
-      *) die "take-over takes  --primary-is-off \"REASON\"  and  --revoke-credentials  only" ;;
+      --accept-failed-parts) ACCEPT=yes; shift ;;
+      *) die "take-over takes  --primary-is-off \"REASON\",  --revoke-credentials  and  --accept-failed-parts  only" ;;
     esac
   done
   # kittrial-kmzx r3 item 1: one lock from the first read to the end; the nested  orc.sh start  inherits it.
@@ -1810,14 +1820,28 @@ take-over)
   : > "$LOGS/take-over-restore.out"
   while IFS= read -r n; do
     if [ "$n" = "$last" ]; then
-      "$PY" "$KIT/admin.py" --root "$RT" restore-new "$n" "$n" --same-name --restore-http-state --credentials "$CRED" > "$LOGS/take-over-http.out" 2>&1 < /dev/null \
-        || { cat "$LOGS/take-over-http.out" >> "$LOGS/take-over-restore.out"; failed "the restore of $n (with the web state) failed; see $LOGS/take-over-restore.out"; }
-      cat "$LOGS/take-over-http.out" >> "$LOGS/take-over-restore.out"
+      "$PY" "$KIT/admin.py" --root "$RT" restore-new "$n" "$n" --same-name --restore-http-state --credentials "$CRED" > "$LOGS/take-over-http.out" 2>&1 < /dev/null; nrc=$?
+      cat "$LOGS/take-over-http.out" >> "$LOGS/take-over-restore.out"; web=" (with the web state)"
     else
-      "$PY" "$KIT/admin.py" --root "$RT" restore-new "$n" "$n" --same-name >> "$LOGS/take-over-restore.out" 2>&1 < /dev/null \
-        || failed "the restore of $n failed; see $LOGS/take-over-restore.out"
+      "$PY" "$KIT/admin.py" --root "$RT" restore-new "$n" "$n" --same-name >> "$LOGS/take-over-restore.out" 2>&1 < /dev/null; nrc=$?; web=
     fi
+    # kittrial-qq4o: after a failed part the other projects are still tried, so that the last line names them all.
+    # Every other code stops here.
+    case $nrc in
+      0) ;;
+      "$PART_FAILED") missing_add "$n" "$LOGS/take-over-restore.out" ;;
+      *) failed "the restore of $n$web failed; see $LOGS/take-over-restore.out${MISSING:+; before it, these parts were not restored: $MISSING}" ;;
+    esac
   done < "$BASE/take-over.names"
+  if [ -n "$MISSING" ]; then
+    if [ "$ACCEPT" != yes ]; then
+      GOON=" To take over without these parts:  sh orc.sh take-over${OFF:+ --primary-is-off $(shq "$OFF")}"
+      [ "$CRED" = revoke ] && GOON="$GOON --revoke-credentials"
+      GOON="$GOON --accept-failed-parts"
+      failed "these parts of copy $C failed or could not be restored: $MISSING; see $LOGS/take-over-restore.out"
+    fi
+    role_log "take-over: --accept-failed-parts: goes on without these parts of copy $C: $MISSING"
+  fi
   # r3 item 2: from the moment the fence is tried, the other machine may be at epoch NEW: so may this one's rollback.
   HIGH=$NEW
   journal_write fencing || failed "could not write $JOURNAL"
@@ -1848,7 +1872,8 @@ take-over)
   echo "What the web-state restore says came back enabled or live since copy $C (revoke these again by hand if they should stay off):"
   cat "$LOGS/take-over-http.out"
   echo "Not in it: any credential revoked or changed on the former primary after copy $C was taken ($(stamp_time "$C") here, $C UTC). This copy cannot show those. Take them from the former primary's own record (its web state and audit, once it can be read) and revoke them again here."
-  say "TAKE-OVER DONE: this machine is the primary (epoch $NEW), from copy $C. The old runtime is kept as $(basename "${ASIDE:-none}"). Point each agent's Bridge here." ;;
+  [ -z "$MISSING" ] || say "NOT RESTORED, accepted with --accept-failed-parts: $MISSING. Anything there in their place is from an earlier backup; see $LOGS/take-over-restore.out"
+  say "TAKE-OVER DONE${MISSING:+ WITHOUT THE PARTS NAMED ABOVE}: this machine is the primary (epoch $NEW), from copy $C. The old runtime is kept as $(basename "${ASIDE:-none}"). Point each agent's Bridge here." ;;
 recover)
   # Put things back after a take-over that was cut off (power loss, kill): its record is take-over.journal.
   lock_take
@@ -1982,13 +2007,16 @@ drill)
   # The drill restores the scratch copy into a scratch runtime; the web state comes back too, with every
   # credential revoked: a scratch copy must not be usable.
   "$PY" -I -c "$CONFIG_PY" tunnel "" "$DRILL_PORT" "$RUN" "$BASE" off "" "" > "$SCR/drill.json" || { drill_end "FAILED: could not write the scratch settings"; exit 1; }
-  count=0; bad=
+  count=0; bad=; MISSING=
   while IFS= read -r n; do
     # Each word quoted (O14): the arguments are built as "$@", never from an unquoted variable.
     if [ "$same" = yes ]; then set -- restore-new "$n" "$n" --same-name; else set -- restore-new "$n" "$n-drill"; fi
     [ "$n" = "$last" ] && set -- "$@" --restore-http-state --credentials revoke
-    if "$PY" "$KIT/admin.py" --root "$RUN" "$@" >> "$LOGS/drill.out" 2>&1 < /dev/null; then count=$((count+1)); else bad="$bad $n"; fi
+    "$PY" "$KIT/admin.py" --root "$RUN" "$@" >> "$LOGS/drill.out" 2>&1 < /dev/null; nrc=$?
+    case $nrc in 0) count=$((count+1)) ;; "$PART_FAILED") missing_add "$n" "$LOGS/drill.out" ;; *) bad="$bad $n" ;; esac
   done < "$SCR/names"
+  # kittrial-qq4o: a take-over from this copy would stop, so the drill has failed too.
+  [ -z "$MISSING" ] || { drill_end "FAILED: ${bad:+restore failed for$bad; }these parts of the copy failed or could not be restored: $MISSING (see $LOGS/drill.out)"; exit 1; }
   [ -z "$bad" ] || { drill_end "FAILED: restore failed for$bad (see $LOGS/drill.out)"; exit 1; }
   nohup "$PY" "$KIT/office_service.py" run --root "$RUN" --logs "$SCR/logs" --config "$SCR/drill.json" --port "$DRILL_PORT" --stop-seconds 5 > "$SCR/logs/run.out" 2>&1 9>&- &
   DPID=$!
@@ -2005,5 +2033,5 @@ drill)
     drill_end "$count projects restored, check FAILED (see $LOGS/drill.out)"; exit 1
   fi ;;
 *)
-  sed -n '2,27p' "$0" ;;
+  sed -n '2,28p' "$0" ;;
 esac

@@ -11602,6 +11602,27 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
 #: ``restore-new`` exit status when the restore is complete but ``--restore-operators`` or
 #: ``--restore-verifiers`` could not re-grant what the backup records (kittrial-5bb.144).
 RESTORE_AUTHORITY_NOT_REGRANTED=3
+#: ``restore-new`` exit status when the project is restored but a part of its backup is not: the last run recorded
+#: that its task files or its interviews failed, or the task files do not match their manifest (kittrial-qq4o).
+#: It wins over ``RESTORE_AUTHORITY_NOT_REGRANTED``; ``orc.sh take-over --accept-failed-parts`` accepts it.
+RESTORE_PART_FAILED=4
+
+def failed_part_line(project,words,reason):
+    """The one line ``restore-new`` prints for each part that is not restored; orc.sh reads it, so its form is fixed."""
+    return 'failed part of %s: %s (%s)'%(project,words,''.join(c if c.isprintable() else ' ' for c in reason)[:400])
+
+def authority_warning_ending(warning,ending):
+    """An authority warning (its last sentence is the exit status 3) for a restore that ends otherwise."""
+    lead='WARNING: the restore is complete, '
+    if warning.startswith(lead):warning='WARNING: the project was restored, '+warning[len(lead):]
+    tail=('restore-new exits %d: the restore is complete, but the authority above was NOT re-granted.'
+          %RESTORE_AUTHORITY_NOT_REGRANTED)
+    return warning[:-len(tail)]+ending if warning.endswith(tail) else warning
+
+def restore_parts_warnings(args):
+    """What ``finish_restore`` left to say about parts of the backup that are not restored: warnings, then a line each."""
+    warnings=[text for text in (getattr(args,'interviews_warning',None),getattr(args,'task_files_warning',None)) if text]
+    return warnings+[failed_part_line(args.project,words,reason) for words,reason in getattr(args,'failed_parts',())]
 
 def restore_authority(root,source,restore_operators=False,restore_verifiers=False,actor=None,reason=None):
     """Report, and with the explicit flags re-grant, the deployment authority a backup records.
@@ -15199,7 +15220,9 @@ def _main():
                         'in the restored state is revoked either way')
     a.epilog=('Exit status: 0 restored; 3 restored, but --restore-operators/--restore-verifiers could not '
               're-grant (another change held the deployment lock, or the authority-changes audit is damaged): '
-              'the last lines say what, with the commands to re-grant it; 1 failed. --actor OPERATOR and '
+              'the last lines say what, with the commands to re-grant it; 4 restored, but a part of the backup '
+              'failed or could not be placed (task files or interviews): the last lines name each part and why, '
+              'and 4 wins over 3; 1 failed. --actor OPERATOR and '
               '--reason TEXT are recorded on every re-grant in the authority-changes audit, and one sentence on '
               'stderr says so when they were not given. Compare a backup with this installation: '
               'backup-authority PROJECT.')
@@ -16834,17 +16857,9 @@ def _main():
                             'nothing to leave out; it was restored as a legacy backup, exactly as without the flag.'
                         )
                     if warning:
-                        stop_warning=warning
-                        if stop_warning.startswith('WARNING: the restore is complete, '):
-                            stop_warning='WARNING: the project was restored, '+stop_warning[len('WARNING: the restore is complete, '):]
-                        exit_tail=('restore-new exits %d: the restore is complete, but the authority above was NOT re-granted.'
-                                   %RESTORE_AUTHORITY_NOT_REGRANTED)
-                        if stop_warning.endswith(exit_tail):
-                            stop_warning=stop_warning[:-len(exit_tail)]+'restore-new was stopped; the authority above was NOT re-granted.'
-                        end_notes.append(stop_warning)
-                    files_warning=getattr(args,'task_files_warning',None)
-                    if files_warning:
-                        end_notes.append(files_warning)
+                        end_notes.append(authority_warning_ending(
+                            warning,'restore-new was stopped; the authority above was NOT re-granted.'))
+                    end_notes+=restore_parts_warnings(args)
                     for text in end_notes:
                         print(text,file=sys.stderr)
                 raise
@@ -16902,16 +16917,18 @@ def _main():
         elif args.flag_had_nothing:
             print('--without-coordination: this backup has no coordination sidecar at all, so there was nothing '
                   'to leave out; it was restored as a legacy backup, exactly as without the flag.')
-        files_warning=getattr(args,'task_files_warning',None)
-        if files_warning:
-            warning=(warning+'\n'+files_warning) if warning else files_warning
+        parts=restore_parts_warnings(args)
+        if parts:
+            if warning:parts.insert(0,authority_warning_ending(warning,'The authority above was NOT re-granted.'))
+            warning='\n'.join(parts+['restore-new exits %d: the project is restored, but the part(s) of its backup named '
+                                     'above are not.'%RESTORE_PART_FAILED])
         if warning:
             # The last thing the restore says, after everything on stdout (kittrial-5bb.144),
             # and a distinct exit status, so `restore-new ... && next-step` does not proceed.
             sys.stdout.flush()
             print(warning,file=sys.stderr)
             sys.stderr.flush()
-            raise SystemExit(RESTORE_AUTHORITY_NOT_REGRANTED)
+            raise SystemExit(RESTORE_PART_FAILED if parts else RESTORE_AUTHORITY_NOT_REGRANTED)
 
 def native_only_note(root,args,damaged):
     """What a ``restore-new --without-coordination`` did NOT restore (its last lines)."""
@@ -16929,28 +16946,44 @@ def task_files_size_text(count):
     import task_files
     return task_files.size_text(count)
 
-def restore_task_files(root,source,destination):
+def recorded_failed_part(root,source,part):
+    """Why ``part`` (its words in ``BACKUP_PARTS``) of ``source`` failed in the last recorded run, on one line, or None."""
+    try:record=read_backup_status(root)
+    except (OSError,ValueError):return None
+    return next((' '.join(reason.split()) for entry in record['projects'] if entry['name']==source
+                 for words,reason in failed_backup_parts(entry) if words==part),None)
+
+def restore_task_files(root,source,destination,failed_parts=None):
     """``place_task_files``, and what the last backup run of ``source`` recorded about them (kittrial-qq4o ruling 13).
 
     A run whose task files failed left none, those of an earlier backup, or half a folder. Whatever could be
-    placed, the restore says so and ends with exit 3: the files are not those of this backup."""
-    failed=None
-    try:
-        for entry in read_backup_status(root)['projects']:
-            if entry['name']==source:
-                failed=next((reason for words,reason in failed_backup_parts(entry) if words=='task files'),None)
-    except (OSError,ValueError):pass
+    placed, the restore says so and ends with ``RESTORE_PART_FAILED``: the files are not those of this backup.
+    Returns the warning, or None; ``failed_parts`` gets the part with its reason."""
+    failed=recorded_failed_part(root,source,'task files')
     warning=place_task_files(root,source,destination)
+    if failed_parts is not None and (failed is not None or warning):
+        failed_parts.append(('task files',failed if failed is not None else warning.split(': ',1)[-1]))
     if failed is None:return warning
     return ('WARNING: the last backup run of %s recorded that its task files failed (%s). The project itself is restored; %s'
             %(source,failed,warning or 'any task files restored with it are those of an earlier backup. Run task-files '
               'verify %s to see which are missing.'%destination))
 
+def interviews_part_warning(root,source,failed_parts,without_interviews=False):
+    """The warning for interviews that failed in the backup of ``source``, or None (kittrial-qq4o).
+
+    An older copy may have been restored in their place: they are still not those of this backup. None with
+    ``--without-interviews``: then the person chose it."""
+    failed=None if without_interviews else recorded_failed_part(root,source,'interviews')
+    if failed is None:return None
+    failed_parts.append(('interviews',failed))
+    return ('WARNING: the last backup run of %s recorded that its interviews failed (%s). The project itself is restored; '
+            'any interviews restored with it are those of an earlier backup.'%(source,failed))
+
 def place_task_files(root,source,destination):
     """Place the source's task-files backup into the restored project, checked first (kittrial-5bb.380).
 
     Returns None when the files were restored, or there were none to restore, and the warning that
-    makes the restore end with exit 3 when the backup's files did not match their manifest (nothing
+    makes the restore end with ``RESTORE_PART_FAILED`` when the backup's files did not match their manifest (nothing
     of them is placed then). A backup without the folder (an older kit, or a copy that lost it)
     restores as before, and says that the restored file records will report their files missing."""
     import task_files
@@ -17021,6 +17054,9 @@ def finish_restore(root,args,snapshot,step=None):
     interviews_line=restore_interviews(root,args.project,args.destination,
                                        without_interviews=getattr(args,'without_interviews',False))
     if interviews_line:print(interviews_line)
+    args.failed_parts=[]
+    args.interviews_warning=interviews_part_warning(root,args.project,args.failed_parts,
+                                                    without_interviews=getattr(args,'without_interviews',False))
     standards_line=restore_standards(root,args.project,args.destination,
                                      without_standards=getattr(args,'without_standards',False))
     if standards_line:print(standards_line)
@@ -17068,7 +17104,7 @@ def finish_restore(root,args,snapshot,step=None):
     at(MERGE_SLOT_STEP)
     provision_merge_slot(root,args.destination)
     at('task files')
-    args.task_files_warning=restore_task_files(root,args.project,args.destination)
+    args.task_files_warning=restore_task_files(root,args.project,args.destination,args.failed_parts)
     if getattr(args,'native_only',None) is not None:
         return None
     if not sidecar:
