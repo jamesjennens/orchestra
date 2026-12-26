@@ -40,7 +40,8 @@ from http_auth import (session_limit_seconds, validate_agent_credential_days,
 def private_root(raw):
     requested = Path(raw).expanduser()
     if not requested.is_absolute() or requested.is_symlink():
-        raise ValueError('Use a real absolute runtime directory, not a symlink')
+        raise ValueError('--root must be the absolute path of a real runtime folder, not a relative path or a '
+                         'symlink: %s' % raw)
     root = requested.resolve()
     if root == Path('/'):
         raise ValueError('Use an explicit non-root runtime directory')
@@ -442,26 +443,80 @@ def _verify_bd_starts(root):
         raise RuntimeError('%s cannot start: %s' % (path, detail or error)) from None
 
 
+#: kittrial-rzpl: the mark of a prepare that has not finished. It is the first file a prepare
+#: writes and the last one it removes; ``deployment.private.json`` used to stand for "finished"
+#: although it is written before the check that bd starts and before the Dolt settings. A runtime
+#: without the mark counts as finished: that is every runtime prepared before this change.
+UNFINISHED = 'prepare.unfinished'
+#: The Dolt settings prepare makes, each checked before it is made, so a second prepare makes only
+#: what is missing.
+DOLT_SETTINGS = (('metrics.disabled', 'true'), ('user.name', 'Orchestra service'),
+                 ('user.email', 'orchestra@localhost'))
+
+
+def unfinished(root):
+    """The sentence that refuses a runtime whose prepare did not finish, or None."""
+    mark = Path(root)/UNFINISHED
+    if not (mark.exists() or mark.is_symlink()):
+        return None
+    return ('The prepare of the runtime %s did not finish (%s is there): run  office_service.py prepare --root %s '
+            '--db-port PORT  again (orc.sh setup does it), and only then use the runtime' % (root, mark, root))
+
+
+def _empty(path):
+    try:
+        return not any(path.iterdir())
+    except FileNotFoundError:
+        return True
+
+
+def _writable_root(root):
+    """One sentence when ``root`` (or the folder it is to be made in) cannot be written by this account."""
+    probe = root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not os.access(str(probe), os.W_OK | os.X_OK):
+        raise ValueError('Cannot prepare %s: this account may not write in %s. Use a folder this account can write'
+                         % (root, probe))
+
+
 def prepare(root, db_port):
     if not 1024 <= db_port <= 65535:
         raise ValueError('Database port must be unprivileged')
     vendor = Path(__file__).resolve().parent/'vendor'
     assets = vendor if vendor.is_dir() else None
-    if (root/'deployment.private.json').exists():
+    mark = root/UNFINISHED
+    if (root/'deployment.private.json').exists() and not (mark.exists() or mark.is_symlink()):
+        # Finished, as today: checked again, nothing rewritten.
         cfg = admin.config(root)
         if cfg.get('port') != db_port or not (root/'server.json').is_file():
             raise ValueError('Existing deployment has different or incomplete settings')
         _install_binaries(root, assets)
         _verify_bd_starts(root)
         return
+    _writable_root(root)
     root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o700)
+    if mark.is_symlink() or (mark.exists() and not mark.is_file()):
+        raise ValueError('%s is not a file of this kit: remove it by hand and prepare again' % mark)
+    # The first file of a prepare; removed as its last step.
+    admin.atomic_private_write(mark, 'office_service.py prepare has not finished in this runtime; run it again.\n')
     _install_binaries(root, assets)
     for name in ('data', 'projects', 'backups', 'config', 'dolt-home', 'home'):
         (root/name).mkdir(exist_ok=True)
     import secrets
     cfg = {'schema': 1, 'port': db_port, 'unit': 'office-foreground',
            'password': secrets.token_hex(24)}
+    if (root/'deployment.private.json').exists():
+        # The prepare before this one wrote it: its password is kept, and another port is taken only
+        # while nothing has been put into the runtime yet.
+        cfg = admin.config(root)
+        if cfg.get('port') != db_port:
+            if not (_empty(root/'data') and _empty(root/'projects')):
+                raise ValueError('The unfinished runtime %s was prepared with database port %s, and its data or '
+                                 'projects folder is not empty: prepare it again with --db-port %s'
+                                 % (root, cfg.get('port'), cfg.get('port')))
+            cfg['port'] = db_port
     server = {'log_level': 'warning',
               'behavior': {'autocommit': True, 'auto_gc_behavior': {'enable': False}},
               'listener': {'host': '127.0.0.1', 'port': db_port,
@@ -474,11 +529,20 @@ def prepare(root, db_port):
     # HOME under the runtime, which reads the stored deployment password.
     _verify_bd_starts(root)
     env = admin.environment(root)
-    admin.checked([root/'bin/dolt', 'config', '--global', '--add', 'metrics.disabled', 'true'], env=env)
-    admin.checked([root/'bin/dolt', 'config', '--global', '--add', 'user.name', 'Orchestra service'], env=env)
-    admin.checked([root/'bin/dolt', 'config', '--global', '--add', 'user.email', 'orchestra@localhost'], env=env)
+    for key, value in DOLT_SETTINGS:
+        try:
+            have = subprocess.run([str(root/'bin/dolt'), 'config', '--global', '--get', key], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                  timeout=60)
+            present = have.returncode == 0 and have.stdout.decode('utf-8', 'replace').strip() == value
+        except (OSError, subprocess.SubprocessError):
+            present = False
+        if not present:
+            admin.checked([root/'bin/dolt', 'config', '--global', '--add', key, value], env=env)
     import native
     admin.checked([root/'bin/bd', 'metrics', 'off'], env=native.bd_env(env))
+    # The last step: the runtime is finished.
+    mark.unlink()
 
 
 def listener(settings, port):
@@ -657,6 +721,8 @@ def run(root, logs, config, port, stop_seconds):
         raise ValueError('Foreground supervision requires Linux')
     if not 1024 <= port <= 65535 or not 1 <= stop_seconds <= 30:
         raise ValueError('Use an unprivileged HTTP port and a 1-30 second stop deadline')
+    if unfinished(root):
+        raise ValueError(unfinished(root))
     if not (root/'server.json').is_file() or not (root/'deployment.private.json').is_file():
         raise ValueError('Prepare this runtime before starting it')
     startup_seconds = office_dolt.dolt_startup_seconds(admin.config(root))
@@ -745,12 +811,15 @@ def main(argv=None):
     parser.add_argument('--db-port', type=int, default=13307, help='Dolt loopback port (prepare)')
     parser.add_argument('--stop-seconds', type=int, default=5)
     args = parser.parse_args(argv)
-    root = private_root(args.root)
     try:
+        # kittrial-rzpl: a relative --root is one sentence too, not a traceback.
+        root = private_root(args.root)
         if args.action == 'prepare':
             prepare(root, args.db_port)
             print('Prepared private runtime %s' % root)
         elif args.action == 'health':
+            if unfinished(root):
+                raise ValueError(unfinished(root))
             line, code = health(root, args.port, service_config(args.config) if args.config else None)
             print(line)
             return code
@@ -758,7 +827,13 @@ def main(argv=None):
             if not args.config or not args.logs:
                 parser.error('run requires --config and --logs')
             run(root, args.logs, args.config, args.port, args.stop_seconds)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+    except OSError as error:
+        # One sentence, not a bare error number (kittrial-rzpl): what could not be used, and why.
+        what = getattr(error, 'filename', None)
+        print('office-service: %s%s' % ('cannot use %s: ' % what if what else '', error.strerror or error),
+              file=sys.stderr)
+        return 1
+    except (ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print('office-service: %s' % error, file=sys.stderr)
         return 1
     return 0

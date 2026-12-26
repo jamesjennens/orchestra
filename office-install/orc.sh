@@ -49,6 +49,9 @@ ADDRESS=$(shq "$(hostname -f 2>/dev/null || hostname)")
 # Optional rule, off unless this says on: nobody approves work of their own account, their own agents or a
 # worker credential they issued (a second owner account is then needed to approve). Needs release caab668 or later.
 OWN_PARTY_RULE=off
+# Optional rule, off unless this says on: nobody approves what they delivered under their own name.
+# With one person and their agents, this is the rule to use: the person approves their agents' work, not their own.
+INDEPENDENT_APPROVAL=off
 # Web sign-in: minutes without activity before a person is signed out, and the most hours one sign-in lasts.
 SESSION_IDLE_MINUTES=480
 SESSION_HOURS=12
@@ -952,6 +955,40 @@ warm_end() {
   return $wer
 }
 need_install() { [ -x "$PY" ] || die "not installed yet: run  sh orc.sh setup"; }
+# kittrial-rzpl: INDEPENDENT_APPROVAL in orc.conf. on switches the host rule independent_approval on in the data folder
+# (deployment.private.json, through admin.py installation-rule: the lock and the audit entry); off or no line changes
+# nothing, and never switches off what an operator switched on. Any other word is refused.
+approval_word() {
+  case "${INDEPENDENT_APPROVAL:-off}" in
+    off) ;;
+    on) grep -q installation-rule "$KIT/admin.py" 2>/dev/null || die "INDEPENDENT_APPROVAL=on in orc.conf needs a later release than the one installed; set it to off, or upgrade" ;;
+    *) die "INDEPENDENT_APPROVAL in orc.conf must be on or off" ;;
+  esac
+}
+# $1: the command that asks, recorded in the audit with the unix user. Dies when the rule cannot be switched on.
+approval_apply() {
+  approval_word
+  [ "${INDEPENDENT_APPROVAL:-off}" = on ] || return 0
+  "$PY" "$KIT/admin.py" --root "$RT" installation-rule on --rule independent_approval --by "$1" > /dev/null \
+    || die "INDEPENDENT_APPROVAL=on in orc.conf, but the rule could not be switched on in $RT (see the line above)"
+}
+# One line: which approval rule is on, from what runs (the settings file of the service, the data folder), not orc.conf.
+approval_status() {
+  own=$("$PY" -I -c 'import json,sys
+try: print("on" if json.load(open(sys.argv[1])).get("approval_by_another_party") is True else "off")
+except (OSError, ValueError, AttributeError): print("unknown")' "$CFG" 2>/dev/null)
+  if grep -q installation-rule "$KIT/admin.py" 2>/dev/null; then
+    ind=$("$PY" "$KIT/admin.py" --root "$RT" installation-rule status --rule independent_approval 2>/dev/null | "$PY" -I -c 'import json,sys
+try: print("on" if json.load(sys.stdin).get("on") is True else "off")
+except ValueError: print("unknown")' 2>/dev/null)
+  else
+    ind="unknown (this release cannot say)"
+  fi
+  say "approval rules: OWN_PARTY_RULE ${own:-unknown}, INDEPENDENT_APPROVAL ${ind:-unknown} (what the service runs with)"
+  if [ "${ind%% *}" = on ] && [ "${INDEPENDENT_APPROVAL:-off}" != on ]; then
+    say "INDEPENDENT_APPROVAL is on in the data folder although orc.conf does not say on: orc.sh never switches it off; an operator does, with  admin.py --root $RT coordinator-rules off --rule independent_approval --actor NAME"
+  fi
+}
 hc() { [ -f "$CFG" ] || die "no settings file yet: run  sh orc.sh setup"; if [ "$MODE" = tunnel ]; then "$@"; else "$@" --config "$CFG"; fi; }
 release_file() {
   n=$(ls "$HERE"/orchestra-office-*.tar.gz 2>/dev/null | wc -l)
@@ -1355,9 +1392,12 @@ setup)
   else "$INSTPY" "$HERE/office_release.py" install --archive "$REL" --sha256 "$SHA" --install-root "$IR" || die "install failed"; fi
   "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed"
   number DBPORT "$DBPORT"
-  if [ -e "$RT" ]; then say "data folder exists; not preparing it again"
-  else "$PY" "$KIT/office_service.py" prepare --root "$RT" --db-port "$DBPORT" || die "prepare failed"; fi
+  approval_word
+  # kittrial-rzpl: prepare runs at every setup. It finishes a prepare that stopped halfway, and leaves a finished
+  # data folder as it is (it checks the two programs again).
+  "$PY" "$KIT/office_service.py" prepare --root "$RT" --db-port "$DBPORT" || die "prepare failed; run  sh orc.sh setup  again once the line above is dealt with"
   "$RT/bin/bd" --version >/dev/null 2>&1 || die "the bd program in $RT/bin does not start on this machine"
+  approval_apply "orc.sh setup"
   write_config
   say "SETUP DONE. Next:  sh orc.sh role primary  (or spare; a one-machine installation sets SINGLE_MACHINE=yes in orc.conf and says primary), then  sh orc.sh user NAME, then  sh orc.sh start" ;;
 user)
@@ -1391,6 +1431,8 @@ start)
   write_config
   managed && unit_ensure
   gate_check "$OVR"
+  # kittrial-rzpl: the approval rule of orc.conf, before the service answers its first request.
+  approval_apply "orc.sh start"
   if managed; then
     trap 'rm -f "$BASE/gate.admit"' EXIT
     trap 'exit 1' INT TERM HUP
@@ -1468,6 +1510,7 @@ status)
     stopped) say "service is NOT running" ;;
     *) say "service state is UNKNOWN ($how did not answer)" ;;
   esac
+  approval_status
   hc "$PY" "$KIT/office_service.py" health --root "$RT" --port "$PORT" ;;
 check)
   need_install; hc "$PY" "$KIT/tools/office_verify.py" --install-root "$IR" --root "$RT" --port "$PORT" ;;
@@ -1751,6 +1794,7 @@ take-over)
     *) die "no role set on this machine" ;;
   esac
   [ -L "$WARMF" ] && die "$WARMF is a symbolic link: refused (it is never followed). Nothing was changed."
+  approval_word
   must_be_stopped "the service runs here: stop it first"
   [ -n "$PEER" ] && [ -n "$PEER_ORC" ] || die "set PEER and PEER_ORC in orc.conf to the other machine"
   peer_check || die "the other machine is not named safely in orc.conf. Nothing was changed."
@@ -1797,6 +1841,13 @@ take-over)
   "$PY" "$KIT/office_service.py" prepare --root "$RT" --db-port "$DBPORT" >> "$LOGS/take-over.out" 2>&1 || failed "could not prepare $RT"
   RTID=$(helper id "$RT") || failed "the identity of the new $RT cannot be read"
   journal_write restoring || failed "could not write $JOURNAL"
+  # kittrial-rzpl: a runtime whose prepare did not finish is not used.
+  { [ -e "$RT/prepare.unfinished" ] || [ -L "$RT/prepare.unfinished" ]; } && failed "the prepare of $RT did not finish ($RT/prepare.unfinished is there); see $LOGS/take-over.out"
+  # The approval rule of orc.conf, before the new runtime answers anything (its warm-up included).
+  if [ "${INDEPENDENT_APPROVAL:-off}" = on ]; then
+    "$PY" "$KIT/admin.py" --root "$RT" installation-rule on --rule independent_approval --by "orc.sh take-over" >> "$LOGS/take-over.out" 2>&1 \
+      || failed "INDEPENDENT_APPROVAL=on in orc.conf, but the rule could not be switched on in $RT (see $LOGS/take-over.out)"
+  fi
   warm_up "$RT" "$PORT" "$BASE/runtime.next.json" "$LOGS/take-over-warm-up" || failed "the new runtime did not start once (see $LOGS/take-over-warm-up)"
   # r3 item 6: the chosen copy is copied into a private folder and checked THERE in full, just before use; only then
   # are its files moved into the runtime.
@@ -1808,15 +1859,21 @@ take-over)
   last=$(tail -n 1 "$BASE/take-over.names")
   [ -n "$last" ] || failed "copy $C lists no complete project"
   : > "$LOGS/take-over-restore.out"
+  # kittrial-rzpl: the operators the copy records come back with it (their re-grant and its reason are in the
+  # authority-changes audit), so somebody can switch a rule here; --revoke-credentials leaves them out. Exit 3 of
+  # restore-new: the project is restored, but the operators were not re-granted (named in the last lines).
+  if [ "$CRED" = revoke ]; then set --; else set -- --restore-operators --reason "take-over from copy $C"; fi
+  OPNOT=
   while IFS= read -r n; do
     if [ "$n" = "$last" ]; then
-      "$PY" "$KIT/admin.py" --root "$RT" restore-new "$n" "$n" --same-name --restore-http-state --credentials "$CRED" > "$LOGS/take-over-http.out" 2>&1 < /dev/null \
-        || { cat "$LOGS/take-over-http.out" >> "$LOGS/take-over-restore.out"; failed "the restore of $n (with the web state) failed; see $LOGS/take-over-restore.out"; }
+      "$PY" "$KIT/admin.py" --root "$RT" restore-new "$n" "$n" --same-name --restore-http-state --credentials "$CRED" "$@" > "$LOGS/take-over-http.out" 2>&1 < /dev/null; rrc=$?
       cat "$LOGS/take-over-http.out" >> "$LOGS/take-over-restore.out"
+      [ $rrc -eq 0 ] || { [ $rrc -eq 3 ] && [ $# -gt 0 ]; } || failed "the restore of $n (with the web state) failed; see $LOGS/take-over-restore.out"
     else
-      "$PY" "$KIT/admin.py" --root "$RT" restore-new "$n" "$n" --same-name >> "$LOGS/take-over-restore.out" 2>&1 < /dev/null \
-        || failed "the restore of $n failed; see $LOGS/take-over-restore.out"
+      "$PY" "$KIT/admin.py" --root "$RT" restore-new "$n" "$n" --same-name "$@" >> "$LOGS/take-over-restore.out" 2>&1 < /dev/null; rrc=$?
+      [ $rrc -eq 0 ] || { [ $rrc -eq 3 ] && [ $# -gt 0 ]; } || failed "the restore of $n failed; see $LOGS/take-over-restore.out"
     fi
+    [ $rrc -eq 3 ] && OPNOT="$OPNOT $n"
   done < "$BASE/take-over.names"
   # r3 item 2: from the moment the fence is tried, the other machine may be at epoch NEW: so may this one's rollback.
   HIGH=$NEW
@@ -1848,6 +1905,21 @@ take-over)
   echo "What the web-state restore says came back enabled or live since copy $C (revoke these again by hand if they should stay off):"
   cat "$LOGS/take-over-http.out"
   echo "Not in it: any credential revoked or changed on the former primary after copy $C was taken ($(stamp_time "$C") here, $C UTC). This copy cannot show those. Take them from the former primary's own record (its web state and audit, once it can be read) and revoke them again here."
+  # kittrial-rzpl: the operators of the copy, by name, and the approval rule this runtime has.
+  OPS=$("$PY" "$KIT/admin.py" --root "$RT" operators list 2>/dev/null | "$PY" -I -c 'import json,sys
+try: print(", ".join(json.load(sys.stdin).get("operators") or []))
+except (ValueError, AttributeError, TypeError): print("")' 2>/dev/null)
+  if [ "$CRED" = revoke ]; then
+    echo "Operators: NOT restored (--revoke-credentials leaves them out). This runtime lists ${OPS:-none}; add one with  $PY $KIT/admin.py --root $RT operators add NAME  (the names the copy records are in $LOGS/take-over-restore.out)."
+  else
+    echo "Operators restored from copy $C (the re-grant and its reason are in the audit): ${OPS:-none}."
+    [ -n "$OPNOT" ] && echo "WARNING: for${OPNOT} the operators were NOT re-granted; $LOGS/take-over-restore.out says why and gives the command."
+  fi
+  if [ "${INDEPENDENT_APPROVAL:-off}" = on ]; then
+    echo "INDEPENDENT_APPROVAL: on in this runtime (orc.conf here says on)."
+  else
+    echo "INDEPENDENT_APPROVAL: orc.conf here does not switch it on, and the copy does not record whether the former primary had it on. To have it: INDEPENDENT_APPROVAL=on in orc.conf and  sh orc.sh stop; sh orc.sh start, or an operator:  admin.py --root $RT coordinator-rules on --rule independent_approval --actor NAME."
+  fi
   say "TAKE-OVER DONE: this machine is the primary (epoch $NEW), from copy $C. The old runtime is kept as $(basename "${ASIDE:-none}"). Point each agent's Bridge here." ;;
 recover)
   # Put things back after a take-over that was cut off (power loss, kill): its record is take-over.journal.

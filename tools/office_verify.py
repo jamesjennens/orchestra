@@ -50,9 +50,28 @@ def main(argv=None):
     parser.add_argument('--config', help='the private office service JSON, to ask the listener it configures '
                                          '(without it: plain HTTP on 127.0.0.1)')
     args = parser.parse_args(argv)
-    current = Path(args.install_root).expanduser().resolve()/'current'
-    release = current.resolve(strict=True)
-    manifest = json.loads((release/'manifest.json').read_text(encoding='utf-8'))
+    # kittrial-rzpl: an install root that does not exist, or a release that cannot be read, is one sentence and
+    # exit 1, never a traceback.
+    install_root = Path(args.install_root).expanduser().resolve()
+    if not install_root.is_dir():
+        print('office-verify: the install root %s does not exist (or is not a folder): name the folder the release '
+              'was installed in' % install_root, file=sys.stderr)
+        return 1
+    current = install_root/'current'
+    try:
+        release = current.resolve(strict=True)
+        manifest = json.loads((release/'manifest.json').read_text(encoding='utf-8'))
+        if not isinstance(manifest, dict):
+            raise ValueError('its manifest is not a JSON object')
+        if office_service.unfinished(office_service.private_root(args.root)):
+            raise ValueError(office_service.unfinished(office_service.private_root(args.root)))
+    except OSError as error:
+        print('office-verify: %s cannot be read (%s): is a release installed there?'
+              % (getattr(error, 'filename', None) or current, error.strerror or error), file=sys.stderr)
+        return 1
+    except ValueError as error:
+        print('office-verify: %s' % error, file=sys.stderr)
+        return 1
     kit = release/'kit'
     provenance = report(kit)
     if (provenance['source_commit'] != manifest.get('source_commit') or

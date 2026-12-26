@@ -21,6 +21,8 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 try:
@@ -521,13 +523,18 @@ def build(args):
 
 def _read_package(path):
     contents = {}
-    with tarfile.open(str(path), mode='r:gz') as package:
-        for item in package:
-            if item.name not in ('manifest.json', 'source.tar', 'python.tar.gz') or not item.isfile():
-                raise ValueError('Unexpected release package member: ' + item.name)
-            if item.name in contents:
-                raise ValueError('Duplicate release package member: ' + item.name)
-            contents[item.name] = package.extractfile(item).read()
+    try:
+        with tarfile.open(str(path), mode='r:gz') as package:
+            for item in package:
+                if item.name not in ('manifest.json', 'source.tar', 'python.tar.gz') or not item.isfile():
+                    raise ValueError('Unexpected release package member: ' + item.name)
+                if item.name in contents:
+                    raise ValueError('Duplicate release package member: ' + item.name)
+                contents[item.name] = package.extractfile(item).read()
+    except (tarfile.TarError, EOFError, zlib.error, OSError) as error:
+        # kittrial-rzpl: an archive cut short (its checksum file made from the short copy) was a traceback.
+        raise ValueError('The release archive %s cannot be read: it is cut short or damaged (%s). Copy it again, '
+                         'with its .sha256, and install again; nothing was changed' % (path, error)) from None
     if set(contents) != {'manifest.json', 'source.tar', 'python.tar.gz'}:
         raise ValueError('Incomplete release package')
     try:
@@ -566,6 +573,46 @@ def _current(root, name):
 
 
 RESTART = 'Restart the supervised service after this release switch; running processes must not mix revisions.'
+
+#: kittrial-rzpl: one install, activate or rollback at a time in an install root. The second does not
+#: wait: it says that another one is running and changes nothing.
+LOCK_NAME = '.office-release.lock'
+
+
+class Busy(ValueError):
+    """Another install, activate or rollback holds the install root's lock."""
+
+
+@contextmanager
+def release_lock(root):
+    import fcntl
+    path = root/LOCK_NAME
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy('Another install, activate or rollback is running in %s (it holds %s): nothing was changed. '
+                       'Run this again when it has ended' % (root, path)) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _existing_root(raw):
+    """The install root of activate, rollback and verify: it must exist; one sentence when it does not."""
+    root = Path(raw).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError('The install root %s does not exist (or is not a folder): name the folder the release was '
+                         'installed in' % root)
+    return root
+
+
+def _writable(root):
+    """One sentence when this account cannot write in ``root``."""
+    if not os.access(str(root), os.W_OK | os.X_OK):
+        raise ValueError('This account may not write in %s: nothing was changed. Use a folder this account can '
+                         'write, or the account that owns it' % root)
 
 
 def _needs_manifest():
@@ -726,11 +773,26 @@ def _switch_to_installed(root, build_id, manifest, compared, records=None, first
 
 def install(args):
     archive = Path(args.archive)
-    if digest(archive.read_bytes()) != args.sha256:
+    try:
+        data = archive.read_bytes()
+    except OSError as error:
+        raise ValueError('The release archive %s cannot be read (%s): nothing was changed'
+                         % (archive, error.strerror or error)) from None
+    if digest(data) != args.sha256:
         raise ValueError('Release artifact SHA-256 mismatch')
     manifest, contents = _read_package(archive)
     root = Path(args.install_root).expanduser().resolve()
+    probe = root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    _writable(probe if not root.exists() else root)
     root.mkdir(parents=True, exist_ok=True)
+    _writable(root)
+    with release_lock(root):
+        _install(args, root, manifest, contents)
+
+
+def _install(args, root, manifest, contents):
     releases = root/'releases'
     releases.mkdir(exist_ok=True)
     final = releases/manifest['build_id']
@@ -779,9 +841,15 @@ def install(args):
 
 def activate(args):
     """Switch to a release that is installed, by its build id, when there is no archive at hand."""
-    root = Path(args.install_root).expanduser().resolve()
+    root = _existing_root(args.install_root)
     if not ID.match(args.release or ''):
         raise ValueError('Not a release id: name the folder under releases/')
+    _writable(root)
+    with release_lock(root):
+        _activate(args, root)
+
+
+def _activate(args, root):
     final = root/'releases'/args.release
     if final.is_symlink() or not final.is_dir() or not (final/'manifest.json').is_file():
         raise ValueError('No installed release %s under %s' % (args.release, root/'releases'))
@@ -793,8 +861,49 @@ def activate(args):
                          _records(args, root), args.first_release)
 
 
+def _installed_names(root):
+    return sorted(entry.name for entry in (root/'releases').iterdir()
+                  if entry.is_dir() and not entry.is_symlink() and ID.match(entry.name)) \
+        if (root/'releases').is_dir() else []
+
+
+def _usable_to_go_back(root, prior):
+    """kittrial-rzpl: before rollback links anything, the release gone back to is checked as activate checks
+    one (its manifest, its interpreter, bd and dolt start here) and as verify starts it (its own Python imports the
+    service modules). Raises ValueError with what is wrong."""
+    release = root/prior
+    build_id = prior.rpartition('/')[2]
+    manifest = _installed_manifest(release)
+    if manifest.get('build_id') != build_id:
+        raise ValueError('the release installed under %s says it is %s' % (build_id, manifest.get('build_id')))
+    _starts_as_installed(release, manifest)
+    python = release/'python-runtime'/_safe_path(manifest['python_executable'])
+    scratch = Path(tempfile.mkdtemp(prefix='office-release-verify-'))
+    try:
+        done = subprocess.run([str(python), '-c', 'import admin, office_service, http_service'],
+                              cwd=str(release/'kit'), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              stdin=subprocess.DEVNULL, timeout=120, env=dict(os.environ, HOME=str(scratch)))
+        said = [line.strip() for line in done.stdout.decode('utf-8', 'replace').split('\n') if line.strip()]
+        code = done.returncode
+    except subprocess.TimeoutExpired:
+        code, said = None, ['it did not answer within 120 seconds']
+    except OSError as error:
+        code, said = None, [error.strerror or str(error)]
+    finally:
+        remove_scratch(scratch)
+    if code != 0:
+        raise ValueError('its own Python cannot load the service (%s)' % ((said[-1] if said else 'it said nothing')[:300]))
+    return manifest
+
+
 def rollback(args):
-    root = Path(args.install_root).expanduser().resolve()
+    root = _existing_root(args.install_root)
+    _writable(root)
+    with release_lock(root):
+        _rollback(args, root)
+
+
+def _rollback(args, root):
     prior = _current(root, 'previous')
     current = _current(root, 'current')
     if not prior or not (root/prior).is_dir():
@@ -810,17 +919,31 @@ def rollback(args):
                          'again' % (current, ', '.join(installed)))
     records = _records(args, root)
     left = _component_of(root/current if current else None)
+    # kittrial-rzpl: the release gone back to is checked BEFORE the first link. When it is damaged or cannot
+    # start here, neither link changes.
+    try:
+        _usable_to_go_back(root, prior)
+    except (OSError, ValueError) as error:
+        raise ValueError('Nothing was changed: the release to go back to, %s, cannot be used: %s. `activate --release '
+                         'ID` picks another one (installed: %s)'
+                         % (prior.rpartition('/')[2], str(error).rstrip('.'), ', '.join(_installed_names(root)))) from None
+    # (C1, C3): the interface check only warns, and the warnings come before the switch.
+    try:
+        raw, _, findings = _check_interfaces(root/prior, records, warn_only=True)
+        checked = True
+    except (OSError, ValueError) as error:          # ManifestError is a ValueError; so is a missing companion
+        print('WARNING: the installed-interfaces record was not updated: %s' % error)
+        checked = False
     # kittrial-5bb.618 r3 (GLM N-4, C3): `current` first, then the record, then `previous`. Interrupted after the
     # first link, the record is written next; interrupted at `previous`, the record already names what `current`
     # names (and previous == current, which this command refuses with its sentence until activate repairs it).
     _link(root, 'current', prior)
     print('Current release is now ' + prior)
-    # (C1, C3): the check is re-run and only warns; the record follows the release gone back to.
-    try:
-        raw, _, findings = _check_interfaces(root/prior, records, warn_only=True)
-        _record(records, raw, left, 'rollback', prior.rpartition('/')[2], False, findings)
-    except (OSError, ValueError) as error:          # ManifestError is a ValueError; so is a missing companion
-        print('WARNING: the installed-interfaces record was not updated: %s' % error)
+    if checked:
+        try:
+            _record(records, raw, left, 'rollback', prior.rpartition('/')[2], False, findings)
+        except (OSError, ValueError) as error:
+            print('WARNING: the installed-interfaces record was not updated: %s' % error)
     if current:
         _link(root, 'previous', current)
     print('Restart the supervised service after rollback; running processes must not mix revisions.')
@@ -831,7 +954,7 @@ def rollback(args):
 
 
 def verify(args):
-    root = Path(args.install_root).expanduser().resolve()
+    root = _existing_root(args.install_root)
     current = _current(root, 'current')
     if not current:
         raise ValueError('No current release')
@@ -937,7 +1060,13 @@ def main(argv=None):
         globals()[args.action.replace('-', '_')](args)
     except InterfacesRefused:
         return 2
-    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+    except OSError as error:
+        # kittrial-rzpl: one sentence, not a bare error number.
+        what = getattr(error, 'filename', None)
+        print('office-release: %s%s' % ('cannot use %s: ' % what if what else '', error.strerror or error),
+              file=sys.stderr)
+        return 1
+    except (ValueError, subprocess.CalledProcessError, tarfile.TarError, EOFError, zlib.error) as error:
         print('office-release: %s' % error, file=sys.stderr)
         return 1
     return 0
