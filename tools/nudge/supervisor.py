@@ -90,6 +90,24 @@ class Terminal:
         """True when typed keys would not reach the program (a scroll or copy mode, a dead pane, input turned off)."""
         return False
 
+    def styled_screen(self):
+        """The visible text with its colour and attribute escapes, or ``None`` when the terminal cannot give them.
+        A read method for tools/lanescreen (kittrial-v0ym): a grey suggestion differs from typed text only there."""
+        return None
+
+    def blocked_detail(self):
+        """Why ``blocked()`` is true: ``'dead'`` for a dead pane, ``'mode'`` for anything else, ``None`` if unknown."""
+        return None
+
+    def foreground_group(self):
+        """The processes of the terminal's foreground process group as ``(name, program)`` pairs. ``None`` has one
+        meaning: there is no process table here (not Linux). Whatever else cannot be read or found is the empty list:
+        no process was seen in front (kittrial-v0ym R19). ``name`` is the process's own short name and ``program``
+        the path of its program file (``None`` if unreadable). A read method for tools/lanescreen (R8): a lane's
+        start script is the pane's command, and the harness runs as its child. No command line and no environment is
+        read. A process that is stopped or dead (state T, t, Z, X or x) is no member (R11)."""
+        return None
+
     def type_line(self, text):
         """Type ``text`` as the terminal's next input, then Enter. True only if it was typed; False if the
         terminal refused at the moment of typing (it was blocked then), in which case nothing was typed."""
@@ -197,6 +215,121 @@ class TmuxTerminal(Terminal):
         code, out = self._run('display-message', '-p', '-t', pane,
                               SERVER_FORMAT + ' #{pane_in_mode} #{pane_dead} #{pane_input_off} #{pane_synchronized}')
         return code != 0 or out.split() != list(server) + ['0', '0', '0', '0']
+
+    def styled_screen(self):
+        # As screen(), with -e: the escapes stay in, and the server line is checked the same way.
+        found = self._pane()
+        if found is None:
+            return ''
+        pane, server = found
+        code, out = self._run('capture-pane', '-p', '-e', '-t', pane, ';',
+                              'display-message', '-p', '-t', pane, SERVER_FORMAT)
+        if code != 0 or not out.endswith('\n'):
+            return ''
+        shown, end, last = out[:-1].rpartition('\n')
+        return shown + end if last.split() == list(server) else ''
+
+    def blocked_detail(self):
+        found = self._pane()
+        if found is None:
+            return None
+        pane, server = found
+        code, out = self._run('display-message', '-p', '-t', pane, SERVER_FORMAT + ' #{pane_dead}')
+        if code != 0 or out.split()[:2] != list(server):
+            return None
+        return 'dead' if out.split()[2:] == ['1'] else 'mode'
+
+    #: Where the process table is read; a test points it at a fake one. Only where it is no folder (not Linux) does
+    #: foreground_group() answer None.
+    proc = '/proc'
+    #: At most this many processes of the pane are looked at, the nearest first.
+    GROUP_LIMIT = 512
+    #: The states of a process that can read no input: stopped, traced, zombie, dead (R11).
+    NOT_LIVE = ('T', 't', 'Z', 'X', 'x')
+
+    def foreground_group(self):
+        # None only when there is no process table, and that is asked first (R19). Every other failure is the empty
+        # list, also a table that is there and cannot be looked at: a harness that cannot be seen is not in front.
+        try:
+            if not stat.S_ISDIR(os.stat(self.proc).st_mode):
+                return None
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            return []
+        try:
+            found = self._pane()
+            if found is None:
+                return []
+            pane, server = found
+            code, out = self._run('display-message', '-p', '-t', pane, SERVER_FORMAT + ' #{pane_pid}')
+            words = out.split()
+            if code != 0 or words[:2] != list(server) or len(words) != 3 or not words[2].isdigit():
+                return []
+            # Only the pane's own process and its descendants are read: /proc/PID/stat for the name and the groups,
+            # /proc/PID/exe for the program file. The foreground group of the pane's terminal is in the stat of
+            # the pane's process (its tpgid).
+            # The tree is read the nearest first (A-06), and a child counts only while its parent is the process that
+            # listed it: a number that was used again for another process is not followed.
+            first = self._stat(words[2])
+            if first is None:
+                return []   # the entry of the pane's process is gone or cannot be read
+            if first[4] <= 0:
+                return []   # its terminal has no foreground group
+            foreground, seen, todo, members, position = first[4], set(), [(words[2], None)], [], 0
+            while position < len(todo) and len(seen) < self.GROUP_LIMIT:
+                pid, parent = todo[position]
+                position += 1
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                facts = self._stat(pid)
+                if facts is None or (parent is not None and facts[2] != parent):
+                    continue
+                state, name, _, group, _ = facts
+                if group == foreground and state not in self.NOT_LIVE:
+                    members.append((name, self._program(pid)))
+                todo.extend((child, int(pid)) for child in self._children(pid))
+            return members
+        except (OSError, subprocess.SubprocessError):
+            return []
+
+    def _stat(self, pid):
+        """``(state, name, parent, process group, foreground group of its terminal)`` from /proc/PID/stat, or
+        ``None``."""
+        try:
+            with open(os.path.join(self.proc, pid, 'stat'), 'rb') as handle:
+                text = handle.read().decode('utf-8', 'replace')
+        except OSError:
+            return None
+        head, close, tail = text.rpartition(')')
+        fields = tail.split()
+        if not close or '(' not in head or len(fields) < 6:
+            return None
+        try:
+            return fields[0], head.partition('(')[2], int(fields[1]), int(fields[2]), int(fields[5])
+        except ValueError:
+            return None
+
+    def _program(self, pid):
+        try:
+            return os.readlink(os.path.join(self.proc, pid, 'exe'))
+        except OSError:
+            return None
+
+    def _children(self, pid):
+        found = []
+        try:
+            tasks = os.listdir(os.path.join(self.proc, pid, 'task'))
+        except OSError:
+            return found
+        for task in tasks:
+            try:
+                with open(os.path.join(self.proc, pid, 'task', task, 'children'), 'rb') as handle:
+                    found += [word for word in handle.read().decode('ascii', 'replace').split() if word.isdigit()]
+            except OSError:
+                pass
+        return found
 
     @staticmethod
     def _quoted(text):

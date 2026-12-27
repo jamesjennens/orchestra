@@ -1,0 +1,40 @@
+  [97msleep 60[39m directly with [97mrun_in_background[39m, which worked for
+  the 40-second one.
+
+[32m●[39m Agent "Run sleep 60" finished[2m[37m · 3s[0m[39m[49m
+
+[37m[40m❯ [97mLaunch one background subagent (Agent tool, [39m
+  [97mrun_in_background true). Its job: run the shell command [39m
+  [97mfor i in 1 2 3 4 5 6 7 8; do sleep 10; done with a 200000[39m
+  [97mms timeout, in the foreground of the subagent, and then [39m
+  [97mreply ok. Then reply with the word launched and end your [39m
+  [97mturn.[39m
+
+[32m[49m●[39m [1mhelper-agent[0m[39m[49m(Run timed sleep loop)
+[2m[37m  ⎿  [0m[39m[49mBackgrounded agent[2m[37m (↓ to manage · ctrl+o to…[0m[39m[49m
+
+[97m●[39m launched
+
+[2m[37m✻[0m[39m[49m [2m[37mWaiting for [0;1m[37m[49m1[0;2m[37m[49m background agent to finish[0m[39m[49m
+
+[2m[37m›[0m[39m[49m [2m[37mMessage from @helper-agent (ctrl+o to expand)[0m[39m[49m
+
+[97m●[39m The subagent replied "ok": it reports that the sleep loop
+  (8 × 10 seconds) ran to completion.
+
+[32m●[39m Agent "Run timed sleep loop" finished[2m[37m · 1m 23s[0m[39m[49m
+
+[37m[40m❯ [97mStart the shell command sleep 90 as a background task [39m
+  [97m(run_in_background), then reply with the word started. Do[39m
+  [97mnot wait for it.[39m
+
+[49m  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command [0m[39m[49m
+
+[97m●[39m started
+
+[2m[37m✻[0m[39m[49m [2m[37mChurned for 2m 5s · done 8:15 AM · 1 shell still running[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────
+[39m❯ 
+[37m────────────────────────────────────────────────────────────
+[39m  [93m⏵⏵ auto mode on[2m[37m · [0m[36m[49m1 shell[2m[37m · /tasks to see subagents · ↓…[0m[39m[49m
