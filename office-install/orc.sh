@@ -104,7 +104,9 @@ logline() { printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(id -un)" "$(
 #                                       marker; 4: a link or not a regular file; 5: it cannot be read)
 #   write PATH MODE [EXPECT]            stdin into PATH durably (temporary file, fsync, rename, fsync of the folder).
 #                                       MODE create: PATH must not exist (never replaced); replace: it may. EXPECT
-#                                       ROLE:EPOCH: the marker must still say that (none:0 for no marker), else exit 6
+#                                       ROLE:EPOCH: the marker must still say that (none:0 for no marker), else exit 6.
+#                                       Exit 1: not written; 8: PATH is written, only the sync of its folder failed (it
+#                                       may be lost at a power cut). A temporary file that is left is named
 #   move SRC DST                        rename SRC to DST, which must not exist (never replaced, never nested)
 #   id PATH                             device:inode of PATH, not following a link
 #   journal PATH BASE                   the take-over journal parsed and checked as data; prints KEY=VALUE lines
@@ -122,6 +124,8 @@ logline() { printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(id -un)" "$(
 #   admit RECORD LOCKF SELF             the admission record (gate.admit, renamed to RECORD) checked: BASE and RECORD
 #                                       of this user, BASE writable by no one else, and its pid an  orc.sh start
 #                                       (SELF) that itself holds the flock on LOCKF; prints PID EPOCH
+#   admit-base RECORD                   the rule of admit for BASE alone, before RECORD is written: when it does not hold,
+#                                       prints why; exit 9 when  chmod go-w  puts it right, 1 when it does not
 #   holds PID PATH                      PID itself holds an exclusive flock on PATH (read from /proc, never tried)
 #   ship-record SNAPSHOT                orc-ship.json from a snapshot
 HELPER_PY='
@@ -201,6 +205,26 @@ def holds_flock(pid, path):
             if words[:1] == ["lock:"] and "FLOCK" in words and "WRITE" in words:
                 return True
     return False
+def drop(temp):
+    """kittrial-f3bu4: remove the temporary file; returns what to say when it is left."""
+    try:
+        os.unlink(temp)
+    except OSError as error:
+        return "; %s is left (%s)" % (temp, error.strerror)
+    return ""
+def base_unfit(record):
+    """The rule for the BASE of an admission record, for start and for the gate: (0, None) when it is a folder of this
+    user that no one else can write; else (code, why), code 9 when only its mode is wrong."""
+    base, euid = os.path.dirname(record), os.geteuid()
+    try:
+        bst = os.lstat(base)
+    except OSError:
+        return 1, "%s cannot be read" % base
+    ours = stat.S_ISDIR(bst.st_mode) and bst.st_uid == euid
+    if ours and not bst.st_mode & 0o022:
+        return 0, None
+    return (9 if ours else 1), "%s is not a folder of this user that only this user can write (owner %d, mode %03o)" % (
+        base, bst.st_uid, stat.S_IMODE(bst.st_mode))
 def move(src, dst):
     libc = ctypes.CDLL(None, use_errno=True)
     fn = getattr(libc, "renameat2", None)
@@ -274,16 +298,18 @@ elif cmd == "write":
             os.close(fd)
         if mode == "create":
             os.link(temp, path, follow_symlinks=False)
-            os.unlink(temp)
         else:
             os.rename(temp, path)
     except OSError as error:
-        os.unlink(temp)
-        fail(1, "could not write %s (%s)" % (path, error.strerror))
+        fail(1, "could not write %s (%s)%s" % (path, error.strerror, drop(temp)))
+    # kittrial-f3bu4: from here on the record is published, whatever fails.
+    left = drop(temp) if mode == "create" else ""
     try:
         fsync_dir(folder)
     except OSError as error:
-        fail(1, "%s is written, but its folder could not be synced (%s)" % (path, error.strerror))
+        fail(8, "%s is written, but its folder could not be synced (%s)%s" % (path, error.strerror, left))
+    if left:
+        fail(0, "%s is written%s" % (path, left))
 elif cmd == "move":
     try:
         move(args[0], args[1])
@@ -445,14 +471,9 @@ elif cmd == "admit":
     # record of this user, for a pid of this user that runs  orc.sh start  (SELF) and itself holds the flock on LOCKF.
     record, lockf, self_path = args
     euid = os.geteuid()
-    base = os.path.dirname(record)
-    try:
-        bst = os.lstat(base)
-    except OSError:
-        fail(1, "%s cannot be read" % base)
-    if not stat.S_ISDIR(bst.st_mode) or bst.st_uid != euid or bst.st_mode & 0o022:
-        fail(1, "%s is not a folder of this user that only this user can write (owner %d, mode %03o): an admission "
-                "record there does not count" % (base, bst.st_uid, stat.S_IMODE(bst.st_mode)))
+    why = base_unfit(record)[1]
+    if why:
+        fail(1, why + ": an admission record there does not count")
     code, fd = open_nofollow(record)
     if code:
         fail(1, "the admission record cannot be opened")
@@ -482,6 +503,10 @@ elif cmd == "admit":
     except OSError as error:
         fail(1, "pid %s cannot be checked (%s)" % (pid, error.strerror))
     out("%s %s\n" % (pid, words[1]))
+elif cmd == "admit-base":
+    code, why = base_unfit(args[0])
+    out(why or "")
+    fail(code)
 elif cmd == "holds":
     try:
         sys.exit(0 if holds_flock(args[0], args[1]) else 1)
@@ -679,15 +704,19 @@ role_get() {
 role_read() { role_get || die "$RGWHY"; }
 # $1 role, $2 epoch, $3 why. Only under the lock, and only while the marker still says what this command read under
 # it (ROLE and EPOCH); written durably. 1 when it was not written (the caller decides: die, or roll back).
-# kittrial-f3bu3: the marker decides: once it is written this is 0, and a log line that failed is a warning.
+# kittrial-f3bu4: 2 when it is written, but its folder could not be synced: the role holds from now on, and may be lost
+# at a power cut (said here). A caller that asks only for 0 takes that for a failure.
+# kittrial-f3bu3: the marker decides: once it is written this is 0 (or 2), and a log line that failed is a warning.
 role_write() {
   [ "${ORC_LOCK_HELD:-}" = "$LOCKF" ] || { say "the role marker is written only under $LOCKF"; return 1; }
   mkdir -p "$BASE" || return 1
-  printf '%s %s %s\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | helper write "$ROLEF" replace "$ROLE:$EPOCH" || return 1
+  printf '%s %s %s\n' "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | helper write "$ROLEF" replace "$ROLE:$EPOCH"
+  case $? in 0) rwr=0 ;; 8) rwr=2 ;; *) return 1 ;; esac
   ROLE=$1; EPOCH=$2
+  [ $rwr -eq 0 ] || say "WARNING: the role is $1 (epoch $2), but that is not confirmed on disk (see the line above): it may be lost at a power cut" >&2
   mkdir -p "$LOGS" && logline "role $1 epoch $2: $3" "$LOGS/role.log" \
     || say "WARNING: the role is $1 (epoch $2), but its line in $LOGS/role.log could not be written" >&2
-  return 0
+  return $rwr
 }
 role_log() { mkdir -p "$LOGS"; logline "$*" "$LOGS/role.log"; }
 # KMZX-03: the other machine's ssh name can never be read as an ssh option, and the remote path holds no quote.
@@ -1192,7 +1221,8 @@ TIMERS_WARN="WARNING: the timers could not be set for the new role (see the line
 # gate from here on), then the writer stopped and CONFIRMED stopped, and only then the timers. 0 when the stop is
 # confirmed; 1 when the service may still run.
 self_fence() {
-  role_write fenced "$1" "$2" || die "could not write the role marker $ROLEF (it still says $ROLE $EPOCH): stop the service by hand"
+  role_write fenced "$1" "$2"
+  case $? in 0|2) ;; *) die "could not write the role marker $ROLEF (it still says $ROLE $EPOCH): stop the service by hand" ;; esac
   # Run by systemd as the unit's ExecStartPre: the service command has not run, and this gate's refusal keeps it so.
   if [ -n "${INVOCATION_ID:-}" ] && managed && [ "$(systemctl --user is-active "$UNITNAME.service" 2>/dev/null)" = activating ]; then :
   elif [ "$(svc_state)" != stopped ]; then stop_service || return 1
@@ -1417,6 +1447,15 @@ start)
   sst0=$(svc_state)
   [ "$sst0" = running ] && die "already running"
   [ "$sst0" = stopped ] || die "cannot tell whether the service already runs (systemd did not answer, or the runtime lock cannot be tried)"
+  # kittrial-f3bu4: the gate would not count the admission record in such a BASE, and would wait for the lock held here.
+  if managed; then
+    bwhy=$(helper admit-base "$BASE/gate.admit" 2>&1)
+    case $? in
+      0) ;;
+      9) die "$bwhy, so the gate would not count this start: nothing started. Run  chmod go-w $(shq "$BASE")  and start again" ;;
+      *) die "$bwhy, so the gate would not count this start: nothing started" ;;
+    esac
+  fi
   OVR=
   if [ "$2" = --spare-is-stopped ]; then
     [ -n "$3" ] || die "say why:  sh orc.sh start --spare-is-stopped \"REASON\""
@@ -1430,8 +1469,11 @@ start)
   if managed; then
     trap 'rm -f "$BASE/gate.admit"' EXIT
     trap 'exit 1' INT TERM HUP
-    printf '%s %s\n' "$$" "$EPOCH" | helper write "$BASE/gate.admit" replace || die "could not write $BASE/gate.admit"
-    systemctl --user start "$UNITNAME.service" || die "systemd could not start it; see  systemctl --user status $UNITNAME.service"
+    printf '%s %s\n' "$$" "$EPOCH" | helper write "$BASE/gate.admit" replace
+    # kittrial-f3bu4: 8 (written, not synced) is enough: the record is for this moment only.
+    case $? in 0|8) ;; *) die "could not write $BASE/gate.admit" ;; esac
+    # Descriptor 9 closed: a start that is KILLed here gives orc.lock back, although systemctl still waits.
+    systemctl --user start "$UNITNAME.service" 9>&- || die "systemd could not start it; see  systemctl --user status $UNITNAME.service"
     rm -f "$BASE/gate.admit"
     # kittrial-f3bu3: before the lock is given back: from then on a record there is another start's.
     trap - EXIT INT TERM HUP
@@ -1747,7 +1789,8 @@ role)
   [ "$ROLE" = none ] || die "the role is already set ($ROLE, epoch $EPOCH); it changes only through take-over"
   # O6: a unit that predates the gate is migrated and verified before this machine joins the pair.
   unit_ensure
-  role_write "$2" 1 "set by hand" || die "could not write the role marker $ROLEF"
+  role_write "$2" 1 "set by hand"
+  case $? in 0|2) ;; *) die "could not write the role marker $ROLEF" ;; esac
   say "ROLE $2" ;;
 gate)
   # Runs before every start of the unit, by systemd (ExecStartPre), so a reboot cannot skip it. kittrial-kmzx r3 item 1:
@@ -1768,12 +1811,15 @@ fence)
   {
     # The marker first, so no start passes the gate from here on; then the stop, CONFIRMED (O8); only then the unit
     # and the timers (r3 item 3), whose failure is reported and does not undo the fence.
-    role_write fenced "$E" "fenced by the other machine at epoch $E" || die "could not write the role marker $ROLEF: NOT fenced"
+    role_write fenced "$E" "fenced by the other machine at epoch $E"; frc=$?
+    case $frc in 0|2) ;; *) die "could not write the role marker $ROLEF: NOT fenced" ;; esac
     if [ "$(svc_state)" != stopped ]; then
       stop_service || die "FENCE INCOMPLETE: marked fenced at epoch $E, but the service is still running (the stop failed or cannot be confirmed)"
     fi
     ( unit_ensure ) || say "WARNING: the unit could not be checked or rewritten (see the line above); the service is stopped and the marker says fenced"
     timers_set fenced || say "$TIMERS_WARN"
+    # kittrial-f3bu4: no acknowledgement of a marker that a power cut may take back.
+    [ $frc -eq 0 ] || die "marked fenced at epoch $E, service stopped, not confirmed on disk: the fence is not acknowledged"
   } >&2
   printf 'FENCED at epoch %s; service stopped (confirmed)\n' "$E" ;;
 take-over)
