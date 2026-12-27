@@ -175,7 +175,7 @@ class GreyTests(ClassifierCase):
 
     def test_the_style_carries_over_rows(self):
         self.check(SUGGESTION, screen(PROMPT + E + '2mgrey row', '  and the next' + E + '0m'))
-        self.check(SUGGESTION, screen(PROMPT + 'grey', above=('text' + E + '2m',)))
+        self.check(BUSY, screen(PROMPT + 'grey', above=('text' + E + '2m',)))  # the prompt sign is grey too
         self.check(TYPED, screen(PROMPT + 'typed', above=(E + '2mtext' + E + '0m',)))
 
     def test_pasted_and_image_placeholders_are_typed_in_any_style(self):
@@ -293,6 +293,27 @@ class BoxTests(ClassifierCase):
         lost = whole.replace('x' * 78 + E + '0m \u2502', 'x' * 80 + E + '0m').replace('\u2502 ' + E + '2mx', E + '2m\u2502 x')
         self.check(UNKNOWN, lost)
 
+    def test_a_side_that_is_text_breaks_the_box(self):
+        # The second row ends in a side border and starts with grey text in its place. As wide as the box.
+        last = E + '2m' + 'x' * 81 + E + '0m\u2502'
+        whole = bordered(GLYPH, '').split('\n')
+        self.check(EMPTY, '\n'.join(whole))
+        whole[3] = last
+        self.check(UNKNOWN, '\n'.join(whole), (1, 4))
+
+    def test_a_row_wider_than_its_box_breaks_it(self):
+        rule = '\u2500' * 20
+        for spaces, state in ((18, EMPTY), (25, UNKNOWN)):
+            with self.subTest(spaces=spaces):
+                self.check(state, '\n'.join(['\u256d' + rule + '\u256e', '\u2502 ' + GLYPH + ' ' * spaces + '\u2502',
+                                             '\u2570' + rule + '\u256f']), (0, 2))
+
+    def test_a_box_without_sides_starts_in_the_first_column(self):
+        for indent, state in (('', EMPTY), (' ', UNKNOWN), ('  ', UNKNOWN), ('\u00a0', UNKNOWN)):
+            with self.subTest(indent=indent):
+                rule = indent + '\u2500' * 20
+                self.check(state, '\n'.join([rule, GLYPH, rule]), (0, 2))
+
     def test_a_rule_typed_into_the_box_is_never_empty(self):
         for typed in (RULE, '  ' + RULE, '  \u2500\u2500\u2500'):
             for after in ((), ('  ',), ('  ' + PROMPT,), ('  text',)):
@@ -371,6 +392,34 @@ class PrecedenceTests(ClassifierCase):
 
     def test_a_list_typed_into_the_box_is_not_a_spinner(self):
         self.check(TYPED, screen(PROMPT + 'notes', '  * later\u2026'))
+
+    def test_a_grey_prompt_sign_is_a_running_turn(self):
+        # Constructed from the capture of a running turn: a list of four rows under the spinner, no hint in the footer.
+        rows = capture('S08b-busy-streaming').split('\n')
+        rows[30:35] = [rows[34]] + ['  \u25fb step %d' % number for number in range(1, 5)]
+        self.check(BUSY, '\n'.join(rows), (36, 38))
+        rows[39] = rows[39].replace(' \u00b7 esc to interrupt'[1:], '')
+        self.assertNotIn('interrupt', rows[39])
+        self.check(BUSY, '\n'.join(rows), (36, 38))
+        # The same screen with the sign of an idle prompt: the colour alone tells them apart.
+        rows[37] = capture('S02-idle-after-reply').split('\n')[37]
+        self.check(EMPTY, '\n'.join(rows), (36, 38))
+
+    def test_a_grey_prompt_sign_is_busy_whatever_the_box_and_its_surroundings_are(self):
+        grey = E + '2m' + GLYPH + E + '0m\u00a0'
+        for content in ('', 'typed', E + '2mTry this' + E + '0m', PASTED):
+            for above in ((), ('\u273b Cooked for 2s \u00b7 done',), ('\u273b Thinking',), (RULE, PROMPT)):
+                with self.subTest(content=content, above=above):
+                    self.check(BUSY, screen(grey + content, above=above))
+                    self.check(BUSY, screen(grey + content, above=above, below=('* note',)))
+        for code in ('90', '38;5;244', '38;2;140;140;140'):
+            self.check(BUSY, screen(E + code + 'm' + GLYPH + E + '0m\u00a0'))
+        self.check(BUSY, bordered(E + '2m' + GLYPH + E + '0m'))
+        self.check(BUSY, '\n'.join([RULE[:40], grey, RULE[:39]]))
+        for code in ('39', '37', '97', '1'):
+            self.check(EMPTY, screen(E + code + 'm' + GLYPH + E + '0m\u00a0'))
+        # A dialog still wins: it needs a person.
+        self.check(DIALOG, screen(grey, below=('  enter to confirm \u00b7 esc to cancel',)))
 
     def test_the_region_starts_three_filled_rows_above_the_box(self):
         for line, state in ((BUSY_LINE, BUSY), ('  esc to cancel', DIALOG)):

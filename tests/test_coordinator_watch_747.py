@@ -9,6 +9,7 @@ skip with that reason when there is none.
 import ast
 import contextlib
 import copy
+import inspect
 import io
 import json
 import os
@@ -288,6 +289,21 @@ class FileTrustTests(Clean):
         for odd in ('relative', '/a/../b', '//a', '/a/', '/a\0', None):
             with self.assertRaises(trusted_files.Unsafe):
                 trusted_files.open_file(odd)
+
+    def test_each_directory_on_the_way_is_judged_by_its_owner_and_the_root_too(self):
+        path, real = self.put('file', 'x'), os.fstat
+        for label, place, change in (('another owner on the way', str(self.dir), {'st_uid': os.getuid() + 1}),
+                                     ('another owner of the root', '/', {'st_uid': os.getuid() + 1}),
+                                     ('a root that others can change', '/', {'st_mode': stat.S_IFDIR | 0o777})):
+            wanted = os.stat(place)
+            def fstat(fd):
+                info = real(fd)
+                if (info.st_dev, info.st_ino) != (wanted.st_dev, wanted.st_ino):
+                    return info
+                return mock.Mock(**dict({name: getattr(info, name) for name in ('st_dev', 'st_ino', 'st_uid', 'st_mode')}, **change))
+            with self.subTest(label=label), mock.patch.object(trusted_files.os, 'fstat', side_effect=fstat):
+                self.refused(path, 'directory')
+        os.close(trusted_files.open_file(path)[0])
 
     def test_a_write_replaces_the_file_whole_or_not_at_all(self):
         path = self.put('state', 'old')
@@ -630,8 +646,9 @@ class FakePane:
             self.box, self.style = (text if self.style else self.box + text), ''
         return self.answers['type']
 
-    def press_enter(self, binding, seconds):
+    def press_enter(self, binding, *row_and_seconds):
         self.calls.append(('enter', binding['pane_id']))
+        self.row = row_and_seconds[0]
         self.hooks.pop('enter', lambda: None)()
         if self.answers['enter'] != 'refused':
             self.keys.append('Enter')
@@ -839,6 +856,18 @@ class EnrollTests(Rig):
                 self.watch.enroll('kitco')
                 self.assertEqual(['- kitco: enrolled', '- kitco: up'], self.tick())
                 self.assertEqual(self.pane.pid, self.disk()['binding']['pane_pid'])
+
+
+    def test_a_harness_changed_in_the_config_is_down_until_it_is_enrolled(self):
+        self.enrolled()
+        self.config['coordinators']['kitco']['harness'] = 'other'
+        self.assertEqual(['! kitco: down (identity-changed) since %s' % iso(self.clocks.wall)], self.tick(self.new_watch()))
+        self.assertEqual(([], 'down'), (self.pane.keys, self.status()['state']))
+        self.pane.command = 'other'
+        self.assertEqual([], self.tick())
+        self.watch.enroll('kitco')
+        self.assertEqual(['- kitco: enrolled', '- kitco: up'], self.tick())
+        self.assertEqual('other', self.disk()['binding']['harness'])
 
 
 class DownTests(Rig):
@@ -1125,6 +1154,31 @@ class StateTests(Rig):
                 self.assertEqual([], [name for name in os.listdir(str(self.dir)) if name.startswith('.')])
                 (self.dir / 'gone').unlink()
 
+    def test_the_place_of_the_old_state_on_the_disk_may_be_used_again(self):
+        """A state write gives the state a new inode. When the status file then has the old one, it is no alias."""
+        self.enrolled()
+        self.due({})
+        self.tick()
+        state, status, kept = (str(self.dir / name) for name in ('watch.state', 'watch.status', 'kept'))
+        old, calls = os.stat(state).st_ino, []
+        flush, flush_directory = trusted_files.fsync_file, trusted_files.fsync_directory
+        def aside(fd):
+            flush(fd)
+            calls.append('file')
+            if len(calls) == 1:
+                os.rename(state, kept)
+        def back(fd):
+            flush_directory(fd)
+            calls.append('directory')
+            if len(calls) == 2:
+                os.rename(kept, status)
+                self.assertEqual(old, os.stat(status).st_ino)
+        with mock.patch.object(trusted_files, 'fsync_file', side_effect=aside), \
+                mock.patch.object(trusted_files, 'fsync_directory', side_effect=back):
+            self.assertEqual([], self.tick())
+        self.assertEqual(['file', 'directory'] * 2, calls)
+        self.assertEqual('up', self.status()['state'])
+
     def test_the_lock_is_let_go_whatever_happens(self):
         for name in ('_pass', '_write_status', '_load'):
             with self.subTest(name=name), mock.patch.object(coordinators.Watch, name, side_effect=KeyError(name)):
@@ -1377,6 +1431,8 @@ class SequenceTests(Rig):
                 ({'screen': captures['S09-busy-queued-message.txt']}, None),
                 # Round 4: the reviewer's screens, constructed from S02.
                 ({'screen': changed({35: '\u273b Thinking\u2026 4s'})}, None),
+                # Round 7: a running turn that shows only in the colour of the prompt sign.
+                ({'screen': changed({37: '\x1b[2m\u276f' + NBSP + '\x1b[0m'})}, None),
                 ({'screen': changed({37: '\u276f' + NBSP + 'mine\n\u2500\u2500\u2500\n\u276f' + NBSP})}, 'classifier-unknown')):
             with self.subTest(message=message, change=str(change)[-60:]):
                 self.setUp()
@@ -1554,6 +1610,22 @@ class SequenceTests(Rig):
             self.pane.hooks[number] = lambda: self.clocks.sleep(15)
         self.assertEqual(['! kitco: NOT-SUBMITTED pane-unreadable'], self.tick())
         self.assertEqual([TEXT], self.pane.keys)
+        # The last look itself was good, but it took so long that less than a second is left for Enter.
+        for left, keys in ((0.5, [TEXT]), (1, [TEXT, 'Enter'])):
+            with self.subTest(left=left):
+                self.setUp()
+                self.pane.hooks[4] = lambda: self.clocks.sleep(40 - left)
+                self.assertEqual(1, len(self.tick()))
+                self.assertEqual(keys, self.pane.keys)
+                self.assertEqual(left >= 1, self.attempt('outcome') != 'NOT-SUBMITTED pane-unreadable')
+
+    def test_enter_is_asked_for_with_the_row_that_must_be_on_the_screen(self):
+        for gap in (' ', NBSP):
+            with self.subTest(gap=gap):
+                self.setUp()
+                self.pane.gap = gap
+                self.assertEqual(['- kitco: nudge submitted'], self.tick())
+                self.assertEqual('\u276f' + gap + TEXT, self.pane.row)
 
     def test_the_intent_is_on_disk_before_each_key(self):
         seen = []
@@ -1690,6 +1762,128 @@ class SequenceTests(Rig):
         self.assertEqual(TEXT, nudge_messages.COORDINATOR_TEXTS['intake'])
         self.assertTrue(len(TEXT) == 56 and TEXT.isascii() and TEXT.isprintable())
         self.assertIsNone(nudge_messages.text_for('intake', nudge_messages.MESSAGE_SET))
+
+
+class Died(BaseException):
+    """The process ends here. No handler of the watch may take it for an error."""
+
+
+class SaidTests(Rig):
+    """An outcome is stored as not yet said, said, then marked: wherever the watch dies, somebody says it."""
+    ENDINGS = {
+        '! kitco: NOT-SUBMITTED still-in-box': lambda pane: setattr(pane, 'after_enter', 'stuck'),
+        '! kitco: possible-send': lambda pane: pane.answers.update(type='ambiguous'),
+        '! kitco: submit-unknown': lambda pane: pane.answers.update(enter='ambiguous'),
+        '! kitco: NOT-SUBMITTED enter-refused': lambda pane: pane.answers.update(enter='refused'),
+        '! kitco: NOT-SUBMITTED text-not-in-box': lambda pane: setattr(pane, 'lands', False),
+        '! kitco: NOT-SUBMITTED box-changed': lambda pane: pane.hooks.update(type=lambda: setattr(pane, 'box', 'mine ')),
+        '- kitco: nudge submitted': lambda pane: None}
+    #: What is said of an attempt whose end is not on the disk, by its phase.
+    OPEN = {'text-intent': 'possible-send', 'text-ambiguous': 'possible-send', 'text-sent': 'NOT-SUBMITTED interrupted',
+            'enter-intent': 'submit-unknown', 'enter-sent': 'submit-unknown', 'enter-ambiguous': 'submit-unknown'}
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(hasattr(coordinators.Watch, '_nudge'), 'nothing is typed yet')
+        self.enrolled()
+
+    @staticmethod
+    def about_the_nudge(lines):
+        return [line for line in lines if re.search('NOT-SUBMITTED|possible-send|submit', line)]
+
+    def dies(self, stop):
+        """One tick of a watch that ends at its ``stop``-th moment: after each file it wrote, before and after each
+        line. Returns the moments that came and the lines that were said."""
+        moments, said, write = [], [], trusted_files.write_atomic
+        def moment(name):
+            moments.append(name)
+            if len(moments) == stop:
+                raise Died(name)
+        def wrote(*args, **more):
+            write(*args, **more)
+            moment('wrote ' + os.path.basename(args[0]))
+        def log(line):
+            moment('before a line')
+            said.append(assert_report_line(self, line))
+            moment('after a line')
+        watch = self.new_watch()
+        watch.log = log
+        with mock.patch.object(trusted_files, 'write_atomic', side_effect=wrote):
+            try:
+                watch.tick()
+            except Died:
+                pass
+        self.clocks.sleep(30)
+        return moments, said
+
+    def test_each_outcome_is_said_wherever_the_watch_dies(self):
+        for name in ('fsync_file', 'fsync_directory'):  # many small runs, and no power is cut here
+            patch = mock.patch.object(trusted_files, name)
+            patch.start()
+            self.addCleanup(patch.stop)
+        for ending, prepare in self.ENDINGS.items():
+            self.setUp()
+            prepare(self.pane)
+            whole, said = self.dies(None)
+            self.assertEqual([ending], said)
+            self.assertIn('before a line', whole)
+            for stop in range(1, len(whole) + 1):
+                with self.subTest(ending=ending, stop=stop, moment=whole[stop - 1]):
+                    self.setUp()
+                    prepare(self.pane)
+                    moments, said = self.dies(stop)
+                    self.assertEqual(whole[:stop], moments)
+                    keys, attempt = list(self.pane.keys), self.disk()['attempt']
+                    want = ending if attempt['phase'] == 'done' else '! kitco: ' + self.OPEN[attempt['phase']]
+                    watch, later = self.new_watch(), []
+                    for _ in range(3):
+                        later += self.about_the_nudge(self.tick(watch))
+                    self.assertIn(want, said + later)
+                    self.assertLessEqual(len(later), 1)
+                    self.assertEqual(keys, self.pane.keys, 'a second key')
+                    self.assertTrue(self.attempt('said'))
+                    self.assertEqual([], self.about_the_nudge(self.tick(self.new_watch())))
+
+    def test_the_outcome_is_on_the_disk_as_not_said_until_the_line_is_out(self):
+        for ending, prepare in self.ENDINGS.items():
+            with self.subTest(ending=ending):
+                self.setUp()
+                prepare(self.pane)
+                seen = []
+                watch = self.new_watch()
+                watch.log = lambda line: seen.append((json.loads(line)['message'], self.attempt('said')))
+                watch.tick()
+                self.assertEqual([(ending, False)], seen)
+                self.assertTrue(self.attempt('said'))
+
+    def test_on_a_full_disk_an_open_attempt_is_said_once_and_then_every_six_hours(self):
+        self.pane.answers['type'] = 'ambiguous'
+        self.dies(2)  # what became of the text is on the disk, and nobody has said it
+        self.assertEqual(('text-ambiguous', False), (self.attempt('phase'), self.attempt('said')))
+        with mock.patch.object(trusted_files, 'fsync_file', side_effect=OSError('full')):
+            shown = [self.about_the_nudge(self.tick(after=1200)) for _ in range(20)]
+        self.assertEqual([number for number, lines in enumerate(shown) if lines], [0, 18])
+        self.assertEqual([['! kitco: possible-send']] * 2, [lines for lines in shown if lines])
+        # The disk is free again: the mark goes down, and the line is not said another time.
+        self.assertEqual([], self.about_the_nudge(self.tick()))
+        self.assertTrue(self.attempt('said'))
+        # The next attempt with the same end is another one. It is said at once.
+        self.pane.box = ''
+        self.assertEqual(['! kitco: possible-send'], self.about_the_nudge(self.tick()))
+
+    def test_a_disk_that_fills_up_right_after_the_line_does_not_bring_it_back_at_every_pass(self):
+        self.pane.after_enter = 'stuck'
+        real = trusted_files.fsync_file
+        def full(fd):
+            if self.lines:
+                raise OSError('full')
+            real(fd)
+        with mock.patch.object(trusted_files, 'fsync_file', side_effect=full):
+            first = self.tick()
+        with mock.patch.object(trusted_files, 'fsync_file', side_effect=OSError('full')):
+            later = [line for _ in range(5) for line in self.tick()]
+        self.assertEqual(['! kitco: NOT-SUBMITTED still-in-box'], self.about_the_nudge(first + later))
+        self.assertEqual([TEXT, 'Enter'], self.pane.keys)
 
 
 class HeldTests(Rig):
@@ -2037,6 +2231,25 @@ HARNESS = textwrap.dedent('''
 ''')
 
 
+#: The same program, which opens a dialog when it gets a signal, as a harness with work of its own may do at any time. The
+#: file ``answered`` beside it shows that an Enter reached the dialog.
+DIALOG_HARNESS = HARNESS.replace('draw()\nwhile True:', textwrap.dedent('''
+    import signal
+    draw_box, asking = draw, []
+    def draw():
+        if asking:
+            os.write(1, '\\x1b[2J\\x1b[HDo you want to proceed?\\r\\n\\u276f 1. Yes\\r\\n  2. No'.encode())
+        else:
+            draw_box()
+    def ask(number, frame):
+        asking.append(1)
+        draw()
+    signal.signal(signal.SIGUSR1, ask)
+    draw()
+    while True:''').lstrip()).replace("        if char == '\\r':\n", "        if asking:\n            open(__file__ + '.answered', 'w').close()\n"
+                                       "        elif char == '\\r':\n")
+
+
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
 class TmuxTypingTests(Clean):
     """The adapter on a private server: -L, and TMUX_TMPDIR in a directory of the test."""
@@ -2085,6 +2298,10 @@ class TmuxTypingTests(Clean):
         self.assertEqual('found', look.kind)
         return {'server_pid': look.server_pid, 'pane_id': look.pane_id, 'pane_pid': look.pane_pid, 'harness': look.command}
 
+    def enter(self, terminal, binding, row, seconds=5):
+        self.assertIn('row', inspect.signature(terminal.press_enter).parameters, 'Enter asks for no row yet')
+        return terminal.press_enter(binding, row, seconds)
+
     def test_what_a_target_answers(self):
         look = self.terminal().resolve()
         self.assertEqual(('found', False, 'cat'), (look.kind, look.dead, look.command))
@@ -2111,6 +2328,7 @@ class TmuxTypingTests(Clean):
                             ('error connecting to /y (No such file or directory)', 'unchecked'),
                             ('no server running on /x', 'no-server'), ('no server running on /y', 'unchecked'),
                             ('no server running on /x2', 'unchecked'), ('no server running on /x (really)', 'unchecked'),
+                            ('warning: no server running on /x', 'unchecked'),
                             ("can't find session: a", 'absent'), ("can't find window: a", 'absent'),
                             ("can't find pane: a", 'absent'), ("can't find client: a", 'unchecked')):
             with self.subTest(error=error):
@@ -2153,12 +2371,60 @@ class TmuxTypingTests(Clean):
         # The adapter's own target names another pane: only the bound one counts.
         self.start('b', 'cat')
         terminal = self.terminal('=b:')
-        binding, text = self.bind(self.terminal()), '-a  "b" $HOME; #{x} ~ \'c\' \\'
+        # Every sign that means something to a shell, to tmux's own language, to its formats or to its search.
+        binding, text = self.bind(self.terminal()), '-a  "b" $HOME; #{x} ~ \'c\' [d-f] (g|h) i*j? k+ {2,3} ^l$ #, 5% \\'
         self.assertEqual('typed', terminal.type_text(binding, text, 5))
         self.wait(lambda: text in self.tmux('capture-pane', '-p', '-t', '=a:'))
         self.assertEqual(1, self.tmux('capture-pane', '-p', '-t', '=a:').count(text))
-        self.assertEqual('typed', terminal.press_enter(binding, 5))
+        for other in (text[:-1], text + '.', text.replace('k', 'l'), text.replace('*', 'i'), text.replace('5%', '5')):
+            self.assertEqual('refused', self.enter(terminal, binding, other), other)
+        self.assertEqual('typed', self.enter(terminal, binding, text))
         self.wait(lambda: self.tmux('capture-pane', '-p', '-t', '=a:').count(text) == 2)
+
+    def test_enter_goes_only_while_the_row_with_our_line_is_on_the_screen(self):
+        row, rule = '\u276f' + NBSP + TEXT, '\u2500' * 90
+        def bordered(row):
+            return '\u256d' + rule + '\u256e\n\u2502 ' + row + ' ' * (89 - len(row)) + '\u2502\n\u2570' + rule + '\u256f'
+        dialog = 'Do you want to proceed?\n\u276f 1. Yes\n  2. No'
+        cases = (
+            ('the line in the box', '\n'.join([rule, row + '   ', rule]), row, 'typed'),
+            ('the line in the transcript and in the box', '\n'.join(['\u276f ' + TEXT, rule, row, rule]), row, 'typed'),
+            ('a box with sides', bordered('\u276f ' + TEXT), ' \u276f ' + TEXT, 'typed'),
+            ('a dialog in front', dialog, row, 'refused'),
+            ('a dialog below the transcript', '\u276f ' + TEXT + '\n\n' + dialog, row, 'refused'),
+            ('the line only in the transcript', '\n'.join(['\u276f ' + TEXT, rule, '\u276f' + NBSP, rule]), row, 'refused'),
+            ('the words with no prompt sign', TEXT, row, 'refused'),
+            ('one more letter', '\n'.join([rule, row + 'x', rule]), row, 'refused'),
+            ('something before it', '\n'.join([rule, 'x' + row, rule]), row, 'refused'),
+            ('a side on the right only', '\n'.join([rule, row + ' |', rule]), row, 'refused'),
+            ('a side on the left only', '\n'.join([rule, '|' + row, rule]), row, 'refused'),
+            ('a dot that is no dot', '\n'.join([rule, row.replace('.', '!'), rule]), row, 'refused'),
+            ('only above the screen', '\n'.join([row] + [''] * 40), row, 'refused'),
+            ('an empty screen', '', row, 'refused'))
+        for number, (label, shown, wanted, answer) in enumerate(cases):
+            with self.subTest(label=label):
+                self.put('screen', shown + '\nready')
+                session = 'r%d' % number
+                self.start(session, 'sh', '-c', 'cat %s; exec cat' % (self.dir / 'screen'))
+                self.wait(lambda: 'ready' in self.tmux('-u', 'capture-pane', '-p', '-t', '=%s:' % session))
+                terminal = self.terminal('=%s:' % session)
+                self.assertEqual(answer, self.enter(terminal, self.bind(terminal), wanted))
+
+    def test_a_search_that_says_nothing_is_no_enter(self):
+        # A tmux that does not know the search answers with nothing at all where a number belongs.
+        terminal = self.terminal()
+        binding, row = self.bind(terminal), '\u276f' + NBSP + TEXT
+        self.assertEqual('typed', terminal.type_text(binding, row, 5))
+        self.wait(lambda: row in self.tmux('-u', 'capture-pane', '-p', '-t', '=a:'))
+        real = terminal._call
+        def older(args, seconds):
+            changed = [arg.replace('#{C', '#{no_such_name') for arg in args]
+            self.assertNotEqual(changed, list(args), 'Enter does not ask what is on the screen')
+            return real(changed, seconds)
+        terminal._call = older
+        self.assertEqual('refused', self.enter(terminal, binding, row))
+        terminal._call = real
+        self.assertEqual('typed', self.enter(terminal, binding, row))
 
     def test_the_guard_refuses_on_any_one_difference_for_both_keys(self):
         self.start('b', 'cat')
@@ -2166,7 +2432,10 @@ class TmuxTypingTests(Clean):
         good, other = self.bind(terminal), self.bind(self.terminal('=b:'))
         def on(*args):
             return lambda: self.tmux(*args)
-        nothing = on('list-sessions')
+        nothing, row = on('list-sessions'), '\u276f' + NBSP + 'line'
+        for binding, session in ((good, '=a:'), (other, '=b:')):
+            self.assertEqual('typed', terminal.type_text(binding, row, 5))
+            self.wait(lambda: row in self.tmux('-u', 'capture-pane', '-p', '-t', session))
         cases = [('the server', {'server_pid': '1'}, nothing, nothing), ('the pane', {'pane_id': '%999'}, nothing, nothing),
                  ('the process', {'pane_pid': other['pane_pid']}, nothing, nothing),
                  ('the harness', {'harness': 'claude'}, nothing, nothing),
@@ -2179,13 +2448,13 @@ class TmuxTypingTests(Clean):
             with self.subTest(label=label):
                 before()
                 binding = dict(good, **change)
-                self.assertEqual(['refused', 'refused'], [terminal.type_text(binding, 'zz', 5), terminal.press_enter(binding, 5)])
+                self.assertEqual(['refused', 'refused'], [terminal.type_text(binding, 'zz', 5), self.enter(terminal, binding, row)])
                 after()
-                self.assertEqual('typed', terminal.type_text(good, '', 5))
+                self.assertEqual(['typed', 'typed'], [terminal.type_text(good, '', 5), self.enter(terminal, good, row)])
         self.tmux('set-option', '-w', '-t', '=a:', 'remain-on-exit', 'on')
         os.kill(int(good['pane_pid']), signal.SIGKILL)
         self.wait(lambda: terminal.resolve().dead)
-        self.assertEqual(['refused', 'refused'], [terminal.type_text(good, 'zz', 5), terminal.press_enter(good, 5)])
+        self.assertEqual(['refused', 'refused'], [terminal.type_text(good, 'zz', 5), self.enter(terminal, good, row)])
         self.assertNotIn('zz', self.tmux('capture-pane', '-p', '-t', '=a:') + self.tmux('capture-pane', '-p', '-t', '=b:'))
 
     def test_the_guard_names_the_pane_itself(self):
@@ -2205,7 +2474,7 @@ class TmuxTypingTests(Clean):
                              (('error', ''), 'ambiguous'), (('absent', ''), 'ambiguous')):
             with self.subTest(answer=answer):
                 terminal._call = lambda args, seconds: answer
-                self.assertEqual((want, want), (terminal.type_text(binding, 'x', 5), terminal.press_enter(binding, 5)))
+                self.assertEqual((want, want), (terminal.type_text(binding, 'x', 5), self.enter(terminal, binding, 'x')))
         slow = supervisor.TmuxTerminal('%1', tmux=self.put('slow', '#!/bin/sh\nexec sleep 5\n', 0o700))
         self.assertEqual('ambiguous', slow.type_text(binding, 'x', 0.2))
         odd = supervisor.TmuxTerminal('%1', tmux=self.put('odd', '#!/bin/sh\nprintf "orchestra-typed\\377"\n', 0o700))
@@ -2246,8 +2515,9 @@ class TmuxTypingTests(Clean):
         self.assertEqual('human-active', coordinators.judge_shot(self.shot(terminal, binding), binding, time.time(), 64))
         self.assertIsNone(coordinators.judge_shot(self.shot(terminal, binding), binding, time.time() + 60, 64))
 
-    def test_a_whole_nudge_into_a_program_that_draws_the_box(self):
-        self.put('harness.py', HARNESS)
+    def watching(self, program):
+        """``(watch, its terminal, its lines)`` for one coordinator that runs ``program`` and has an item that is due."""
+        self.put('harness.py', program)
         self.start('kitco', sys.executable, str(self.dir / 'harness.py'))
         self.wait(lambda: '\u276f' in self.tmux('-u', 'capture-pane', '-p', '-t', '=kitco:'))
         name = self.terminal('=kitco:').resolve().command
@@ -2259,9 +2529,28 @@ class TmuxTypingTests(Clean):
                                              'due_file': str(self.dir / 'due'), 'intake_log': str(self.dir / 'log')}}}
         path = self.put('nudge.json', config)
         supervisor.load_config(path)
-        lines = []
-        watch = coordinators.Watch(config, path, {'kitco': self.terminal('=kitco:')}, time.time, log=lines.append)
+        lines, terminal = [], self.terminal('=kitco:')
+        watch = coordinators.Watch(config, path, {'kitco': terminal}, time.time, log=lines.append)
         watch.init_state()
+        return watch, terminal, lines
+
+    def test_a_dialog_that_opens_after_the_last_look_gets_no_enter(self):
+        watch, terminal, lines = self.watching(DIALOG_HARNESS)
+        press = terminal.press_enter
+        def late(binding, *rest):
+            os.kill(int(binding['pane_pid']), signal.SIGUSR1)
+            self.wait(lambda: 'proceed' in self.tmux('capture-pane', '-p', '-t', '=kitco:'))
+            return press(binding, *rest)
+        terminal.press_enter = late
+        for _ in range(2):
+            watch.tick()
+        time.sleep(0.3)  # an Enter that was sent has arrived by now
+        self.assertFalse((self.dir / 'harness.py.answered').exists(), 'the dialog was answered')
+        self.assertEqual(['- kitco: enrolled', '! kitco: NOT-SUBMITTED enter-refused'],
+                         [assert_report_line(self, line) for line in lines])
+
+    def test_a_whole_nudge_into_a_program_that_draws_the_box(self):
+        watch, _terminal, lines = self.watching(HARNESS)
         for _ in range(3):
             watch.tick()
         self.assertEqual(['- kitco: enrolled', '- kitco: nudge submitted'], [assert_report_line(self, line) for line in lines])
