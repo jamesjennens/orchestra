@@ -10,6 +10,7 @@ This folder holds `orc.sh`, the office helper script. It sits beside the office 
 
 The first run of `sh orc.sh` writes `orc.conf` beside it, with defaults, and stops. Read it and change what is wrong.
 
+- `BASE`, the folder that `setup` installs into, must be writable by its own account only: a start under systemd refuses a folder that others can write, and names the `chmod go-w` that puts it right.
 - `GITDIR` is empty by default. Leave it empty when `git` is already on PATH. Otherwise set it to the folder that holds git on that machine. No default folder is shipped.
 - `PEER` is the ssh name of the other machine: the spare, on the primary; the primary, on the spare. `PEER_ORC` is the path of `orc.sh` on that machine. Both are empty by default; `ship` and `take-over` refuse until both are set. An older orc.conf may call them `SPARE` and `SPARE_ORC`. `PEER` holds only letters, digits, dots, dashes, `@` and colons, and never begins with a dash.
 - `SINGLE_MACHINE` is `no`. Set it to `yes` only on an installation with one machine and no spare. With `PEER` empty, the primary starts only when it says `yes`.
