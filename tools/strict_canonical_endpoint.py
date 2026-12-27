@@ -324,8 +324,12 @@ def materialize(args, attachments, tmp):
 
 def configured_operators(root):
     """The operator list, by the kit's one reader of it, as ``endpoint.py`` reads it (kittrial-x6yr)."""
-    from admin import operators
-    return operators(root)
+    import admin
+    try:
+        return admin.operators(root)
+    except RecursionError as error:
+        # Nested too deeply, so damaged. This try can go when the kit's own reader raises that class (kittrial-lmf4).
+        raise admin.ConfigurationUnreadable(str(error)) from None
 
 
 def configured_verifiers(root):
@@ -370,8 +374,12 @@ def dispatch(canonical, request, tmp, run=None):
         if not args or args[0] not in ALLOWED:
             raise ValueError('Command is outside the contributor interface')
         # endpoint.py's refusal of a machine record sent as a comment (kittrial-x6yr), before its text is in any file.
-        from reserved_comments import (attachment_value_refusal, check_raw_request, comment_target, operator_only_in_args,
-                                       raw_file_flag_in_args)
+        from reserved_comments import check_raw_request, comment_target, operator_only_in_args, raw_file_flag_in_args
+        try:
+            from reserved_comments import attachment_value_refusal
+        except ImportError:                    # a revision that predates it (kittrial-5bb.517) refuses nothing by it
+            def attachment_value_refusal(args, attachments):
+                return None
         # First its refusals of flags, in its order and words: a flag that takes the attachment as its value hides the
         # text from the check of the text.
         if operator_only_in_args(args) is not None:
