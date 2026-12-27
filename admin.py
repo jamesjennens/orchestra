@@ -71,7 +71,8 @@ BACKUP_FUTURE_SECONDS=600
 #: rightly leaves byte-identical, were complete then — so this file carries the run's own
 #: outcome instead: the time, each project copied with the generation copied, each project
 #: skipped and why, and which completeness record the skipped projects' copies belong to. Every
-#: run (full or partial) writes it, so it never describes a superseded run. ``backup-copy`` writes it only
+#: run (full or partial) writes it, and takes along in ``kept`` the entry of an earlier run for each copy that
+#: still stands there and that it did not replace. ``backup-copy`` writes it only
 #: at the operator's off-machine destination; ``restore-new`` reads it in ``backups/`` when a copy was put
 #: back there, for the parts that failed in the backup that was copied (kittrial-qq4o).
 BACKUP_COPY_RUN_NAME='backup-copy-run.json'
@@ -7879,6 +7880,8 @@ def backup_status_record(results,scope,generated_at,http_state=None):
             entry['completed_at']=item['completed_at']
             entry['pair']={'native':'backups/'+item['name'],
                            'coordination':'backups/'+item['name']+'.coordination.json'}
+            if item.get('coordination_sha256') is not None:
+                entry['coordination_sha256']=item['coordination_sha256']
             if item.get('rooms') is not None:
                 entry['rooms']=item['rooms']
             if item.get('interviews') is not None:
@@ -7941,6 +7944,9 @@ def validate_backup_status(record,writing=False):
                 raise ValueError('Complete backup status for %s must name the pair %s'%(name,expected))
             if 'reason' in entry:
                 raise ValueError('Complete backup status for %s must not carry a failure reason'%name)
+            if 'coordination_sha256' in entry and not (isinstance(entry['coordination_sha256'],str)
+                                                       and re.fullmatch(r'[0-9a-f]{64}',entry['coordination_sha256'])):
+                raise ValueError('Backup status coordination_sha256 for %s is not a sha256'%name)
             degraded=entry.get('degraded')
             if degraded is not None and (not isinstance(degraded,str) or not degraded.strip()):
                 raise ValueError('Degraded backup status for %s needs a nonempty message'%name)
@@ -8018,7 +8024,7 @@ def validate_backup_status(record,writing=False):
             reason=entry.get('reason')
             if not isinstance(reason,str) or not reason.strip():
                 raise ValueError('Backup status for %s must say why it is not complete'%name)
-            if 'completed_at' in entry or 'pair' in entry:
+            if 'completed_at' in entry or 'pair' in entry or 'coordination_sha256' in entry:
                 raise ValueError('Incomplete backup status for %s must not carry a completion'%name)
             if 'degraded' in entry:
                 raise ValueError('Incomplete backup status for %s must not carry a degraded message'%name)
@@ -8620,12 +8626,13 @@ def backup_copy_full_record(path):
             if isinstance(value,str):described[key]=value
     return described
 
-def backup_copy_run_record(full_record,copied,skipped,all_or_nothing,generated_at,left=()):
+def backup_copy_run_record(full_record,copied,skipped,all_or_nothing,generated_at,left=(),kept=()):
     """The schema-1 record of ONE off-machine copy run, to publish beside the full record.
 
     ``status`` is ``partial`` exactly when a project was skipped, or a part was left: ``left`` names each
     part that was not copied (``part``, ``reason`` and the project's ``name`` where it has one; the web state
-    has none), whose older copy at the destination was not touched (kittrial-qq4o). ``full_record`` names the
+    has none), whose older copy at the destination was not touched (kittrial-qq4o). ``kept`` holds the entries of
+    earlier runs for the copies that still stand there (``kept_copy_entries``). ``full_record`` names the
     completeness record already at the destination (never this run's, unless this run published
     one), ``failed_parts_recorded`` says that an entry of ``copied`` without ``failed_parts`` had no failed part
     (a record of an older kit does not say so), and ``note`` says in words which record the skipped projects'
@@ -8652,7 +8659,39 @@ def backup_copy_run_record(full_record,copied,skipped,all_or_nothing,generated_a
             'generated_at':generated_at,'all_or_nothing':bool(all_or_nothing),
             'copied':copied,'skipped':skipped,'full_record':full_record,'note':note,'failed_parts_recorded':True}
     if left:record['left']=list(left)
+    if kept:
+        record['note']=(note.replace('The copies of the skipped projects at','The copies of the skipped projects that kept '
+                                     'does not name at',1)
+                        +' What kept names is here as an earlier run copied it; its entry is that of that run.')
+        record['kept']=list(kept)
     return record
+
+def validate_copy_entry(item,field,seen):
+    """Validate one entry of ``copied`` or ``kept`` in a copy-run record; ``seen`` has the names so far."""
+    if not isinstance(item,dict):raise ValueError('Backup-copy run %s entry must be an object'%field)
+    name=item.get('name')
+    try:validate_name(name)
+    except (TypeError,ValueError):raise ValueError('Backup-copy run %s name is invalid: %r'%(field,name)) from None
+    if name in seen:raise ValueError('Backup-copy run record repeats project '+name)
+    seen.add(name)
+    generation=item.get('generation')
+    if not isinstance(generation,dict):
+        raise ValueError('Backup-copy run %s entry for %s must carry its generation'%(field,name))
+    digest=generation.get('coordination_sha256')
+    if not isinstance(digest,str) or not re.fullmatch(r'[0-9a-f]{64}',digest):
+        raise ValueError('Backup-copy run generation for %s needs the coordination sidecar sha256'%name)
+    completed=generation.get('completed_at')
+    if completed is not None and not real_utc_timestamp(completed):
+        raise ValueError('Backup-copy run generation completed_at must be a UTC timestamp or absent for %s'%name)
+    if 'failed_parts' in item:
+        parts=item['failed_parts'];known=[words for _,words in BACKUP_PARTS]
+        if not isinstance(parts,list) or not parts or not all(
+                isinstance(part,dict) and part.get('part') in known
+                and isinstance(part.get('reason'),str) and part['reason'].strip() for part in parts):
+            raise ValueError('Backup-copy run failed_parts of %s must name known parts (%s), each with its reason'
+                             %(name,', '.join(known)))
+        if len({part['part'] for part in parts})!=len(parts):
+            raise ValueError('Backup-copy run failed_parts of %s names a part twice'%name)
 
 def validate_backup_copy_run(record):
     """Validate a run record before it is written, so a destination never gets one that lies.
@@ -8661,7 +8700,8 @@ def validate_backup_copy_run(record):
     runtime, so it is checked with the same strictness as the other schema-1 records: a known
     kind and status, a real UTC time, a status that agrees with whether anything was skipped,
     no repeated project, and a generation or a reason for every entry. ``failed_parts`` of a copied
-    project, when there, names known parts, each once and with its reason (kittrial-qq4o).
+    project, when there, names known parts, each once and with its reason. An entry of ``kept`` is checked
+    as one of ``copied``, and no project stands in both (kittrial-qq4o).
     """
     if not isinstance(record,dict):raise ValueError('Backup-copy run record must be an object')
     if record.get('schema_version')!=1:raise ValueError('Backup-copy run record schema_version must be 1')
@@ -8686,31 +8726,12 @@ def validate_backup_copy_run(record):
     if (record.get('status')=='partial')!=(len(skipped)+len(left)>0):
         raise ValueError('Backup-copy run record status must be partial exactly when a project was skipped or a part left')
     seen=set()
-    for item in copied:
-        if not isinstance(item,dict):raise ValueError('Backup-copy run copied entry must be an object')
-        name=item.get('name')
-        try:validate_name(name)
-        except (TypeError,ValueError):raise ValueError('Backup-copy run copied name is invalid: %r'%(name,)) from None
-        if name in seen:raise ValueError('Backup-copy run record repeats project '+name)
-        seen.add(name)
-        generation=item.get('generation')
-        if not isinstance(generation,dict):
-            raise ValueError('Backup-copy run copied entry for %s must carry its generation'%name)
-        digest=generation.get('coordination_sha256')
-        if not isinstance(digest,str) or not re.fullmatch(r'[0-9a-f]{64}',digest):
-            raise ValueError('Backup-copy run generation for %s needs the coordination sidecar sha256'%name)
-        completed=generation.get('completed_at')
-        if completed is not None and not real_utc_timestamp(completed):
-            raise ValueError('Backup-copy run generation completed_at must be a UTC timestamp or absent for %s'%name)
-        if 'failed_parts' in item:
-            parts=item['failed_parts'];known=[words for _,words in BACKUP_PARTS]
-            if not isinstance(parts,list) or not parts or not all(
-                    isinstance(part,dict) and part.get('part') in known
-                    and isinstance(part.get('reason'),str) and part['reason'].strip() for part in parts):
-                raise ValueError('Backup-copy run failed_parts of %s must name known parts (%s), each with its reason'
-                                 %(name,', '.join(known)))
-            if len({part['part'] for part in parts})!=len(parts):
-                raise ValueError('Backup-copy run failed_parts of %s names a part twice'%name)
+    for item in copied:validate_copy_entry(item,'copied',seen)
+    if 'kept' in record:
+        if not isinstance(record['kept'],list) or not record['kept']:
+            raise ValueError('Backup-copy run record kept must list the entries of earlier runs, or be absent')
+        earlier=set(seen)                       # a skipped project may be here, a copied one not
+        for item in record['kept']:validate_copy_entry(item,'kept',earlier)
     for item in skipped:
         if not isinstance(item,dict):raise ValueError('Backup-copy run skipped entry must be an object')
         name=item.get('name')
@@ -8738,22 +8759,57 @@ def copied_failed_parts(entry):
            for words,reason in failed_backup_parts(entry)]
     return {'failed_parts':parts} if parts else {}
 
+def copy_run_entries(folder):
+    """``[entry]``: what ``folder/backup-copy-run.json`` says of each project, ``copied`` first, then ``kept``.
+
+    Only entries that say whether a part failed: the record of an older kit does not. A record that is missing, a
+    link, unreadable or invalid has none: never raises.
+    """
+    try:
+        record=record_json.loads(read_regular_text(Path(folder)/BACKUP_COPY_RUN_NAME,raw=True))
+        validate_backup_copy_run(record)
+    except (OSError,ValueError,RecursionError):return []
+    return [entry for entry in record['copied']+record.get('kept',[])
+            if 'failed_parts' in entry or 'failed_parts_recorded' in record]
+
+def kept_copy_entries(destination,copied):
+    """The entries of earlier runs for the copies at ``destination`` that a run which copied ``copied`` left there.
+
+    Read before the record is replaced. An entry is kept only while the sidecar that stands there is the one it
+    names, over any number of runs (kittrial-qq4o)."""
+    kept=[]
+    for entry in copy_run_entries(destination):
+        if entry['name'] in copied:continue
+        try:same=file_sha256(destination/(entry['name']+'.coordination.json'))==entry['generation']['coordination_sha256']
+        except (OSError,ValueError):same=False
+        if same:kept.append({key:entry[key] for key in ('name','generation','failed_parts') if key in entry})
+    return kept
+
 def copied_backup_entry(root,source):
     """What ``backups/backup-copy-run.json`` says of ``source``, or None when it does not speak for the backup there.
 
     A copy that was put back brings the record of the last copy run. Its entry counts only for the pair whose
-    coordination sidecar has the recorded SHA-256, and only if it says whether a part failed (a record of an
-    older kit does not). A record that is missing, a link, unreadable or invalid is no entry: never raises.
+    coordination sidecar has the recorded SHA-256, and not after an own backup of that same sidecar that is newer
+    (``own_backup_is_newer``). Never raises.
     """
+    entry=next((item for item in copy_run_entries(root/'backups') if item['name']==source),None)
+    if entry is None:return None
     try:
-        record=record_json.loads(read_regular_text(root/'backups'/BACKUP_COPY_RUN_NAME,raw=True))
-        validate_backup_copy_run(record)
-        entry=next((item for item in record['copied'] if item['name']==source),None)
-        if entry is None or not ('failed_parts' in entry or 'failed_parts_recorded' in record):return None
         sidecar,_=coordination_sidecar_source(root,source)
         if sidecar is None or file_sha256(sidecar)!=entry['generation']['coordination_sha256']:return None
-        return entry
-    except (OSError,ValueError,RecursionError):return None
+    except (OSError,ValueError):return None
+    return None if own_backup_is_newer(root,source,entry['generation']) else entry
+
+def own_backup_is_newer(root,source,generation):
+    """Whether ``backup-status.json`` records a complete backup of ``source``, of the sidecar in ``generation`` and later.
+
+    All three must be shown: without the SHA-256 (an older kit), or without a later time, the copy entry decides."""
+    try:entry=next((item for item in read_backup_status(root)['projects'] if item['name']==source),None)
+    except (OSError,ValueError):return False
+    if entry is None or entry['status']!='complete':return False
+    if entry.get('coordination_sha256')!=generation['coordination_sha256']:return False
+    own,copied=utc_epoch(entry['completed_at']),utc_epoch(generation.get('completed_at'))
+    return own is not None and copied is not None and own>copied
 
 def copy_destination_path(value):
     """Validate the operator's off-machine copy destination.
@@ -9137,11 +9193,12 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
         # remove it. The run's own outcome goes into the run record published beside it: the
         # time, each project copied with its generation, each project skipped with its reason,
         # and which completeness record the skipped projects' copies belong to. Every run writes
-        # it, so it never describes a superseded run.
+        # it; what it takes along from the record it replaces is in kept, for the copies that still stand.
         try:
             run_record=backup_copy_run_record(backup_copy_full_record(target_status),copied_meta,
                                               [{'name':name,'reason':reason} for name,reason in skipped],
-                                              all_or_nothing,generated_at,left)
+                                              all_or_nothing,generated_at,left,
+                                              kept_copy_entries(destination,copied))
             run_record['http_state']=http_state_copied
             validate_backup_copy_run(run_record)
             _atomic_write_bytes(staging/BACKUP_COPY_RUN_NAME,
@@ -10703,6 +10760,10 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
         complete,reason=backup_pair_state(root,name)
         if complete:
             entry={'name':name,'status':'complete','completed_at':utc_stamp()}
+            # kittrial-qq4o: which sidecar this run made, so that a restore can tell this backup from a copy that
+            # was put back. A sidecar that cannot be read a second time leaves the field out: no proof, no claim.
+            with contextlib.suppress(OSError,ValueError):
+                entry['coordination_sha256']=file_sha256(root/'backups'/(name+'.coordination.json'))
             _,degraded_fault=guidance_backup_pair(path)
             if degraded_fault:entry['degraded']=degraded_fault
             rooms_entry=rooms_status_entry(root,name)
