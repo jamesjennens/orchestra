@@ -207,6 +207,8 @@ def main():
         run = {'schema_version': 1, 'kind': 'backup-copy-run', 'status': 'partial' if skipped else 'complete',
                'generated_at': now(), 'all_or_nothing': False, 'copied': copied, 'skipped': skipped,
                'full_record': full, 'note': 'fixture run record', 'http_state': http}
+        if flag('failed-parts-recorded'):
+            run['failed_parts_recorded'] = True         # kittrial-qq4o: without it, the record of an older kit
         (dest / 'backup-copy-run.json').write_text(json.dumps(run))
         if flag('unreadable-copy'):
             os.chmod(str(dest / projects[0] / 'native.bin'), 0)
@@ -852,6 +854,32 @@ class Receive(ShipRig):
         result = self.s.run('receive', stamp, stdin=self.bundle(stamp, extra))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.copies(), [])
+
+    def test_a_copy_record_with_the_failed_parts_passes_ship_and_receive(self):
+        """kittrial-qq4o; the other tests of ship and receive have the record of an older kit, without the field."""
+        (self.rig.fake / 'failed-parts-recorded').write_text('')
+        result = self.p.run('ship')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(len(self.copies()), 1)
+        run = json.loads((self.s.base / 'copies' / self.copies()[0] / 'backup-copy-run.json').read_text())
+        self.assertIs(True, run['failed_parts_recorded'])
+
+        def parts(value):
+            def change(src):
+                run = json.loads((src / 'backup-copy-run.json').read_text())
+                run['copied'][0]['failed_parts'] = value
+                (src / 'backup-copy-run.json').write_text(json.dumps(run))
+                subprocess.run('find . -type f ! -path ./SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS',
+                               shell=True, cwd=str(src), check=True)
+            return change
+        kept = self.copies()
+        for stamp, value, code in (('20991231T000000Z', [{'part': 'task files', 'reason': 'x'}], 0),
+                                   ('20991231T000001Z', [{'part': 'rooms', 'reason': 'x'}], 1)):
+            with self.subTest(failed_parts=value):
+                result = self.s.run('receive', stamp, stdin=self.bundle(stamp, parts(value)))
+                self.assertEqual(code, min(result.returncode, 1), text(result))
+                kept += [stamp] if code == 0 else []
+                self.assertEqual(sorted(kept), sorted(self.copies()))
 
     def test_a_partial_copy_run_is_refused(self):
         stamp = '20261222T120000Z'

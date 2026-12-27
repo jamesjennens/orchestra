@@ -15,6 +15,8 @@ P12 restore-new says that the task files of the backup failed, and does not end 
 P13 backup ends with 0, with 3 when only a part beside the pairs failed, and with 1 when a pair or the web state did.
 P14 restore-new ends with 4 when a part of the backup failed or could not be placed, with 3 for rights alone.
 P15 the nightly unit copies after 0, 1 and 3: a bad project does not keep the healthy ones from being copied.
+P16 restore-new from an off-machine copy knows the failed parts of what was copied, from backup-copy-run.json; that
+    record speaks only for the pair whose coordination sidecar it names, and a later good copy ends the warning.
 
 Everything goes through the commands (admin.py, office_service.health, office_verify) on a scratch runtime;
 bd and the native sync are stood in, so no database is needed.
@@ -1094,9 +1096,280 @@ class NightlyUnit(CopyLeavesWhatIsBad):
         self.assertEqual(before, self.tree(*kept))
 
 
-# The two classes reuse the helpers of their parents, not their tests.
-for _case, _parent in ((RestoreCodes, RestoreSaysTheAge), (NightlyUnit, CopyLeavesWhatIsBad)):
-    for _name in [name for name in dir(_parent) if name.startswith('test_') and name not in vars(_case)]:
+class OffMachineCopy(RestoreCodes, NightlyUnit):
+    """P16: what restore-new says on another machine that has only the off-machine copy."""
+
+    OLD, NEW = 'the disk was full last week', 'no space left on the disk'
+
+    def pair(self, name):
+        super().pair(name)
+        path = self.backups / (name + '.coordination.json')     # each generation has its own sidecar, as a real one has
+        path.write_text(json.dumps(dict(json.loads(path.read_text(encoding='utf-8')), generation=self.day.decode())),
+                        encoding='utf-8')
+
+    def night(self, day, bad=(), task_files=(), interviews=()):
+        """``backup --all`` and ``backup-copy``; ``bad`` projects have no complete pair of this night."""
+        self.day = day.encode() + b' '
+        self.target = Path(self.temp.name) / 'off-machine'
+
+        def project(root, name):
+            if name in bad:
+                raise RuntimeError('native sync failed')
+            self.pair(name)
+            if name in interviews:
+                admin._record_interviews_backup_outcome(error=self.NEW)
+            return 'native output for ' + name
+
+        def files(root, name):
+            if name in task_files:
+                raise OSError(self.NEW)
+            return {'files': 0, 'bytes': 0, 'records': 0, 'problems': [], 'absent': True}
+        with mock.patch.object(admin, 'backup_project', side_effect=project), \
+                mock.patch.object(admin, 'backup_task_files', side_effect=files):
+            self.assertEqual(1 if bad else 3 if task_files or interviews else 0, self.admin('backup', '--all')[0])
+        copied, _, err = self.admin('backup-copy', str(self.target))
+        self.assertEqual(bool(bad), copied != 0, err)
+
+    def copy_record(self, change=None):
+        """The copy record at the destination, after ``change``."""
+        path = self.target / admin.BACKUP_COPY_RUN_NAME
+        record = json.loads(path.read_text(encoding='utf-8'))
+        if change is not None:
+            change(record)
+            path.write_text(json.dumps(record), encoding='utf-8')
+        return record
+
+    def copied(self, name, record=None):
+        return next(item for item in (record or self.copy_record())['copied'] if item['name'] == name)
+
+    def full_record_says(self, **parts):
+        """The completeness record at the destination, as a full copy left it: these parts of alpha failed."""
+        path = self.target / admin.BACKUP_STATUS_NAME
+        record = json.loads(path.read_text(encoding='utf-8'))
+        entry = next(item for item in record['projects'] if item['name'] == 'alpha')
+        for part in ('task_files', 'interviews'):
+            entry.pop(part, None)
+        entry.update({part: {'status': 'failed', 'reason': reason} for part, reason in parts.items()})
+        record['status'] = 'incomplete' if parts else 'complete'
+        path.write_text(json.dumps(record), encoding='utf-8')
+
+    def elsewhere(self, name='alpha', *extra):
+        """``restore-new NAME fresh`` in a new runtime whose backups/ is the off-machine copy."""
+        home = self.root, self.backups
+        other = Path(self.temp.name) / 'other'
+        shutil.rmtree(str(other), ignore_errors=True)
+        (other / 'projects').mkdir(parents=True)
+        pipes = [path.name for path in self.target.iterdir() if path.is_fifo()]     # copytree refuses a pipe
+        shutil.copytree(str(self.target), str(other / 'backups'), symlinks=True, ignore=lambda *_: pipes)
+        for pipe in pipes:
+            os.mkfifo(str(other / 'backups' / pipe))
+        self.root, self.backups = other, other / 'backups'
+        try:
+            self.deployment(unit='none', port='3306')
+
+            def made(root, project, **options):
+                (root / 'projects' / project).mkdir(parents=True)
+            with mock.patch.object(admin, 'add_project', side_effect=made), \
+                    mock.patch.object(admin, 'run_bd', side_effect=lambda root, project, args, **more: 'restored'):
+                self.code, out, err = self.admin('restore-new', name, 'fresh', *extra)
+        except Exception as error:
+            self.fail('the restore stopped: %r' % error)
+        finally:
+            self.root, self.backups = home
+        self.assertIn('Restored only into the newly created project', out, err)
+        return out, err
+
+    def assert_clean(self, name='alpha'):
+        out, err = self.elsewhere(name)
+        self.assertEqual(0, self.code, err)
+        self.assertNotIn('failed', out + err)
+
+    def test_a_partial_copy_with_failed_task_files(self):
+        self.night('first')
+        self.night('second', bad=['beta'], task_files=['alpha'])
+        self.assertEqual('partial', self.copy_record()['status'])
+        _, err = self.elsewhere()
+        self.assert_parts(err, 'failed part of alpha: task files (no space left on the disk)')
+        self.assertRegex(err, r'WARNING: .*alpha.*task files failed \(no space left on the disk\)')
+        self.assert_clean('gamma')
+        self.assert_clean('beta')
+
+    def test_a_partial_copy_with_failed_interviews(self):
+        self.night('first')
+        self.interviews('alpha.interviews.last-complete.json')
+        self.night('second', bad=['beta'], interviews=['alpha'])
+        out, err = self.elsewhere()
+        self.assert_parts(err, 'failed part of alpha: interviews (no space left on the disk)')
+        self.assertIn('from backups/alpha.interviews.last-complete.json (previous complete generation; latest '
+                      'interviews backup failed: no space left on the disk)', out)
+        self.assert_clean('gamma')
+        _, err = self.elsewhere('alpha', '--without-interviews')
+        self.assertEqual(0, self.code, err)
+        self.assertNotIn('failed part of', err)
+
+    def test_a_full_copy_names_the_failed_parts_too(self):
+        self.night('first', task_files=['alpha'], interviews=['alpha', 'gamma'])
+        record = self.copy_record()
+        self.assertEqual('complete', record['status'])
+        self.assertEqual([{'part': 'task files', 'reason': self.NEW}, {'part': 'interviews', 'reason': self.NEW}],
+                         self.copied('alpha', record).get('failed_parts'))
+        self.assertEqual([{'part': 'interviews', 'reason': self.NEW}], self.copied('gamma', record).get('failed_parts'))
+        self.assertNotIn('failed_parts', self.copied('beta', record))
+        (self.target / admin.BACKUP_STATUS_NAME).unlink()
+        self.assert_parts(self.elsewhere()[1], 'failed part of alpha: interviews (no space left on the disk)',
+                          'failed part of alpha: task files (no space left on the disk)')
+
+    def test_a_later_good_copy_ends_the_warning(self):
+        self.night('first', task_files=['alpha'], interviews=['alpha'])
+        self.assert_parts(self.elsewhere()[1], 'failed part of alpha: interviews (no space left on the disk)',
+                          'failed part of alpha: task files (no space left on the disk)')
+        self.interviews('alpha.interviews.json', 'alpha.interviews.last-complete.json')
+        self.night('second', bad=['beta'])
+        status = json.loads((self.target / admin.BACKUP_STATUS_NAME).read_text(encoding='utf-8'))
+        self.assertEqual('failed', status['projects'][0]['task_files']['status'], 'the full record is the older one')
+        self.assert_clean()
+        self.assertIn('from backups/alpha.interviews.json (current generation)', self.elsewhere()[0])
+
+    def test_the_age_is_that_of_the_copied_backup(self):
+        self.night('first')
+        self.night('second', bad=['beta'])
+        now = time.time()
+
+        def older(record):
+            for item in record['copied']:
+                item['generation']['completed_at'] = stamp(now - 5 * HOUR - 90)
+        self.copy_record(older)
+        path = self.target / admin.BACKUP_STATUS_NAME
+        status = json.loads(path.read_text(encoding='utf-8'))
+        for entry in status['projects']:
+            entry['completed_at'] = stamp(now - 50 * HOUR - 90)
+        path.write_text(json.dumps(status), encoding='utf-8')
+        self.assertRegex(self.elsewhere()[0], r'5 h 01 min old; completed_at in backups/backup-copy-run\.json')
+        self.assertRegex(self.elsewhere('beta')[0], r'50 h 01 min old; completed_at in backups/backup-status\.json')
+
+    def test_the_record_speaks_only_for_the_sidecar_it_names(self):
+        """In both directions: neither its failure nor its silence counts for another pair of that name."""
+        def other(record):
+            self.copied('alpha', record)['generation']['coordination_sha256'] = 'a' * 64
+        self.night('first')
+        self.night('second', bad=['beta'], task_files=['alpha'])
+        self.copy_record(other)
+        self.assert_clean()
+        self.night('third')
+        self.copy_record(other)
+        self.full_record_says(task_files=self.OLD)
+        self.assert_parts(self.elsewhere()[1], 'failed part of alpha: task files (the disk was full last week)')
+
+    def test_the_last_complete_sidecar_is_the_one_compared_when_the_restore_reads_it(self):
+        self.night('first')
+        self.night('second', bad=['beta'], task_files=['alpha'])
+        bundle = self.target / 'alpha.coordination.json'
+        shutil.copy2(str(bundle), str(self.target / admin.last_complete_sidecar_path(self.root, 'alpha').name))
+        bundle.write_text('{"schema_version": 1, "status": "pending"}', encoding='utf-8')
+        self.assert_parts(self.elsewhere()[1], 'failed part of alpha: task files (no space left on the disk)')
+
+    def bad_records(self):
+        """``(what, how)``: ``how`` spoils the copy record at the destination."""
+        path = self.target / admin.BACKUP_COPY_RUN_NAME
+
+        def text(value):
+            return lambda: path.write_text(value, encoding='utf-8')
+
+        def parts(value):
+            return lambda: self.copy_record(lambda record: self.copied('alpha', record).update(failed_parts=value))
+
+        def older():
+            """As an older kit wrote it: nothing in it says whether a part failed."""
+            def change(record):
+                for item in record['copied']:
+                    item.pop('failed_parts', None)
+                for key in set(record) - {'schema_version', 'kind', 'status', 'generated_at', 'all_or_nothing', 'copied',
+                                          'skipped', 'full_record', 'note', 'http_state', 'left'}:
+                    del record[key]
+            admin.validate_backup_copy_run(self.copy_record(change))
+
+        def link():
+            os.replace(str(path), str(path) + '.real')
+            path.symlink_to(path.name + '.real')
+
+        def folder():
+            path.unlink()
+            path.mkdir()
+
+        def pipe():
+            path.unlink()
+            os.mkfifo(str(path))
+        good = {'part': 'task files', 'reason': 'x'}
+        yield 'an older kit', older
+        yield 'missing', path.unlink
+        yield 'no JSON', text('{')
+        yield 'no UTF-8', lambda: path.write_bytes(b'\xff\xfe{}')
+        yield 'deeply nested', text('[' * 100000)
+        yield 'a list', text('[]')
+        yield 'another kind', lambda: self.copy_record(lambda record: record.update(kind='x'))
+        yield 'a link', link
+        yield 'a folder', folder
+        yield 'a pipe', pipe
+        for what, value in (('an unknown part', [{'part': 'rooms', 'reason': 'x'}]), ('a part twice', [good, good]),
+                            ('no reason', [{'part': 'task files'}]), ('a reason that is no text', [dict(good, reason=1)]),
+                            ('an empty reason', [dict(good, reason=' ')]), ('a part that is no text', [dict(good, part=[])]),
+                            ('text for the parts', 'task files'), ('an object for the parts', good),
+                            ('a text in the list', ['task files']), ('nothing', None), ('an empty list', [])):
+            yield 'failed parts: ' + what, parts(value)
+
+    def test_a_bad_copy_record_counts_as_none_and_the_status_decides(self):
+        """The record says the contrary of backup-status.json each time, so the answer shows which one was asked."""
+        for says in ('failed', 'good'):
+            self.night('first ' + says, task_files=['alpha'] if says == 'good' else ())
+            self.full_record_says(**({'task_files': self.OLD} if says == 'failed' else {}))
+            saved = Path(self.temp.name) / ('saved ' + says)
+            self.target.rename(saved)
+            for what, spoil in self.bad_records():
+                with self.subTest(status=says, copy_record=what):
+                    shutil.rmtree(str(self.target), ignore_errors=True)
+                    shutil.copytree(str(saved), str(self.target))
+                    spoil()
+                    _, err = self.elsewhere()
+                    if says == 'failed':
+                        self.assert_parts(err, 'failed part of alpha: task files (the disk was full last week)')
+                    else:
+                        self.assertEqual(0, self.code, err)
+            shutil.rmtree(str(self.target))
+        # Without a status record either, the restore goes on as before.
+        shutil.copytree(str(saved), str(self.target))
+        for name in (admin.BACKUP_COPY_RUN_NAME, admin.BACKUP_STATUS_NAME):
+            (self.target / name).unlink()
+        self.assert_clean()
+
+    def test_the_validator_checks_the_field(self):
+        self.night('first', task_files=['alpha'])
+        good = self.copy_record()
+        self.assertEqual([{'part': 'task files', 'reason': self.NEW}], self.copied('alpha', good).get('failed_parts'))
+        admin.validate_backup_copy_run(good)
+        for what, spoil in self.bad_records():
+            if what.startswith('failed parts: '):
+                with self.subTest(what):
+                    spoil()
+                    with self.assertRaisesRegex(ValueError, 'alpha'):
+                        admin.validate_backup_copy_run(self.copy_record())
+
+    def test_a_reason_from_the_copy_record_stays_printable_and_on_its_line(self):
+        self.night('first', interviews=['alpha'])
+        reason = 'one\nfailed part of beta: interviews (x) \ud800\x1b[31m'
+        self.copy_record(lambda record: self.copied('alpha', record).update(
+            failed_parts=[{'part': 'interviews', 'reason': reason}]))
+        out, err = self.elsewhere()
+        self.assert_parts(err, 'failed part of alpha: interviews (one failed part of beta: interviews (x) [31m)')
+        for text in (out, err):
+            text.encode('utf-8')
+            self.assertNotIn('\x1b', text)
+
+
+# The classes reuse the helpers of their parents, not their tests.
+for _case, _parents in ((RestoreCodes, (RestoreSaysTheAge,)), (NightlyUnit, (CopyLeavesWhatIsBad,)),
+                        (OffMachineCopy, (RestoreCodes, NightlyUnit))):
+    for _name in [name for _parent in _parents for name in dir(_parent)
+                  if name.startswith('test_') and name not in vars(_case)]:
         setattr(_case, _name, None)
 
 
