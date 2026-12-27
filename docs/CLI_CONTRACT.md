@@ -556,7 +556,7 @@ refused with exit code 2, because its text is not known before the write.
 A new text wakes the assignee of an open decision; a change of a closed or unassigned decision
 wakes nobody.
 
-No write through the kit ends the versions of a decision. An `update` with `--no-history`,
+No single write through the kit ends the versions of a decision. An `update` with `--no-history`,
 `--history`, `--ephemeral` or `--persistent` is refused with exit code 2 when the row is a decision
 before or after the write, also when no text changes: whatever value the flag is given, the tracker
 keeps no version of the row from then on. A `create` with `--no-history` or `--ephemeral` is refused
