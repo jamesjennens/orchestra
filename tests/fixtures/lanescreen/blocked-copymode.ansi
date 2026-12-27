@@ -1,0 +1,40 @@
+
+  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command [0m[39m[49m
+
+[97m●[39m started
+
+[2m[37m✻[0m[39m[49m [2m[37mCrunched for 1s · done 7:28 AM[0m[39m[49m
+
+[37m[40m❯ [97mWrite about 250 words on why terminals use escape codes. No tools.[39m
+[49m
+[97m●[39m Terminals use escape codes because the terminal and the program share a single stream of bytes. The early hardware was
+  built around serial lines, where text went out one byte at a time and there was no separate channel for commands. To
+  position the cursor, change colours, or clear the screen, the program had to send those instructions inside the same
+  stream as the text. Escape codes are how it does that.
+
+  ASCII reserved only 32 control characters, such as carriage return, line feed and bell, and those were not enough for
+  a full-screen display. So the escape character (ESC, byte 0x1B) was used as a prefix. When a terminal sees ESC, it
+  reads the following bytes as a command rather than as printable text. For example, [97mESC[2J[39m clears the screen and
+  [97mESC[31m[39m switches to red. Standards such as ECMA-48 and ANSI X3.64 formalised the scheme, and the DEC VT100 popularised
+  it, so many later terminal emulators still follow its conventions.
+
+  Escape codes made terminals cheap and flexible. Any link that carried text, including serial cables, telnet and SSH,
+  could carry full-screen interfaces without extra hardware. Programs did not need to know the terminal's exact model
+  either. Databases such as terminfo and termcap map a terminal name to the codes it understands, so one program can
+  drive many devices.
+
+  The design has costs. Output containing stray escape bytes, such as from a binary file, can scramble the screen or
+  change the terminal's state. Untrusted text can also carry sequences that set the window title or, in some terminals,
+  write to the clipboard. Modern tools often strip or escape control sequences from untrusted input for this reason.
+
+[2m[37m✻[0m[39m[49m [2m[37mCogitated for 4s · done 7:29 AM[0m[39m[49m
+
+[37m[40m❯ [97mUse the AskUserQuestion tool to ask me one question: red or blue? Wait for my answer.[39m
+[49m
+[37m●[39m Declined to answer Claude's questions:
+[2m[37m  ⎿  [0m[37m[49m· Red or blue? (Red / Blue)[39m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ 
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [37m⏸ manual mode on[2m · [0m[36m[49m1 shell[2m[37m · ↓ to manage[0m[39m[49m

@@ -1,0 +1,40 @@
+
+[93m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m [1m[93mAccessing[0m[39m[49m [1m[93mworkspace:[0m[39m[49m
+
+ [1m/TASK/work/probe[0m[39m[49m
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ [1m[93m⚠[0m[39m[49m [1m[93mThis[0m[39m[49m [1m[93mfolder[0m[39m[49m [1m[93mconfigures[0m[39m[49m [1m[93mhooks[0m[39m[49m [1m[93mthat[0m[39m[49m [1m[93mcan[0m[39m[49m [1m[93mrun[0m[39m[49m [1m[93mcommands[0m[39m[49m [1m[93mwithout[0m[39m[49m [1m[93masking,[0m[39m[49m [1m[93mdeclared[0m[39m[49m [1m[93min[0m[39m[49m [1m[93m.claude/settings.json[0m[39m[49m
+
+ Trusting this folder loads .claude/settings.json (runs commands).
+ [2m[37mSecurity guide[0m[39m[49m
+
+ [97m❯[39m [97mNo,[39m [97mexit[39m
+   Yes, I trust this folder
+
+ [2m[37mEnter[0m[39m[49m [2m[37mto[0m[39m[49m [2m[37mconfirm[0m[39m[49m [2m[37m·[0m[39m[49m [2m[37mEsc[0m[39m[49m [2m[37mto[0m[39m[49m [2m[37mcancel[0m[39m[49m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

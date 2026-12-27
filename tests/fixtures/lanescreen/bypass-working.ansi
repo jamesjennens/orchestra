@@ -1,0 +1,40 @@
+
+[31m ▐[40m▛███▛█[39m[49m   [1mClaude Code[0m[39m[49m [2m[37mv2.1.332[0m[39m[49m
+[31m▝▜[40m█████[49m█▀[39m  [2m[37mOpus 5.6 · PLAN[0m[39m[49m
+[31m ▝▝   ▝▝ [39m  [2m[37m/TASK/work/recb[0m[39m[49m
+
+[31m▎[39m [31m[✻][2m[37m [0m[31m[49m[✻][2m[37m [0m[31m[49m[✻][2m[37m · NOTICE-SCRUBBED[0m[39m[49m
+
+[37m[40m❯ [97mWrite about 300 words on why terminals have tab stops. No tools.[39m
+
+[97m[49m●[39m Terminals have tab stops because typewriters did. On a mechanical typewriter, lining up columns by tapping the space
+  bar was slow and error-prone, so manufacturers added a tabulator: small movable stops set along the carriage. Pressing
+  the Tab key released the carriage, which slid until it hit the next stop. The name comes from "tabulate," to arrange
+  in tables, which was exactly the job.
+
+  Teleprinters inherited the idea, and character codes followed. ASCII assigned horizontal tab the value 9, alongside
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                                                          [2m[37mctrl+y to paste deleted text[0m[39m[49m
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[2m❯ [0m[39m[49m
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [95m⏵⏵ bypass permissions on[2m[37m (shift+tab to cycle) · esc to interrupt[0m[39m[49m

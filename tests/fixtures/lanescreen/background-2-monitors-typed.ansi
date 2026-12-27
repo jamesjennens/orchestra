@@ -1,0 +1,40 @@
+  [37mand prompt injection before executing. Actions Claude identifies as safe are executed, while actions Claude [39m
+  [37midentifies as risky are blocked and Claude may try a different approach. Ideal for long-running tasks. Claude [39m
+  [37mcan make mistakes that allow harmful commands to run, it's recommended to only use in isolated environments. [39m
+  [37mShift+Tab to change mode.[39m
+
+[37m●[39m [37mSession was started with bypass permissions, so plan mode won't ask before most edits or commands. Start a new[39m
+  [37msession without bypass permissions for prompts in plan mode.[39m
+
+[37m[40m❯ [97mUse the Monitor tool twice, as two separate monitors, each watching for at most 4 minutes until a file exists in the [39m
+  [97mcurrent folder: one for a.txt and one for b.txt (until-loops that sleep 5 seconds). Start both, reply with the word [39m
+  [97mwatching, and end your turn without waiting.[39m
+
+[32m[49m●[39m [1mMonitor[0m[39m[49m(a.txt to appear in the current folder)
+[2m[37m  ⎿  [0m[39m[49mMonitor started [2m[37m· task b5yni34br · timeout 4m[0m[39m[49m
+[2m[37m  ⎿  Allowed by auto mode[0m[39m[49m
+
+[32m●[39m [1mMonitor[0m[39m[49m(b.txt to appear in the current folder)
+[2m[37m  ⎿  [0m[39m[49mMonitor started [2m[37m· task bj7f6jqgw · timeout 4m[0m[39m[49m
+[2m[37m  ⎿  Allowed by auto mode[0m[39m[49m
+
+[97m●[39m watching
+
+[2m[37m✻[0m[39m[49m [2m[37mBaked for 5s · done 9:12 AM[0m[39m[49m
+
+[32m●[39m Background command "Sleep for 140 seconds in the background" completed (exit code 0)
+
+[97m●[39m The [97msleep 140[39m task finished with exit code 0. The [97msleep 150[39m task and both file monitors haven't reported back yet.
+
+[2m[37m✻[0m[39m[49m [2m[37mWorked for 1s · done 9:14 AM[0m[39m[49m
+
+[32m●[39m Background command "Sleep for 150 seconds in the background" completed (exit code 0)
+
+[97m●[39m The [97msleep 150[39m task also finished with exit code 0. Only the monitors for [97ma.txt[39m and [97mb.txt[39m are still running.
+
+[2m[37m✻[0m[39m[49m [2m[37mCogitated for 1s · done 9:14 AM · 2 monitors still running[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ note with monitors
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [93m⏵⏵ auto mode on[2m[37m · [0m[36m[49m2 monitors[39m

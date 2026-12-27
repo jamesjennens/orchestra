@@ -1,0 +1,40 @@
+[31m ▝▝   ▝▝ [39m  [2m[37m/TASK/work/rec[0m[39m[49m
+
+[31m▎[39m NOTICE-SCRUBBED NOTICE-SCRUBBED
+  [2m[37m1 more notice hidden[0m[39m[49m [2m[37m(ctrl+o to expand)[0m[39m[49m
+
+[37m[40m❯ [97mWrite about 300 words on why terminals have a cursor. No tools.[39m
+[49m
+[97m●[39m A terminal has a cursor because text needs a location. When you press a key, the character must land somewhere, and on
+  a grid of perhaps two thousand identical cells, nothing about the screen itself says where. The cursor answers that
+  question before you have to ask it.
+
+  Early teletypes didn't need one. They printed on paper, and the print head was a physical object whose position showed
+  you where the next letter would go. When video terminals replaced paper in the 1960s and 70s, that mechanical cue
+  disappeared. Designers put it back as a mark on the glass: an underline or a solid block, often blinking so the eye
+  could find it in a field of static text. The word itself is older, from the Latin for "runner", and had already been
+  used for the sliding part of a slide rule.
+
+  The cursor also serves the machine. A terminal receives a stream of bytes, one after another, and most of them carry
+  no address. The letter "A" arrives with no instruction about where to put it, so the terminal must remember a current
+  position, draw there, and advance. Carriage return, line feed, and backspace are all defined by how they move that
+  position. The visible cursor is this internal state made visible.
+
+  Once programs could move the cursor deliberately, the screen stopped being a scroll and became a canvas. Escape
+  sequences such as those of the VT100 let software jump to any row and column and redraw only what had changed. Editors
+  like vi, along with file managers and system monitors, depend on this. Many hide the cursor while painting, then
+  restore it where your attention belongs.
+
+  It also carries quieter signals. A cursor waiting after a prompt suggests that the system is ready for you. A changed
+  shape can indicate insert mode rather than command mode.
+
+  So the cursor is a small agreement between person and program: both know where "here" is, and what happens next will
+  happen there.
+
+[2m[37m✻[0m[39m[49m [2m[37mCooked for 6s · done 8:19 AM[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ typed with status line
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [2m[37mprobe-status-line[0m[39m[49m
+  [93m⏵⏵ auto mode on[2m[37m (shift+tab to cycle)[0m[39m[49m
