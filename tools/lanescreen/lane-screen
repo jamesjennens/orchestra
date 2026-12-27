@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""lane-screen: what a lane's terminal shows, read from its screen only (kittrial-v0ym S1). See README.md."""
+import sys
+if sys.version_info < (3, 10):
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
+    sys.stderr.write('lane-screen needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
+                     'Nothing was carried out. Run it with Python 3.10 or newer.\n'
+                     % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+    sys.exit(2)
+sys.dont_write_bytecode = True  # it writes no file: also no .pyc in a writable checkout (A-12)
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import screen_state  # noqa: E402
+
+if __name__ == '__main__':
+    sys.exit(screen_state.main())

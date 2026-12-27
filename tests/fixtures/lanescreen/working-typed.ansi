@@ -1,0 +1,40 @@
+  Meanwhile, the ANSI X3.64 standard defined a common set of sequences, and DEC's popular VT100, released in 1978,
+  helped make that style dominant. Today's terminal emulators are software imitations of these machines, which is why
+  many still identify themselves as descendants of the VT100 or xterm.
+
+  The approach has survived because in-band signaling is remarkably practical. Escape codes work over anything that
+  carries bytes: a serial cable, a pseudo-terminal, an SSH session. The remote program needs no graphics library, and
+  any language that can print a string can produce color. New features, such as 24-bit color and clickable hyperlinks,
+  can be added as new sequences, which well-behaved older terminals often ignore.
+
+  The costs come from the same source. Because commands and text share a channel, redirecting colored output to a file
+  can fill it with clutter like [97m^[[31m[39m, so many programs check whether they are writing to a terminal first. Printing
+  untrusted data can be a security risk, since it may contain sequences that manipulate the display. Even the Escape key
+  is ambiguous: arrow keys also send sequences beginning with byte 27, so programs often wait briefly to see whether
+  more bytes follow.
+
+  Escape codes are a compromise from the serial-line era, kept alive by simplicity and compatibility.
+
+[2m[37m✻[0m[39m[49m [2m[37mSautéed for 8s · done 8:10 AM[0m[39m[49m
+
+[37m[40m❯ [97mRun the shell command sleep 45 in the foreground (not in the background), then reply with the word done.[39m
+
+[49m  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command · [0m[95m[49m1 failed[2m[37m [0m[39m[49m
+
+[97m●[39m I couldn't run it: this environment blocks a standalone [97msleep 45[39m in the foreground, so the 45-second wait didn't
+  happen. The block message also says not to work around it by chaining shorter sleeps, so I stopped there.
+
+  You have two ways to get the wait:
+  - [1mRun it yourself:[0m[39m[49m type [97m! sleep 45[39m at the prompt to run it in this session.
+  - [1mLet me run it in the background:[0m[39m[49m I'd start [97msleep 45[39m there and reply "done" when it finishes.
+
+[2m[37m✻[0m[39m[49m [2m[37mBrewed for 3s · done 8:10 AM[0m[39m[49m
+
+[95m[40m! [97msleep 50[39m
+[2m[37m[49m  ⎿  Running… (10s)[0m[39m[49m
+     [2m[37m(ctrl+b ctrl+b (twice) to run in background)[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[2m❯ [0m[39m[49ma draft while busy
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [93m⏵⏵ auto mode on[2m[37m (shift+tab to cycle)[0m[39m[49m

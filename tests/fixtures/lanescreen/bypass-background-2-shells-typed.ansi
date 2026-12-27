@@ -1,0 +1,40 @@
+  mattered when files lived on paper tape or small disks.
+
+  When video terminals replaced paper, they kept the behavior so existing software would continue to work. Models such
+  as DEC's VT100 stored tab stops as settable positions. A program could set a stop at the cursor's column with the
+  sequence [97mESC H[39m and clear stops with [97mESC [ g[39m. Modern terminal emulators still honor these sequences, and the Unix [97mtabs[39m
+  command uses such controls to configure them.
+
+  The usual default, a stop every eight columns, became a convention through early hardware and Unix, whose terminal
+  driver could expand tabs into spaces for devices lacking tab support. Eight is also convenient in binary: finding the
+  next stop takes only simple bit operations.
+
+  Today, tab stops survive mostly through compatibility. Tools like [97mls[39m may emit tabs to align output, and tab-separated
+  text still looks roughly tabular when printed. The weakness is just as old: if an entry runs past its stop, the
+  following columns shift out of line. For that reason, many modern programs calculate widths and pad with spaces
+  instead.
+
+[2m[37m✻[0m[39m[49m [2m[37mCooked for 7s · done 9:11 AM
+
+[0m[37m[40m❯ [97mStart the shell command sleep 150 as a background task (run_in_background), then reply with the word started. Do not [39m
+  [97mwait for it.[39m
+[49m
+  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command [0m[39m[49m
+
+[97m●[39m started
+
+[2m[37m✻[0m[39m[49m [2m[37mBrewed for 1s · done 9:11 AM
+
+[0m[37m[40m❯ [97mStart one more background task (run_in_background) with the shell command sleep 140, then reply with the word [39m
+  [97mstarted. Do not wait for it.[39m
+[49m
+  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command [0m[39m[49m
+
+[97m●[39m started
+
+[2m[37m✻[0m[39m[49m [2m[37mWorked for 1s · done 9:11 AM · 2 shells still running[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ note with two
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [95m⏵⏵ bypass permissions on[2m[37m · [0m[36m[49m2 shells[39m
