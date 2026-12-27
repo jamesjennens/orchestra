@@ -9,6 +9,9 @@
 * ruling 4: one sentence and exit code 1, no traceback;
 * ruling 5: the host rule independent_approval, written through one shared function with the lock and the audit.
 
+Round 3 (r3p..: its properties and points, r3m..: mutants of the review before): the second look under the service's
+lock, an end for every trial of bd, a trial that cannot be made, and nothing changed through a link.
+
 The orc.sh side (P1 through setup, P7, P8, P9) is in tests/test_office_orc_sh.py. Everything here runs with
 stand-in programs in a temporary folder; nothing needs a real bd or dolt.
 """
@@ -564,25 +567,21 @@ class SlowBd(BootstrapRig):
         self.assertIsNone(self.attempt(self.first)[1])
         before = tree(self.root)
         with self.slow('bd'):
-            said, error = self.attempt(self.second)
-        self.assertIsNone(error, said)
+            said = self.refused(self.second)
         self.assertEqual(tree(self.root), before, 'a bd that is only slow was replaced')
-        about = [line for line in said.splitlines() if 'did not answer in time' in line]
-        self.assertEqual(len(about), 1, said)
-        self.assertIn('kept', about[0])
+        for words in ('bd did not answer', '60 seconds', 'nothing was replaced'):
+            self.assertIn(words, said)
 
     def test_p1_a_new_bd_that_does_not_answer_in_time_replaces_nothing(self):
         self.assertIsNone(self.attempt(self.first)[1])
         before = tree(self.root)
         with self.slow('.bd.new'):
-            said, error = self.attempt(self.second)
-        self.assertIsNone(error, said)
+            said = self.refused(self.second)
         after = tree(self.root)
         after.pop('office-service.lock', None)
         self.assertEqual(after, before)
-        about = [line for line in said.splitlines() if 'did not answer in time' in line]
-        self.assertEqual(len(about), 1, said)
-        self.assertIn('kept', about[0])
+        for words in ('bd did not answer', '60 seconds', 'nothing was replaced'):
+            self.assertIn(words, said)
 
     def test_p1_a_machine_without_room_for_a_process_says_nothing_about_bd(self):
         self.assertIsNone(self.attempt(self.first)[1])
@@ -594,9 +593,10 @@ class SlowBd(BootstrapRig):
                 raise OSError(11, 'Resource temporarily unavailable (fixture)')
             return real(command, *args, **kwargs)
         with mock.patch.object(subprocess, 'run', run):
-            said, error = self.attempt(self.second)
-        self.assertIsNone(error, said)
+            said = self.refused(self.second)
         self.assertEqual(tree(self.root), before, 'a bd that could not be tried was replaced')
+        self.assertIn('bd did not answer', said)
+        self.assertNotIn('60 seconds', said)
 
     def test_p1_the_try_leaves_the_runtime_as_it_was_its_times_too(self):
         self.pins(release=self.STARTS + b'# release\n')
@@ -773,6 +773,477 @@ class DamagedReceipt(BootstrapRig):
                 before = tree(self.root)
                 self.assertIn('bd.receipt.json is damaged', self.refused(self.second))
                 self.assertEqual(tree(self.root), before)
+
+
+class ThirdRound(BootstrapRig):
+    """Round 3: helpers for what is tried, when, and what a refusal leaves; no tests of its own."""
+
+    OLD, NEW = 'bd', '.bd.new'
+
+    def unchanged(self, assets, *said):
+        """A replacement that is refused in one sentence, and the runtime (but for the empty lock file) as it was."""
+        before = tree(self.root)
+        answer = self.refused(assets)
+        after = tree(self.root)
+        after.pop('office-service.lock', None)
+        before.pop('office-service.lock', None)
+        self.assertEqual(after, before)
+        for words in said:
+            self.assertIn(words, answer)
+        return answer
+
+    def watched(self, seen, then=None):
+        """subprocess.run that adds (program, limit, the service's lock) of every bd that is started to ``seen``, and
+        calls ``then(program)`` after it ended."""
+        real = subprocess.run
+
+        def run(command, *args, **kwargs):
+            name = Path(str(command[0])).name
+            if name not in (self.OLD, self.NEW):
+                return real(command, *args, **kwargs)
+            seen.append((name, kwargs.get('timeout'), self.lock_state()))
+            try:
+                return real(command, *args, **kwargs)
+            finally:
+                if then is not None:
+                    then(name)
+        return mock.patch.object(subprocess, 'run', run)
+
+    def lock_state(self):
+        lock = self.root/'office-service.lock'
+        if not lock.is_file():
+            return 'free'
+        fd = os.open(str(lock), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 'held'
+        finally:
+            os.close(fd)
+        return 'free'
+
+
+class SecondLook(ThirdRound):
+    """P1: whether bd is replaced is decided by a look and a trial made under the lock of the service."""
+
+    def setUp(self):
+        super().setUp()
+        self.starts_now = self.base/'starts-now'
+        self.pins(release=('#!/bin/sh\n[ -e "%s" ] && exit 0\necho "GLIBC_2.34 not found" >&2\nexit 127\n'
+                           % self.starts_now).encode())
+        self.first = self.assets(self.base/'release-1', self.release)
+        self.second = self.assets(self.base/'release-2', self.static)
+        self.assertIsNone(self.attempt(self.first)[1])
+
+    def test_r3p1_the_program_is_tried_again_under_the_lock(self):
+        seen = []
+        with self.watched(seen):
+            said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        self.assertEqual([(name, lock) for name, _, lock in seen],
+                         [('bd', 'free'), ('bd', 'held'), ('.bd.new', 'held')])
+        self.assertEqual(self.receipt(self.root)['pin'], 'bd_static')
+
+    def test_r3p1_a_bd_that_starts_at_the_second_trial_is_kept(self):
+        before = tree(self.root)
+        with self.watched([], lambda name: self.starts_now.write_text('')):
+            said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        after = tree(self.root)
+        after.pop('office-service.lock', None)
+        self.assertEqual(after, before, 'a bd that starts was replaced')
+
+    def test_r3p1_a_program_that_was_changed_after_the_first_look_is_not_overwritten(self):
+        foreign = b'#!/bin/sh\nexit 3 # somebody else\n'
+        with self.watched([], lambda name: (self.root/'bin'/'bd').write_bytes(foreign)):
+            said, error = self.attempt(self.second)
+        self.assertEqual((self.root/'bin'/'bd').read_bytes(), foreign, 'a foreign program was replaced')
+        self.assertIsInstance(error, SystemExit, said)
+        self.assertIn('Binary/pin mismatch', str(error))
+        self.assertEqual(self.receipt(self.root)['pin'], 'bd')
+
+
+class EveryTrialEnds(ThirdRound):
+    """P2: every start of bd has the limit; no answer ends prepare with 1, one sentence, and no second wait."""
+
+    def setUp(self):
+        super().setUp()
+        import office_service
+        self.office_service = office_service
+        self.ctl = self.base/'ctl'
+        self.ctl.mkdir()
+        self.pins(static=FAKE_BD.replace('@PY@', sys.executable).encode(),
+                  dolt=FAKE_DOLT.replace('@PY@', sys.executable).encode())
+        self.first = self.assets(self.base/'release-1', self.release)
+        self.second = self.assets(self.base/'release-2', self.static)
+        env = mock.patch.dict(os.environ, {'FAKE_CTL': str(self.ctl)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def prepare(self, assets):
+        """office_service.py prepare with these archives: (exit code, stdout, the lines on stderr)."""
+        real = self.bootstrap.install
+
+        def install(root, asset_dir=None):
+            with self.lock_patch():
+                return real(root, asset_dir=assets)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch('office_service.admin.install_binaries', side_effect=install), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.office_service.main(['prepare', '--root', str(self.root), '--db-port', '13399'])
+        return code, out.getvalue(), err.getvalue().strip().splitlines()
+
+    def no_answer(self, done):
+        code, _, lines = done
+        self.assertEqual(code, 1, done)
+        self.assertEqual(len(lines), 1, lines)
+        for words in ('bd did not answer', 'nothing was replaced', 'run it again when the machine is less busy'):
+            self.assertIn(words, lines[0])
+        no_raw_error(self, lines[0])
+        return lines[0]
+
+    def finished(self, bd):
+        """A finished runtime that carries the release bd with the bytes ``bd``."""
+        import shutil
+        shutil.rmtree(str(self.root), ignore_errors=True)
+        self.pins(release=bd, static=FAKE_BD.replace('@PY@', sys.executable).encode(),
+                  dolt=FAKE_DOLT.replace('@PY@', sys.executable).encode())
+        self.first = self.assets(self.base/'release-1', self.release)
+        self.second = self.assets(self.base/'release-2', self.static)
+        self.assertEqual(self.prepare(self.second)[0], 0)
+        self.assertFalse((self.root/MARK).exists())
+        for path in (self.root/'bin'/'bd', self.root/'bin'/'bd.receipt.json'):
+            path.unlink()
+        self.assertIsNone(self.attempt(self.first)[1])
+
+    def test_r3p2_every_start_of_bd_has_the_limit(self):
+        for state in ('fresh', 'again', 'replaced'):
+            with self.subTest(prepare=state):
+                if state == 'replaced':
+                    self.finished(self.CANNOT)
+                seen = []
+                with self.watched(seen):
+                    done = self.prepare(self.second)
+                self.assertEqual(done[0], 0, done)
+                self.assertTrue(seen)
+                self.assertEqual({limit for _, limit, _ in seen}, {60}, seen)
+
+    def test_r3p2_a_fresh_prepare_whose_bd_does_not_answer_keeps_the_mark_and_the_next_one_finishes(self):
+        with self.slow('bd'):
+            line = self.no_answer(self.prepare(self.second))
+        self.assertIn('60 seconds', line)
+        self.assertTrue((self.root/MARK).is_file())
+        self.assertEqual(self.prepare(self.second)[0], 0)
+        self.assertFalse((self.root/MARK).exists())
+
+    def test_r3p2_metrics_off_has_an_end_too(self):
+        real = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if list(command[1:]) == ['metrics', 'off'] and kwargs.get('timeout'):
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+            return real(command, *args, **kwargs)
+        with mock.patch.object(subprocess, 'run', run):
+            self.no_answer(self.prepare(self.second))
+        self.assertTrue((self.root/MARK).is_file())
+
+    def test_r3p2_nobody_waits_twice_for_a_bd_that_does_not_answer(self):
+        self.finished(self.CANNOT)
+        before, tries = tree(self.root), []
+        real = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if Path(str(command[0])).name == 'bd':
+                tries.append(kwargs.get('timeout'))
+                if kwargs.get('timeout'):
+                    raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+            return real(command, *args, **kwargs)
+        with mock.patch.object(subprocess, 'run', run):
+            self.no_answer(self.prepare(self.second))
+        self.assertEqual(tries, [60])
+        self.assertEqual(tree(self.root), before)
+
+    def test_r3p2_the_answer_of_a_trial_is_handed_on(self):
+        for bd, tries, code in ((self.STARTS + b'# release\n', ['bd'], 0), (self.CANNOT, ['bd', 'bd', '.bd.new'], 0)):
+            with self.subTest(bd=bd):
+                self.finished(bd)
+                seen = []
+                with self.watched(seen):
+                    done = self.prepare(self.second)
+                self.assertEqual(done[0], code, done)
+                self.assertEqual([name for name, _, _ in seen], tries)
+
+    def test_r3p2_a_bd_that_cannot_start_and_is_not_replaced_is_said_in_its_own_words(self):
+        self.finished(b'#!/bin/sh\necho "GLIBC_2.34 not found (first)" >&2\nexit 127\n')
+        fd = held(self.root/'office-service.lock')
+        self.addCleanup(os.close, fd)
+        seen = []
+        with self.watched(seen):
+            code, _, lines = self.prepare(self.second)
+        self.assertEqual((code, len(lines)), (1, 1), lines)
+        self.assertIn('cannot start: GLIBC_2.34 not found (first)', lines[0])
+        self.assertEqual([name for name, _, _ in seen], ['bd'], 'it was started once more only to be asked again')
+
+    def test_r3p2_a_real_bd_that_hangs_is_ended_at_the_limit(self):
+        self.pins(static=b'#!/bin/sh\nexec sleep 6\n', dolt=FAKE_DOLT.replace('@PY@', sys.executable).encode())
+        self.second = self.assets(self.base/'release-2', self.static)
+        with mock.patch.object(self.bootstrap, 'START_SECONDS', 1):
+            self.assertIn('no answer within 1 seconds', self.no_answer(self.prepare(self.second)))
+
+
+class TrialThatCannotBeMade(ThirdRound):
+    """P4: a trial that could not be made never replaces a bd and leaves no file behind."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertIsNone(self.attempt(self.first)[1])
+
+    def scratch_fails(self, turn, error):
+        """The ``turn``-th scratch folder cannot be made."""
+        real, asked = tempfile.mkdtemp, []
+
+        def mkdtemp(*args, **kwargs):
+            asked.append(1)
+            if len(asked) == turn:
+                raise error
+            return real(*args, **kwargs)
+        return mock.patch.object(tempfile, 'mkdtemp', mkdtemp)
+
+    def test_r3p4_a_scratch_folder_that_cannot_be_made_is_no_answer(self):
+        # 1: the first trial, 2: the one under the lock, 3: the new bd. ENOENT is what a machine without any usable
+        # temporary folder says; it is no reason to take the bd for one that cannot start.
+        for turn in (1, 2, 3):
+            for error in (OSError(28, 'No space left on device'), FileNotFoundError(2, 'No usable temporary directory')):
+                with self.subTest(turn=turn, error=error.strerror):
+                    with self.scratch_fails(turn, error):
+                        said = self.unchanged(self.second, 'bd did not answer', 'nothing was replaced', error.strerror)
+                    self.assertNotIn('60 seconds', said)
+
+    def test_r3p4_only_the_signals_of_a_program_that_cannot_run_here_mean_cannot_start(self):
+        for name in ('XCPU', 'XFSZ', 'ALRM', 'QUIT', 'USR1', 'USR2', 'PIPE', 'TERM', 'KILL', 'HUP', 'INT',
+                     'ILL', 'SEGV', 'BUS', 'FPE', 'ABRT', 'SYS'):
+            with self.subTest(signal=name):
+                import shutil
+                shutil.rmtree(str(self.root), ignore_errors=True)
+                # No shell script: a run in the background ignores INT and QUIT, and a shell cannot take that back.
+                self.pins(release=('#!%s\nimport os, resource, signal, time\n'
+                                   'resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n'
+                                   'if %r != "KILL":\n    signal.signal(signal.SIG%s, signal.SIG_DFL)\n'
+                                   'os.kill(os.getpid(), signal.SIG%s)\ntime.sleep(5)\n'
+                                   % (sys.executable, name, name, name)).encode())
+                self.assertIsNone(self.attempt(self.assets(self.base/'release-1', self.release))[1])
+                second = self.assets(self.base/'release-2', self.static)
+                if name in ('ILL', 'SEGV', 'BUS', 'FPE', 'ABRT', 'SYS'):
+                    said, error = self.attempt(second)
+                    self.assertIsNone(error, said)
+                    self.assertEqual(self.receipt(self.root)['pin'], 'bd_static')
+                else:
+                    self.assertNotIn('60 seconds', self.unchanged(second, 'bd did not answer', 'nothing was replaced'))
+
+    def test_r3p4_a_program_the_system_cannot_execute_is_replaced(self):
+        import shutil
+        shutil.rmtree(str(self.root))
+        self.pins(release=b'\x7fELF, but not one of this machine')
+        self.assertIsNone(self.attempt(self.assets(self.base/'release-1', self.release))[1])
+        said, error = self.attempt(self.assets(self.base/'release-2', self.static))
+        self.assertIsNone(error, said)
+        self.assertEqual(self.receipt(self.root)['pin'], 'bd_static')
+
+    def test_r3p4_a_new_bd_that_cannot_be_put_in_its_place_does_not_stay(self):
+        before, real = tree(self.root), os.replace
+
+        def replace(source, target, *args, **kwargs):
+            if Path(str(source)).name == '.bd.new':
+                raise OSError(28, 'No space left on device', str(target))
+            return real(source, target, *args, **kwargs)
+        with mock.patch.object(os, 'replace', replace):
+            error = self.attempt(self.second)[1]
+        self.assertIsInstance(error, OSError)
+        after = tree(self.root)
+        after.pop('office-service.lock', None)
+        self.assertEqual(after, before)
+
+    def test_r3p4_what_a_killed_trial_left_goes_at_the_next_prepare(self):
+        left = self.root/'bin'/'.bd.new'
+        left.write_bytes(b'half a prog')
+        said, error = self.attempt(self.first)
+        self.assertIsNone(error, said)
+        self.assertFalse(left.exists(), '.bd.new of a killed trial stays')
+
+    def test_r3m4_the_other_build_is_for_bd_only(self):
+        """dolt knows no --version: with a second pin it would be taken for a program that cannot start."""
+        refuses = b'#!/bin/sh\n[ "$1" = version ] || exit 1\n'
+        self.pins(dolt=refuses, release=self.STARTS)
+        import shutil
+        shutil.rmtree(str(self.root))
+        first = self.assets(self.base/'release-1', self.release)
+        self.assertIsNone(self.attempt(first)[1])
+        self.dolt = tar_bytes('bin/dolt', refuses + b'# static\n', mode=0o755)
+        self.lock['dolt_static'] = dict(self.lock['dolt'], sha256=sha(self.dolt))
+        before = tree(self.root)
+        said, error = self.attempt(self.assets(self.base/'release-2', self.release))
+        self.assertIsNone(error, said)
+        self.assertEqual(tree(self.root), before)
+        self.assertIn('dolt: verified existing 2.2.0', said)
+
+
+def put(path, what, target=None):
+    """``what`` in the place of ``path``: a folder, a pipe, a socket or a link to ``target``."""
+    if what == 'folder':
+        path.mkdir()
+    elif what == 'pipe':
+        os.mkfifo(str(path))
+    elif what == 'socket':
+        import socket
+        here = os.getcwd()
+        os.chdir(str(path.parent))                             # a socket's path is short
+        try:
+            with socket.socket(socket.AF_UNIX) as made:
+                made.bind(path.name)
+        finally:
+            os.chdir(here)
+    else:
+        path.symlink_to(target)
+
+
+class NothingOutside(ThirdRound):
+    """P5 and points 6 to 8: the service's lock, the runtime folder, bin and the temporary names."""
+
+    def ready(self):
+        """A new runtime with the bd that cannot start here."""
+        import shutil
+        shutil.rmtree(str(self.root), ignore_errors=True)
+        self.assertIsNone(self.attempt(self.first)[1])
+
+    def test_r3p6_the_lock_of_the_service_must_be_a_regular_file(self):
+        self.ready()
+        lock, outside = self.root/'office-service.lock', self.base/'outside'
+        outside.write_text('mine')
+        for what, target, said in (('pipe', None, 'not a regular file'), ('folder', None, 'not a regular file'),
+                                   ('socket', None, 'not a regular file'), ('link', outside, 'a symbolic link'),
+                                   ('link', self.base/'nowhere', 'a symbolic link')):
+            with self.subTest(what=what, target=target):
+                put(lock, what, target)
+                before = (self.root/'bin'/'bd').read_bytes()
+                try:
+                    self.assertIn(said, self.refused(self.second))
+                    self.assertEqual((self.root/'bin'/'bd').read_bytes(), before)
+                    self.assertFalse((self.base/'nowhere').exists())
+                finally:
+                    lock.rmdir() if what == 'folder' else lock.unlink()
+                    self.ready()
+
+    def test_r3p6_the_lock_is_opened_without_waiting(self):
+        self.assertIsNone(self.attempt(self.first)[1])
+        self.assertIsNone(self.attempt(self.second)[1])        # the lock file is there now
+        flags, real = [], os.open
+
+        def opened(path, how, *args, **kwargs):
+            flags.append(how)
+            return real(path, how, *args, **kwargs)
+        with mock.patch.object(os, 'open', opened), self.bootstrap._service_lock(self.root) as free:
+            self.assertTrue(free)
+        for flag in ('O_NONBLOCK', 'O_NOFOLLOW'):
+            self.assertTrue(flags[0] & getattr(os, flag), flag)
+
+    def test_r3p7_a_link_in_the_place_of_the_runtime_is_refused(self):
+        for target in (self.base/'elsewhere', self.base/'nowhere'):
+            with self.subTest(target=target.name):
+                if target.name == 'elsewhere':
+                    target.mkdir()
+                if self.root.is_symlink():
+                    self.root.unlink()
+                self.root.symlink_to(target)
+                self.assertIn('symbolic link', self.refused(self.second))
+                self.assertFalse((self.base/'nowhere').exists())
+                self.assertEqual(tree(self.base/'elsewhere'), {})
+
+    def test_r3p7_the_lock_follows_no_link(self):
+        (self.base/'elsewhere').mkdir()
+        self.root.symlink_to(self.base/'elsewhere')
+        entered = False
+        try:
+            with self.bootstrap.runtime_lock(self.root):
+                entered = True
+        except SystemExit as error:
+            self.assertIn('symbolic link', str(error))
+        self.assertFalse(entered)
+
+    def test_r3p7_a_runtime_that_is_moved_while_the_lock_is_taken_is_refused(self):
+        real, aside = fcntl.flock, self.base/'aside'
+        for new in (True, False):
+            with self.subTest(another_folder_in_its_place=new):
+                self.root.mkdir(exist_ok=True)
+
+                def flock(fd, how):
+                    if self.root.exists() and not aside.exists():
+                        os.rename(str(self.root), str(aside))
+                        if new:
+                            self.root.mkdir()
+                    return real(fd, how)
+                with mock.patch.object(fcntl, 'flock', flock):
+                    self.assertIn('moved or replaced', self.refused(self.second))
+                self.assertEqual(tree(aside), {})
+                self.assertEqual(tree(self.root), {})
+                aside.rmdir()
+
+    def test_r3p5_a_bin_that_is_a_link_is_refused_and_nothing_outside_changes(self):
+        outside = self.base/'outside'
+        outside.mkdir()
+        self.root.mkdir()
+        (outside/'bd').write_bytes(self.STARTS)                # the right bytes: it would get its rights and a receipt
+        (outside/'bd').chmod(0o600)
+        for target in (outside, self.base/'empty', self.base/'nowhere'):
+            with self.subTest(target=target.name):
+                if target.name == 'empty':
+                    target.mkdir()
+                if (self.root/'bin').is_symlink():
+                    (self.root/'bin').unlink()
+                (self.root/'bin').symlink_to(target)
+                before = tree(self.base)
+                self.assertIn('symbolic link', self.refused(self.second))
+                self.assertEqual(tree(self.base), before)
+
+    def test_r3p8_a_bin_that_is_no_folder_is_refused(self):
+        self.root.mkdir()
+        (self.root/'bin').write_text('mine')
+        self.assertIn('not a folder', self.refused(self.second))
+        self.assertEqual((self.root/'bin').read_text(), 'mine')
+
+    def test_r3p8_the_mode_is_changed_through_the_open_file(self):
+        self.assertIsNone(self.attempt(self.second)[1])
+        program, outside = self.root/'bin'/'bd', self.base/'outside'
+        outside.write_bytes(b'mine')
+        outside.chmod(0o600)
+        program.chmod(0o600)
+        swapped = []
+
+        def swapping(real):
+            def change(path, mode, *args, **kwargs):
+                if not swapped:                                # the name leads elsewhere from this moment on
+                    swapped.append(1)
+                    program.unlink()
+                    program.symlink_to(outside)
+                return real(path, mode, *args, **kwargs)
+            return change
+        with mock.patch.object(os, 'chmod', swapping(os.chmod)), mock.patch.object(os, 'fchmod', swapping(os.fchmod)):
+            self.attempt(self.second)
+        self.assertTrue(swapped)
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o600, 'the mode of a file outside the runtime was changed')
+
+    def test_r3p8_a_folder_where_a_temporary_file_belongs_is_refused(self):
+        for name in ('bd.tmp', '.bd.receipt.json.tmp', '.bd.new'):
+            with self.subTest(name=name):
+                import shutil
+                shutil.rmtree(str(self.root), ignore_errors=True)
+                if name == '.bd.new':
+                    self.assertIsNone(self.attempt(self.first)[1])
+                (self.root/'bin'/name).mkdir(parents=True)
+                before = tree(self.root)
+                self.assertIn('%s is a folder' % (self.root/'bin'/name), self.refused(self.second))
+                after = tree(self.root)
+                after.pop('office-service.lock', None)
+                self.assertEqual(after, before)
 
 
 #: A bd that does as FAKE_BD, and at its first --version after ctl/hold was made says ctl/held and waits for ctl/release.
@@ -1094,6 +1565,53 @@ class StepBack(ReleaseFixture):
                 self.assertIn('Nothing was changed', line)
                 self.assertIn('activate --release', line)
                 self.assertEqual(self.links(root), before)
+
+    def test_r3_a_member_that_is_no_text_is_one_sentence(self):
+        root = self.two_installed()[0]
+        for build, action in (('build-a', 'rollback'), ('build-b', 'verify')):
+            pins = root/'releases'/build/'kit'/'versions.json'
+            whole = pins.read_text()
+            for member in (12345, ['bd'], {}):
+                with self.subTest(action=action, member=member):
+                    lock = json.loads(whole)
+                    lock['bd']['member'] = member
+                    pins.write_text(json.dumps(lock))
+                    before = self.links(root)
+                    line = one_sentence(self, self.run_tool(action, '--install-root', root))
+                    self.assertIn('versions.json is damaged', line)
+                    self.assertEqual(self.links(root), before)
+            pins.write_text(whole)
+
+    def test_r3m7_the_lock_of_the_releases_must_be_a_regular_file(self):
+        root = self.two_installed()[0]
+        lock = root/'.office-release.lock'
+        lock.unlink()
+        for what in ('pipe', 'folder', 'socket'):
+            with self.subTest(what=what):
+                put(lock, what)
+                before = self.links(root)
+                try:
+                    line = one_sentence(self, self.run_tool('rollback', '--install-root', root))
+                    self.assertIn('not a regular file', line)
+                    self.assertEqual(self.links(root), before)
+                finally:
+                    lock.rmdir() if what == 'folder' else lock.unlink()
+
+    def test_r3m6_the_lock_of_the_releases_is_opened_without_waiting(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('office_release_under_test', str(ROOT/'tools'/'office_release.py'))
+        tool = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, 'path', [str(ROOT/'tools')] + sys.path):
+            spec.loader.exec_module(tool)
+        flags, real = [], os.open
+
+        def opened(path, how, *args, **kwargs):
+            flags.append(how)
+            return real(path, how, *args, **kwargs)
+        with mock.patch.object(os, 'open', opened), tool.release_lock(self.base):
+            pass
+        for flag in ('O_NONBLOCK', 'O_NOFOLLOW'):
+            self.assertTrue(flags[0] & getattr(os, flag), flag)
 
     def test_9_a_link_in_the_place_of_the_lock_is_not_followed(self):
         root, first, second = self.two_installed()

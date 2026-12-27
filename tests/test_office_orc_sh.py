@@ -322,7 +322,8 @@ if __name__ == '__main__':
 '''.replace('@REAL_KIT@', repr(str(KIT)))
 
 FAKE_SERVICE = r'''
-# (allow_plaintext_on_network: this fake release supports MODE=https and MODE=http too)
+# (allow_plaintext_on_network: this fake release supports MODE=https and MODE=http too; approval_by_another_party:
+# and OWN_PARTY_RULE=on)
 import json, os, sys
 from pathlib import Path
 with open(Path(os.environ['FAKE_DIR']) / 'calls.log', 'a') as log:
@@ -5501,6 +5502,19 @@ class ApprovalStatusRzpl(SetupRig):
         self.assertIn('INDEPENDENT_APPROVAL on', self.rule_line(out))
         self.assertIn('never switches it off', out)
 
+    def test_r3m10_the_command_that_switches_the_rule_off_is_read_back_by_a_shell(self):
+        import shlex
+        data = self.deployment()
+        data['independent_approval'] = True
+        (self.rt / 'deployment.private.json').write_text(json.dumps(data))
+        base = str(self.m.base)
+        line = [line for line in self.status().splitlines() if 'never switches it off' in line][0]
+        command = line[line.index("'%s/install" % base) if "'%s/install" % base in line else len(line):]
+        self.assertEqual(shlex.split(command),
+                         [base + '/install/current/python-runtime/python/bin/python3.12',
+                          base + '/install/current/kit/admin.py', '--root', base + '/runtime', 'coordinator-rules', 'off',
+                          '--rule', 'independent_approval', '--actor', 'NAME'])
+
     def test_p9_on_in_orc_conf_and_not_yet_in_the_data_folder(self):
         self.m.conf(INDEPENDENT_APPROVAL='on')
         self.assertIn('INDEPENDENT_APPROVAL off', self.rule_line(self.status()))
@@ -5511,6 +5525,147 @@ class ApprovalStatusRzpl(SetupRig):
         line = self.rule_line(self.status())
         self.assertIn('OWN_PARTY_RULE on', line)
         self.assertIn('INDEPENDENT_APPROVAL off', line)
+
+
+class RunningRuleRzpl(SetupRig):
+    """Round 3, P3: status never says that a running service has a rule that it was not started with."""
+
+    RUNS_WITH = '(what the service runs with)'
+    KEEPS = 'keeps the OWN_PARTY_RULE it was started with until it is started again'
+
+    def setUp(self):
+        super().setUp()
+        self.own('off')
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.role('primary 1 2026-12-22T00:00:00Z')
+        self.addCleanup(lambda: self.rig.top.is_dir() and self.m.run('stop'))
+
+    def tearDown(self):
+        self.m.run('stop')
+        super().tearDown()
+
+    def own(self, word):
+        self.m.conf(SINGLE_MACHINE='yes')
+        conf = self.m.here / 'orc.conf'
+        conf.write_text(conf.read_text().replace('OWN_PARTY_RULE=off', 'OWN_PARTY_RULE=' + word))
+
+    def said(self):
+        """What status says of the approval rules, on one line."""
+        lines = text(self.m.run('status')).splitlines()
+        at = [i for i, line in enumerate(lines) if 'approval rules:' in line]
+        self.assertEqual(len(at), 1, lines)
+        return ' '.join(lines[at[0]:at[0] + 2])
+
+    def start(self):
+        started = self.m.run('start')
+        self.assertEqual(started.returncode, 0, text(started))
+
+    def changed_while_it_runs(self):
+        self.start()
+        self.assertIn('OWN_PARTY_RULE off', self.said())
+        self.assertIn(self.RUNS_WITH, self.said())
+        again = self.m.run('setup')                             # the same settings: nothing was changed
+        self.assertEqual(again.returncode, 0, text(again))
+        self.assertIn(self.RUNS_WITH, self.said())
+        self.own('on')
+        again = self.m.run('setup')
+        self.assertEqual(again.returncode, 0, text(again))
+        said = self.said()
+        self.assertNotIn(self.RUNS_WITH, said)
+        self.assertIn('OWN_PARTY_RULE on in the settings file', said)
+        self.assertIn('was changed after the service was started', said)
+        self.assertIn(self.KEEPS, said)
+        self.assertEqual(self.m.run('stop').returncode, 0)
+        self.assertIn('the service is not running', self.said())
+        self.start()
+        said = self.said()
+        self.assertIn('OWN_PARTY_RULE on', said)
+        self.assertIn(self.RUNS_WITH, said)
+        self.assertNotIn(self.KEEPS, said)
+
+    def test_r3p3_settings_changed_while_a_background_service_runs(self):
+        self.changed_while_it_runs()
+
+    def test_r3p3_settings_changed_while_systemd_runs_the_service(self):
+        on = self.m.run('service', 'on')
+        self.assertEqual(on.returncode, 0, text(on))
+        self.changed_while_it_runs()
+
+    def test_r3p3_a_start_that_cannot_be_told_is_said(self):
+        self.m.service_running()                                # systemd says active, and names no process
+        said = self.said()
+        self.assertNotIn(self.RUNS_WITH, said)
+        self.assertIn('it cannot be told when the service was started', said)
+        self.assertIn(self.KEEPS, said)
+
+
+class BdAtSetupRzpl(SetupRig):
+    """Round 3, P2: the bd that setup starts has an end too, and holds no lock when it leaves a child behind."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.m.run('setup').returncode, 0)
+
+    def setup_with(self, bd):
+        write_exec(self.rt / 'bin' / 'bd', bd)
+        return self.m.run('setup')
+
+    def test_r3p2_a_bd_that_does_not_answer_ends_setup(self):
+        script = self.m.here / 'orc.sh'
+        script.write_text(script.read_text().replace('BD_SECONDS=60', 'BD_SECONDS=1'))
+        result = self.setup_with('#!/bin/sh\nexec sleep 6\n')
+        self.assertEqual(result.returncode, 1, text(result))
+        self.assertIn('nothing was replaced; run  sh orc.sh setup  again when the machine is less busy', text(result))
+        self.assertEqual(text(result).count('bd did not answer'), 1)
+        self.assertNotIn('SETUP DONE', text(result))
+
+    def test_r3p2_the_limit_is_60_seconds(self):
+        self.assertEqual(ORC.read_text().count('\nBD_SECONDS=60\n'), 1)
+
+    def test_r3p2_a_signal_from_outside_is_no_answer_and_a_loader_that_fails_is_cannot_start(self):
+        for body, words in (('kill -TERM $$', 'bd did not answer'), ('kill -KILL $$', 'bd did not answer'),
+                            ('exit 127', 'does not start on this machine'), ('exit 1', 'does not start on this machine'),
+                            ('ulimit -c 0; kill -ILL $$', 'does not start on this machine')):
+            with self.subTest(bd=body):
+                result = self.setup_with('#!/bin/sh\n%s\nsleep 5\n' % body)
+                self.assertEqual(result.returncode, 1, text(result))
+                self.assertIn(words, text(result))
+
+    def test_r3m9_a_child_that_bd_leaves_behind_does_not_hold_the_lock(self):
+        import fcntl
+        left = self.rig.fake / 'left-behind'
+        result = self.setup_with('#!/bin/sh\nsleep 30 > /dev/null 2>&1 &\necho $! > %s\nexit 0\n' % left)
+        self.addCleanup(lambda: os.kill(self.child, signal.SIGKILL))
+        self.child = int(left.read_text())
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(alive(self.child), 'the child had ended already')
+        fd = os.open(str(self.m.base / 'orc.lock'), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            free = True
+        except BlockingIOError:
+            free = False
+        finally:
+            os.close(fd)
+        self.assertTrue(free, 'a child of bd holds orc.lock')
+
+    def test_r3p9_setup_takes_the_lock_once_and_before_it_makes_anything(self):
+        whole = ORC.read_text()
+        setup = [line.strip() for line in whole[whole.index('\nsetup)\n'):whole.index('\nuser)\n')].splitlines()]
+        self.assertEqual(setup.count('lock_take'), 1)
+        self.assertLess(setup.index('lock_take'), [i for i, line in enumerate(setup) if line.startswith('mkdir')][0])
+
+    def test_r3p9_a_base_that_is_a_link_is_refused_and_nothing_is_made_behind_it(self):
+        outside = self.rig.top / 'outside'
+        outside.mkdir()
+        (self.m.home / 'linked').symlink_to(outside)
+        self.m.conf()
+        conf = self.m.here / 'orc.conf'
+        conf.write_text(conf.read_text().replace('BASE=%s' % self.m.base, 'BASE=%s' % (self.m.home / 'linked')))
+        result = self.m.run('setup')
+        self.assertEqual(result.returncode, 1, text(result))
+        self.assertIn('is a symbolic link: refused', text(result))
+        self.assertEqual(os.listdir(str(outside)), [])
 
 
 class ApprovalAtStartRzpl(SetupRig):
@@ -5590,7 +5745,7 @@ class TakeOverRuleAndOperatorsRzpl(TakeOverBase):
         for line in self.out.splitlines():
             at = line.find("'%s' '%s' --root '%s' %s " % (head[0], head[1], head[3], action))
             if at >= 0:
-                words = shlex.split(line[at:].split('  (')[0].rstrip('.'))
+                words = shlex.split(line[at:].split('  (')[0])
                 self.assertEqual(words[:4], head)
                 found.append(words[4:])
         return found
@@ -5606,6 +5761,13 @@ class TakeOverRuleAndOperatorsRzpl(TakeOverBase):
                          [['operators', 'remove', 'NAME', '--confirm-revoke', '--actor', 'OPERATOR', '--reason', 'TEXT']])
         self.assertEqual(self.printed('coordinator-rules on'),
                          [['coordinator-rules', 'on', '--rule', 'independent_approval', '--actor', 'NAME']])
+
+    def test_r3p9_a_printed_command_is_never_given_to_echo(self):
+        """dash's echo reads a backslash in a path as the beginning of a control character."""
+        lines = [line for line in ORC.read_text().splitlines() if '$(admin_cmd)' in line]
+        self.assertEqual(len(lines), 4)
+        for line in lines:
+            self.assertRegex(line, r"^ *(say|printf '%s\\n') ")
 
     def test_6_the_command_that_adds_an_operator_is_complete(self):
         result = self.s.run('take-over', '--revoke-credentials')
