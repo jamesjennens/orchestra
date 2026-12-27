@@ -801,16 +801,20 @@ class VerifyMainWiringTests(unittest.TestCase):
         (self.root/'bin'/'bd.receipt.json').write_text(json.dumps({'archive_sha256': 'a' * 64}),
                                                        encoding='utf-8')
 
-    def run_main(self):
+    def run_main(self, backup='complete', health_exit=0, only_stale=False):
         from unittest import mock
         import office_service
-        printed = io.StringIO()
-        # main's tools/office_verify.py calls health(root, port, settings) since kittrial-5bb.163;
-        # a two-argument stub raises TypeError on the merge even though it passes on the old base.
-        healthy = lambda root, port, settings=None: ('version=0.1.0 db=up web=up backup=complete backup_at=x', 0)
-        with mock.patch.object(office_service, 'health', healthy), mock.patch.object(sys, 'stdout', printed):
+        printed, self.said = io.StringIO(), io.StringIO()
+        # tools/office_verify.py calls health_report(root, port, settings), which also says whether an old
+        # backup is all that is wrong (kittrial-qq4o).
+        line = 'version=0.1.0 db=up web=up backup=%s backup_at=x' % backup
+        report = lambda root, port, settings=None: (line, health_exit, only_stale)
+        with mock.patch.object(office_service, 'health_report', report), \
+                mock.patch.object(sys, 'stdout', printed), mock.patch.object(sys, 'stderr', self.said):
             code = self.verify.main(['--install-root', str(self.install), '--root', str(self.root), '--port', '1'])
-        return code, json.loads(printed.getvalue())
+        record = json.loads(printed.getvalue())
+        self.assertEqual((record['health'], record['health_exit']), (line, health_exit))
+        return code, record
 
     def test_a_bd_that_cannot_start_is_in_the_record_and_makes_main_exit_nonzero(self):
         self.carry(b'#!/bin/sh\necho "bd: /lib64/libc.so.6: version \\`GLIBC_2.34\' not found" >&2\nexit 1\n')
@@ -825,6 +829,26 @@ class VerifyMainWiringTests(unittest.TestCase):
         code, record = self.run_main()
         self.assertEqual(record['bd'], {'pin': 'bd', 'starts': True, 'says': 'bd version 1.2.2 (6c124203e)'})
         self.assertEqual(code, 0)
+        self.assertEqual(self.said.getvalue(), '')
+
+    def test_a_backup_that_is_only_stale_is_said_and_main_exits_zero(self):
+        self.carry(b'#!/bin/sh\necho "bd version 1.2.2 (6c124203e)"\n')
+        code, _ = self.run_main(backup='stale', health_exit=1, only_stale=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.said.getvalue(), 'office-verify: the backup is stale (see health in the record); '
+                                               'that does not fail this check\n')
+
+    def test_health_that_fails_for_another_reason_makes_main_exit_nonzero(self):
+        self.carry(b'#!/bin/sh\necho "bd version 1.2.2 (6c124203e)"\n')
+        for backup in ('incomplete', 'stale'):              # stale, and something else is wrong too
+            with self.subTest(backup=backup):
+                code, _ = self.run_main(backup=backup, health_exit=1)
+                self.assertEqual(code, 1)
+                self.assertEqual(self.said.getvalue(), '')
+
+    def test_a_bd_that_cannot_start_fails_beside_a_stale_backup(self):
+        self.carry(b'#!/bin/sh\nexit 1\n')
+        self.assertEqual(self.run_main(backup='stale', health_exit=1, only_stale=True)[0], 1)
 
 
 if __name__ == '__main__':

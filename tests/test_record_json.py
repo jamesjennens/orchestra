@@ -293,7 +293,9 @@ class NoUnguardedParseTests(unittest.TestCase):
             # (kittrial-5bb.607 r2, condition 5); an unreadable one (RecursionError included) is still said so.
             # The next (kittrial-5bb.680) reads per-project `.ci-gate.json` with duplicate-key
             # rejection so a malformed or deeply nested gate file fails closed as damaged.
-            'admin.py': 19,  # Includes the stopped interview-link state and the private interview backup.
+            # The next (kittrial-qq4o) reads `backup-copy-run.json`, which a copy that was put back brings along:
+            # a damaged or nested one counts as none, and never stops a restore or the next copy.
+            'admin.py': 20,  # Includes the stopped interview-link state and the private interview backup.
             'context_find.py': 1,  # bounded, duplicate-field-refusing continuation token
             # kittrial-5bb.668 r2 (Neon 1): the operator-kept external lane list, refusing a name given twice.
             'external_lanes.py': 1,
