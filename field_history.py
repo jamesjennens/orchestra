@@ -49,6 +49,19 @@ VALUE_CHARS = 300
 def command(task, limit=HISTORY_LIMIT):
     return ['history', task, '--json', '--limit', str(limit), '--readonly']
 
+
+def read(run, task, limit, max_bytes):
+    """The text of one history read through ``run``; :class:`TooLarge` past ``max_bytes`` (None: no bound)."""
+    argv = command(task, limit)
+    reader = getattr(run, 'bounded', None) if max_bytes is not None else None
+    if reader is not None:
+        return reader(argv, max_bytes)
+    text = run(argv)                    # no bound, or a runner without a bounded read (a test double)
+    if max_bytes is not None and len(text.encode('utf-8')) > max_bytes:
+        raise TooLarge('history answer over the cap')
+    return text
+
+
 UNKNOWN_NOTE = ('Which task fields changed could not be determined (%s); read the task itself '
                 'with show for its current title, description and acceptance.')
 WHO_NOTE = 'who made the change is not recorded'

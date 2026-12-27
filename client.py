@@ -2057,7 +2057,7 @@ _COMMAND_HELP_USAGE = {
     'brief': 'brief TASK [--items-offset N] [--items-limit N] [--full] [--json]',
     'history': 'history TASK [--limit N | --recent N | --last N] [--since TIME] '
                '[--since-checkpoint | --since-my-checkpoint] [--kind comment|event] [--cursor TOKEN] '
-               '[--body-budget BYTES]',
+               '[--body-budget BYTES] | history TASK --decision-text',
     'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | '
                   'checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | '
                   'checkpoint TASK --directions [--offset N] [--limit N]',

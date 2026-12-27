@@ -3771,6 +3771,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              score_scope=score_scope,
                                                              score_own_actors=score_own_actors,
                                                              score_context=score_context,
+                                                             decision_texts=authority_config is None,
                                                              # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
                                                              authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
@@ -4996,7 +4997,17 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         stdout=json.dumps(rows)+'\n'
                 return {'returncode':p.returncode,'stdout':stdout,'stderr':p.stderr}
             runner=NativeRunner(bd_dispatch, project=path)
+            def text_run(argv):
+                reply=runner(argv)
+                if reply.get('returncode'):raise ValueError((reply.get('stderr') or reply.get('stdout') or '').strip()[-200:])
+                return reply['stdout']
             def bd_effect():
+                # kittrial-ebjl: who asks for other words in a decision is written before they are changed.
+                import decision_text
+                try:
+                    decision_text.ask(text_run,args,attachments,named)
+                except decision_text.Refusal as refused:
+                    return {'returncode':2,'stdout':'','stderr':str(refused)+'\n','delegation_status':refused.status}
                 answer=runner(final)
                 if assignment_note and isinstance(answer,dict):
                     answer=dict(answer)

@@ -455,6 +455,14 @@ export function createMock(options = {}) {
     const limit = Math.min(Number(q.get('limit') || 20), 20); const offset = Number(q.get('cursor') || 0);
     return ok({ items: all.slice(offset, offset + limit), total: all.length, next_cursor: offset + limit < all.length ? String(offset + limit) : null });
   });
+  // Fixture mode keeps no old texts: it shows the one a decision has.
+  on('GET', '/v1/projects/(?<pid>[\\w-]+)/tasks/(?<tid>[\\w-]+)/decision-text', (b, p) => {
+    const g = guardProject(p.pid); if (g) return g; const t = findTask(p.pid, p.tid);
+    if (!t || t.issue_type !== 'decision') return err(404, 'not_found', 'Decision not found');
+    return ok({ schema_version: 1, task: t.id, versions_heading: 'The texts as the tracker kept them, newest first.', older_versions_exist: false, versions_note: null,
+      versions: [{ at: t.created_at, title: t.title, description: t.description || '', acceptance_criteria: '', sha256: { title: '', description: '', acceptance_criteria: '' } }],
+      requests_heading: 'Asked for through the kit.', requests: [], older_requests_exist: false, requests_note: null });
+  });
   on('GET', '/v1/projects/(?<pid>[\\w-]+)/queue', (b, p) => {
     const g = guardProject(p.pid); if (g) return g;
     const items = db.tasks.filter((t) => t.project_id === p.pid && ['awaiting-review', 'changes-requested', 'approved'].includes(t.review_state))

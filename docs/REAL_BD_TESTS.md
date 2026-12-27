@@ -209,6 +209,7 @@ OMP_NUM_THREADS=1 HEAVY_RUN_DIR=<your slot directory> bash helper/heavy-run.sh \
 - `test_coordinator_rules_endpoint.CoordinatorRulesWebRouteTests`
 - `test_credential_actor.RealBdTrackerActorTests`
 - `test_decision_attest.WebRouteTests`
+- `test_decision_text_ebjl.RealBdDecisionTextTests`
 - `test_delegation_recovery_native.NativeDelegationRecoveryTests`
 - `test_delegations_native.NativeDelegationTests`
 - `test_description_bound.NativeBoundTests`

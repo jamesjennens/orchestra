@@ -272,8 +272,9 @@ unanswered question counts in `waiting --metrics` as closed unanswered and the l
 shows nothing, so close finished work. A passed integration ends a wait declared
 before it (nobody has to answer a question about work that is done); a wait declared
 again after it stays, with its first since. The exact label `no-wait` on a task opts
-it out of open waits and of the quiet lane: a coordinator or owner sets it on a task
-whose waiting should page nobody (a carrier, or a question answered out of band), its
+it out of open waits and of the quiet lane. It is meant for a coordinator or owner to
+set, on a task whose waiting should page nobody (a carrier, or a question answered out
+of band), but nobody checks who sets it: anyone who may change the task can. Its
 trailing wait ends `superseded` in the metrics, and the reads count it in
 `no_wait_count` (`no_wait_tasks` with `--json`). Near-misses such as `no wait`,
 `No-Wait` or `no-waiting` do not count.

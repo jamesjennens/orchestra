@@ -5,6 +5,7 @@ import { canWrite, canApprove, isOwner, ageText } from './project.js';
 import { lifecyclePanel } from './lifecycle.js';
 import { taskFilesPanel } from './taskFiles.js';
 import { childForm } from './children.js';
+import { decisionTextFold, isDecision } from './decision_text.js';
 
 const ACTIONS = {
   'task-created': ['Created the task', ''], 'task-claimed': ['Claimed the task', 'info'], 'task-updated': ['Edited the task', ''],
@@ -412,7 +413,7 @@ export async function detail(ctx, { pid, tid }) {
       h('h3', { class: 'small' }, 'Cites'), contextPointers(brief.description_pointers)) : null,
     nextBanner,
     h('div', { class: 'detail' },
-      h('div', { class: 'stack' }, editPanel, wantedPanel, briefPanel, reviewPanel, activityPanel, checkpointFold, writer ? commentForm(ctx, pid, tid) : null),
+      h('div', { class: 'stack' }, editPanel, wantedPanel, isDecision(t) ? decisionTextFold(() => ctx.api.decisionText(pid, tid)) : null, briefPanel, reviewPanel, activityPanel, checkpointFold, writer ? commentForm(ctx, pid, tid) : null),
       side));
 }
 

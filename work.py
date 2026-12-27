@@ -1310,7 +1310,7 @@ def help_payload(action='work'):
         'brief': 'brief TASK [--items-offset N] [--items-limit N] [--full] [--json]',
         'history': 'history TASK [--limit N | --recent N | --last N] [--since TIME] '
                    '[--since-checkpoint | --since-my-checkpoint] [--kind comment|event] [--cursor TOKEN] '
-                   '[--body-budget BYTES]',
+                   '[--body-budget BYTES] | history TASK --decision-text',
         'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | checkpoint TASK --directions [--offset N] [--limit N]',
         'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--stale-offset N] [--max-age N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
         'scores': 'scores [--days N|all] [--lane ACTOR] [--model MODEL] [--limit N] [--offset N] [--json] | scores assess TASK --file payload.json | scores void TASK --file payload.json',
@@ -1600,6 +1600,7 @@ def help_options(action):
             {'flag': '--kind comment|event', 'description': 'only entries of this kind'},
             {'flag': '--cursor TOKEN', 'description': 'continue the exact snapshot page, direction, kind and checkpoint boundary'},
             {'flag': '--body-budget N', 'description': 'encoded body bytes per page 256..8000 (default 4000)'},
+            {'flag': '--decision-text', 'description': 'only the old words of a decision and who asked for a change of them; takes no other selector'},
             *common,
         ]
     if action == 'checkpoint':

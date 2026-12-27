@@ -1414,6 +1414,7 @@ def wrote_since(row,checkpoint_comment,who,in_role=None):
     and .598 (overdue waits) build on this.
     """
     from lane_state import ROLES
+    from reserved_comments import is_text_change_request
     if who in ROLES and in_role is None:
         raise ValueError('wrote_since: a role (%s) needs in_role to resolve its holders'%who)
     comments=row.get('comments') or []
@@ -1426,6 +1427,7 @@ def wrote_since(row,checkpoint_comment,who,in_role=None):
         author=comment.get('author')
         if not author or same_activity_actor(author,owner):continue
         if lane_state_record(comment,checkpoint_id,checkpoint_comment.get('author')):continue
+        if is_text_change_request(comment.get('text')):continue
         if who in ROLES:
             if in_role(author,who):return True
         elif same_activity_actor(author,who):
@@ -1442,12 +1444,14 @@ def newer_comment_by_other(row,checkpoint_comment):
     marker are the precise signals. Raises StopIteration when the checkpoint comment is
     not on the row.
     """
+    from reserved_comments import is_text_change_request
     comments=row.get('comments') or []
     position=next(index for index,comment in enumerate(comments)
                   if str(comment.get('id'))==str(checkpoint_comment.get('id')))
     checkpoint_id=str(checkpoint_comment.get('id'));checkpoint_author=checkpoint_comment.get('author')
     return any(not same_activity_actor(comment.get('author'),row.get('assignee'))
                and not lane_state_record(comment,checkpoint_id,checkpoint_author)
+               and not is_text_change_request(comment.get('text'))
                for comment in comments[position+1:])
 # Bounded provenance window: a checkpoint records exact digests for the most
 # recent incorporated entries and a rolling chain hash covering all older ones,
@@ -3296,9 +3300,14 @@ def parse_args(action,args):
         parser.add_argument('--entry-id')
         parser.add_argument('--kind',choices=list(HISTORY_KINDS));parser.add_argument('--since-checkpoint',action='store_true')
         parser.add_argument('--since-my-checkpoint',action='store_true')
+        parser.add_argument('--decision-text',action='store_true')
     else:raise ValueError('Unknown briefing action')
     parsed=parser.parse_args(args);identity(parsed.task)
     if action=='history':
+        if parsed.decision_text:
+            if any(token.startswith('-') and token not in ('--json','--decision-text') for token in args):
+                raise ValueError('History --decision-text takes no other selector')
+            return parsed
         if parsed.entry_id is not None:
             conflicts=[name for name,val in (('--limit',parsed.limit),('--recent',parsed.recent),('--last',parsed.last),
                                              ('--order',parsed.order),('--since',parsed.since),('--cursor',parsed.cursor),
@@ -3601,6 +3610,9 @@ def help_notes(action):
                 'attention_more count every kind. Reading changes nothing.']
     if action=='history':
         return ['Pages are snapshot-bound; pass next_cursor back to continue the same snapshot.',
+                'history TASK of a decision also carries decision_text: its old titles, descriptions and acceptance '
+                'texts uncut, and who asked through the kit for a change of them. A read with a selector leaves it out; '
+                'history TASK --decision-text gives it alone.',
                 'Example (ordinary recent review retrieval): history TASK --recent 10 — the ten newest '
                 'entries, newest first (--recent/--last accept 1..%d, so the newest 20 is the largest page '
                 'of that direction); continue older pages with the returned next_cursor.'%HISTORY_LIMIT_MAX,
@@ -3764,8 +3776,10 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
 def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
             standards_same_party_pair=None,standards_active_person=None,authority_state=None,score_scope=None,
-            score_context=None,score_own_actors=None):
+            score_context=None,score_own_actors=None,decision_texts=False):
     """Endpoint holds project coordination lock. History caches are disposable.
+
+    ``decision_texts`` puts the old words of a decision on a plain ``history TASK`` (the host route).
 
     ``score_scope`` is the lanes scope the transport decided for this caller (``'all'`` or
     ``'own'``), which bounds the brief's optional score block; a caller that names none gets
@@ -3848,6 +3862,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
     a=parse_args(action,args)
     cache=path/'.history-snapshots'
     if cache.is_symlink():raise ValueError('History cache must not be a symlink')
+    decision_words=None
     if action=='history' and a.cursor:
         c=untoken(a.cursor);digest=c.get('snapshot') if isinstance(c,dict) else None
         if not isinstance(digest,str) or not re.fullmatch('[a-f0-9]{64}',digest):raise ValueError('Invalid snapshot cursor')
@@ -3872,14 +3887,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                 import field_history as field_versions
                 from read_cache import cached_task_history
                 def bounded(limit):
-                    argv=field_versions.command(task_id,limit)
-                    reader=getattr(run,'bounded',None)
-                    if reader is not None:
-                        return reader(argv,field_versions.HISTORY_MAX_BYTES)
-                    text=run(argv)          # a runner without a bounded read (a test double)
-                    if len(text.encode('utf-8'))>field_versions.HISTORY_MAX_BYTES:
-                        raise field_versions.TooLarge('history answer over the cap')
-                    return text
+                    return field_versions.read(run,task_id,limit,field_versions.HISTORY_MAX_BYTES)
                 def fetch():
                     try:
                         return bounded(field_versions.HISTORY_LIMIT)
@@ -3933,6 +3941,13 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
             issue=task_row(rows,a.task)
             if is_record_anchor(issue) or is_merge_slot(issue):
                 raise ValueError('Task not found: record anchor')
+            import decision_text,field_history
+            plain=not (a.entry_id or a.kind or a.since or a.since_checkpoint or a.order or a.whole or a.recent)
+            if a.decision_text or (decision_texts and plain and decision_text.is_decision(issue)):
+                if not decision_text.is_decision(issue):raise ValueError('%s is not a decision'%a.task)
+                decision_words=decision_text.answer(issue,lambda:decision_text.read_versions(
+                    lambda limit,most:field_history.read(run,issue['id'],limit,most)))
+            if a.decision_text:return json.dumps(decision_words,ensure_ascii=False,indent=2)+'\n'
         opt_in_ids=(action=='history' and (
             getattr(a,'entry_id',None) is not None
             or getattr(a,'whole',False)
@@ -3957,5 +3972,6 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                         order=getattr(a,'order',None),whole=bool(getattr(a,'whole',False)),
                         whole_page_bytes=getattr(a,'whole_budget',None))
     result['captured_at']=saved['captured_at']
+    if decision_words is not None:result['decision_text']=decision_words
     # JSON for both modes keeps fragments and opaque continuation cursors exact.
     return json.dumps(result,ensure_ascii=False,indent=2)+'\n'
