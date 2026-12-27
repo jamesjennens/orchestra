@@ -67,6 +67,8 @@ def member(name, payload):
 
 
 def _safe_path(raw):
+    if not isinstance(raw, str):
+        raise ValueError('Unsafe archive path, no text: %.80r' % (raw,))
     if not raw or raw.startswith('/') or '\\' in raw:
         raise ValueError('Unsafe archive path: ' + raw)
     parts = []
@@ -305,7 +307,11 @@ def pin_of(lock, name, data):
 
 def vendored(lock, name, data):
     """The binary ``name`` out of its pinned archive (``member`` in versions.json, else the name itself)."""
-    return archive_member(data, lock[pin_of(lock, name, data)].get('member') or name)
+    pin = pin_of(lock, name, data)
+    wanted = lock[pin].get('member')
+    if wanted is not None and not isinstance(wanted, str):
+        raise ValueError('versions.json is damaged: the member of %s is no text' % pin)
+    return archive_member(data, wanted or name)
 
 
 #: How a scratch directory is removed when a bundled binary leaves a detached child behind.

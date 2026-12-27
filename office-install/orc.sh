@@ -1037,11 +1037,37 @@ approval_apply() {
   "$PY" "$KIT/admin.py" --root "$RT" installation-rule on --rule independent_approval --by "$1" > /dev/null \
     || die "INDEPENDENT_APPROVAL=on in orc.conf, but the rule could not be switched on in $RT (see the line above)"
 }
-# One line: which approval rule is on, from what runs (the settings file of the service, the data folder), not orc.conf.
+# The process id of the running service, checked to be this one; nothing when it cannot be told.
+running_pid() {
+  if ! managed; then svc_pid; return; fi
+  mpid=$(systemctl --user show -p MainPID --value "$UNITNAME.service" 2>/dev/null)
+  case "$mpid" in ''|0|*[!0-9]*) return 1 ;; esac
+  helper argv "$mpid" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port any --stop-seconds 5 && echo "$mpid"
+}
+# Which approval rule is on, from the settings file of the service and the data folder, not from orc.conf. The service
+# reads the settings file once, at its start, and the data folder at every request: so a settings file that was changed
+# after the start says nothing about the running service, and status says so. $1: the state of the service.
 approval_status() {
-  own=$("$PY" -I -c 'import json,sys
-try: print("on" if json.load(open(sys.argv[1])).get("approval_by_another_party") is True else "off")
-except (OSError, ValueError, AttributeError): print("unknown")' "$CFG" 2>/dev/null)
+  spid=; [ "$1" = stopped ] || spid=$(running_pid 2>/dev/null)
+  own=$("$PY" -I -c 'import json, os, sys, time
+path, state, pid = sys.argv[1:]
+try:
+    with open(path) as handle:
+        changed = os.fstat(handle.fileno()).st_ctime
+        rule = "on" if json.load(handle).get("approval_by_another_party") is True else "off"
+except (OSError, ValueError, AttributeError):
+    changed, rule = None, "unknown"
+since = "stopped"
+if state != "stopped":
+    try:
+        with open("/proc/%d/stat" % int(pid)) as handle:
+            ticks = int(handle.read().rpartition(")")[2].split()[19])
+        started = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf("SC_CLK_TCK")
+        since = "same" if changed is not None and changed < started else "changed"
+    except (OSError, ValueError, IndexError):
+        since = "unknown"
+print(rule, since)' "$CFG" "$1" "$spid" 2>/dev/null)
+  since=${own#* }; own=${own%% *}
   if grep -q installation-rule "$KIT/admin.py" 2>/dev/null; then
     ind=$("$PY" "$KIT/admin.py" --root "$RT" installation-rule status --rule independent_approval 2>/dev/null | "$PY" -I -c 'import json,sys
 try: print("on" if json.load(sys.stdin).get("on") is True else "off")
@@ -1049,10 +1075,30 @@ except ValueError: print("unknown")' 2>/dev/null)
   else
     ind="unknown (this release cannot say)"
   fi
-  say "approval rules: OWN_PARTY_RULE ${own:-unknown}, INDEPENDENT_APPROVAL ${ind:-unknown} (what the service runs with)"
+  keeps="a running service keeps the OWN_PARTY_RULE it was started with until it is started again (sh orc.sh stop, then  sh orc.sh start)"
+  case "$since" in
+    same) say "approval rules: OWN_PARTY_RULE $own, INDEPENDENT_APPROVAL ${ind:-unknown} (what the service runs with)" ;;
+    stopped) say "approval rules: OWN_PARTY_RULE $own, INDEPENDENT_APPROVAL ${ind:-unknown} (in the settings file and the data folder; the service is not running)" ;;
+    *)
+      say "approval rules: OWN_PARTY_RULE ${own:-unknown} in the settings file, INDEPENDENT_APPROVAL ${ind:-unknown}"
+      if [ "$since" = changed ]; then say "the settings file was changed after the service was started: $keeps"
+      else say "it cannot be told when the service was started, so not whether it runs with that settings file: $keeps"; fi ;;
+  esac
   if [ "${ind%% *}" = on ] && [ "${INDEPENDENT_APPROVAL:-off}" != on ]; then
     say "INDEPENDENT_APPROVAL is on in the data folder although orc.conf does not say on: orc.sh never switches it off; an operator does, with  $(admin_cmd) coordinator-rules off --rule independent_approval --actor NAME"
   fi
+}
+# kittrial-rzpl: bd as setup leaves it, started as a person would, within BD_SECONDS and without orc.lock. Dies when it
+# cannot start, or gives no answer: KILLed at the limit (137), or ended by a signal that says nothing about bd.
+BD_SECONDS=60
+bd_starts() {
+  timeout --foreground -s KILL "$BD_SECONDS" "$RT/bin/bd" --version >/dev/null 2>&1 9>&-
+  case $? in
+    0) ;;
+    126|127|132|134|135|136|139|159) die "the bd program in $RT/bin does not start on this machine" ;;
+    12[4-9]|1[3-9]?|2??) die "bd did not answer ($RT/bin/bd, tried for at most $BD_SECONDS seconds): nothing was replaced; run  sh orc.sh setup  again when the machine is less busy" ;;
+    *) die "the bd program in $RT/bin does not start on this machine" ;;
+  esac
 }
 hc() { [ -f "$CFG" ] || die "no settings file yet: run  sh orc.sh setup"; if [ "$MODE" = tunnel ]; then "$@"; else "$@" --config "$CFG"; fi; }
 release_file() {
@@ -1095,8 +1141,11 @@ write_config() {
     case "$SH" in ''|*[!0-9]*) die "SESSION_HOURS in orc.conf must be a whole number of hours" ;; esac
   fi
   "$PY" -I -c "$CONFIG_PY" "$MODE" "$ADDRESS" "$PORT" "$RT" "$BASE" "${OWN_PARTY_RULE:-off}" "$SI" "$SH" > "$CFG.new" \
-    && mv "$CFG.new" "$CFG" || die "could not write $CFG"
-  chmod 600 "$CFG"
+    && chmod 600 "$CFG.new" || die "could not write $CFG"
+  # kittrial-rzpl: the same settings are not written again: status compares the time of their last change with the start.
+  if [ ! -L "$CFG" ] && cmp -s "$CFG.new" "$CFG" && [ "$(stat -c %a "$CFG" 2>/dev/null)" = 600 ]; then
+    rm -f "$CFG.new"
+  else mv "$CFG.new" "$CFG" || die "could not write $CFG"; fi
 }
 address_line() {
   case "$MODE" in
@@ -1453,20 +1502,20 @@ setup)
   command -v git >/dev/null || die "no git found; set GITDIR in orc.conf to the folder that holds it"
   case "$(df -PT "$HOME" 2>/dev/null | awk 'NR==2{print $2}')" in nfs*|cifs|smb*|lustre|gpfs|afs) say "WARNING: $HOME looks like a network share; BASE should be on a local disk" ;; esac
   release_file
+  # kittrial-rzpl: setup writes under the one lock too, taken before anything is made (it refuses a BASE that is a
+  # link). It may run while the service runs: a finished data folder stays as it is, and the approval rule of orc.conf
+  # is written whole, under the lock of the data folder's settings.
   lock_take
   mkdir -p "$BASE" "$LOGS" || die "cannot create $BASE"
-  # kittrial-rzpl: setup writes under the one lock too. It may run while the service runs: a finished data folder stays
-  # as it is, and the approval rule of orc.conf is written whole, under the lock of the data folder's settings.
-  lock_take
   if [ -e "$IR/current" ]; then say "already installed; skipping install (use upgrade for a newer release)"
   else "$INSTPY" "$HERE/office_release.py" install --archive "$REL" --sha256 "$SHA" --install-root "$IR" || die "install failed"; fi
   "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed"
   number DBPORT "$DBPORT"
   approval_word
   # kittrial-rzpl: prepare runs at every setup. It finishes a prepare that stopped halfway, and leaves a finished
-  # data folder as it is (it checks the two programs again).
+  # data folder as it is (it checks the two programs again). It ends with 0 only when bd has started, within its limit.
   "$PY" "$KIT/office_service.py" prepare --root "$RT" --db-port "$DBPORT" || die "prepare failed; run  sh orc.sh setup  again once the line above is dealt with"
-  "$RT/bin/bd" --version >/dev/null 2>&1 9>&- || die "the bd program in $RT/bin does not start on this machine"
+  bd_starts
   approval_apply "orc.sh setup"
   write_config
   say "SETUP DONE. Next:  sh orc.sh role primary  (or spare; a one-machine installation sets SINGLE_MACHINE=yes in orc.conf and says primary), then  sh orc.sh user NAME, then  sh orc.sh start" ;;
@@ -1596,7 +1645,7 @@ status)
     stopped) say "service is NOT running" ;;
     *) say "service state is UNKNOWN ($how did not answer)" ;;
   esac
-  approval_status
+  approval_status "$sst"
   hc "$PY" "$KIT/office_service.py" health --root "$RT" --port "$PORT" ;;
 check)
   need_install; hc "$PY" "$KIT/tools/office_verify.py" --install-root "$IR" --root "$RT" --port "$PORT" ;;
@@ -2014,16 +2063,16 @@ take-over)
 try: print(", ".join(json.load(sys.stdin).get("operators") or []))
 except (ValueError, AttributeError, TypeError): print("")' 2>/dev/null)
   if [ "$CRED" = revoke ]; then
-    echo "Operators: NOT restored (--revoke-credentials leaves them out). This runtime lists ${OPS:-none}; add one with  $(admin_cmd) operators add NAME --actor OPERATOR --reason 'TEXT'  (the names the copy records are in $LOGS/take-over-restore.out)."
+    printf '%s\n' "Operators: NOT restored (--revoke-credentials leaves them out). This runtime lists ${OPS:-none}; add one with  $(admin_cmd) operators add NAME --actor OPERATOR --reason 'TEXT'  (the names the copy records are in $LOGS/take-over-restore.out)."
   else
     echo "Operators restored from copy $C (the re-grant and its reason are in the audit): ${OPS:-none}."
-    echo "Not in it: an operator removed on the former primary after copy $C was taken is an operator again here. Remove one with  $(admin_cmd) operators remove NAME --confirm-revoke --actor OPERATOR --reason 'TEXT'"
+    printf '%s\n' "Not in it: an operator removed on the former primary after copy $C was taken is an operator again here. Remove one with  $(admin_cmd) operators remove NAME --confirm-revoke --actor OPERATOR --reason 'TEXT'"
     [ -n "$OPNOT" ] && echo "WARNING: for${OPNOT} the operators were NOT re-granted; $LOGS/take-over-restore.out says why and gives the command."
   fi
   if [ "${INDEPENDENT_APPROVAL:-off}" = on ]; then
     echo "INDEPENDENT_APPROVAL: on in this runtime (orc.conf here says on)."
   else
-    echo "INDEPENDENT_APPROVAL: orc.conf here does not switch it on, and the copy does not record whether the former primary had it on. To have it: INDEPENDENT_APPROVAL=on in orc.conf and  sh orc.sh stop; sh orc.sh start, or an operator:  $(admin_cmd) coordinator-rules on --rule independent_approval --actor NAME."
+    printf '%s\n' "INDEPENDENT_APPROVAL: orc.conf here does not switch it on, and the copy does not record whether the former primary had it on. To have it: INDEPENDENT_APPROVAL=on in orc.conf and  sh orc.sh stop; sh orc.sh start, or an operator:  $(admin_cmd) coordinator-rules on --rule independent_approval --actor NAME"
   fi
   say "TAKE-OVER DONE: this machine is the primary (epoch $NEW), from copy $C. The old runtime is kept as $(basename "${ASIDE:-none}"). Point each agent's Bridge here." ;;
 recover)

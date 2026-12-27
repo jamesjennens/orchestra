@@ -117,8 +117,9 @@ python3 tools/office_release.py build ... --bd-archive <BD_STATIC_TARBALL>   --d
   needs and the host's glibc. `verify` repeats the check on the installed release
   and prints which bd it carries.
 - `prepare` installs the bundled bd into a NEW runtime. A runtime that already
-  has a bd keeps it, whichever pinned entry it is: `prepare` never swaps one for
-  the other under an installation that is in use.
+  has a bd keeps it, whichever pinned entry it is, as long as it starts: only a bd
+  that cannot start here is replaced, by the other pinned build of the same
+  version, and never while a service holds the runtime.
 - `tools/office_verify.py` reports, as `bd`, which pinned entry the runtime's bd
   is and whether it starts on the host.
 
@@ -187,6 +188,10 @@ installed manifest is what `verify` then prints as the release's source. Only
 `install` of the archive compares the whole manifest. A stored manifest the tool
 cannot read (not JSON, not an object, no build ID or interpreter named) is
 refused by `activate` and `verify` with a sentence that names the file.
+These checks, and those of `prepare`, catch damage without intent: a person who
+can write in the folders of the service's own account can change its programs,
+its receipts and an installed release, and neither `rollback` nor `prepare` holds
+that off.
 
 A switch is two links, `previous` and then `current`, and a run can be killed
 between them. Nothing that is served has changed by then: `current` still names
@@ -320,7 +325,8 @@ database configuration and initializes nonsecret Dolt settings. It never
 starts a systemd unit. It runs the installed `bd --version` on both a fresh and
 an existing runtime, so a bundled bd that cannot start (for example one built
 against a newer glibc) fails `prepare` with the loader's sentence instead of
-being reported as prepared. The first `run` sets the fresh Dolt root password;
+being reported as prepared. A bd that gives no answer within 60 seconds fails it
+too: nothing is replaced, and `prepare` is run again when the machine is less busy. The first `run` sets the fresh Dolt root password;
 if stopped between that change and the next check, the next `run` verifies the
 stored password and continues. Keep `deployment.private.json` private.
 

@@ -420,6 +420,17 @@ MUTANTS = {
                                    [('    except OSError as error:\n        return "; %s is left', '    except ZeroDivisionError as error:\n        return "; %s is left')]),
     'descriptor-9-stays-open': ('P5: systemctl start inherits orc.lock',
                                 [('start "$UNITNAME.service" 9>&- ||', 'start "$UNITNAME.service" ||')]),
+    # kittrial-rzpl round 3
+    'the-file-speaks-for-the-service': ('P3: status takes changed settings for the rule of the running service',
+                                        [('changed < started else "changed"', 'changed < started else "same"')]),
+    'an-unknown-start-counts-as-known': ('P3: a start that cannot be told is not said',
+                                         [('        since = "unknown"\n', '        since = "same"\n')]),
+    'setup-waits-for-bd-without-end': ('P2: the bd that setup starts has no limit',
+                                       [('  timeout --foreground -s KILL "$BD_SECONDS" "$RT/bin/bd"', '  "$RT/bin/bd"')]),
+    'bd-at-setup-holds-the-lock': ('a child that bd leaves behind holds orc.lock',
+                                   [('--version >/dev/null 2>&1 9>&-', '--version >/dev/null 2>&1')]),
+    'status-prints-a-bare-command': ('the command status prints is not quoted for a shell',
+                                     [('an operator does, with  $(admin_cmd) coordinator', 'an operator does, with  admin.py --root $RT coordinator')]),
 }
 
 

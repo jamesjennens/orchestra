@@ -416,15 +416,23 @@ def _install_binaries(root, assets):
     raising ``SystemExit``. That is not in ``main``'s handler, so prepare's own
     contract ("a failed step fails prepare, with the reason") would depend on the
     interpreter instead of the command. Raise an ordinary error carrying the same
-    sentence, which ``main`` prints and turns into exit code 1.
+    sentence, which ``main`` prints and turns into exit code 1. Returns bootstrap's Trial
+    of the bd that is there now, or None when it did not try it.
     """
     try:
-        admin.install_binaries(root, asset_dir=assets)
+        return admin.install_binaries(root, asset_dir=assets)
     except SystemExit as error:
         raise RuntimeError(str(error) or 'Installing the pinned binaries failed') from None
 
 
-def _verify_bd_starts(root):
+def _try_bd(root, *arguments):
+    """The Trial of the runtime's own bd with ``arguments``, in the runtime's environment and with bootstrap's limit."""
+    import native
+    env = native.bd_env(admin.environment(root))
+    return bootstrap.tried(lambda: admin.checked([root/'bin/bd', *arguments], env=env, timeout=bootstrap.START_SECONDS))
+
+
+def _verify_bd_starts(root, trial=None):
     """Run ``bd --version`` so a bundled bd that cannot start fails prepare here.
 
     ``install_binaries`` verifies the archive and binary digests but never runs the
@@ -433,15 +441,16 @@ def _verify_bd_starts(root):
     prepare only found out later, mid-command. Running it now reports the loader's own
     sentence at prepare time. Only bd is checked here: it is the binary the rehearsal
     showed can be digest-correct yet unstartable, and the pinned-binary start check at
-    build and install time is kittrial-5bb.161's separate change.
+    build and install time is kittrial-5bb.161's separate change. ``trial`` is the answer
+    of a bd that ``install_binaries`` tried already: it is not started a second time.
     """
     path = root/'bin/bd'
-    import native
-    try:
-        admin.checked([path, '--version'], env=native.bd_env(admin.environment(root)))
-    except (OSError, subprocess.CalledProcessError) as error:
-        detail = (getattr(error, 'stderr', '') or str(error)).strip()
-        raise RuntimeError('%s cannot start: %s' % (path, detail or error)) from None
+    if trial is None:
+        trial = _try_bd(root, '--version')
+    if trial.answer == bootstrap.NO_ANSWER:
+        raise RuntimeError(bootstrap.no_answer(path, trial.why))
+    if trial.answer == bootstrap.CANNOT:
+        raise RuntimeError('%s cannot start: %s' % (path, trial.why))
 
 
 #: kittrial-rzpl: the mark of a prepare that has not finished. It is the first file a prepare
@@ -491,7 +500,7 @@ def prepare(root, db_port):
     try:
         with bootstrap.runtime_lock(root):
             _prepare(root, db_port)
-    except bootstrap.RuntimeBusy as error:
+    except SystemExit as error:                                # busy, or no folder that can be locked
         raise RuntimeError(str(error)) from None
 
 
@@ -505,8 +514,7 @@ def _prepare(root, db_port):
         cfg = admin.config(root)
         if cfg.get('port') != db_port or not (root/'server.json').is_file():
             raise ValueError('Existing deployment has different or incomplete settings')
-        _install_binaries(root, assets)
-        _verify_bd_starts(root)
+        _verify_bd_starts(root, _install_binaries(root, assets))
         return
     _writable_root(root)
     root.chmod(0o700)
@@ -514,7 +522,7 @@ def _prepare(root, db_port):
         raise ValueError('%s is not a file of this kit: remove it by hand and prepare again' % mark)
     # The first file of a prepare; removed as its last step.
     admin.atomic_private_write(mark, 'office_service.py prepare has not finished in this runtime; run it again.\n')
-    _install_binaries(root, assets)
+    trial = _install_binaries(root, assets)
     for name in ('data', 'projects', 'backups', 'config', 'dolt-home', 'home'):
         (root/name).mkdir(exist_ok=True)
     import secrets
@@ -540,7 +548,7 @@ def _prepare(root, db_port):
     admin.atomic_private_write(root/'deployment.private.json', json.dumps(cfg, indent=2)+'\n')
     # After the private configuration exists: bd's runtime environment is scoped with
     # HOME under the runtime, which reads the stored deployment password.
-    _verify_bd_starts(root)
+    _verify_bd_starts(root, trial)
     env = admin.environment(root)
     for key, value in DOLT_SETTINGS:
         try:
@@ -552,8 +560,11 @@ def _prepare(root, db_port):
             present = False
         if not present:
             admin.checked([root/'bin/dolt', 'config', '--global', '--add', key, value], env=env)
-    import native
-    admin.checked([root/'bin/bd', 'metrics', 'off'], env=native.bd_env(env))
+    trial = _try_bd(root, 'metrics', 'off')
+    if trial.answer == bootstrap.NO_ANSWER:
+        raise RuntimeError(bootstrap.no_answer(root/'bin/bd', trial.why))
+    if trial.answer == bootstrap.CANNOT:
+        raise RuntimeError('%s metrics off failed: %s' % (root/'bin/bd', trial.why))
     # The last step: the runtime is finished.
     mark.unlink()
 
