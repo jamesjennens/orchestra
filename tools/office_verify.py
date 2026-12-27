@@ -67,7 +67,7 @@ def main(argv=None):
         print('office-verify: %s' % error, file=sys.stderr)
         return 1
     served = office_service.listener(settings, args.port)
-    line, code = office_service.health(office_service.private_root(args.root), args.port, settings)
+    line, code, only_stale = office_service.health_report(office_service.private_root(args.root), args.port, settings)
     record = {'schema_version': 1, 'release': manifest['build_id'],
               'source_commit': manifest['source_commit'],
               'kit_version': provenance['version'],
@@ -78,6 +78,12 @@ def main(argv=None):
                            'public_url': served['public_url']},
               'bd': bundled_bd(office_service.private_root(args.root), kit)}
     print(json.dumps(record, sort_keys=True))
+    if only_stale:
+        # kittrial-qq4o: this record is about the installed service. A drill restores the newest copy, however
+        # old, and a machine that was off for a weekend is stale until its next backup; health says so and exits 1.
+        print('office-verify: the backup is stale (see health in the record); that does not fail this check',
+              file=sys.stderr)
+        code = 0
     return code or (0 if record['bd']['starts'] else 1)
 
 

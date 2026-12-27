@@ -547,6 +547,18 @@ def _web_probe(served, expected):
 
 
 def health(root, port, settings=None):
+    """The health line and its exit code: 0 only when the database, the web service and the backup are right."""
+    line, code, _ = health_report(root, port, settings)
+    return line, code
+
+
+def health_report(root, port, settings=None):
+    """``(line, exit code, only_stale)``.
+
+    kittrial-qq4o: ``backup=stale`` is a complete backup whose run is older than the limit, or from the
+    future. ``only_stale`` is true when that is all that is wrong, for a caller that asks whether the
+    service runs and not whether its last backup is recent (tools/office_verify.py, the restore drill).
+    """
     info = report(Path(__file__).resolve().parent)
     db = _database_ready(root)
     served = listener(settings, port)
@@ -555,9 +567,20 @@ def health(root, port, settings=None):
     try:
         status = admin.read_backup_status(root)
         backup = status['status']
-        if admin.require_complete_problems(root, status):
+        problems = admin.require_complete_problems(root, status)
+        if problems or backup != 'complete':
+            # kittrial-qq4o ruling 12: the first project or part, and why.
             backup = 'incomplete'
+            backup_reason = _bounded(problems[0] if problems else 'the last run was recorded incomplete, for a project '
+                                     'that is not here any more')
         backup_time = status.get('generated_at', 'unknown')
+        if backup == 'complete':
+            backup_reason = admin.backup_age_problem(root, status) or ''
+            if backup_reason:
+                backup = 'stale'
+            else:
+                # Ruling 11: damaged attachments are said, and change neither the word nor the exit code.
+                backup_reason = _bounded('; '.join(admin.missing_attachments(root, status)))
     except (OSError, ValueError, KeyError) as failed:
         backup, backup_time = 'unknown', 'unknown'
         backup_reason = _bounded(failed)
@@ -566,12 +589,12 @@ def health(root, port, settings=None):
     reasons = []
     if not web and web_reason:
         reasons.append('web: %s' % web_reason)
-    if backup == 'unknown' and backup_reason:
+    if backup_reason:
         reasons.append('backup: %s' % backup_reason)
     if reasons:
         line += ' reason=' + '; '.join(reasons)
     ok = db and web and backup == 'complete'
-    return line, 0 if ok else 1
+    return line, 0 if ok else 1, bool(db and web and backup == 'stale')
 
 
 def web_command(settings, root, port, release_python, release_script):

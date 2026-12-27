@@ -50,6 +50,20 @@ JOURNAL_STORE_NAME='.http-operations.sqlite3'
 #: off-machine copy can read which projects have a complete backup pair.
 BACKUP_STATUS_NAME='backup-status.json'
 
+#: kittrial-qq4o: the parts of a project's backup beside its pair whose failure is recorded in the
+#: project's entry (``status`` ``failed``), with the words a message uses for them. A failed one leaves
+#: the project ``complete`` (its pair is) and makes the RUN incomplete.
+BACKUP_PARTS=(('task_files','task files'),('interviews','interviews'))
+
+#: kittrial-qq4o: how old the last backup run may be, in hours, before ``health`` says ``stale`` and
+#: ``backup-status --require-complete`` fails: a daily backup and two hours. ``backup_max_age_hours`` in
+#: deployment.private.json changes it. A run up to BACKUP_FUTURE_SECONDS in the future passes (two clocks).
+BACKUP_MAX_AGE_HOURS=26
+#: The exit code of a run whose pairs and web state are complete and in which only another part failed.
+BACKUP_PART_FAILED=3
+BACKUP_MAX_AGE_RANGE=(1,8760)
+BACKUP_FUTURE_SECONDS=600
+
 #: The per-run record an off-machine ``backup-copy`` publishes BESIDE the completeness record
 #: at the destination (kittrial-5bb.160 review 2). A partial run must not remove or rewrite the
 #: completeness record already there — that record is the destination's only statement of when
@@ -6483,12 +6497,18 @@ def initialize_requirements_governance(root,name):
         'project':name,'by':record['by'],'started_at':record['started_at']})
     return requirement_governance.initialize(project_dir(root,name),name,record['by'],operation)
 
-def initialize_project(root,name,stage=None):
+def initialize_project(root,name,stage=None,first_backup=True):
     """The work of ``add-project``: database, settings, backup target, merge slot, first backup.
 
     ``add-project`` calls this and then prints its advice. The web service's project
     creation calls it through ``project_creation.create`` (kittrial-5bb.118 part 2), which
     passes ``stage`` to record which step was running if the work stops.
+
+    ``first_backup=False`` (kittrial-9oyn, ``restore-new --same-name`` only) skips the backup
+    target and the first backup: ``backups/NAME`` is then the SOURCE backup the restore is
+    about to read, which the first backup would overwrite, and restore-new already holds
+    ``backups/NAME.lock``, which the first backup would take a second time and block on for
+    ever. ``finish_restore`` points the backup target at ``backups/NAME`` after the restore.
     """
     at=stage or (lambda label:None)
     path=require_creatable_project(root,name)
@@ -6516,12 +6536,14 @@ def initialize_project(root,name,stage=None):
         run_bd(root,name,['config','set',key,value])
     at('requirements-governance')
     initialize_requirements_governance(root,name)
-    at('backup-target')
-    run_bd(root,name,['backup','init',str(root/'backups'/name)])
+    if first_backup:
+        at('backup-target')
+        run_bd(root,name,['backup','init',str(root/'backups'/name)])
     at('merge-slot')
     provision_merge_slot(root,name)
-    at('first-backup')
-    backup_project(root,name)
+    if first_backup:
+        at('first-backup')
+        backup_project(root,name)
 
 def finish_project_steps(root,name):
     """Complete an initialized project whose creation stopped: every step is safe to repeat.
@@ -6540,7 +6562,7 @@ def finish_project_steps(root,name):
     provision_merge_slot(root,name)
     backup_project(root,name)
 
-def add_project(root,name,requirements_default=True):
+def add_project(root,name,requirements_default=True,first_backup=True):
     """Initialize one project, provision its merge slot and back it up once.
 
     The operator's route keeps the same creation record the web route keeps
@@ -6560,11 +6582,16 @@ def add_project(root,name,requirements_default=True):
     deliberate choice, not a missed case, and it never edits, installs or enables a unit.
     """
     import project_creation
+    initialize=initialize_project
+    if not first_backup:
+        # restore-new --same-name (kittrial-9oyn): see initialize_project.
+        def initialize(root,name,stage=None):
+            return initialize_project(root,name,stage,first_backup=False)
     try:
         if requirements_default:
-            project_creation.host_create(root,name,initialize_project,require_creatable_project)
+            project_creation.host_create(root,name,initialize,require_creatable_project)
         else:
-            project_creation.host_create(root,name,initialize_project,require_creatable_project,
+            project_creation.host_create(root,name,initialize,require_creatable_project,
                                          requirements_default=False)
     except ValueError as error:
         # A name held by a creation that stopped is not a dead end: the record names the
@@ -7086,6 +7113,16 @@ def _atomic_copy(source,destination):
     """Replace ``destination`` with a byte-for-byte copy of ``source``, atomically."""
     _atomic_write_bytes(Path(destination),read_regular_text(source,raw=True))
 
+def _copy_sidecar(source,destination):
+    """``_atomic_copy`` of a coordination sidecar that keeps its file time (kittrial-qq4o).
+
+    ``restore-new`` says the age of a backup from that time when no run record names the project, and a copy
+    put back by a failed run, or taken off the machine, must not look as new as the copying.
+    """
+    when=Path(source).stat()
+    _atomic_copy(source,destination)
+    os.utime(str(destination),ns=(when.st_atime_ns,when.st_mtime_ns))
+
 @contextmanager
 def last_complete_guard(root,name):
     """Keep the previous complete sidecar restorable across one backup run.
@@ -7116,14 +7153,14 @@ def last_complete_guard(root,name):
                              %copy.relative_to(root).as_posix())
     state={'promoted':False}
     if complete_sidecar(bundle) is not None:
-        _atomic_copy(bundle,last_complete)
+        _copy_sidecar(bundle,last_complete)
     try:
         yield bundle,last_complete,state
     except BaseException:
         if not state['promoted']:
             try:
                 if last_complete.is_file() and not last_complete.is_symlink():
-                    _atomic_copy(last_complete,bundle)
+                    _copy_sidecar(last_complete,bundle)
             except (OSError, ValueError):
                 pass
         raise
@@ -7446,7 +7483,7 @@ def backup_project(root,name):
                 # pair to protect even if it is interrupted before it can write anything.
                 # A failure here leaves the new complete generation in place (the guard no
                 # longer rolls it back), and the next run's guard refreshes this copy.
-                _atomic_copy(bundle,last_complete)
+                _copy_sidecar(bundle,last_complete)
                 if rooms_record is not None:
                     _atomic_copy(root/'backups'/(name+ROOMS_SUFFIX),last_complete_rooms_path(root,name))
                 if interviews_text is not None:
@@ -7812,12 +7849,23 @@ def backup_pair_state(root,name):
         return False,'coordination sidecar status is %r, not complete'%(data.get('status'),)
     return True,None
 
+def failed_backup_parts(entry):
+    """``[(words, reason)]``: the parts of a project's entry that failed beside its complete pair (kittrial-qq4o)."""
+    if entry.get('status')!='complete':return []
+    return [(words,str(entry[key].get('reason') or 'no reason recorded')) for key,words in BACKUP_PARTS
+            if isinstance(entry.get(key),dict) and entry[key].get('status')=='failed']
+
+def failed_parts_text(entry):
+    """'its task files failed (REASON) and its interviews failed (REASON)', or '' when none did."""
+    return ' and '.join('its %s failed (%s)'%part for part in failed_backup_parts(entry))
+
 def backup_status_record(results,scope,generated_at,http_state=None):
     """Build the schema-1 status record for one run (see validate_backup_status).
 
     ``http_state`` (kittrial-5bb.331) is this run's HTTP-state entry; a copy that is
     neither complete nor absent makes the whole run incomplete - the accounts and
-    agents are exactly what a lost disk must not lose.
+    agents are exactly what a lost disk must not lose. So does a failed part of a project
+    (kittrial-qq4o): the project's own ``status`` stays the state of its pair.
     """
     projects=[]
     for item in results:
@@ -7839,7 +7887,7 @@ def backup_status_record(results,scope,generated_at,http_state=None):
         else:
             entry['reason']=item['reason']
         projects.append(entry)
-    complete=bool(projects) and all(p['status']=='complete' for p in projects)
+    complete=bool(projects) and all(p['status']=='complete' and not failed_backup_parts(p) for p in projects)
     if http_state is not None and http_state.get('status') not in (None,'complete','absent'):
         complete=False
     record={'schema_version':1,'scope':scope,'generated_at':generated_at,
@@ -7849,7 +7897,7 @@ def backup_status_record(results,scope,generated_at,http_state=None):
         record['http_state']=http_state
     return record
 
-def validate_backup_status(record):
+def validate_backup_status(record,writing=False):
     """Validate a scheduled-backup status record (schema 1).
 
     The file is the operator's machine-readable statement of which projects have a
@@ -7859,6 +7907,10 @@ def validate_backup_status(record):
     ``complete`` entry without a timestamp or without the exact pair paths for its
     own name, a non-complete entry without a reason, a repeated or invalid project
     name, an empty project list, and a run status that disagrees with its entries.
+
+    A run with a failed part is ``incomplete`` (kittrial-qq4o). An older kit recorded such a run
+    ``complete``: that record is still read (``require_complete_problems`` reports the part), but with
+    ``writing`` it is refused.
     """
     if not isinstance(record,dict):raise ValueError('Backup status must be an object')
     if record.get('schema_version')!=1:raise ValueError('Backup status schema_version must be 1')
@@ -7868,7 +7920,7 @@ def validate_backup_status(record):
     projects=record.get('projects')
     if not isinstance(projects,list) or not projects:
         raise ValueError('Backup status must list at least one project')
-    seen=set();complete=0
+    seen=set();complete=0;parts=False
     for entry in projects:
         if not isinstance(entry,dict):raise ValueError('Backup status project entry must be an object')
         name=entry.get('name')
@@ -7960,6 +8012,7 @@ def validate_backup_status(record):
                             name,name,STANDARDS_LAST_COMPLETE_SUFFIX))
                     if not re.fullmatch(r'[0-9a-f]{64}',slast.get('sha256') or ''):
                         raise ValueError('Standards last_complete status for %s needs its sha256'%name)
+            parts=parts or bool(failed_backup_parts(entry))
         else:
             reason=entry.get('reason')
             if not isinstance(reason,str) or not reason.strip():
@@ -7984,17 +8037,21 @@ def validate_backup_status(record):
                 raise ValueError('A complete http_state entry must name the files it copied')
             if not isinstance(http_state.get('path'),str) or not http_state['path'].strip():
                 raise ValueError('A complete http_state entry must name the live path it copied')
+            for item in http_state['files']:
+                if isinstance(item,dict) and 'sha256' in item and not re.fullmatch(r'[0-9a-f]{64}',str(item['sha256'])):
+                    raise ValueError('An http_state file entry has a sha256 that is not one')
         if http_state['status']=='degraded' and (not isinstance(http_state.get('reason'),str)
                                                  or not http_state['reason'].strip()):
             raise ValueError('A degraded http_state entry must say why')
         if http_state['status'] in ('complete','degraded') and expected=='complete':
             expected='complete' if http_state['status'] in ('complete','absent') else 'incomplete'
+    if parts and (writing or record.get('status')=='incomplete'):expected='incomplete'
     if record.get('status')!=expected:
         raise ValueError('Backup status run status must be %s for its project entries'%expected)
 
 def write_backup_status(root,record):
     from coordination import atomic
-    validate_backup_status(record)
+    validate_backup_status(record,writing=True)
     atomic(root/'backups'/BACKUP_STATUS_NAME,record)
 
 def merged_backup_status(root,record):
@@ -8024,7 +8081,7 @@ def merged_backup_status(root,record):
     for entry in record['projects']:entries[entry['name']]=entry
     merged=dict(record)
     merged['projects']=[entries[name] for name in sorted(entries)]
-    complete=sum(1 for entry in merged['projects'] if entry['status']=='complete')
+    complete=sum(1 for entry in merged['projects'] if entry['status']=='complete' and not failed_backup_parts(entry))
     merged['status']='complete' if complete==len(merged['projects']) else 'incomplete'
     # kittrial-5bb.500 F2: the run's HTTP state counts here too, as in backup_status_record. Without
     # it, every run after the first that had a degraded HTTP state built a 'complete' record that
@@ -8220,18 +8277,45 @@ def clear_backup_schedule_note(root,actor=None):
         if warning:print(warning)          # the operator asked on the command line; say it there
     return removed
 
+def task_files_missing_text(files):
+    """'2 task files missing from the backup (damaged or lost)', or '' when none is (kittrial-qq4o ruling 11).
+
+    ``missing`` counts the files; an older kit recorded ``problems`` alone, which counts the entries that
+    cannot be read too.
+    """
+    if not isinstance(files,dict) or not files.get('problems'):return ''
+    total=files['problems'];missing=files.get('missing',total);unread=total-missing
+    texts=[]
+    if missing:texts.append('%d task file%s missing from the backup (damaged or lost)'%(missing,'' if missing==1 else 's'))
+    if unread:texts.append('%d task-file entr%s that cannot be read'%(unread,'y' if unread==1 else 'ies'))
+    return ' and '.join(texts)
+
+def degraded_message(entry):
+    """What a complete project's backup is missing, or '': its guidance pair, its damaged attachments."""
+    recorded=entry.get('degraded') or ''
+    missing=task_files_missing_text(entry.get('task_files')) if entry.get('status')=='complete' else ''
+    if not missing or missing in recorded:return recorded
+    return (recorded+' ' if recorded else '')+missing+': run task-files verify %s'%entry['name']
+
+def missing_attachments(root,record):
+    """``['alpha: 2 task files missing from the backup ...']`` for the health line, which stays complete."""
+    retired={name for name,_ in retired_entries(root)}-set(initialized_projects(root))
+    return ['%s: %s'%(entry['name'],task_files_missing_text(entry['task_files'])) for entry in record['projects']
+            if entry['name'] not in retired and entry['status']=='complete'
+            and task_files_missing_text(entry.get('task_files'))]
+
 def degraded_projects(root,record):
     """``[(name, message)]``: the projects the last run recorded complete but degraded.
 
     A degraded project has a restorable tracker backup that is missing something it
-    should carry (today: a GUIDANCE pair that was mismatched or unreadable when the
-    backup ran). It does not fail ``--require-complete`` or the daily timer; it is what
+    should carry (a GUIDANCE pair that was mismatched or unreadable when the
+    backup ran, or attachments that are damaged or lost, kittrial-qq4o). It does not fail ``--require-complete`` or the daily timer; it is what
     ``--require-clean`` refuses, and what the summary lines name, so it cannot be missed
     (kittrial-5bb.105). A project retired since the run is left out, as in the gate.
     """
     retired={name for name,_ in retired_entries(root)}-set(initialized_projects(root))
-    return [(entry['name'],entry['degraded']) for entry in record['projects']
-            if entry.get('degraded') and entry['name'] not in retired]
+    return [(entry['name'],degraded_message(entry)) for entry in record['projects']
+            if degraded_message(entry) and entry['name'] not in retired]
 
 def restore_degraded_note(root,project,destination):
     """The sentence ``restore-new`` prints when the last run recorded its source degraded.
@@ -8243,9 +8327,9 @@ def restore_degraded_note(root,project,destination):
     try:record=read_backup_status(root)
     except (ValueError,OSError):return None
     for entry in record['projects']:
-        if entry['name']==project and entry.get('degraded'):
+        if entry['name']==project and degraded_message(entry):
             return ('Note: the last backup run recorded %s degraded, so what it names was not in this backup and '
-                    'was not restored into %s: %s'%(project,destination,entry['degraded']))
+                    'was not restored into %s: %s'%(project,destination,degraded_message(entry)))
     return None
 
 def degraded_summary(degraded):
@@ -8254,10 +8338,166 @@ def degraded_summary(degraded):
     return '%d degraded (%s)'%(len(degraded),', '.join(name for name,_ in degraded))
 
 def require_complete_problems(root,record):
-    """Why the last run does not cover every initialized project with a complete pair.
+    """Why what is in ``backups/`` is not one complete backup of this runtime; empty when it is.
 
-    This is the gate in front of both the operator's off-machine copy and the
-    ``backup-copy`` helper, so it is one implementation. Beyond the run having used
+    This is the gate in front of the operator's off-machine copy, ``backup-copy --all-or-nothing`` and
+    ``health``, so it is one implementation: every project's pair (``backup_pair_problems``), then the
+    parts beside it that failed, also in a record an older kit called complete, then the web state
+    (kittrial-qq4o). It judges what is there and never WHEN it was made: see ``backup_age_problem``.
+    """
+    pairs=backup_pair_problems(root,record);named={name for name,_ in pairs}
+    # The projects first, then the web state, then the scope of the run: health gives the first one as its reason.
+    problems=[text for name,text in pairs if name!='scope']
+    retired={name for name,_ in retired_entries(root)}-set(initialized_projects(root))
+    for entry in record['projects']:
+        if entry['name'] in retired or entry['name'] in named:continue
+        failed=failed_parts_text(entry)
+        texts=[failed+' in the last run'] if failed else []
+        failed_words={words for words,_ in failed_backup_parts(entry)}
+        texts+=['its %s: %s'%(words,why) for words,why in backup_file_problems(root,entry).values()
+                if words not in failed_words]
+        if texts:problems.append('%s: %s'%(entry['name'],'; '.join(texts)))
+    return problems+web_state_problems(root,record)+[text for name,text in pairs if name=='scope']
+
+def recorded_file_problem(path,recorded):
+    """Why ``path`` is not the file a record names by size or SHA-256, or None (kittrial-qq4o ruling 9).
+
+    A regular file and no link; whichever of ``bytes`` and ``sha256`` the record has must match, and a
+    record of an older kit that has neither asks only that nothing is known to be wrong.
+    """
+    size,digest=recorded.get('bytes'),recorded.get('sha256')
+    if type(size) is not int and not digest:return None
+    try:
+        info=os.lstat(str(path))
+        if stat.S_ISLNK(info.st_mode):return 'is a link, not the file the last run recorded'
+        if not stat.S_ISREG(info.st_mode):return 'is not a regular file'
+        if type(size) is int and info.st_size!=size:
+            return 'is not the file the last run recorded (it has %d bytes, not %d)'%(info.st_size,size)
+        if digest and file_sha256(path)!=digest:
+            return 'is not the file the last run recorded (its sha256 differs)'
+    except FileNotFoundError:
+        return 'is missing'
+    except (OSError,ValueError) as error:
+        return 'cannot be read (%s)'%failure_reason(error)
+    return None
+
+def backup_file_problems(root,entry):
+    """``{key: (words, why)}``: the parts beside a complete pair that are not on disk as they should be.
+
+    kittrial-qq4o ruling 9: the rooms, interviews and standards files the record names, and the task-files
+    folder, which without a manifest is a backup that did not finish. The native folder has its own check.
+    """
+    problems={}
+    if entry.get('status')!='complete':return problems
+    for key in ('rooms','interviews','standards'):
+        recorded=entry.get(key)
+        if not isinstance(recorded,dict) or recorded.get('status')=='failed':continue
+        for item in (recorded,recorded.get('last_complete')):
+            if not isinstance(item,dict) or not isinstance(item.get('file'),str):continue
+            name=item['file'].rsplit('/',1)[-1]
+            why=recorded_file_problem(root/'backups'/name,item)
+            if why:
+                problems[key]=(key,'backups/%s %s'%(name,why));break
+    why=task_files_folder_problem(root,entry)
+    if why:problems['task_files']=('task files','backups/%s.task-files %s'%(entry['name'],why))
+    return problems
+
+def task_files_folder_problem(root,entry):
+    """Why ``backups/NAME.task-files`` is no complete backup of the task files, or None."""
+    import task_files
+    folder=task_files_backup_path(root,entry['name'])
+    recorded=entry.get('task_files')
+    try:info=os.lstat(str(folder))
+    except FileNotFoundError:
+        return ('is missing, and the last run recorded it complete'
+                if isinstance(recorded,dict) and recorded.get('status')=='complete' else None)
+    except OSError as error:return 'cannot be read (%s)'%failure_reason(error)
+    if not stat.S_ISDIR(info.st_mode):return 'is a link or a file, not a folder'
+    manifest=task_files._old_manifest(folder/task_files.MANIFEST)
+    if not isinstance((manifest or {}).get('blobs'),list) or not isinstance(manifest.get('record_files'),list):
+        return 'has no complete manifest, so its backup did not finish'
+    return None
+
+def web_state_problems(root,record):
+    """What is wrong with the web state in ``backups/`` against the last run's record (kittrial-qq4o).
+
+    A run recorded degraded left an older pair, or half of one. For a complete one both halves are compared
+    with the size and the SHA-256 the record has: a run killed between its two renames leaves one new half
+    beside one old one, and the record of the run before. ``absent`` is no problem.
+    """
+    http_state=record.get('http_state')
+    if not isinstance(http_state,dict):return []
+    if http_state.get('status')=='degraded':
+        return ['the web state: the last run recorded it degraded (%s)'%http_state.get('reason')]
+    if http_state.get('status')!='complete':return []
+    problems=[]
+    for item in http_state.get('files') or []:
+        if not isinstance(item,dict) or item.get('name') not in (HTTP_STATE_JSON,HTTP_STATE_RECORDS):continue
+        why=recorded_file_problem(root/'backups'/item['name'],item)
+        if why:
+            problems.append('the web state: backups/%s %s, so its two halves may be of different runs; run backup --all'
+                            %(item['name'],why))
+    return problems
+
+def file_sha256(path):
+    """The SHA-256 of one regular file, read in pieces (a records file can be large)."""
+    from regular_file import open_regular
+    digest=hashlib.sha256()
+    with open_regular(path) as handle:
+        for piece in iter(lambda:handle.read(1<<20),b''):digest.update(piece)
+    return digest.hexdigest()
+
+def backup_max_age_hours(root):
+    """The limit on the age of the last run, in hours (kittrial-qq4o). Raises ValueError for a bad setting.
+
+    ``backup_max_age_hours`` in deployment.private.json, else BACKUP_MAX_AGE_HOURS. A value that is no whole
+    number in range is refused, never read as "no limit".
+    """
+    try:document=config(root)
+    except FileNotFoundError:return BACKUP_MAX_AGE_HOURS
+    except RecursionError as error:raise ValueError(str(error)) from None
+    if 'backup_max_age_hours' not in document:return BACKUP_MAX_AGE_HOURS
+    value=document['backup_max_age_hours'];low,high=BACKUP_MAX_AGE_RANGE
+    if type(value) is not int or not low<=value<=high:
+        raise ValueError('backup_max_age_hours in deployment.private.json must be a whole number from %d to %d, not %s'
+                         %(low,high,ascii(value)[:40]))
+    return value
+
+def max_age_hours_argument(text):
+    """``--max-age-hours N``: the same range as the setting."""
+    import argparse
+    low,high=BACKUP_MAX_AGE_RANGE
+    if not re.fullmatch(r'[0-9]{1,9}',text) or not low<=int(text)<=high:
+        raise argparse.ArgumentTypeError('must be a whole number from %d to %d'%(low,high))
+    return int(text)
+
+def backup_age_problem(root,record,max_age_hours=None,now=None):
+    """Why the last run is too old, or from the future, in one sentence; None when it is neither (kittrial-qq4o).
+
+    Apart from ``require_complete_problems`` on purpose: ``backup-copy`` and others judge what is there. The
+    age counts from ``generated_at``, the start of the run. Raises ValueError for a bad setting.
+    """
+    limit=backup_max_age_hours(root) if max_age_hours is None else max_age_hours
+    stamp=record.get('generated_at');when=utc_epoch(stamp)
+    if when is None:return 'the last run has a time that does not exist (%s), so its age is not known'%stamp
+    age=(time.time() if now is None else now)-when
+    if age<-BACKUP_FUTURE_SECONDS:
+        return ('the last run is from %s, %s in the future (%d minutes are allowed): check the clock'
+                %(stamp,_age_text(-age),BACKUP_FUTURE_SECONDS//60))
+    if age>limit*3600:
+        return 'the last run is from %s, %s old; the limit is %d hours'%(stamp,_age_text(age),limit)
+    return None
+
+def utc_epoch(stamp):
+    """The epoch of one of this kit's UTC stamps, or None when it is none."""
+    import calendar
+    if not real_utc_timestamp(stamp):return None
+    return calendar.timegm(time.strptime(stamp,'%Y-%m-%dT%H:%M:%SZ'))
+
+def backup_pair_problems(root,record):
+    """``[(name, why)]``: why the last run does not cover every initialized project with a complete pair.
+
+    Beyond the run having used
     ``--all`` and every recorded pair still being complete on disk, the record is
     compared with ``initialized_projects(root)``: a project added after the last run is
     absent from the record and is reported by name instead of being silently ignored.
@@ -8266,7 +8506,7 @@ def require_complete_problems(root,record):
     problems=[];seen=set()
     def add(key,text):
         if key in seen:return
-        seen.add(key);problems.append(text)
+        seen.add(key);problems.append((key,text))
     if record.get('scope')!='all':
         add('scope','the last run was a named run, so it does not cover every initialized project')
     entries={entry['name']:entry for entry in record['projects']}
@@ -8284,7 +8524,7 @@ def require_complete_problems(root,record):
             add(name,'%s: initialized project is absent from the last run record (added after it, or not on '
                     'the schedule); run backup --all'%name)
         elif entry['status']!='complete':
-            add(name,'%s: the last run recorded %s, not complete'%(name,entry['status']))
+            add(name,'%s: the last run recorded %s, not complete (%s)'%(name,entry['status'],entry['reason']))
     return problems
 
 def backup_copy_skips(root,record):
@@ -8379,16 +8619,18 @@ def backup_copy_full_record(path):
             if isinstance(value,str):described[key]=value
     return described
 
-def backup_copy_run_record(full_record,copied,skipped,all_or_nothing,generated_at):
+def backup_copy_run_record(full_record,copied,skipped,all_or_nothing,generated_at,left=()):
     """The schema-1 record of ONE off-machine copy run, to publish beside the full record.
 
-    ``status`` is ``partial`` exactly when a project was skipped. ``full_record`` names the
+    ``status`` is ``partial`` exactly when a project was skipped, or a part was left: ``left`` names each
+    part that was not copied (``part``, ``reason`` and the project's ``name`` where it has one; the web state
+    has none), whose older copy at the destination was not touched (kittrial-qq4o). ``full_record`` names the
     completeness record already at the destination (never this run's, unless this run published
     one), and ``note`` says in words which record the skipped projects' copies belong to. The
     text is deliberately explicit: from the destination alone, with no log and no runtime, a
     reader must be able to tell which copy came from which run (kittrial-5bb.160 review 2).
     """
-    partial=bool(skipped)
+    partial=bool(skipped or left)
     if partial and full_record is not None:
         note=('The copies of the skipped projects at this destination are those of the full record named in '
               'full_record (%s, generated_at %s); this partial run copied only the projects in copied, published '
@@ -8401,9 +8643,14 @@ def backup_copy_run_record(full_record,copied,skipped,all_or_nothing,generated_a
     else:
         note=('This run copied every project it selected and published the completeness record named in '
               'full_record; every entry in copied is this run\'s copy.')
-    return {'schema_version':1,'kind':'backup-copy-run','status':'partial' if partial else 'complete',
+    if left:
+        note+=(' What left names was not copied because it is not complete in the runtime; an older copy of it here '
+               'is that of an earlier run.')
+    record={'schema_version':1,'kind':'backup-copy-run','status':'partial' if partial else 'complete',
             'generated_at':generated_at,'all_or_nothing':bool(all_or_nothing),
             'copied':copied,'skipped':skipped,'full_record':full_record,'note':note}
+    if left:record['left']=list(left)
+    return record
 
 def validate_backup_copy_run(record):
     """Validate a run record before it is written, so a destination never gets one that lies.
@@ -8426,8 +8673,13 @@ def validate_backup_copy_run(record):
     copied=record.get('copied');skipped=record.get('skipped')
     if not isinstance(copied,list) or not isinstance(skipped,list):
         raise ValueError('Backup-copy run record must list copied and skipped projects')
-    if (record.get('status')=='partial')!=(len(skipped)>0):
-        raise ValueError('Backup-copy run record status must be partial exactly when a project was skipped')
+    left=record.get('left',[])
+    if not isinstance(left,list) or not all(
+            isinstance(item,dict) and all(isinstance(item.get(key),str) and item[key].strip() for key in ('part','reason'))
+            for item in left):
+        raise ValueError('Backup-copy run record must say in left which part was not copied, and why')
+    if (record.get('status')=='partial')!=(len(skipped)+len(left)>0):
+        raise ValueError('Backup-copy run record status must be partial exactly when a project was skipped or a part left')
     seen=set()
     for item in copied:
         if not isinstance(item,dict):raise ValueError('Backup-copy run copied entry must be an object')
@@ -8597,6 +8849,10 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
     for name,message in degraded:
         if name in skipped_names:continue
         print('Degraded, copied as it is: %s: %s'%(name,message))
+    # kittrial-qq4o: neither does a failed part beside a complete pair keep the pair from being copied.
+    for entry in to_copy:
+        if failed_backup_parts(entry):
+            print('Copied although a part of its last backup failed: %s: %s'%(entry['name'],failed_parts_text(entry)))
     try:
         destination=copy_destination_path(destination)
     except ValueError as error:
@@ -8613,6 +8869,9 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
     if staging.exists():shutil.rmtree(staging)
     staging.mkdir()
     staged=[];journals=0;copied=[];copied_meta=[];staged_task_files={};staged_interviews={}
+    # kittrial-qq4o rulings 8 and 9: what is not complete beside a complete pair is left, not copied over a good
+    # older copy; the run is then partial, publishes no completeness record and does not end with 0.
+    left=[]
     try:
         # Stage every selected project first, each under its locks, so a copy error touches
         # nothing in the destination.
@@ -8628,14 +8887,15 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
             standards_file=backups/(name+STANDARDS_SUFFIX)
             standards_last=backups/(name+STANDARDS_LAST_COMPLETE_SUFFIX)
             journal=journal_snapshot_path(root,name)
-            if native.is_symlink() or sidecar.is_symlink() or rooms_file.is_symlink() \
-                    or rooms_last.is_symlink() or standards_file.is_symlink() \
-                    or standards_last.is_symlink() or journal.is_symlink():
+            bad=backup_file_problems(root,entry)
+            if native.is_symlink() or sidecar.is_symlink() or journal.is_symlink() \
+                    or ('rooms' not in bad and (rooms_file.is_symlink() or rooms_last.is_symlink())) \
+                    or ('standards' not in bad and (standards_file.is_symlink() or standards_last.is_symlink())):
                 raise ValueError('Backup pair paths must not be symlinks')
-            for rooms_path in (rooms_file,rooms_last):
+            for rooms_path in (rooms_file,rooms_last) if 'rooms' not in bad else ():
                 if rooms_path.exists() and not rooms_path.is_file():
                     raise ValueError('The rooms backup %s must be a regular file or absent'%rooms_path.name)
-            for std_path in (standards_file,standards_last):
+            for std_path in (standards_file,standards_last) if 'standards' not in bad else ():
                 if std_path.exists() and not std_path.is_file():
                     raise ValueError('The standards backup %s must be a regular file or absent'%std_path.name)
             project=root/'projects'/name
@@ -8658,6 +8918,8 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                     if project.is_dir():
                         handle=stack.enter_context((project/'.coordination.lock').open('a'))
                         fcntl.flock(handle,fcntl.LOCK_EX)
+                    bad=backup_file_problems(root,entry)        # again, now that no backup of it can run
+                    left+=[{'name':name,'part':words,'reason':why} for words,why in bad.values()]
                     complete,reason=backup_pair_state(root,name)
                     if not complete:
                         raise RuntimeError('%s is no longer a complete pair on disk: %s'%(name,reason))
@@ -8677,7 +8939,7 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                         print('Note: the native backup under backups/%s could not be checked against its '
                               'complete sidecar, because %s; this copy cannot claim the directory is the '
                               'one that sidecar belongs to.'%(name,detail))
-                    _atomic_copy(sidecar,staging/(name+'.coordination.json'))
+                    _copy_sidecar(sidecar,staging/(name+'.coordination.json'))
                     # The separate rooms files belong to the same generation (review s1).
                     # They are staged under the same locks, so an off-machine restore no
                     # longer silently loses every room.
@@ -8686,15 +8948,15 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                     # but they are copied by name because a restore prefers the canonical
                     # file and falls back to the durable last-complete one.
                     staged_rooms=staged_rooms_last=None
-                    if rooms_file.is_file():
+                    if 'rooms' not in bad and rooms_file.is_file():
                         staged_rooms=staging/(name+ROOMS_SUFFIX)
                         _atomic_copy(rooms_file,staged_rooms)
-                    if rooms_last.is_file():
+                    if 'rooms' not in bad and rooms_last.is_file():
                         staged_rooms_last=staging/(name+ROOMS_LAST_COMPLETE_SUFFIX)
                         _atomic_copy(rooms_last,staged_rooms_last)
                     staged_interviews_file=staged_interviews_last=None
                     interviews_failed=isinstance(entry.get('interviews'),dict) and entry['interviews'].get('status')=='failed'
-                    for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX):
+                    for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX) if 'interviews' not in bad else ():
                         if suffix==INTERVIEWS_SUFFIX and interviews_failed:
                             continue
                         member=backups/(name+suffix)
@@ -8709,10 +8971,10 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                                 staged_interviews_last=target
                     staged_interviews[name]=(staged_interviews_file,staged_interviews_last,interviews_failed)
                     staged_standards=staged_standards_last=None
-                    if standards_file.is_file():
+                    if 'standards' not in bad and standards_file.is_file():
                         staged_standards=staging/(name+STANDARDS_SUFFIX)
                         _atomic_copy(standards_file,staged_standards)
-                    if standards_last.is_file():
+                    if 'standards' not in bad and standards_last.is_file():
                         staged_standards_last=staging/(name+STANDARDS_LAST_COMPLETE_SUFFIX)
                         _atomic_copy(standards_last,staged_standards_last)
                     if journal.is_file():
@@ -8723,8 +8985,7 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                 # kittrial-5bb.380: the task files' backup travels with the pair, under the same backup
                 # lock (backup_task_files writes it under that lock).
                 files=task_files_backup_path(root,name)
-                if files.is_symlink():raise ValueError('The task-files backup %s must not be a symlink'%files)
-                if files.is_dir():
+                if 'task_files' not in bad and files.is_dir():
                     shutil.copytree(files,staging/(name+'.task-files'))
                     staged_task_files[name]=staging/(name+'.task-files')
                 # The long copytree runs with the project's backup lock held, so the kit
@@ -8801,17 +9062,32 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
         # completeness record - the off-machine copy is what survives the lost disk,
         # and the accounts and agents are exactly what it must not lose. Copied
         # through the same staging rename, mode 0600, and named per file.
+        # kittrial-qq4o ruling 8: a web state that is degraded, or not the one the record names, stays off the
+        # destination. The staged copies are what is compared, so a backup that runs meanwhile cannot slip in.
         http_state_copied=[]
-        for name in (HTTP_STATE_JSON,HTTP_STATE_RECORDS):
+        web_problems=web_state_problems(root,record);web_staged=[]
+        recorded_web={item['name']:item for item in (record.get('http_state') or {}).get('files') or []
+                      if isinstance(item,dict) and isinstance(item.get('name'),str)}
+        for name in (HTTP_STATE_JSON,HTTP_STATE_RECORDS) if not web_problems else ():
             source=backups/name
             if source.is_file():
                 staged_file=staging/('.http-'+name)
                 _atomic_copy(source,staged_file)
                 os.chmod(str(staged_file),0o600)
-                _replace_with(staged_file,destination/name)
-                http_state_copied.append({'name':name,'bytes':source.stat().st_size})
-                print('Copied the HTTP state: %s -> %s'%(source,destination/name))
-        if not skipped:
+                why=recorded_file_problem(staged_file,recorded_web.get(name,{}))
+                if why:web_problems.append('the web state: the copy of backups/%s %s'%(name,why))
+                web_staged.append((name,source,staged_file))
+        if web_problems:
+            prefix='the web state: '                # the line it is printed on has these words already
+            left.append({'part':'web state','reason':'; '.join(
+                text[len(prefix):] if text.startswith(prefix) else text for text in web_problems)})
+            web_staged=[]
+        for name,source,staged_file in web_staged:
+            size=staged_file.stat().st_size
+            _replace_with(staged_file,destination/name)
+            http_state_copied.append({'name':name,'bytes':size})
+            print('Copied the HTTP state: %s -> %s'%(source,destination/name))
+        if not skipped and not left:
             _atomic_copy(backups/BACKUP_STATUS_NAME,staging/BACKUP_STATUS_NAME)
             _replace_with(staging/BACKUP_STATUS_NAME,target_status)
             print('Copied the completeness record: %s -> %s'%(backups/BACKUP_STATUS_NAME,target_status))
@@ -8827,7 +9103,7 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
         try:
             run_record=backup_copy_run_record(backup_copy_full_record(target_status),copied_meta,
                                               [{'name':name,'reason':reason} for name,reason in skipped],
-                                              all_or_nothing,generated_at)
+                                              all_or_nothing,generated_at,left)
             run_record['http_state']=http_state_copied
             validate_backup_copy_run(run_record)
             _atomic_write_bytes(staging/BACKUP_COPY_RUN_NAME,
@@ -8839,11 +9115,11 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
             raise SystemExit('backup-copy: the project copies are in place%s, but this run could not be '
                              'recorded beside the completeness record under %s: %s. No file that was already '
                              'at the destination was removed. Re-run after fixing the cause.'
-                             %(' and the destination completeness record was left unchanged' if skipped
+                             %(' and the destination completeness record was left unchanged' if skipped or left
                                else ' and the completeness record was published',
                                destination,error))
         print('Recorded this run (partial: %s): %s -> %s'
-              %('yes' if skipped else 'no',BACKUP_COPY_RUN_NAME,destination/BACKUP_COPY_RUN_NAME))
+              %('yes' if skipped or left else 'no',BACKUP_COPY_RUN_NAME,destination/BACKUP_COPY_RUN_NAME))
     except Exception as error:
         # A copy that did not finish must not leave a destination that looks complete, and it
         # must not remove anything already there either: the completeness record of the last
@@ -8855,23 +9131,27 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
         shutil.rmtree(staging,ignore_errors=True)
     if retired_entries(root):
         print('Retired projects (not initialized, not copied): %s'%', '.join(entry for _,entry in retired_entries(root)))
-    if skipped:
+    if skipped or left:
         # The summary line and the exit code both say this was not a full copy, the skipped
         # projects' previous copies were not touched, and the completeness record already at
         # the destination was left exactly as it was; this run recorded itself in the run
         # record beside it (kittrial-5bb.160 review 2).
         for name,reason in skipped:
             print('backup-copy skipped %s: %s'%(name,reason),file=sys.stderr)
+        parts=['the %s%s'%(item['part'],' of '+item['name'] if item.get('name') else '') for item in left]
+        for part,item in zip(parts,left):
+            print('backup-copy skipped %s: %s'%(part,item['reason']),file=sys.stderr)
         total=len(copied)+len(skipped)
         print('Copied %d of %d project(s) and %d operation-journal snapshot(s) to %s; skipped %d (%s). '
               'This is a partial copy: the destination completeness record was left unchanged and this run '
               'was recorded in %s.'
-              %(len(copied),total,journals,destination,len(skipped),', '.join(name for name,_ in skipped),
-                BACKUP_COPY_RUN_NAME))
+              %(len(copied),total,journals,destination,len(skipped)+len(parts),
+                ', '.join([name for name,_ in skipped]+parts),BACKUP_COPY_RUN_NAME))
         raise SystemExit('backup-copy copied %d of %d project(s) and skipped %d (%s); each skipped project\'s '
-                         'previous off-machine copy is unchanged, the completeness record already under %s was '
+                         'or part\'s previous off-machine copy is unchanged, the completeness record already under %s was '
                          'left byte-identical, and this partial run is recorded in %s.'
-                         %(len(copied),total,len(skipped),' '.join(name for name,_ in skipped),destination,
+                         %(len(copied),total,len(skipped)+len(parts),
+                           ', '.join(([' '.join(name for name,_ in skipped)] if skipped else [])+parts),destination,
                            BACKUP_COPY_RUN_NAME))
     print('Copied %d complete project pair(s) and %d operation-journal snapshot(s) of %d initialized to %s.'
           %(len(copied),journals,len(initialized_projects(root)),destination))
@@ -8913,6 +9193,15 @@ def resolve_http_state_path(root, named=None, *, strict=False):
     if strict and value is not None:
         raise ConfigurationUnreadable('The deployment http_state must be a nonempty path')
     default=root/HTTP_STATE_JSON
+    if strict:
+        # kittrial-9oyn r3 item 8: strict callers take the default as absent only when lstat says nothing is
+        # there. A FIFO, a folder, a link (dangling or not) or an entry lstat cannot reach is returned (or the
+        # OSError raised), so the caller's guarded read refuses it as it refuses a configured path.
+        try:
+            os.lstat(str(default))
+        except FileNotFoundError:
+            return None,None
+        return default,'default'
     if default.is_file():
         return default,'default'
     return None,None
@@ -8970,9 +9259,10 @@ def copy_sqlite_consistently(source, destination):
 
 def http_state_missing_entry(root,source,origin):
     """The ``degraded`` entry for a configured HTTP state path that is not a regular file."""
-    where={'flag':'named with --http-state','deployment':'named by http_state in deployment.private.json'}.get(
-        origin,'configured')
-    what='is missing' if not os.path.lexists(str(source)) else 'is not a regular file'
+    where={'flag':'named with --http-state','deployment':'named by http_state in deployment.private.json',
+           'default':'the usual place'}.get(origin,'configured')
+    what=('is missing' if not os.path.lexists(str(source)) else 'is a link whose target is no regular file'
+          if source.is_symlink() else 'is not a regular file')
     stale=root/'backups'/HTTP_STATE_JSON
     try:
         when=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(stale.stat().st_mtime)) if stale.is_file() else None
@@ -8987,73 +9277,114 @@ def http_state_missing_entry(root,source,origin):
             'reason':'the HTTP state file %s (%s) %s; %s. Fix the path or restore the file, then run backup again'
                      %(source,where,what,tail)}
 
+def http_state_kept_text(root):
+    """Which copies of the web state stay in ``backups/`` after a run that could not replace them, and from when."""
+    kept=[]
+    for name in (HTTP_STATE_JSON,HTTP_STATE_RECORDS):
+        path=root/'backups'/name
+        try:
+            if path.is_file():kept.append('backups/%s from %s'%(name,_utc_text(path.stat().st_mtime)))
+        except OSError:continue
+    if not kept:return 'there is no earlier copy of the web state in backups/'
+    return 'nothing in backups/ was replaced: the copy there is from an earlier run (file times: %s)'%', '.join(kept)
+
 def backup_http_state(root, named=None):
     """The runtime's HTTP state into backups/, mode 0600; the status entry for the report.
 
-    The JSON is copied as written; the records file through the consistent copy. Both
-    are written to a temporary name and renamed, so a reader never sees a half copy.
+    The JSON is copied as written; the records file through the consistent copy.
     ``absent`` means the runtime has no web state to back up - not an error
     (kittrial-5bb.331).
+
+    kittrial-qq4o: both halves are made under temporary names first and only then renamed, so a half that
+    cannot be made leaves the pair of the earlier run byte for byte, and the entry is ``degraded`` and says
+    from when that pair is. The entry carries the SHA-256 of what was written: a kill between the two renames
+    leaves one new half, and ``web_state_problems`` finds it by the sums.
     """
+    import tempfile
     backups=root/'backups'
     backups.mkdir(exist_ok=True)
     source,origin=resolve_http_state_path(root,named)
     if source is None:
-        return {'status':'absent'}
-    entry={'status':'absent','path':str(source)}
+        # kittrial-qq4o ruling 10: absent is only when nothing at all lies at the usual place. A broken link or
+        # a folder there used to read as absent, so as fine.
+        source,origin=root/HTTP_STATE_JSON,'default'
+        try:os.lstat(str(source))
+        except FileNotFoundError:return {'status':'absent'}
+        except OSError:pass
     if not source.is_file():
-        # kittrial-5bb.500 F2: only the office default can be absent, and resolve_http_state_path
-        # returns that one only when the file exists. A path the operator NAMED (--http-state, or
+        # kittrial-5bb.500 F2: a path the operator NAMED (--http-state, or
         # http_state in deployment.private.json) that is not a regular file is a moved file or a
         # typo: the run is degraded, so it is INCOMPLETE and exits non-zero, and the reason says
         # that the copy already in backups/ is stale instead of leaving it there unremarked.
         return http_state_missing_entry(root,source,origin)
+    entry={'path':str(source),'origin':origin}
+    records=Path(str(source)+'.records.sqlite3')
+    temporaries=[]
+    def temporary(prefix):
+        # Made 0600 and kept: these files hold password and credential hashes from their first byte.
+        handle,temp=tempfile.mkstemp(dir=str(backups),prefix=prefix)
+        os.close(handle)
+        temporaries.append(temp)
+        return temp
+    try:
+        try:
+            made=[(HTTP_STATE_JSON,_stage_http_state_json(source,temporary('.http-state-')))]
+            if os.path.lexists(str(records)):
+                made.append((HTTP_STATE_RECORDS,_stage_http_state_records(records,temporary('.http-state-records-'))))
+            else:
+                # kittrial-5bb.500 r2 (review R5): the pair is what the docs promise, so a state with no records
+                # file beside it is degraded, at the usual place too (kittrial-qq4o ruling 10: the service always
+                # makes both). Where an older records copy is in backups/, its JSON half stays with it.
+                missing='the HTTP state %s has no records file beside it (%s is missing)'%(source,records)
+                if os.path.lexists(str(backups/HTTP_STATE_RECORDS)):raise ValueError(missing)
+                entry.update(status='degraded',reason=missing+', so only the JSON half was copied')
+            files=[{'name':name,'bytes':os.stat(temp).st_size,'sha256':file_sha256(temp)} for name,temp in made]
+            _place_http_state(backups,made,temporary)
+        except Exception as error:
+            return dict(entry,status='degraded',reason='%s; %s'%(failure_reason(error),http_state_kept_text(root)))
+    finally:
+        for temp in temporaries:
+            if os.path.lexists(temp):os.unlink(temp)
+    entry.setdefault('status','complete')
+    entry['files']=files
+    return entry
+
+def _stage_http_state_json(source,temp):
+    import shutil
     if source.is_symlink():
         raise ValueError('The HTTP state file %s must not be a symlink'%source)
+    shutil.copyfile(str(source),temp)
+    os.chmod(temp,0o600)
+    return temp
+
+def _stage_http_state_records(records,temp):
+    if records.is_symlink() or not records.is_file():
+        raise ValueError('The HTTP state records file %s must be a regular file, not a symlink'%records)
+    reason=copy_sqlite_consistently(records,Path(temp))
+    if reason is not None:raise ValueError(reason)
+    os.chmod(temp,0o600)
+    return temp
+
+def _place_http_state(backups,made,temporary):
+    """Rename the finished halves over the earlier ones: all of them, or (a kill apart) none.
+
+    A rename that fails after the first one puts the first target back from a copy made before.
+    """
     import shutil
-    import tempfile
-    json_target=backups/HTTP_STATE_JSON
-    handle,temp=tempfile.mkstemp(dir=str(backups),prefix='.http-state-')
-    os.close(handle)
-    os.unlink(temp)
-    try:
-        shutil.copyfile(str(source),temp)
-        os.chmod(temp,0o600)
-        os.replace(temp,str(json_target))
-    finally:
-        if os.path.exists(temp):os.unlink(temp)
-    files=[{'name':HTTP_STATE_JSON,'bytes':json_target.stat().st_size}]
-    records=Path(str(source)+'.records.sqlite3')
-    if origin in ('flag','deployment') and not records.is_file():
-        # kittrial-5bb.500 r2 (review R5): the pair is what the docs promise. A named state with no records
-        # file beside it is degraded, and the records copy already in backups/ is from an earlier run.
-        stale=backups/HTTP_STATE_RECORDS
-        entry.update(status='degraded',files=files,origin=origin,
-                     reason=('the HTTP state %s has no records file beside it (%s is missing), so only the JSON half '
-                             'was copied%s'%(source,records,
-                              ('; backups/%s is from an earlier run (%s) and was NOT refreshed'
-                               %(HTTP_STATE_RECORDS,_utc_text(stale.stat().st_mtime))) if stale.is_file() else '')))
-        return entry
-    if records.is_file():
-        if records.is_symlink():
-            raise ValueError('The HTTP state records file %s must not be a symlink'%records)
-        records_target=backups/HTTP_STATE_RECORDS
-        handle,temp=tempfile.mkstemp(dir=str(backups),prefix='.http-state-records-')
-        os.close(handle)
-        os.unlink(temp)
+    first=backups/made[0][0]
+    saved=None
+    if len(made)>1 and first.is_file():
+        saved=temporary('.http-state-previous-')
+        shutil.copy2(str(first),saved)
+        os.chmod(saved,0o600)
+    with sigterm_blocked():
+        os.replace(made[0][1],str(first))
         try:
-            reason=copy_sqlite_consistently(records,Path(temp))
-            if reason is None:
-                os.chmod(temp,0o600)
-                os.replace(temp,str(records_target))
-                files.append({'name':HTTP_STATE_RECORDS,'bytes':records_target.stat().st_size})
-            else:
-                entry.update(status='degraded',reason=reason,files=files)
-                return entry
-        finally:
-            if os.path.exists(temp):os.unlink(temp)
-    entry.update(status='complete',files=files,origin=origin)
-    return entry
+            for name,temp in made[1:]:os.replace(temp,str(backups/name))
+        except BaseException:
+            if saved is not None:os.replace(saved,str(first))
+            elif len(made)>1:first.unlink()
+            raise
 
 #: --credentials values of ``restore-new --restore-http-state`` (kittrial-5bb.500 F1).
 HTTP_CREDENTIALS_CHOICES=('keep','revoke')
@@ -9062,6 +9393,40 @@ def _age_text(seconds):
     seconds=max(0,int(seconds))
     hours,minutes=divmod(seconds//60,60)
     return '%d h %02d min'%(hours,minutes)
+
+def future_backup_warning(what,ahead):
+    """The warning for a backup whose time is ``ahead`` seconds from now: no age is given for it (kittrial-qq4o)."""
+    return ('WARNING: %s is from %s in the future by the clock of this machine, so its age is not known. Check that '
+            'clock, and the one of the machine that made the backup, before you rely on it.'
+            %(what,_age_text(ahead) if ahead>=60 else '%d s'%ahead))
+
+def restore_age_text(root,source,sidecar,now=None):
+    """``(line, warning)``: from when the backup of ``source`` is that ``restore-new`` is about to use (kittrial-qq4o).
+
+    The time is ``completed_at`` in the run record, else the file time of the coordination sidecar, and the
+    line says which. ``warning`` is None, or the one for a time in the future, and then the line has no age.
+    ``sidecar`` is the copy the restore uses, or None (then whichever copy is there gives the time).
+    """
+    when=how=None
+    try:
+        for entry in read_backup_status(root)['projects']:
+            if entry['name']==source and entry['status']=='complete':
+                when,how=utc_epoch(entry['completed_at']),'completed_at in backups/%s'%BACKUP_STATUS_NAME
+    except (ValueError,OSError):pass
+    copies=[sidecar] if sidecar is not None else [root/'backups'/(source+'.coordination.json'),
+                                                  last_complete_sidecar_path(root,source)]
+    for copy in copies:
+        if when is not None:break
+        if copy.is_file() and not copy.is_symlink():
+            when,how=copy.stat().st_mtime,'the file time of %s'%copy.relative_to(root).as_posix()
+    if when is None:
+        return ('The time of the backup of %s is not known: no run record names it complete, and it has no coordination '
+                'sidecar.'%source),None
+    now=time.time() if now is None else now;ahead=when-now
+    if ahead>=1:
+        return ('The backup of %s is from %s UTC (%s).'%(source,_utc_text(when),how),
+                future_backup_warning('The backup of %s'%source,ahead))
+    return 'The backup of %s is from %s UTC (%s old; %s).'%(source,_utc_text(when),_age_text(now-when),how),None
 
 def _utc_text(epoch):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(epoch))
@@ -9317,7 +9682,7 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
         records_note=(' The records file was not in this backup set; '+
                       ('the live records file %s was left as it was.'%records_live if records_live.exists()
                        else 'there is no live records file (%s does not exist), so none was written.'%records_live))
-    stamp=_utc_text(when)
+    stamp=_utc_text(when);ahead=when-now
     if degraded:
         what='files from a backup set recorded DEGRADED'
     else:
@@ -9326,7 +9691,9 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
             'is; check it before relying on it.'%degraded] if degraded else [])
     lines+=['Restored the HTTP state %s (%s) to %s (mode 0600).%s'
             %(what,', '.join(restored),live,records_note),
-            'The HTTP state in this backup is from %s UTC (%s old; %s).'%(stamp,_age_text(now-when),how)]
+            'The HTTP state in this backup is from %s UTC (%s%s).'
+            %(stamp,'' if ahead>=1 else '%s old; '%_age_text(now-when),how)]
+    if ahead>=1:lines.append(future_backup_warning('The HTTP state in this backup',ahead))
     if disagreement:lines.append(disagreement)
     lines.append('Every session in it was revoked (%d): users and agents must sign in again.'%len(sessions))
     if credentials=='revoke':
@@ -9501,6 +9868,9 @@ def office_service_lock(root, *, command='--restore-http-state', again=None):
     would reintroduce the loss it exists for). admin.py does not import http_service for it."""
     try:
         import fcntl
+        # CI addendum W-02: an fcntl without a non-blocking flock (a Windows stand-in) is no POSIX lock either.
+        if not (hasattr(fcntl,'flock') and hasattr(fcntl,'LOCK_EX') and hasattr(fcntl,'LOCK_NB')):
+            raise ImportError('fcntl has no non-blocking flock')
     except ImportError:
         if command != '--restore-http-state':
             raise ValueError(command + ' needs the POSIX runtime lock. Nothing was changed.') from None
@@ -9610,19 +9980,238 @@ def http_service_processes(root,live):
             found.append(int(entry))
     return found
 
+#: kittrial-9oyn r3 item 10: the lock files this restore-new run has opened (path relative to the runtime ->
+#: True when this run created the file, False when it was already there). main() empties it at the start and
+#: the end of every run; ``note_restore_new_lock`` adds to it just before each open.
+RESTORE_NEW_LOCKS={}
+INTERFACE_LOCK_NAME='.interface-mutations.lock'
+
+def note_restore_new_lock(root,relative):
+    """Record, just before restore-new opens the lock file ``relative``, whether it is already there (the open
+    that follows creates it otherwise). The first record of a path stands."""
+    RESTORE_NEW_LOCKS.setdefault(relative,not os.path.lexists(str(Path(root)/relative)))
+
+def noting_restore_new_lock(root,relative,manager):
+    """``manager`` unchanged, after ``note_restore_new_lock``: for a lock opened in a ``with`` header."""
+    note_restore_new_lock(root,relative)
+    return manager
+
+def _named(items):
+    return items[0] if len(items)==1 else '%s and %s'%(', '.join(items[:-1]),items[-1])
+
+def same_name_locks_note(name,stage,kept=()):
+    """kittrial-9oyn r2 SN2, r3 item 10: what a restore-new refusal leaves, naming every file.
+
+    ``stage`` is how far restore-new got: None (only the interface lock admin.main takes first), 'office'
+    (and office-service.lock), 'backup' (and backups/NAME.lock) or 'restore' (and backups/NAME.restore.lock).
+    The interface lock is named when this run took it. A lock file this run created is told apart from one
+    that was already there (``RESTORE_NEW_LOCKS``; a lock with no record counts as created). ``kept`` names
+    what this run made and could not remove. "Nothing was changed." only when this run created nothing."""
+    locks=[INTERFACE_LOCK_NAME] if INTERFACE_LOCK_NAME in RESTORE_NEW_LOCKS else []
+    if stage in ('office','backup','restore'):locks.append('office-service.lock')
+    if stage in ('backup','restore'):locks.append('backups/%s.lock'%name)
+    if stage=='restore':locks.append('backups/%s.restore.lock'%name)
+    created=[lock for lock in locks if RESTORE_NEW_LOCKS.get(lock,True)]
+    there=[lock for lock in locks if not RESTORE_NEW_LOCKS.get(lock,True)]
+    kept=list(kept)
+    if not created and not kept:
+        return 'Nothing was changed.'
+    text='Nothing was restored and no project was created'
+    if created:
+        text+=('; the only file restore-new has written is its empty lock file %s' if len(created)==1 else
+               '; the only files restore-new has written are its empty lock files %s')%_named(created)
+    text+='.'
+    if there:
+        text+=(' The lock file %s was already there and was left as it was.' if len(there)==1 else
+               ' The lock files %s were already there and were left as they were.')%_named(there)
+    if kept:
+        text+=(' restore-new could not remove %s, which it made; it is kept.' if len(kept)==1 else
+               ' restore-new could not remove %s, which it made; they are kept.')%_named(kept)
+    return text
+
+def same_name_web_projects(root):
+    """kittrial-9oyn r2 SN2: the project map of the live web state, ``{}`` for a runtime with none, or ValueError.
+
+    Strict: a damaged deployment config, a configured path that is missing, a state that is not a regular
+    readable JSON object, and a project map whose entries are not objects with a text name all refuse, so an
+    archived project is never ruled out on an answer the kit could not read. Only a runtime with no configured
+    path and no default file is empty."""
+    try:
+        live,source=resolve_http_state_path(root,strict=True)
+    except (ValueError,OSError) as error:
+        raise ValueError('restore-new --same-name: the web state cannot be located (the deployment configuration: '
+                         '%s), so an archived project of that name cannot be ruled out. Nothing was changed.'
+                         %str(error)[:160]) from None
+    if live is None:
+        return {}
+    if source!='default' and not os.path.lexists(str(live)):
+        problem='the configured file is missing'
+    else:
+        # read_sidecar_json: the kit's one guarded read of a host JSON file (regular file only, bounded nesting).
+        document,problem=read_sidecar_json(live)
+        if problem is None and document is None:
+            problem='it is missing'
+        elif problem is None:
+            projects=document.get('projects') if isinstance(document,dict) else None
+            if not isinstance(document,dict):
+                problem='it is not a JSON object'
+            elif not isinstance(projects,dict):
+                problem='its projects are not a map'
+            elif not all(isinstance(project,dict) and isinstance(project.get('name'),str)
+                         for project in projects.values()):
+                problem='a project in it is not an object with a text name'
+            elif not all(type(project.get('archived')) is bool for project in projects.values()):
+                # kittrial-9oyn r3 item 8: the web readers take any truthy value as archived; only a JSON
+                # boolean is an answer, anything else (missing included) is refused.
+                problem='a project in it has an archived field that is not true or false'
+            else:
+                return projects
+    raise ValueError('restore-new --same-name: the web state %s cannot be read (%s), so an archived project '
+                     'of that name cannot be ruled out. Nothing was changed.'%(live,problem))
+
+def refuse_same_name_held(root,name,locked=None):
+    """kittrial-9oyn R3 and R5: refuse ``restore-new NAME NAME --same-name`` when this runtime holds NAME.
+
+    R3: a project directory with anything in it, or any creation record of the name (an unfinished,
+    removed or made creation). R5: the live web state lists a project of that name (compared as the
+    web service compares names, case-insensitively) as archived. A live, unarchived registration is
+    not a refusal: a take-over restores the web state with its last project, and every project it
+    restores is registered there. Raises ValueError.
+
+    restore-new runs it twice (r2 SN2): before any lock, where a refusal changes nothing, and again with
+    ``locked`` naming the lock stage once the office lock and the backup lock are held, so a project or an
+    archive that appeared in between is seen; that refusal names the lock files it leaves."""
+    import project_creation
+    tail=same_name_locks_note(name,locked)
+    path=project_dir(root,name)
+    held=path.exists() and (not path.is_dir() or any(path.iterdir()))
+    if held or project_creation.read_record(root,name) is not None:
+        raise ValueError('restore-new --same-name: project %s already exists in this runtime. A same-name restore '
+                         'is only for a runtime that does not hold it. %s'%(name,tail))
+    try:
+        projects=same_name_web_projects(root)
+    except ValueError as error:
+        raise ValueError(str(error).replace('Nothing was changed.',tail)) from None
+    for project in projects.values():
+        if project['name'].lower()==name.lower() \
+                    and project['archived'] is True:
+            raise ValueError('restore-new --same-name: the web state of this runtime lists project %s as '
+                             'archived. Restore into a runtime that does not hold it. %s'%(name,tail))
+
+def refuse_same_name_database(root,name):
+    """kittrial-9oyn R6: the database server already holds a database for NAME (add-project names it NAME)."""
+    try:
+        listing=sql(root,'SHOW DATABASES;')
+    except (subprocess.SubprocessError,OSError,ValueError) as error:
+        raise ValueError('restore-new --same-name: the database server could not be asked which databases it holds '
+                         '(%s). %s'%(str(error)[:160],same_name_locks_note(name,'restore'))) from None
+    import csv
+    names={row[0] for row in csv.reader(io.StringIO(listing)) if row}
+    if name in names:
+        raise ValueError('restore-new --same-name: the database server already holds a database for %s, so a '
+                         'restore would adopt it. %s'%(name,same_name_locks_note(name,'restore')))
+
+#: kittrial-9oyn r2 SN1: the names a project's published backup set has in ``backups/`` (what backup_project and
+#: backup-copy publish): the native directory, the coordination sidecar and its last-complete copy, the journal
+#: snapshot, rooms, interviews and standards with their last-complete copies, and the task files. A staging,
+#: temporary or lock name is never part of it.
+SAME_NAME_FAMILY_SUFFIXES=('','.coordination.json',LAST_COMPLETE_SUFFIX,JOURNAL_STORE_NAME,
+                           ROOMS_SUFFIX,ROOMS_LAST_COMPLETE_SUFFIX,INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX,
+                           STANDARDS_SUFFIX,STANDARDS_LAST_COMPLETE_SUFFIX,'.task-files')
+
+def same_name_source_family(root,name):
+    """The entries of ``backups/`` that belong to NAME's published backup set (SAME_NAME_FAMILY_SUFFIXES)."""
+    validate_name(name)
+    backups=root/'backups'
+    return sorted(backups/(name+suffix) for suffix in SAME_NAME_FAMILY_SUFFIXES
+                  if os.path.lexists(str(backups/(name+suffix))))
+
+def hold_same_name_source(root,name):
+    """kittrial-9oyn R8 and the held copy: copy NAME's backup set to ``restore-held/NAME-<UTC>/``; its path.
+
+    Byte for byte, folders 0700 and files 0600; the kit never removes it. A link anywhere in the set, or any
+    failure, raises the R8 refusal and removes only what this call made (r2 SN1): the folder it created
+    exclusively, never one that was already there (an earlier copy with the same stamp gets a new name,
+    ``NAME-<UTC>-2`` and so on), and ``restore-held/`` itself only when this call created it."""
+    import shutil
+    held=None
+    made_parent=False
+    parent=root/'restore-held'
+    try:
+        family=same_name_source_family(root,name)
+        for entry in family:
+            if entry.is_symlink() or any(path.is_symlink() for path in (entry.rglob('*') if entry.is_dir() else ())):
+                raise ValueError('%s is or holds a symbolic link'%entry.name)
+        if parent.is_symlink():raise ValueError('restore-held is a symbolic link')
+        try:
+            parent.mkdir(mode=0o700)
+            made_parent=True
+        except FileExistsError:
+            if parent.is_symlink() or not parent.is_dir():raise ValueError('restore-held is not a folder') from None
+        stamp='%s-%s'%(name,time.strftime('%Y%m%dT%H%M%SZ',time.gmtime()))
+        for number in range(1,1000):
+            target=parent/(stamp if number==1 else '%s-%d'%(stamp,number))
+            try:
+                target.mkdir(mode=0o700)  # exclusive: an existing folder of that name raises, and is left alone
+            except FileExistsError:
+                continue
+            held=target
+            break
+        else:
+            raise ValueError('no free name for %s in restore-held/'%stamp)
+        for entry in family:
+            if entry.is_dir():shutil.copytree(str(entry),str(held/entry.name))
+            else:shutil.copy2(str(entry),str(held/entry.name))
+        for path in [held]+list(held.rglob('*')):
+            os.chmod(str(path),0o700 if path.is_dir() else 0o600)
+        return held
+    except (OSError,ValueError) as error:
+        # Only what this call created: ``held`` is set only after its own exclusive mkdir succeeded.
+        if held is not None and held.is_dir() and not held.is_symlink():
+            shutil.rmtree(str(held),ignore_errors=True)
+        if made_parent:
+            try:parent.rmdir()  # only while empty
+            except OSError:pass
+        # kittrial-9oyn r3 item 10: what this call made and could not remove is named, never passed over.
+        kept=[str(path.relative_to(root)) for path in (held,parent if made_parent else None)
+              if path is not None and os.path.lexists(str(path))]
+        raise ValueError('restore-new --same-name: could not keep a copy of the source backup in restore-held/ (%s). '
+                         '%s'%(str(error)[:200],same_name_locks_note(name,'restore',kept=kept))) from None
+
 @contextmanager
 def http_restore_hold(root,args):
     """What ``restore-new --restore-http-state`` holds from before anything is created to its end.
 
     kittrial-5bb.500 F3: the office lock (``office_service_lock``) AND a check for a plain
     ``http_service.py`` serving this state, which holds no lock. Nothing without the flag."""
-    if not getattr(args,'restore_http_state',False):
+    same_name=getattr(args,'same_name',False) and not getattr(args,'restore_http_state',False)
+    if not getattr(args,'restore_http_state',False) and not same_name:
         yield
         return
-    fd=office_service_lock(root)
+    # kittrial-9oyn R7: restore-new --same-name needs the web service stopped, with or without the state flag.
+    command='restore-new --same-name' if same_name else '--restore-http-state'
+    again='run restore-new again' if same_name else None
+    # kittrial-9oyn r3 item 10 (A-R2-04): every refusal from here names the lock files this run created (the
+    # office lock included, with --restore-http-state too), never "Nothing was changed." after creating one.
+    note_restore_new_lock(root,'office-service.lock')
+    try:
+        fd=office_service_lock(root,command=command,again=again)
+    except ValueError as error:
+        # Refused before the open (no POSIX lock): the office lock file was not created.
+        if not os.path.lexists(str(root/'office-service.lock')):
+            RESTORE_NEW_LOCKS.pop('office-service.lock',None)
+        stage='office' if 'office-service.lock' in RESTORE_NEW_LOCKS else None
+        raise ValueError(str(error).replace('Nothing was changed.',same_name_locks_note(args.destination,stage))) \
+            from None
     try:
         live,_=resolve_http_state_path(root)
-        refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON)
+        if same_name:
+            refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON,
+                                        again=', then run restore-new again',command=command,
+                                        tail=same_name_locks_note(args.destination,'office'))
+        else:
+            refuse_running_http_service(root,live if live is not None else root/HTTP_STATE_JSON,
+                                        tail=same_name_locks_note(args.destination,'office'))
         yield
     finally:
         import fcntl
@@ -10028,7 +10617,9 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
     project does not stop the others, and the run exits non-zero when any target's
     pair is not complete. The status file is written (and validated) before that
     decision, so a failed or skipped project is recorded NOT complete instead of
-    being lost with the process. A project whose GUIDANCE pair is mismatched or
+    being lost with the process. A part beside a complete pair that failed (the task files,
+    the interviews) makes the run incomplete and non-zero too, named with its project
+    (kittrial-qq4o). A project whose GUIDANCE pair is mismatched or
     unreadable is recorded COMPLETE plus ``degraded``: the tracker backup is
     restorable and usable, so it does not fail the run or the daily timer, and the
     actionable repair message is in the entry and on stderr.
@@ -10081,7 +10672,8 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
             results.append(entry)
             print(native)
             # kittrial-5bb.380: the task files beside the backup, and their size in the report. A failure
-            # here leaves the tracker backup complete (it is restorable) and is said on stderr.
+            # here leaves the tracker backup complete (it is restorable), is said on stderr and makes the
+            # run incomplete (kittrial-qq4o).
             try:
                 files=backup_task_files(root,name)
             except Exception as error:
@@ -10096,7 +10688,12 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
                     for problem in files['problems']:
                         print('task files of %s: NOT backed up: %s: %s'%(name,problem.get('path') or problem['sha256'],
                                                                          problem['problem']),file=sys.stderr)
-                    if files['problems']:entry['task_files']['problems']=len(files['problems'])
+                    if files['problems']:
+                        # kittrial-qq4o ruling 11: degraded, like a damaged guidance pair, and not incomplete: one
+                        # file damaged for good would stop every copy off the machine from then on.
+                        entry['task_files'].update(problems=len(files['problems']),
+                                                   missing=sum(1 for item in files['problems'] if not item.get('path')))
+                        entry['degraded']=degraded_message(entry)
         else:
             results.append({'name':name,'status':'failed','reason':reason})
             incomplete.append(name)
@@ -10114,6 +10711,9 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
     if http_state.get('status')=='degraded':
         print('backup of the HTTP state is degraded: %s'%http_state.get('reason'),file=sys.stderr)
     degraded=[(entry['name'],entry['degraded']) for entry in results if entry.get('degraded')]
+    # kittrial-qq4o: the last line and the exit status name the projects with a failed part, and the part.
+    unfinished=incomplete+['%s (%s)'%(entry['name'],', '.join(words for words,_ in failed_backup_parts(entry)))
+                           for entry in results if failed_backup_parts(entry)]
     # kittrial-5bb.331: the summary NAMES the HTTP state, so a run that skipped or
     # degraded it never reads like a clean one.
     http_note=''
@@ -10128,9 +10728,11 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
         # and degraded used to read exactly like a clean one (kittrial-5bb.105).
         print('Backed up %d of %d project(s)%s%s; %s is %s.'%(
             len(targets)-len(incomplete),len(targets),
-            ', '+degraded_summary(degraded) if degraded else '',http_note,
+            ', '+degraded_summary([(entry['name']+(': '+task_files_missing_text(entry['task_files'])
+                                                   if task_files_missing_text(entry.get('task_files')) else ''),None)
+                                   for entry in results if entry.get('degraded')]) if degraded else '',http_note,
             root/'backups'/BACKUP_STATUS_NAME,
-            'complete' if not incomplete and http_state.get('status') in (None,'complete','absent') else 'incomplete'))
+            'complete' if not unfinished and http_state.get('status') in (None,'complete','absent') else 'incomplete'))
     else:
         # kittrial-5bb.331: the single-project form keeps its single stdout line; the
         # HTTP state rides it only when it was actually copied or needs attention
@@ -10139,17 +10741,23 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
             print('Backup of %s; http-state complete (%s).'%(targets[0],http_state.get('path')))
         elif http_state.get('status')=='degraded':
             print('Backup of %s; http-state degraded: %s'%(targets[0],http_state.get('reason')))
-        elif degraded:
+        if degraded and http_state.get('status')!='degraded':
             print('Backup of %s is complete but degraded: %s'%(degraded[0][0],degraded[0][1]))
     # kittrial-5bb.500 F2: a degraded HTTP state makes the run incomplete in the status file (above) and
     # now in its exit status too, as OPERATIONS.md says it does: a timer that only reads the exit code
     # used to see a clean run while the accounts and agents were not being backed up.
     if http_state.get('status')=='degraded':
-        raise SystemExit('backup incomplete for: '+' '.join(incomplete+['the HTTP state'])+
+        raise SystemExit('backup incomplete for: '+' '.join(unfinished+['the HTTP state'])+
                          ' (see %s)'%(root/'backups'/BACKUP_STATUS_NAME)+unfinished_creation_hint(root,incomplete))
     if incomplete:
-        raise SystemExit('backup incomplete for: '+' '.join(incomplete)+
+        raise SystemExit('backup incomplete for: '+' '.join(unfinished)+
                          ' (see %s)'%(root/'backups'/BACKUP_STATUS_NAME)+unfinished_creation_hint(root,incomplete))
+    if unfinished:
+        # kittrial-qq4o ruling 14: every pair and the web state are complete, only a part beside them failed. A
+        # code of its own, so that a nightly unit can still copy the pairs off the machine.
+        print('backup incomplete for: %s (see %s)'%(' '.join(unfinished),root/'backups'/BACKUP_STATUS_NAME),
+              file=sys.stderr)
+        raise SystemExit(BACKUP_PART_FAILED)
 
 def unfinished_creation_hint(root,names):
     """What to do when a project that failed its backup is a web creation that did not finish.
@@ -10766,19 +11374,55 @@ def restore_lifecycle_void_family(root,destination,files):
         return voids.restore_files(path,files,native_rows)
 
 
-def restore_web_lifecycle_mark_family(root,destination,files):
+def same_name_mark_files(files,destination,native_rows):
+    """kittrial-9oyn: the mark family a same-name restore installs, and the event ids it drops.
+
+    The family is first checked as a whole (manifest, members, hashes), without the native rows: a
+    damaged family refuses exactly as it does today. Then each mark is kept only when it names this
+    project AND still matches its restored native event (``marks.matches``, the same binding the
+    eligibility reads use); every other mark is dropped, never kept, and named. The manifest is
+    rebuilt over the kept members only, so ``restore_files`` checks them as a complete family."""
+    import web_lifecycle_marks as marks
+    from requirements import content_hash
+    marks.validate_backup(files)
+    members={name:entry for name,entry in files.items() if name.startswith(marks.DIRECTORY+'/')}
+    if not members and marks.MANIFEST not in files:
+        return files,[]
+    native={row.get('id'):row for row in native_rows or () if isinstance(row,dict)}
+    kept={};dropped=[]
+    for name,entry in sorted(members.items()):
+        record=entry['record']
+        if record['project']==destination and marks.matches(entry,destination,native.get(record['event_id'])):
+            kept[name]=entry
+        else:
+            dropped.append(record['event_id'])
+    reduced={name:value for name,value in files.items()
+             if name!=marks.MANIFEST and not name.startswith(marks.DIRECTORY+'/')}
+    reduced.update(kept)
+    reduced[marks.MANIFEST]=dict(schema_version=1,family=marks.DIRECTORY,count=len(kept),
+                                 bytes=sum(len(marks.entry_bytes(entry)) for entry in kept.values()),
+                                 files={name:content_hash(entry) for name,entry in sorted(kept.items())})
+    return reduced,sorted(dropped)
+
+def restore_web_lifecycle_mark_family(root,destination,files,same_name=False):
+    """Install the web integration mark family a restore carries; ``same_name`` (kittrial-9oyn) returns the
+    event ids of the marks it dropped (see ``same_name_mark_files``), otherwise what ``restore_files`` returns."""
     import web_lifecycle_marks as marks
     path=project_dir(root,destination)
     if (marks.MANIFEST not in files and not any(name.startswith(marks.DIRECTORY+'/') for name in files)
             and not os.path.lexists(path/marks.DIRECTORY) and not os.path.lexists(path/marks.RESTORE_MARKER)):
-        return False              # legacy absent family: no extra read, no invented mark
+        return [] if same_name else False  # legacy absent family: no extra read, no invented mark
     import fcntl
     if (path/'.coordination.lock').is_symlink():
         raise ValueError('Coordination restore lock must not be a symlink')
     with (path/'.coordination.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         native_rows=record_json.loads_rows(run_bd(root,destination,['export','--all']))
-        return marks.restore_files(path,files,native_rows)
+        if not same_name:
+            return marks.restore_files(path,files,native_rows)
+        reduced,dropped=same_name_mark_files(files,destination,native_rows)
+        marks.restore_files(path,reduced,native_rows)
+        return dropped
 
 
 def restore_requirement_baseline_family(root,destination,files):
@@ -10796,7 +11440,7 @@ def restore_requirement_baseline_family(root,destination,files):
 
 
 def restore_coordination(root,source,destination,restore_operators=False,restore_verifiers=False,authority=True,
-                         actor=None,reason=None):
+                         actor=None,reason=None,same_name=False,marks_dropped=None):
     from coordination import atomic
     path=project_dir(root,destination)
     files=coordination_backup(root,source)
@@ -10892,7 +11536,11 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
     import lifecycle_voids as voids
     restore_lifecycle_void_family(root,destination,files)
     import web_lifecycle_marks as marks
-    restore_web_lifecycle_mark_family(root,destination,files)
+    if same_name:
+        dropped=restore_web_lifecycle_mark_family(root,destination,files,same_name=True)
+        if marks_dropped is not None:marks_dropped.extend(dropped or [])
+    else:
+        restore_web_lifecycle_mark_family(root,destination,files)
     restore_requirement_baseline_family(root,destination,files)
     for name,record in files.items():
         if name in (voids.MANIFEST,marks.MANIFEST,voids.ABANDON_FILE) or name.startswith((voids.DIRECTORY+'/',marks.DIRECTORY+'/', '.requirements-baselines/')):
@@ -10954,6 +11602,27 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
 #: ``restore-new`` exit status when the restore is complete but ``--restore-operators`` or
 #: ``--restore-verifiers`` could not re-grant what the backup records (kittrial-5bb.144).
 RESTORE_AUTHORITY_NOT_REGRANTED=3
+#: ``restore-new`` exit status when the project is restored but a part of its backup is not: the last run recorded
+#: that its task files or its interviews failed, or the task files do not match their manifest (kittrial-qq4o).
+#: It wins over ``RESTORE_AUTHORITY_NOT_REGRANTED``; ``orc.sh take-over --accept-failed-parts`` accepts it.
+RESTORE_PART_FAILED=4
+
+def failed_part_line(project,words,reason):
+    """The one line ``restore-new`` prints for each part that is not restored; orc.sh reads it, so its form is fixed."""
+    return 'failed part of %s: %s (%s)'%(project,words,''.join(c if c.isprintable() else ' ' for c in reason)[:400])
+
+def authority_warning_ending(warning,ending):
+    """An authority warning (its last sentence is the exit status 3) for a restore that ends otherwise."""
+    lead='WARNING: the restore is complete, '
+    if warning.startswith(lead):warning='WARNING: the project was restored, '+warning[len(lead):]
+    tail=('restore-new exits %d: the restore is complete, but the authority above was NOT re-granted.'
+          %RESTORE_AUTHORITY_NOT_REGRANTED)
+    return warning[:-len(tail)]+ending if warning.endswith(tail) else warning
+
+def restore_parts_warnings(args):
+    """What ``finish_restore`` left to say about parts of the backup that are not restored: warnings, then a line each."""
+    warnings=[text for text in (getattr(args,'interviews_warning',None),getattr(args,'task_files_warning',None)) if text]
+    return warnings+[failed_part_line(args.project,words,reason) for words,reason in getattr(args,'failed_parts',())]
 
 def restore_authority(root,source,restore_operators=False,restore_verifiers=False,actor=None,reason=None):
     """Report, and with the explicit flags re-grant, the deployment authority a backup records.
@@ -14075,10 +14744,16 @@ def main():
     participating=command in ('interface-apply','interface-reconcile','interface-verify','interface-report',
         'record-reconcile','reference-reconcile','capability-reconcile',
         'void-record','anchor-release','operators','restore-new')
-    if root_arg is not None and participating:
-        with interface_lock.held(Path(root_arg)):
-            return _main()
-    return _main()
+    # kittrial-9oyn r3 item 10: restore-new's refusals name the lock files this run created.
+    RESTORE_NEW_LOCKS.clear()
+    try:
+        if root_arg is not None and participating:
+            if command=='restore-new':note_restore_new_lock(root_arg,INTERFACE_LOCK_NAME)
+            with interface_lock.held(Path(root_arg)):
+                return _main()
+        return _main()
+    finally:
+        RESTORE_NEW_LOCKS.clear()
 
 
 def _main():
@@ -14462,8 +15137,11 @@ def _main():
                    help='the web service live authority document (default: ROOT/http-state.json)')
     a=sub.add_parser('backup-status')
     a.add_argument('--require-complete',action='store_true',dest='require_complete',
-                   help='exit non-zero unless the last run covered every project (--all) and every initialized '
-                        'project has a complete pair on disk')
+                   help='exit non-zero unless the last run covered every project (--all), every initialized '
+                        'project has a complete pair on disk, no part of the run failed, and the run is not too old')
+    a.add_argument('--max-age-hours',type=max_age_hours_argument,default=None,metavar='N',
+                   help='with --require-complete or --require-clean: the age the last run may have, in this call '
+                        '(default: backup_max_age_hours in deployment.private.json, else %d)'%BACKUP_MAX_AGE_HOURS)
     a.add_argument('--require-clean',action='store_true',dest='require_clean',
                    help='everything --require-complete checks, and also exit non-zero when any project is '
                         'recorded degraded (complete, but missing something it should carry); for a release gate')
@@ -14505,6 +15183,13 @@ def _main():
                         'reason names restore-new and the source project and then this sentence, which must leave '
                         'room for that prefix inside the %d-character ceiling. Given twice, or abbreviated, refused'
                         %AUTHORITY_CHANGES_REASON_MAX)
+    a.add_argument('--same-name',action='store_true',dest='same_name',
+                   help='restore the backup into the project of the SAME name (restore-new NAME NAME --same-name), '
+                        'for a runtime that does not hold that project: no live, archived or retired project, '
+                        'creation record or database of the name, and no web service running. The source backup '
+                        'family is first copied to restore-held/NAME-<UTC>/ (kept), add-project takes no first '
+                        'backup, and web integration marks keep their binding only when each still matches its '
+                        'restored native event (any other mark is dropped and named) (kittrial-9oyn)')
     a.add_argument('--without-coordination',action='store_true',dest='without_coordination',
                    help='restore only the native tracker data of a backup whose coordination sidecar exists but '
                         'cannot be used (restore-new refuses such a backup without this flag); its sessions, '
@@ -14535,7 +15220,9 @@ def _main():
                         'in the restored state is revoked either way')
     a.epilog=('Exit status: 0 restored; 3 restored, but --restore-operators/--restore-verifiers could not '
               're-grant (another change held the deployment lock, or the authority-changes audit is damaged): '
-              'the last lines say what, with the commands to re-grant it; 1 failed. --actor OPERATOR and '
+              'the last lines say what, with the commands to re-grant it; 4 restored, but a part of the backup '
+              'failed or could not be placed (task files or interviews): the last lines name each part and why, '
+              'and 4 wins over 3; 1 failed. --actor OPERATOR and '
               '--reason TEXT are recorded on every re-grant in the authority-changes audit, and one sentence on '
               'stderr says so when they were not given. Compare a backup with this installation: '
               'backup-authority PROJECT.')
@@ -15874,6 +16561,8 @@ def _main():
                       'and the name first.'%', '.join(report['unreadable']),file=sys.stderr)
             raise SystemExit(1)
     elif args.command=='backup-status':
+        if args.max_age_hours is not None and not (args.require_complete or args.require_clean):
+            raise ValueError('--max-age-hours is only for --require-complete or --require-clean')
         record=read_backup_status(root)
         # Retired projects are not part of the gate; they are listed so an operator can
         # see them (the key appears only when there are any, the record is unchanged).
@@ -15895,9 +16584,13 @@ def _main():
                   file=sys.stderr)
         if args.require_complete or args.require_clean:
             problems=require_complete_problems(root,record)
-            if problems:
-                raise SystemExit('backup-status: not every project has a complete backup pair on disk: '
-                                 +'; '.join(problems))
+            try:aged=backup_age_problem(root,record,args.max_age_hours)
+            except ValueError as error:aged=str(error)
+            if problems or aged:
+                raise SystemExit('backup-status: %s: '%(
+                    'not every project has a complete backup pair on disk' if backup_pair_problems(root,record)
+                    else 'the last backup is not complete' if problems else 'the last backup cannot be relied on')
+                                 +'; '.join(problems+([aged] if aged else [])))
         if args.require_clean and degraded:
             # The strict gate (for a release): complete is not enough, nothing may be degraded.
             raise SystemExit('backup-status: every pair is complete, but %s; --require-clean refuses a degraded '
@@ -15961,15 +16654,31 @@ def _main():
             raise ValueError('--actor/--reason on restore-new record the re-grant that --restore-operators or '
                              '--restore-verifiers makes in the authority-changes audit; without one of those '
                              'flags nothing is re-granted, so they would record nothing')
+        # kittrial-9oyn: --same-name is checked first, before the lock or anything is created.
+        if args.same_name and args.project!=args.destination:
+            raise ValueError('--same-name restores a backup into the project of the same name: give the name twice '
+                             '(restore-new NAME NAME --same-name). '+same_name_locks_note(args.destination,None))
+        if args.same_name and args.without_coordination:
+            raise ValueError('--same-name cannot be combined with --without-coordination: a same-name restore keeps '
+                             'the web integration marks of the coordination sidecar bound to the project, so it '
+                             'needs a usable sidecar. Restore into a new name for a native-only restore. '
+                             +same_name_locks_note(args.destination,None))
         refuse_retired_name(root,args.destination)
         backup=root/'backups'/args.project
         if not backup.is_dir():raise ValueError('Source backup missing')
-        if args.project==args.destination:raise ValueError('Restore requires a different destination')
-        with http_restore_hold(root,args), backup_lock(root,args.project):
+        if args.project==args.destination and not args.same_name:
+            raise ValueError('Restore requires a different destination; to restore into the same name in a runtime '
+                             'that does not hold it, add --same-name.')
+        if args.same_name:refuse_same_name_held(root,args.destination)
+        with http_restore_hold(root,args), \
+                noting_restore_new_lock(root,'backups/%s.lock'%args.project,backup_lock(root,args.project)):
+            # kittrial-9oyn r2 SN2: again under the office lock (and the backup lock), so a project or an
+            # archive written since the check above is seen.
+            if args.same_name:refuse_same_name_held(root,args.destination,locked='backup')
             # The sidecar decides first, before anything is created (kittrial-5bb.152): a copy
             # that exists but cannot be used refuses the restore unless --without-coordination
             # asks for the native tracker data alone; a backup with no copy at all is legacy.
-            outcome,_,_,damaged=sidecar_outcome(root,args.project)
+            outcome,sidecar_path,_,damaged=sidecar_outcome(root,args.project)
             args.native_only=None
             if outcome=='refuse':
                 if not args.without_coordination:
@@ -15993,6 +16702,10 @@ def _main():
                     restored_baseline_files(restored_governance_files(sidecar_files,args.project,args.destination),
                                             args.project,args.destination)
             args.flag_had_nothing=args.without_coordination and outcome=='legacy'
+            # kittrial-qq4o: said at every restore, and before add-project's first backup can touch the record.
+            age_line,age_warning=restore_age_text(root,args.project,sidecar_path)
+            print(age_line)
+            if age_warning:print(age_warning,file=sys.stderr)
             # The rooms file is validated BEFORE the destination exists too: a damaged one must
             # not leave a half-restored project behind (the same rule as the sidecar).
             rooms_outcome,rooms_path,rooms_data,rooms_problem=rooms_backup_outcome(root,args.project)
@@ -16050,13 +16763,14 @@ def _main():
             warning=None
             try:
                 with signal_termination_guard():
-                    with temporary_office_dolt(root,holds_office_lock=bool(args.restore_http_state)):
+                    with temporary_office_dolt(root,holds_office_lock=bool(args.restore_http_state or args.same_name)):
                         # From here the destination starts to exist. Hold its restore lock to the end,
                         # so retire-project cannot pull it away mid-restore, and print the notice for
                         # every way the rest can stop (kittrial-5bb.85 review 01a10219): a failure, a
                         # stop or Ctrl-C in add-project, in the native restore, or in what follows it.
                         import fcntl
                         (root/'backups').mkdir(exist_ok=True)
+                        note_restore_new_lock(root,'backups/%s.restore.lock'%args.destination)
                         restoring=restore_lock_path(root,args.destination).open('a')
                         fcntl.flock(restoring,fcntl.LOCK_EX)
                         # ``step`` is a one-word holder: ``finish_restore`` names the provisioning step
@@ -16064,7 +16778,16 @@ def _main():
                         # re-point's (kittrial-5bb.202 review item 4, review F8).
                         step=['add-project']
                         try:
-                            add_project(root,args.destination,requirements_default=False)
+                            if args.same_name:
+                                # kittrial-9oyn: R6 needs the database server, which is up only from here; the
+                                # held copy is made last, so every refusal before it leaves nothing behind.
+                                refuse_same_name_database(root,args.destination)
+                                args.held=hold_same_name_source(root,args.project)
+                                print('Kept a copy of the source backup of %s in %s (it is never removed by the kit).'
+                                      %(args.project,args.held))
+                                add_project(root,args.destination,requirements_default=False,first_backup=False)
+                            else:
+                                add_project(root,args.destination,requirements_default=False)
                             # kittrial-5bb.500 F4: from here until finish_restore has succeeded the project is a
                             # leftover if anything stops: backup_project refuses it (see RESTORE_INCOMPLETE_MARKER).
                             write_restore_marker(root,args.destination,args.project)
@@ -16134,17 +16857,9 @@ def _main():
                             'nothing to leave out; it was restored as a legacy backup, exactly as without the flag.'
                         )
                     if warning:
-                        stop_warning=warning
-                        if stop_warning.startswith('WARNING: the restore is complete, '):
-                            stop_warning='WARNING: the project was restored, '+stop_warning[len('WARNING: the restore is complete, '):]
-                        exit_tail=('restore-new exits %d: the restore is complete, but the authority above was NOT re-granted.'
-                                   %RESTORE_AUTHORITY_NOT_REGRANTED)
-                        if stop_warning.endswith(exit_tail):
-                            stop_warning=stop_warning[:-len(exit_tail)]+'restore-new was stopped; the authority above was NOT re-granted.'
-                        end_notes.append(stop_warning)
-                    files_warning=getattr(args,'task_files_warning',None)
-                    if files_warning:
-                        end_notes.append(files_warning)
+                        end_notes.append(authority_warning_ending(
+                            warning,'restore-new was stopped; the authority above was NOT re-granted.'))
+                    end_notes+=restore_parts_warnings(args)
                     for text in end_notes:
                         print(text,file=sys.stderr)
                 raise
@@ -16176,6 +16891,11 @@ def _main():
                           file=sys.stderr)
                     raise
         print('Restored only into the newly created project; retained original issue IDs. Never use this clone as a second live tracker.')
+        if args.same_name:
+            # kittrial-9oyn: no automatic backup after the restore, the same as a restore into a new name.
+            print('Restored %s under its own name. backups/%s still holds the source generation (a copy is kept in '
+                  '%s); the next backup of %s takes the restored project\'s own.'
+                  %(args.destination,args.destination,getattr(args,'held',None),args.destination))
         # kittrial-5bb.331: the HTTP state pair comes back ONLY on the explicit request.
         if http_text is not None:
             print(http_text)
@@ -16197,16 +16917,18 @@ def _main():
         elif args.flag_had_nothing:
             print('--without-coordination: this backup has no coordination sidecar at all, so there was nothing '
                   'to leave out; it was restored as a legacy backup, exactly as without the flag.')
-        files_warning=getattr(args,'task_files_warning',None)
-        if files_warning:
-            warning=(warning+'\n'+files_warning) if warning else files_warning
+        parts=restore_parts_warnings(args)
+        if parts:
+            if warning:parts.insert(0,authority_warning_ending(warning,'The authority above was NOT re-granted.'))
+            warning='\n'.join(parts+['restore-new exits %d: the project is restored, but the part(s) of its backup named '
+                                     'above are not.'%RESTORE_PART_FAILED])
         if warning:
             # The last thing the restore says, after everything on stdout (kittrial-5bb.144),
             # and a distinct exit status, so `restore-new ... && next-step` does not proceed.
             sys.stdout.flush()
             print(warning,file=sys.stderr)
             sys.stderr.flush()
-            raise SystemExit(RESTORE_AUTHORITY_NOT_REGRANTED)
+            raise SystemExit(RESTORE_PART_FAILED if parts else RESTORE_AUTHORITY_NOT_REGRANTED)
 
 def native_only_note(root,args,damaged):
     """What a ``restore-new --without-coordination`` did NOT restore (its last lines)."""
@@ -16224,11 +16946,44 @@ def task_files_size_text(count):
     import task_files
     return task_files.size_text(count)
 
-def restore_task_files(root,source,destination):
+def recorded_failed_part(root,source,part):
+    """Why ``part`` (its words in ``BACKUP_PARTS``) of ``source`` failed in the last recorded run, on one line, or None."""
+    try:record=read_backup_status(root)
+    except (OSError,ValueError):return None
+    return next((' '.join(reason.split()) for entry in record['projects'] if entry['name']==source
+                 for words,reason in failed_backup_parts(entry) if words==part),None)
+
+def restore_task_files(root,source,destination,failed_parts=None):
+    """``place_task_files``, and what the last backup run of ``source`` recorded about them (kittrial-qq4o ruling 13).
+
+    A run whose task files failed left none, those of an earlier backup, or half a folder. Whatever could be
+    placed, the restore says so and ends with ``RESTORE_PART_FAILED``: the files are not those of this backup.
+    Returns the warning, or None; ``failed_parts`` gets the part with its reason."""
+    failed=recorded_failed_part(root,source,'task files')
+    warning=place_task_files(root,source,destination)
+    if failed_parts is not None and (failed is not None or warning):
+        failed_parts.append(('task files',failed if failed is not None else warning.split(': ',1)[-1]))
+    if failed is None:return warning
+    return ('WARNING: the last backup run of %s recorded that its task files failed (%s). The project itself is restored; %s'
+            %(source,failed,warning or 'any task files restored with it are those of an earlier backup. Run task-files '
+              'verify %s to see which are missing.'%destination))
+
+def interviews_part_warning(root,source,failed_parts,without_interviews=False):
+    """The warning for interviews that failed in the backup of ``source``, or None (kittrial-qq4o).
+
+    An older copy may have been restored in their place: they are still not those of this backup. None with
+    ``--without-interviews``: then the person chose it."""
+    failed=None if without_interviews else recorded_failed_part(root,source,'interviews')
+    if failed is None:return None
+    failed_parts.append(('interviews',failed))
+    return ('WARNING: the last backup run of %s recorded that its interviews failed (%s). The project itself is restored; '
+            'any interviews restored with it are those of an earlier backup.'%(source,failed))
+
+def place_task_files(root,source,destination):
     """Place the source's task-files backup into the restored project, checked first (kittrial-5bb.380).
 
     Returns None when the files were restored, or there were none to restore, and the warning that
-    makes the restore end with exit 3 when the backup's files did not match their manifest (nothing
+    makes the restore end with ``RESTORE_PART_FAILED`` when the backup's files did not match their manifest (nothing
     of them is placed then). A backup without the folder (an older kit, or a copy that lost it)
     restores as before, and says that the restored file records will report their files missing."""
     import task_files
@@ -16288,7 +17043,9 @@ def finish_restore(root,args,snapshot,step=None):
         restore_web_lifecycle_mark_family(root,args.destination,{})
         sidecar=False
     else:
-        sidecar=restore_coordination(root,args.project,args.destination,authority=False)
+        args.marks_dropped=[]
+        sidecar=restore_coordination(root,args.project,args.destination,authority=False,
+                                     same_name=getattr(args,'same_name',False),marks_dropped=args.marks_dropped)
     # Rooms are their own backup file, not coordination: restore them on both the sidecar and
     # --without-coordination paths. A damaged file refused before the destination existed.
     rooms_line=restore_rooms(root,args.project,args.destination,
@@ -16297,6 +17054,9 @@ def finish_restore(root,args,snapshot,step=None):
     interviews_line=restore_interviews(root,args.project,args.destination,
                                        without_interviews=getattr(args,'without_interviews',False))
     if interviews_line:print(interviews_line)
+    args.failed_parts=[]
+    args.interviews_warning=interviews_part_warning(root,args.project,args.failed_parts,
+                                                    without_interviews=getattr(args,'without_interviews',False))
     standards_line=restore_standards(root,args.project,args.destination,
                                      without_standards=getattr(args,'without_standards',False))
     if standards_line:print(standards_line)
@@ -16306,7 +17066,14 @@ def finish_restore(root,args,snapshot,step=None):
     args.sidecar_restored=sidecar
     import web_lifecycle_marks as marks
     mark_family=marks.read_journal(project_dir(root,args.destination))
-    if mark_family['entries']:
+    dropped_marks=getattr(args,'marks_dropped',None) or []
+    if getattr(args,'same_name',False) and dropped_marks:
+        print('Dropped %d web integration mark(s) that did not match their restored native event or name another '
+              'project; they were not kept: %s.'%(len(dropped_marks),', '.join(dropped_marks)),file=sys.stderr)
+    if getattr(args,'same_name',False) and mark_family['entries']:
+        print('Restored %d web integration marks under the same project name; each was checked against its '
+              'restored native event, so they keep their binding.'%len(mark_family['entries']))
+    elif mark_family['entries']:
         print('WARNING: restored web integration marks retain their original project binding. '
               'restore-new requires a different project name: these marks DO NOT confer marked '
               'integration eligibility in this destination. Historical marked integrations are '
@@ -16337,7 +17104,7 @@ def finish_restore(root,args,snapshot,step=None):
     at(MERGE_SLOT_STEP)
     provision_merge_slot(root,args.destination)
     at('task files')
-    args.task_files_warning=restore_task_files(root,args.project,args.destination)
+    args.task_files_warning=restore_task_files(root,args.project,args.destination,args.failed_parts)
     if getattr(args,'native_only',None) is not None:
         return None
     if not sidecar:

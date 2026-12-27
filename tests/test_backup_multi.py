@@ -311,7 +311,7 @@ class BackupStatusReadCase(unittest.TestCase):
         for name in ('alpha', 'beta'):
             make_project(self.root, name)
             write_pair(self.root, name)
-        self.record = {'schema_version': 1, 'scope': 'all', 'generated_at': '2026-09-27T16:00:00Z',
+        self.record = {'schema_version': 1, 'scope': 'all', 'generated_at': admin.utc_stamp(),
                        'status': 'complete',
                        'projects': [{'name': name, 'status': 'complete',
                                      'completed_at': '2026-09-27T16:00:00Z',

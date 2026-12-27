@@ -131,7 +131,8 @@ class BackupTests(unittest.TestCase):
         stdout = io.StringIO()
         with patch.object(admin, 'run_bd', return_value='native synced'), \
                 contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
-            admin.backup_projects(self.root, ['source'])
+            with self.assertRaisesRegex(SystemExit, '^3$'):      # kittrial-qq4o: a failed part
+                admin.backup_projects(self.root, ['source'])
         self.assertEqual(admin.coordination_backup(self.root, 'source')['.merge-context.json']['task'], 'source-9.9')
         status = admin.read_backup_status(self.root)
         entry = status['projects'][0]
@@ -276,7 +277,8 @@ class BackupTests(unittest.TestCase):
         damaged.write_text('{broken', encoding='utf-8')
         with patch.object(admin, 'run_bd', return_value='native synced'), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            admin.backup_projects(self.root, ['source'])
+            with self.assertRaisesRegex(SystemExit, '^3$'):      # kittrial-qq4o: a failed part
+                admin.backup_projects(self.root, ['source'])
         return first, second, canonical, last_complete, gen1_bytes
 
     def test_r4_s2_failed_interviews_backup_moves_canonical_aside_and_restore_names_previous_generation(self):
@@ -358,7 +360,8 @@ class BackupTests(unittest.TestCase):
         (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
         with patch.object(admin, 'run_bd', return_value='native synced'), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            admin.backup_projects(self.root, ['source'])
+            with self.assertRaisesRegex(SystemExit, '^3$'):      # kittrial-qq4o: a failed part
+                admin.backup_projects(self.root, ['source'])
         # Repeat backup-copy to existing offbox AND to a fresh offbox2: neither carries canonical gen 1 as gen 2.
         for label, dest in (('existing', offbox), ('fresh', Path(offbox_tmp.name) / 'offmachine2')):
             with self.subTest(dest=label):
@@ -391,7 +394,8 @@ class BackupTests(unittest.TestCase):
         (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
         with patch.object(admin, 'run_bd', return_value='native synced'), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            admin.backup_projects(self.root, ['source'])
+            with self.assertRaisesRegex(SystemExit, '^3$'):      # kittrial-qq4o: a failed part
+                admin.backup_projects(self.root, ['source'])
         self.assertFalse(canonical.exists())
         self.assertTrue(last_complete.is_file() and not last_complete.is_symlink())
         self.assertEqual(gen1_bytes, last_complete.read_bytes())
@@ -405,7 +409,8 @@ class BackupTests(unittest.TestCase):
         canonical.write_text('{corrupt-canonical', encoding='utf-8')
         with patch.object(admin, 'run_bd', return_value='native synced'), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            admin.backup_projects(self.root, ['source'])
+            with self.assertRaisesRegex(SystemExit, '^3$'):      # kittrial-qq4o: a failed part
+                admin.backup_projects(self.root, ['source'])
         self.assertFalse(canonical.exists())
         self.assertEqual(gen1_bytes, last_complete.read_bytes())
 
@@ -429,7 +434,8 @@ class BackupTests(unittest.TestCase):
         (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
         with patch.object(admin, 'run_bd', return_value='native synced'), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            admin.backup_projects(self.root, ['source'])
+            with self.assertRaisesRegex(SystemExit, '^3$'):      # kittrial-qq4o: a failed part
+                admin.backup_projects(self.root, ['source'])
         self.assertFalse(canonical.exists())
         self.assertFalse(last_complete.is_symlink())
         self.assertTrue(last_complete.is_file())
@@ -473,7 +479,8 @@ class BackupTests(unittest.TestCase):
                 patch.object(admin.os, 'replace', side_effect=deny_replace), \
                 patch.object(Path, 'unlink', autospec=True, side_effect=deny_unlink), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
-            admin.backup_projects(self.root, ['source'])
+            with self.assertRaisesRegex(SystemExit, '^3$'):      # kittrial-qq4o: a failed part
+                admin.backup_projects(self.root, ['source'])
         # Probe F1c: OSError must be printed to stderr and added to the recorded failure reason.
         self.assertIn('Permission denied', stderr.getvalue())
         self.assertIn('source.interviews.json', stderr.getvalue())
@@ -651,7 +658,8 @@ class BackupTests(unittest.TestCase):
         (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
         with patch.object(admin, 'run_bd', return_value='native synced'), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            admin.backup_projects(self.root, ['source'])
+            with self.assertRaisesRegex(SystemExit, '^3$'):      # kittrial-qq4o: a failed part
+                admin.backup_projects(self.root, ['source'])
         # Corrupt canonical must move onto absent last-complete rather than being unlinked,
         # so restore fails closed ('refuse') instead of treating interviews as 'absent'.
         self.assertFalse(canonical.exists())

@@ -896,7 +896,12 @@ class OfficeRestoreAfterStopTests(OfficeRuntimeMixin, unittest.TestCase):
         code, _, err = self.run_cli('restore-new', 'src', 'dst', '--restore-http-state', '--credentials', 'keep')
         self.assertEqual(code, 1)
         self.assertIn('office-service.lock', err)
-        self.assertIn('Nothing was changed.', err)
+        # kittrial-9oyn r4 C-OM3-01 (RULING-OM3-1): this run created the interface lock and found the office lock
+        # held, so the refusal names both (r3 item 10) instead of "Nothing was changed.".
+        self.assertIn('Nothing was restored and no project was created; the only file restore-new has written is '
+                      'its empty lock file .interface-mutations.lock.', err)
+        self.assertIn('The lock file office-service.lock was already there and was left as it was.', err)
+        self.assertNotIn('Nothing was changed.', err)
         self.assertFalse((self.root / 'projects' / 'dst').exists())
 
         proc.terminate()

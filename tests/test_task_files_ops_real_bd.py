@@ -123,7 +123,7 @@ class TaskFilesOpsRealBdTests(rb.RealBdLabelAliasTests):
             admin.backup_projects(self.root, ['tfbad'])
         (self.root / 'backups' / 'tfbad.task-files' / one[:2] / one).write_bytes(b'Precious')
         code, out, err = self.main('restore-new', 'tfbad', 'tfbadr')
-        self.assertEqual(admin.RESTORE_AUTHORITY_NOT_REGRANTED, code, err or out)
+        self.assertEqual(4, code, err or out)      # kittrial-qq4o: a part of the backup is not restored
         self.assertIn('Task files NOT restored', err)
         self.assertFalse((self.root / 'projects' / 'tfbadr' / task_files.FOLDER).exists())
         self.assertTrue((self.root / 'projects' / 'tfbadr' / '.beads' / 'metadata.json').is_file())
