@@ -361,7 +361,7 @@ class NativeWebSlotTests(RulesHelpers, unittest.TestCase):
         body = {'task_id': task, 'target': 'main'}
         with patch.object(harness.service, 'idempotency_commit', side_effect=interrupted):
             lost = self.request(harness, owner, 'acquire', body, key='audit-before-receipt-1')
-        self.assertEqual(lost.status, 500, lost.data)
+        self.assertEqual(lost.status, 503, lost.data)
         stored = json.loads(harness.store.path.read_text())
         self.assertEqual(len([e for e in stored['audit'] if e['action'] == 'merge-slot.acquire' and e['outcome'] == 'committed']), 1)
         retry = self.request(harness, owner, 'acquire', body, key='audit-before-receipt-1')

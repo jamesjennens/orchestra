@@ -948,7 +948,7 @@ class WebJournalTests(WebProbeCase):
         self.decides.clear()
         reply = k.web_acquire(self.harness, self.token, 'K2', head=k.COMMIT_1)
         self.assertEqual(reply.status, 200, reply.data)
-        self.assertTrue(self.decides)          # once before the journal, once with the slot (kittrial-eu96)
+        self.assertEqual(len(self.decides), 2)  # once before the journal, once with the slot (kittrial-eu96)
 
     def test_catch_width(self):
         """M71: slot_identity appends 409 for OperationJournalUnknown only."""

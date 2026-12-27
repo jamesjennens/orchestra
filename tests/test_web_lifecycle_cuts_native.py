@@ -63,7 +63,7 @@ class NativeMarkCutTests(RulesHelpers,unittest.TestCase):
                     if not interrupted[0]:interrupted[0]=True;raise OSError('synthetic HTTP receipt cut')
                     return commit(*args,**kwargs)
                 with patch.object(harness.service,'idempotency_commit',side_effect=lose_receipt):lost=post()
-                self.assertEqual(lost.status,500,lost.data);self.assertTrue(interrupted[0])
+                self.assertEqual(lost.status,503,lost.data);self.assertTrue(interrupted[0])
             after=self.rows();self.capture(point+'-after-effect',after)
             events=[row for row in after if ((lifecycle.native_event(row) or {}).get('payload') or {}).get('task')==task
                     and (lifecycle.native_event(row) or {}).get('dimension')=='integrated']

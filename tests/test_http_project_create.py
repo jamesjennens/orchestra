@@ -2,6 +2,7 @@
 (kittrial-5bb.118 part 2). Endpoint backend over the strict stub, which runs the kit's own
 ``project_creation`` rules and emulates only the work of initializing a project."""
 import json
+import sqlite3
 import os
 import subprocess
 import sys
@@ -1728,6 +1729,12 @@ class HeldLockTests(Case):
         kept = json.dumps(self.service.state['projects']['alpha'])
         for secret in ('create-alpha-1', '"create": true', 'project_id'):
             self.assertNotIn(secret, kept)
+        other = self.create(self.olive, 'alpha', key='create-alpha-1', name='Another name')
+        self.assertEqual((other.status, other.data['error']['message']),         # the key still belongs to the first request
+                         (409, 'Idempotency key reused with a different request payload'))
+        with sqlite3.connect(str(self.service.store.records.path)) as records:   # and when its record is gone:
+            records.execute("DELETE FROM records WHERE kind = 'idempotency'")
+        records.close()
         other = self.create(self.olive, 'alpha', key='create-alpha-1', name='Another name')
         self.assertEqual((other.status, other.data['error']['detail']), (409, {'project': 'alpha', 'state': 'yours'}))
         self.assertEqual(self.service.state['projects']['alpha']['name'], 'Alpha')

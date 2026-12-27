@@ -835,7 +835,7 @@ class RefusedAssignmentLeavesNothingTests(RefusedRepeatLeavesNothing, AssignCase
         return answer.data.get('assignee')
 
     def entries(self, way):
-        return 2 if way == self.lose_the_record else 1      # answered twice as a new request, as every route's
+        return 1                                            # found by its operation identity
 
     def back(self):
         self.row['assignee'] = self.one

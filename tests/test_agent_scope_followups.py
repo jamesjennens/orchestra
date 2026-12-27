@@ -340,11 +340,11 @@ class AgentScopeFollowupTests(AgentHarness):
         commit = self.service.idempotency_commit
         seen = []
 
-        def verify(digest, status, response, written_at=None):
+        def verify(digest, status, response, written_at=None, **more):
             cid = response['credential']['id']
             disk = json.loads(self.store.path.read_text(encoding='utf-8'))
             seen.append(cid in disk['credentials'])
-            return commit(digest, status, response, written_at=written_at)
+            return commit(digest, status, response, written_at=written_at, **more)
 
         with mock.patch.object(self.service, 'idempotency_commit', side_effect=verify):
             reply = self.renew(aid, ['read', 'tasks'], key='durable-first')

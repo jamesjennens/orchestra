@@ -689,8 +689,8 @@ class HeaderTests(test_http_agents.AgentHarness):
         """Its retry has the header from an object body's own field, and none where the body has no field."""
         real = self.service.idempotency_commit
 
-        def as_before(digest, status, response, written_at=None):
-            return real(digest, status, response)
+        def as_before(digest, status, response, written_at=None, **more):
+            return real(digest, status, response, **more)
         tasks = '/v1/projects/%s/tasks' % self.project
         change = '%s/%s' % (tasks, self.task)
         with mock.patch.object(self.service, 'idempotency_commit', as_before), self.list_answers():
@@ -775,7 +775,7 @@ class ResultRowTests(test_http_agents.AgentHarness):
 
     def test_the_idempotency_row_gone_the_retry_has_the_time_of_the_write(self):
         first, again = self.write_then_retry(
-            'lost-key-0001', lambda digest, status, response, written_at=None: self.service.idempotency_release(digest))
+            'lost-key-0001', lambda digest, status, response, written_at=None, **_: self.service.idempotency_release(digest))
         self.assertEqual((first.data['server_time'], self.stamp(first)), (self.AT, self.AT))
         self.assertEqual((again.data['server_time'], self.stamp(again)), (self.AT, self.AT))
         # And the row it now has keeps that time for the next retry.
@@ -784,20 +784,20 @@ class ResultRowTests(test_http_agents.AgentHarness):
         self.assertEqual((third.data['server_time'], self.stamp(third)), (self.AT, self.AT))
 
     def test_the_idempotency_row_left_in_progress_the_retry_has_the_time_of_the_write(self):
-        first, again = self.write_then_retry('held-key-0001', lambda digest, status, response, written_at=None: None)
+        first, again = self.write_then_retry('held-key-0001', lambda digest, status, response, written_at=None, **_: None)
         self.assertEqual((again.data['server_time'], self.stamp(again)), (self.AT, self.AT))
 
     def test_the_idempotency_row_marked_unknown_the_retry_has_the_time_of_the_write(self):
         first, again = self.write_then_retry(
-            'held-key-0002', lambda digest, status, response, written_at=None: self.service.idempotency_unknown(digest))
+            'held-key-0002', lambda digest, status, response, written_at=None, **_: self.service.idempotency_unknown(digest))
         self.assertEqual((again.data['server_time'], self.stamp(again)), (self.AT, self.AT))
 
     def test_a_result_row_that_kept_no_time_gives_none_and_never_the_clock(self):
         """The upgrade window: written through the kit before this one, sent again through this one."""
         real = self.service.result_put
         first, again = self.write_then_retry(
-            'old-key-0001', lambda digest, status, response, written_at=None: self.service.idempotency_release(digest),
-            result_put=lambda key, value, written_at=None: real(key, value))
+            'old-key-0001', lambda digest, status, response, written_at=None, **_: self.service.idempotency_release(digest),
+            result_put=lambda key, value, written_at=None, **_: real(key, value))
         self.assertNotIn('server_time', again.data)
         self.assertIsNone(self.stamp(again))
         self.assertEqual({k: v for k, v in first.data.items() if k != 'server_time'}, again.data)
@@ -825,7 +825,7 @@ class EndpointResultRowTests(test_http_review_fixes.EndpointCase):
             if isinstance(reply, dict) and reply.get('returncode') == 0 and action == 'bd' and envelope_time:
                 reply = dict(reply, server_time=envelope_time)       # what the real endpoint's envelope carries for a write
             return real_checked(cls, reply, action, **more)
-        lose = lambda digest, status, response, written_at=None: self.service.idempotency_release(digest)
+        lose = lambda digest, status, response, written_at=None, **_: self.service.idempotency_release(digest)
         with mock.patch.object(http_service.EndpointBackend, '_checked', classmethod(checked)), \
                 mock.patch.object(self.service, 'idempotency_commit', lose):
             first = self.create_task(alex, project, 'made once', key=key)
