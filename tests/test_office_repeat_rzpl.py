@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -902,6 +903,50 @@ class SecondLook(ThirdRound):
                 self.assertRegex(str(error), r'^bd: \S+/bin/bd was changed at this moment: nothing was replaced\. '
                                              r'Prepare again$')
 
+    def test_r3a2_4_a_change_while_the_program_is_read_is_noticed(self):
+        import bootstrap
+        bd, other, real = self.root/'bin'/'bd', self.base/'other', bootstrap._regular
+        whole = bd.read_bytes()
+        changed = whole[:-2] + b'8\n'                           # it cannot start either, so it would be replaced
+
+        def in_place():
+            bd.write_bytes(changed)
+
+        def another_file():
+            other.write_bytes(changed)
+            other.chmod(0o755)
+            os.replace(str(other), str(bd))
+        for change in (in_place, another_file):
+            with self.subTest(change=change.__name__):
+                bd.write_bytes(whole)
+                time.sleep(0.1)                                # a step of the file system's clock, before it changes
+                times = []
+
+                class Read:
+                    """The open program, which somebody changes directly after its bytes were read."""
+
+                    def __init__(self, stream):
+                        self.fileno, self.stream = stream.fileno, stream
+
+                    def read(self):
+                        data = self.stream.read()
+                        times.append(1)
+                        change()
+                        return data
+
+                @contextlib.contextmanager
+                def regular(name, path, *more):
+                    with real(name, path, *more) as stream:
+                        second = Path(path).name == self.OLD and stream is not None and self.lock_state() == 'held'
+                        yield Read(stream) if second else stream
+                with mock.patch.object(bootstrap, '_regular', regular):
+                    said, error = self.attempt(self.second)
+                self.assertEqual(len(times), 1, 'the second look read the program once')
+                self.assertEqual(bd.read_bytes(), changed, 'a program that nobody looked at was replaced')
+                self.assertIsInstance(error, SystemExit, said)
+                self.assertIn('was changed at this moment: nothing was replaced. Prepare again', str(error))
+                self.assertFalse(os.path.lexists(str(self.root/'bin'/self.NEW)))
+
 
 class EveryTrialEnds(ThirdRound):
     """P2: every start of bd has the limit; no answer ends prepare with 1, one sentence, and no second wait."""
@@ -1620,6 +1665,100 @@ class SlowInTheReleaseTool(ReleaseFixture):
                               'machine is less busy', line)
                 self.assertNotIn('cannot start', line)
                 self.assertEqual([os.readlink(str(root/name)) for name in ('current', 'previous')], links)
+
+    def two_releases(self):
+        """build-a, then build-b; (the install root, its links)."""
+        for name in ('admin.py', 'office_service.py', 'http_service.py'):
+            (self.repo/name).write_text('pass\n', encoding='utf-8')
+        root = self.base/'installation'
+        for build in ('build-a', 'build-b'):
+            (self.repo/'client.py').write_text('print(%r)\n' % build, encoding='utf-8')
+            self.commit()
+            archive = self.build(build)
+            done = self.run_tool('install', '--archive', archive, '--sha256', sha(archive.read_bytes()),
+                                 '--install-root', root)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        return root, self.links(root)
+
+    def links(self, root):
+        return [os.readlink(str(root/name)) for name in ('current', 'previous')]
+
+    def in_process(self, action, root):
+        """(exit code, stdout, stderr) of the tool, run in this process: its limits can be made short."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = self.tool.main([action, '--install-root', str(root)])
+            except SystemExit as stop:
+                code = stop.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_r3a2_3_rollback_with_a_slow_bd_says_only_that_nothing_was_changed(self):
+        root, links = self.two_releases()
+        kit = root/'releases'/'build-a'/'kit'
+        again = 'office-release: Nothing was changed: bd did not answer (%s): run it again when the machine is less busy\n'
+        for name, body, want in (
+                ('ended', self.ENDED, again % 'signal 15 ended it before it answered'),
+                ('hangs', b'#!/bin/sh\nexec sleep 6\n', again % 'no answer within 1 seconds'),
+                ('cannot start', b'#!/bin/sh\necho "GLIBC_2.34 not found" >&2\nexit 127\n', None)):
+            with self.subTest(bd=name):
+                archive = tar_bytes('bd', body, mode=0o755)
+                (kit/'vendor'/'bd.tar.gz').write_bytes(archive)
+                pins = json.loads((kit/'versions.json').read_text())
+                pins['bd']['sha256'] = sha(archive)
+                (kit/'versions.json').write_text(json.dumps(pins))
+                with mock.patch.object(self.tool, 'START_SECONDS', 1):
+                    code, _, said = self.in_process('rollback', root)
+                self.assertNotIn(code, (0, None))
+                self.assertEqual(self.links(root), links)
+                if want:
+                    self.assertEqual(said, want)
+                    continue
+                self.assertEqual(len(said.splitlines()), 1, said)
+                self.assertIn('Nothing was changed: the release to go back to, build-a, cannot be used: '
+                              'bd cannot start on this host (exit code 127): GLIBC_2.34 not found', said)
+                self.assertIn('`activate --release ID` picks another one (installed: build-a, build-b)', said)
+
+    def test_r3a2_3_a_release_whose_python_is_slow_is_not_one_that_cannot_be_used(self):
+        import errno
+        root, links = self.two_releases()
+        real = subprocess.run
+
+        def loading(answer):
+            def run(command, *args, **kwargs):
+                return answer(command, kwargs) if '-c' in command else real(command, *args, **kwargs)
+            return mock.patch.object(subprocess, 'run', run)
+
+        def late(command, kwargs):
+            raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+
+        def error(number):
+            def answer(command, kwargs):
+                raise OSError(number, os.strerror(number))
+            return answer
+
+        def ended(code):
+            return lambda command, kwargs: subprocess.CompletedProcess(command, code, b'')
+        for name, answer, slow, why in (
+                ('late', late, True, 'it did not answer within 120 seconds'),
+                ('no process', error(errno.EAGAIN), True, os.strerror(errno.EAGAIN)),
+                ('TERM', ended(-15), True, 'it said nothing'),
+                ('SEGV', ended(-11), False, 'it said nothing'),
+                ('no program', error(errno.ENOENT), False, os.strerror(errno.ENOENT)),
+                ('exit 1', ended(1), False, 'it said nothing')):
+            with self.subTest(python=name):
+                with loading(answer):
+                    code, _, said = self.in_process('rollback', root)
+                    checked, _, verify = self.in_process('verify', root)
+                self.assertNotIn(code, (0, None))
+                self.assertEqual(self.links(root), links)
+                self.assertIn('Nothing was changed: ', said)
+                self.assertIn('(%s)' % why, said)
+                self.assertEqual('cannot be used' in said, not slow, said)
+                self.assertEqual('activate --release' in said, not slow, said)
+                self.assertNotIn(checked, (0, None))
+                self.assertEqual(verify, 'office-release: The current release, build-b, cannot be used: its own Python '
+                                         'cannot load the service (%s)\n' % why)
 
 
 @unittest.skipUnless(LINUX, 'Linux release install only')

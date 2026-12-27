@@ -622,12 +622,19 @@ class Machine:
         unit.write_text('[Service]\n')
         (self.home / '.fake-systemd-active').write_text('')
 
+    def env(self):
+        return {'PATH': '%s:/usr/bin:/bin' % self.rig.bin, 'HOME': str(self.home), 'LANG': 'C',
+                'FAKE_DIR': str(self.rig.fake), 'FAKE_SSH_HOSTS': str(self.rig.hosts),
+                'TMPDIR': str(self.rig.tmp), 'TZ': 'America/Toronto'}
+
     def run(self, *args, stdin=None):
-        env = {'PATH': '%s:/usr/bin:/bin' % self.rig.bin, 'HOME': str(self.home), 'LANG': 'C',
-               'FAKE_DIR': str(self.rig.fake), 'FAKE_SSH_HOSTS': str(self.rig.hosts),
-               'TMPDIR': str(self.rig.tmp), 'TZ': 'America/Toronto'}
-        return subprocess.run([SH, str(self.here / 'orc.sh')] + list(args), cwd=str(self.here), env=env,
+        return subprocess.run([SH, str(self.here / 'orc.sh')] + list(args), cwd=str(self.here), env=self.env(),
                               input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+
+    def typed(self, command):
+        """``command`` as a person types it in the folder of orc.sh."""
+        return subprocess.run([SH, '-c', command], cwd=str(self.here), env=self.env(), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
 
 
 class Rig:
@@ -5713,6 +5720,190 @@ class SlowAtVerifyRzpl(SetupRig):
         self.assertEqual(self.prepares(), [])
 
 
+class AfterTheSwitchRig(SetupRig):
+    """Two releases, the real office_release.py, and a bd that does not answer at one of its starts; no tests of its
+    own."""
+
+    BASE = 'orchestra office'          # with a space: the lines quote their paths
+    BD = ('#!/bin/sh\necho x >> "$FAKE_DIR/bd-starts"\n'
+          'if [ "$(wc -l < "$FAKE_DIR/bd-starts")" -eq "$(cat "$FAKE_DIR/bd-slow")" ]; then kill -TERM $$; sleep 3; fi\n'
+          'echo bd 1\n')
+
+    def setUp(self):
+        super().setUp()
+        plain, self.m.base = self.m.base, self.m.home / self.BASE
+        if self.m.base != plain:
+            plain.rename(self.m.base)
+        self.rt, self.install = self.m.base / 'runtime', self.m.base / 'install'
+        self.m.conf(SINGLE_MACHINE='yes')
+        conf = self.m.here / 'orc.conf'
+        conf.write_text(conf.read_text().replace('BASE=%s' % self.m.base, "BASE='%s'" % self.m.base))
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.role('primary 1 2026-12-22T00:00:00Z')
+        write_exec(self.m.here / 'office_release.py',
+                   'import runpy, sys\nsys.path.insert(0, %r)\nrunpy.run_path(%r, run_name="__main__")\n'
+                   % (str(KIT / 'tools'), str(KIT / 'tools' / 'office_release.py')))
+
+    def tearDown(self):
+        self.m.run('stop')
+        super().tearDown()
+
+    @staticmethod
+    def packed(folder, mode):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode=mode) as archive:
+            for path in sorted(folder.rglob('*')):
+                archive.add(str(path), arcname=str(path.relative_to(folder)), recursive=False)
+        return data.getvalue()
+
+    def two_releases(self, installed):
+        """The releases old and new. ``installed``: new is the current one and old the previous; else old is the current
+        one and new is the release file beside orc.sh."""
+        releases = self.install / 'releases'
+        releases.mkdir()
+        (self.install / 'current').rename(releases / 'old')
+        old, new = releases / 'old', (releases if installed else self.rig.top) / 'new'
+        kit, pins = old / 'kit', {}
+        # The service is imported by the check of the release, and run by orc.sh.
+        for name in ('admin.py', 'office_service.py'):
+            whole = (kit / name).read_text()
+            (kit / name).write_text('if __name__ == "__main__":\n    exec(compile(%r, __file__, "exec"))\n' % whole)
+        (kit / 'http_service.py').write_text('pass\n')
+        (kit / 'vendor').mkdir()
+        for name, body in (('bd', self.BD), ('dolt', '#!/bin/sh\nexit 0\n')):
+            folder = self.rig.top / ('program-' + name)
+            folder.mkdir()
+            write_exec(folder / name, body)
+            data = self.packed(folder, 'w:gz')
+            (kit / 'vendor' / (name + '.tar.gz')).write_bytes(data)
+            pins[name] = {'sha256': hashlib.sha256(data).hexdigest(), 'member': name}
+        (kit / 'versions.json').write_text(json.dumps(pins))
+        shutil.copytree(str(old), str(new), symlinks=True)
+        for release in (old, new):
+            parts = {'source.tar': self.packed(release / 'kit', 'w'),
+                     'python.tar.gz': self.packed(release / 'python-runtime', 'w:gz')}
+            parts['manifest.json'] = json.dumps(
+                {'schema_version': 1, 'build_id': release.name, 'python_executable': 'python/bin/python3.12',
+                 'source_sha256': hashlib.sha256(parts['source.tar']).hexdigest(),
+                 'python_sha256': hashlib.sha256(parts['python.tar.gz']).hexdigest()}).encode()
+            (release / 'manifest.json').write_bytes(parts['manifest.json'])
+        package = self.m.here / 'orchestra-office-20261226.tar.gz'              # the last one packed: new
+        with tarfile.open(str(package), mode='w:gz') as archive:
+            for name, data in parts.items():
+                item = tarfile.TarInfo(name)
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+        package.with_name(package.name + '.sha256').write_text(hashlib.sha256(package.read_bytes()).hexdigest() + '\n')
+        (self.install / 'current').symlink_to('releases/new' if installed else 'releases/old')
+        if installed:
+            (self.install / 'previous').symlink_to('releases/old')
+
+    def links(self):
+        return [os.readlink(str(self.install / name)) for name in ('current', 'previous')]
+
+    def slow_at(self, start):
+        """bd is ended by TERM at that start, counted from now, and answers at every other one."""
+        (self.rig.fake / 'bd-slow').write_text('%d\n' % start)
+        (self.rig.fake / 'bd-starts').write_text('')
+
+    def person(self, word):
+        """Types  sh orc.sh WORD  and then only what the last line says, for a program that did not answer; where it
+        names no command, the same again, as the line of the tool says. (The first result, every command typed.)"""
+        first = last = self.m.run(word)
+        typed = []
+        while last.returncode != 0 and len(typed) < 6:
+            line = text(last).splitlines()[-1].split('therwise')[0]
+            says = [command for no, command in re.findall(r'(not )?(?:run|again with)  (\S.*?\S)(?=  [a-z]|$)', line)
+                    if not no] or ['sh orc.sh ' + word]
+            for command in says:
+                typed.append(command)
+                last = self.m.typed(command)
+                if last.returncode != 0:
+                    break
+        self.assertEqual(last.returncode, 0, text(last))
+        return first, typed
+
+    def slow_verify(self, result):
+        self.assertEqual(result.returncode, 1, text(result))
+        self.assertIn('bd did not answer (signal 15 ended it before it answered)', text(result))
+        line = text(result).splitlines()[-1]
+        self.assertTrue(line.startswith('orc: STOPPED: verify failed'), text(result))
+        self.assertNotRegex(line, r'sh orc\.sh [a-z]+\.|install.?\.(?: |$)')      # no full stop behind a command
+        return line
+
+    def verify_command(self):
+        python = next(p for p in ('/usr/libexec/platform-python', '/usr/bin/python3') if os.access(p, os.X_OK))
+        return "'%s' '%s' verify --install-root '%s'" % (python, self.m.here / 'office_release.py', self.install)
+
+
+class SlowAfterTheSwitchRzpl(AfterTheSwitchRig):
+    """Round 3, addition 2: bd does not answer in the verify of back and upgrade, after the links have changed. A person
+    who does only what the lines say ends on the release they asked for."""
+
+    def test_r3a2_1_after_back_the_last_line_leads_to_the_older_release(self):
+        self.two_releases(installed=True)
+        self.slow_at(2)
+        first, typed = self.person('back')
+        self.assertEqual(self.links(), ['releases/old', 'releases/new'], typed)
+        line = self.slow_verify(first)
+        self.assertIn('the release before is the current one already, so do not run  sh orc.sh back  again', line)
+        self.assertEqual(typed, [self.verify_command(), 'sh orc.sh start'])
+        self.assertTrue(line.endswith('  sh orc.sh start'), line)
+        self.assertIn('office_service run', '\n'.join(self.rig.calls()))
+
+    def test_r3a2_1_when_the_check_is_slow_again_the_same_lines_hold(self):
+        self.two_releases(installed=True)
+        self.slow_at(2)
+        self.slow_verify(self.m.run('back'))
+        self.slow_at(1)
+        again = self.m.typed(self.verify_command())
+        self.assertEqual(again.returncode, 1, text(again))
+        self.assertIn('run it again when the machine is less busy', text(again))
+        self.assertEqual(self.m.typed(self.verify_command()).returncode, 0)
+        self.assertEqual(self.links(), ['releases/old', 'releases/new'])
+
+    def test_r3a2_1_a_slow_bd_before_the_switch_is_a_second_back(self):
+        self.two_releases(installed=True)
+        self.slow_at(1)
+        first = self.m.run('back')
+        self.assertEqual(self.links(), ['releases/new', 'releases/old'])
+        self.assertIn('Nothing was changed: bd did not answer', text(first))
+        self.assertTrue(text(first).endswith('orc: STOPPED: could not go back\n'), text(first))
+        self.assertEqual(self.m.run('back').returncode, 0)
+        self.assertEqual(self.links(), ['releases/old', 'releases/new'])
+
+    def test_r3a2_2_after_upgrade_the_last_line_leads_to_the_newer_release(self):
+        self.two_releases(installed=False)
+        self.slow_at(2)
+        first, typed = self.person('upgrade')
+        self.assertEqual(self.links(), ['releases/new', 'releases/old'], typed)
+        line = self.slow_verify(first)
+        self.assertEqual(typed, ['sh orc.sh upgrade'])
+        self.assertTrue(line.endswith('therwise run  sh orc.sh back'), line)
+
+
+class UnitAfterASlowBackRzpl(AfterTheSwitchRig):
+    """Round 3, addition 2: back ends before it looks at the unit; start does that before it starts anything."""
+
+    BASE = 'orchestra-office'          # the fake systemctl cuts a path at a space
+
+    def test_r3a2_1_start_puts_the_unit_right_as_back_would_have_done(self):
+        self.two_releases(installed=True)
+        on = self.m.run('service', 'on')
+        self.assertEqual(on.returncode, 0, text(on))
+        unit = self.m.home / '.config' / 'systemd' / 'user' / 'orchestra-office.service'
+        whole = unit.read_text()
+        gate = [line for line in whole.splitlines(True) if line.startswith('ExecStartPre=')]
+        self.assertEqual(len(gate), 1, whole)
+        unit.write_text(whole.replace(gate[0], ''))                              # as an older orc.sh wrote it
+        self.slow_at(2)
+        first, typed = self.person('back')
+        self.slow_verify(first)
+        self.assertEqual(typed[-1], 'sh orc.sh start')
+        self.assertEqual(unit.read_text(), whole)
+        self.assertEqual(self.links(), ['releases/old', 'releases/new'])
+
+
 class SettingsFileRzpl(SetupRig):
     """Round 3, addition: the settings are written into BASE only, and only as a file."""
 
@@ -5763,6 +5954,25 @@ class SettingsFileRzpl(SetupRig):
         self.assertEqual(len(result.stderr.decode().splitlines()), 1, text(result))
         self.assertIn('office.json.new cannot be removed', text(result))
         self.assertEqual((self.cfg.read_text(), os.listdir(str(self.new))), (before, ['kept']))
+
+    def test_r3a2_4_start_refuses_a_folder_in_the_place_of_the_settings(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.role('primary 1 2026-12-22T00:00:00Z')
+        self.m.conf(SINGLE_MACHINE='yes')
+        for what in ('folder', 'link'):
+            with self.subTest(what=what):
+                if os.path.lexists(str(self.cfg)):
+                    self.cfg.rename(self.rig.top / ('before-' + what))
+                if what == 'folder':
+                    self.cfg.mkdir()
+                else:
+                    self.outside.mkdir()
+                    self.cfg.symlink_to(self.outside)
+                result = self.m.run('start')
+                self.assertEqual(result.returncode, 1, text(result))
+                self.assertIn('office.json is a folder, or a link to one', text(result).splitlines()[-1])
+                self.assertEqual(os.listdir(str(self.cfg)), [])
+                self.assertFalse([line for line in self.rig.calls() if line.startswith('office_service run')])
 
 
 class ApprovalAtStartRzpl(SetupRig):
