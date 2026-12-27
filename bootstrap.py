@@ -87,15 +87,16 @@ def runtime_lock(root):
 
 def _member(name, item, data, source):
     """The binary out of the pinned archive ``data``; one sentence when the archive cannot be read."""
-    if not isinstance(item['member'], str):
+    member = item.get('member')
+    if member is not None and not isinstance(member, str):
         raise SystemExit(f'{name}: versions.json names a member of the archive that is no text: the release is damaged. '
                          'Install the release again')
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
-            member = archive.getmember(item['member'])
-            if not member.isfile():
+            found = archive.getmember(member or name)          # without one: the name of the program
+            if not found.isfile():
                 raise SystemExit('Expected a regular binary member')
-            return archive.extractfile(member).read()
+            return archive.extractfile(found).read()
     except (tarfile.TarError, EOFError, zlib.error, OSError, KeyError) as error:
         raise SystemExit(f'{name}: the archive {source} cannot be read: it is cut short or damaged ({_plain(error)}). '
                          'Install the release again') from None
@@ -248,10 +249,13 @@ _CANNOT_SIGNALS = tuple(getattr(signal, name) for name in ('SIGILL', 'SIGSEGV', 
 class NoAnswer(SystemExit):
     """bd did not answer when it was tried: nothing was replaced, and there is no sense in trying it once more now."""
 
+    def __init__(self, path, why):
+        super().__init__(no_answer(path, why, 'nothing was replaced; '))
 
-def no_answer(path, why):
-    """The one sentence for a bd that did not answer."""
-    return (f'bd did not answer ({path}: {why}): nothing was replaced; run it again when the machine is less busy')
+
+def no_answer(path, why, kept=''):
+    """The one sentence for a bd that did not answer. ``kept``: what is certain about the bd that was there."""
+    return f'bd did not answer ({path}: {why}): {kept}run it again when the machine is less busy'
 
 
 def _words(raw):
@@ -294,6 +298,8 @@ def _starts(path):
             if trial.answer == CANNOT:
                 said.seek(0)
                 trial = trial._replace(why=_words(said.read(4000)) or trial.why)
+                if not os.path.isdir(str(scratch)):            # its working folder: that says nothing about bd
+                    trial = Trial(NO_ANSWER, 'its scratch folder was removed while it was tried')
             return trial
     finally:
         for _ in range(50 if scratch else 0):
@@ -303,10 +309,15 @@ def _starts(path):
             time.sleep(0.1)
 
 
+def _file_id(info):
+    """Which file it is, and in which state: another one, or a changed one, has another id."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _existing(name, root, pins, at_hand):
     """The program ``name`` that is in the runtime, looked at now: None when there is none, else (the pin it is, whether
-    its receipt was just written, and why). It gets mode 755, and a missing or damaged receipt when it is, byte for
-    byte, the program of the archive at hand. Anything else is refused."""
+    its receipt was just written, and why, the _file_id of what was read). It gets mode 755, and a missing or damaged
+    receipt when it is, byte for byte, the program of the archive at hand. Anything else is refused."""
     folder = _real_bin(root)
     dest, receipt = folder/name, folder/(name+'.receipt.json')
     # Both are looked at without following a link; anything but a regular file is refused.
@@ -314,12 +325,13 @@ def _existing(name, root, pins, at_hand):
         written = record.read() if record is not None else None
         if program is None:
             return None
+        seen = _file_id(os.fstat(program.fileno()))            # before the read: a later change is never missed
         current = program.read()
         old = _receipt(written) if written is not None else None
         kept = [key for key, pin in pins.items() if old is not None and pin['sha256'] == old['archive_sha256']]
         if kept and hashlib.sha256(current).hexdigest() == old['binary_sha256']:
             _runnable(program)                                 # before it is tried: without its rights it cannot start
-            return kept[0], None
+            return kept[0], None, seen
         # No receipt, a damaged one, or the one of the program before (a stop between a program and its receipt).
         hand = at_hand()
         if hand is None or hand[2] != current:
@@ -332,7 +344,7 @@ def _existing(name, root, pins, at_hand):
         _no_folder(_receipt_tmp(receipt))
         _runnable(program)
         _write_receipt(receipt, hand[1], hand[0], current)
-        return hand[0], 'was missing and is written' if written is None else 'is written again'
+        return hand[0], 'was missing and is written' if written is None else 'is written again', seen
 
 
 def _other_build(key, pins, hand):
@@ -343,7 +355,8 @@ def _other_build(key, pins, hand):
 def _replace_bd(root, pins, at_hand, key, trial):
     """The bd with the pin ``key`` could not start in ``trial``: replace it by the other build this release brings, when
     that one starts. What decides is a second look and a second trial, made while office-service.lock is held, and it is
-    held until the receipt is written. Returns (pin, Trial) of the bd that is there afterwards."""
+    held until the receipt is written. Only the file of that second look is replaced. Returns (pin, Trial) of the bd
+    that is there afterwards."""
     dest = root/'bin'/'bd'
     with _service_lock(root) as free:
         if not free:
@@ -353,10 +366,10 @@ def _replace_bd(root, pins, at_hand, key, trial):
         found, hand = _existing('bd', root, pins, at_hand), at_hand()
         if found is None:
             raise SystemExit(f'bd: {dest} was removed at this moment: nothing was replaced. Prepare again')
-        key = found[0]
+        key, _, seen = found
         trial = _starts(dest)
         if trial.answer == NO_ANSWER:
-            raise NoAnswer(no_answer(dest, trial.why))
+            raise NoAnswer(dest, trial.why)
         if trial.answer == STARTS or not _other_build(key, pins, hand):
             return key, trial
         new, item, binary = hand
@@ -366,6 +379,12 @@ def _replace_bd(root, pins, at_hand, key, trial):
             _write_new(tmp, binary, 0o755)
             said = _starts(tmp)
             if said.answer == STARTS:
+                try:
+                    now = _file_id(os.lstat(str(dest)))
+                except OSError:
+                    now = None
+                if now != seen:
+                    raise SystemExit(f'bd: {dest} was changed at this moment: nothing was replaced. Prepare again')
                 os.replace(str(tmp), str(dest))
                 _write_receipt(receipt, item, new, binary)
                 print(f'bd: replaced {key}, which cannot start here, by {new} {item["version"]}', flush=True)
@@ -374,7 +393,7 @@ def _replace_bd(root, pins, at_hand, key, trial):
             if os.path.lexists(str(tmp)):
                 os.unlink(str(tmp))
     if said.answer == NO_ANSWER:
-        raise NoAnswer(no_answer(f'the {new} this release brings, tried because {dest} cannot start here', said.why))
+        raise NoAnswer(f'the {new} this release brings, tried because {dest} cannot start here', said.why)
     print(f'bd: {dest} cannot start here, and neither can the {new} this release brings; '
           'both are kept as they were', flush=True)
     return key, trial
@@ -432,7 +451,7 @@ def _install(root, asset_dir):
             return found[0], pins[found[0]], _member(name, pins[found[0]], data, local)
         found = _existing(name, root, pins, at_hand)
         if found is not None:
-            key, why = found
+            key, why, _ = found
             if why is not None:
                 print(f'{name}: verified existing {pins[key]["version"]} (its receipt {why})', flush=True)
                 continue
@@ -443,7 +462,7 @@ def _install(root, asset_dir):
             if name == 'bd' and _other_build(key, pins, at_hand()):
                 trial, before = _starts(dest), key
                 if trial.answer == NO_ANSWER:
-                    raise NoAnswer(no_answer(dest, trial.why))
+                    raise NoAnswer(dest, trial.why)
                 if trial.answer == CANNOT:
                     key, trial = _replace_bd(root, pins, at_hand, key, trial)
                 if key != before:

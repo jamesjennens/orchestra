@@ -9,6 +9,8 @@ that the fake ``ssh`` runs commands in.
 The script under test is office-install/orc.sh, or the file named by ORC_SH_UNDER_TEST (the mutant
 runner, tests/office_orc_sh_mutants.py, points it at mutated copies).
 """
+import hashlib
+import io
 import json
 import os
 import re
@@ -5615,7 +5617,8 @@ class BdAtSetupRzpl(SetupRig):
         script.write_text(script.read_text().replace('BD_SECONDS=60', 'BD_SECONDS=1'))
         result = self.setup_with('#!/bin/sh\nexec sleep 6\n')
         self.assertEqual(result.returncode, 1, text(result))
-        self.assertIn('nothing was replaced; run  sh orc.sh setup  again when the machine is less busy', text(result))
+        self.assertIn('run  sh orc.sh setup  again when the machine is less busy', text(result))
+        self.assertNotIn('nothing was replaced', text(result))        # prepare may have replaced it just before
         self.assertEqual(text(result).count('bd did not answer'), 1)
         self.assertNotIn('SETUP DONE', text(result))
 
@@ -5666,6 +5669,100 @@ class BdAtSetupRzpl(SetupRig):
         self.assertEqual(result.returncode, 1, text(result))
         self.assertIn('is a symbolic link: refused', text(result))
         self.assertEqual(os.listdir(str(outside)), [])
+
+
+class SlowAtVerifyRzpl(SetupRig):
+    """Round 3, addition: the first bd that setup starts is the one in verify, with the real office_release.py."""
+
+    def test_r3a2_a_bd_that_hangs_in_verify_did_not_answer(self):
+        # The real tool; only its 60 seconds are 1 here.
+        write_exec(self.m.here / 'office_release.py',
+                   'import runpy, subprocess, sys\nreal = subprocess.run\n'
+                   'def run(*args, **more):\n'
+                   '    if more.get("timeout") == 60: more["timeout"] = 1\n'
+                   '    return real(*args, **more)\n'
+                   'subprocess.run = run\nsys.path.insert(0, %r)\n'
+                   'runpy.run_path(%r, run_name="__main__")\n'
+                   % (str(KIT / 'tools'), str(KIT / 'tools' / 'office_release.py')))
+        install = self.m.base / 'install'
+        release = install / 'releases' / 'fixture'
+        release.parent.mkdir()
+        (install / 'current').rename(release)
+        (install / 'current').symlink_to('releases/fixture')
+        (release / 'manifest.json').write_text(json.dumps(
+            {'build_id': 'fixture', 'python_executable': 'python/bin/python3.12'}))
+        for name in ('admin.py', 'office_service.py', 'http_service.py'):
+            (release / 'kit' / name).write_text('pass\n')
+        pins = {}
+        (release / 'kit' / 'vendor').mkdir()
+        for name, body in (('bd', b'#!/bin/sh\nexec sleep 6\n'), ('dolt', b'#!/bin/sh\nexit 0\n')):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as archive:
+                item = tarfile.TarInfo(name)
+                item.size, item.mode = len(body), 0o755
+                archive.addfile(item, io.BytesIO(body))
+            (release / 'kit' / 'vendor' / (name + '.tar.gz')).write_bytes(data.getvalue())
+            pins[name] = {'sha256': hashlib.sha256(data.getvalue()).hexdigest(), 'member': name}
+        (release / 'kit' / 'versions.json').write_text(json.dumps(pins))
+        result = self.m.run('setup')
+        self.assertEqual(result.returncode, 1, text(result))
+        self.assertIn('bd did not answer (no answer within', text(result))
+        self.assertIn('run it again when the machine is less busy', text(result))
+        self.assertNotIn('cannot start', text(result))
+        self.assertIn('verify failed', text(result))
+        self.assertEqual(self.prepares(), [])
+
+
+class SettingsFileRzpl(SetupRig):
+    """Round 3, addition: the settings are written into BASE only, and only as a file."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg, self.new = self.m.base / 'office.json', self.m.base / 'office.json.new'
+        self.outside = self.rig.top / 'outside'
+
+    def test_r3a6_nothing_is_written_through_a_link_at_the_temporary_name(self):
+        self.outside.write_text('of somebody else')
+        self.outside.chmod(0o644)
+        for target in (self.outside, self.rig.top / 'nowhere'):
+            with self.subTest(target=target.name):
+                self.new.symlink_to(target)
+                result = self.m.run('setup')
+                self.assertEqual(result.returncode, 0, text(result))
+                self.assertEqual((self.outside.read_text(), self.outside.stat().st_mode & 0o777),
+                                 ('of somebody else', 0o644))
+                self.assertFalse((self.rig.top / 'nowhere').exists())
+                self.assertFalse(self.cfg.is_symlink())
+                self.assertEqual(json.loads(self.cfg.read_text())['schema_version'], 1)
+                self.assertEqual(self.cfg.stat().st_mode & 0o777, 0o600)
+                self.assertFalse(os.path.lexists(str(self.new)))
+
+    def test_r3a6_a_folder_in_the_place_of_the_settings_ends_setup(self):
+        for what in ('folder', 'link'):
+            with self.subTest(what=what):
+                self.cfg.rename(self.rig.top / ('before-' + what))
+                if what == 'folder':
+                    self.cfg.mkdir()
+                else:
+                    self.outside.mkdir()
+                    self.cfg.symlink_to(self.outside)
+                result = self.m.run('setup')
+                self.assertEqual(result.returncode, 1, text(result))
+                self.assertNotIn('SETUP DONE', text(result))
+                self.assertEqual(len([line for line in text(result).splitlines()
+                                      if 'office.json is a folder, or a link to one' in line]), 1, text(result))
+                self.assertEqual(os.listdir(str(self.cfg)), [])
+                self.assertFalse(os.path.lexists(str(self.new)))
+
+    def test_r3a6_a_folder_at_the_temporary_name_ends_setup_and_stays(self):
+        self.new.mkdir()
+        (self.new / 'kept').write_text('')
+        before = self.cfg.read_text()
+        result = self.m.run('setup')
+        self.assertEqual(result.returncode, 1, text(result))
+        self.assertEqual(len(result.stderr.decode().splitlines()), 1, text(result))
+        self.assertIn('office.json.new cannot be removed', text(result))
+        self.assertEqual((self.cfg.read_text(), os.listdir(str(self.new))), (before, ['kept']))
 
 
 class ApprovalAtStartRzpl(SetupRig):

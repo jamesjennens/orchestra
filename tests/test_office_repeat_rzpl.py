@@ -11,6 +11,8 @@
 
 Round 3 (r3p..: its properties and points, r3m..: mutants of the review before): the second look under the service's
 lock, an end for every trial of bd, a trial that cannot be made, and nothing changed through a link.
+Its addition (r3a..: its points): only the program that was read and tried is replaced, a slow program is never called
+one that cannot start, and versions.json without a member.
 
 The orc.sh side (P1 through setup, P7, P8, P9) is in tests/test_office_orc_sh.py. Everything here runs with
 stand-in programs in a temporary folder; nothing needs a real bd or dolt.
@@ -862,6 +864,44 @@ class SecondLook(ThirdRound):
         self.assertIn('Binary/pin mismatch', str(error))
         self.assertEqual(self.receipt(self.root)['pin'], 'bd')
 
+    def test_r3a1_a_program_that_changes_while_the_new_one_is_tried_is_not_overwritten(self):
+        bd, other = self.root/'bin'/'bd', self.base/'other'
+        whole = bd.read_bytes()
+
+        def put_another():
+            other.write_bytes(b'#!/bin/sh\nexit 0 # it starts\n')
+            other.chmod(0o755)
+            os.replace(str(other), str(bd))
+
+        def same_size_and_time():
+            info = bd.stat()
+            bd.write_bytes(whole[:-2] + b'8\n')
+            os.utime(str(bd), ns=(info.st_atime_ns, info.st_mtime_ns))
+
+        def put_a_link():
+            put_another()
+            os.replace(str(bd), str(other))
+            bd.symlink_to(other)
+        for change in (put_another, same_size_and_time, bd.unlink, put_a_link):
+            with self.subTest(change=getattr(change, '__name__', '')):
+                if os.path.lexists(str(bd)):
+                    bd.unlink()
+                bd.write_bytes(whole)
+                bd.chmod(0o755)
+                left = []
+
+                def then(name):
+                    if name == self.NEW:
+                        change()
+                        left.append(tree(self.root, skip=('bin/.bd.new',)))
+                with self.watched([], then):
+                    said, error = self.attempt(self.second)
+                self.assertEqual(len(left), 1, said)
+                self.assertEqual(tree(self.root), left[0], 'what was put there was replaced, or something was left')
+                self.assertIsInstance(error, SystemExit, said)
+                self.assertRegex(str(error), r'^bd: \S+/bin/bd was changed at this moment: nothing was replaced\. '
+                                             r'Prepare again$')
+
 
 class EveryTrialEnds(ThirdRound):
     """P2: every start of bd has the limit; no answer ends prepare with 1, one sentence, and no second wait."""
@@ -893,12 +933,14 @@ class EveryTrialEnds(ThirdRound):
             code = self.office_service.main(['prepare', '--root', str(self.root), '--db-port', '13399'])
         return code, out.getvalue(), err.getvalue().strip().splitlines()
 
-    def no_answer(self, done):
+    def no_answer(self, done, by_bootstrap=False):
+        """Only bootstrap.py knows that nothing was replaced, so only its sentence says so."""
         code, _, lines = done
         self.assertEqual(code, 1, done)
         self.assertEqual(len(lines), 1, lines)
-        for words in ('bd did not answer', 'nothing was replaced', 'run it again when the machine is less busy'):
+        for words in ('bd did not answer', 'run it again when the machine is less busy'):
             self.assertIn(words, lines[0])
+        self.assertEqual('nothing was replaced' in lines[0], by_bootstrap, lines[0])
         no_raw_error(self, lines[0])
         return lines[0]
 
@@ -936,16 +978,27 @@ class EveryTrialEnds(ThirdRound):
         self.assertEqual(self.prepare(self.second)[0], 0)
         self.assertFalse((self.root/MARK).exists())
 
-    def test_r3p2_metrics_off_has_an_end_too(self):
+    def metrics_off_hangs(self):
         real = subprocess.run
 
         def run(command, *args, **kwargs):
             if list(command[1:]) == ['metrics', 'off'] and kwargs.get('timeout'):
                 raise subprocess.TimeoutExpired(command, kwargs['timeout'])
             return real(command, *args, **kwargs)
-        with mock.patch.object(subprocess, 'run', run):
+        return mock.patch.object(subprocess, 'run', run)
+
+    def test_r3p2_metrics_off_has_an_end_too(self):
+        with self.metrics_off_hangs():
             self.no_answer(self.prepare(self.second))
         self.assertTrue((self.root/MARK).is_file())
+
+    def test_r3a5_after_a_replacement_nobody_says_that_nothing_was_replaced(self):
+        self.finished(self.CANNOT)
+        (self.root/MARK).write_text('unfinished (fixture)\n')
+        with self.metrics_off_hangs():
+            done = self.prepare(self.second)
+        self.assertIn('bd: replaced bd, which cannot start here, by bd_static', done[1])
+        self.no_answer(done)
 
     def test_r3p2_nobody_waits_twice_for_a_bd_that_does_not_answer(self):
         self.finished(self.CANNOT)
@@ -959,7 +1012,7 @@ class EveryTrialEnds(ThirdRound):
                     raise subprocess.TimeoutExpired(command, kwargs['timeout'])
             return real(command, *args, **kwargs)
         with mock.patch.object(subprocess, 'run', run):
-            self.no_answer(self.prepare(self.second))
+            self.no_answer(self.prepare(self.second), by_bootstrap=True)
         self.assertEqual(tries, [60])
         self.assertEqual(tree(self.root), before)
 
@@ -1018,6 +1071,23 @@ class TrialThatCannotBeMade(ThirdRound):
                     with self.scratch_fails(turn, error):
                         said = self.unchanged(self.second, 'bd did not answer', 'nothing was replaced', error.strerror)
                     self.assertNotIn('60 seconds', said)
+
+    def test_r3a4_a_scratch_folder_that_goes_away_during_the_trial_is_no_answer(self):
+        import shutil
+        for bd, tried_last in ((self.STARTS + b'# release\n', 'bd'), (self.CANNOT, '.bd.new')):
+            with self.subTest(gone_before=tried_last):
+                shutil.rmtree(str(self.root))
+                self.pins(release=bd)
+                self.assertIsNone(self.attempt(self.assets(self.base/'release-1', self.release))[1])
+                second = self.assets(self.base/'release-2', self.static)
+                real = subprocess.run
+
+                def run(command, *args, **kwargs):
+                    if Path(str(command[0])).name == tried_last:
+                        shutil.rmtree(kwargs['cwd'])
+                    return real(command, *args, **kwargs)
+                with mock.patch.object(subprocess, 'run', run):
+                    self.unchanged(second, 'bd did not answer', 'nothing was replaced', 'scratch folder')
 
     def test_r3p4_only_the_signals_of_a_program_that_cannot_run_here_mean_cannot_start(self):
         for name in ('XCPU', 'XFSZ', 'ALRM', 'QUIT', 'USR1', 'USR2', 'PIPE', 'TERM', 'KILL', 'HUP', 'INT',
@@ -1104,6 +1174,37 @@ def put(path, what, target=None):
             os.chdir(here)
     else:
         path.symlink_to(target)
+
+
+class NoMember(BootstrapRig):
+    """Addition, point 3: versions.json without a member means the name of the program, as in office_release.py."""
+
+    def test_r3a3_without_a_member_the_name_of_the_program_is_taken(self):
+        import shutil
+        for how in ('absent', None, ''):
+            for state in ('fresh', 'replaced'):
+                with self.subTest(member=how, runtime=state):
+                    shutil.rmtree(str(self.root), ignore_errors=True)
+                    self.pins()
+                    if state == 'replaced':
+                        self.assertIsNone(self.attempt(self.first)[1])
+                    for key in ('bd', 'bd_static'):
+                        self.lock[key]['member'] = how
+                        if how == 'absent':
+                            del self.lock[key]['member']
+                    said, error = self.attempt(self.second)
+                    self.assertIsNone(error, '%r %s' % (error, said))
+                    self.assertEqual((self.root/'bin'/'bd').read_bytes(), self.STARTS)
+
+    def test_r3a3_an_archive_without_that_name_is_one_sentence(self):
+        del self.lock['dolt']['member']                        # its archive has bin/dolt, and no dolt
+        self.assertIn('dolt: the archive', self.refused(self.second))
+
+    def test_r3a3_a_member_that_is_no_text_stays_one_sentence(self):
+        for member in (12345, 0, False, ['bd'], {}):
+            with self.subTest(member=member):
+                self.lock['bd_static']['member'] = member
+                self.assertIn('that is no text', self.refused(self.second))
 
 
 class NothingOutside(ThirdRound):
@@ -1432,6 +1533,93 @@ def one_sentence(test, result):
     test.assertEqual(len(lines), 1, result.stderr)
     test.assertNotRegex(lines[0], r'\[Errno \d+\]')
     return lines[0]
+
+
+@unittest.skipUnless(LINUX, 'Linux release install only')
+class SlowInTheReleaseTool(ReleaseFixture):
+    """Addition, point 2: install, verify, activate and rollback never call a program that did not answer one that
+    cannot start."""
+
+    ENDED = b'#!/bin/sh\nkill -TERM $$\nsleep 5\n'
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(ROOT/'tools'))
+        self.addCleanup(sys.path.remove, str(ROOT/'tools'))
+        import office_release
+        self.tool = office_release
+
+    def said(self, run, label='bd'):
+        with mock.patch.object(subprocess, 'run', run), self.assertRaises(ValueError) as refused:
+            self.tool.starts(label, self.base/'bd', ['--version'], self.scratch)
+        return str(refused.exception)
+
+    def test_r3a2_the_lists_are_those_of_bootstrap(self):
+        import bootstrap
+        for name in ('START_SECONDS', '_CANNOT_ERRORS', '_CANNOT_SIGNALS'):
+            self.assertEqual(getattr(self.tool, name, None), getattr(bootstrap, name), name)
+
+    def test_r3a2_three_cases_are_no_answer_and_say_so(self):
+        import errno
+
+        def late(command, **kwargs):
+            raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+
+        def error(number):
+            def run(command, **kwargs):
+                raise OSError(number, os.strerror(number), str(command[0]))
+            return run
+
+        def ended(number):
+            return lambda command, **kwargs: subprocess.CompletedProcess(command, -number, b'')
+        no_answer = '%s did not answer (%s): run it again when the machine is less busy'
+        for label in ('bd', 'dolt', 'The bundled Python'):
+            self.assertEqual(self.said(late, label), no_answer % (label, 'no answer within 60 seconds'))
+        for number in (errno.EAGAIN, errno.ENOMEM, errno.ETXTBSY, errno.EMFILE):
+            self.assertEqual(self.said(error(number)),
+                             no_answer % ('bd', 'it could not be started: ' + os.strerror(number)))
+        for number in (1, 2, 9, 15, 24):
+            self.assertEqual(self.said(ended(number)), no_answer % ('bd', 'signal %d ended it before it answered' % number))
+        for run in [error(number) for number in (errno.ENOEXEC, errno.ENOENT, errno.EACCES)] + \
+                [ended(number) for number in (4, 6, 7, 8, 11, 31)]:
+            self.assertIn('bd cannot start on this host', self.said(run))
+
+    def test_r3a2_every_command_says_so_and_switches_nothing(self):
+        for name in ('admin.py', 'office_service.py', 'http_service.py'):
+            (self.repo/name).write_text('pass\n', encoding='utf-8')
+        self.commit()
+        root = self.base/'installation'
+
+        def install(archive):
+            return self.run_tool('install', '--archive', archive, '--sha256', sha(archive.read_bytes()),
+                                 '--install-root', root)
+        for build in ('build-a', 'build-b'):
+            (self.repo/'client.py').write_text('print(%r)\n' % build, encoding='utf-8')
+            self.commit()
+            self.assertEqual(install(self.build(build)).returncode, 0)
+        slow = tar_bytes('bd', self.ENDED, mode=0o755)
+        for build in ('build-a', 'build-b'):
+            kit = root/'releases'/build/'kit'
+            (kit/'vendor'/'bd.tar.gz').write_bytes(slow)
+            pins = json.loads((kit/'versions.json').read_text())
+            pins['bd']['sha256'] = sha(slow)
+            (kit/'versions.json').write_text(json.dumps(pins))
+        self.bd_archive.write_bytes(slow)
+        self.lock['bd']['sha256'] = sha(slow)
+        (self.repo/'versions.json').write_text(json.dumps(self.lock), encoding='utf-8')
+        self.commit()
+        third = self.build('build-c', '--no-run-check')
+        links = [os.readlink(str(root/name)) for name in ('current', 'previous')]
+        for action, run in (('install', lambda: install(third)),
+                            ('verify', lambda: self.run_tool('verify', '--install-root', root)),
+                            ('activate', lambda: self.run_tool('activate', '--install-root', root, '--release', 'build-a')),
+                            ('rollback', lambda: self.run_tool('rollback', '--install-root', root))):
+            with self.subTest(action=action):
+                line = one_sentence(self, run())
+                self.assertIn('bd did not answer (signal 15 ended it before it answered): run it again when the '
+                              'machine is less busy', line)
+                self.assertNotIn('cannot start', line)
+                self.assertEqual([os.readlink(str(root/name)) for name in ('current', 'previous')], links)
 
 
 @unittest.skipUnless(LINUX, 'Linux release install only')
