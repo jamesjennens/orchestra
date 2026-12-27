@@ -266,6 +266,7 @@ OMP_NUM_THREADS=1 HEAVY_RUN_DIR=<your slot directory> bash helper/heavy-run.sh \
 - `test_task_files_ops_real_bd.TaskFilesOpsRealBdTests`
 - `test_task_files_real_bd.TaskFilesRealBdTests`
 - `test_task_files_ssh.TaskFilesOverSshTests`
+- `test_task_writes_ebjl.HostTodayTests`
 - `test_waits_real_bd.RealBdWaitingTests`
 - `test_web_coordinator_gaps.NativeWebCoordinatorGapsTests`
 - `test_web_guidance_http.NativeGuidanceHttpTests`

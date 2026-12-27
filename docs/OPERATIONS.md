@@ -618,6 +618,32 @@ rolling forward set it again on the Settings page or with
 `.claiming.json` (its coordination-sidecar whitelist does not know the path); restore
 such a backup with this kit or a newer one, as with `.assignee-followons/`.
 
+### The setting task_writes: stored, and not enforced yet
+
+`<project>/.task-writes.json` holds who may write to a task (kittrial-ebjl): `open`, the default and what every
+project does today, or `held`, for a kit that lets only a task's holder and the coordinators close it, move it or
+write its checkpoint. **This kit has no such check.** No write of a task asks for the setting, and `held` cannot be
+set, on the web or on the host: "This kit does not check who writes to a task yet, so the setting cannot be switched
+to held."
+
+- **Read:** `admin.py project-setting PROJECT --show task-writes`, the field `task_writes` of `GET /v1/projects/PID`,
+  and one line on the project's Settings page. `project-setting PROJECT` alone still prints the claiming setting only.
+- **Set:** `admin.py project-setting PROJECT --task-writes open --actor OPERATOR` (a listed operator), or
+  `PUT /v1/projects/PID/task-writes` with `{"task_writes": "open"}` and the rights of the claiming setting (an owner or
+  a coordinator). Each write records who, when and by which route, and keeps the last 20 settings.
+- **A file that says `held`,** for example from the backup of a newer kit, is kept as it is. A file that is not a valid
+  record reads as `held` too, never as `open`: one wrong field is enough, also in an earlier setting that it keeps, and
+  so is a file over 64 KiB. Every answer that shows either says that it is not enforced by this kit. Setting `open`
+  replaces it.
+- **Backup and restore:** `admin.py backup` carries the file byte for byte, valid or not, and `restore-new` writes the
+  same bytes back. A file over 1 MiB, or a link or a folder in its place, stops the backup with a sentence, and a
+  restore replaces nothing but a regular file. A backup without the file restores a project without it, which reads
+  `open`; a restore never writes `held` of its own.
+
+**Rollback:** an older kit ignores `.task-writes.json`, and refuses to restore a backup that holds it (`Invalid
+coordination backup path`), as with `.claiming.json`. Restore such a backup with this kit or a newer one. A backup
+that the older kit takes leaves the file out, so a project restored from it reads `open`.
+
 ## Install on Linux
 
 Use an ordinary service account with a writable home, Python 3.10+, user systemd, and HTTPS access to GitHub release assets. Copy this kit to `/home/beads/beads-team-kit` in this example. Each deployment needs its own root, port and service name. Installation refuses unmanaged binaries or an existing service with the same name.

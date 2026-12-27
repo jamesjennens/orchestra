@@ -93,6 +93,7 @@ MODULES = ('actor_names.py',
            'review_rounds.py', 'review_standards.py', 'review_state.py', 'review_workflow.py',
            'run_evidence.py',  # kittrial-2lqz S2: library-only (no __main__ block); imported by review_workflow and lifecycle
            'task_files.py',  # kittrial-5bb.370: library-only (no __main__ block); imported by http_service/endpoint
+           'task_writes.py',  # kittrial-ebjl: library-only (no __main__ block); imported by admin/http_service
            'trace_read.py',  # kittrial-5bb.425: library-only (no __main__ block); imported by endpoint/http_service
            'rooms.py',  # kittrial-5bb.385: library-only (no __main__ block); imported by http_service/admin
            'server_address.py',  # kittrial-5bb.360: library-only; imported by office_service, http_auth, http_service

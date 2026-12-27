@@ -1,5 +1,5 @@
 {
-  "comment": "target is =SESSION: (SESSION is 1 to 64 ASCII letters, digits, _ or -) or a %N pane id; anything else is refused at start. When a request goes on to terminal work and no such session or pane exists, nothing is typed or restarted and the answer is failed no-session (an unsupported or coalesced request, and a restart for a lane with no start_command, which is failed start-failed, are answered before the lookup). A pane that goes away later in the request, or whose tmux server was replaced, is also failed no-session and nothing is typed, but a restart may already have been carried out in it. A replacement server that got the old server's pid within the same second is not noticed. start_command is a list of one or more strings of UTF-8 text, or is left out; its program must not start with -, give it as a path (./-x).",
+  "comment": "coordinators and coordinator_files are optional (README, Coordinators): leave both out for lanes only. target is =SESSION: (SESSION is 1 to 64 ASCII letters, digits, _ or -) or a %N pane id; anything else is refused at start. When a request goes on to terminal work and no such session or pane exists, nothing is typed or restarted and the answer is failed no-session (an unsupported or coalesced request, and a restart for a lane with no start_command, which is failed start-failed, are answered before the lookup). A pane that goes away later in the request, or whose tmux server was replaced, is also failed no-session and nothing is typed, but a restart may already have been carried out in it. A replacement server that got the old server's pid within the same second is not noticed. start_command is a list of one or more strings of UTF-8 text, or is left out; its program must not start with -, give it as a path (./-x).",
   "server": "https://REPLACE.example.invalid",
   "token": "REPLACE_WITH_THE_NUDGES_CREDENTIAL",
   "lanes": {
@@ -9,5 +9,21 @@
       "prompt": "REPLACE_REGEX_OF_THE_HARNESS_PROMPT_LINE",
       "start_command": ["REPLACE_HARNESS", "REPLACE_ARGUMENTS"]
     }
+  },
+  "coordinator_files": {
+    "lock": "/home/REPLACE/.orchestra/watch.lock",
+    "state": "/home/REPLACE/.orchestra/watch.state.json",
+    "status": "/home/REPLACE/.orchestra/watch.status.json"
+  },
+  "coordinators": {
+    "REPLACE_LABEL": {
+      "kind": "tmux",
+      "target": "=REPLACE_COORDINATOR_SESSION:",
+      "harness": "REPLACE_HARNESS_PROCESS_NAME",
+      "snooze_file": "/home/REPLACE/.orchestra/REPLACE_LABEL.snooze.json",
+      "due_file": "/home/REPLACE/.orchestra/REPLACE_LABEL.due.json",
+      "intake_log": "/home/REPLACE/.orchestra/REPLACE_LABEL.intake.log"
+    },
+    "REPLACE_DESKTOP_LABEL": {"kind": "desktop"}
   }
 }
