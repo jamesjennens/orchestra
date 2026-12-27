@@ -5849,8 +5849,9 @@ class EndpointBackend:
             # short, text that is not rows, or a project whose metadata records no server
             # coordinates (kittrial-5bb.188 item 1; kittrial-5bb.202 rev-3 item 2). The endpoint
             # marks it a host fault, and the `reading` path above already decides what such a
-            # failure means: 503, nothing was changed, the key stays free. Never 422 "the
-            # request was rejected".
+            # failure means: 503, nothing was changed. On a canonical route the key still belongs
+            # to its request: it is free only after a refusal with 4xx. Never 422 "the request
+            # was rejected".
             raise cls._unread()
         if isinstance(reply, dict) and reply.get('fault') == 'unreadable-rows':
             # The export was read but holds a row that cannot be parsed: for the
@@ -10375,18 +10376,26 @@ class ApiHandler(BaseHTTPRequestHandler):
         that were to be saved with it (``wakes``: how they were before); the key stays unknown, and the
         repeat writes the entry. A key that cannot be finished leaves the entry where it is. Both are
         answered 503. The caller holds the store's lock.
+
+        An answer that was kept finds the entry of its write however old that is. A write of now counts
+        only entries that are not older than the record of its key (whole seconds of one clock): an older
+        one belongs to a write whose records have run out. One case is accepted: when the entry of such a
+        second write under a key cannot be saved, the repeat gets a kept answer and finds the first entry.
         """
         service = self.service
         fields = dict(metadata or {}, operation_id=WRITTEN.operation or digest)
         fields.update(entry or {})
         audit = service.state['audit']
         before = list(audit)
-        if not any(event.get('operation_id') == fields['operation_id'] and event.get('action') == route_name
-                   and event.get('project_id') == project_id and event.get('outcome') == 'committed'
-                   for event in audit):
-            service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
-                          project_id=project_id, reason=reason, metadata=fields)
         try:
+            since = ''
+            if not WRITTEN.stored:
+                since = (service.store.records.get('idempotency', digest) or {}).get('created_at') or ''
+            if not any(event.get('operation_id') == fields['operation_id'] and event.get('action') == route_name
+                       and event.get('project_id') == project_id and event.get('outcome') == 'committed'
+                       and event['time'] >= since for event in audit):
+                service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
+                              project_id=project_id, reason=reason, metadata=fields)
             service.store.save()
         except Exception as failed:
             audit[:] = before

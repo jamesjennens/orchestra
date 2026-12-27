@@ -34,6 +34,13 @@ REUSED = 'Idempotency key reused with a different request payload'
 NEEDS_ENDPOINT = eu96.NEEDS_ENDPOINT
 
 
+def a_day_ago(service, route):
+    """The ``committed`` entries of ``route`` are from a day before: entries are timed in whole seconds."""
+    for entry in service.state['audit']:
+        if (entry['action'], entry['outcome']) == (route, 'committed'):
+            entry['time'] = http_auth.now_iso(service._now() - 24 * 60 * 60)
+
+
 class Ended(BaseException):
     """The process ends here: nothing in the service handles it."""
 
@@ -143,6 +150,22 @@ class GivenBackAfterTheFirstReadTests(xdik.AgentCase):
                     answer = self.claim('casey', self.task)
                 self.assertEqual((503, 2), (answer.status, len(reads)), answer.data)
                 self.assertEqual(('open', None), self.row())
+
+    def test_a_held_row_without_a_status_is_asked_the_checks_of_a_new_claim(self):
+        def limit():
+            asked = mock.patch.object(http_service.ApiHandler, '_refuse_claim_over_limit',
+                                      side_effect=http_auth.conflict('the limit was asked'))
+            asked.start()
+            self.addCleanup(asked.stop)
+        for change, sentence in ((lambda: self.put(labels=['requirement']), 'so it cannot be claimed'),
+                                 (self.reopened_dependency, 'Task is blocked by an open dependency'),
+                                 (limit, 'the limit was asked')):
+            with self.subTest(sentence=sentence):
+                self.task = self.new('one')
+                change()
+                self.put(assignee=self.casey, status=None)
+                answer = self.claim('casey', self.task)
+                self.assertEqual((409, True), (answer.status, sentence in message(answer)), answer.data)
 
     def test_a_claim_reads_the_task_twice_and_no_more(self):
         with mock.patch.object(self.backend, 'get_task', wraps=self.backend.get_task) as read:
@@ -422,6 +445,33 @@ class EntryFirst:
         service.store.state = service.store._load()                     # what a new process reads
         self.settles()
 
+    def test_the_record_of_the_key_cannot_be_read_at_the_end(self):
+        """Then nobody can say whose an older entry is: 503, no entry, and the repeat writes it."""
+        records, finish, ends = self.the_service().store.records, http_service.written_at, []
+        get = records.get
+
+        def ending(which):
+            ends.append(True)
+            return finish(which)
+
+        def read(kind, key):
+            if ends and kind == 'idempotency':
+                raise sqlite3.OperationalError('disk I/O error')
+            return get(kind, key)
+        with mock.patch.object(http_service, 'written_at', ending), mock.patch.object(records, 'get', read):
+            self.is_uncertain(self.send())
+        self.assertEqual(([], ['in_progress']), (self.on_disk(), self.key_state()))
+        self.settles()
+
+    def test_a_kept_answer_finds_its_entry_however_old_it_is(self):
+        """The key's record is gone and a new one is made: the entry of the write is older than it."""
+        self.assertEqual(self.OK, self.send().status)
+        a_day_ago(self.the_service(), self.ROUTE)
+        with sqlite3.connect(str(self.the_service().store.records.path)) as connection:
+            connection.execute("DELETE FROM records WHERE kind = 'idempotency'")
+        connection.close()
+        self.settles()
+
     def test_two_at_once(self):
         """Both have written, and both arrive at the end: one entry, and both get the answer."""
         service, both, answers = self.the_service(), threading.Barrier(2, timeout=30), []
@@ -460,6 +510,19 @@ class EntryFirst:
 
 
 class StubEntry(EntryFirst):
+    def test_the_entry_has_the_identity_of_the_endpoints_operation(self):
+        entry = self.settles()
+        with sqlite3.connect(str(self.journal())) as connection:
+            found = connection.execute('SELECT operation_id FROM operations WHERE route = ?', (self.ROUTE,)).fetchall()
+        connection.close()
+        self.assertEqual([(entry['operation_id'],)], found)
+
+    def test_two_at_once_within_one_second(self):
+        """The entry of the first is then as old as the record of the key, and it counts."""
+        now = self.service._now()
+        with mock.patch.object(self.service, '_now', lambda: now):
+            self.test_two_at_once()
+
     def the_service(self):
         return self.service
 
@@ -503,6 +566,60 @@ class UpdateEntryTests(StubEntry, xdik.AgentCase):
                             token=self.tokens['alex'], key=KEY)
 
 
+class KeyUsedAgainTests(xdik.Case):
+    """A key whose records have run out makes a new write, and that write gets an entry of its own."""
+
+    def entries(self, route):
+        state = json.loads(Path(self.store.path).read_text(encoding='utf-8'))
+        return [entry for entry in state['audit'] if (entry['action'], entry['outcome']) == (route, 'committed')]
+
+    def run_out(self, route):
+        """The end of what the service keeps for the key is over, and its entry is as old as that says."""
+        a_day_ago(self.service, route)
+        self.assertGreater(self.raw('UPDATE records SET expires_confirmed = 1'), 0)
+
+    def test_the_first_identity_of_a_request_stays(self):
+        self.addCleanup(http_service.WRITTEN.__dict__.clear)
+        http_service.WRITTEN.__dict__.clear()
+        for noted in (None, 'first', 'second'):
+            http_service.note_operation(noted)
+        self.assertEqual('first', http_service.WRITTEN.operation)
+
+    def test_a_snooze(self):
+        writes = []
+
+        def snooze(_project, _principal, body, _actor, actor_display=None):
+            writes.append(body['task'])
+            return {'task': body['task'], 'comment_id': 'c%d' % len(writes)}
+
+        def send(task):
+            answer = self.request('POST', '/v1/projects/%s/waiting/snooze' % self.pid, {'task': task, 'episode_id': 'e1'},
+                                  token=self.tokens['alex'], key='snooze-key-00000001')
+            self.assertEqual(201, answer.status, answer.data)
+        with mock.patch.object(self.backend, 'waiting_snooze', snooze):
+            send('one')
+            self.run_out('waiting.snooze')
+            for _ in range(2):                                          # the second time as a repeat
+                send('two')
+                self.assertEqual(['one', 'two'], writes)
+                self.assertEqual(['task one', 'task two'], [entry['reason'] for entry in self.entries('waiting.snooze')])
+
+    def test_a_claim(self):
+        """Its row in the endpoint's journal and the one in the result store have run out too."""
+        first = self.first()
+        self.run_out('tasks.claim')
+        with sqlite3.connect(str(self.journal())) as connection:
+            self.assertGreater(connection.execute('DELETE FROM operations').rowcount, 0)
+        connection.close()
+        self.put(assignee=None, status='open')
+        for _ in range(2):                                              # the second time as a repeat
+            again = self.again()
+            self.assertEqual(200, again.status, again.data)
+            self.assertEqual(('in_progress', self.casey), self.held(self.task))
+            self.assertEqual(2, len(self.entries('tasks.claim')))
+        self.assertEqual(first.data[0]['id'], again.data[0]['id'])
+
+
 class InProcessEntry(EntryFirst):
     def the_service(self):
         return self.harness.service
@@ -534,6 +651,13 @@ class SlotEntryTests(InProcessEntry, eu96.SlotCase):
         entry = self.settles()
         self.assertEqual((self.one, eu96.TASK, None, self.one),
                          (entry['actor'], entry['task_id'], entry['holder_before'], entry['holder_after']))
+
+    def test_a_denied_write_leaves_one_entry(self):
+        audit = self.harness.service.state['audit']
+        before = len(audit)
+        with mock.patch.object(self.harness.backend, 'invoke', side_effect=http_auth.forbidden('no')):
+            self.assertEqual(403, self.send().status)
+        self.assertEqual([(self.ROUTE, 'denied')], [(entry['action'], entry['outcome']) for entry in audit[before:]])
 
     def test_a_release_ends_in_the_same_way(self):
         self.assertEqual(200, self.take().status)

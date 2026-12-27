@@ -465,8 +465,9 @@ class UnreadableSlotTests(SlotCase):
         first = self.host(operation_id='host-op')
         self.assertEqual(0, first['returncode'], first)
         for name, broken in unreadable(self):
-            with self.subTest(slot=name), broken, self.assertRaises(ValueError):
+            with self.subTest(slot=name), broken, self.assertRaises(ValueError) as refused:
                 self.host(operation_id='host-op')
+            self.assertIs(ValueError, type(refused.exception), name)
         self.assertEqual(first['stdout'], self.host(operation_id='host-op')['stdout'])
 
     def test_an_endpoint_that_does_not_say_that_the_slot_is_held(self):
