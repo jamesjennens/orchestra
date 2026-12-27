@@ -1,0 +1,40 @@
+[97m●[39m Terminals use escape codes because the connection between a program and a terminal is, at heart, a single stream of
+  bytes. There is no separate channel for saying "make this red" or "move the cursor to row five." If a program wants to
+  do anything beyond printing characters in order, the instruction has to travel in the same stream as the text, marked
+  so the terminal can tell the two apart.
+
+  The design comes from hardware. Early terminals were teleprinters: electromechanical machines joined to a computer by
+  a serial line. ASCII reserved its first 32 codes for controlling such devices, including carriage return, line feed,
+  tab, and bell. That was enough for a machine that printed on paper, but not for the video terminals that spread in the
+  1970s, which could move the cursor anywhere, clear the screen, and display bold or blinking text. Thirty-two codes
+  could not cover all of that, especially when many operations needed parameters.
+
+  ASCII had anticipated the problem with the escape character, byte 27. It signals that the bytes that follow should be
+  interpreted differently, so one reserved code opens the door to an unlimited vocabulary. For example, [97mESC[31m[39m switches
+  the text color to red, and [97mESC[5;10H[39m moves the cursor to row 5, column 10.
+
+  At first, every manufacturer invented its own sequences, so software written for one terminal produced garbage on
+  another. Unix systems responded with termcap and later terminfo, databases describing what each terminal understood.
+  Meanwhile, the ANSI X3.64 standard defined a common set of sequences, and DEC's popular VT100, released in 1978,
+  helped make that style dominant. Today's terminal emulators are software imitations of these machines, which is why
+  many still identify themselves as descendants of the VT100 or xterm.
+
+  The approach has survived because in-band signaling is remarkably practical. Escape codes work over anything that
+  carries bytes: a serial cable, a pseudo-terminal, an SSH session. The remote program needs no graphics library, and
+  any language that can print a string can produce color. New features, such as 24-bit color and clickable hyperlinks,
+  can be added as new sequences, which well-behaved older terminals often ignore.
+
+  The costs come from the same source. Because commands and text share a channel, redirecting colored output to a file
+  can fill it with clutter like [97m^[[31m[39m, so many programs check whether they are writing to a terminal first. Printing
+  untrusted data can be a security risk, since it may contain sequences that manipulate the display. Even the Escape key
+  is ambiguous: arrow keys also send sequences beginning with byte 27, so programs often wait briefly to see whether
+  more bytes follow.
+
+  Escape codes are a compromise from the serial-line era, kept alive by simplicity and compatibility.
+
+[2m[37m✻[0m[39m[49m [2m[37mSautéed for 8s · done 8:10 AM[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ 
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [37m⏸ manual mode on[2m · ? for shortcuts[0m[39m[49m

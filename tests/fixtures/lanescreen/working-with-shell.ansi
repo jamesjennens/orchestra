@@ -1,0 +1,40 @@
+[31m▝▜[40m█████[49m█▀[39m  [2m[37mHaiku 5.5 · PLAN[0m[39m[49m
+[31m ▝▝   ▝▝ [39m  [2m[37m/TASK/work/probe[0m[39m[49m
+
+[31m▎[39m NOTICE-SCRUBBED
+  [2m[37m1 more notice hidden[0m[39m[49m [2m[37m(ctrl+o to expand)[0m[39m[49m
+
+[37m[40m❯ [97mUse the Bash tool once to run exactly: sleep 25; echo probe-done . Then reply with one word.[39m
+[49m
+  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command · [0m[95m[49m1 failed[2m[37m [0m[39m[49m
+
+[97m●[39m Blocked: the harness refused [97msleep 25; echo probe-done[39m and told me to use Monitor or a background job for waiting. I
+  didn't run it, and I didn't try to get around the block with a shorter sleep.
+
+[2m[37m✻[0m[39m[49m [2m[37mSautéed for 2s · done 7:27 AM[0m[39m[49m
+
+[37m[40m❯ [97mUse the Bash tool to run exactly: touch probe-file.txt . Then reply with one word.[39m
+
+[49m  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command [0m[39m[49m
+
+[97m●[39m Done
+
+[2m[37m✻[0m[39m[49m [2m[37mChurned for 1s · done 7:28 AM[0m[39m[49m
+
+[37m[40m❯ [97mStart this with the Bash tool as a background job (run_in_background true) and do not wait for it: for i in $(seq 1 [39m
+  [97m400); do echo tick $i; sleep 5; done . Then reply "started" and end your turn.[39m
+
+[49m  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command [0m[39m[49m
+
+[97m●[39m started
+
+[2m[37m✻[0m[39m[49m [2m[37mCrunched for 1s · done 7:28 AM[0m[39m[49m
+
+[37m[40m❯ [97mWrite about 250 words on why terminals use escape codes. No tools.[39m
+
+[31m[49m✽[39m [31mChurning… [2m[37m(1s · ↓[0m[39m[49m [2m[37m40 tokens · [0m[37m[49mthinking[2m)[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[2m❯ [0m[39m[49m
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [37m⏸ manual mode on[2m · [0m[36m[49m1 shell[2m[37m · esc to interrupt · ↓ to manage[0m[39m[49m
