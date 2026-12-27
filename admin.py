@@ -6677,7 +6677,7 @@ def validate_coordination_files(files):
         if isinstance(name,str) and name.startswith(INTERFACE_SSH_PROVENANCE+'/'):
             journal = re.fullmatch(r'[a-f0-9]{64}\.json',name.partition('/')[2])
         baseline = isinstance(name,str) and name.startswith('.requirements-baselines/')
-        if name not in ('.merge-context.json','.claiming.json','.merge-gate.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
+        if name not in ('.merge-context.json','.claiming.json','.task-writes.json','.merge-gate.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
         if not isinstance(record,dict):raise ValueError('Invalid coordination record')
         if name=='.sessions.json':
             from sessions import validate
@@ -6757,6 +6757,10 @@ def validate_coordination_files(files):
             # (restrictive) after a restore, never as the permissive default.
             from claiming import restore_record as validate_claiming_backup
             validate_claiming_backup(record)
+        if name=='.task-writes.json':
+            # The setting task_writes (kittrial-ebjl): the file's own bytes, valid or not.
+            from task_writes import restore_bytes as validate_task_writes_backup
+            validate_task_writes_backup(record)
         if name=='.merge-gate.json':
             from merge_gate import restore_record as validate_gate_backup
             validate_gate_backup(record)
@@ -7290,6 +7294,13 @@ def backup_project(root,name):
         from claiming import backup_record as claiming_backup_record
         claiming_record=claiming_backup_record(path)
         if claiming_record is not None:files['.claiming.json']=claiming_record
+        # The setting task_writes (kittrial-ebjl), byte for byte: without it a project that was `held` would read
+        # as open after a restore.
+        writes_file=path/'.task-writes.json'
+        if writes_file.is_symlink():raise ValueError('Task-writes setting must not be a symlink')
+        from task_writes import backup_record as task_writes_backup_record
+        writes_record=task_writes_backup_record(path)
+        if writes_record is not None:files['.task-writes.json']=writes_record
         # The merge-gate setting (kittrial-5bb.750): carried like the claiming setting;
         # a damaged file is carried byte for byte and reads back ON after a restore.
         gate_file=path/'.merge-gate.json'
@@ -9632,11 +9643,13 @@ def http_restore_hold(root,args):
 
 def _agent_credential_bulk_plan(service, moment, raw, days):
     """Group eligible keys by agent and select only an unambiguous raw issuance winner."""
+    import http_authority
     from http_auth import AGENT_CREDENTIAL_DAYS_MAX, HttpError, now_iso
 
     candidates = {}
     blocked = set()
     refused = []
+    barred = []
     for credential_id, key in sorted(service.state['credentials'].items()):
         if not isinstance(key, dict) or not key.get('agent_id'):
             continue
@@ -9670,6 +9683,14 @@ def _agent_credential_bulk_plan(service, moment, raw, days):
             # expired either; main's generic not-live branch below would call it 'expired'.
             refused.append(dict(row, reason='suspended'))
             continue
+        # kittrial-5bb.753 (R6-01): a flagged interviewer's key, and any key whose scopes are not all known and
+        # ordinary (r3: fenced, unknown, empty, missing or of a wrong type), is never extended.
+        # Checked before liveness and issuance, so such a key is no candidate and does not block its agent's others.
+        # The refusal is bound into the preview, so apply answers for the same refusals the operator saw.
+        if http_authority.is_interviewer_agent(agent) or not http_authority.has_ordinary_scopes(key):
+            refused.append(dict(row, reason='ineligible'))
+            barred.append((agent_id, credential_id, 'ineligible'))
+            continue
         try:
             live = service._credential_live(key, moment)
         except (ValueError, TypeError, OverflowError):
@@ -9689,7 +9710,7 @@ def _agent_credential_bulk_plan(service, moment, raw, days):
             continue
         candidates.setdefault(agent_id, []).append((issued_raw, key, row))
 
-    eligible, updates, bindings = [], {}, []
+    eligible, updates, bindings = [], {}, barred
     for agent_id, keys in sorted(candidates.items()):
         newest = max(issued for issued, _, _ in keys)
         winners = [(key, row) for issued, key, row in keys if issued == newest]
@@ -10826,6 +10847,10 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
     for name in files:
         target=path/name
         if target.is_symlink() or target.parent.is_symlink() or target.with_suffix('.tmp').is_symlink():raise ValueError('Coordination restore paths must not be symlinks')
+        if name=='.task-writes.json':
+            # Whatever else stands there would stop the restore half way (kittrial-ebjl).
+            from task_writes import restore_target as task_writes_restore_target
+            task_writes_restore_target(target.parent)
     # Validate every requirement receipt before the first write, so a malformed
     # one cannot create a journal directory or a partial restore. The host-issued
     # integration revert journal (kittrial-5bb.52 P1) is validated the same way:
@@ -10875,6 +10900,9 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
             # first write, so a bad entry refuses the whole restore.
             from claiming import restore_record as validate_claiming_backup
             validate_claiming_backup(record)
+        elif name=='.task-writes.json':
+            from task_writes import restore_bytes as validate_task_writes_backup
+            validate_task_writes_backup(record)
         elif name=='.merge-gate.json':
             from merge_gate import restore_record as validate_gate_backup
             validate_gate_backup(record)
@@ -10935,6 +10963,9 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
                 os.replace(temporary,target)
             else:
                 atomic(target,record)
+        elif name=='.task-writes.json':
+            from task_writes import restore_write as task_writes_restore_write
+            task_writes_restore_write(target.parent,record)
         elif name=='.merge-gate.json':
             from merge_gate import restore_write as gate_restore_write
             gate_restore_write(target.parent,record)
@@ -14049,6 +14080,8 @@ class _OnceFlag(argparse.Action):
     ABBREVIATED spelling never reaches this action: the subparsers that take these flags
     (``operators``, ``verifiers``, ``restore-new`` and ``adopt-actor``) are built with
     ``allow_abbrev=False``, so argparse refuses ``--act``/``--reas`` itself with exit 2.
+    ``project-setting --task-writes`` keeps its abbreviations: they set the same value, so a
+    second one is refused here too.
 
     The ONE mechanism for every admin.py flag that may be named at most once
     (kittrial-5bb.218, N4 of the .223 review): ``adopt-actor``'s flags used to be
@@ -14099,9 +14132,13 @@ def _main():
     a=sub.add_parser('remove-creation',help='remove a project creation that did not finish (operator allowlist); refuses a finished project and a running creation')
     a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--reason',required=True)
     a=sub.add_parser('set-onboarding');a.add_argument('project');a.add_argument('--file',required=True)
-    a=sub.add_parser('project-setting',help='read a project setting, or set the claiming setting: open (workers may claim open tasks) or assigned (only coordinators assign); setting needs --actor on the operator allowlist')
+    a=sub.add_parser('project-setting',help='read a project setting, or set the claiming setting: open (workers may claim open tasks) or assigned (only coordinators assign); --show and --task-writes read and set who may write to a task; setting needs --actor on the operator allowlist')
     a.add_argument('project')
-    a.add_argument('--claiming',choices=['open','assigned'],default=None)
+    which=a.add_mutually_exclusive_group()
+    which.add_argument('--claiming',choices=['open','assigned'],default=None)
+    which.add_argument('--task-writes',choices=['open','held'],default=None,action=_OnceFlag,
+                       help='who may write to a task (kittrial-ebjl); this kit has no guard for held yet and refuses it')
+    which.add_argument('--show',choices=['task-writes'],default=None,help='print this setting instead of the claiming setting')
     a.add_argument('--actor')
     a=sub.add_parser('merge-gate',help='set whether merge-acquire requires the task\'s approved head (on/off) in one project; needs --actor on the operator allowlist (kittrial-5bb.750)')
     a.add_argument('--project',required=True)
@@ -14697,7 +14734,24 @@ def _main():
         from claiming import read as read_claiming, write as write_claiming
         path=project_dir(root,args.project)
         if not (path/'.beads/metadata.json').is_file():raise ValueError('Unknown/uninitialized project')
-        if args.claiming is None:
+        if args.show=='task-writes':
+            import task_writes
+            print(json.dumps(task_writes.read(path),sort_keys=True,indent=2))
+        elif args.task_writes is not None:
+            import task_writes
+            from keyed_records import require_configured_operator
+            require_configured_operator(args.actor,operators(root,strict=True),
+                                        'set the project task-writes setting')
+            # Before the lock file is made, so that a refused call leaves nothing behind.
+            refused=task_writes.refusal(args.task_writes)
+            if refused:raise ValueError(refused)
+            with (path/'.coordination.lock').open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX)
+                result=task_writes.write(path,args.task_writes,args.actor,via='host')
+            print('Project task-writes setting set to %s; back up the project after changes.'
+                  %result['task_writes'])
+            print(json.dumps(result,sort_keys=True))
+        elif args.claiming is None:
             print(json.dumps(read_claiming(path),sort_keys=True,indent=2))
         else:
             from keyed_records import require_configured_operator

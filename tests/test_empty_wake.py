@@ -66,15 +66,49 @@ def append_one(arguments):
                                     'task': 't%d' % index, 'trigger': 'edit', 'empty': True}])
 
 
-def append_in_child(arguments):
-    root, index = arguments
-    code = ('import sys; sys.path.insert(0, %r); import wake_log; '
-            'wake_log.append(%r, %r, [{"schema": wake_log.SCHEMA, '
-            '"at": %r, "actor": %r, '
-            '"fingerprint": "wait1:" + ("%%064x" %% %d), "task": "t%d", '
-            '"trigger": "edit", "empty": True}])'
-            % (str(KIT), root, A, _recent(2), A, index, index))
-    return subprocess.run([sys.executable, '-c', code], capture_output=True, timeout=30).returncode
+#: One writer in a process of its own (kittrial-fmbe). In a fresh process the first import of admin ran under the lane
+#: lock (about 0.2 s, in wake_log._read_audit), so a writer that queued behind several others passed the budget of a
+#: real wait. These wait far longer, whatever holds the lock up. ARRIVED is one end of a pipe. The 'first' writer has
+#: read the audit and stops before its write until the 'second' one sends a byte. That one sends it when it is refused
+#: the lock, or when it has read the audit too. A 'later' one just appends.
+CHILD = """
+import os, sys, types
+kit, root, actor, at, index, arrived, role = sys.argv[1:]
+sys.path.insert(0, kit)
+import wake_log
+wake_log.LOCK_BUDGET_SECONDS = 120.0
+arrived, sent = int(arrived), []
+
+def arrive():
+    if not sent:
+        sent.append(os.write(arrived, b'x'))
+
+def before(function, step):
+    def wrapped(*arguments):
+        step()
+        return function(*arguments)
+    return wrapped
+
+def hold():
+    print('holding', flush=True)
+    if not os.read(arrived, 1):
+        sys.exit('no second writer came while the first one was writing')
+
+if role == 'first':
+    wake_log._write_atomic = before(wake_log._write_atomic, hold)
+elif role == 'second':
+    wake_log.time = types.SimpleNamespace(monotonic=wake_log.time.monotonic,
+                                          sleep=before(wake_log.time.sleep, arrive))
+    wake_log._write_atomic = before(wake_log._write_atomic, arrive)
+wake_log.append(root, actor, [{'schema': wake_log.SCHEMA, 'at': at, 'actor': actor,
+                               'fingerprint': 'wait1:%064x' % int(index), 'task': 't' + index,
+                               'trigger': 'edit', 'empty': True}])
+"""
+CHILD_TIMEOUT = 180
+
+
+def child_command(root, index, arrived, role):
+    return [sys.executable, '-c', CHILD, str(KIT), str(root), A, _recent(2), str(index), str(arrived), role]
 
 
 @unittest.skipUnless(HAS_FCNTL, 'the empty-wake log needs fcntl (POSIX)')
@@ -228,16 +262,55 @@ class EmptyWakeRecordTests(unittest.TestCase):
     def test_two_processes_writers_lose_nothing_and_duplicate_nothing(self):
         # A thread test is masked by the in-process lock; two real processes prove the
         # file lock itself (mutation: flock off).
+        # The first writer stays between its read and its write until a second one is there. With the lock, the second
+        # is refused and waits; without it, both have read the same audit, so one entry is lost in every run. The others
+        # start after that, four at a time, or the second could be refused because of one of them.
         indexes = list(range(8))
+        ends = list(os.pipe())
+        self.addCleanup(lambda: [os.close(end) for end in ends])
+        first = subprocess.Popen(child_command(self.root, 0, ends[0], 'first'), pass_fds=ends[:1],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+
+        def end_first():
+            first.kill()
+            first.wait()
+            first.stdout.close()
+            first.stderr.close()
+
+        self.addCleanup(end_first)
+        self.assertEqual(first.stdout.readline(), 'holding\n')
+
+        def append_in_child(index, role='later', fds=()):
+            run = subprocess.run(child_command(self.root, index, fds[0] if fds else -1, role), pass_fds=fds,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                                 timeout=CHILD_TIMEOUT)
+            return run.returncode, run.stderr
+
+        second = append_in_child(1, 'second', ends[1:])
+        os.close(ends.pop())                    # if the second never came, the first reads the end here, and fails
+        errors = first.communicate(timeout=CHILD_TIMEOUT)[1]
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            codes = list(pool.map(append_in_child,
-                                  [(str(self.root), index) for index in indexes]))
-        self.assertEqual(codes, [0] * len(indexes))
+            later = list(pool.map(append_in_child, indexes[2:]))
+        self.assertEqual([(first.returncode, errors), second] + later, [(0, '')] * len(indexes))
         lane = self.root / wake_log.DIRECTORY / (wake_log.actor_key(A) + '.jsonl')
         entries = [json.loads(line) for line in lane.read_text(encoding='utf-8').splitlines()]
         self.assertEqual(sorted(entry['task'] for entry in entries),
                          sorted('t%d' % index for index in indexes))
         self.assertEqual(wake_log.read(self.root, A)['empty_wakes_24h'], len(indexes))
+
+    def test_admin_is_loaded_before_the_lane_lock_is_taken(self):
+        # In a fresh process its import takes far longer than the append itself, and every other writer waits meanwhile.
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import wake_log\n'
+                'loaded, enter = ["admin" in sys.modules], wake_log._Lock.__enter__\n'
+                'def entered(lock):\n'
+                '    loaded.append("admin" in sys.modules)\n'
+                '    return enter(lock)\n'
+                'wake_log._Lock.__enter__ = entered\n'
+                'new = wake_log.append(sys.argv[2], "a", [{"task": "t", "fingerprint": "wait1:1", "empty": True}])\n'
+                'print(loaded, new)\n')
+        run = subprocess.run([sys.executable, '-c', code, str(KIT), str(self.root)], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True, timeout=CHILD_TIMEOUT)
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (0, '[False, True] 1\n', ''))
 
     def test_a_held_lane_lock_never_stalls_the_wait(self):
         import fcntl

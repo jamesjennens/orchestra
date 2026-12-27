@@ -5,6 +5,7 @@
 
 export const LIST_PAGE = 100;        // the route's MAX_PAGE (http_service.py); a larger limit is refused 422
 export const LIST_MAX_PAGES = 20;    // 2000 agents; past that the page says the list is clipped
+export const SEARCH_QUERY_MS = 250;  // the search's write to the URL waits this long, as the task search does (views/project.js)
 export const IN_USE_HOURS = 24;      // an older working key used this recently may be on another machine
 
 const credentialsOf = (raw) => (raw && Array.isArray(raw.credentials) ? raw.credentials.filter((c) => c && typeof c === 'object') : []);
@@ -150,6 +151,17 @@ export function soonestExpiry(raw) {
   const times = credentialsOf(raw).filter(works).map((c) => stamp(c.expires_at)).filter((t) => t !== null);
   return times.length ? Math.min(...times) : null;
 }
+// kittrial-5bb.597: State sorts by what needs the reader first, never by the server's words. Both the server's states
+// and the prototype's flat words are here; a state this page does not know reads as idle, as attentionOf does. A
+// disabled agent comes after every enabled one.
+export const STATE_RANK = { 'not-awake': 0, error: 1, 'changes-requested': 2, feedback: 2, blocked: 3, unknown: 4, 'not-computed': 4,
+  working: 5, 'waiting-review': 6, 'waiting-integration': 6, waiting: 6, idle: 7 };
+const DISABLED_RANK = 10;
+function stateRank(a) {
+  const state = (a.attention && a.attention.state) || a.attention;
+  const rank = typeof state === 'string' && Object.prototype.hasOwnProperty.call(STATE_RANK, state) ? STATE_RANK[state] : STATE_RANK.idle;
+  return rank + (a.enabled === false ? DISABLED_RANK : 0);
+}
 export const SORT_KEYS = {
   name: (a) => name(a),
   owner: (a) => String(a.owner_display_name || a.owner || '').toLowerCase(),
@@ -158,10 +170,13 @@ export const SORT_KEYS = {
   seen: (a) => stamp(a.last_seen_at),
   expires: (a) => soonestExpiry(a),
   keys: (a) => credentialsOf(a).filter(works).length,
-  state: (a) => String((a.attention && a.attention.state) || a.attention || ''),
+  state: (a) => stateRank(a),
 };
-export function sortAgents(items, column = 'expires', direction = 'ascending') {
-  const read = SORT_KEYS[column] || SORT_KEYS.expires;
+// `machineVisible` says which rows show their machine: a row that shows — sorts as having none, so the order never
+// tells a value the row hides (kittrial-5bb.597, Q5).
+export function sortAgents(items, column = 'expires', direction = 'ascending', { machineVisible = () => true } = {}) {
+  const key = SORT_KEYS[column] || SORT_KEYS.expires;
+  const read = column === 'machine' ? (a) => (machineVisible(a) ? key(a) : null) : key;
   const sign = direction === 'descending' ? -1 : 1;
   return [...(items || [])].sort((x, y) => {
     const a = read(x), b = read(y);
@@ -170,4 +185,31 @@ export function sortAgents(items, column = 'expires', direction = 'ascending') {
     if (a !== null && b !== null && a !== b) return (a < b ? -1 : 1) * sign;
     return name(x) < name(y) ? -1 : name(x) > name(y) ? 1 : 0;
   });
+}
+
+// kittrial-5bb.597: the page's state in its URL. The filters keep their own rules (agentFilterQuery); the search, the
+// sort and the open agent are written beside them by this one function, so no write drops another's part.
+export const DEFAULT_SORT = Object.freeze({ column: 'expires', direction: 'ascending' });
+export function readAgentSort(query) {
+  const get = (k) => (query && typeof query.get === 'function' ? query.get(k) : null);
+  const column = get('sort'), direction = get('dir');
+  if (!column || !Object.prototype.hasOwnProperty.call(SORT_KEYS, column)) return { ...DEFAULT_SORT };
+  return { column, direction: direction === 'descending' ? 'descending' : 'ascending' };
+}
+export function agentsPageQuery({ filters = {}, search = '', sort = DEFAULT_SORT, agent = null } = {}) {
+  const q = { ...filters };
+  const text = String(search || '').trim();
+  if (text) q.q = text;
+  if (sort.column !== DEFAULT_SORT.column || sort.direction !== DEFAULT_SORT.direction) { q.sort = sort.column; q.dir = sort.direction; }
+  if (agent) q.agent = agent;
+  return q;
+}
+// Which row a key moves to from row `index` of `count`; null for a key that moves nowhere.
+export function rowTarget(key, index, count) {
+  if (!count || index < 0) return null;
+  if (key === 'ArrowDown') return Math.min(index + 1, count - 1);
+  if (key === 'ArrowUp') return Math.max(index - 1, 0);
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  return null;
 }

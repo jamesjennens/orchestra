@@ -3,7 +3,7 @@ import external_lanes
 import argparse
 import functools
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import record_json
 from claim_limit import actor_holds
 from lifecycle import events_by_dimension, integration_evidence, project_facts
@@ -507,13 +507,81 @@ def coordinator_plan_wait(open_waits, coordinator_allowed):
                       else coordinator_allowed(entry['waiting_on']))), None)
 
 
-def deadline_attention(row, review, role, named, waits, resolver, now, checkpoint_data=None):
-    """Group deadline reasons on this task and preserve any active deferral."""
+#: kittrial-5bb.750: how long an approval may stand before an unintegrated task alerts the coordinator.
+INTEGRATION_ALERT_SECONDS = 24 * 60 * 60
+
+
+def approval_time(row, review):
+    """The standing approval's own timestamp text, or None.
+
+    The ``approval_move`` timestamp where the backend gives one, else the ``created_at`` of the comment
+    it names. Never the contribution's time: a caller that wants that fallback applies it itself.
+    """
+    approval = review.get('approval_move') or {}
+    stamp = approval.get('timestamp')
+    if not stamp and approval.get('source'):
+        for comment in row.get('comments') or []:
+            if isinstance(comment, dict) and str(comment.get('id') or '') == str(approval['source']):
+                return comment.get('created_at')
+    return stamp
+
+
+def integration_overdue(row, review, now, terminal_statuses=None):
+    """``(due_moment, due_iso)`` once an approval has stood unintegrated for 24 h, else None (kittrial-5bb.750).
+
+    ``workflow_state`` is the raw state, which already leaves out a held, withdrawn or re-requested
+    revision. The integration evidence is the effective one, so a revert of the last pass restores the alert.
+    A task in a terminal status never alerts: ``terminal_statuses`` is the project's list as the waits read
+    it (None, and only None: their default), and ``closed`` is always terminal.
+    """
+    from waits import TERMINAL_STATUSES, _parse_moment
+    ended = ('closed', *(TERMINAL_STATUSES if terminal_statuses is None else terminal_statuses))
+    if row.get('status') in ended or review.get('workflow_state') != 'awaiting-integration':
+        return None
+    evidence = review.get('integration') or {}
+    if evidence.get('matches_contribution') and evidence.get('fact') == 'passed':
+        return None
+    approved_at = _parse_moment(approval_time(row, review))
+    if approved_at is None:
+        return None
+    try:
+        due = approved_at + timedelta(seconds=INTEGRATION_ALERT_SECONDS)
+    except OverflowError:
+        return None
+    if now >= due:
+        return due, due.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+    return None
+
+
+def coordinator_move(row, review, role, named, now, coordinator, coordinator_allowed, terminal_statuses=None):
+    """The named move of the coordinator, for ``deadline_attention`` (kittrial-5bb.750), or None.
+
+    It is ``named`` itself when the move is already the coordinator's. A post-approval comment makes it the
+    assignee's, so the approval's move is then computed afresh, only for an approval overdue for integration.
+    """
+    if role == 'coordinator':
+        return named
+    if integration_overdue(row, review, now, terminal_statuses):
+        return named_move(row, review, 'coordinator', None, coordinator, coordinator_allowed)
+    return None
+
+
+def deadline_attention(row, review, role, named, waits, resolver, now, checkpoint_data=None,
+                       coordinator_named=None, terminal_statuses=None):
+    """Group deadline reasons on this task and preserve any active deferral.
+
+    ``coordinator_named`` is :func:`coordinator_move`'s answer. While ``integration-overdue`` holds, the item
+    is the coordinator's and is judged from that move, whoever ``role`` says is next (kittrial-5bb.750).
+    """
     from briefing import same_activity_actor
     from lane_state import due_moment, newest, parse_moment
     from waits import _parse_moment
     reasons = []
     due = []
+    overdue = integration_overdue(row, review, now, terminal_statuses)
+    if overdue:
+        named = coordinator_named or (named if role == 'coordinator' else {})
+        role = 'coordinator'
     if named.get('move_needs_triage'):
         reasons.append('verdict-metadata-missing')
     if named.get('due_at'):
@@ -521,6 +589,9 @@ def deadline_attention(row, review, role, named, waits, resolver, now, checkpoin
         if now >= stamp:
             reasons.append('move-overdue')
             due.append((stamp, named['due_at']))
+    if overdue:
+        reasons.append('integration-overdue')
+        due.append(overdue)
     for wait in waits:
         if not wait.get('page_eligible') or not wait['overdue']:
             continue
@@ -571,6 +642,8 @@ def attention_for(item, actor, coordinator=False):
     if 'verdict-metadata-missing' in reasons and coordinator:
         return True
     if 'review-start-overdue' in reasons and coordinator:
+        return True
+    if 'integration-overdue' in reasons and coordinator:
         return True
     if recipient:
         return actor_holds(recipient, actor)
@@ -1034,14 +1107,7 @@ def owed_snapshot_rows(rows, actor, project, now, *, operators=None, owners=None
         if open_waits or not move_owed:
             continue
         # Q3: move's source timestamp: approval comment's created_at, else current contribution's timestamp.
-        approval = review.get('approval_move') or {}
-        approval_ts = approval.get('timestamp')
-        if not approval_ts and approval.get('source'):
-            for comment in row.get('comments') or []:
-                if isinstance(comment, dict) and str(comment.get('id') or '') == str(approval['source']):
-                    approval_ts = comment.get('created_at')
-                    break
-        stamp = owed_stamp(approval_ts, (review.get('contribution') or {}).get('timestamp'))
+        stamp = owed_stamp(approval_time(row, review), (review.get('contribution') or {}).get('timestamp'))
         items.append(dict(task=tid, owed_by='named_move', waiting_on=None,
                           source=named.get('move_source'), since=stamp, due_at=named.get('due_at')))
     return {'items': items, 'named_due': named_due, 'unreadable': unreadable,
@@ -1389,6 +1455,10 @@ def help_payload(action='work'):
             'Contribution payloads use contribution = the contribution record comment_id, '
             'never a Git SHA and never latest_comment_id.',
             'A JSON file attachment is required for every operation except read and rounds.',
+            'review carry TASK --bundle ABSOLUTE-PATH --base COMMIT --summary TEXT [--lane LANE] '
+            '[--head COMMIT] [--repository URL] [--supersede-approved] is a command of client.py, not an '
+            'operation: it writes the contribute payload for a delivered Git bundle (docs REVIEWS, '
+            'structured contribution delivery).',
             'review TASK --rounds is a read-only, newest-first projection of the existing review '
             'chain. It shares the effective review-state projection with review TASK and never '
             'writes a record. Rounds and their items, attestations and holds are bounded; omission '
@@ -2267,7 +2337,9 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             if decision_item and (attention_service or attention_for(decision_item, actor, coordinator_allowed(actor))):
                 deadlines.append(decision_item)
         if coordinator_candidate and not (plan_wait or own_coordinator_move
-                                          or (a.attention and named.get('move_needs_triage'))):
+                                          or (a.attention and named.get('move_needs_triage'))
+                                          or (a.attention and coordinator_allowed(owner)
+                                              and integration_overdue(row, review, now, wait_terminal_statuses))):
             continue
         if own_coordinator_move and not plan_wait:
             move = 'you'
@@ -2284,7 +2356,11 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         if not a.attention and set(named) == {'next_actor_id'}:
             named = {}
         if a.attention:
-            entry = deadline_attention(row, review, role, named, open_waits, authority, now, checkpoint_data)
+            entry = deadline_attention(row, review, role, named, open_waits, authority, now, checkpoint_data,
+                                       coordinator_named=coordinator_move(row, review, role, named, now,
+                                                                          coordinator, coordinator_allowed,
+                                                                          wait_terminal_statuses),
+                                       terminal_statuses=wait_terminal_statuses)
             if entry and (attention_service or attention_for(entry, actor, coordinator_allowed(actor))):
                 deadlines.append(entry)
         # A standing hold (or a failed attestation) is shown BESIDE the state the row

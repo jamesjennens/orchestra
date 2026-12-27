@@ -204,7 +204,7 @@ def _append_inbox(root, task, age, *, enabled, max_bytes, started):
 def delivery_result(state, project, actor, task, result):
     import json
     key = json.dumps([project, actor, task], separators=(',', ':'))
-    if result == 'appended':
+    if result == 'appended' or (result == 'accepted' and state.get(key) == 'no-live-carrier'):
         state.pop(key, None)
 
 

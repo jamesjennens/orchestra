@@ -11,6 +11,7 @@ export const ROUTE_PATTERNS = [
   ['home', '/'],
   ['welcome', '/welcome'],
   ['projects', '/projects'],
+  ['programs', '/programs'],
   ['ownerFacts', '/owner'],
   ['ownerTodos', '/owner/todos'],
   ['peopleTab', '/people'],

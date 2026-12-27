@@ -1,0 +1,40 @@
+
+
+[97m●[39m done
+
+[2m[37m✻[0m[39m[49m [2m[37mChurned for 51s · done 8:12 AM[0m[39m[49m
+
+[37m[40m❯ [97ma draft while busy[39m
+
+[97m[49m●[39m That looks like it may have been a draft sent by accident. If you did want something drafted, tell me what it is and
+  who it's for, and I'll write it.
+
+[2m[37m✻[0m[39m[49m [2m[37mBrewed for 1s · done 8:12 AM[0m[39m[49m
+
+[37m[40m❯ [97mWrite about 400 words on how tmux draws a status bar. No tools.[39m
+
+[97m[49m●[39m tmux draws its status bar by reserving a line of the real terminal for itself and painting text there with escape
+  codes. Nothing about the bar is special to the terminal, which sees only a stream of characters and cursor movements.
+  The illusion of a fixed bar comes from tmux controlling everything that reaches the screen.
+
+  That control depends on tmux's position in the middle. Programs inside tmux do not write to your terminal. Each pane
+  has its own pseudo-terminal, and the tmux server reads the output, interprets the escape codes, and updates an
+  in-memory grid of cells recording characters, colors, and attributes. tmux is therefore a terminal emulator whose
+  display is another terminal.
+
+  When you attach, the client passes its terminal to
+[2m[37m  ⎿  Interrupted · What should Claude do instead?[0m[39m[49m
+
+[37m[40m❯ [97mStart the shell command sleep 40 as a background task (run_in_background), then reply with the word started. Do not [39m
+  [97mwait for it.[39m
+
+[49m  [2m[37mRan [0;1m[37m[49m1[0;2m[37m[49m shell command [0m[39m[49m
+
+[97m●[39m started
+
+[2m[37m✻[0m[39m[49m [2m[37mBaked for 2s · done 8:12 AM · 1 shell still running[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ 
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [93m⏵⏵ auto mode on[2m[37m · [0m[36m[49m1 shell[2m[37m · ↓ to manage[0m[39m[49m

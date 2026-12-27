@@ -262,9 +262,18 @@ The `work` queue does not carry it. The block is:
 
 Any HTTP consumer, such as a forge CI job, must apply the same rule.
 
-`client.py premerge TASK --head COMMIT [--json]` applies it. It reads `review TASK` and uses only this block. It exits 0 when the block approves exactly `COMMIT`. It exits 3, with no git run, on each case above, and also when the read fails or its answer has no `stdout`. A head that is not 40 or 64 hex characters is a usage error (exit 2), and nothing is read. With `--json`, the answer goes to stdout either way as `{"task", "head", "approved", "message"}`, plus `refusal` when the block carried a recognised one. That includes a failed read (a transport error, a malformed answer or a nonzero read status): `approved` is false and `message` is the fixed sentence, while stderr keeps the one-line diagnostic below. With `--out FILE`, the answer is written to FILE only when premerge exits 0; on exit 3 (a failed read or a refusal) FILE is neither created nor truncated, as for every `--out` command, and the `--json` answer goes to stdout.
+`client.py premerge TASK --head COMMIT [--json]` applies it. It reads `review TASK` and uses only this block. It exits 0 when the block approves exactly `COMMIT`. It exits 3, with no git run, on each case above, and also when the read fails or its answer has no `stdout`. A head that is not 40 or 64 hex characters is a usage error (exit 2), and nothing is read. With `--json`, the answer goes to stdout either way as `{"task", "head", "approved", "message"}`, plus `refusal` when the block carried a recognised one. That includes a failed read (a transport error, a malformed answer or a nonzero read status): `approved` is false and `message` is the fixed sentence, while stderr keeps the one-line diagnostic below. With `--out FILE`, the answer is written to FILE only when premerge exits 0; on exit 3 (a failed read or a refusal) FILE is neither created nor truncated, as for every `--out` command, and the `--json` answer goes to stdout. When the head is approved but FILE cannot be written (a folder, a missing parent, no rights, a full disk), the whole answer, with every `tests/` warning, goes to stdout as it does without `--out`; then stderr gets the one line `could not write --out FILE: <error>` and premerge exits 2. The approval stands: only the file is missing or incomplete.
 
 **What premerge prints (kittrial-5bb.750 r2).** Only documented fields, type-checked. A refusal's `code` is shown only when it is one of the codes above (or `task-row` and `head-required`, the acquire's codes); its `sentence` only for such a code, on one line, at most 600 characters, with terminal controls escaped. `--json`'s `refusal` is `{"code"}` or `{"code", "sentence"}`, nothing else. An unrecognised refusal prints a fixed sentence. `approved_head` is named only when it is 40 or 64 hex digits, otherwise as `none`. A failed read prints a fixed sentence and at most the first line of its error, cut to 200 characters and escaped. `premerge` is dispatched by the client itself; it is not a native command.
+
+**The `tests/` warning (kittrial-5bb.750 slice 3).** `client.py premerge TASK --head COMMIT [--repo .] [--main-ref refs/heads/main] [--release REF] [--tests-path P]... [--json]`. Only after the block approves the head, premerge asks git, in the checkout `--repo`, whether main changed `tests/` since the merge base of main and the head. With `--release REF` it asks the same for the merge base of main and that ref. `--tests-path` replaces `tests/`; it may be repeated, and each path is literal. A path that main never changed gives no warning, so check its spelling. A submodule's change counts whatever its `ignore` setting says. The result is only ever a warning: the exit stays 0.
+
+- **Behind:** `WARNING: the merge base <base12> is behind <main-ref> (<main12>) on tests/: N file(s) changed on main since (first 10: …). Rebase or merge main and rerun the tests before merging.` For the release, `of release <ref>` follows the base. Names are cut to 200 characters and escaped.
+- **Not checked:** `WARNING: could not check tests/ against main: <stage>: <reason>`, or `… against main for release <ref>: …`. Each comparison reports its own. A check that could not run is never silent. The stages are `git-missing`, `partial-clone` (also when git cannot read the checkout's configuration: outside a repository, or in a checkout that another account owns, because premerge reads no `safe.directory` setting), `top-level` (`--repo` must be the top of the checkout, because git reads the paths relative to it), `resolve-main`, `resolve-head` (also when the head names another commit in this checkout), `resolve-release`, `merge-base`, `diff`, `timeout` (60 seconds for each git call), `output-bound`, `malformed-output` and `git-run` (any other failure to run git).
+- **The text answer** also names the main ref and the full id it resolved to, so that a stale local main shows. premerge never fetches: update your main first.
+- **`--json`** adds, on exit 0 only, `main` and `release` (the resolved ids, or null), `warnings` (a list of `{"comparison": "head"|"release", "stage", "text"}`, where `stage` is `behind` or one of the stages above and `text` is the line of the text answer) and `checked` (`{"head": bool, "release": bool|null}`: whether that comparison was made; null when no release was asked for).
+- **Usage errors** (exit 2, nothing read, no git run): a `--main-ref` or `--release` that starts with `-` or contains a NUL or a newline, a `--tests-path` with a NUL or a newline, and a `--repo` with a NUL.
+- **Read-only and offline.** Every ref is resolved once, and only full object ids reach `merge-base` and `diff`. Every transport and lazy fetch is off, inherited `GIT_*` variables are dropped, grafts and replace refs are not used, and system and global git configuration is not read. A partial or promisor clone is reported as `partial-clone`. Nothing is written in the repository.
 
 ### `help`: the commands a contributor may run
 
@@ -635,8 +644,21 @@ verdict triage when they currently coordinate the project.
 task item has `task`, `role`, `recipient`, `source`, `due_at` and `reasons`.
 The recipient, source and due time may be null. An active holder deferral adds
 `deferral` with `until` and `reason`. Task reasons are
-`verdict-metadata-missing`, `move-overdue`, `wait-overdue` and
-`review-start-overdue`. A task may carry more than one reason.
+`verdict-metadata-missing`, `move-overdue`, `wait-overdue`,
+`review-start-overdue` and `integration-overdue`. A task may carry more than one
+reason.
+
+`integration-overdue` is always routed to the coordinator (`role` is
+`coordinator`), and every project coordinator sees it. It means the task has
+stood approved and not integrated for 24 hours, counted from the approval; the
+time is fixed. A later comment does not hand it to the assignee. `due_at` is the
+earliest of the approval plus 24 hours, an overdue wait and a passed approval
+`due_at`. It clears when the current commit has a passed integration, or the
+task is held, gets a new contribution, loses its approval, is closed or is in another
+terminal status (the ones the waits use, see `waiting`). A revert
+of the last passed integration, or the release of the hold, brings it back. It
+appears on `work --attention` and the project attention route only: no wake or
+push is sent for it.
 
 A decision record (a row of type `decision` or labelled `decision`, not an
 event or gate) gets its own item from its `due_at` and `assignee` fields

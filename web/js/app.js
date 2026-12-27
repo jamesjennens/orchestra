@@ -31,7 +31,7 @@ import * as waitingView from './views/waiting.js';
 
 // Route name -> view. Patterns live in routes.js (shared ID pattern, testable).
 const VIEWS = {
-  home: work.home, welcome: work.welcome, projects: work.directory, peopleTab: peopleView.list, agents: agents.list, agentSetup: agents.setupWizardPage,
+  home: work.home, welcome: work.welcome, projects: work.directory, programs: program.list, peopleTab: peopleView.list, agents: agents.list, agentSetup: agents.setupWizardPage,
   project: project.overview, reviews: project.reviews, standards: standards.page, releases: releases.page, feedback: project.feedback, people: project.people, projectAgents: project.projectAgents, settings: project.settings, setup: setup.page, handover: handover.page, notes: notes.page, program: program.page, how: how.page,
   newTask: task.create, task: task.detail,
   lanes: project.lanesPage,
@@ -282,6 +282,10 @@ export async function start(root, options = {}) {
     const link = (href, label, count) => h('a', { class: 'nav-link', href: ctx.href(href), 'aria-current': route === href ? 'page' : null },
       h('span', null, label), count ? h('span', { class: 'nav-count' }, count) : null);
 
+    // kittrial-5bb.522 slice 5: the program projects this person can read, from the list already read. One opens its
+    // page directly, several open /programs, none shows no entry.
+    const programs = program.programsOf(ctx.projects);
+
     const switcher = h('select', { id: 'project-switch', class: 'project-switch', 'aria-label': 'Current project', onchange: (e) => e.target.value && switchProject(e.target.value) },
       h('option', { value: '' }, active.length ? 'Choose a project…' : 'No projects yet'),
       active.map((p) => h('option', { value: p.id, selected: p.id === pid }, p.name)));
@@ -300,6 +304,8 @@ export async function start(root, options = {}) {
           h('label', { class: 'rail-label', for: 'project-switch' }, 'Project'),
           switcher,
           current ? projectSections(current).map(([seg, label]) => link('/p/' + pid + (seg ? '/' + seg : ''), label)) : null),
+        programs.length ? h('div', { class: 'rail-section' }, programs.length === 1
+          ? link('/p/' + programs[0].id + '/program', 'Programs') : link('/programs', 'Programs', programs.length)) : null,
         ctx.me.superuser ? h('div', { class: 'rail-section' },
           h('span', { class: 'rail-label' }, 'Administration'),
           link('/admin/users', 'People & access')) : null,

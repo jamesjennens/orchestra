@@ -1,0 +1,40 @@
+  happen. The block message also says not to work around it by chaining shorter sleeps, so I stopped there.
+
+  You have two ways to get the wait:
+  - [1mRun it yourself:[0m[39m[49m type [97m! sleep 45[39m at the prompt to run it in this session.
+  - [1mLet me run it in the background:[0m[39m[49m I'd start [97msleep 45[39m there and reply "done" when it finishes.
+
+[2m[37m✻[0m[39m[49m [2m[37mBrewed for 3s · done 8:10 AM[0m[39m[49m
+
+[95m[40m! [97msleep 50[39m
+[2m[37m[49m  ⎿  [0m[39m[49m(Bash completed with no output)
+
+[97m●[39m done
+
+[2m[37m✻[0m[39m[49m [2m[37mChurned for 51s · done 8:12 AM[0m[39m[49m
+
+[37m[40m❯ [97ma draft while busy[39m
+
+[97m[49m●[39m That looks like it may have been a draft sent by accident. If you did want something drafted, tell me what it is and
+  who it's for, and I'll write it.
+
+[2m[37m✻[0m[39m[49m [2m[37mBrewed for 1s · done 8:12 AM[0m[39m[49m
+
+[37m[40m❯ [97mWrite about 400 words on how tmux draws a status bar. No tools.[39m
+[49m
+[97m●[39m tmux draws its status bar by reserving a line of the real terminal for itself and painting text there with escape
+  codes. Nothing about the bar is special to the terminal, which sees only a stream of characters and cursor movements.
+  The illusion of a fixed bar comes from tmux controlling everything that reaches the screen.
+
+  That control depends on tmux's position in the middle. Programs inside tmux do not write to your terminal. Each pane
+  has its own pseudo-terminal, and the tmux server reads the output, interprets the escape codes, and updates an
+  in-memory grid of cells recording characters, colors, and attributes. tmux is therefore a terminal emulator whose
+  display is another terminal.
+
+  When you attach, the client passes its terminal to
+[2m[37m  ⎿  Interrupted · What should Claude do instead?[0m[39m[49m
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ 
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [93m⏵⏵ auto mode on[2m[37m (shift+tab to cycle)[0m[39m[49m

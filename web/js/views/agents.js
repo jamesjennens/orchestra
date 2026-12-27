@@ -7,7 +7,8 @@ import * as setupText from '../agentSetup.js';
 import { expiryLine, expiryWindow, extensionButton } from '../credentialLifetime.js';
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
 import { historyPanel } from '../agentHistory.js';
-import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection } from '../agentsBulk.js';
+import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection,
+  SEARCH_QUERY_MS, readAgentSort, agentsPageQuery, rowTarget } from '../agentsBulk.js';
 
 export const ATTENTION = {
   'not-awake': ['Not awake', 'crit'],
@@ -284,8 +285,9 @@ export function credentialCountLine(raw) {
 // here. The compact row on My work keeps DIV[data-agent] with the name as its
 // first H3 (pinned); only the lead line is added.
 function resumeBlock(agent, folder, compact) {
+  // A folder the server says is hidden from this reader has no row at all: "Not recorded" would be untrue.
   return h('div', { class: 'resume' },
-    h('div', { class: 'resume-row' },
+    agent.working_directory_hidden === true ? null : h('div', { class: 'resume-row' },
       h('span', { class: 'resume-label' }, 'Folder'),
       folder ? h('code', { class: 'path', title: 'Open this folder in VS Code' }, folder) : h('span', { class: 'muted small' }, 'Not recorded'),
       folder ? h('button', { type: 'button', class: 'ghost', onclick: () => copy(folder, 'Folder path') }, 'Copy') : null),
@@ -432,7 +434,49 @@ export function scoreRows(report) {
   return new Map(report.by_lane.filter((row) => row && typeof row.actor === 'string').map((row) => [row.actor, row]));
 }
 
+// kittrial-5bb.597: what the agent holds, as numbers only, from the read already made (attention.counts, the top-level
+// truncation keys and claim_limit). No task id or title: the server keeps those out of this read on purpose.
+const CLAIM_COUNTS = [['claimed', 'claimed'], ['in_progress', 'in progress'], ['blocked', 'blocked'], ['changes_requested', 'with changes requested'],
+  ['awaiting_review', 'waiting for review'], ['awaiting_integration', 'waiting for integration'], ['comment_attention', 'with new comments'], ['claimable', 'it could claim']];
+function claimsBlock(raw) {
+  const attention = raw.attention && typeof raw.attention === 'object' ? raw.attention : {};
+  const counts = attention.counts && typeof attention.counts === 'object' ? attention.counts : null;
+  const ownShort = attention.own_tasks_truncated === true, snapshotShort = attention.snapshot_truncated === true;
+  const lines = CLAIM_COUNTS.filter(([key]) => counts && Number(counts[key]) > 0).map(([key, words]) => h('li', { 'data-claim-count': key },
+    `${(key === 'claimable' ? snapshotShort : ownShort) ? 'at least ' : ''}${Number(counts[key])} ${words}`));
+  const limit = raw.claim_limit;
+  return h('section', { class: 'agent-claims', 'data-panel-claims': raw.id || '', 'aria-label': 'Work and claims' },
+    h('h3', { class: 'small' }, 'Work and claims'),
+    lines.length ? h('ul', { class: 'agent-claim-counts' }, lines)
+      : h('p', { class: 'small muted', 'data-claims-none': '' }, counts && attention.state !== 'not-computed' && !ownShort && !snapshotShort ? 'Nothing claimed or in progress.' : 'No counts to show.'),
+    limit === null || limit === undefined ? null : h('p', { class: 'small muted', 'data-claim-limit': String(limit) }, `May hold ${limit} undelivered ${Number(limit) === 1 ? 'claim' : 'claims'} at once.`),
+    ownShort || snapshotShort ? h('p', { class: 'small muted', 'data-claims-truncated': '' }, 'Not all of its work was read, so there may be more than this.') : null);
+}
+
+// kittrial-5bb.597: Escape closes the side panel from anywhere on the page. One listener on the document at most: the
+// next list() takes the last one off, and one whose view is no longer current takes itself off.
+let agentsKeydown = null;
+function dropAgentsKeydown() {
+  if (agentsKeydown && typeof document.removeEventListener === 'function') document.removeEventListener('keydown', agentsKeydown);
+  agentsKeydown = null;
+}
+// A modal dialog (a confirmation, the set-up wizard) takes Escape for itself.
+function dialogOpen() {
+  const found = document.body && typeof document.body.querySelectorAll === 'function' ? Array.from(document.body.querySelectorAll('dialog')) : [];
+  return found.some((d) => d.open === true || d.getAttribute('open') !== null);
+}
+const INTERACTIVE = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'LABEL', 'SUMMARY']);
+function insideControl(target, row) {
+  // The cell round the tick box counts as the box: a click just beside it is a missed tick, not a wish to open the row.
+  for (let node = target; node && node !== row; node = node.parentNode) if (INTERACTIVE.has(node.tagName) || node.className === 'col-select') return true;
+  return false;
+}
+function textSelected() {
+  try { return typeof window.getSelection === 'function' && String(window.getSelection() || '') !== ''; } catch { return false; }
+}
+
 export async function list(ctx) {
+  dropAgentsKeydown();
   // The page's structure is there at once, in its final order; the agents and the accounts fill in
   // their own places (kittrial-5bb.456 item 1), so nothing below them is pushed down later.
   const host = h('div', { class: 'stack', 'data-agents-host': '', 'aria-busy': 'true' },
@@ -450,7 +494,9 @@ export async function list(ctx) {
   let f = readAgentFilters(ctx.query, { remembered, held: (ctx.projects || []).map((p) => p.id) });
   const projectRows = new Map();
   let filtersEl = null;
-  let searchText = '';
+  const queried = (key) => (ctx.query && typeof ctx.query.get === 'function' && ctx.query.get(key)) || '';
+  let searchText = queried('q');
+  let searchTimer = null;
   let lastData = null;
   const previous = [];
   const pendingReleases = new Map();
@@ -479,11 +525,19 @@ export async function list(ctx) {
       h('option', { value: '', selected: one ? null : true }, 'One owner…'),
       others.map((uid) => h('option', { value: uid, selected: f.owner === uid ? true : null }, ownerNameOf(uid))));
   }
+  // kittrial-5bb.597: filters, search, sort and the open agent go into the URL together, in one write. A search still
+  // waiting for its pause goes with it.
+  function syncQuery() {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    if (typeof ctx.setQuery === 'function') ctx.setQuery(agentsPageQuery({ filters: agentFilterQuery(f, { remembered }), search: searchText, sort, agent: panelId || pendingAgent }), view);
+  }
+  function clearSearch() { searchText = ''; searchInput.value = ''; }
   // A filter changes the view, never a read: the rows already loaded are drawn again. The project's own agents are
   // read once per chosen project, and only for a project the viewer owns.
   function setFilters(next) {
     f = { ...f, ...next };
-    if (typeof ctx.setQuery === 'function') ctx.setQuery(agentFilterQuery(f, { remembered }), view);
+    syncQuery();
     if (lastData) renderLoaded(lastData);
     readProjectRows();
   }
@@ -523,7 +577,7 @@ export async function list(ctx) {
         const first = filtersEl && filtersEl.querySelector('select');
         if (first && typeof first.focus === 'function') first.focus();
       } }, 'change'), ' · ',
-      h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => setFilters({ owner: ALL, project: ALL, role: ALL, online: ALL, notin: false, kind: ALL, status: ALL }) }, 'show all'));
+      h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => { clearSearch(); setFilters({ owner: ALL, project: ALL, role: ALL, online: ALL, notin: false, kind: ALL, status: ALL }); } }, 'show all'));
   }
   const inLine = (a) => {
     const role = roleIn(a, f.project);
@@ -606,8 +660,11 @@ export async function list(ctx) {
     'aria-label': 'Filter agents',
     'data-filter': 'agents',
   });
+  if (searchText) searchInput.value = searchText;
   searchInput.addEventListener('input', () => {
     searchText = searchInput.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(syncQuery, SEARCH_QUERY_MS);
     if (lastData) renderLoaded(lastData);
   });
   const filter = h('div', { class: 'stack' },
@@ -626,15 +683,24 @@ export async function list(ctx) {
   // attention is marked, and nothing opens by itself. Bulk actions go one key at a time through the existing extend
   // and revoke routes.
   let panelId = null;
+  let pendingAgent = queried('agent') || null;   // the URL's agent, until the first read says whether it is in the list
   let panelFor = null;
   let panelScroll = 0;
   let panelClose = null;
+  let panelHidden = null;                         // the panel's "Hidden by current filter" line
+  let shownIds = new Set();
+  let tableWrap = null;
   const panelHost = h('div', { 'data-agent-panel-host': '', hidden: true });
   const rowParts = new Map();
   const historyCache = new Map();
   const selected = new Set();
-  let sort = { column: 'expires', direction: 'ascending' };
+  let sort = readAgentSort(ctx.query);
   let bulkReport = null;
+  // The "Extend" batch on its way: its progress line, which every redraw puts back, while both controls stay disabled.
+  // `extended` holds the ids of the keys it has extended: until a read begun after the batch arrives, the rows still
+  // say "expires soon", and none of these keys is sent a second time.
+  let extending = null;
+  const extended = new Set();
   const SORT_COLUMNS = [['name', 'Name'], ['owner', 'Owner'], ['projects', 'Projects / role'], ['machine', 'Machine'],
     ['seen', 'Last seen'], ['expires', 'Expires'], ['keys', 'Keys'], ['state', 'State']];
   const keysManaged = (a) => manages(ctx, a);
@@ -658,7 +724,7 @@ export async function list(ctx) {
     if (f.online !== ALL) reason('the Online filter', { f: { ...f, online: ALL }, text: searchText }, () => setFilters({ online: ALL }));
     if (f.kind !== ALL) reason(`the Runs in filter (${f.kind})`, { f: { ...f, kind: ALL }, text: searchText }, () => setFilters({ kind: ALL }));
     if (f.status !== ALL) reason(`the Status filter (${statusLabel(f.status)})`, { f: { ...f, status: ALL }, text: searchText }, () => setFilters({ status: ALL }));
-    if (searchText.trim()) reason('the search', { f, text: '' }, () => { searchText = ''; searchInput.value = ''; if (lastData) renderLoaded(lastData); });
+    if (searchText.trim()) reason('the search', { f, text: '' }, () => { clearSearch(); syncQuery(); if (lastData) renderLoaded(lastData); });
     return out;
   }
   function countLine(data, shown, where) {
@@ -682,14 +748,17 @@ export async function list(ctx) {
     return h('th', { scope: 'col', class: 'col-' + column, 'aria-sort': active ? sort.direction : 'none' },
       h('button', { type: 'button', class: 'link', 'data-sort': column, onclick: () => {
         sort = active ? { column, direction: sort.direction === 'ascending' ? 'descending' : 'ascending' } : { column, direction: 'ascending' };
+        syncQuery();
         if (lastData) renderLoaded(lastData);
       } }, label));
   }
   function expiresCell(a) {
     const soonest = soonestExpiry(a);
     if (soonest === null) return h('td', { class: 'col-expires', 'data-label': 'Expires' }, '—');
-    const warn = credentialsOf(a).some((c) => c.expires_soon && works(c));
-    return h('td', { class: 'col-expires', 'data-label': 'Expires' }, time(new Date(soonest).toISOString()), warn ? [' ', h('span', { class: 'chip warn', 'data-expires-soon': a.id }, 'soon')] : null);
+    const expiring = credentialsOf(a).filter((c) => c.expires_soon && works(c));
+    const urgent = expiring.some((c) => c.expiry_warning === 'urgent');
+    return h('td', { class: 'col-expires', 'data-label': 'Expires' }, time(new Date(soonest).toISOString()),
+      expiring.length ? [' ', h('span', { class: 'chip ' + (urgent ? 'crit' : 'warn'), 'data-expires-soon': a.id, 'data-expiry-warning': urgent ? 'urgent' : 'warning' }, urgent ? 'urgent' : 'soon')] : null);
   }
   function keysCell(a) {
     const working = credentialsOf(a).filter(works).length;
@@ -697,8 +766,16 @@ export async function list(ctx) {
     return h('td', { class: 'col-keys', 'data-label': 'Keys' }, String(working), old ? h('span', { class: 'small muted', 'data-old-keys-count': a.id }, ` +${old} old`) : null);
   }
   function projectsCell(a) {
+    if (f.project === ALL) {
+      // Every project: each coordinator grant beside its project; with none, what the agent is (kittrial-5bb.597).
+      const pids = projectIdsOf(a);
+      const coordinates = pids.filter((pid) => roleIn(a, pid) === 'coordinator');
+      const names = pids.map((pid) => ((projectById(pid) || {}).name || pid) + (coordinates.includes(pid) ? ' (coordinator)' : ''));
+      return h('td', { class: 'col-projects', 'data-label': 'Projects' }, names.length ? names.join(', ') : '—',
+        coordinates.length ? null : h('div', { class: 'small muted', 'data-agent-role': a.id }, a.role || 'worker'));
+    }
     const names = projectIdsOf(a).map((pid) => (projectById(pid) || {}).name || pid);
-    const role = f.project !== ALL ? roleIn(a, f.project) : null;
+    const role = roleIn(a, f.project);
     return h('td', { class: 'col-projects', 'data-label': 'Projects' }, names.length ? names.join(', ') : '—', role ? h('div', { class: 'small muted' }, role === 'coordinator' ? 'coordinator here' : 'member here') : null);
   }
   const needsAttention = (a) => needsDetails(a) || pendingReleases.has(a.id);
@@ -708,10 +785,13 @@ export async function list(ctx) {
     const tick = keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Select ' + (a.display_name || a.name), 'data-select': a.id,
       checked: selected.has(a.id) ? true : null, onchange: (event) => { if (event.target.checked) selected.add(a.id); else selected.delete(a.id); if (lastData) renderLoaded(lastData); } }) : null;
     const button = h('button', { type: 'button', class: 'link', 'aria-expanded': String(open), 'aria-controls': 'agent-panel', 'data-open-row': a.id,
-      onclick: () => (panelId === a.id ? closePanel() : openPanel(a.id)) }, a.display_name || a.name);
+      onclick: () => togglePanel(a.id) }, a.display_name || a.name);
     // An agent's lane is named by its actor (the agent's id): no actor string, no place to fill.
     const scorePlace = typeof a.actor === 'string' ? h('div', { class: 'small muted', 'data-agent-score': a.actor, hidden: true }) : null;
-    const row = h('tr', { 'data-agent': a.id, class: rowClass(a), 'data-needs-attention': needsAttention(a) ? a.id : null },
+    const row = h('tr', { 'data-agent': a.id, class: rowClass(a), 'data-needs-attention': needsAttention(a) ? a.id : null,
+      'aria-current': open ? 'true' : null,
+      // The whole row opens the panel; its own controls, and a drag that selects text, keep their meaning.
+      onclick: (event) => { if (!insideControl(event.target, row) && !textSelected()) togglePanel(a.id); } },
       h('td', { class: 'col-select' }, tick),
       h('td', { class: 'col-name' }, button, needsAttention(a) ? h('span', { class: 'visually-hidden' }, ' (needs attention)') : null,
         a.tool ? h('div', { class: 'small muted' }, a.tool) : null,
@@ -749,10 +829,12 @@ export async function list(ctx) {
     const name = a.display_name || a.name;
     const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id), { open: true }) : null;
     return h('aside', { class: 'agent-panel', id: 'agent-panel', role: 'region', 'aria-label': `Details of ${name}`, 'data-agent-panel': a.id,
-      onkeydown: (event) => { if (event.key === 'Escape') { if (typeof event.preventDefault === 'function') event.preventDefault(); closePanel(); } } },
+      onkeydown: (event) => { if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && !dialogOpen()) { if (typeof event.preventDefault === 'function') event.preventDefault(); closePanel(); } } },
       h('div', { class: 'agent-panel-head' }, h('h2', { class: 'small' }, name),
         panelClose = h('button', { type: 'button', class: 'ghost', 'data-action': 'close-panel', 'aria-label': `Close the details of ${name}`, onclick: () => closePanel() }, 'Close')),
+      panelHidden = h('p', { class: 'small muted', role: 'status', 'data-hidden-by-filter': '', hidden: shownIds.has(a.id) }, 'Hidden by current filter'),
       h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
+        claimsBlock(a),
         f.project !== ALL ? inLine(a) : null,
         // Machine and Keys are always here; below 640 px they are only here (the table hides those columns).
         h('p', { class: 'small muted', 'data-panel-machine-keys': a.id },
@@ -760,7 +842,7 @@ export async function list(ctx) {
         oldKeysBlock(a),
         h('details', { class: 'agent-details', 'data-agent-details': a.id, open: true },
           h('summary', null, 'Details and settings'),
-          h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, editFolder(a), manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
+          h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, manages(ctx, a) ? editFolder(a) : null, manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
             ownedBy(ctx, a) ? disableAndReleaseBlock(a) : null, history))));
   }
   // The panel is drawn again only when it shows another agent or a fresh read of this one, so a tick or a sort
@@ -768,11 +850,15 @@ export async function list(ctx) {
   function renderPanel() {
     const a = panelId === null ? null : loaded.items.find((x) => x.id === panelId) || null;
     if (!a) {
-      panelId = null; panelFor = null; panelClose = null;
+      const gone = panelId !== null;
+      panelId = null; panelFor = null; panelClose = null; panelHidden = null;
       panelHost.hidden = true;
       panelHost.replaceChildren();
+      if (gone) syncQuery();                      // the open agent left the list: the URL does not keep naming it
       return;
     }
+    // Q3: a filter that hides the open agent's row leaves its panel open, and the panel says so.
+    if (panelHidden) panelHidden.hidden = shownIds.has(a.id);
     if (a === panelFor && panelHost.childElementCount) return;
     panelFor = a;
     panelHost.hidden = false;
@@ -784,33 +870,65 @@ export async function list(ctx) {
       const cls = rowClass(parts.agent);
       if (cls) parts.row.setAttribute('class', cls); else parts.row.removeAttribute('class');
       parts.row.className = cls || '';
+      if (panelId === aid) parts.row.setAttribute('aria-current', 'true'); else parts.row.removeAttribute('aria-current');
     }
   }
   const scrollNow = () => { try { return (typeof window !== 'undefined' && Number(window.scrollY)) || 0; } catch { return 0; } };
   function openPanel(aid) {
     if (panelId === null) panelScroll = scrollNow();
     panelId = aid;
+    pendingAgent = null;                          // the reader's own choice replaces the URL's
     renderPanel();
     markRows();
+    syncQuery();
     if (panelClose && typeof panelClose.focus === 'function') panelClose.focus();
   }
   function closePanel() {
     const aid = panelId;
     panelId = null;
+    pendingAgent = null;
     renderPanel();
     markRows();
-    try { if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, panelScroll); } catch { /* no window */ }
+    syncQuery();
+    // A panel the URL opened moved nothing, so there is no place to go back to.
+    try { if (panelScroll !== null && typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, panelScroll); } catch { /* no window */ }
     const parts = aid ? rowParts.get(aid) : null;
     if (parts && typeof parts.button.focus === 'function') parts.button.focus();
+    else if (aid && typeof searchInput.focus === 'function') searchInput.focus();   // its row is hidden by a filter
+  }
+  function togglePanel(aid) { if (panelId === aid) closePanel(); else openPanel(aid); }
+  // Up, Down, Home and End move the focus from row to row; only Enter, Space or a click opens one, so passing over a
+  // row reads nothing (kittrial-5bb.597).
+  function moveRow(event) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const buttons = [...rowParts.values()].map((parts) => parts.button);
+    const to = rowTarget(event.key, buttons.indexOf(event.target), buttons.length);
+    if (to === null) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    buttons[to].focus();
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const onKeydown = (event) => {
+      if (view !== null && ctx.currentView() !== view) {
+        if (agentsKeydown === onKeydown) dropAgentsKeydown();
+        return;
+      }
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || panelId === null || dialogOpen()) return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      closePanel();
+    };
+    agentsKeydown = onKeydown;
+    document.addEventListener('keydown', onKeydown);
   }
   function bulkBar(shown) {
     const chosen = shown.filter((a) => selected.has(a.id) && keysManaged(a));
-    const expiring = extendTargets(shown.filter(keysManaged), 'expiring');
+    const expiring = extendTargets(shown.filter(keysManaged), 'expiring').filter((t) => !extended.has(t.credential.id));
     const bar = h('div', { class: 'copy-row', 'data-bulk': '' },
-      h('button', { type: 'button', 'data-action': 'extend-selected', disabled: chosen.length ? null : true,
-        onclick: (event) => bulkExtend(extendTargets(chosen, 'selected'), event.currentTarget) }, `Extend selected (${chosen.length})`),
-      lastData && lastData.extendAllExpiring ? h('button', { type: 'button', 'data-action': 'extend-all-expiring', disabled: expiring.length ? null : true,
-        onclick: (event) => bulkExtend(expiring, event.currentTarget) }, `Extend all expiring (${expiring.length})`) : null);
+      h('button', { type: 'button', 'data-action': 'extend-selected', disabled: chosen.length && !extending ? null : true,
+        onclick: () => bulkExtend(extendTargets(chosen, 'selected').filter((t) => !extended.has(t.credential.id))) }, `Extend selected (${chosen.length})`),
+      lastData && lastData.extendAllExpiring ? h('button', { type: 'button', 'data-action': 'extend-all-expiring', disabled: expiring.length && !extending ? null : true,
+        onclick: () => bulkExtend(expiring) }, `Extend all expiring (${expiring.length})`) : null,
+      extending);
     return bar;
   }
   function reportPanel() {
@@ -839,20 +957,23 @@ export async function list(ctx) {
     for (const name of byId.values()) count.set(name, (count.get(name) || 0) + 1);
     return [...byId].map(([id, name]) => (count.get(name) > 1 && id ? `${name} (${id})` : name));
   };
-  async function bulkExtend(targets, button) {
-    if (!targets.length) return;
+  async function bulkExtend(targets) {
+    if (!targets.length || extending) return;
     const owners = ownersNamed(targets.map((t) => t.agent));
     const ok = await confirmDialog({ title: `Extend ${targets.length} ${targets.length === 1 ? 'key' : 'keys'}?`, confirmLabel: 'Extend',
       body: h('div', { class: 'stack' },
         ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owners: ${owners.join(', ')}`) : null,
         h('ul', { class: 'open-items' }, targets.map((t) => h('li', { 'data-confirm-key': t.credential.id },
           `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires ${t.credential.expires_at || 'unknown'}`)))) });
-    if (!ok) return;
-    if (button) button.disabled = true;
-    const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
-    if (button && button.parentNode) button.parentNode.append(progress);
-    const report = await runBatch(targets, (t) => ctx.api.extendAgentCredential(t.agent.id, t.credential.id), { kind: 'extend',
-      onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
+    if (!ok || extending) return;
+    const progress = extending = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
+    if (lastData) renderLoaded(lastData);
+    const report = await runBatch(targets, async (t) => {
+      const answer = await ctx.api.extendAgentCredential(t.agent.id, t.credential.id);
+      extended.add(t.credential.id);
+      return answer;
+    }, { kind: 'extend', onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
+    extending = null;
     bulkReport = { kind: 'extend', ...report };
     // codexrev S2: the history of every agent the batch touched has new events; read it again on the next open.
     for (const t of targets) historyCache.delete(t.agent.id);
@@ -915,7 +1036,10 @@ export async function list(ctx) {
   }
   function renderLoaded(data) {
     const showFilter = mineShown();
-    const shown = sortAgents(visibleItems(), sort.column, sort.direction);
+    const shown = sortAgents(visibleItems(), sort.column, sort.direction, { machineVisible: (a) => ownedBy(ctx, a) });
+    shownIds = new Set(shown.map((a) => a.id));
+    const tableScroll = tableWrap ? [tableWrap.scrollTop || 0, tableWrap.scrollLeft || 0] : [0, 0];
+    tableWrap = null;
     const scopeNote = (ctx.me && ctx.me.superuser && unconfirmedOnly)
       ? h('p', { class: 'small muted', 'data-audit-note': 'true' }, 'Showing every loaded agent (audit view): the Mine filter is off while this box is ticked.') : null;
     const ownerShown = showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly);
@@ -929,15 +1053,18 @@ export async function list(ctx) {
       ? h('p', { class: 'small banner', role: 'status', 'data-agents-incomplete': '' },
         'Some projects on this page were read the slower, full way this time, so the page took longer to load. What is shown is current.') : null;
     host.replaceChildren(...[incomplete, showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
-      accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length ? bulkBar(shown) : null,
-      shown.length ? h('div', { class: 'table-wrap agent-table-wrap' }, h('table', { class: 'agent-table' },
+      accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length || extending ? bulkBar(shown) : null,
+      shown.length ? tableWrap = h('div', { class: 'table-wrap agent-table-wrap' }, h('table', { class: 'agent-table' },
         h('thead', null, h('tr', null, h('th', { scope: 'col', class: 'col-select' }, h('span', { class: 'visually-hidden' }, 'Select')),
           ...SORT_COLUMNS.map(([c, label]) => sortHeader(c, label)))),
-        h('tbody', null, rows))) :
+        h('tbody', { onkeydown: moveRow }, rows))) :
       h('div', { class: 'panel' }, searchText.trim()
         ? empty('No matching agents', 'No loaded agent matches this filter.')
         : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')),
       countLine(data, shown, 'bottom'), panelHost].filter(Boolean));
+    // The table scrolls inside its own box under its header: a redraw (a tick, a sort) keeps the reader's place in it.
+    if (tableWrap && tableScroll[0]) tableWrap.scrollTop = tableScroll[0];
+    if (tableWrap && tableScroll[1]) tableWrap.scrollLeft = tableScroll[1];
     renderPanel();
     // A redraw draws the score lines' places again: fill them from the answer already in hand (no new read).
     fillScores();
@@ -953,11 +1080,20 @@ export async function list(ctx) {
     host.setAttribute('aria-busy', 'true');
     try { data = await loadAllAgents(ctx.api, { unconfirmed: unconfirmedOnly }); } catch (error) {
       if (!latest()) return;
+      // The error takes the panel's place; the open agent waits for the read that works, as the URL's agent does.
+      if (panelId !== null) pendingAgent = panelId;
+      panelId = null;
+      renderPanel();
+      tableWrap = null;
+      // Nothing of the read before it stays: a search or a filter would draw those rows over the error.
+      lastData = null;
+      loaded.items = [];
       setPageKey(head, null); host.replaceChildren(errorState(error, load)); return;
     } finally { if (latest()) host.removeAttribute('aria-busy'); }
     if (!latest()) return;
     const items = data.items;
     lastData = data;
+    if (!extending) extended.clear();             // the batch's own read is the last one begun, so this one came after it
     loaded.items = items;
     // The response carries one decision for the caller's entire visible roster (.596).
     loaded.multipleOwners = typeof data.multipleOwners === 'boolean' ? data.multipleOwners : ownersOf(items).length > 1;
@@ -965,6 +1101,12 @@ export async function list(ctx) {
     setPageKey(head, typeof data.total === 'number' ? { num: data.total,
       label: unconfirmedOnly ? 'with inferred or unknown scopes' : data.total === 1 ? 'agent' : 'agents', source: 'agents.total' } : null);
     host.removeAttribute('aria-busy');
+    // The agent the URL names opens with the first read, and the focus stays where the page put it. One that is not in
+    // the list opens nothing and says nothing: the page does not tell whether such an agent exists.
+    if (pendingAgent !== null) {
+      if (items.some((a) => a.id === pendingAgent)) { panelId = pendingAgent; panelScroll = null; pendingAgent = null; }
+      else if (!unconfirmedOnly) pendingAgent = null;   // the audit view is part of the list: it cannot say
+    }
     renderLoaded(data);
     readProjectRows();
     readScores();
@@ -1205,7 +1347,8 @@ export async function list(ctx) {
     const inferredWarning = agent.scopes_source === 'inferred' ? 'These scopes are inferred. Saving confirms the chosen list as this agent’s stored scopes. ' : '';
     const has = known ? agent.scopes : [];
     const other = otherCredentials(agent);
-    const details = h('details', { class: 'deliver', 'data-panel': 'agent-scopes', open: !known || other.length || credentialsOf(agent).filter(works).length > 1 ? true : null });
+    const details = h('details', { class: 'deliver', 'data-panel': 'agent-scopes', open: !known || other.length || credentialsOf(agent).filter(works).length > 1
+      || credentialsOf(agent).some((c) => c.expires_soon && works(c)) ? true : null });
     const rows = credentialsOf(agent).slice().reverse().map((c) => {
       const working = works(c);
       const row = h('li', { class: 'copy-row', 'data-credential': c.id, 'data-working': String(working), 'data-differs': String(other.includes(c)),
@@ -1616,13 +1759,21 @@ function currentRouteKey() {
   try { return (location.hash || '').replace(/^#/, ''); } catch { return ''; }
 }
 
+// kittrial-5bb.597: the Agents page writes its own query (the open agent, sort, search, filters) without leaving the
+// page, so there only the path says where the person is. A one-time secret issued while the panel is closed or the
+// table sorted must still be shown. Every other route keeps its query (#/setup?agent= names the agent).
+function ownedRouteKey() {
+  const route = currentRouteKey();
+  return route.split('?')[0] === '/agents' ? '/agents' : route;
+}
+
 function routeOwner(ctx) {
   const view = ctx && typeof ctx.currentView === 'function' ? ctx.currentView() : null;
-  const route = currentRouteKey();
+  const route = ownedRouteKey();
   return {
     isCurrent() {
       if (view !== null && ctx.currentView() !== view) return false;
-      return currentRouteKey() === route;
+      return ownedRouteKey() === route;
     },
     onLeave(fn) {
       activeRouteLeaveCallbacks.add(fn);
@@ -1671,10 +1822,34 @@ function readWizardStorage() {
   } catch { return null; }
 }
 
+// The open wizards: { dispose, state }.
 const activeSetupWizards = new Set();
+// kittrial-5bb.597 r2: new secrets issued while another one is on screen, each { ctx, source, options, owner }. A
+// secret is shown once, so nothing but the person takes it away: the next one opens when they close the one shown.
+const waitingSecrets = [];
+
+// The page is left: a secret still waiting is never mounted over another page, and never dropped in silence.
+function leaveWaitingSecret({ ctx, source, options }) {
+  const agent = (source && source.agent) || {};
+  notifyLeftBeforeSecret(ctx, options.created ? 'create' : 'rotation', agent.display_name || agent.name);
+}
+function showWaitingSecret() {
+  const next = waitingSecrets.shift();
+  if (!next) return;
+  if (next.owner.isCurrent()) setupDialog(next.ctx, next.source, next.options);
+  else { leaveWaitingSecret(next); showWaitingSecret(); }
+}
+
+// One set-up takes the place of another on the same page: what waits keeps waiting.
+function closeOpenWizards() {
+  for (const wizard of [...activeSetupWizards]) wizard.dispose();
+}
 
 export function closeSetupWizard() {
-  for (const dispose of [...activeSetupWizards]) dispose();
+  const waiting = waitingSecrets.splice(0);
+  for (const wizard of [...activeSetupWizards]) wizard.dispose();
+  // Told once the wizards are gone: a toast is drawn inside the open dialog and would go with it.
+  waiting.forEach(leaveWaitingSecret);
   for (const notify of [...activeRouteLeaveCallbacks]) notify();
 }
 
@@ -1851,8 +2026,21 @@ function issueBlock(ctx, agent, payload, wizard) {
   return block;
 }
 
+// A wizard with a secret in hand is never replaced: true when the set-up asked for was refused, or its own new secret
+// was put in the queue. The toast is drawn inside the open dialog, so it is seen.
+function shownSecretStays(ctx, source, options = {}) {
+  if (![...activeSetupWizards].some((wizard) => wizard.state.secretValue)) return false;
+  const name = (source && source.agent && (source.agent.display_name || source.agent.name)) || 'another agent';
+  if (options.secret) {
+    waitingSecrets.push({ ctx, source, options, owner: routeOwner(ctx) });
+    toast(`The new secret for ${name} is shown when you close this one.`, 'crit');
+  } else toast(`Save the secret shown here first. The set-up for ${name} was not opened: open it again after you close this one.`, 'crit');
+  return true;
+}
+
 function setupDialog(ctx, source, { secret = null, certificate = null, created = false, issued = null } = {}) {
-  closeSetupWizard();
+  if (shownSecretStays(ctx, source, arguments[2])) return null;
+  closeOpenWizards();
   let payload = setupText.secretlessPayload(source, location.origin);
   const hasCertificate = Boolean(certificate);
   const files = () => [['agent.json', setupText.agentJson(payload)], ['AGENT.md', setupText.agentGuide(payload, { hasCertificate, bridge: state.runs !== 'none', noproxy: state.noproxy, wokenExternally: state.runs === 'none' && state.wokenExternally })]];
@@ -2345,13 +2533,14 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
 
   const owner = routeOwner(ctx);
   let disposed = false;
+  const entry = { dispose, state };
   const onHashChange = () => {
     if (!owner.isCurrent()) dispose();
   };
   function dispose() {
     if (disposed) return;
     disposed = true;
-    activeSetupWizards.delete(dispose);
+    activeSetupWizards.delete(entry);
     state.secretValue = null;
     stopPoll();
     stopKeepAlive();
@@ -2363,6 +2552,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
       try { dialog.close(); } catch { /* ignore */ }
     }
     dialog.remove();
+    showWaitingSecret();
   }
 
   function finish() {
@@ -2480,7 +2670,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     }
   }
 
-  activeSetupWizards.add(dispose);
+  activeSetupWizards.add(entry);
   dialog.addEventListener('close', () => { dispose(); });
   document.body.appendChild(dialog);
   dialog.showModal();

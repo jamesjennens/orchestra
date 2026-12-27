@@ -918,6 +918,22 @@ class InProcessBackend:
         result['source'] = 'record'
         return result
 
+    def task_writes_state(self, project_id):
+        """The project's setting ``task_writes`` (kittrial-ebjl), kept in this backend's canonical state."""
+        import task_writes
+        values = self.state.get('task_writes', {})
+        if isinstance(values, dict) and project_id not in values:
+            return task_writes.default()
+        return task_writes.shown(values[project_id] if isinstance(values, dict) else None)
+
+    def set_task_writes(self, project_id, value, actor, via='web'):
+        import task_writes
+        record = task_writes.new_record(self.task_writes_state(project_id), value, actor, via)
+        if not isinstance(self.state.get('task_writes'), dict):
+            self.state['task_writes'] = {}
+        self.state['task_writes'][project_id] = record
+        return task_writes.shown(record)
+
     @property
     def state(self):
         return self.service.state['canonical']
@@ -4628,12 +4644,17 @@ class InProcessBackend:
         active = [by_id[request['request']] for request in view['requests']
                   if request['status'] == 'open' and request.get('severity') != 'note']
         contributions = [record for record in records if record['kind'] == 'contribution']
+        # kittrial-5bb.750: ``workflow_state``, ``integration`` and ``contribution.commit`` are additive, so that
+        # ``work.integration_overdue`` reads one shape on both backends. ``review_state`` keeps this backend's
+        # ``approved``, and it cannot record an integrated fact, so the evidence is always unknown.
         review = {'review_state': state, 'pending_requests': [
             dict(request=record['id'], **verdict_move_fields(record)) for record in active
-        ]}
+        ], 'workflow_state': 'awaiting-integration' if state == 'approved' else state,
+            'integration': {'fact': 'unknown', 'matches_contribution': False}}
         if contributions:
             current = contributions[-1]
-            review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'])
+            review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'],
+                                          commit=current.get('commit'))
             if state not in ('approved', 'withdrawn', 'superseded'):
                 review['pending_review_requests'] = self._attention_invitations(records, current['id'])
         approved = [record for record in records if record['kind'] == 'approve']
@@ -4651,12 +4672,13 @@ class InProcessBackend:
         reads keep ``_attention_checkpoints`` and ``_memory_task_review`` as before.
 
         Yields one dict per open task that could be read: ``row``, ``review``, ``role``, ``plan``, ``named``,
-        ``waits``, ``episodes``, ``checkpoint_data``, ``authority`` and ``damaged``. A task whose waits cannot
-        be read is appended to ``unreadable`` and yields nothing. The caller holds ``self.service.store.lock``.
+        ``coordinator_named`` (kittrial-5bb.750), ``waits``, ``episodes``, ``checkpoint_data``, ``authority`` and
+        ``damaged``. A task whose waits cannot be read is appended to ``unreadable`` and yields nothing. The caller
+        holds ``self.service.store.lock``.
         """
         from review_state import next_actor
         from waits import _AuthorityResolver, _http_project_role_members, task_waits_recovering, unreadable_wait_reason
-        from work import coordinator_plan_wait, named_move
+        from work import coordinator_move, coordinator_plan_wait, named_move
         authority = _AuthorityResolver(project_id, authority_state=self.service.state)
         coord = _http_project_role_members(self.service.state, project_id, ('owner', 'coordinator'))
         single = next(iter(coord)) if len(coord) == 1 else None
@@ -4693,6 +4715,8 @@ class InProcessBackend:
                 role = 'coordinator'
             named = named_move(row, review, role, plan, single, coordinator_allowed)
             yield dict(row=row, review=review, role=role, plan=plan, named=named, waits=waits,
+                       coordinator_named=coordinator_move(row, review, role, named, now, single,
+                                                          coordinator_allowed),
                        episodes=episodes, checkpoint_data=checkpoint_data, authority=authority,
                        damaged=damaged)
 
@@ -4768,7 +4792,8 @@ class InProcessBackend:
                     if decision_item:
                         found.append(decision_item)
                     item = deadline_attention(row, review, role, named, facts['waits'], facts['authority'], now,
-                                              facts['checkpoint_data'])
+                                              facts['checkpoint_data'],
+                                              coordinator_named=facts['coordinator_named'])
                     if item:
                         found.append(item)
             if not waking:
@@ -8125,6 +8150,20 @@ class EndpointBackend:
             fcntl.flock(lock, fcntl.LOCK_EX)
             return claiming_module.write(project_path, value, actor, via=via)
 
+    def task_writes_state(self, project_id):
+        """The project's setting ``task_writes`` (kittrial-ebjl), read fresh from its directory like the one above."""
+        import task_writes
+        return task_writes.read(Path(self.root) / 'projects' / project_id)
+
+    def set_task_writes(self, project_id, value, actor, via='web'):
+        """Record it under the project's coordination lock."""
+        import fcntl
+        import task_writes
+        project_path = Path(self.root) / 'projects' / project_id
+        with (project_path / '.coordination.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return task_writes.write(project_path, value, actor, via=via)
+
     #: How long the host's session names of one project are reused (kittrial-5bb.198). A task
     #: list names its assignees on every read, and a session registered just now may show by
     #: its id for this long.
@@ -9817,7 +9856,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 owner_write = route_name in {'owner_steward_provision', 'owner_facts_draft',
                                              'owner_facts_change', 'owner_facts_import', 'project_lookup'}
                 req_path = urlsplit(self.path).path
-                if (owner_write
+                if (owner_write or route_name == 'project_task_writes'
                         or re.fullmatch(r'/v1/projects/[^/]+/requirements(?:/.*)?', req_path)
                         or re.fullmatch(r'/v1/projects/[^/]+/tasks/[^/]+/reviews', req_path)):
                     from export_requirements import _unique
@@ -14581,6 +14620,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         # project's directory: it lives outside the tracker and is not cached. The
         # Settings page also learns whether this caller may change it.
         result['claiming'] = self._claiming_state(ctx.params['pid'])
+        # Who may write to a task (kittrial-ebjl), read fresh as well. Shown only: no write of a task asks for it.
+        # A backend without the setting (a test double from an older slice) shows none.
+        task_writes_state = getattr(self.backend, 'task_writes_state', None)
+        if task_writes_state is not None:
+            result['task_writes'] = task_writes_state(ctx.params['pid'])
         result['can_coordinate'] = self._guidance_can_coordinate(ctx)
         # How a coordinator agent is judged when it approves (kittrial-5bb.438), and whether this
         # caller may change it: the same live CAP_PROJECT_ADMIN check the PUT route makes.
@@ -14754,6 +14798,35 @@ class ApiHandler(BaseHTTPRequestHandler):
                             capability=CAP_COORDINATE,
                             audit_metadata={'claiming': value})
 
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/task-writes')
+    def project_task_writes(self, ctx):
+        """Set who may write to a task (kittrial-ebjl), with the rights of the claiming setting (CAP_COORDINATE).
+
+        ``held`` is answered 409 while this kit has no guard for it (task_writes.HAS_GUARD), after the caller's
+        rights were checked, and nothing is stored.
+        """
+        import task_writes
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        if set(payload) != {'task_writes'}:
+            raise invalid('Send exactly the field to change: task_writes')
+        value = payload['task_writes']
+        if value not in task_writes.VALUES:
+            raise invalid("task_writes must be 'open' or 'held'")
+        actor = self.service.bind_actor(ctx.principal, None)
+        write = getattr(self.backend, 'set_task_writes', None)
+        if write is None:
+            raise not_implemented('This server cannot store the setting task_writes')
+
+        def update():
+            refused = task_writes.refusal(value)
+            if refused:
+                raise conflict(refused)
+            result = write(ctx.params['pid'], value, actor, via='web')
+            return result, result
+        return self._mutate(ctx, 'projects.task_writes', ctx.params['pid'], update,
+                            capability=CAP_COORDINATE,
+                            audit_metadata={'task_writes': value})
+
     @route('PATCH', r'/v1/projects/(?P<pid>' + ID + r')')
     def project_update(self, ctx):
         """Change a project's own fields. Today: ``repository`` (kittrial-5bb.118)."""
@@ -14782,11 +14855,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/guidance')
     def project_guidance(self, ctx):
+        import guidance
         import lookup as lookup_mod
         self._guidance_project(ctx)
         result = self.backend.guidance_command(ctx.principal, ctx.params['pid'], 'read')
-        return 200, dict(result, can_coordinate=self._guidance_can_coordinate(ctx),
-                         lookup_guidance=lookup_mod.LOOKUP_GUIDANCE_LINE)
+        served = dict(result, can_coordinate=self._guidance_can_coordinate(ctx),
+                      lookup_guidance=lookup_mod.LOOKUP_GUIDANCE_LINE,
+                      heavy_run_guidance=guidance.HEAVY_RUN_GUIDANCE_LINE)
+        if served['can_coordinate']:
+            served['heavy_run_coordinator_guidance'] = guidance.HEAVY_RUN_COORDINATOR_GUIDANCE_LINE
+        return 200, served
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/guidance/status')
     def project_guidance_status(self, ctx):
@@ -16459,8 +16537,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                         projects.append(area)
         now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
         include_wakes = False
-        if not program:
-            with self.service.store.lock:
+        with self.service.store.lock:
+            wakes_damaged = self._wake_enrollments_damaged()
+            if not program:
                 include_wakes = bool(self._owned_wake_bindings(ctx, pid))
         by_project = {}
         project_complete = {}
@@ -16517,6 +16596,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             import wake_delivery
             with self.service.store.lock:
                 self._project(ctx, CAP_READ)
+                wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()
                 bindings = self._owned_wake_bindings(ctx, pid)
                 if bindings:
                     state = {field: copy.deepcopy(self.service.state.get(field, {}))
@@ -16525,6 +16605,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         queue = wake_delivery.Queue(state, self.service._expiry_now())
                         if isinstance(wake_view, dict):
                             candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
+                            candidates = self._inbox_wake_candidates(queue, pid, bindings, candidates)
                             try:
                                 queue.observe(pid, set(bindings), candidates, allowed=live,
                                               complete=wake_view.get('complete') is True,
@@ -16544,6 +16625,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             if project_complete.get(project) is True:
                 if not self._reconcile_attention_owed(ctx.principal, project, now):
                     body['wake_error'] = 'Owed reconciliation is incomplete'
+        if wakes_damaged:
+            # The caller's own enrollment may be the damaged one, so the answer cannot say it holds every wake.
+            body.update(complete=False, wake_error='Wake enrollment store is damaged')
         return 200, body
 
     def _fold_notes(self, view, notes, since):
@@ -23332,9 +23416,19 @@ class ApiHandler(BaseHTTPRequestHandler):
                 and entry['owner'] == ctx.principal.user_id
                 and self.service.wake_transport_enabled(entry['kind'])}
 
+    def _wake_enrollments_damaged(self):
+        """Whether the enrollment block, or any entry in it, is not one this kit wrote (A-R665-60)."""
+        import wake_delivery
+        block = self.service.state.get('wake_enrollments', {})
+        return not isinstance(block, dict) or not all(map(wake_delivery.sound_enrollment, block.values()))
+
     def _owned_wake_bindings(self, ctx, project):
-        return {entry['recipient']: entry for entry in (self.service.state.get('wake_enrollments') or {}).values()
-                if isinstance(entry, dict) and entry['project'] == project and entry['owner'] == ctx.principal.user_id
+        """The caller's own sound enrollments. ``_wake_enrollments_damaged`` tells whether that is all of them."""
+        import wake_delivery
+        block = self.service.state.get('wake_enrollments')
+        return {entry['recipient']: entry for entry in (block.values() if isinstance(block, dict) else ())
+                if wake_delivery.sound_enrollment(entry)
+                and entry['project'] == project and entry['owner'] == ctx.principal.user_id
                 and self.service.wake_transport_enabled(entry['kind'])
                 and self.service.wake_recipient_live(entry)
                 and (self.service._is_person_session(ctx.principal)
@@ -23359,6 +23453,42 @@ class ApiHandler(BaseHTTPRequestHandler):
             candidates.extend({'project': project, 'recipient': actor, 'note': note['id'], 'source': note['id'],
                                'reason': 'note', 'due_at': note.get('due_at')} for actor in recipients)
         return candidates, live
+
+    @staticmethod
+    def _inbox_wake_candidates(queue, project, bindings, candidates):
+        """Hide ordinary moves from inbox recipients, on the feed and on the attention read alike.
+
+        An inbox carries only owed thresholds. An ordinary request nobody has attempted is deleted, so the same
+        move is offered again on the first complete pass after its recipient leaves the inbox (kittrial-p1oo).
+        An attempted or delivered one is kept as it is while its move is current (kittrial-bhyw).
+        """
+        inbox = {actor for actor, binding in bindings.items() if binding['kind'] == 'inbox'}
+        queue.forget_ordinary(project, inbox)
+        shown, hidden = [], []
+        for move in candidates:
+            carried = move['recipient'] not in inbox or move['reason'] == 'owed-threshold'
+            (shown if carried else hidden).append(move)
+        queue.hide(hidden)
+        return shown
+
+    @staticmethod
+    def _gaps_worth_polling(queue, project, bindings, gaps, entries):
+        """The gaps that keep a carrier on the fast poll (kittrial-p1oo).
+
+        An assignment with no contribution has no start time and no source, so it cannot cross a threshold until
+        someone acts, and an inbox does not carry the assignment itself. Every other gap may still become an offer:
+        an unreadable time, a gap on another transport, or a task whose crossed request is still undelivered.
+        """
+        import wake_delivery
+        undelivered = {(row['recipient'], row.get('task')) for row in queue.rows.values()
+                       if row['project'] == project and row.get('reason') == 'owed-threshold'
+                       and row['state'] in wake_delivery.ACTIVE_STATES}
+        unstarted = {(actor, entry.get('task')) for actor, rows in entries.items() for entry in rows
+                     if isinstance(entry, dict) and entry.get('owed_by') == 'named_move'
+                     and entry.get('source') is None and entry.get('since') is None}
+        return [gap for gap in gaps if bindings[gap['recipient']]['kind'] != 'inbox'
+                or (gap['recipient'], gap['task']) not in unstarted
+                or (gap['recipient'], gap['task']) in undelivered]
 
     def _save_wake_queue(self, state, queue):
         if not queue.changed:
@@ -23424,7 +23554,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         import copy
         import wake_delivery
-        from overdue_inbox import crossing_source, crossings, gaps, DEFAULT_THRESHOLD_MINUTES
+        from overdue_inbox import crossing_source, crossings, delivery_result, gaps, DEFAULT_THRESHOLD_MINUTES
         unknown_tasks = {gap['task'] for gap in gaps(entries)}
         bindings = self.service.live_wake_enrollments()
         has_live = any(b['project'] == project and b['recipient'] == actor
@@ -23462,6 +23592,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 continue
             if mark_project == project and mark_actor == actor and mark_task not in tasks:
                 del state['wake_undelivered'][key]
+        for crossing in state['wake_owed_crossings'].values():
+            # A delivered crossing had a carrier. Its mark was left by a kit that did not clear it (O-R665-62).
+            if (crossing.get('project') == project and crossing.get('recipient') == actor
+                    and crossing.get('active') and crossing.get('delivered')):
+                delivery_result(state['wake_undelivered'], project, actor, crossing.get('task'), 'accepted')
         for move in moves:
             key = json.dumps([project, actor, move['task']], separators=(',', ':'))
             crossing_key, _, _generation = move['source'].rpartition(':')
@@ -23547,6 +23682,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             threshold = settings.get(project, DEFAULT_THRESHOLD_MINUTES) if isinstance(settings, dict) else None
             owed_complete = True
             owed_gaps = []
+            owed_entries = {}
             preserve_owed_for = {}
             for actor in live:
                 view = owed_views.get(actor, {})
@@ -23557,6 +23693,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         actor_gaps = gaps(view['items'])
                         owed_gaps.extend(dict(gap, recipient=actor) for gap in actor_gaps)
                         if actor_gaps:
+                            owed_entries[actor] = view['items']
                             # An unknown age cannot prove the episode disappeared;
                             # retain its queue and retirement records until a good read.
                             preserve_owed_for[actor] = {gap['task'] for gap in actor_gaps}
@@ -23595,8 +23732,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         queue.changed = True
                     bound = {(entry['project'], entry['recipient']) for entry in enrolled.values()}
                     queue.withdraw_unbound(bound)
-            candidates = [move for move in candidates if bindings[move['recipient']]['kind'] != 'inbox'
-                          or move['reason'] == 'owed-threshold']
+            candidates = self._inbox_wake_candidates(queue, project, bindings, candidates)
             delivered_keys = {wake_delivery.identity(project, marker['recipient'], crossing_source(key, marker),
                                                     marker['task'], 'owed-threshold')
                               for key, marker in state['wake_owed_crossings'].items()
@@ -23612,7 +23748,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 row = queue.rows.get(key)
                 if row is None or row['recipient'] not in bindings or row['project'] != project:
                     raise not_found('Wake request not found')
-                if key not in queue.active:
+                # A wake begun before its recipient moved to the inbox still takes that attempt's outcome.
+                begun_before = step == 'outcome' and key in queue.hidden
+                if key not in queue.active and not begun_before:
                     self._save_wake_queue(state, queue)
                     if (not snapshot.get('complete') or not owed_complete
                             or (row.get('reason') == 'owed-threshold' and row['task'] in preserve_owed_for.get(row['recipient'], ()))) and row['state'] != 'withdrawn':
@@ -23630,7 +23768,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 else:
                     try:
                         result = ctx.payload.get('result')
-                        kind = bindings[row['recipient']]['kind']
+                        kind = None if begun_before else bindings[row['recipient']]['kind']
                         if result == 'appended' and kind != 'inbox':
                             raise ValueError('Only inbox delivery can report an append')
                         if kind == 'inbox' and result in ('accepted', 'inactive'):
@@ -23638,7 +23776,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         recorded = queue.result(key, carrier, ctx.payload.get('lease'), result)
                     except ValueError as error:
                         raise invalid(str(error)) from None
-                    if recorded and bindings[row['recipient']]['kind'] == 'inbox' and row.get('task'):
+                    if recorded and row.get('task'):
                         from overdue_inbox import delivery_result
                         before = dict(state['wake_undelivered'])
                         delivery_result(state['wake_undelivered'], project, row['recipient'], row['task'], result)
@@ -23667,9 +23805,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             complete = snapshot.get('complete') is True and owed_complete and not queue.limited and len(offers) <= 50
             pending = any(key in queue.rows and queue.rows[key]['state'] in wake_delivery.ACTIVE_STATES
                           for key in queue.active)
-            idle = complete and not offers and not pending and not owed_gaps
+            idle = (complete and not offers and not pending
+                    and not self._gaps_worth_polling(queue, project, bindings, owed_gaps, owed_entries))
             idle_feeds.pop(idle_key, None)
-            if idle and bindings:
+            # The reused reply is an empty feed, so a feed that still reports a gap is never reused.
+            if idle and bindings and not owed_gaps:
                 if len(idle_feeds) >= wake_delivery.MAX_IDLE_FEEDS:
                     idle_feeds.pop(next(iter(idle_feeds)))
                 idle_feeds[idle_key] = (queue.now, cursor, bindings)

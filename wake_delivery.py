@@ -26,6 +26,13 @@ RESUME_SIGNAL = 'Orchestra has a move for you. Read your Kit attention and act u
 DELIVERY_RESULTS = frozenset({'accepted', 'appended', 'inactive', 'busy', 'unavailable', 'unsupported', 'unknown'})
 
 
+def sound_enrollment(entry):
+    """Whether a stored enrollment has every field its readers index, each of the right type."""
+    return isinstance(entry, dict) and all(
+        isinstance(entry.get(field), str) for field in ('project', 'recipient', 'carrier', 'owner', 'kind')
+    ) and (entry['kind'] != 'inbox' or type(entry.get('unix_uid')) is int)
+
+
 def identity(project, recipient, source, task, reason):
     parts = (project, recipient, source, task, reason)
     return 'wake-' + hashlib.sha256(json.dumps(parts, ensure_ascii=True).encode('ascii')).hexdigest()
@@ -67,6 +74,7 @@ class Queue:
             raise ValueError('Wake receipt store is unavailable')
         self.now = now
         self.changed = False
+        self.hidden = frozenset()
 
     def update(self, row, **changes):
         if any(row.get(key) != value for key, value in changes.items()):
@@ -113,6 +121,31 @@ class Queue:
             del self.heartbeats[key]
             self.changed = True
 
+    def forget_ordinary(self, project, recipients):
+        """Delete the unattempted ordinary requests of recipients whose transport cannot carry them.
+
+        Withdrawing them would keep the same still-current move from being offered for the whole retention
+        time after the recipient changes transport. An attempted request is kept, so no wake is repeated.
+        """
+        for key, row in list(self.rows.items()):
+            if (row['project'] == project and row['recipient'] in recipients
+                    and row.get('reason') != 'owed-threshold'
+                    and row['state'] in ('pending', 'claimed') and row['attempts'] == 0):
+                del self.rows[key]
+                self.changed = True
+
+    def hide(self, moves):
+        """Name the moves that are still current but that their recipient's transport cannot carry.
+
+        The next ``observe`` offers none of them, and only the outcome of an attempt already begun is still taken
+        for them. It keeps the receipts they already have as they are, so after
+        the recipient changes transport an attempted wake waits for its own retry time and a delivered one is
+        not repeated.
+        """
+        self.hidden = frozenset(
+            identity(move['project'], move['recipient'], move['source'], move.get('task') or move.get('note'), reason)
+            for move in moves for reason in (move['reason'], 'overdue'))
+
     def observe(self, project, recipients, moves, allowed=None, *, complete=True, preserve_owed_for=(), preserve_keys=()):
         """Reconcile a project snapshot and defer new requests for recipients at their limit.
 
@@ -120,6 +153,7 @@ class Queue:
         """
         from lane_state import due_moment
         allowed = recipients if allowed is None else allowed
+        kept = self.hidden.union(preserve_keys)
         incoming = {}
         for move in moves:
             actor = move['recipient']
@@ -144,7 +178,7 @@ class Queue:
                 continue
             uncertain_owed = uncertain(row)
             if row['recipient'] not in allowed or (complete and key not in incoming and not uncertain_owed
-                                                   and key not in preserve_keys):
+                                                   and key not in kept):
                 unbound = (row['recipient'] not in allowed and row.get('reason') == 'owed-threshold'
                            and row['state'] in ('pending', 'claimed') and row['attempts'] == 0)
                 self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now),
@@ -157,14 +191,15 @@ class Queue:
                 self.changed = True
         for key, marker in list(self.retired.items()):
             if (marker['project'] == project and marker['recipient'] in recipients
-                    and complete and key not in incoming and not uncertain(marker) and key not in preserve_keys):
+                    and complete and key not in incoming and not uncertain(marker) and key not in kept):
                 del self.retired[key]
                 self.changed = True
         self.active = frozenset(incoming)
         self.limited = False
         result = []
-        active_counts = Counter(row['recipient'] for row in self.rows.values()
-                                if row['project'] == project and row['state'] in ACTIVE_STATES)
+        active_counts = Counter(row['recipient'] for key, row in self.rows.items()
+                                if row['project'] == project and row['state'] in ACTIVE_STATES
+                                and key not in self.hidden)
         for key, move in incoming.items():
             if key in self.retired:
                 continue

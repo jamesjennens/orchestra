@@ -1,0 +1,40 @@
+
+[31m ▐[40m▛███▛█[39m[49m   [1mClaude Code[0m[39m[49m [2m[37mv2.1.332[0m[39m[49m
+[31m▝▜[40m█████[49m█▀[39m  [2m[37mOpus 5.6 · PLAN[0m[39m[49m
+[31m ▝▝   ▝▝ [39m  [2m[37m/TASK/work/rec[0m[39m[49m
+
+[31m▎[39m NOTICE-SCRUBBED NOTICE-SCRUBBED
+  [2m[37m1 more notice hidden[0m[39m[49m [2m[37m(ctrl+o to expand)[0m[39m[49m
+
+[37m[40m❯ [97mWrite about 300 words on why terminals have a cursor. No tools.[39m
+
+[97m[49m●[39m A terminal has a cursor because text needs a location. When you press a key, the character must land somewhere, and on
+  a grid of perhaps two thousand identical cells, nothing about the screen itself says where. The cursor answers that
+  question before you have to ask it.
+
+  Early teletypes didn't need one. They printed on paper, and the print head was a physical object whose position showed
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[2m❯ [0m[39m[49m
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [2m[37mprobe-status-line[0m[39m[49m
+  [93m⏵⏵ auto mode on[2m[37m (shift+tab to cycle) · esc to interrupt[0m[39m[49m

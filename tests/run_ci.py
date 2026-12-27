@@ -790,6 +790,15 @@ class Recorder(unittest.TextTestResult):
         if err is not None:self.keep(test,'failed',first_line(err))
 
 
+def warn_outside_slot(environment,stream):
+    """One line when a whole suite starts outside helper/heavy-run.sh (kittrial-5bb.687.2). It only warns.
+
+    A CI runner has its own machine and no slots, so CI hears nothing."""
+    if any(environment.get(name) for name in ('HEAVY_RUN_SLOT','CI','GITHUB_ACTIONS')):return
+    print('WARN: whole suite running outside a heavy-run slot (on a shared host, start it through helper/heavy-run.sh)',
+          file=stream,flush=True)
+
+
 def discard_result(path):
     """Remove the result file of an older run; whether there is none left.
 
@@ -876,6 +885,8 @@ def main(argv=None):
         if stop.code:
             discard_result(RESULT)
         raise
+    if not (args.provision_only or args.list_shards or args.start_dir or args.shards):
+        warn_outside_slot(os.environ, sys.stderr)
     # Absolute now: a test may change the working directory.
     result_file = Path(os.path.abspath(args.result_file)) if args.result_file else RESULT
     if not (args.provision_only or args.list_shards) and not discard_result(result_file):
