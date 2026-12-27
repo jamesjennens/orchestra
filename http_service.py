@@ -10168,6 +10168,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         idem_route = '%s %s' % (route_name, ctx.route_target)
         key = ctx.idempotency_key if idempotent else None
         digest = None
+        fresh = True
         if key is not None:
             kind, value, response = self.service.idempotency_reserve(
                 ctx.principal, project_id, idem_route, key, ctx.body_hash,
@@ -10182,6 +10183,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._written_at = self.service.idempotency_written_at(ctx.principal, project_id, idem_route, key)
                 return (replay_status or value), response
             digest = value
+            fresh = kind == 'new'
             if kind == 'reconcile' and ask_again is not None and ask_again():
                 ctx.authorize()
                 self._judge_kept_answer(replay_check, digest)
@@ -10217,7 +10219,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             raise HttpError(503, 'uncertain', msg, detail=err_detail)
         except HttpError as error:
-            self.service.idempotency_release(digest)
+            if fresh:
+                self.service.idempotency_release(digest)
+            else:
+                self.service.idempotency_unknown(digest)    # it was there before: its first try may have written
             # ``refused_reason`` lets a route whose target is not a registered project (a
             # creation) say what was refused; the error code stays first. A refusal marked
             # ``quiet_audit`` is a repeat its route has already audited once in this window (the
@@ -10242,7 +10247,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._audited_refusal = True
             raise
         except Exception as error:
-            self.service.idempotency_release(digest)
+            if fresh:
+                self.service.idempotency_release(digest)
+            else:
+                self.service.idempotency_unknown(digest)
             if getattr(error, 'kept_narrowing', False):
                 # A narrowing (revoke, demote, remove, disable) whose save failed keeps its effect in memory
                 # (kittrial-5bb.487, http_auth.Service._save_narrowing). Its audit event says so; it is
@@ -10253,7 +10261,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         finally:
             WRITTEN.judged = False
         if check_kept_answer and WRITTEN.stored:
-            self._judge_kept_answer(replay_check, digest)
+            self._judge_kept_answer(replay_check, digest, fresh)
             if WRITTEN.keep is not None:
                 WRITTEN.keep()
         # The server's time of the write, at the top level of the answer and of what is kept for
@@ -10312,14 +10320,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._forget_cached_reads(ctx.principal, project_id)
         return status, public
 
-    def _judge_kept_answer(self, replay_check, digest):
+    def _judge_kept_answer(self, replay_check, digest, fresh=False):
         """Run ``replay_check`` on an answer that is kept but not recorded under the key; a refusal leaves the
         key's outcome unknown and nothing else (kittrial-xdik)."""
         try:
             replay_check()
         except Exception:
-            self.service.idempotency_unknown(digest)
-            self.service.store.save()
+            if fresh:
+                self.service.idempotency_release(digest)
+            else:
+                self.service.idempotency_unknown(digest)
             raise
 
     # -- files attached to a task (kittrial-5bb.370; docs/TASK_FILES_DESIGN.md) -------------------
@@ -21572,14 +21582,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         # A claim that was answered already is judged by one thing only: does the caller hold the
         # task now (kittrial-xdik). It is asked before the key is reserved, and none of the
         # checks of a new claim is made, here or below.
-        kept = self._claim_answer_kept(ctx, payload)
-        if kept:
-            task = self._refuse_claim_not_held(ctx.params['pid'], ctx.params['tid'],
-                                               self.service.bind_actor(ctx.principal, payload.get('actor')))
-        else:
-            task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
-            if not isinstance(task, dict):
-                raise EndpointBackend._unread()
+        task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+        if not isinstance(task, dict):
+            raise EndpointBackend._unread()
+        try:
+            caller = self.service.bind_actor(ctx.principal, payload.get('actor'))
+        except HttpError:
+            caller = None
+        kept = caller is not None and task.get('assignee') == caller and task.get('status') not in (None, 'open')
+        if not kept:
             self._refuse_record_anchor(task, write=True)
             # A requirement record is readable and visible, but never claimable work
             # (kittrial-5bb.277). Refused here so no agent takes one as a task.
@@ -21697,7 +21708,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         # look, and an answer can be kept by an earlier try that ended only after the question.
         return self._mutate(ctx, 'tasks.claim', ctx.params['pid'], claim,
                             capability=CAP_TASKS, serialize=False, canonical=True,
-                            replay_check=still_held, check_kept_answer=True, ask_again=kept_by_now)
+                            replay_check=still_held, check_kept_answer=True)
 
     #: Said when it cannot be told whether a claim was answered already (kittrial-xdik).
     ANSWER_UNREAD = ('Whether this request was already answered could not be read just now. Nothing was changed; '

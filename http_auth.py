@@ -8666,7 +8666,7 @@ class Service:
             return
         with self.store.lock:
             record = self.store.records.get('idempotency', digest)
-            if record is not None:
+            if record is not None and record['state'] != 'committed':
                 record['state'] = 'unknown'
                 self.store.records.put('idempotency', digest, record)
 
@@ -8674,7 +8674,9 @@ class Service:
         if digest is None:
             return
         with self.store.lock:
-            self.store.records.delete('idempotency', digest)
+            record = self.store.records.get('idempotency', digest)
+            if record is not None and record['state'] == 'in_progress':
+                self.store.records.delete('idempotency', digest)
 
     # -- canonical result replay (record store, time-only retention) -------------
     def result_get(self, key):
