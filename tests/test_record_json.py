@@ -354,7 +354,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             'task_files.py': 9,
             # kittrial-5bb.592 r5: the JSON-typed columns of the Agents page's direct read (metadata), one by one.
             'agent_page_direct.py': 1,
-            'artifacts.py': 1, 'briefing.py': 4, 'coordination.py': 4, 'endpoint.py': 17,
+            'artifacts.py': 1, 'briefing.py': 4, 'coordination.py': 4, 'endpoint.py': 18,
             'export_requirements.py': 1, 'feedback.py': 3, 'guidance.py': 3,
             # Bounded schema bytes with duplicate keys refused and exact float lexemes.
             'interface_compatibility.py': 1,
@@ -380,6 +380,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             'host_notes.py': 5,  # enrollment, private frames, preflight, reconciliation and owner to-do input
             'wake_status.py': 1,  # kittrial-5bb.637: dedicated per-agent wake-status sidecar
             # kittrial-5bb.454 r2: a comment's record, a journal entry and the comment-write receipt.
+            # endpoint.py's eighteenth is a kept merge-acquire answer (kittrial-eu96).
             # endpoint.py's seventeenth is the same action's request body. r6: the time a comment no journal
             # honours states, which is text nobody has validated.
             'decision_attest.py': 4,

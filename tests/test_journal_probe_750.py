@@ -948,7 +948,7 @@ class WebJournalTests(WebProbeCase):
         self.decides.clear()
         reply = k.web_acquire(self.harness, self.token, 'K2', head=k.COMMIT_1)
         self.assertEqual(reply.status, 200, reply.data)
-        self.assertEqual(len(self.decides), 1)
+        self.assertTrue(self.decides)          # once before the journal, once with the slot (kittrial-eu96)
 
     def test_catch_width(self):
         """M71: slot_identity appends 409 for OperationJournalUnknown only."""
@@ -1086,7 +1086,9 @@ class WalWithoutShmWebTests(WebProbeCase):
 
     def test_cache_hit_is_not_probed(self):
         """An exact receipt hit replays before the probe, by design (§3.3.2 "Who it applies to")."""
-        first, _request = self.first_acquire('K')
+        # The slot stays held: a stored answer goes out only to its holder (kittrial-eu96).
+        first = k.web_acquire(self.harness, self.token, 'K', head=k.COMMIT_1)
+        self.assertEqual(first.status, 200, first.data)
         import http_authority as authority
         calls = []
         real = authority.OperationJournal.peek

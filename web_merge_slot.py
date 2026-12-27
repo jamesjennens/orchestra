@@ -33,7 +33,9 @@ FIELDS = {'check': set(), 'acquire': {'task', 'target'}, 'release': set(),
 #: task is a different acquisition, and a stale page must not release it. Optional so an
 #: older named client (holder only) keeps working with the holder-only comparison.
 #: An acquire may name the head being merged (kittrial-5bb.750), and so may its gate-check.
-OPTIONAL = {'force-release': {'expected_task'}, 'acquire': {'head'}, 'gate-check': {'head'}}
+#: A gate-check that names the ``target`` too asks, after the gate, whether the caller holds the slot
+#: for exactly this acquire now (kittrial-eu96).
+OPTIONAL = {'force-release': {'expected_task'}, 'acquire': {'head'}, 'gate-check': {'head', 'target'}}
 #: The context keys: the legacy shape, and the extended shape with an optional head.
 CONTEXT_KEYS = {'holder', 'task', 'target'}
 
@@ -58,7 +60,7 @@ def validate(payload):
                 merge_gate.check_head(payload['head'])
             except ValueError as error:
                 raise SlotError(422, str(error)) from None
-    if operation == 'acquire':
+    if 'target' in payload:
         text(payload['target'], 'target', 160)
         plain(payload['target'], 'target')
     if operation == 'gate-set' and type(payload['premerge_requires_head']) is not bool:
@@ -173,6 +175,38 @@ def snapshot(run, project, *, repair=False):
         if 'head' in context:
             result['context']['head'] = context['head']
     return result
+
+
+#: Said to a repeated acquire when nobody holds the slot any more (kittrial-eu96); %s names the key.
+NOT_HELD = ('You no longer hold the merge slot: nobody holds it now. To acquire it again, send a new acquire '
+            'with a new %s.')
+
+
+def other_holder(run, project, actor, task, target, head, key='Idempotency-Key'):
+    """Before a stored acquire answer goes out again: who else holds the slot now, or ``None`` (kittrial-eu96).
+
+    The stored answer says "yours" as of the first acquire. ``None`` means that ``actor`` holds the slot at this
+    moment for this ``task``, ``target`` and ``head`` (lowercase, or ``None``), and only then may that answer go
+    out. They are compared as a new acquire compares them (``coordination.context_identity``): the slot can have
+    been given back and taken anew for something else. Held by the actor for something else, or with no context
+    recorded, is the refusal a new acquire gets; a slot that nobody holds has a sentence of its own; a slot or
+    context that cannot be read is an error, never a holder. The caller holds the project lock and has judged the
+    merge gate already: a repeat that the gate refuses reads no slot (kittrial-5bb.750, D01).
+    """
+    slot = snapshot(run, project)
+    holder = slot['holder']
+    if slot['available'] != (holder is None):
+        raise SlotError(503, 'The native merge-slot state is inconsistent; ask an installation operator to inspect it.')
+    if holder is None:
+        raise SlotError(409, NOT_HELD % key)
+    if holder != actor:
+        return holder
+    context = slot['context'] or {}
+    if 'target_omitted_chars' in context:                       # shown cut; compared whole
+        context = _read_context(Path(project) / '.merge-context.json')
+    if coordination.context_identity(context) != (actor, task, target, head):
+        raise SlotError(409, coordination.HELD_DIFFERENTLY)
+    return None
 
 
 def valid_context(context):

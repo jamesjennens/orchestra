@@ -285,7 +285,18 @@ The project page has take/release controls and shows the holder by name with the
 | `POST .../merge-slot/force-release` | `expected_holder`, `reason` (nonblank, at most 1000 characters, plain text), optional `expected_task` (the task the caller saw held) | signed-in owner or superuser (`project.admin`) |
 | `POST .../merge-slot/create` | empty; explicit creation or shape repair | signed-in owner or superuser (`project.admin`) |
 
-Every write requires an `Idempotency-Key`. Reuse the identical key and body after an uncertain response. The endpoint compares the expected native holder under the project lock immediately before forced release, and, when the request names `expected_task`, the task of the current acquisition too: a holder who released and took the slot again for another task answers 409, so a stale page cannot release the new acquisition (the page always sends the task it shows; a caller that omits it gets the holder-only comparison). An exact confirmed retry returns the original result and does not release a later holder. Forced release remains possible when the old credential is expired, revoked or deleted: the owner acts under their own identity. Agents, including an owner's granted agent, never force-release or create/repair. Reads and acquisitions never create a missing slot silently. Missing, damaged or unread slot/context returns a distinct 503 recovery sentence; forbidden authority is 403 (an unreachable project remains 404), invalid fields/bounds are 422 (a `target` or `reason` that is not plain text included: the rule of the service's other reason fields, which refuses control characters other than tab, newline and carriage return, and bidi, zero-width, C1, tag and variation-selector characters; kittrial-5bb.268 item 7), holder/context conflicts are 409, and confirmed operations are 200.
+Every write requires an `Idempotency-Key`. Reuse the identical key and body after an uncertain response. The endpoint compares the expected native holder under the project lock immediately before forced release, and, when the request names `expected_task`, the task of the current acquisition too: a holder who released and took the slot again for another task answers 409, so a stale page cannot release the new acquisition (the page always sends the task it shows; a caller that omits it gets the holder-only comparison). An exact confirmed retry returns the original result and does not release a later holder; an acquire sent again is judged first (below). Forced release remains possible when the old credential is expired, revoked or deleted: the owner acts under their own identity. Agents, including an owner's granted agent, never force-release or create/repair. Reads and acquisitions never create a missing slot silently. Missing, damaged or unread slot/context returns a distinct 503 recovery sentence; forbidden authority is 403 (an unreachable project remains 404), invalid fields/bounds are 422 (a `target` or `reason` that is not plain text included: the rule of the service's other reason fields, which refuses control characters other than tab, newline and carriage return, and bidi, zero-width, C1, tag and variation-selector characters; kittrial-5bb.268 item 7), holder/context conflicts are 409, and confirmed operations are 200.
+
+**An acquire sent again with the same key** is answered with the stored answer only while the caller still holds the slot for the task, target and head of the request (kittrial-eu96). The merge gate is judged first, and a repeat that it refuses reads no slot. Then, under the same project lock, the slot is read, also when the first outcome was unknown and the stored answer comes from the endpoint's journal:
+
+- the caller holds it for that task, target and head: the stored answer;
+- somebody else holds it, or the caller holds it for another task, target or head: 409 with the sentence a new acquire gets;
+- nobody holds it: 409 "You no longer hold the merge slot: nobody holds it now. To acquire it again, send a new acquire with a new Idempotency-Key.";
+- the slot or its context cannot be read: an error.
+
+This is judged before anything records a success: a refused repeat adds no `committed` entry to the audit, and the stored answer is kept for the next try. If the first outcome was unknown, its `committed` entry is written when the answer goes out.
+
+The host's `coordinate` merge-acquire follows the same rule when a request with an `operation_id` is sent again: with another holder it answers `{"acquired": false, "holder": ...}` as a new acquire does.
 
 **A held slot whose `.merge-context.json` cannot be read cannot be freed over the web.** The read answers 503 ("Merge-slot context cannot be read"), so the page shows no force-release, and the host route (`coordinate` merge-release) reads the same file and refuses too. It needs the host: an installation operator moves the unreadable `projects/PROJECT/.merge-context.json` aside (keep it; it is the record of who took the slot for what), after which the slot reads normally with no task shown, and a signed-in owner can force-release it from the page (or the holder can release it).
 
@@ -4607,7 +4618,9 @@ the notice or response fails, the operation remains uncertain. An exact retry ne
 repeats the update or restores an old holder. Inspect the canonical row, history and
 operation journal before attempting a fresh assignment intent. A committed replay
 returns its original result without changing a later assignee, and still requires
-current caller authority.
+current caller authority. When the assignment was to the caller itself or to a sub-label
+of it, the original result goes out only while that name still holds the task; otherwise
+the answer is the 409 of a repeated claim (kittrial-eu96).
 
 The Python client has `assignment_roster(project, limit, cursor)` and
 `assign_task(project, task, expected_assignee, assignee, reason, ...)`. Its named

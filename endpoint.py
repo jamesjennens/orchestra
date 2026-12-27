@@ -4122,7 +4122,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             return {'returncode':2,'stdout':'','stderr':str(error)+'\n','release_status':error.status}
     if action=='web-merge-slot':
         from http_authority import CAP_READ, CAP_COORDINATE, file_lock
-        from web_merge_slot import SlotError, validate as slot_validate, apply as slot_apply
+        from web_merge_slot import SlotError, other_holder, validate as slot_validate, apply as slot_apply
         from review_workflow import CoordinatorRuleRefusal
         import merge_gate
         args=request.get('args',[])
@@ -4218,15 +4218,21 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         slot_authority()
                         return slot_effect()
                 if operation=='gate-check':
-                    # kittrial-5bb.750: the replay guard's read. No identity, no reservation and
-                    # no slot read: the decision a fresh web acquire gets, under the locks.
+                    # kittrial-5bb.750: the replay guard's read. No identity and no reservation:
+                    # the decision a fresh web acquire gets, under the locks. Only after the gate has
+                    # allowed it, and only when the target is named, the slot is read in the same step:
+                    # a refused repeat reads no slot (kittrial-eu96).
                     if authority_config is None:raise SlotError(403,'Verified web authority required for the merge-gate check')
                     with file_lock(authority_config.lock):
                         slot_authority()
                         decision=gate_decision()
+                        if 'target' in payload:
+                            holder=other_holder(runner,path,actor,payload['task'],payload['target'],decision.head)
+                            if holder is not None:raise SlotError(409,'The merge slot is held by '+holder)
                     return {'returncode':0,'stderr':warning_text(run_warnings),
                             'stdout':json.dumps({'allowed':True,'head':decision.head,
-                                                 'approved_head':decision.approved_head})+'\n'}
+                                                 'approved_head':decision.approved_head,
+                                                 **({'held':True} if 'target' in payload else {})})+'\n'}
                 if not request.get('operation_id'):
                     raise SlotError(422,'A stable operation identity is required for a merge-slot write')
                 answer=guarded_write(root,request,journal_path(path),slot_effect,
@@ -4726,6 +4732,22 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             except CoordinatorRuleRefusal as error:
                 acquire_refusals.append(error)
                 raise
+        def repeated_acquire(answer):
+            # kittrial-eu96: the journal's kept answer to a merge-acquire says "acquired" as of the
+            # first request. The gate has allowed the repeat (`acquire_identity`); under the same lock
+            # it goes out only while the actor holds the slot for the same task, target and head.
+            # Otherwise the repeat gets what a new acquire gets, and the kept answer stays in the
+            # journal. A kept answer that says `acquired: false` never gave the slot and is not judged.
+            try:said=record_json.loads(answer.get('stdout') or '')
+            except ValueError:said=None
+            if isinstance(said,dict) and said.get('acquired') is False:return answer
+            from web_merge_slot import other_holder
+            try:holder=other_holder(runner,path,actor,payload['task'],payload['target'],
+                                    acquire_decisions[-1].head,'operation_id')
+            except ValueError as error:raise ValueError(str(error)) from None
+            if holder is None:return answer
+            return {'returncode':0,'stdout':json.dumps({'acquired':False,'holder':holder},ensure_ascii=False)+'\n',
+                    'stderr':warning_text(run_warnings)}
         def lifecycle_effect():
             if action=='lifecycle':
                 lifecycle_operators=configured_operators(root)
@@ -4805,6 +4827,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     if not merge_gate.is_marked(refusal):
                         raise refusal
                     answer.update(gate_marker(refusal))
+                if isinstance(answer,dict) and answer.get('replayed') is True:
+                    return repeated_acquire(answer)
                 return answer
         except CoordinatorRuleRefusal as error:
             if not (merge_acquire and merge_gate.is_marked(error)):

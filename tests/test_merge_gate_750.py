@@ -661,7 +661,7 @@ class WebGateTests(WebCase):
 
 @NEEDS_ENDPOINT
 class ReplayTests(WebCase):
-    """M29, M48: every cache and journal hit re-decides, with zero slot probes."""
+    """M29, M48: every cache and journal hit re-decides, and a refused one makes no slot probe."""
 
     def world_changes(self):
         def revision():
@@ -696,8 +696,7 @@ class ReplayTests(WebCase):
         self.assertEqual(again.status, 200, again.data)
         self.assertEqual(again.data, first.data)
         self.assertEqual(len(self.events()), 1)
-        self.assertEqual((self.native.slot_probes(), self.native.takes(), self.spy.opens), (0, 0, []),
-                         'an allowed receipt replay read the slot (M29) ' + MARK)
+        self.assertEqual(self.native.takes(), 0)       # allowed: the slot is read after the gate (kittrial-eu96)
         for code, change in self.world_changes():
             with self.subTest(change=code):
                 self.fresh()
@@ -733,7 +732,7 @@ class ReplayTests(WebCase):
             again = self.acquire('res', head=COMMIT_1)
         self.assertEqual(again.status, 200, again.data)
         self.assertEqual(len(self.events()), 1)
-        self.assertEqual((self.native.slot_probes(), self.native.takes()), (0, 0))
+        self.assertEqual(self.native.takes(), 0)       # allowed: the slot is read after the gate (kittrial-eu96)
         for code, change in self.world_changes() + (('head-required', None),):
             with self.subTest(change=code):
                 self.fresh()
@@ -810,7 +809,7 @@ class ReplayTests(WebCase):
         again = self.host(operation_id='host-ok', head=COMMIT_1)
         self.assertIs(again.get('replayed'), True, again)
         self.assertEqual(again['stdout'], first['stdout'])
-        self.assertEqual((self.native.slot_probes(), self.native.takes()), (0, 0))
+        self.assertEqual(self.native.takes(), 0)       # allowed: the slot is read after the gate (kittrial-eu96)
 
 
 @NEEDS_ENDPOINT
@@ -1421,7 +1420,7 @@ class JournalLegTests(WebCase):
         request, answer = self.last_endpoint('acquire')
         self.assertIsNotNone(answer, 'the replay never reached the endpoint journal (C-R750S2-06) ' + MARK)
         self.assertIs(answer.get('replayed'), True, 'the endpoint answer was not a journal replay ' + MARK)
-        self.assertEqual((self.native.slot_probes(), self.native.takes()), (0, 0))
+        self.assertEqual(self.native.takes(), 0)       # allowed: the slot is read after the gate (kittrial-eu96)
         self.assertEqual(len(self.events()), 1)
 
     def test_journal_leg_refuses_a_non_exact_task_row(self):

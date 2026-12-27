@@ -677,6 +677,8 @@ SERVER_TIME_HEADER = 'X-Server-Time'
 #: ``judged`` is True while a mutation runs whose kept answer is judged after it (``check_kept_answer``). A backend
 #: that would copy a kept answer into another store then leaves that step in ``keep`` instead, and it is
 #: taken only when the answer goes out.
+#: ``answer`` is the old answer that a ``replay_check`` is judging, for a check whose rule depends on what the
+#: answer says; it is set directly before each check (kittrial-eu96).
 WRITTEN = threading.local()
 
 #: Seconds before the end of its time from which a stored answer no longer counts as kept (kittrial-xdik).
@@ -733,15 +735,18 @@ MERGE_REPLAY_UNDECIDED = ('The merge gate gave no affirmative decision for %s, s
                           'answer is not replayed. Nothing was done; retry.')
 
 
-def merge_acquire_decision_allows(decision, head):
+def merge_acquire_decision_allows(decision, head, held=False):
     """Whether a decoded ``gate-check`` reply ALLOWS the acquire of ``head`` (fail closed).
 
     The reply must be an object with ``allowed`` exactly ``True`` and both ``head`` and
     ``approved_head`` members. For a headless request both are ``None``; for a headed one
     both are the requested head, lowercased, as the gate pins it. Anything else is no
-    decision.
+    decision. When the request asked whether the caller holds the slot (``held``), the
+    reply must say so too (kittrial-eu96).
     """
     if not isinstance(decision, dict) or decision.get('allowed') is not True:
+        return False
+    if held and decision.get('held') is not True:
         return False
     if 'head' not in decision or 'approved_head' not in decision:
         return False
@@ -5378,18 +5383,24 @@ class EndpointBackend:
         if sentence:
             raise conflict(sentence)
 
-    def merge_acquire_replay_guard(self, principal, project_id, task_id, head=None):
+    def merge_acquire_replay_guard(self, principal, project_id, task_id, head=None, target=None):
         """The merge gate, judged again before a stored acquire answer is replayed (kittrial-5bb.750).
+
+        With the acquire's ``target`` the slot is judged too, after the gate has allowed the acquire and
+        under the same lock: the caller must hold it NOW, for this task, target and head (kittrial-eu96).
+        Both callers that give a stored answer name it. Without it only the gate is judged.
 
         One read-only ``gate-check`` through the endpoint: the decision a fresh web acquire
         gets (the installation rules, the exact task, the setting, the hold, closure and the
-        approval of ``head``, sent as the original spelled it), under the project lock, with
-        no slot or context read. A refusal is the endpoint's ``merge_slot_status: 409``,
+        approval of ``head``, sent as the original spelled it), under the project lock. A
+        refusal of the gate reads no slot and no context. A refusal is the endpoint's ``merge_slot_status: 409``,
         which ``_run`` raises as ``conflict`` with the sentence; nothing is returned.
         """
         body = {'operation': 'gate-check', 'task': task_id}
         if head is not None:
             body['head'] = head
+        if target is not None:
+            body['target'] = target
         decision = self._run('web-merge-slot', project_id, self._actor(principal), [json.dumps(body)],
                              authority=authority_request(principal, project_id, CAP_COORDINATE,
                                                          now=self.service._expiry_now()),
@@ -5398,7 +5409,7 @@ class EndpointBackend:
         # exactly this request's head (None for a headless one) releases the stored answer;
         # anything else, a non-object, a missing or non-true ``allowed``, another head, fails
         # closed. The endpoint answers {'allowed': True, 'head', 'approved_head'} (endpoint.py).
-        if not merge_acquire_decision_allows(decision, head):
+        if not merge_acquire_decision_allows(decision, head, target is not None):
             failure = HttpError(503, 'unavailable', MERGE_REPLAY_UNDECIDED % task_id)
             failure.nothing_done = True
             raise failure
@@ -6132,7 +6143,9 @@ class EndpointBackend:
 
     # -- mutations -------------------------------------------------------------
     def invoke(self, route, principal, project_id, payload, key, target=None, authorize=None,
-               capability=None):
+               capability=None, judged_by_caller=False):
+        """One canonical write. ``judged_by_caller``: the caller itself judges an acquire's answer that the
+        result store had kept (``WRITTEN.stored``) before it records or sends it; else it is judged here."""
         if route not in self.ROUTES:
             raise ValueError('Unknown canonical route %r' % (route,))
         if route in self.UNRESOLVED:
@@ -6161,14 +6174,17 @@ class EndpointBackend:
             elif route == 'merge-slot.acquire':
                 # The stored answer belongs to its own request: compared exactly, BEFORE the gate
                 # (R3-02). A row from before the binding is never replayed unbound. Then the
-                # merge gate is judged again for the binding's task and head (D01).
+                # merge gate is judged again for the binding's task and head (D01), and with it the
+                # slot (kittrial-eu96): once, by the route when it says so, else here.
                 if 'binding' not in stored:
                     raise conflict('This merge-slot acquire result was stored before its request was recorded; '
                                    'reconcile the slot and retry with a fresh Idempotency-Key.')
                 binding = stored['binding']
                 if binding != self.merge_acquire_binding(payload):
                     raise conflict('Idempotency key reused with a different request payload')
-                self.merge_acquire_replay_guard(principal, project_id, binding['task_id'], binding['head'])
+                if not judged_by_caller:
+                    self.merge_acquire_replay_guard(principal, project_id, binding['task_id'], binding['head'],
+                                                    binding['target'])
             elif route in ('interfaces.verify','interfaces.report'):
                 body=dict(payload['body']);body['operation_id']=body.get('operation_id') or result_key
                 self.interface_verification_replay_guard(principal,project_id,body,trusted=route=='interfaces.verify')
@@ -10176,6 +10192,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if kind == 'replay':
                 if replay_check is not None:
                     ctx.authorize()
+                    WRITTEN.answer = response
                     replay_check()
                 # An exact retry must not re-deliver a one-time secret; the caller
                 # marks that with replay_status (200 metadata-only for issue routes).
@@ -10261,6 +10278,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         finally:
             WRITTEN.judged = False
         if check_kept_answer and WRITTEN.stored:
+            WRITTEN.answer = stored
             self._judge_kept_answer(replay_check, digest, fresh)
             if WRITTEN.keep is not None:
                 WRITTEN.keep()
@@ -14536,6 +14554,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             # signed-in project admin's own session may change it. Refused before the
             # idempotency store is touched.
             raise forbidden('Only a signed-in project administrator may change the merge-gate setting')
+        acquire = operation == 'acquire'
+        unrecorded = []
         def write():
             self._merge_slot_backend()
             if ctx.idempotency_key is None:
@@ -14555,7 +14575,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             payload['actor'] = self.service.bind_actor(ctx.principal, None)
             result = self.backend.invoke('merge-slot.' + operation, ctx.principal, ctx.params['pid'],
                                          payload, ctx.idempotency_key, target=ctx.route_target,
-                                         authorize=ctx.authorize, capability=capability)
+                                         authorize=ctx.authorize, capability=capability,
+                                         **({'judged_by_caller': True} if acquire else {}))
             metadata.update({key: result.get(key) for key in
                              ('operation_id', 'actor', 'task_id', 'holder_before', 'holder_after', 'reason')})
             if operation == 'acquire':
@@ -14564,6 +14585,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                 metadata.update({'old_value': result.get('old_value'),
                                  'new_value': result.get('premerge_requires_head'),
                                  'previous_trimmed': bool(result.get('previous_trimmed'))})
+            if acquire and WRITTEN.stored:
+                # An answer that was kept (the endpoint's journal, the service's result store): it is
+                # judged first, and ``replay_check`` records it once it may go out (kittrial-eu96).
+                unrecorded.append(result)
+            else:
+                record(result)
+            return result, result
+        def record(result):
             with self.service.store.lock:
                 # A crash after the audit save but before the HTTP receipt leaves
                 # the canonical identity reconcilable. Do not append another
@@ -14581,23 +14610,29 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self.service.store.save()
                 except (OSError, TimeoutError):
                     raise UncertainOutcome() from None
-            return result, result
         # Persist the audit before the HTTP receipt. A lost canonical response
         # reconciles through the existing guarded receipt, with its original
         # before/after holder metadata, without releasing a later holder.
         def replay_check():
             # kittrial-5bb.750 (D01): an HTTP receipt replay of an acquire is judged by the merge
-            # gate again (its original task and head), never by a slot read. r2 (C-R750S2-01):
+            # gate again (its original task and head), and only when the gate allows it by the slot:
+            # the caller must hold it for the same acquire now (kittrial-eu96). r2 (C-R750S2-01):
             # a backend that cannot judge it (no guard) refuses; the stored success is never
             # returned without a current affirmative decision.
-            if operation == 'acquire':
+            if acquire:
                 guard = getattr(self.backend, 'merge_acquire_replay_guard', None)
                 if not callable(guard):
                     raise not_implemented(MERGE_REPLAY_NO_GUARD)
-                guard(ctx.principal, ctx.params['pid'], ctx.payload['task_id'], ctx.payload.get('head'))
+                guard(ctx.principal, ctx.params['pid'], ctx.payload['task_id'], ctx.payload.get('head'),
+                      ctx.payload['target'])
+                try:
+                    while unrecorded:
+                        record(unrecorded.pop())
+                except UncertainOutcome:
+                    raise HttpError(503, 'uncertain', self.UNCERTAIN) from None
         return self._mutate(ctx, 'merge-slot.' + operation, ctx.params['pid'], write,
                             capability=capability, serialize=False, canonical=True,
-                            audit_success=False, replay_check=replay_check)
+                            audit_success=False, replay_check=replay_check, check_kept_answer=acquire)
 
     def _followon_write(self, ctx, operation):
         """Record or withdraw the coordinator's hand-back (kittrial-5bb.343).
@@ -18857,8 +18892,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                 with self.service.claim_gate(expected):
                     return write()
             return write()
+        def still_held():
+            # A kept answer that gave the task to the caller itself (or to a sub-label of it) says
+            # "yours", as a claim's does, so it goes out only while that name holds the task
+            # (kittrial-eu96). The answer names the assignee: a request may have used a display name.
+            # An assignment to somebody else is a record of what was done and is answered as it was.
+            answer = WRITTEN.answer
+            assigned = answer['assignee'] if isinstance(answer, dict) and 'assignee' in answer else payload['assignee']
+            if claim_limit.actor_holds(assigned, self.service.bind_actor(ctx.principal, None)):
+                self._refuse_claim_not_held(ctx.params['pid'], ctx.params['tid'], assigned)
         return self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
-                            serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']})
+                            serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']},
+                            replay_check=still_held,check_kept_answer=True)
 
     TASK_CHILD_FIELDS = ('title', 'description', 'type', 'assignee', 'priority')
 
