@@ -1,9 +1,11 @@
-"""Round 2 of kittrial-x6yr: what the outside review found in P14 and in ``run_evidence.review_chain`` (F1, F2, F3, F6).
+"""Round 2 of kittrial-x6yr: what the outside review found in P14 and in ``run_evidence.review_chain`` (F1, F2, F3, F6),
+and what the review of that round found (O-X6R2-01, -02, -03).
 
 P14 is ``tools/strict_canonical_endpoint.py``. As in ``test_x6yr_2lqz_followups``, one request goes to it and to ``endpoint.py``.
 """
 import contextlib
 import functools
+import hashlib
 import io
 import json
 import os
@@ -21,13 +23,18 @@ for folder in (str(ROOT), str(ROOT / 'tests')):
 
 import admin
 import briefing
+import capability_records
 import delegations
 import http_authority
 import lifecycle
 import proposal_records
 import recovery
+import reference_records
+import reserved_comments
 import review_workflow as rw
 import run_evidence
+import test_capability_records as capability
+import test_reference_records as reference
 import test_run_evidence_tested_2lqz as s4
 import test_x6yr_2lqz_followups as r1
 import work
@@ -65,6 +72,18 @@ class RawFlags(r1.Both):
                     self.assertEqual(self.stored(), [])
         self.assertEqual(list((self.root / 'raw').iterdir()), [], 'refused before the text is put in a file')
 
+    def test_a_record_beside_such_a_flag_is_refused_for_the_flag(self):
+        """O-X6R2-03: both checks refuse this request, and the endpoint's refusals of flags come first."""
+        for body in self.BODIES:
+            for tail in (['--author', 'x'], ['--file=/x']):
+                request = {'project': 'pp', 'actor': WORKER, 'action': 'bd', 'args': ['comments', 'add', TASK, body] + tail}
+                with self.subTest(body=body[:30], tail=tail):
+                    ours, theirs = self.refusal(self.raw, request), self.refusal(self.real, request)
+                    self.assertIsNotNone(theirs)
+                    self.assertEqual(ours, theirs)
+                    self.assertEqual(self.stored(), [])
+        self.assertEqual(list((self.root / 'raw').iterdir()), [], 'refused before the text is put in a file')
+
     def test_a_plain_attachment_is_still_kept(self):
         for flag in ('--file', '-f'):
             self.assertIsNone(self.refusal(self.raw, {
@@ -80,8 +99,8 @@ class RawFlags(r1.Both):
                     strict.materialize(['comments', 'add', TASK, value], {}, str(self.root))
 
 
-class Unreadable(r1.Both):
-    """F2: a configuration file that cannot be opened is the server's fault, while nothing was written."""
+class Program(r1.Both):
+    """P14 as a program: one request on its standard input, one answer printed."""
 
     def setUp(self):
         super().setUp()
@@ -109,6 +128,37 @@ class Unreadable(r1.Both):
                 contextlib.redirect_stdout(printed):
             strict.main()
         return json.loads(printed.getvalue())
+
+
+class OlderKit(Program):
+    """O-X6R2-01: P14 serves an older checkout too (``STRICT_ENDPOINT_CODE_DIR``), one without ``attachment_value_refusal``."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, reserved_comments, 'attachment_value_refusal', reserved_comments.attachment_value_refusal)
+        del reserved_comments.attachment_value_refusal
+
+    def commented(self, text, name):
+        """P14's answer to one raw comment, and the texts it added."""
+        def texts():
+            return [each['text'] for each in strict.load(self.root / 'canonical.json')['rows'][0]['comments']]
+        before = texts()
+        answer = self.here({'project': 'pp', 'actor': WORKER, 'action': 'bd', 'args': ['comments', 'add', TASK, text],
+                            'operation_id': name})
+        return answer, texts()[len(before):]
+
+    def test_a_plain_comment_is_kept_and_a_record_is_refused(self):
+        answer, added = self.commented(WORDS, 'op-plain')
+        self.assertEqual((answer['returncode'], added), (0, [WORDS]), answer)
+        for number, body in enumerate(r1.ReservedComments.BODIES):
+            with self.subTest(body=body[:30]):
+                answer, added = self.commented(body, 'op-%d' % number)
+                self.assertEqual((answer['returncode'], added), (2, []), answer)
+                self.assertIn('Refusing raw ', answer['stderr'])
+
+
+class Unreadable(Program):
+    """F2: a configuration file that cannot be opened is the server's fault, while nothing was written."""
 
     def closed(self):
         """The read of that one file fails as it does for a file closed to this user."""
@@ -152,6 +202,18 @@ class Unreadable(r1.Both):
                     self.marked(self.here(request))
                 answer = self.here(request)
                 self.assertEqual(answer['returncode'], 0, answer)
+
+    def test_a_file_nested_too_deeply(self):
+        """O-X6R2-02: the kit's reader raises a RecursionError for it, which is no fault of the request either."""
+        for request in self.requests():
+            with self.subTest(action=request['action']):
+                self.configure(None, '{"password":"x","operators":' + '[' * 100 + ']' * 100 + '}')
+                answer = self.here(request)
+                self.assertEqual((answer['returncode'], answer.get('fault')), (2, 'configuration'), answer)
+                self.assertIn('nested too deeply', answer['stderr'])
+                self.configure([OPERATOR])
+                answer = self.here(request)
+                self.assertEqual(answer['returncode'], 0, answer)       # the same operation_id: the reservation was released
 
     def failing(self, error, write=False):
         """The lifecycle writer fails with ``error``, before or after a native write."""
@@ -265,6 +327,38 @@ class SameList(r1.Both):
              'target': {'kind': 'requirement-new'}, 'text': 'Charts must be reproducible.', 'rationale': 'Two runs disagree.',
              'evidence': ['https://example.invalid/17'], 'attachments': []}, WORKER, self.tracker, self.project, [OPERATOR])
         self.both_say(self.request('proposal', ['get', made['key']], REVIEWER), lambda told: told['deciders'], ['person:ann'], [])
+
+    def accepted(self, records, entry):
+        """``entry`` as the draft and its acceptance, written by the operator."""
+        self.tracker = Store(self.root)
+        records.apply_native(dict(entry, operation='draft', acceptance_state='accepted', acceptance=reference.acceptance()),
+                             OPERATOR, self.tracker, self.project, operator=True, operators=[OPERATOR])
+
+    def test_a_reference_is_accepted_while_its_operator_is_listed(self):
+        self.accepted(reference_records, reference.entry())
+        self.both_say(self.request('ref', ['get', 'calendar.trading'], WORKER), lambda told: told['state'], 'accepted', 'draft-only')
+
+    def test_a_capability_is_accepted_while_its_operator_is_listed(self):
+        self.accepted(capability_records, capability.entry())
+        self.both_say(self.request('capability', ['get', 'review.structured-contribution'], WORKER),
+                      lambda told: told['state'], 'accepted', 'draft-only')
+
+    def test_a_trace_shows_a_design_as_selected_while_its_operator_is_listed(self):
+        text, key = '<!-- design-v1\nscope: charts\nstatus: selected\n-->\n# Charts\n', 'design.charts'
+        self.tracker = Store(self.root)
+        self.tracker.author = WORKER
+        reference_records.apply_native(reference.entry(key=key, authority={
+            'type': 'repo-document', 'path': 'docs/design/CHARTS.md', 'commit': 'a' * 40,
+            'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}), WORKER, self.tracker, self.project, document=text)
+        row, _ = reference_records.anchor_for(reference_records.read_key_rows(self.tracker, key), key)
+        self.tracker.author = OPERATOR
+        reference_records.apply_native(
+            {'schema_version': 1, 'operation_id': 'accept-1', 'operation': 'accept', 'key': key, 'revision': 1,
+             'record_sha256': reference_records.existing_revisions(row)[1]['sha256'], 'acceptance_state': 'accepted',
+             'acceptance': reference.acceptance()}, OPERATOR, self.tracker, self.project, operator=True, operators=[OPERATOR])
+        self.both_say(self.request('trace', ['designs'], WORKER),
+                      lambda told: [(each['key'], each['selected']) for each in told['rows']],
+                      [('design.charts', True)], [('design.charts', False)])
 
     def handoff(self):
         payload = {'schema_version': 1, 'operation': 'request', 'request_id': '0d6f2c1e-5b7a-4c3d-8e9f-0a1b2c3d4e5f', 'task': TASK, 'from_actor': WORKER,
