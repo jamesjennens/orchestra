@@ -19,6 +19,10 @@ P16 restore-new from an off-machine copy knows the failed parts of what was copi
     record speaks only for the pair whose coordination sidecar it names, and a later good copy ends the warning.
 P17 a later copy run keeps the entry of each copy that it leaves at the destination, while the sidecar there is the
     one the entry names; and backup-status.json decides after an own backup of the same sidecar that is newer.
+P18 an own backup is newer when its entry names the sidecar that is restored and the copy record that stands there,
+    whatever the clocks say; one from before the copy was put back is not.
+P19 a pair that fails leaves in standing what the last complete entry said of the pair that still stands, over any
+    number of nights, for the sidecar it names only; no command takes such an entry for complete.
 
 Everything goes through the commands (admin.py, office_service.health, office_verify) on a scratch runtime;
 bd and the native sync are stood in, so no database is needed.
@@ -1503,7 +1507,7 @@ class LaterRuns(OffMachineCopy):
 
     def here(self, name='alpha'):
         """``restore-new NAME fresh`` from this runtime's own ``backups/``."""
-        off, self.target = self.target, self.backups
+        off, self.target = getattr(self, 'target', None), self.backups
         try:
             return self.elsewhere(name)
         finally:
@@ -1555,19 +1559,6 @@ class LaterRuns(OffMachineCopy):
         self.own_backup('own', bad=['alpha'])
         self.assert_parts(self.here()[1], self.TASK_FILES)
 
-    def test_an_own_backup_that_is_not_later_does_not_decide(self):
-        for hours_ago in (48, 50):
-            with self.subTest(hours_ago=hours_ago):
-                self.night('first', task_files=['alpha'], hours_ago=48)
-                run = self.copy_record()
-                self.put_back()
-                self.own_backup('first', hours_ago=hours_ago)
-                record = self.record()                        # to the second, whatever the clock did meanwhile
-                if hours_ago == 48:
-                    record['projects'][0]['completed_at'] = self.copied('alpha', run)['generation']['completed_at']
-                    (self.backups / admin.BACKUP_STATUS_NAME).write_text(json.dumps(record), encoding='utf-8')
-                self.assert_parts(self.here()[1], self.TASK_FILES)
-
     def test_a_status_record_of_an_older_kit_does_not_decide(self):
         self.night('first', task_files=['alpha'], hours_ago=48)
         self.put_back()
@@ -1594,9 +1585,367 @@ class LaterRuns(OffMachineCopy):
                     admin.validate_backup_status(changed)
 
 
+class NoClock(LaterRuns):
+    """P18: which backup is the newer one, without a look at the time."""
+
+    def own_time(self, value):
+        """The own backup of alpha was made at ``value``, to the second."""
+        path = self.backups / admin.BACKUP_STATUS_NAME
+        record = self.record()
+        record['projects'][0]['completed_at'] = value
+        path.write_text(json.dumps(record), encoding='utf-8')
+
+    def test_the_answer_is_the_same_whatever_the_clock_says(self):
+        for own_fails in (True, False):
+            for clock, ahead in (('behind', -2), ('the same second', 0), ('ahead', 2), ('far ahead', 40)):
+                with self.subTest(own_fails=own_fails, clock=clock):
+                    self.night('first', task_files=[] if own_fails else ['alpha'], hours_ago=48)
+                    copied = self.copied('alpha')['generation']['completed_at']
+                    self.put_back()
+                    self.own_backup('first', task_files=['alpha'] if own_fails else [])
+                    self.own_time(stamp(admin.utc_epoch(copied) + ahead * HOUR))
+                    out, err = self.here()
+                    self.assertIn('completed_at in backups/backup-status.json', out)
+                    if own_fails:
+                        self.assert_parts(err, self.TASK_FILES)
+                    else:
+                        self.assertEqual(0, self.code, err)
+                    (self.backups / admin.BACKUP_COPY_RUN_NAME).unlink()
+
+    def test_an_own_backup_from_before_the_copy_was_put_back_does_not_decide(self):
+        """Neither one made with no copy record there, nor one made with that of another copy, earlier or later."""
+        put_back = ('alpha', 'alpha.coordination.json', admin.BACKUP_COPY_RUN_NAME)
+        for before in ('no copy record', 'another copy record'):
+            for hours_ago in (50, 48, 1):
+                with self.subTest(before=before, hours_ago=hours_ago):
+                    if before == 'no copy record':
+                        with contextlib.suppress(FileNotFoundError):
+                            (self.backups / admin.BACKUP_COPY_RUN_NAME).unlink()
+                    else:
+                        self.night('first', hours_ago=72)
+                        self.put_back(*put_back)
+                    self.night('first', task_files=['alpha'], hours_ago=48)
+                    self.own_backup('first', hours_ago=hours_ago)
+                    self.put_back(*put_back)
+                    self.assertEqual(self.copied('alpha')['generation']['coordination_sha256'],
+                                     self.record()['projects'][0]['coordination_sha256'])
+                    out, err = self.here()
+                    self.assert_parts(err, self.TASK_FILES)
+                    self.assertIn('completed_at in backups/backup-copy-run.json', out)
+
+    def test_an_own_backup_of_another_sidecar_does_not_decide(self):
+        """It names the copy record that stands there, but only the pair of the copy was put back again."""
+        self.night('first', task_files=['alpha'], hours_ago=48)
+        self.put_back()
+        self.own_backup('own', hours_ago=5)
+        self.here()
+        self.assertEqual(0, self.code)
+        self.put_back('alpha', 'alpha.coordination.json')
+        self.assert_parts(self.here()[1], self.TASK_FILES)
+
+    def test_the_same_copy_put_back_a_second_time_does_not_end_the_own_backup(self):
+        """The case docs/OPERATIONS.md names: nothing there tells it from the first time."""
+        self.night('first', task_files=['alpha'], hours_ago=48)
+        self.put_back()
+        self.own_backup('first', hours_ago=5)
+        self.put_back('alpha', 'alpha.coordination.json', admin.BACKUP_COPY_RUN_NAME)
+        self.here()
+        self.assertEqual(0, self.code)
+        self.put_back()                                       # with its backup-status.json the copy decides
+        self.assert_parts(self.here()[1], self.TASK_FILES)
+
+    def test_backup_records_the_copy_record_that_stands_there(self):
+        path = self.backups / admin.BACKUP_COPY_RUN_NAME
+        self.own_backup('first')
+        self.assertNotIn('copy_run_sha256', self.record()['projects'][0])
+        self.copy()
+        self.put_back(path.name)
+        self.own_backup('second', bad=['beta'])
+        record = self.record()
+        entries = {entry['name']: entry for entry in record['projects']}
+        self.assertEqual([sha(path)] * 2, [entries[name].get('copy_run_sha256') for name in ('alpha', 'gamma')])
+        self.assertNotIn('copy_run_sha256', entries['beta'])
+        for name, value in (('alpha', 'x'), ('alpha', None), ('alpha', 'A' * 64), ('alpha', 1), ('beta', 'a' * 64)):
+            with self.subTest(name=name, value=value):
+                changed = json.loads(json.dumps(record))
+                next(entry for entry in changed['projects'] if entry['name'] == name)['copy_run_sha256'] = value
+                with self.assertRaisesRegex(ValueError, name):
+                    admin.validate_backup_status(changed)
+        os.replace(str(path), str(path) + '.real')
+        for what, make in (('a link', lambda: path.symlink_to(path.name + '.real')), ('a folder', path.mkdir),
+                           ('a pipe', lambda: os.mkfifo(str(path)))):
+            with self.subTest(what):
+                make()
+                self.own_backup('third')
+                self.assertNotIn('copy_run_sha256', self.record()['projects'][0])
+                path.rmdir() if what == 'a folder' else path.unlink()
+
+    def test_a_restore_reads_the_copy_record_once(self):
+        self.night('first', task_files=['alpha'], interviews=['alpha'], hours_ago=48)
+        self.put_back()
+        good = (self.backups / admin.BACKUP_COPY_RUN_NAME).read_bytes()
+        self.own_backup('first', task_files=['alpha'], interviews=['alpha'])
+        import regular_file
+        real, seen = regular_file.open_regular, []
+
+        def opened(path, *more, **options):
+            if Path(path).name == admin.BACKUP_COPY_RUN_NAME:
+                seen.append(path)
+                if len(seen) > 1:
+                    Path(path).write_bytes(good + b' ')        # another record from the second read on
+            return real(path, *more, **options)
+        with mock.patch.object(regular_file, 'open_regular', side_effect=opened):
+            out, err = self.here()
+        self.assertEqual(1, len(seen))
+        self.assertIn('completed_at in backups/backup-status.json', out)
+        self.assert_parts(err, 'failed part of alpha: interviews (no space left on the disk)', self.TASK_FILES)
+
+
+class FailedNights(NoClock):
+    """P19: a night whose pair fails hides nothing of the pair that still stands, and makes nothing look better."""
+
+    def entry(self, name='alpha'):
+        return next(item for item in self.record()['projects'] if item['name'] == name)
+
+    def change(self, change):
+        path = self.backups / admin.BACKUP_STATUS_NAME
+        record = self.record()
+        change(record)
+        path.write_text(json.dumps(record), encoding='utf-8')
+        return record
+
+    def replace_sidecar(self):
+        path = self.backups / 'alpha.coordination.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text(encoding='utf-8')), generation='by hand')),
+                        encoding='utf-8')
+
+    def test_three_failed_nights_and_then_a_good_one(self):
+        self.own_backup('first', task_files=['alpha'], hours_ago=96)
+        self.assertNotIn('standing', self.entry())
+        good = self.entry()
+        for day, hours_ago in (('second', 72), ('third', 48), ('fourth', 24)):
+            self.own_backup(day, bad=['alpha'], hours_ago=hours_ago)
+            out, err = self.here()
+            self.assert_parts(err, self.TASK_FILES)
+            self.assertRegex(out, r'96 h 00 min old; completed_at in backups/backup-status\.json')
+            self.assertEqual('failed', self.entry()['status'])
+            self.assertEqual({'completed_at': good['completed_at'], 'coordination_sha256': good['coordination_sha256'],
+                              'failed_parts': [{'part': 'task files', 'reason': self.NEW}]}, self.entry().get('standing'))
+            admin.validate_backup_status(self.record(), writing=True)
+        self.own_backup('fifth')
+        self.assertNotIn('standing', self.entry())
+        self.here()
+        self.assertEqual(0, self.code)
+
+    def test_a_failed_night_after_a_good_one(self):
+        self.own_backup('first', hours_ago=48)
+        self.own_backup('second', bad=['alpha'], hours_ago=24)
+        out, err = self.here()
+        self.assertEqual(0, self.code, err)
+        self.assertNotIn('failed', out + err)
+        self.assertRegex(out, r'48 h 00 min old; completed_at in backups/backup-status\.json')
+        self.assertEqual([], self.entry().get('standing', {}).get('failed_parts'))
+
+    def test_the_interviews_copy_is_chosen_by_standing_too(self):
+        self.own_backup('first', interviews=['alpha'], hours_ago=48)
+        self.interviews('alpha.interviews.json', 'alpha.interviews.last-complete.json')
+        self.own_backup('second', bad=['alpha'])
+        out, err = self.here()
+        self.assert_parts(err, 'failed part of alpha: interviews (no space left on the disk)')
+        self.assertIn('from backups/alpha.interviews.last-complete.json', out)
+
+    def test_a_run_that_leaves_its_mark_in_the_sidecar(self):
+        """The last-complete copy is then the one that restore-new uses, and the one that stands."""
+        self.own_backup('first', task_files=['alpha'], hours_ago=48)
+        bundle = self.backups / 'alpha.coordination.json'
+        shutil.copy2(str(bundle), str(admin.last_complete_sidecar_path(self.root, 'alpha')))
+        bundle.write_text('{"schema_version": 1, "status": "pending"}', encoding='utf-8')
+        self.own_backup('second', bad=['alpha'])
+        self.assert_parts(self.here()[1], self.TASK_FILES)
+
+    def test_a_named_run_of_another_project_leaves_it(self):
+        self.own_backup('first', task_files=['alpha'], hours_ago=48)
+        self.own_backup('second', bad=['alpha'], hours_ago=24)
+        before = self.entry()
+        self.assertIn('standing', before)
+        self.own_backup('third', names=['beta'])
+        self.assertEqual(before, self.entry())
+        self.assert_parts(self.here()[1], self.TASK_FILES)
+
+    def test_a_sidecar_replaced_by_hand_between_two_nights(self):
+        for nights in (0, 1):
+            with self.subTest(failed_nights_before=nights):
+                self.own_backup('first', task_files=['alpha'], hours_ago=72)
+                for _ in range(nights):
+                    self.own_backup('second', bad=['alpha'], hours_ago=48)
+                    self.assertIn('standing', self.entry())
+                self.replace_sidecar()
+                self.own_backup('third', bad=['alpha'])
+                self.assertNotIn('standing', self.entry())
+                self.here()
+                self.assertEqual(0, self.code)
+
+    def test_standing_speaks_only_for_the_sidecar_it_names(self):
+        self.own_backup('first', task_files=['alpha'], hours_ago=48)
+        self.own_backup('second', bad=['alpha'])
+        self.assertIn('standing', self.entry())
+        self.replace_sidecar()
+        out, err = self.here()
+        self.assertEqual(0, self.code, err)
+        self.assertIn('the file time of backups/alpha.coordination.json', out)
+        (self.backups / 'alpha.coordination.json').unlink()   # and for none when there is none
+        self.here()
+        self.assertEqual(0, self.code)
+
+    def test_an_own_backup_after_the_put_back_and_then_a_failed_night(self):
+        for own_fails in (True, False):
+            with self.subTest(own_fails=own_fails):
+                self.night('first', task_files=[] if own_fails else ['alpha'], hours_ago=48)
+                self.put_back()
+                self.own_backup('first', task_files=['alpha'] if own_fails else [], hours_ago=50)
+                self.own_backup('second', bad=['alpha'])
+                self.assertEqual(sha(self.backups / admin.BACKUP_COPY_RUN_NAME),
+                                 self.entry().get('standing', {}).get('copy_run_sha256'))
+                out, err = self.here()
+                self.assertRegex(out, r'50 h 00 min old; completed_at in backups/backup-status\.json')
+                if own_fails:
+                    self.assert_parts(err, self.TASK_FILES)
+                else:
+                    self.assertEqual(0, self.code, err)
+                (self.backups / admin.BACKUP_COPY_RUN_NAME).unlink()
+
+    def test_standing_from_before_the_put_back_does_not_decide(self):
+        self.night('first', task_files=['alpha'], hours_ago=48)
+        self.own_backup('first', hours_ago=5)
+        self.put_back('alpha', 'alpha.coordination.json', admin.BACKUP_COPY_RUN_NAME)
+        self.own_backup('second', bad=['alpha'])
+        self.assertIn('standing', self.entry())
+        out, err = self.here()
+        self.assert_parts(err, self.TASK_FILES)
+        self.assertIn('completed_at in backups/backup-copy-run.json', out)
+
+    def test_status_records_without_the_new_fields(self):
+        def strip(*fields):
+            def change(record):
+                for entry in record['projects']:
+                    for field in fields:
+                        entry.pop(field, None)
+            return change
+        for kit, fields in (('978ab7fd', ['copy_run_sha256', 'standing']),
+                            ('an older one', ['copy_run_sha256', 'standing', 'coordination_sha256'])):
+            with self.subTest(kit):
+                self.night('first', task_files=['alpha'], hours_ago=48)
+                self.put_back()
+                self.own_backup('first', hours_ago=5)
+                admin.validate_backup_status(self.change(strip(*fields)), writing=True)
+                self.assert_parts(self.here()[1], self.TASK_FILES)              # the copy entry decides
+                (self.backups / admin.BACKUP_COPY_RUN_NAME).unlink()
+                out, err = self.here()                                          # no copy entry: as before
+                self.assertEqual(0, self.code, err)
+                self.assertIn('completed_at in backups/backup-status.json', out)
+                self.own_backup('first', task_files=['alpha'], hours_ago=5)
+                self.change(strip(*fields))
+                self.assert_parts(self.here()[1], self.TASK_FILES)
+                self.own_backup('second', bad=['alpha'])                        # this kit goes on from that record
+                self.assertEqual('coordination_sha256' not in fields, 'standing' in self.entry())
+                self.change(strip(*fields))
+                self.assertIn('the file time of', self.here()[0])
+                self.assertEqual(0, self.code)
+
+    def test_standing_makes_nothing_look_better(self):
+        self.own_backup('first', task_files=['alpha'], hours_ago=1)
+        self.own_backup('second', bad=['alpha'])
+
+        def answers():
+            target = Path(self.temp.name) / 'copy'
+            shutil.rmtree(str(target), ignore_errors=True)
+            result = [self.admin('backup-status', '--require-complete')[::2], self.admin('backup-status', '--require-clean')[::2],
+                      self.health(), self.admin('backup-copy', str(target), '--all-or-nothing')[::2],
+                      self.admin('backup-copy', str(target))[::2]]
+            copied = json.loads((target / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+            return result, [[item['name'] for item in copied[field]] for field in ('copied', 'skipped')]
+        self.assertIn('standing', self.entry())
+        result, projects = answers()
+        for code in [item[0] for item in result if isinstance(item[0], int)] + [result[2][1]]:
+            self.assertNotEqual(0, code)
+        self.assertIn(' backup=incomplete ', result[2][0])
+        self.assertEqual([['beta', 'gamma'], ['alpha']], projects)
+        self.change(lambda record: record['projects'][0].pop('standing'))
+        self.assertEqual((result, projects), answers())
+
+    def bad_standings(self):
+        good = self.entry().get('standing') or {}
+        part = {'part': 'task files', 'reason': 'x'}
+        yield 'nothing', None
+        yield 'a text', 'x'
+        yield 'a list', [good]
+        yield 'empty', {}
+        yield 'an unknown field', dict(good, pair='x')
+        for field in ('completed_at', 'coordination_sha256', 'failed_parts'):
+            yield 'without ' + field, {key: value for key, value in good.items() if key != field}
+        for field in ('completed_at', 'coordination_sha256', 'copy_run_sha256'):
+            for value in (None, 1, [], 'x', 'A' * 64):
+                yield '%s: %r' % (field, value), dict(good, **{field: value})
+        for value in (None, 'task files', part, ['task files'], [part, part], [dict(part, part='rooms')],
+                      [dict(part, part=[])], [{'part': 'task files'}], [dict(part, reason=' ')], [dict(part, reason=1)]):
+            yield 'failed_parts: %r' % (value,), dict(good, failed_parts=value)
+
+    def test_a_damaged_standing_makes_the_record_invalid(self):
+        self.own_backup('first', task_files=['alpha'], hours_ago=1)
+        self.own_backup('second', bad=['alpha'])
+        saved = self.record()
+        path = self.backups / admin.BACKUP_STATUS_NAME
+        target = str(Path(self.temp.name) / 'copy')
+
+        def answers():
+            def said(*argv):
+                try:
+                    code, out, err = self.admin(*argv)
+                except ValueError as refused:                  # how the command line says it: one line, no traceback
+                    code, out, err = 'refused', '', str(refused)
+                return code, bool(out), len(err.splitlines())
+            result = [said('backup-status'), said('backup-status', '--require-complete'), said('backup-copy', target)]
+            result += [self.health()[1], self.here() and self.code]
+            return result
+        self.change(lambda record: record['projects'][0].update(completed_at='x'))      # invalid before this field too
+        invalid = answers()
+        for what, value in self.bad_standings():
+            with self.subTest(what):
+                path.write_text(json.dumps(saved), encoding='utf-8')
+                record = self.change(lambda record: record['projects'][0].update(standing=value))
+                with self.assertRaisesRegex(ValueError, 'alpha'):
+                    admin.validate_backup_status(record)
+        for what, value in (('nothing', None), ('a part twice', dict(saved['projects'][0].get('standing') or {}, failed_parts=[
+                {'part': 'task files', 'reason': 'x'}] * 2))):
+            with self.subTest(commands=what):
+                path.write_text(json.dumps(saved), encoding='utf-8')
+                self.change(lambda record: record['projects'][0].update(standing=value))
+                self.assertEqual(invalid, answers())
+                self.own_backup('third', bad=['alpha'])        # the next run replaces it, and claims nothing from it
+                self.assertNotIn('standing', self.entry())
+
+    def test_a_complete_entry_has_no_standing_and_a_failed_one_no_completion_outside_it(self):
+        self.own_backup('first', task_files=['alpha'])
+        self.own_backup('second', bad=['alpha'])
+        record = self.record()
+        standing = self.entry().get('standing')
+        self.assertIsNotNone(standing)
+        changed = json.loads(json.dumps(record))
+        changed['projects'][1]['standing'] = standing
+        with self.assertRaisesRegex(ValueError, 'beta must not carry standing'):
+            admin.validate_backup_status(changed)
+        for field in ('completed_at', 'coordination_sha256', 'copy_run_sha256', 'pair', 'interviews', 'rooms'):
+            with self.subTest(field):
+                changed = json.loads(json.dumps(record))
+                changed['projects'][0][field] = standing.get(field, 'a' * 64)
+                with self.assertRaisesRegex(ValueError, 'Incomplete backup status for alpha must not carry'):
+                    admin.validate_backup_status(changed)
+
+
 # The classes reuse the helpers of their parents, not their tests.
 for _case, _parents in ((RestoreCodes, (RestoreSaysTheAge,)), (NightlyUnit, (CopyLeavesWhatIsBad,)),
-                        (OffMachineCopy, (RestoreCodes, NightlyUnit)), (LaterRuns, (OffMachineCopy,))):
+                        (OffMachineCopy, (RestoreCodes, NightlyUnit)), (LaterRuns, (OffMachineCopy,)),
+                        (NoClock, (LaterRuns,)), (FailedNights, (NoClock,))):
     for _name in [name for _parent in _parents for name in dir(_parent)
                   if name.startswith('test_') and name not in vars(_case)]:
         setattr(_case, _name, None)
