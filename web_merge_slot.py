@@ -159,13 +159,7 @@ def snapshot(run, project, *, repair=False):
               'context': None, 'missing': missing, 'damaged': damaged}
     if missing:
         return result
-    path = Path(project) / '.merge-context.json'
-    try:
-        context = _read_context(path) if path.exists() else None
-    except (ValueError, OSError):
-        raise SlotError(503, 'Merge-slot context cannot be read; an installation operator must inspect it before retrying.') from None
-    if context is not None and not valid_context(context):
-        raise SlotError(503, 'Merge-slot context has an invalid shape; an installation operator must inspect it before retrying.')
+    context = _checked_context(project)
     if context and context['holder'] == result['holder']:
         # An older host accepts an unbounded target. Show it with explicit omission,
         # without altering the saved context or weakening same-context acquisition.
@@ -203,10 +197,22 @@ def other_holder(run, project, actor, task, target, head, key='Idempotency-Key')
         return holder
     context = slot['context'] or {}
     if 'target_omitted_chars' in context:                       # shown cut; compared whole
-        context = _read_context(Path(project) / '.merge-context.json')
+        context = _checked_context(project) or {}
     if coordination.context_identity(context) != (actor, task, target, head):
         raise SlotError(409, coordination.HELD_DIFFERENTLY)
     return None
+
+
+def _checked_context(project):
+    """The project's recorded context, or ``None`` when there is none; one that cannot be read is a 503."""
+    path = Path(project) / '.merge-context.json'
+    try:
+        context = _read_context(path) if path.exists() else None
+    except (ValueError, OSError):
+        raise SlotError(503, 'Merge-slot context cannot be read; an installation operator must inspect it before retrying.') from None
+    if context is not None and not valid_context(context):
+        raise SlotError(503, 'Merge-slot context has an invalid shape; an installation operator must inspect it before retrying.')
+    return context
 
 
 def valid_context(context):

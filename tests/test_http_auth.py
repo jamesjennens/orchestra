@@ -552,7 +552,7 @@ class AuthCase(unittest.TestCase):
         body = request_hash({'title': 'one'})
         self.assertIsNone(self.service.idempotency_check(alex, project, 'tasks.create', 'k1', body))
         digest = self.service.idempotency_begin(alex, project, 'tasks.create', 'k1', body)
-        self.service.idempotency_commit(digest, 201, {'id': 'task_1'})
+        self.service.idempotency_commit(digest, 201, {'id': 'task_1'}, body_hash=body)
         self.assertEqual(('replay', 201, {'id': 'task_1'}),
                          self.service.idempotency_check(alex, project, 'tasks.create', 'k1', body))
         with self.assertRaises(HttpError) as caught:

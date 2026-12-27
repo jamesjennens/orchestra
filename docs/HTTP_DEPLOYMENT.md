@@ -294,13 +294,13 @@ Every write requires an `Idempotency-Key`. Reuse the identical key and body afte
 - nobody holds it: 409 "You no longer hold the merge slot: nobody holds it now. To acquire it again, send a new acquire with a new Idempotency-Key.";
 - the slot or its context cannot be read: an error.
 
-This is judged before anything records a success: a refused repeat adds no `committed` entry to the audit, and the stored answer is kept for the next try. If the first outcome was unknown, its `committed` entry is written when the answer goes out.
+This is judged before anything records a success: a refused repeat adds no `committed` entry to the audit, and the stored answer is kept for the next try. If the first outcome was unknown, its `committed` entry is written when the answer goes out, unless it is there already. When a key is free again, and what a 503 `uncertain` means, is in "The rules of a repeated request" below.
 
 The host's `coordinate` merge-acquire follows the same rule when a request with an `operation_id` is sent again: with another holder it answers `{"acquired": false, "holder": ...}` as a new acquire does.
 
 **A held slot whose `.merge-context.json` cannot be read cannot be freed over the web.** The read answers 503 ("Merge-slot context cannot be read"), so the page shows no force-release, and the host route (`coordinate` merge-release) reads the same file and refuses too. It needs the host: an installation operator moves the unreadable `projects/PROJECT/.merge-context.json` aside (keep it; it is the record of who took the slot for what), after which the slot reads normally with no task shown, and a signed-in owner can force-release it from the page (or the holder can release it).
 
-**The audit entry is written after the slot changes.** A server stopped between the two leaves the slot changed and no committed audit entry until the identical request (the same `Idempotency-Key` and body) is retried; the retry returns the original result and writes the one entry. The page keeps the key and offers "Retry the same request" after an uncertain answer, and says that it does not retry by itself.
+**The audit entry is written after the slot changes, and before the key is finished.** A server stopped after the slot changed leaves no committed audit entry until the identical request (the same `Idempotency-Key` and body) is retried; the retry writes the one entry, and returns the original result if that is still true (for an acquire: above). An entry that cannot be saved is answered 503 `uncertain`, with the same way on. The page keeps the key and offers "Retry the same request" after an uncertain answer, and says that it does not retry by itself.
 
 Use the named Python client methods `merge_slot`, `acquire_merge_slot`, `release_merge_slot`, `force_release_merge_slot` (with an optional `expected_task=`) and `create_merge_slot`; the CLI is `http_client.py merge-slot PROJECT read|acquire|release|force-release|create` with `--task/--target`, or `--expected-holder/--reason`, and `--idempotency-key` for stable retries. The browser's API keeps the key for an uncertain intent. Every confirmed slot write records project/task, authenticated actor, holder before/after and operation id in the web audit; refusals use the existing rejected/denied audit path. Effect, receipt and crash boundaries are in [HTTP_MUTATION_PERSISTENCE.md](HTTP_MUTATION_PERSISTENCE.md).
 
@@ -1936,32 +1936,48 @@ ID --claim`), which checks and writes in one step, so:
   a write for another claim to get between: bd does both in one transaction, and every
   write through the endpoint holds the project's lock besides.
 
-A refusal keeps nothing: the idempotency key is free and no audit entry of outcome
-`unknown` is written.
+A refusal of a new claim keeps nothing but its audit entry `rejected`: the idempotency key
+is free and no audit entry of outcome `unknown` is written.
 
 **A claim sent again with the same key** is answered with the stored answer only while the
 caller still holds the task (kittrial-xdik). The holder is read from the tracker at that
 moment, also when the first outcome was unknown and the stored answer comes from the
 endpoint's journal or the service's result store:
 
-- the caller holds it, closed by now or not: the stored answer, and nothing is written;
+- the caller holds it, closed by now or not: the stored answer, and the task is not written again;
 - somebody else holds it: 409, with the sentence and `held_by` a claim with a new key gets,
   but **without `candidates`**: the refusal of a repeat lists no other tasks to claim;
 - nobody holds it: 409 "You no longer hold this task: nobody holds it now. To claim it
   again, send a new claim with a new Idempotency-Key.";
 - the task cannot be read: an error, and the stored answer is kept for the next try.
 
-The service asks first whether an answer to the request is kept. If one is, the holder alone
-decides: the checks of a new claim (an open dependency, the `assigned` setting, the agent's
-claim limit, a requirement record) are not made by the web route. A refused repeat writes no
-audit entry and no wake receipt, and keeps the key. An answer with 60 seconds or less left of
-its time counts as none, and the request is then a new claim. If the stored answers cannot be
-read, the claim is answered 503 and nothing is written. The question itself writes nothing. So an
-endpoint journal that this kit has not migrated yet (an older schema, or only the old JSON file)
-counts as holding no answer; the endpoint migrates it later in the same claim, and an answer it then
-finds there is still judged by the holder. If the key's record is gone, a stored result still belongs
-to the actor name it was given to: a claim under another name with that key gets 409 "Idempotency key
-reused with a different request payload".
+**The rules of a repeated request** (kittrial-xdik, kittrial-eu96). They hold for the claim, for taking
+the merge slot and for assigning a task to yourself; the last two hold for every write that the
+endpoint carries out (creating or changing a task, a comment, a release and so on):
+
+1. *Who holds the task now decides.* The service reads the task directly before it writes. If you hold
+   it then, and it is not open, your claim is answered 200 and nothing else is asked. Everybody else
+   makes a new claim, which is judged by all its checks at that moment: a record that is no task, a
+   requirement record, an open dependency, the `assigned` setting and an agent's claim limit. A task
+   that was taken from you while your request was on its way is therefore not claimed past them.
+2. *An old answer is sent again only if it is still true.* Before it goes out, the service looks who
+   holds the task or the slot. A refused repeat changes nothing: no time of a last write, no wake
+   receipt, no `committed` entry. The old answer is kept for a later try. Somebody who does not hold the
+   task and whom a check of a new claim refuses gets the sentence of that check, and a `rejected` entry.
+3. *A key is free again only after a refusal.* If your request was refused (an answer of 4xx) before
+   anything was written, and no other request came with the same key meanwhile, you can use the key
+   for something else. After every other error, also a 503 that says that nothing was changed, the key
+   still belongs to that request: send the same request again. Another content under it is answered 409 "Idempotency key reused with a
+   different request payload", also when only the stored result is left of the first request.
+4. *The audit entry is saved first, then the key is finished.* If either fails, the answer is 503
+   `uncertain`, although the write may have been carried out. Send the same request again with the same
+   key: it gets the answer, and the audit has one `committed` entry for the write, not two. The
+   search for an entry looks at the audit entries that are kept, the last 10,000.
+
+A claim under another name than the one the key was used for gets 409 "Idempotency key reused with a
+different request payload". On the host, `bd update TASK --claim` sent again with an operation identity
+of your own is answered from the endpoint's journal without a look at who holds the task now
+(kittrial-7533): read the task before you rely on that answer.
 
 **Taking a task over** is a separate, explicit act and has no web route today. An
 owner who needs a task moved asks the project's coordinator, who reassigns it on the
@@ -2116,7 +2132,8 @@ still a refusal (nothing is written, no mark is kept, the idempotency key stays 
 the set-up step and the read-only `merge-slot-report` tell the two apart, because they read
 the slot itself and answer `unknown`/`unreadable` for a project they cannot read where a
 genuinely slotless one is `missing`.
-The same answer at use is the same 503, never 422. A
+The same answer at use is the same 503, never 422; there a key of a write that the endpoint
+carries out stays with its request, which can be sent again ("The rules of a repeated request"). A
 superuser may pass `"allow_actor": true` together with `"allow_actor_reason"` -- 1 to 500
 characters saying WHY, which must pass the kit's plain-text rule (`guidance`'s: no control,
 bidi, zero-width, C1, tag or variation-selector character; a tab, newline or carriage
@@ -4620,7 +4637,8 @@ operation journal before attempting a fresh assignment intent. A committed repla
 returns its original result without changing a later assignee, and still requires
 current caller authority. When the assignment was to the caller itself or to a sub-label
 of it, the original result goes out only while that name still holds the task; otherwise
-the answer is the 409 of a repeated claim (kittrial-eu96).
+the answer is the 409 of a repeated claim (kittrial-eu96). A stored result that does not
+say who got the task is never sent out: 409 with a sentence that says so.
 
 The Python client has `assignment_roster(project, limit, cursor)` and
 `assign_task(project, task, expected_assignee, assignee, reason, ...)`. Its named

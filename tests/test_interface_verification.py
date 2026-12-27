@@ -376,7 +376,8 @@ class BackendReplayTests(unittest.TestCase):
             backend=object.__new__(EndpointBackend)
             cached={'record':{'trusted':trusted}}
             backend.service=SimpleNamespace(store=SimpleNamespace(lock=threading.RLock()),
-                has_result=lambda key:True,result_get=lambda key:cached,result_written_at=lambda key:None)
+                has_result=lambda key:True,result_get=lambda key:cached,result_written_at=lambda key:None,
+                result_record=lambda key:{'result':cached})
             backend._result_key=lambda *args:'canonical-result-identity'
             backend.interface_verification_replay_guard=Mock(side_effect=ValueError('revoked or missing native proof'))
             principal=object();payload={'body':{'key':'iface.sample.v1','operation_id':None}}

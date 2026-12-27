@@ -26,6 +26,7 @@ if sys.version_info < (3, 10):
 import argparse
 import base64
 import binascii
+import copy
 import errno
 import hashlib
 import hmac
@@ -39,6 +40,7 @@ import re
 import run_evidence
 import secrets
 import socket
+import sqlite3
 import ssl
 import sys
 import threading
@@ -669,36 +671,38 @@ def unusable_projects(service):
 #: every such answer whatever the shape of its body (kittrial-5bb.97).
 SERVER_TIME_HEADER = 'X-Server-Time'
 
-#: The endpoint's ``server_time`` of the write the current thread's request carried out, if
-#: any (set by ``EndpointBackend._checked``, read and cleared by ``ApiHandler._mutate``).
-#: ``stored`` is set True by a backend whose answer is one it kept from an earlier request and not the
-#: result of a write now: the endpoint's journal and the service's result store (kittrial-xdik).
-#: ``ApiHandler._mutate_unlocked`` clears it before each mutation.
-#: ``judged`` is True while a mutation runs whose kept answer is judged after it (``check_kept_answer``). A backend
+#: What belongs to the one write that the current thread's request makes. ``ApiHandler._mutate`` clears it at
+#: the end of the request, whatever happened.
+#: ``at``: the endpoint's ``server_time`` of the write that was carried out, or False for a kept answer without
+#: a time (set by a backend; read and cleared by :func:`written_at`).
+#: ``stored``: True when a backend's answer is one it kept from an earlier request and not the result of a write
+#: now: the endpoint's journal and the service's result store (kittrial-xdik).
+#: ``judged``: True while a mutation runs whose kept answer is judged after it (``check_kept_answer``). A backend
 #: that would copy a kept answer into another store then leaves that step in ``keep`` instead, and it is
 #: taken only when the answer goes out.
-#: ``answer`` is the old answer that a ``replay_check`` is judging, for a check whose rule depends on what the
+#: ``answer``: the old answer that a ``replay_check`` is judging, for a check whose rule depends on what the
 #: answer says; it is set directly before each check (kittrial-eu96).
+#: ``body_hash``: the hash of a canonical request with a key; it goes into the row of the result store.
+#: ``operation``: the operation identity of that write, for its audit entry (set by a backend).
 WRITTEN = threading.local()
 
-#: Seconds before the end of its time from which a stored answer no longer counts as kept (kittrial-xdik).
-#: The question "was this answered already" comes before the call that fetches the answer; one that ran out
-#: in between would let the call write anew, without the checks a new request gets.
-KEPT_ANSWER_MARGIN = 60
 
+def refuse_other_request(row):
+    """Refuse a row of the result store that answers a request with another content, as a reused key is.
 
-def claim_binding(actor):
-    """What a stored claim result belongs to, beside its key: the name it was given to (kittrial-xdik)."""
-    return {'actor': actor}
-
-
-def refuse_other_claimant(stored, payload):
-    """Refuse a stored claim result (its whole row) to another name; a row from before the binding has none."""
-    if isinstance(stored, dict) and stored.get('binding', claim_binding(payload.get('actor'))) \
-            != claim_binding(payload.get('actor')):
+    A row can outlive its key, so the key alone does not say whose answer it is. A row of an older kit has no hash.
+    """
+    mine = getattr(WRITTEN, 'body_hash', None)
+    if mine is not None and isinstance(row, dict) and row.get('request_hash', mine) != mine:
         failure = conflict('Idempotency key reused with a different request payload')
-        failure.key_reused = True               # about the key and not the task: no other tasks are offered
+        failure.no_candidates = True            # about the key and not the task
         raise failure
+
+
+def note_operation(operation_id):
+    """Keep the identity of the first operation that this request's write is made under."""
+    if operation_id and getattr(WRITTEN, 'operation', None) is None:
+        WRITTEN.operation = operation_id
 
 
 def written_at(service):
@@ -957,16 +961,12 @@ class InProcessBackend:
                              'p': project_id or '-', 'r': route, 't': target or '-',
                              'k': key})
 
-    def answer_kept(self, route, principal, project_id, key, target, actor, margin):
-        """Whether :meth:`invoke` would answer this request from its result store. Changes nothing."""
-        return self.service.result_kept(self._result_key(principal, project_id, route, key, target), margin,
-                                        binding=claim_binding(actor))
-
     def invoke(self, route, principal, project_id, payload, key, target=None, authorize=None,
                capability=None):
         if route not in self.ROUTES:
             raise ValueError('Unknown canonical route %r' % (route,))
         result_key = self._result_key(principal, project_id, route, key, target) if key else None
+        note_operation(result_key)
         prelock_git = None
         if route == 'reviews.add' and isinstance(payload, dict) \
                 and payload.get('operation') in ('approve', 'request-changes', 'recommend'):
@@ -977,6 +977,7 @@ class InProcessBackend:
                 if authorize is not None:
                     authorize()
                 if result_key is not None and self.service.has_result(result_key):
+                    refuse_other_request(self.service.result_record(result_key))
                     WRITTEN.at = self.service.result_written_at(result_key) or False
                     WRITTEN.stored = True
                     return self.service.result_get(result_key)
@@ -1030,8 +1031,7 @@ class InProcessBackend:
             if authorize is not None:
                 authorize()
             if result_key is not None and self.service.has_result(result_key):
-                if route == 'tasks.claim':
-                    refuse_other_claimant(self.service.result_record(result_key), payload)
+                refuse_other_request(self.service.result_record(result_key))
                 # A stored answer: the time kept with it, and none where none was kept. Never
                 # the clock now, which is the time of the retry (kittrial-5bb.97).
                 WRITTEN.at = self.service.result_written_at(result_key) or False
@@ -1059,10 +1059,10 @@ class InProcessBackend:
                       else self._dispatch(route, principal, project_id, payload))
             from http_authority import server_time
             WRITTEN.at = server_time(self.service._now())
+            WRITTEN.done = True
             if result_key is not None:
                 self.service.result_put(result_key, result, written_at=WRITTEN.at,
-                                        **({'binding': claim_binding(payload.get('actor'))}
-                                           if route == 'tasks.claim' else {}))
+                                        body_hash=getattr(WRITTEN, 'body_hash', None))
             self.service.store.save()
         if self.faults.get(route, 0) > 0:
             self.faults[route] -= 1
@@ -5504,6 +5504,7 @@ class EndpointBackend:
         ``deadline``, an absolute ``time.monotonic()`` moment, bounds the WHOLE send instead
         (:meth:`_ask`).
         """
+        note_operation(operation_id)
         reply = self._ask(action, project, actor, args, attachments, operation_id, authority,
                           require_authority, route, check_usable, timeout, extra, deadline)
         if isinstance(reply, dict) and reply.get('returncode') == 2 and reply.get('fault') == 'configuration':
@@ -6115,32 +6116,6 @@ class EndpointBackend:
             authority=authority_request(principal,project_id,capability,now=self.service._expiry_now()),
             require_authority=True,route='interfaces.verify-replay' if trusted else 'interfaces.report-replay')
 
-    def answer_kept(self, route, principal, project_id, key, target, actor, margin):
-        """Whether this request's committed answer is kept for longer than ``margin`` seconds (kittrial-xdik).
-
-        Asked of the service's result store, then of the endpoint's journal. A row counts only when the
-        request would be answered with it: a result stored under this actor; a journal row that the endpoint
-        wrote for this very principal (another session of the account is another one), under this actor, on
-        this route and for this operation, and that still has its answer. Writes nothing; a store that
-        cannot be read raises.
-        """
-        operation_id = self._result_key(principal, project_id, route, key, target)
-        if self.service.result_kept(operation_id, margin, binding=claim_binding(actor)):
-            return True
-        from http_authority import OperationJournal, journal_path, principal_key
-        try:
-            path = journal_path(self.files_project(project_id))
-        except HttpError:
-            return False                        # no project directory, so no journal in it
-        entry = OperationJournal(path).kept(operation_id, margin)
-        if entry is None:
-            return False
-        caller = principal_key({'authority': authority_request(principal, project_id, CAP_TASKS)}, True)
-        if (entry.get('principal'), entry.get('route'), entry.get('actor')) != (caller, route, actor):
-            return False
-        envelope = entry.get('envelope')
-        return isinstance(envelope, dict) and envelope.get('returncode') == 0
-
     # -- mutations -------------------------------------------------------------
     def invoke(self, route, principal, project_id, payload, key, target=None, authorize=None,
                capability=None, judged_by_caller=False):
@@ -6152,6 +6127,7 @@ class EndpointBackend:
             raise not_implemented('Canonical backend cannot perform %s: %s'
                                   % (route, self.UNRESOLVED[route]))
         result_key = self._result_key(principal, project_id, route, key, target) if key else None
+        note_operation(result_key)
         cached = None
         stored = None
         with self.service.store.lock:
@@ -6165,8 +6141,7 @@ class EndpointBackend:
                     kept = stored.get('written_at')
                     cached = (stored.get('result'), kept if isinstance(kept, str) else None)
             elif result_key is not None and self.service.has_result(result_key):
-                if route == 'tasks.claim':
-                    refuse_other_claimant(self.service.result_record(result_key), payload)
+                refuse_other_request(self.service.result_record(result_key))
                 cached = (self.service.result_get(result_key), self.service.result_written_at(result_key))
         if cached is not None:
             if route == 'lifecycle.fact' and payload.get('dimension') in ('reviewed','integrated'):
@@ -6182,6 +6157,7 @@ class EndpointBackend:
                 binding = stored['binding']
                 if binding != self.merge_acquire_binding(payload):
                     raise conflict('Idempotency key reused with a different request payload')
+                refuse_other_request(stored)
                 if not judged_by_caller:
                     self.merge_acquire_replay_guard(principal, project_id, binding['task_id'], binding['head'],
                                                     binding['target'])
@@ -6233,19 +6209,23 @@ class EndpointBackend:
             if failure.status == 503 and not getattr(failure, 'nothing_done', False):
                 raise UncertainOutcome() from None
             raise
+        WRITTEN.done = True                     # carried out, whether or not the endpoint said when
         # The endpoint's guarded section linearized live authority with the effect, so
         # no further authority re-check is needed here: a revocation that committed
         # before the effect refused it, and one that commits after the effect has not
         # changed the authority the effect ran under.
         if result_key is not None:
             # With the endpoint's time of the write (``_checked`` left it for this thread).
-            bound = ({'binding': self.merge_acquire_binding(payload)} if route == 'merge-slot.acquire'
-                     else {'binding': claim_binding(payload.get('actor'))} if route == 'tasks.claim' else {})
+            bound = {'body_hash': getattr(WRITTEN, 'body_hash', None),
+                     **({'binding': self.merge_acquire_binding(payload)} if route == 'merge-slot.acquire' else {})}
 
             def keep(at=getattr(WRITTEN, 'at', None)):
-                with self.service.store.lock:
-                    self.service.result_put(result_key, result, written_at=at, **bound)
-                    self.service.store.save()
+                try:
+                    with self.service.store.lock:
+                        self.service.result_put(result_key, result, written_at=at, **bound)
+                        self.service.store.save()
+                except (OSError, TimeoutError, sqlite3.Error):
+                    raise UncertainOutcome() from None      # written; the endpoint's journal has the answer
             if getattr(WRITTEN, 'judged', False) and WRITTEN.stored:
                 WRITTEN.keep = keep             # the journal's answer: kept here too once it was judged
             else:
@@ -10137,13 +10117,16 @@ class ApiHandler(BaseHTTPRequestHandler):
     # -- mutation helper -------------------------------------------------------
     def _mutate(self, ctx, route_name, project_id, fn, **kwargs):
         # Store-only mutations serialize on authority; they never take the semantic mutex.
-        return self._mutate_unlocked(ctx,route_name,project_id,fn,**kwargs)
+        try:
+            return self._mutate_unlocked(ctx,route_name,project_id,fn,**kwargs)
+        finally:
+            WRITTEN.__dict__.clear()
 
     def _mutate_unlocked(self, ctx, route_name, project_id, fn, *, capability, allow_self_user=None,
                 status=200, idempotent=True, replay_status=None, serialize=True,
                 canonical=False, reconcile_on_unknown=False, reason=None, refused_reason=None,
                 audit_success=True, state_saved=None, audit_metadata=None, replay_check=None,
-                check_kept_answer=False, ask_again=None):
+                check_kept_answer=False, entry=None):
         """Run one authorized, idempotent mutation.
 
         ``capability`` names the authority the route needs: one capability, or a tuple
@@ -10162,9 +10145,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         goes out again. With ``check_kept_answer`` it also runs when the mutation itself came
         back with an answer the backend had kept (``WRITTEN.stored``), before anything is
         recorded as a success; if it refuses, the key's outcome is unknown again, so that the
-        next try can still get the answer (kittrial-xdik). ``ask_again`` is called when the key
-        is there already without an answer; if it says that an answer is kept by now,
-        ``replay_check`` judges it before the mutation is tried.
+        next try can still get the answer (kittrial-xdik). ``entry`` is a dict that ``fn`` fills
+        with what the ``committed`` audit entry says beside the usual fields.
+
+        How a key ends: a finished one never changes. An unfinished one is freed only when the
+        request that reserved it was refused and nobody else has met it; else it is ``unknown``,
+        and only the same request can use it again. How a canonical write ends:
+        :meth:`_finish_canonical`. A route that is not canonical has no journal to reconcile
+        with, so an unknown key would let its effect run twice: there every error frees the key,
+        and the key is finished before the entry is saved.
         """
         if isinstance(capability, str):
             ctx.authorize = (lambda: self.service.check_authority(
@@ -10185,10 +10174,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         key = ctx.idempotency_key if idempotent else None
         digest = None
         fresh = True
+        canonical = key is not None and ((canonical and serialize is False) or reconcile_on_unknown)
         if key is not None:
             kind, value, response = self.service.idempotency_reserve(
-                ctx.principal, project_id, idem_route, key, ctx.body_hash,
-                canonical=(canonical and serialize is False) or reconcile_on_unknown)
+                ctx.principal, project_id, idem_route, key, ctx.body_hash, canonical=canonical)
             if kind == 'replay':
                 if replay_check is not None:
                     ctx.authorize()
@@ -10201,15 +10190,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return (replay_status or value), response
             digest = value
             fresh = kind == 'new'
-            if kind == 'reconcile' and ask_again is not None and ask_again():
-                ctx.authorize()
-                self._judge_kept_answer(replay_check, digest)
             # 'new' or 'reconcile': both proceed with the reserved digest; a canonical
             # reconcile re-invokes with the durable operation identity.
         WRITTEN.at = None
         WRITTEN.stored = False
         WRITTEN.keep = None
+        WRITTEN.operation = None
+        WRITTEN.done = False
         WRITTEN.judged = check_kept_answer
+        WRITTEN.body_hash = ctx.body_hash if canonical else None
         try:
             if serialize:
                 with self.service.store.lock:
@@ -10219,7 +10208,6 @@ class ApiHandler(BaseHTTPRequestHandler):
                 ctx.authorize()
                 public, stored = fn()
         except UncertainOutcome as error:
-            self.service.idempotency_unknown(digest)
             # The lifecycle write records the step's task, dimension and deterministic
             # operation identity on an uncertain answer too, so the integration-check
             # ledger can say which step to resume with the same identity
@@ -10228,18 +10216,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             err_detail = getattr(error, 'detail', None)
             if isinstance(err_detail, dict) and err_detail.get('comment_id') is not None:
                 metadata['comment_id'] = err_detail['comment_id']
-            self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
-                               project_id=project_id, reason=reason or 'uncertain', metadata=metadata)
-            self.service.store.save()
-            msg = getattr(error, 'message', None) or (
-                self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY
-            )
-            raise HttpError(503, 'uncertain', msg, detail=err_detail)
+            raise self._uncertain(ctx, route_name, project_id, digest, reason=reason, metadata=metadata,
+                                  message=getattr(error, 'message', None), detail=err_detail) from None
         except HttpError as error:
-            if fresh:
+            # An error of 500 or more is no refusal, also when nothing was carried out; and a request that
+            # wrote before a later step was refused is no refused request.
+            refused = error.status < 500 and WRITTEN.at is None and not WRITTEN.done
+            if fresh and (not canonical or refused):
                 self.service.idempotency_release(digest)
             else:
-                self.service.idempotency_unknown(digest)    # it was there before: its first try may have written
+                self.service.idempotency_unknown(digest)
             # ``refused_reason`` lets a route whose target is not a registered project (a
             # creation) say what was refused; the error code stays first. A refusal marked
             # ``quiet_audit`` is a repeat its route has already audited once in this window (the
@@ -10260,11 +10246,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                                        reason=error.code if refused_reason is None else '%s: %s' % (error.code, refused_reason))
                 # A refusal remains the answer if its audit cannot be saved now.
                 self.service.store.save_soon('the audit entry of a refusal')
-            if not audit_success:
+            if not audit_success or entry is not None:
                 self._audited_refusal = True
             raise
         except Exception as error:
-            if fresh:
+            if fresh and not canonical:
                 self.service.idempotency_release(digest)
             else:
                 self.service.idempotency_unknown(digest)
@@ -10279,9 +10265,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             WRITTEN.judged = False
         if check_kept_answer and WRITTEN.stored:
             WRITTEN.answer = stored
-            self._judge_kept_answer(replay_check, digest, fresh)
+            self._judge_kept_answer(replay_check, digest)
             if WRITTEN.keep is not None:
-                WRITTEN.keep()
+                try:
+                    WRITTEN.keep()
+                except UncertainOutcome:
+                    raise self._uncertain(ctx, route_name, project_id, digest, reason=reason,
+                                          metadata=audit_metadata) from None
         # The server's time of the write, at the top level of the answer and of what is kept for
         # a retry, so that the same request sent again is answered with the time the write was
         # carried out (kittrial-5bb.97). An answer that is not an object carries none.
@@ -10303,6 +10293,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             writes = self.service.__dict__.setdefault('_agent_last_write_at', {})
             writes[ctx.principal.agent_id] = write_ts
         with self.service.store.lock:
+            wakes = None
             if self.service.state.get('wake_requests') and route_name in (
                 'tasks.comment', 'checkpoints.add', 'reviews.add', 'notes.noted', 'notes.write',
                 'notes.member.write', 'notes.member.reply', 'tasks.update', 'tasks.claim',
@@ -10318,36 +10309,102 @@ class ApiHandler(BaseHTTPRequestHandler):
                     note = ctx.params.get('nid') or receipt_result.get('reply_to')
                     if task or note:
                         import wake_delivery
+                        wakes = copy.deepcopy(self.service.state['wake_requests']) if canonical else None
                         wake_delivery.Queue(self.service.state, self.service._expiry_now()).activity(
                             project_id, self._lanes_actor(ctx.principal), task, note,
                         )
+            if canonical:
+                self._forget_cached_reads(ctx.principal, project_id)
+                self._finish_canonical(ctx, route_name, project_id, digest, status, stored, at, wakes,
+                                       reason=reason, metadata=audit_metadata, entry=entry)
+                return status, public
             if audit_success:
                 self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
-                                   project_id=project_id, reason=reason, metadata=audit_metadata)
+                                   project_id=project_id, reason=reason,
+                                   metadata=dict(audit_metadata or {}, **(entry or {})))
             if state_saved:
                 # Credential issuance/revocation owns a persistence boundary. A
                 # crash before its receipt must not replay a nonexistent credential.
                 self.service.store.save()
                 state_saved()
-                self.service.idempotency_commit(digest, status, stored, written_at=at)
+                self.service.idempotency_commit(digest, status, stored, written_at=at, body_hash=ctx.body_hash)
             else:
                 # Preserve ordinary routes' receipt-first retry contract: a failed
                 # state save must not strand their key as in-progress for 24 hours.
-                self.service.idempotency_commit(digest, status, stored, written_at=at)
+                self.service.idempotency_commit(digest, status, stored, written_at=at, body_hash=ctx.body_hash)
                 self.service.store.save()
             self._forget_cached_reads(ctx.principal, project_id)
         return status, public
 
-    def _judge_kept_answer(self, replay_check, digest, fresh=False):
-        """Run ``replay_check`` on an answer that is kept but not recorded under the key; a refusal leaves the
-        key's outcome unknown and nothing else (kittrial-xdik)."""
+    def _finish_canonical(self, ctx, route_name, project_id, digest, status, stored, at, wakes, *,
+                          reason, metadata, entry):
+        """The end of every canonical write that has a key: its ``committed`` entry first, then the key.
+
+        The entry carries the operation identity and is written once: a repeat after a process that
+        ended between the two finds it. A save that fails takes the entry back, and the wake receipts
+        that were to be saved with it (``wakes``: how they were before); the key stays unknown, and the
+        repeat writes the entry. A key that cannot be finished leaves the entry where it is. Both are
+        answered 503. The caller holds the store's lock.
+        """
+        service = self.service
+        fields = dict(metadata or {}, operation_id=WRITTEN.operation or digest)
+        fields.update(entry or {})
+        audit = service.state['audit']
+        before = list(audit)
+        if not any(event.get('operation_id') == fields['operation_id'] and event.get('action') == route_name
+                   and event.get('project_id') == project_id and event.get('outcome') == 'committed'
+                   for event in audit):
+            service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
+                          project_id=project_id, reason=reason, metadata=fields)
+        try:
+            service.store.save()
+        except Exception as failed:
+            audit[:] = before
+            if wakes is not None:
+                service.state['wake_requests'] = wakes
+            raise self._uncertain(ctx, route_name, project_id, digest, reason=reason, metadata=metadata,
+                                  failed=failed) from None
+        try:
+            service.idempotency_commit(digest, status, stored, written_at=at, body_hash=ctx.body_hash)
+        except Exception as failed:
+            raise self._uncertain(ctx, route_name, project_id, digest, audited=False, failed=failed) from None
+
+    def _uncertain(self, ctx, route_name, project_id, digest, *, reason=None, metadata=None, message=None,
+                   detail=None, audited=True, failed=None):
+        """The 503 of a write whose outcome is not recorded: the key is unknown, and an ``unknown`` entry says so.
+
+        Nothing here turns it into another answer: a key that cannot be written now is still in
+        progress, and a repeat makes it unknown; an entry that cannot be saved now goes with the next save.
+        """
+        self._written_at = None
+        try:
+            self.service.idempotency_unknown(digest)
+        except (OSError, TimeoutError, sqlite3.Error) as again:
+            failed = failed or again
+        if audited:
+            self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
+                               project_id=project_id, reason=reason or 'uncertain', metadata=metadata)
+            try:
+                if failed is None:
+                    self.service.store.save()
+                else:                           # after a save that failed: without another long wait
+                    self.service.store.save_soon('the audit entry of an unknown outcome')
+            except (OSError, TimeoutError) as again:
+                failed = failed or again
+        if failed is not None:
+            print('uncertain: request %s (%s): the outcome could not be recorded: %s'
+                  % (ctx.request_id, route_name, ascii('%s: %s' % (type(failed).__name__, failed))[:400]),
+                  file=sys.stderr, flush=True)
+        return HttpError(503, 'uncertain', message or (
+            self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY), detail=detail)
+
+    def _judge_kept_answer(self, replay_check, digest):
+        """Run ``replay_check`` on an answer that is kept but not recorded under the key; a refusal leaves
+        nothing behind but the key, unknown: the answer of an earlier request belongs to it (kittrial-xdik)."""
         try:
             replay_check()
         except Exception:
-            if fresh:
-                self.service.idempotency_release(digest)
-            else:
-                self.service.idempotency_unknown(digest)
+            self.service.idempotency_unknown(digest)
             raise
 
     # -- files attached to a task (kittrial-5bb.370; docs/TASK_FILES_DESIGN.md) -------------------
@@ -14320,20 +14377,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             metadata.update({key: result.get(key) for key in
                              ('operation_id', 'actor', 'task', 'dimension', 'value', 'event_id',
                               'scope_token', 'mark_sha256')})
-            with self.service.store.lock:
-                existing = any(event.get('action') == route_name
-                               and event.get('project_id') == ctx.params['pid']
-                               and event.get('operation_id') == result['operation_id']
-                               and event.get('outcome') == 'committed'
-                               for event in self.service.state['audit'])
-                if not existing:
-                    event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
-                                               project_id=ctx.params['pid'])
-                    event.update(metadata)
-                try:
-                    self.service.store.save()
-                except (OSError, TimeoutError):
-                    raise UncertainOutcome() from None
             return result, result
         def replay_check():
             if (operation == 'fact' and ctx.params['dimension'] in ('reviewed','integrated')
@@ -14352,7 +14395,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                     ctx.principal, ctx.params['pid'], route_name,
                                     ctx.idempotency_key, ctx.route_target))
         return self._mutate(ctx, route_name, ctx.params['pid'], write, capability=CAP_COORDINATE,
-                            status=201, serialize=False, canonical=True, audit_success=False,
+                            status=201, serialize=False, canonical=True, entry=metadata,
                             replay_check=replay_check, audit_metadata=ledger_audit)
 
     #: Lifecycle audit actions whose last HTTP response the step ledger reports.
@@ -14497,24 +14540,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                             skipped_first=[row.get('task') for row in skipped[:5]],
                             flags_count=len(flags),
                             flags_first=[row.get('task') for row in flags[:5]])
-            with self.service.store.lock:
-                existing = any(event.get('action') == 'releases.deploy'
-                               and event.get('project_id') == ctx.params['pid']
-                               and event.get('operation_id') == result.get('operation_id')
-                               and event.get('outcome') == 'committed'
-                               for event in self.service.state['audit'])
-                if not existing:
-                    event = self.service.audit(ctx.request_id, ctx.principal, 'releases.deploy', 'committed',
-                                               project_id=ctx.params['pid'])
-                    event.update(metadata)
-                try:
-                    self.service.store.save()
-                except (OSError, TimeoutError):
-                    raise UncertainOutcome() from None
             return result, result
         return self._mutate(ctx, 'releases.deploy', ctx.params['pid'], write,
                             capability=(CAP_COORDINATE, CAP_RELEASE), status=201, serialize=False,
-                            canonical=True, audit_success=False)
+                            canonical=True, entry=metadata)
 
     def _merge_slot_backend(self):
         if not hasattr(self.backend, 'merge_slot_read'):
@@ -14555,7 +14584,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             # idempotency store is touched.
             raise forbidden('Only a signed-in project administrator may change the merge-gate setting')
         acquire = operation == 'acquire'
-        unrecorded = []
         def write():
             self._merge_slot_backend()
             if ctx.idempotency_key is None:
@@ -14585,34 +14613,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 metadata.update({'old_value': result.get('old_value'),
                                  'new_value': result.get('premerge_requires_head'),
                                  'previous_trimmed': bool(result.get('previous_trimmed'))})
-            if acquire and WRITTEN.stored:
-                # An answer that was kept (the endpoint's journal, the service's result store): it is
-                # judged first, and ``replay_check`` records it once it may go out (kittrial-eu96).
-                unrecorded.append(result)
-            else:
-                record(result)
             return result, result
-        def record(result):
-            with self.service.store.lock:
-                # A crash after the audit save but before the HTTP receipt leaves
-                # the canonical identity reconcilable. Do not append another
-                # committed event when that exact operation is retried.
-                existing = any(event.get('action') == 'merge-slot.' + operation
-                               and event.get('project_id') == ctx.params['pid']
-                               and event.get('operation_id') == result['operation_id']
-                               and event.get('outcome') == 'committed'
-                               for event in self.service.state['audit'])
-                if not existing:
-                    event = self.service.audit(ctx.request_id, ctx.principal, 'merge-slot.' + operation,
-                                               'committed', project_id=ctx.params['pid'])
-                    event.update(metadata)
-                try:
-                    self.service.store.save()
-                except (OSError, TimeoutError):
-                    raise UncertainOutcome() from None
-        # Persist the audit before the HTTP receipt. A lost canonical response
-        # reconciles through the existing guarded receipt, with its original
-        # before/after holder metadata, without releasing a later holder.
+        # A lost canonical response reconciles through the existing guarded receipt, with its
+        # original before/after holder metadata, without releasing a later holder.
         def replay_check():
             # kittrial-5bb.750 (D01): an HTTP receipt replay of an acquire is judged by the merge
             # gate again (its original task and head), and only when the gate allows it by the slot:
@@ -14625,14 +14628,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                     raise not_implemented(MERGE_REPLAY_NO_GUARD)
                 guard(ctx.principal, ctx.params['pid'], ctx.payload['task_id'], ctx.payload.get('head'),
                       ctx.payload['target'])
-                try:
-                    while unrecorded:
-                        record(unrecorded.pop())
-                except UncertainOutcome:
-                    raise HttpError(503, 'uncertain', self.UNCERTAIN) from None
         return self._mutate(ctx, 'merge-slot.' + operation, ctx.params['pid'], write,
                             capability=capability, serialize=False, canonical=True,
-                            audit_success=False, replay_check=replay_check, check_kept_answer=acquire)
+                            entry=metadata, replay_check=replay_check, check_kept_answer=acquire)
 
     def _followon_write(self, ctx, operation):
         """Record or withdraw the coordinator's hand-back (kittrial-5bb.343).
@@ -18897,13 +18895,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             # "yours", as a claim's does, so it goes out only while that name holds the task
             # (kittrial-eu96). The answer names the assignee: a request may have used a display name.
             # An assignment to somebody else is a record of what was done and is answered as it was.
+            # One that does not say to whom cannot be judged and never goes out.
             answer = WRITTEN.answer
-            assigned = answer['assignee'] if isinstance(answer, dict) and 'assignee' in answer else payload['assignee']
+            assigned = answer.get('assignee', '') if isinstance(answer, dict) else ''
+            if (assigned is not None or payload['assignee'] is not None) and not (
+                    isinstance(assigned, str) and assigned):
+                raise conflict(self.ASSIGNEE_NOT_KEPT)
             if claim_limit.actor_holds(assigned, self.service.bind_actor(ctx.principal, None)):
                 self._refuse_claim_not_held(ctx.params['pid'], ctx.params['tid'], assigned)
         return self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
                             serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']},
                             replay_check=still_held,check_kept_answer=True)
+
+    #: Said to a repeated assignment whose kept answer names no assignee (kittrial-eu96).
+    ASSIGNEE_NOT_KEPT = ('The stored answer to this assignment does not say who got the task, so it is not sent '
+                         'again. Look at the task; to assign it, send a new assignment with a new Idempotency-Key.')
 
     TASK_CHILD_FIELDS = ('title', 'description', 'type', 'assignee', 'priority')
 
@@ -21624,49 +21630,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         payload = dict(ctx.payload or {})
         # A field the route does not take is refused, not dropped (kittrial-5bb.183 item 2).
         refuse_unknown_fields(payload, self.TASK_CLAIM_FIELDS, 'A task claim')
-        # A claim that was answered already is judged by one thing only: does the caller hold the
-        # task now (kittrial-xdik). It is asked before the key is reserved, and none of the
-        # checks of a new claim is made, here or below.
+        # Read here only for what a refusal lists beside its sentence (the candidates below), and so
+        # that a task that is not there reserves no key. Whether the claim may be made is decided from
+        # the read inside the claim gate, and from nothing else (kittrial-xdik).
         task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
         if not isinstance(task, dict):
             raise EndpointBackend._unread()
-        try:
-            caller = self.service.bind_actor(ctx.principal, payload.get('actor'))
-        except HttpError:
-            caller = None
-        kept = caller is not None and task.get('assignee') == caller and task.get('status') not in (None, 'open')
-        if not kept:
-            self._refuse_record_anchor(task, write=True)
-            # A requirement record is readable and visible, but never claimable work
-            # (kittrial-5bb.277). Refused here so no agent takes one as a task.
-            self._refuse_requirement_record(task)
-            # A task blocked by an open dependency is not claimable (kittrial-5bb.293).
-            # The claim route fails CLOSED when the dependencies cannot be read (item 3c):
-            # it never offers a claim the queue would refuse. No extra read_tasks (item 2b):
-            # the task row already carries its dependencies, and the check needs only the
-            # other ends' statuses, which one bounded read of those ids provides.
-            self._refuse_open_dependency_closed(task, self.backend, ctx.params['pid'])
         payload['task_id'] = ctx.params['tid']
         actor = self.service.bind_actor(ctx.principal, payload.pop('actor', None))
         payload['actor'] = actor
 
         def claim():
-            # The per-project claiming setting (kittrial-5bb.352): under 'assigned' a
-            # claim of an UNASSIGNED task is refused with one sentence naming the
-            # setting. A task already assigned to the caller is not refused here: its
-            # holder may still start it, as before. Read FRESH: the setting lives
-            # outside the tracker, so the tracker cache must not answer for it. This is
-            # inside the mutation, after the idempotency reserve, so an exact retry
-            # replays its stored answer instead of being refused again.
-            if not kept and not task.get('assignee'):
-                if self._claiming_mode(ctx.params['pid']) == 'assigned':
-                    from claiming import CLAIM_REFUSAL
-                    raise conflict(CLAIM_REFUSAL)
-            # The per-agent limit on claimed, undelivered tasks (kittrial-5bb.276)
-            # is judged here, before the write is sent, so one gate covers the web
-            # page, orchestra-client.py and any other client of this route. It is
-            # inside the mutation, after the idempotency reserve, so an exact retry
-            # still replays its stored answer instead of being refused again.
+            # All checks of a new claim are judged here, before the write is sent, so one gate
+            # covers the web page, orchestra-client.py and any other client of this route. This
+            # is inside the mutation, after the idempotency reserve, so an exact retry replays
+            # its stored answer instead of being refused again.
             #
             # ONE per-agent lock spans the current target read, the held-set read and
             # the claim write (kittrial-5bb.276 revision; per-agent in kittrial-5bb.300).
@@ -21679,16 +21657,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             # it may make cannot hold the claim path.
             try:
                 with self.service.claim_gate(ctx.principal.agent_id or actor):
-                    if not kept:
-                        current_task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
-                        self._refuse_claim_over_limit(ctx, current_task, actor)
+                    self._refuse_new_claim(
+                        ctx, self.backend.get_task(ctx.params['pid'], ctx.params['tid']), actor)
                     result = self.backend.invoke('tasks.claim', ctx.principal, ctx.params['pid'],
                                                  payload, ctx.idempotency_key,
                                                  target=ctx.route_target, authorize=ctx.authorize,
                                                  capability=CAP_TASKS)
             except HttpError as refusal:
                 held_by = getattr(refusal, 'held_by', None)
-                if (held_by is None and refusal.code != 'conflict') or getattr(refusal, 'key_reused', False):
+                if (held_by is None and refusal.code != 'conflict') or getattr(refusal, 'no_candidates', False):
                     raise
                 # Candidate fall-through (kittrial-5bb.6 deliverable b, review item 4;
                 # round-3 finding F1): a refused claim on a task that is NOT CLOSED -- OPEN,
@@ -21741,52 +21718,47 @@ class ApiHandler(BaseHTTPRequestHandler):
         def still_held():
             self._refuse_claim_not_held(ctx.params['pid'], ctx.params['tid'], actor)
 
-        def kept_by_now():
-            # An earlier try was on its way at the first question and can have ended since. Then the
-            # setting and the limit, which claim() asks, are not asked either.
-            nonlocal kept
-            if kept:
-                return False                    # judged above already
-            kept = self._claim_answer_kept(ctx, payload)
-            return kept
-        # Judged again directly before a kept answer goes out: the holder can change after the first
-        # look, and an answer can be kept by an earlier try that ended only after the question.
         return self._mutate(ctx, 'tasks.claim', ctx.params['pid'], claim,
                             capability=CAP_TASKS, serialize=False, canonical=True,
                             replay_check=still_held, check_kept_answer=True)
 
-    #: Said when it cannot be told whether a claim was answered already (kittrial-xdik).
-    ANSWER_UNREAD = ('Whether this request was already answered could not be read just now. Nothing was changed; '
-                     'try again shortly.')
+    def _refuse_new_claim(self, ctx, task, actor):
+        """Every check of a new claim, on the row read directly before the write (kittrial-xdik).
 
-    def _claim_answer_kept(self, ctx, payload):
-        """Is a committed answer to this claim kept under its key? Changes nothing (kittrial-xdik).
-
-        Looked for in the key's record, in the service's result store and in the endpoint's journal. One that
-        is near the end of its time counts as none (:data:`KEPT_ANSWER_MARGIN`). When the question cannot be
-        answered the claim is not carried out: 503, never "none".
+        The one place where it is decided whether they are asked: a caller who holds the task by this
+        read, when it is not open, passes them all. The claim then changes nothing, and refusing it would
+        only take a lost answer from the holder. Everybody else gets them in this order.
         """
-        key = ctx.idempotency_key
-        if key is None:
-            return False
+        if not isinstance(task, dict):
+            raise EndpointBackend._unread()
+        if (task.get('assignee') == actor and task.get('status') not in (None, 'open')
+                and not task.get('malformed')):
+            return
+        pid = ctx.params['pid']
         try:
-            actor = self.service.bind_actor(ctx.principal, payload.get('actor'))
-        except HttpError:
-            return False                        # refused below, in its place after the checks of a new claim
-        try:
-            answered = self.service.idempotency_answered(
-                ctx.principal, ctx.params['pid'], 'tasks.claim %s' % ctx.route_target, key, ctx.body_hash,
-                KEPT_ANSWER_MARGIN)
-            if answered is None:
-                answered = self.backend.answer_kept('tasks.claim', ctx.principal, ctx.params['pid'], key,
-                                                    ctx.route_target, actor, KEPT_ANSWER_MARGIN)
-            return answered
-        except Exception as failed:
-            print('claim: request %s: the stored answers could not be read: %s'
-                  % (ctx.request_id, type(failed).__name__), file=sys.stderr, flush=True)
-            failure = HttpError(503, 'unavailable', self.ANSWER_UNREAD)
-            failure.nothing_done = True
-            raise failure from None
+            self._refuse_record_anchor(task, write=True)
+            # A requirement record is readable and visible, but never claimable work
+            # (kittrial-5bb.277). Refused here so no agent takes one as a task.
+            self._refuse_requirement_record(task)
+            # A task blocked by an open dependency is not claimable (kittrial-5bb.293).
+            # The claim route fails CLOSED when the dependencies cannot be read (item 3c):
+            # it never offers a claim the queue would refuse. No extra read_tasks (item 2b):
+            # the task row already carries its dependencies, and the check needs only the
+            # other ends' statuses, which one bounded read of those ids provides.
+            self._refuse_open_dependency_closed(task, self.backend, pid)
+            # The per-project claiming setting (kittrial-5bb.352): under 'assigned' a
+            # claim of an UNASSIGNED task is refused with one sentence naming the
+            # setting. A task already assigned to the caller is not refused here: its
+            # holder may still start it, as before. Read FRESH: the setting lives
+            # outside the tracker, so the tracker cache must not answer for it.
+            if not task.get('assignee') and self._claiming_mode(pid) == 'assigned':
+                from claiming import CLAIM_REFUSAL
+                raise conflict(CLAIM_REFUSAL)
+        except HttpError as refusal:
+            refusal.no_candidates = True        # these say what this task is; no other tasks are offered
+            raise
+        # The per-agent limit on claimed, undelivered tasks (kittrial-5bb.276).
+        self._refuse_claim_over_limit(ctx, task, actor)
 
     def _claimed_by(self, held_by, pid, detail):
         """The 409 of a claim of somebody else's task, naming the holder as people know them; a holder
