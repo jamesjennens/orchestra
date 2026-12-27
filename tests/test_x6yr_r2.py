@@ -75,8 +75,9 @@ class RawFlags(r1.Both):
     def test_a_record_beside_such_a_flag_is_refused_for_the_flag(self):
         """O-X6R2-03: both checks refuse this request, and the endpoint's refusals of flags come first."""
         for body in self.BODIES:
-            for tail in (['--author', 'x'], ['--file=/x']):
-                request = {'project': 'pp', 'actor': WORKER, 'action': 'bd', 'args': ['comments', 'add', TASK, body] + tail}
+            for tail in (['--author', 'x'], ['--file=/x'], ['--dolt-auto-commit', '@attachment:0']):
+                request = {'project': 'pp', 'actor': WORKER, 'action': 'bd', 'args': ['comments', 'add', TASK, body] + tail,
+                           'attachments': {'0': {'flag': '--file', 'text': WORDS}}}
                 with self.subTest(body=body[:30], tail=tail):
                     ours, theirs = self.refusal(self.raw, request), self.refusal(self.real, request)
                     self.assertIsNotNone(theirs)
@@ -155,6 +156,14 @@ class OlderKit(Program):
                 answer, added = self.commented(body, 'op-%d' % number)
                 self.assertEqual((answer['returncode'], added), (2, []), answer)
                 self.assertIn('Refusing raw ', answer['stderr'])
+
+    def test_the_operators_are_read_where_the_class_of_the_fault_is_missing(self):
+        """A kit from before ``admin.ConfigurationUnreadable``: the stand-in may name that class only when it needs it."""
+        kits_own = admin.ConfigurationUnreadable
+        self.addCleanup(setattr, admin, 'ConfigurationUnreadable', kits_own)
+        del admin.ConfigurationUnreadable
+        answer = self.here(dict(self.request('work', [], WORKER), operation_id='op-older'))
+        self.assertEqual(answer['returncode'], 0, answer)
 
 
 class Unreadable(Program):
