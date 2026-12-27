@@ -937,10 +937,37 @@ class RecordStore:
             self.delete(kind, key)
             return None
         try:
-            record = json.loads(row['payload'])
+            return self._record(row['payload'])
         except (TypeError, ValueError):
             return None
-        return record if isinstance(record, dict) else None
+
+    @staticmethod
+    def _record(payload):
+        """The record in one row's ``payload``; ``TypeError`` or ``ValueError`` when it holds none."""
+        record = json.loads(payload)
+        if not isinstance(record, dict):
+            raise ValueError('The stored record is not an object')
+        return record
+
+    def kept(self, kind, key, margin=0):
+        """``(record, ending)`` for a stored record, or ``None``; a question that changes nothing (kittrial-xdik).
+
+        ``ending`` is True when the record's time is over within ``margin`` seconds. Unlike :meth:`get` this
+        deletes no expired record, and one that cannot be read raises (:meth:`_record`) instead of counting as none:
+        the caller decides by it whether a request was answered already.
+        """
+        moment = self._now()
+        with self._connection() as connection:
+            row = connection.execute(
+                'SELECT payload, expires_confirmed FROM records WHERE kind = ? AND key = ?',
+                (kind, key)).fetchone()
+            confirmed = self.confirmed_now(moment, connection) if row is not None else None
+        if row is None:
+            return None
+        ends = row['expires_confirmed']
+        if ends is not None and ends < confirmed:
+            return None
+        return self._record(row['payload']), ends is not None and ends <= confirmed + margin
 
     def put(self, kind, key, record, ttl=None):
         """Insert or replace one record, honouring ``record['expires_at']`` if given.
@@ -8533,6 +8560,20 @@ class Service:
             raise conflict('An identical request is already in progress')
         return None
 
+    def idempotency_answered(self, principal, project_id, route, key, body_hash, margin):
+        """Whether the key's record holds the committed answer to this request (kittrial-xdik). Changes nothing.
+
+        True: it does, for longer than ``margin`` seconds. None: it does not, and another store may.
+        False: the key belongs to another request, so no store holds an answer to this one.
+        """
+        found = self.store.records.kept('idempotency', self._idempotency_key(principal, project_id, route, key), margin)
+        if found is None:
+            return None
+        record, ending = found
+        if record.get('request_hash') != body_hash:
+            return False
+        return True if record.get('state') == 'committed' and not ending else None
+
     def idempotency_reserve(self, principal, project_id, route, key, body_hash, *,
                             canonical=False):
         """Atomically check and reserve one idempotency key in a single lock hold.
@@ -8647,14 +8688,23 @@ class Service:
         """Whether the record store holds a result for ``key`` (a stored ``None`` counts)."""
         return self.store.records.get('result', key) is not None
 
+    def result_kept(self, key, margin, binding=None):
+        """Whether a result for ``key`` is stored for longer than ``margin`` seconds. Changes nothing.
+
+        With ``binding``, a row that was stored with another one does not count; a row without one does.
+        """
+        found = self.store.records.kept('result', key, margin)
+        return found is not None and not found[1] and (binding is None or found[0].get('binding', binding) == binding)
+
     def result_put(self, key, value, written_at=None, binding=None):
         """Record one committed canonical result with time-only retention.
 
         ``written_at`` is the server's time of the write, kept with the result: a retry
         that is answered from this row (its idempotency row gone, or never committed) must
         carry the time of the write and not the time of the retry (kittrial-5bb.97).
-        ``binding`` (kittrial-5bb.750) is the request a merge-slot acquire result answers,
-        kept in the same row; the other routes pass none and their rows are unchanged.
+        ``binding`` (kittrial-5bb.750) is the request a merge-slot acquire result answers, or the
+        name a claim was made under (kittrial-xdik), kept in the same row; the other routes pass
+        none and their rows are unchanged.
         """
         record = {'result': value}
         if isinstance(written_at, str):
