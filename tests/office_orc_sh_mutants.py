@@ -437,6 +437,14 @@ MUTANTS = {
                                [('  [ -d "$CFG" ] && die', '  false && die')]),
     'bd-at-setup-says-nothing-was-replaced': ('setup says that nothing was replaced, although prepare may have done it',
                                               [('$BD_SECONDS seconds): run', '$BD_SECONDS seconds): nothing was replaced; run')]),
+    'back-says-only-verify-failed': ('after a way back that is not verified, nothing says that the links have changed',
+                                     [('die "verify failed after going back: ', 'die "verify failed after going back"; : "')]),
+    'upgrade-sends-a-slow-program-back': ('after an upgrade, a program that did not answer sends to the release before',
+                                          [('If a program only did not answer, run  sh orc.sh upgrade  again when the machine '
+                                            'is less busy; otherwise run  sh orc.sh back', 'Run  sh orc.sh back')]),
+    'start-goes-on-with-a-folder-as-settings': ('start passes over a folder in the place of the settings file',
+                                                [('  fi\n  write_config\n  managed && unit_ensure\n',
+                                                  '  fi\n  [ -d "$CFG" ] || write_config\n  managed && unit_ensure\n')]),
 }
 
 

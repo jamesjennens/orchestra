@@ -365,6 +365,10 @@ _CANNOT_SIGNALS = tuple(getattr(signal, name) for name in ('SIGILL', 'SIGSEGV', 
                         if hasattr(signal, name))
 
 
+class NoAnswer(ValueError):
+    """A program did not answer. That says something about the machine, not about the program or its release."""
+
+
 def starts(label, path, arguments, scratch):
     """Start ``path`` with ``arguments``; return what it said, or raise saying why it cannot start here, or that it did
     not answer.
@@ -389,7 +393,7 @@ def starts(label, path, arguments, scratch):
         code, said = None, error.strerror or str(error)
         slow = None if error.errno in _CANNOT_ERRORS else 'it could not be started: %s' % ' '.join(said.split())
     if slow:
-        raise ValueError('%s did not answer (%s): run it again when the machine is less busy' % (label, slow))
+        raise NoAnswer('%s did not answer (%s): run it again when the machine is less busy' % (label, slow))
     if code == 0:
         return said.strip()
     lines = [line.strip() for line in said.split('\n') if line.strip()]
@@ -934,20 +938,25 @@ def _loads_the_service(release, manifest):
     not taken from somewhere else; and no byte code is written into the installed release."""
     python = release/'python-runtime'/_safe_path(manifest['python_executable'])
     scratch = Path(tempfile.mkdtemp(prefix='office-release-verify-'))
+    wrong = ValueError
     try:
         done = subprocess.run([str(python), '-E', '-s', '-B', '-c', 'import admin, office_service, http_service'],
                               cwd=str(release/'kit'), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               stdin=subprocess.DEVNULL, timeout=120, env=dict(os.environ, HOME=str(scratch)))
         said = [line.strip() for line in done.stdout.decode('utf-8', 'replace').split('\n') if line.strip()]
         code = done.returncode
+        if code < 0 and -code not in _CANNOT_SIGNALS:
+            wrong = NoAnswer
     except subprocess.TimeoutExpired:
-        code, said = None, ['it did not answer within 120 seconds']
+        code, said, wrong = None, ['it did not answer within 120 seconds'], NoAnswer
     except OSError as error:
         code, said = None, [plain(error)]
+        if error.errno not in _CANNOT_ERRORS:
+            wrong = NoAnswer
     finally:
         remove_scratch(scratch)
     if code != 0:
-        raise ValueError('its own Python cannot load the service (%s)' % ((said[-1] if said else 'it said nothing')[:300]))
+        raise wrong('its own Python cannot load the service (%s)' % ((said[-1] if said else 'it said nothing')[:300]))
 
 
 def _usable_to_go_back(root, prior):
@@ -991,6 +1000,8 @@ def _rollback(args, root):
     # start here, neither link changes.
     try:
         _usable_to_go_back(root, prior)
+    except NoAnswer as error:
+        raise NoAnswer('Nothing was changed: %s' % plain(error)) from None
     except (OSError, ValueError) + DAMAGED as error:
         raise ValueError('Nothing was changed: the release to go back to, %s, cannot be used: %s. `activate --release '
                          'ID` picks another one (installed: %s)'

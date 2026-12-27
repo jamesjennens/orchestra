@@ -1693,13 +1693,14 @@ upgrade)
   need_install; lock_take; must_be_stopped "stop the service first:  sh orc.sh stop"
   release_file
   "$INSTPY" "$HERE/office_release.py" install --archive "$REL" --sha256 "$SHA" --install-root "$IR" || die "install failed; the old release is still in place"
-  "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed; run  sh orc.sh back"
+  "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed. If a program only did not answer, run  sh orc.sh upgrade  again when the machine is less busy; otherwise run  sh orc.sh back"
   unit_ensure
   say "UPGRADED. Now:  sh orc.sh start" ;;
 back)
   need_install; lock_take; must_be_stopped "stop the service first:  sh orc.sh stop"
   "$INSTPY" "$HERE/office_release.py" rollback --install-root "$IR" || die "could not go back"
-  "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed after going back"
+  # The links have changed: a second  back  would go forward again. start looks at the unit as unit_ensure does here.
+  "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed after going back: the release before is the current one already, so do not run  sh orc.sh back  again. If a program only did not answer, check it again with  $(shq "$INSTPY") $(shq "$HERE/office_release.py") verify --install-root $(shq "$IR")  when the machine is less busy, and when that is good, run  sh orc.sh start"
   unit_ensure
   say "BACK ON THE PREVIOUS RELEASE. Now:  sh orc.sh start" ;;
 service)
