@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -355,8 +356,18 @@ def remove_scratch(scratch):
     return not scratch.exists()
 
 
+#: What a trial says about the program itself, as in bootstrap.py (this tool runs alone, so it has its own copy): the
+#: limit, the errors and the signals of a program that cannot run here. Anything else says something about the machine.
+START_SECONDS = 60
+_CANNOT_ERRORS = (errno.ENOEXEC, errno.ENOENT, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTDIR,
+                  getattr(errno, 'ELIBBAD', errno.ENOEXEC))
+_CANNOT_SIGNALS = tuple(getattr(signal, name) for name in ('SIGILL', 'SIGSEGV', 'SIGBUS', 'SIGFPE', 'SIGABRT', 'SIGSYS')
+                        if hasattr(signal, name))
+
+
 def starts(label, path, arguments, scratch):
-    """Start ``path`` with ``arguments``; return what it said, or raise saying why it cannot start here.
+    """Start ``path`` with ``arguments``; return what it said, or raise saying why it cannot start here, or that it did
+    not answer.
 
     Both bundled binaries leave a detached child behind unless they are told not to: bd queues its
     usage-metrics event kit, and dolt re-executes itself as ``dolt send-metrics`` after the command
@@ -367,14 +378,18 @@ def starts(label, path, arguments, scratch):
     path = os.path.abspath(str(path))             # it is started from the scratch directory
     try:
         done = subprocess.run([path] + list(arguments), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, timeout=60, cwd=str(scratch),
+                              stdin=subprocess.DEVNULL, timeout=START_SECONDS, cwd=str(scratch),
                               env=dict(os.environ, HOME=str(scratch), BD_DISABLE_METRICS='1',
                                        DOLT_DISABLE_EVENT_FLUSH='1'))
         code, said = done.returncode, done.stdout.decode('utf-8', 'replace')
+        slow = 'signal %d ended it before it answered' % -code if code < 0 and -code not in _CANNOT_SIGNALS else None
     except subprocess.TimeoutExpired:
-        code, said = None, 'it did not answer within 60 seconds'
+        slow = 'no answer within %d seconds' % START_SECONDS
     except OSError as error:
         code, said = None, error.strerror or str(error)
+        slow = None if error.errno in _CANNOT_ERRORS else 'it could not be started: %s' % ' '.join(said.split())
+    if slow:
+        raise ValueError('%s did not answer (%s): run it again when the machine is less busy' % (label, slow))
     if code == 0:
         return said.strip()
     lines = [line.strip() for line in said.split('\n') if line.strip()]

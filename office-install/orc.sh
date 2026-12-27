@@ -1089,14 +1089,15 @@ except ValueError: print("unknown")' 2>/dev/null)
   fi
 }
 # kittrial-rzpl: bd as setup leaves it, started as a person would, within BD_SECONDS and without orc.lock. Dies when it
-# cannot start, or gives no answer: KILLed at the limit (137), or ended by a signal that says nothing about bd.
+# cannot start, or gives no answer: KILLed at the limit (137), or ended by a signal that says nothing about bd. Not
+# said here: that nothing was replaced, since prepare may have done it just before.
 BD_SECONDS=60
 bd_starts() {
   timeout --foreground -s KILL "$BD_SECONDS" "$RT/bin/bd" --version >/dev/null 2>&1 9>&-
   case $? in
     0) ;;
     126|127|132|134|135|136|139|159) die "the bd program in $RT/bin does not start on this machine" ;;
-    12[4-9]|1[3-9]?|2??) die "bd did not answer ($RT/bin/bd, tried for at most $BD_SECONDS seconds): nothing was replaced; run  sh orc.sh setup  again when the machine is less busy" ;;
+    12[4-9]|1[3-9]?|2??) die "bd did not answer ($RT/bin/bd, tried for at most $BD_SECONDS seconds): run  sh orc.sh setup  again when the machine is less busy" ;;
     *) die "the bd program in $RT/bin does not start on this machine" ;;
   esac
 }
@@ -1116,6 +1117,7 @@ write_config() {
     die "this release only supports MODE=tunnel; set MODE=tunnel in orc.conf (https and http need a later release)"
   fi
   number PORT "$PORT"
+  [ -d "$CFG" ] && die "$CFG is a folder, or a link to one, and the settings file belongs there: refused. Remove it by hand and run this again"
   if [ "$MODE" != tunnel ]; then
     case "$ADDRESS" in ''|*[!A-Za-z0-9.:-]*) die "ADDRESS in orc.conf must be a host name or an address (letters, digits, dots, dashes and colons only)" ;; esac
   fi
@@ -1140,6 +1142,8 @@ write_config() {
     case "$SI" in ''|*[!0-9]*) die "SESSION_IDLE_MINUTES in orc.conf must be a whole number of minutes" ;; esac
     case "$SH" in ''|*[!0-9]*) die "SESSION_HOURS in orc.conf must be a whole number of hours" ;; esac
   fi
+  # What stands at the temporary name goes first: nothing is written through a link.
+  rm -f "$CFG.new" 2>/dev/null || die "$CFG.new cannot be removed, and the new settings are written there first: remove it by hand and run this again"
   "$PY" -I -c "$CONFIG_PY" "$MODE" "$ADDRESS" "$PORT" "$RT" "$BASE" "${OWN_PARTY_RULE:-off}" "$SI" "$SH" > "$CFG.new" \
     && chmod 600 "$CFG.new" || die "could not write $CFG"
   # kittrial-rzpl: the same settings are not written again: status compares the time of their last change with the start.

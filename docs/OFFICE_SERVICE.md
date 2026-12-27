@@ -115,11 +115,17 @@ python3 tools/office_release.py build ... --bd-archive <BD_STATIC_TARBALL>   --d
   switches `current`. One that cannot start refuses the install and nothing is
   switched; the refusal names the program, what the loader said, what the file
   needs and the host's glibc. `verify` repeats the check on the installed release
-  and prints which bd it carries.
+  and prints which bd it carries. A program that gives no answer within 60 seconds,
+  that the system had no room to start, or that a signal from outside ended, is not
+  called one that cannot start: the refusal (exit code 1, nothing switched) says
+  `bd did not answer (why): run it again when the machine is less busy`. `activate`
+  and `rollback` say the same.
 - `prepare` installs the bundled bd into a NEW runtime. A runtime that already
   has a bd keeps it, whichever pinned entry it is, as long as it starts: only a bd
   that cannot start here is replaced, by the other pinned build of the same
-  version, and never while a service holds the runtime.
+  version, and never while a service holds the runtime. Only the program that was
+  looked at and tried is replaced: one that is changed or removed meanwhile stays
+  as it is, and `prepare` says to prepare again.
 - `tools/office_verify.py` reports, as `bd`, which pinned entry the runtime's bd
   is and whether it starts on the host.
 
@@ -326,7 +332,8 @@ starts a systemd unit. It runs the installed `bd --version` on both a fresh and
 an existing runtime, so a bundled bd that cannot start (for example one built
 against a newer glibc) fails `prepare` with the loader's sentence instead of
 being reported as prepared. A bd that gives no answer within 60 seconds fails it
-too: nothing is replaced, and `prepare` is run again when the machine is less busy. The first `run` sets the fresh Dolt root password;
+too: a bd that is only slow is not replaced, and `prepare` is run again when the
+machine is less busy. The first `run` sets the fresh Dolt root password;
 if stopped between that change and the next check, the next `run` verifies the
 stored password and continues. Keep `deployment.private.json` private.
 
