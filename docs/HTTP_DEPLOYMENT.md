@@ -5013,6 +5013,10 @@ viewers, personal agents and worker credentials have no extension authority.
 A completed retry rechecks current authority, the grant, the target account and
 agent, key binding, revocation and expiry; losing any of these refuses the retry.
 No expired or revoked key is revived. A disabled account or agent cannot extend.
+A key with a fenced scope (`rooms`, `interview`) is never extended, not even by its own account:
+the answer is `409` (kittrial-5bb.753). A key is extended only if its scopes are a list, not empty, of
+known names that are not fenced: if they are missing, empty, unknown or of a wrong type, the answer is
+`409` too.
 
 The same credential keeps its ID, hash/secret, issuer, actor, scopes and grants.
 Its expiry becomes `max(existing expiry, now + configured agent lifetime)`;
@@ -5091,6 +5095,10 @@ has `used_more_recently_than_selected: true` if it was used after the selected k
 the selected key has no known use. Ordering uses the original raw issuance stamp.
 A live, otherwise eligible key with an unreadable stamp blocks the whole agent's
 selection, as does a tie for newest. Expired and revoked keys do not block selection.
+A key of a flagged interviewer agent, and any key with a fenced scope (`rooms`, `interview`),
+is refused as `ineligible`, is never extended and does not block the agent's other keys
+(kittrial-5bb.753). The same holds for a key whose scopes are missing, empty, unknown or of a wrong
+type: a key is extended only if its scopes are a list, not empty, of known names that are not fenced.
 The dry run may create `office-service.lock`, create or upgrade the records SQLite
 sidecar, and advance the monotone clock there. It does not write credentials or audit.
 

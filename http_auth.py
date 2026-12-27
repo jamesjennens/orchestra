@@ -182,8 +182,8 @@ FENCED_KEYS = ('fenced_credentials', 'fenced_credential_tokens')
 # kittrial-5bb.607 r2: the writer record and the one read-only state loader live in http_authority, which the
 # endpoint shares; the Store adds the writes (the record before and after each replace) and saves a suspension.
 from http_authority import (CREDENTIAL_SUSPENDED_MESSAGE, WRITER_KIT, WRITER_SCHEMA, WRITER_SUFFIX,  # noqa: E402
-                            is_fenced, mark_suspended, merge_fenced, parse_state_document, read_writer_record,
-                            writer_entries_match, writer_entry, writer_trusted_entry)
+                            has_ordinary_scopes, is_fenced, mark_suspended, merge_fenced, parse_state_document,
+                            read_writer_record, writer_entries_match, writer_entry, writer_trusted_entry)
 
 
 def split_fenced(state):
@@ -6573,6 +6573,11 @@ class Service:
     INTERVIEWER_NO_PROJECTS = 'An interviewer agent is in no project; its projects cannot be changed.'
     INTERVIEWER_NO_GRANT = 'An interviewer agent takes no coordinator or release grant.'
     INTERVIEWER_NO_EXTENSION = 'An interviewer agent\'s credentials are not extended.'
+    #: kittrial-5bb.753: a fenced key (FENCED_SCOPES) on any agent, whoever asks, its owner included.
+    FENCED_NO_EXTENSION = 'A credential with a fenced scope is never extended; it ends at its expiry.'
+    #: kittrial-5bb.753 r3: a key whose scopes are empty, missing, unknown or of a wrong type. Names no scope.
+    UNUSABLE_SCOPES_NO_EXTENSION = ('A credential whose scopes are missing or not recognised is never extended; '
+                                    'it ends at its expiry.')
     INTERVIEWER_CREATION = 'An interviewer agent is made with no projects and no scopes.'
 
     NOT_A_COORDINATOR = ('This agent\'s account is not a coordinator or an owner of this project, so the grant would '
@@ -8379,6 +8384,10 @@ class Service:
                 raise conflict(CREDENTIAL_SUSPENDED_MESSAGE)
             if not self._credential_live(credential):
                 raise conflict('An expired or revoked credential cannot be extended; issue a new secret')
+            if is_fenced(credential):
+                raise conflict(self.FENCED_NO_EXTENSION)              # kittrial-5bb.753
+            if not has_ordinary_scopes(credential):
+                raise conflict(self.UNUSABLE_SCOPES_NO_EXTENSION)     # kittrial-5bb.753 r3
             return agent, credential
 
     def extend_agent_credential(self, principal, agent_id, credential_id, *, project_id=None,

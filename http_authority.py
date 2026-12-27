@@ -1659,6 +1659,16 @@ def is_fenced(credential):
     return isinstance(credential, dict) and bool(FENCED_SCOPES.intersection(credential.get('scopes') or []))
 
 
+def has_ordinary_scopes(credential):
+    """Whether every scope of a credential record is known and not fenced (kittrial-5bb.753 r3).
+
+    False for scopes that are missing, empty, not a list, or hold anything but such names: only a key that passes is
+    ever extended. Not the opposite of :func:`is_fenced`, which is false for those records too."""
+    scopes = credential.get('scopes') if isinstance(credential, dict) else None
+    return isinstance(scopes, list) and bool(scopes) and all(
+        isinstance(scope, str) and scope in CREDENTIAL_SCOPES and scope not in FENCED_SCOPES for scope in scopes)
+
+
 def writer_entry(raw, info):
     """The writer-record entry for file bytes ``raw`` whose ``os.stat``/``os.fstat`` result is ``info``."""
     return {'sha256': hashlib.sha256(raw).hexdigest(), 'dev': int(info.st_dev), 'ino': int(info.st_ino),
