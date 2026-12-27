@@ -1955,11 +1955,14 @@ endpoint's journal or the service's result store:
 the merge slot and for assigning a task to yourself; the last two hold for every write that the
 endpoint carries out (creating or changing a task, a comment, a release and so on):
 
-1. *Who holds the task now decides.* The service reads the task directly before it writes. If you hold
-   it then, and it is not open, your claim is answered 200 and nothing else is asked. Everybody else
-   makes a new claim, which is judged by all its checks at that moment: a record that is no task, a
-   requirement record, an open dependency, the `assigned` setting and an agent's claim limit. A task
-   that was taken from you while your request was on its way is therefore not claimed past them.
+1. *Who holds the task now decides.* The service reads the task directly before it writes. If you hold it
+   then, and it is not open, none of the checks of a new claim is asked. If it is in progress, the answer
+   is 200; a task that is blocked, deferred or closed is still refused by the tracker, and nothing is
+   written. Everybody else makes a new claim, which is judged by all its checks at that moment: a record
+   that is no task, a requirement record, an open dependency, the `assigned` setting and an agent's claim
+   limit. A task that was taken from you while your request was on its way is therefore judged by these
+   checks, except in the short moment between that read and the write, in which an agent's limit can be
+   passed.
 2. *An old answer is sent again only if it is still true.* Before it goes out, the service looks who
    holds the task or the slot. A refused repeat changes nothing: no time of a last write, no wake
    receipt, no `committed` entry. The old answer is kept for a later try. Somebody who does not hold the
@@ -1972,7 +1975,9 @@ endpoint carries out (creating or changing a task, a comment, a release and so o
 4. *The audit entry is saved first, then the key is finished.* If either fails, the answer is 503
    `uncertain`, although the write may have been carried out. Send the same request again with the same
    key: it gets the answer, and the audit has one `committed` entry for the write, not two. The
-   search for an entry looks at the audit entries that are kept, the last 10,000.
+   search for an entry looks at the audit entries that are kept, the last 10,000. This rule holds for a
+   request with a key. Without one, a write whose entry cannot be saved can be answered 500 although it
+   was carried out: look at the task before you send it again.
 
 A claim under another name than the one the key was used for gets 409 "Idempotency key reused with a
 different request payload". On the host, `bd update TASK --claim` sent again with an operation identity
