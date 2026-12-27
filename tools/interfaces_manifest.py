@@ -265,7 +265,7 @@ def load_installed(directory):
             with open(path, 'rb') as handle:
                 document = parse(handle.read())
         except (OSError, ManifestError) as error:
-            raise ManifestError('installed-interfaces/%s: %s' % (name[:40], str(error)[:40]))
+            raise ManifestError('installed-interfaces/%s: %s' % (name[:40], (getattr(error, 'strerror', None) or str(error))[:40]))
         if document['component'] + '.json' != name:
             raise ManifestError('installed-interfaces/%s names %s' % (name[:40], document['component'][:30]))
         found[document['component']] = document

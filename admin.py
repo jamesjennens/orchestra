@@ -2994,7 +2994,20 @@ def coordinator_rules_switch(root,action,rule,actor):
     if rule not in COORDINATOR_RULE_KEYS:
         raise ValueError('coordinator-rules %s requires --rule with one of: %s'
                          %(action,', '.join(COORDINATOR_RULE_KEYS)))
-    enabled=action=='on'
+    return coordinator_rule_write(root,rule,action=='on',actor)
+
+
+def coordinator_rule_write(root,rule,enabled,actor):
+    """Switch one slices 6/7 rule on or off: the ONE writer of these rules (kittrial-rzpl).
+
+    `coordinator-rules on|off` (an operator) and `installation-rule on` (the host account, through
+    orc.sh) both write through here: under `review_writes_lock`, re-read under it, with the audit
+    entry, and a switch that changes nothing writes nothing. ``actor`` is what the audit records.
+    """
+    marker=root/'deployment.private.json'
+    if not marker.is_file():raise ValueError('Deployment is not installed; run install first')
+    if rule not in COORDINATOR_RULE_KEYS:raise ValueError('Unknown coordinator rule %s'%rule)
+    action='on' if enabled else 'off'
     with review_writes_lock(root):
         current=coordinator_rules(root)[rule]
         cfg=config(root)
@@ -3022,6 +3035,46 @@ def coordinator_rules_switch(root,action,rule,actor):
         atomic_private_write(marker,json.dumps(cfg))
     return dict(coordinator_rules=coordinator_rules(root),audit_records=min(len(audit)+1,COORDINATOR_RULES_AUDIT_MAX),
                 audit_readable=True,changed=True,rule=rule)
+
+
+#: kittrial-rzpl: the rules the host account may switch ON without an operator (orc.sh setup, start and
+#: take-over, from orc.conf). Never off: what an operator switched on stays on.
+INSTALLATION_RULES=('independent_approval',)
+
+
+def unix_user():
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError,KeyError,AttributeError):
+        import getpass
+        return getpass.getuser()
+
+
+def installation_rule_command(root,action,rule,by):
+    """``admin.py installation-rule status|on``: the host side of the coordinator rules (kittrial-rzpl).
+
+    `status` says, from the data folder (deployment.private.json), whether the rule is on and the
+    last audit entry for it. `on` switches it on through :func:`coordinator_rule_write`, with the
+    lock and the audit entry; the audit names ``by`` (for example ``orc.sh setup``) and the unix
+    user, because at a first setup no operator exists yet. There is no `off` here.
+    """
+    if rule not in INSTALLATION_RULES:
+        raise ValueError('installation-rule knows only %s'%', '.join(INSTALLATION_RULES))
+    marker=root/'deployment.private.json'
+    if not marker.is_file():raise ValueError('Deployment is not installed; run prepare first')
+    if action=='status':
+        audit,damage=coordinator_rules_audit(config(root))
+        mine=[entry for entry in audit if entry.get('rule')==rule]
+        return dict(rule=rule,on=coordinator_rules(root)[rule],
+                    last_change=coordinator_rules_audit_entry(mine[-1]) if mine else None,
+                    audit_readable=damage is None)
+    if action!='on':raise ValueError('installation-rule switches a rule on only; an operator switches it off '
+                                     'with coordinator-rules off')
+    if not isinstance(by,str) or not by.strip():raise ValueError('installation-rule on needs --by, the command that asks')
+    actor='%s, unix user %s'%(' '.join(by.split())[:80],unix_user())
+    result=coordinator_rule_write(root,rule,True,actor)
+    return dict(rule=rule,on=result['coordinator_rules'][rule],changed=result['changed'],actor=actor)
 
 
 def lifecycle_authors_command(root,project,limit=None):
@@ -14611,6 +14664,13 @@ def _main():
                    help='which rule to flip (required for on/off, at most once): '
                         +'; '.join('%s: %s'%(key,COORDINATOR_RULE_HELP[key]) for key in COORDINATOR_RULE_KEYS))
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
+    a=sub.add_parser('installation-rule',help='the host account\'s side of the coordinator rules (orc.sh): status '
+                                              'says whether a rule is on in this data folder; on switches it on '
+                                              'with the lock and the audit entry, never off')
+    a.add_argument('action',choices=['status','on'])
+    a.add_argument('--rule',required=True,choices=list(INSTALLATION_RULES))
+    a.add_argument('--by',default=None,help='with on: the command that asks (for example "orc.sh setup"), recorded '
+                                            'in the audit with the unix user')
     a=sub.add_parser('lifecycle-authors',help='read-only: every recorded lifecycle fact of a project, the actor who '
                                               'recorded it, and whether the lifecycle_authors rule would refuse it '
                                               '(run this before turning that rule on); writes nothing')
@@ -16043,6 +16103,8 @@ def _main():
         if len(rules)>1:
             raise ValueError('--rule may be given only once')
         print(json.dumps(coordinator_rules_switch(root,args.action,rules[0] if rules else None,args.actor)))
+    elif args.command=='installation-rule':
+        print(json.dumps(installation_rule_command(root,args.action,args.rule,args.by)))
     elif args.command=='lifecycle-authors':
         print(json.dumps(lifecycle_authors_command(root,args.project,args.limit)))
     elif args.command=='lifecycle-audit':

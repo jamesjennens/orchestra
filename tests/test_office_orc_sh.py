@@ -228,9 +228,38 @@ def main():
         for n in sorted(skip):
             print('backup-copy skipped %s: not complete' % n, file=sys.stderr)
         sys.exit('backup-copy copied %d project(s) and skipped %d' % (len(copied), len(skipped)) if skipped else 0)
+    deployment = root / 'deployment.private.json'
+
+    def settings():
+        try:
+            data = json.loads(deployment.read_text())
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
     if cmd[:2] == ['operators', 'list']:
-        print(json.dumps({'operators': names('operators')}))
+        # kittrial-rzpl: the operators this runtime lists, once a restore wrote them; else the fixture's.
+        data = settings()
+        print(json.dumps({'operators': data['operators'] if data and 'operators' in data else names('operators')}))
         sys.exit(0)
+    if cmd[:1] == ['installation-rule']:
+        # kittrial-rzpl: as admin.py installation-rule: the host rule in deployment.private.json, on only.
+        data = settings()
+        if data is None:
+            sys.exit('Deployment is not installed; run prepare first')
+        if cmd[1] == 'status':
+            print(json.dumps({'rule': 'independent_approval', 'on': data.get('independent_approval') is True}))
+            sys.exit(0)
+        if cmd[1] == 'on' and '--by' in cmd:
+            if flag('installation-rule-fails'):
+                sys.exit('installation-rule: the deployment lock is held (fixture)')
+            if data.get('independent_approval') is not True:
+                data['independent_approval'] = True
+                data.setdefault('coordinator_rules_audit', []).append(
+                    {'actor': cmd[cmd.index('--by') + 1], 'rule': 'independent_approval', 'action': 'on'})
+                deployment.write_text(json.dumps(data))
+            print(json.dumps({'on': True}))
+            sys.exit(0)
+        sys.exit(2)
     if cmd[:1] == ['backup-schedule']:
         sys.exit(0)
     if cmd[:1] == ['restore-new']:
@@ -245,6 +274,9 @@ def main():
             sys.exit('Source backup missing')
         if src in names('restore-fail'):
             sys.exit('restore of %s failed (fixture)' % src)
+        if src in names('restore-exit'):
+            print('restored %s, and something after it was not done (fixture)' % src)
+            sys.exit(int((fake / 'restore-exit-code').read_text()))
         if src in names('restore-hang'):
             (fake / 'restore-started').write_text(src)
             time.sleep(60)
@@ -267,6 +299,19 @@ def main():
         if '--restore-http-state' in cmd:
             print('HTTP state restored; came back enabled since the copy: agent fixture-agent (fixture)')
         print('restored %s into %s' % (src, dst))
+        recorded = names('backup-operators')
+        if '--restore-operators' in cmd and recorded:
+            # kittrial-rzpl: as restore_authority does: the operators the backup records, re-granted with the reason.
+            if flag('regrant-busy'):
+                print('NOT re-granted (fixture): the deployment lock is held; run  admin.py operators add ' + recorded[0])
+                sys.exit(3)
+            data = settings() or {}
+            data['operators'] = list(data.get('operators', [])) + [n for n in recorded if n not in data.get('operators', [])]
+            data.setdefault('authority_audit', []).append({'reason': cmd[cmd.index('--reason') + 1] if '--reason' in cmd else None})
+            deployment.write_text(json.dumps(data))
+            print('Re-granted operator allowlist entries from the backup (--restore-operators): ' + ', '.join(recorded))
+        elif recorded:
+            print('NOT restored: the backup records operator allowlist entries this host does not list: ' + ', '.join(recorded))
         sys.exit(0)
     print('fake admin.py: unexpected command %r' % cmd, file=sys.stderr)
     sys.exit(2)
@@ -312,6 +357,13 @@ if sys.argv[1:2] == ['run']:
         sys.exit('Office service is already running for this runtime')
     with open(Path(os.environ['FAKE_DIR']) / 'run-pids', 'a') as pids:
         pids.write('%d %s\n' % (os.getpid(), run_root))
+    # kittrial-rzpl: which approval rule the data folder had when this service started.
+    try:
+        rule = 'on' if json.loads((run_root / 'deployment.private.json').read_text()).get('independent_approval') is True else 'off'
+    except (OSError, ValueError, AttributeError):
+        rule = 'unreadable'
+    with open(Path(os.environ['FAKE_DIR']) / 'run-rules', 'a') as rules:
+        rules.write('%s %s\n' % (run_root, rule))
     add = Path(os.environ['FAKE_DIR']) / 'run-adds-file'
     if add.is_file():
         # kittrial-kmzx r3 item 6: an unlisted file appears in a stored copy after take-over or the drill chose it.
@@ -340,14 +392,30 @@ if Path(sys.argv[0]).name == 'office_verify.py':
     sys.exit(1 if (Path(os.environ['FAKE_DIR']) / 'verify-fail').is_file() else 0)
 if sys.argv[1:2] == ['prepare']:
     root = Path(sys.argv[sys.argv.index('--root') + 1])
-    root.mkdir(parents=True)
+    fake = Path(os.environ['FAKE_DIR'])
+    mark = root / 'prepare.unfinished'
+    # kittrial-rzpl: as office_service.py prepare does. A finished runtime (no mark) is only checked; an unfinished
+    # one is done again, its settings kept; the mark is the first file and goes last.
+    if (root / 'deployment.private.json').is_file() and not mark.exists():
+        sys.exit(0)
+    root.mkdir(parents=True, exist_ok=True)
+    mark.write_text('')
+    if (fake / 'prepare-fail').exists():
+        (fake / 'prepare-fail').unlink()
+        sys.exit('office-service: %s/bin/bd cannot start: version GLIBC_2.34 not found (fixture)' % root)
     for name in ('data', 'projects', 'backups'):
-        (root / name).mkdir()
-    (root / 'deployment.private.json').write_text('{"unit": "office-foreground", "fixture": true}')
+        (root / name).mkdir(exist_ok=True)
+    if not (root / 'deployment.private.json').is_file():
+        (root / 'deployment.private.json').write_text('{"unit": "office-foreground", "fixture": true}')
     # As office_service.py prepare does: absolute paths of THIS root.
     (root / 'server.json').write_text(json.dumps({'listener': {'socket': str(root / 'mysql.sock')},
                                                   'data_dir': str(root / 'data'),
                                                   'cfg_dir': str(root / 'data' / '.doltcfg')}))
+    (root / 'bin').mkdir(exist_ok=True)
+    (root / 'bin' / 'bd').write_text('#!/bin/sh\nexit 0\n')
+    (root / 'bin' / 'bd').chmod(0o755)
+    if not (fake / 'prepare-leaves-mark').exists():
+        mark.unlink()
 '''
 
 # ssh [options] HOST COMMAND: runs COMMAND with sh in FAKE_SSH_HOSTS/HOST (HOME there too), stdin passed
@@ -4924,6 +4992,335 @@ class WindowsImportW03(unittest.TestCase):
         self.assertEqual(done.returncode, 0, out)
         self.assertIn("ran=0 skipped=['orc.sh needs a POSIX shell (sh) and POSIX tools; this host has none'] "
                       "errors=0 failures=0", out)
+
+
+# ---------------------------------------------------------------------------------------------------
+# kittrial-rzpl: setup can be repeated (P1), the approval rule of orc.conf (P7, P9), the operators of a take-over (P8)
+# ---------------------------------------------------------------------------------------------------
+
+FAKE_RELEASE_TOOL = r"""
+import os, sys
+with open(os.path.join(os.environ['FAKE_DIR'], 'calls.log'), 'a') as log:
+    log.write('office_release ' + ' '.join(sys.argv[1:]) + '\n')
+"""
+
+
+def names_of_copy(copy):
+    """The complete projects a stored copy lists, in their order."""
+    record = json.loads((Path(copy) / 'backup-status.json').read_text())
+    return sorted(entry['name'] for entry in record['projects'])
+
+
+def snapshot(top):
+    """Every entry under ``top``: its kind, bytes and inode (a finished data folder must come out the same)."""
+    found = {}
+    for path in sorted(Path(top).rglob('*')):
+        info = path.lstat()
+        found[str(path.relative_to(top))] = (info.st_ino, info.st_mode,
+                                             path.read_bytes() if path.is_file() and not path.is_symlink() else None)
+    return found
+
+
+class SetupRig(unittest.TestCase):
+    """One machine as setup meets it: the release file beside orc.sh, the release installed, no data folder."""
+
+    def setUp(self):
+        self.rig = Rig()
+        self.m = self.rig.primary
+        (self.m.base / 'runtime').rmdir()
+        self.m.conf()
+        write_exec(self.m.here / 'office_release.py', FAKE_RELEASE_TOOL)
+        (self.m.here / 'orchestra-office-20261226.tar.gz').write_bytes(b'release (fixture)')
+        (self.m.here / 'orchestra-office-20261226.tar.gz.sha256').write_text('0' * 64 + '\n')
+        self.rt = self.m.base / 'runtime'
+
+    def tearDown(self):
+        self.rig.close()
+
+    def prepares(self):
+        return [line for line in self.rig.calls() if line.startswith('office_service prepare')]
+
+    def deployment(self):
+        return json.loads((self.rt / 'deployment.private.json').read_text())
+
+
+class SetupAgainRzpl(SetupRig):
+    def test_p1_a_second_setup_finishes_a_first_that_stopped_in_prepare(self):
+        (self.rig.fake / 'prepare-fail').write_text('')
+        first = self.m.run('setup')
+        self.assertNotEqual(first.returncode, 0, text(first))
+        self.assertIn('prepare failed', text(first))
+        self.assertTrue((self.rt / 'prepare.unfinished').is_file())
+        second = self.m.run('setup')
+        self.assertEqual(second.returncode, 0, text(second))
+        self.assertEqual(len(self.prepares()), 2, 'the second setup did not prepare the data folder again')
+        self.assertFalse((self.rt / 'prepare.unfinished').exists())
+        self.assertIn('SETUP DONE', text(second))
+
+    def test_p1_setup_prepares_a_finished_data_folder_and_leaves_it_byte_for_byte(self):
+        first = self.m.run('setup')
+        self.assertEqual(first.returncode, 0, text(first))
+        before = snapshot(self.rt)
+        again = self.m.run('setup')
+        self.assertEqual(again.returncode, 0, text(again))
+        self.assertEqual(len(self.prepares()), 2, 'setup did not run prepare on the existing data folder')
+        self.assertEqual(snapshot(self.rt), before)
+
+    def test_p7_setup_switches_the_approval_rule_on_after_prepare(self):
+        self.m.conf(INDEPENDENT_APPROVAL='on')
+        result = self.m.run('setup')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIs(self.deployment().get('independent_approval'), True)
+        self.assertEqual([entry['actor'] for entry in self.deployment()['coordinator_rules_audit']], ['orc.sh setup'])
+        calls = self.rig.calls()
+        rule = [i for i, line in enumerate(calls) if 'installation-rule on' in line]
+        prepare = [i for i, line in enumerate(calls) if line.startswith('office_service prepare')]
+        self.assertTrue(rule and prepare and prepare[0] < rule[0], calls)
+
+    def test_r5_off_or_no_line_changes_nothing_and_never_switches_off(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        data = self.deployment()
+        data['independent_approval'] = True                  # an operator switched it on
+        (self.rt / 'deployment.private.json').write_text(json.dumps(data))
+        for conf in ({'INDEPENDENT_APPROVAL': 'off'}, {}):
+            with self.subTest(conf=conf):
+                self.m.conf(**conf)
+                result = self.m.run('setup')
+                self.assertEqual(result.returncode, 0, text(result))
+                self.assertIs(self.deployment().get('independent_approval'), True)
+        self.assertFalse([line for line in self.rig.calls() if 'installation-rule on' in line])
+
+    def test_r5_any_other_word_is_refused_as_for_own_party_rule(self):
+        for word in ('yes', 'ON', '1'):
+            with self.subTest(word=word):
+                self.m.conf(INDEPENDENT_APPROVAL=word)
+                result = self.m.run('setup')
+                self.assertNotEqual(result.returncode, 0, text(result))
+                self.assertIn('INDEPENDENT_APPROVAL in orc.conf must be on or off', text(result))
+        self.assertEqual(self.prepares(), [])
+
+    def test_r5_a_fresh_orc_conf_says_off_with_two_lines_of_explanation(self):
+        defaults = dict(heredoc_defaults(ORC.read_text()))
+        self.assertEqual(defaults.get('INDEPENDENT_APPROVAL'), 'off')
+        start = ORC.read_text().index("<<EOF\n")
+        lines = ORC.read_text()[start:].splitlines()
+        at = lines.index('INDEPENDENT_APPROVAL=off')
+        self.assertTrue(lines[at - 1].startswith('#') and lines[at - 2].startswith('#'), lines[at - 3:at + 1])
+        explained = ' '.join(lines[at - 2:at])
+        self.assertIn('under their own name', explained)
+        self.assertIn('one person and their agents', explained)
+
+
+class SetupUnderTheLockRzpl(SetupRig):
+    """Round 2, point 8: setup holds BASE/orc.lock; it may run while the service runs."""
+
+    def test_8_setup_waits_for_another_command(self):
+        import fcntl
+        fd = os.open(str(self.m.base / 'orc.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            setup = popen(self.m, 'setup')
+            time.sleep(2)
+            waited, calls = setup.poll() is None, self.rig.calls()
+        finally:
+            os.close(fd)
+        rc, out, err = finish(setup)
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(waited, 'setup did not wait for the command that holds orc.lock')
+        self.assertEqual(calls, [], 'setup worked while another command held orc.lock')
+
+    def test_8_setup_while_the_service_runs_switches_the_rule_on(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.service_running()
+        self.m.conf(INDEPENDENT_APPROVAL='on')
+        result = self.m.run('setup')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIs(self.deployment().get('independent_approval'), True)
+        self.assertTrue(self.m.is_running())
+
+
+class ApprovalStatusRzpl(SetupRig):
+    """P9: status says which approval rule is on, from what runs, not from orc.conf."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.role('primary 1 2026-12-22T00:00:00Z')
+
+    def status(self):
+        result = self.m.run('status')
+        return text(result)
+
+    def rule_line(self, out):
+        lines = [line for line in out.splitlines() if 'approval rules:' in line]
+        self.assertEqual(len(lines), 1, out)
+        return lines[0]
+
+    def test_p9_on_in_the_data_folder_and_off_in_orc_conf(self):
+        data = self.deployment()
+        data['independent_approval'] = True
+        (self.rt / 'deployment.private.json').write_text(json.dumps(data))
+        self.m.conf(INDEPENDENT_APPROVAL='off')
+        out = self.status()
+        self.assertIn('INDEPENDENT_APPROVAL on', self.rule_line(out))
+        self.assertIn('never switches it off', out)
+
+    def test_p9_on_in_orc_conf_and_not_yet_in_the_data_folder(self):
+        self.m.conf(INDEPENDENT_APPROVAL='on')
+        self.assertIn('INDEPENDENT_APPROVAL off', self.rule_line(self.status()))
+
+    def test_p9_the_own_party_rule_from_the_settings_the_service_runs_with(self):
+        (self.m.base / 'office.json').write_text('{"schema_version":1,"approval_by_another_party":true}')
+        self.m.conf(OWN_PARTY_RULE='off')
+        line = self.rule_line(self.status())
+        self.assertIn('OWN_PARTY_RULE on', line)
+        self.assertIn('INDEPENDENT_APPROVAL off', line)
+
+
+class ApprovalAtStartRzpl(SetupRig):
+    """P7: start switches the rule on before the service answers its first request."""
+
+    def test_8_start_refuses_another_word_before_it_writes_anything(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.role('primary 1 2026-12-22T00:00:00Z')
+        self.m.conf(INDEPENDENT_APPROVAL='maybe', SINGLE_MACHINE='yes')
+        (self.m.base / 'orc.lock').unlink(missing_ok=True)
+        before = snapshot(self.m.base)
+        result = self.m.run('start', '--spare-is-stopped', 'fixture')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('INDEPENDENT_APPROVAL in orc.conf must be on or off', text(result))
+        self.assertEqual(snapshot(self.m.base), before)
+
+    def test_p7_start_switches_it_on_before_the_service_starts(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.role('primary 1 2026-12-22T00:00:00Z')
+        self.m.conf(INDEPENDENT_APPROVAL='on', SINGLE_MACHINE='yes')
+        result = self.m.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        rules = read(self.rig.fake / 'run-rules').split()
+        self.assertEqual(rules, [str(self.rt), 'on'], rules)
+        self.assertEqual([e['actor'] for e in self.deployment()['coordinator_rules_audit']], ['orc.sh start'])
+        self.m.run('stop')
+
+
+class TakeOverRuleAndOperatorsRzpl(TakeOverBase):
+    """P7 after take-over, P8 the operators of the copy."""
+
+    def setUp(self):
+        super().setUp()
+        (self.rig.fake / 'backup-operators').write_text('opsone\nopstwo\n')
+
+    def operators_here(self):
+        try:
+            return json.loads((self.s.base / 'runtime' / 'deployment.private.json').read_text()).get('operators')
+        except (OSError, ValueError):
+            return None
+
+    def test_p7_the_rule_is_on_before_the_new_runtime_answers_anything(self):
+        self.s.conf(PEER='primary', PEER_ORC=str(self.p.here / 'orc.sh'), INDEPENDENT_APPROVAL='on')
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        rt = str(self.s.base / 'runtime')
+        starts = [line.split()[1] for line in read(self.rig.fake / 'run-rules').splitlines() if line.split()[0] == rt]
+        self.assertGreaterEqual(len(starts), 2, starts)                 # the warm-up, then the service
+        self.assertEqual(set(starts), {'on'}, 'a service of the new runtime started with the rule off: %s' % starts)
+        self.assertIn('INDEPENDENT_APPROVAL: on', result.stdout.decode())
+
+    def test_p7_with_off_here_the_report_says_what_the_copy_cannot_tell(self):
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        out = result.stdout.decode()
+        self.assertIn('the copy does not record whether the former primary had it on', out)
+
+    def test_p8_the_operators_of_the_copy_are_listed_and_named(self):
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.operators_here(), ['opsone', 'opstwo'])
+        for line in self.restores():
+            self.assertIn('--restore-operators', line)
+            self.assertIn('--reason take-over from copy %s' % self.stamp, line)
+        last = result.stdout.decode().strip().splitlines()[-7:]
+        named = [line for line in last if 'Operators restored' in line]
+        self.assertEqual(len(named), 1, last)
+        self.assertIn('opsone, opstwo', named[0])
+
+    def printed(self, action):
+        """The admin.py commands with ``action`` in what take-over printed, as a shell would read them."""
+        import shlex
+        base = str(self.s.base)
+        head = [base + '/install/current/python-runtime/python/bin/python3.12', base + '/install/current/kit/admin.py',
+                '--root', base + '/runtime']
+        found = []
+        for line in self.out.splitlines():
+            at = line.find("'%s' '%s' --root '%s' %s " % (head[0], head[1], head[3], action))
+            if at >= 0:
+                words = shlex.split(line[at:].split('  (')[0].rstrip('.'))
+                self.assertEqual(words[:4], head)
+                found.append(words[4:])
+        return found
+
+    def test_6_an_operator_removed_after_the_copy_is_named_with_the_command_that_removes_one(self):
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.out = result.stdout.decode()
+        lines = [line for line in self.out.splitlines()
+                 if 'an operator removed on the former primary after copy %s' % self.stamp in line]
+        self.assertEqual(len(lines), 1, self.out)
+        self.assertEqual(self.printed('operators remove'),
+                         [['operators', 'remove', 'NAME', '--confirm-revoke', '--actor', 'OPERATOR', '--reason', 'TEXT']])
+        self.assertEqual(self.printed('coordinator-rules on'),
+                         [['coordinator-rules', 'on', '--rule', 'independent_approval', '--actor', 'NAME']])
+
+    def test_6_the_command_that_adds_an_operator_is_complete(self):
+        result = self.s.run('take-over', '--revoke-credentials')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.out = result.stdout.decode()
+        self.assertEqual(self.printed('operators add'),
+                         [['operators', 'add', 'NAME', '--actor', 'OPERATOR', '--reason', 'TEXT']])
+
+    def test_m6_only_exit_3_of_a_restore_is_accepted_and_only_when_operators_were_asked_for(self):
+        listed = names_of_copy(self.s.base / 'copies' / self.stamp)
+        self.assertGreaterEqual(len(listed), 2, listed)
+        # 3: the operators were not re-granted. 4: a part of the project (files, interviews) was not restored.
+        for args, code in ((['--revoke-credentials'], 3), (['--revoke-credentials'], 4), ([], 4), ([], 1)):
+            for name in (listed[0], listed[-1]):                # the last one also restores the web state: a line of its own
+                with self.subTest(args=args, code=code, project=name):
+                    (self.rig.fake / 'restore-exit').write_text(name + '\n')
+                    (self.rig.fake / 'restore-exit-code').write_text(str(code))
+                    result = self.s.run('take-over', *args)
+                    self.assertNotEqual(result.returncode, 0, text(result))
+                    self.assertIn('the restore of %s' % name, text(result))
+                    self.assert_left_as_spare()
+
+    def test_p8_revoke_credentials_leaves_the_operators_out_and_says_so(self):
+        result = self.s.run('take-over', '--revoke-credentials')
+        self.assertEqual(result.returncode, 0, text(result))
+        for line in self.restores():
+            self.assertNotIn('--restore-operators', line)
+        self.assertIn(self.operators_here(), (None, []))
+        out = result.stdout.decode()
+        self.assertIn('Operators: NOT restored (--revoke-credentials', out)
+
+    def test_p8_a_re_grant_that_could_not_be_made_does_not_undo_the_take_over(self):
+        (self.rig.fake / 'regrant-busy').write_text('')
+        result = self.s.run('take-over')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertIn('the operators were NOT re-granted', result.stdout.decode())
+
+    def test_p1_take_over_refuses_a_runtime_whose_prepare_did_not_finish(self):
+        (self.rig.fake / 'prepare-leaves-mark').write_text('')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('did not finish', text(result))
+        self.assert_left_as_spare()
+
+    def test_r5_take_over_refuses_another_word_before_it_changes_anything(self):
+        self.s.conf(PEER='primary', PEER_ORC=str(self.p.here / 'orc.sh'), INDEPENDENT_APPROVAL='maybe')
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('INDEPENDENT_APPROVAL in orc.conf must be on or off', text(result))
+        self.assertEqual(self.s.role_now(), ['spare', '1'])
+        self.assertEqual(tree(self.s.base / 'runtime'), self.original_runtime)
 
 if __name__ == '__main__':
     unittest.main()

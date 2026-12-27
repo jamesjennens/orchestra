@@ -14,8 +14,20 @@ The first run of `sh orc.sh` writes `orc.conf` beside it, with defaults, and sto
 - `PEER` is the ssh name of the other machine: the spare, on the primary; the primary, on the spare. `PEER_ORC` is the path of `orc.sh` on that machine. Both are empty by default; `ship` and `take-over` refuse until both are set. An older orc.conf may call them `SPARE` and `SPARE_ORC`. `PEER` holds only letters, digits, dots, dashes, `@` and colons, and never begins with a dash.
 - `SINGLE_MACHINE` is `no`. Set it to `yes` only on an installation with one machine and no spare. With `PEER` empty, the primary starts only when it says `yes`.
 - `DRILL_PORT` and `DRILL_DBPORT` are the drill's own ports. An older orc.conf without them gets 7453 and 13317.
+- `INDEPENDENT_APPROVAL` is `off`. With `on`, nobody approves what they delivered under their own name. With one person and their agents, this is the rule to use: the person approves the agents' work, and not their own. `OWN_PARTY_RULE=on` would refuse that too, so with one person it stops everything. Both may be on at once. `on` switches the rule on in the data folder at `setup`, at every `start` and at `take-over`, before the service answers anything. `off`, or no such line in an older orc.conf, changes nothing: it never switches off a rule that an operator switched on. Only an operator switches it off, with `admin.py coordinator-rules off --rule independent_approval`. A start by systemd at boot, without `orc.sh start`, leaves the rule as it was. The switch is recorded in the rules' audit, with the command and the unix user. Any other word is refused.
+- `sh orc.sh status` says which of the two rules is on. It reads that from what the service runs with (the settings file and the data folder), not from orc.conf.
 
 orc.conf is written mode 0600. Its values are quoted, so a value with a space or a `$` stays as typed.
+
+## Doing a step again
+
+- **`sh orc.sh setup` can be run again.** A setup that stopped halfway (a program that cannot start, a full disk, Ctrl-C) is finished by the next setup. The data folder keeps a mark, `runtime/prepare.unfinished`, from the first file prepare writes until its last step. While the mark is there, the service does not start, `health` and `take-over` refuse, and each says to run setup (prepare) again. The next prepare does again what is missing: the programs, the folders, the settings, the check that bd starts and the Dolt settings. It keeps the database password it made the first time. It takes another `DBPORT` too, as long as nothing has been put into the data folder yet. A data folder that is finished stays exactly as it is; setup only checks its two programs again. With another `DBPORT`, it is refused.
+- **One prepare at a time.** `prepare` holds a lock on the data folder itself, from its first look to its last write. A second one does not wait: it says that another one is running, and changes nothing. `setup` also takes `orc.lock`, as the other commands do. It may run while the service runs.
+- **A program written without its receipt** (a stop at the wrong moment), or with a damaged one, gets its receipt at the next prepare, when it is exactly the program of the release at hand; its rights are then 755. Any other program is still refused. So is a link, or anything else that is no regular file, in the place of `runtime/bin/bd`, `runtime/bin/dolt` or a receipt: it is never followed.
+- **A bd that cannot start on this machine** is replaced by the release's other build of the same version (the static one), when that one starts here. The new one is tried before the old one goes. A bd that starts is never replaced. One that does not answer within 60 seconds (a busy machine) is not replaced either: it is kept, and prepare says so. Nothing is replaced while the service runs, and the service cannot start during a replacement.
+- **`sh orc.sh back` checks the older release first.** Before it switches anything, `office_release.py rollback` checks that the release is whole, that its Python, bd and dolt start here, and that its Python can load the service from its own files (`PYTHONPATH` does not count). If one of these fails, nothing is switched, and the line says what is wrong and that `activate --release ID` picks another release. Interface warnings stay warnings.
+- **One release change at a time.** `install`, `activate` and `rollback` take `install/.office-release.lock`. A second one does not wait: it says that another one is running, and changes nothing.
+- **Plain errors.** A release file that is cut short or missing, an install folder that does not exist, a relative `--root`, or a folder this account cannot write: each is one sentence and exit code 1, not a Python traceback.
 
 ## Shipping copies to the spare
 
@@ -91,6 +103,11 @@ On the spare, when the primary is down: `sh orc.sh take-over`. Handover between 
 - Take-over prints what this run's web-state restore says came back enabled or live since the copy. Revoke those again by hand.
 - It cannot show a credential revoked or changed on the old primary after the copy was taken. Take those from the old primary's own record (its web state and audit, once it can be read) and revoke them again here.
 - If the old primary may have been compromised, use `sh orc.sh take-over --revoke-credentials`. Every agent credential is then revoked, and each agent needs a new one issued in the web interface.
+
+**Operators and the approval rule:**
+- The operators the copy records come back with it (`restore-new --restore-operators`). The re-grant and its reason (`take-over from copy STAMP`) are in the audit. Take-over names them in its last lines. Without them, nobody could switch a rule on the new primary. An operator who was removed on the former primary after the copy was taken comes back with it: take-over says so, with the command that removes one again.
+- With `--revoke-credentials` the operators are left out too, and take-over says so. It prints the command that adds one (`admin.py operators add NAME --actor OPERATOR --reason 'TEXT'`).
+- Take-over does not compare orc.conf with the other machine's. `INDEPENDENT_APPROVAL=on` here switches the rule on in the new runtime before its first start. The copy does not record whether the old primary had the rule on, so with `off` here the new primary starts with it off, and take-over says so in its last lines.
 
 Then point each agent's Bridge at this machine.
 
