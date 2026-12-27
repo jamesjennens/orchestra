@@ -17,6 +17,8 @@ P14 restore-new ends with 4 when a part of the backup failed or could not be pla
 P15 the nightly unit copies after 0, 1 and 3: a bad project does not keep the healthy ones from being copied.
 P16 restore-new from an off-machine copy knows the failed parts of what was copied, from backup-copy-run.json; that
     record speaks only for the pair whose coordination sidecar it names, and a later good copy ends the warning.
+P17 a later copy run keeps the entry of each copy that it leaves at the destination, while the sidecar there is the
+    one the entry names; and backup-status.json decides after an own backup of the same sidecar that is newer.
 
 Everything goes through the commands (admin.py, office_service.health, office_verify) on a scratch runtime;
 bd and the native sync are stood in, so no database is needed.
@@ -1107,10 +1109,9 @@ class OffMachineCopy(RestoreCodes, NightlyUnit):
         path.write_text(json.dumps(dict(json.loads(path.read_text(encoding='utf-8')), generation=self.day.decode())),
                         encoding='utf-8')
 
-    def night(self, day, bad=(), task_files=(), interviews=()):
-        """``backup --all`` and ``backup-copy``; ``bad`` projects have no complete pair of this night."""
+    def own_backup(self, day, bad=(), task_files=(), interviews=(), names=('--all',), hours_ago=0):
+        """``backup NAMES``; ``bad`` projects have no complete pair of this run, and ``day`` makes its sidecars."""
         self.day = day.encode() + b' '
-        self.target = Path(self.temp.name) / 'off-machine'
 
         def project(root, name):
             if name in bad:
@@ -1125,10 +1126,19 @@ class OffMachineCopy(RestoreCodes, NightlyUnit):
                 raise OSError(self.NEW)
             return {'files': 0, 'bytes': 0, 'records': 0, 'problems': [], 'absent': True}
         with mock.patch.object(admin, 'backup_project', side_effect=project), \
-                mock.patch.object(admin, 'backup_task_files', side_effect=files):
-            self.assertEqual(1 if bad else 3 if task_files or interviews else 0, self.admin('backup', '--all')[0])
-        copied, _, err = self.admin('backup-copy', str(self.target))
-        self.assertEqual(bool(bad), copied != 0, err)
+                mock.patch.object(admin, 'backup_task_files', side_effect=files), \
+                mock.patch.object(admin, 'utc_stamp', return_value=stamp(time.time() - hours_ago * HOUR)):
+            self.assertEqual(1 if bad else 3 if task_files or interviews else 0, self.admin('backup', *names)[0])
+
+    def copy(self, partial=False):
+        self.target = Path(self.temp.name) / 'off-machine'
+        code, _, err = self.admin('backup-copy', str(self.target))
+        self.assertEqual(partial, code != 0, err)
+
+    def night(self, day, bad=(), **more):
+        """``backup --all`` and ``backup-copy``."""
+        self.own_backup(day, bad=bad, **more)
+        self.copy(partial=bool(bad))
 
     def copy_record(self, change=None):
         """The copy record at the destination, after ``change``."""
@@ -1238,6 +1248,8 @@ class OffMachineCopy(RestoreCodes, NightlyUnit):
         def older(record):
             for item in record['copied']:
                 item['generation']['completed_at'] = stamp(now - 5 * HOUR - 90)
+            for item in record.get('kept', []):                 # beta, which this run skipped
+                item['generation']['completed_at'] = stamp(now - 30 * HOUR - 90)
         self.copy_record(older)
         path = self.target / admin.BACKUP_STATUS_NAME
         status = json.loads(path.read_text(encoding='utf-8'))
@@ -1245,6 +1257,8 @@ class OffMachineCopy(RestoreCodes, NightlyUnit):
             entry['completed_at'] = stamp(now - 50 * HOUR - 90)
         path.write_text(json.dumps(status), encoding='utf-8')
         self.assertRegex(self.elsewhere()[0], r'5 h 01 min old; completed_at in backups/backup-copy-run\.json')
+        self.assertRegex(self.elsewhere('beta')[0], r'30 h 01 min old; completed_at in backups/backup-copy-run\.json')
+        (self.target / admin.BACKUP_COPY_RUN_NAME).unlink()
         self.assertRegex(self.elsewhere('beta')[0], r'50 h 01 min old; completed_at in backups/backup-status\.json')
 
     def test_the_record_speaks_only_for_the_sidecar_it_names(self):
@@ -1365,12 +1379,228 @@ class OffMachineCopy(RestoreCodes, NightlyUnit):
             self.assertNotIn('\x1b', text)
 
 
+class LaterRuns(OffMachineCopy):
+    """P17: what a later copy run, and a later backup where the copy was put back, leave of the copy's entry."""
+
+    TASK_FILES = 'failed part of alpha: task files (no space left on the disk)'
+
+    def failed_then_skipped(self):
+        """Night 2 copies alpha, whose task files failed; night 3 skips it. The full record is that of night 1."""
+        self.night('first', hours_ago=72)
+        self.night('second', bad=['beta'], task_files=['alpha'], hours_ago=48)
+        self.assert_parts(self.elsewhere()[1], self.TASK_FILES)
+        self.night('third', bad=['alpha'], hours_ago=24)
+
+    def names(self, field, record=None):
+        return [item['name'] for item in (record or self.copy_record()).get(field, [])]
+
+    def test_a_project_that_is_skipped_keeps_what_its_copy_says(self):
+        self.failed_then_skipped()
+        for day in ('fourth', 'fifth'):
+            _, err = self.elsewhere()
+            self.assert_parts(err, self.TASK_FILES)
+            self.night(day, bad=['alpha'])
+        self.assert_parts(self.elsewhere()[1], self.TASK_FILES)
+        record = self.copy_record()
+        self.assertEqual((['beta', 'gamma'], ['alpha'], ['alpha']),
+                         tuple(self.names(field, record) for field in ('copied', 'skipped', 'kept')))
+        self.assertEqual('partial', record['status'])
+        self.assertIn('kept', record['note'])
+        self.night('sixth', bad=['beta'])
+        self.assert_clean()
+        self.assertEqual(['beta'], self.names('kept'))
+        self.night('seventh')
+        self.assertNotIn('kept', self.copy_record())
+
+    def test_the_entry_of_a_good_copy_is_kept_too(self):
+        """The full record says that the task files of alpha failed; the copy of night 2 is good."""
+        self.night('first', task_files=['alpha'])
+        self.night('second', bad=['beta'])
+        self.night('third', bad=['alpha'])
+        self.assertEqual(['alpha'], self.names('kept'))
+        self.assert_clean()
+
+    def test_a_run_after_a_named_backup_of_another_project_keeps_it(self):
+        self.failed_then_skipped()
+        self.own_backup('named', names=['gamma'])
+        self.copy(partial=True)
+        self.assertEqual(['alpha'], self.names('kept'))
+        self.assert_parts(self.elsewhere()[1], self.TASK_FILES)
+
+    def test_a_project_that_is_no_longer_part_of_the_run_keeps_it(self):
+        self.night('first')
+        self.night('second', bad=['beta'], task_files=['alpha'])
+        shutil.rmtree(str(self.root / 'projects' / 'alpha'))
+        self.night('third')
+        record = self.copy_record()
+        self.assertEqual(('complete', ['beta', 'gamma'], [], ['alpha']),
+                         (record['status'],) + tuple(self.names(field, record) for field in ('copied', 'skipped', 'kept')))
+        self.assert_parts(self.elsewhere()[1], self.TASK_FILES)
+
+    def test_a_sidecar_replaced_by_hand_ends_the_entry(self):
+        self.failed_then_skipped()
+        bundle = self.target / 'alpha.coordination.json'
+        bundle.write_text(json.dumps(dict(json.loads(bundle.read_text(encoding='utf-8')), generation='by hand')),
+                          encoding='utf-8')
+        self.assert_clean()                                   # the kept entry does not count
+        self.night('fourth', bad=['alpha'])
+        self.assertNotIn('alpha', self.names('kept'))         # and the next run does not take it along
+        self.assert_clean()
+
+    def test_the_first_skip_does_not_take_the_entry_of_a_replaced_sidecar(self):
+        self.night('first')
+        self.night('second', bad=['beta'], task_files=['alpha'])
+        (self.target / 'alpha.coordination.json').unlink()
+        self.night('third', bad=['alpha'])
+        self.assertNotIn('alpha', self.names('kept'))
+
+    def test_a_bad_old_copy_record_keeps_nothing_and_the_copy_goes_on(self):
+        self.night('first')
+        self.night('second', bad=['beta'], task_files=['alpha'])
+        self.own_backup('third', bad=['alpha'])
+        saved = Path(self.temp.name) / 'saved'
+        self.target.rename(saved)
+        for what, spoil in self.bad_records():
+            with self.subTest(copy_record=what):
+                shutil.rmtree(str(self.target), ignore_errors=True)
+                shutil.copytree(str(saved), str(self.target))
+                spoil()
+                self.copy(partial=True)
+                record = self.copy_record()
+                admin.validate_backup_copy_run(record)
+                self.assertEqual((['beta', 'gamma'], ['alpha']), (self.names('copied', record), self.names('skipped', record)))
+                self.assertNotIn('kept', record)
+                self.assertEqual(b'third gamma', (self.target / 'gamma' / 'native.bin').read_bytes())
+
+    def test_the_validator_checks_kept_as_it_checks_copied(self):
+        self.failed_then_skipped()
+        good = self.copy_record()
+        admin.validate_backup_copy_run(good)
+        entry = good.get('kept', [None])[0]
+        self.assertEqual('alpha', (entry or {}).get('name'))
+        self.assertEqual([{'part': 'task files', 'reason': self.NEW}], entry.get('failed_parts'))
+        for what, kept in (('empty', []), ('no list', entry), ('twice', [entry, entry]), ('a text', ['alpha']),
+                           ('also copied', [dict(entry, name='gamma')]), ('no name', [dict(entry, name='../x')]),
+                           ('no generation', [{'name': 'alpha'}]),
+                           ('a digest that is none', [dict(entry, generation={'coordination_sha256': 'x'})]),
+                           ('a time that is none', [dict(entry, generation=dict(entry['generation'], completed_at='x'))]),
+                           ('an unknown part', [dict(entry, failed_parts=[{'part': 'rooms', 'reason': 'x'}])])):
+            with self.subTest(what), self.assertRaises(ValueError):
+                admin.validate_backup_copy_run(dict(good, kept=kept))
+
+    # A copy that was put back into this runtime, which then makes its own backups.
+
+    def put_back(self, *names):
+        """The off-machine copy, or ``names`` of it, takes the place of what ``backups/`` holds."""
+        for name in names or [path.name for path in self.target.iterdir()]:
+            place = self.backups / name
+            if place.is_dir():
+                shutil.rmtree(str(place))
+            elif place.exists():
+                place.unlink()
+            source = self.target / name
+            (shutil.copytree if source.is_dir() else shutil.copy2)(str(source), str(self.backups / name))
+
+    def here(self, name='alpha'):
+        """``restore-new NAME fresh`` from this runtime's own ``backups/``."""
+        off, self.target = self.target, self.backups
+        try:
+            return self.elsewhere(name)
+        finally:
+            self.target = off
+
+    def test_a_newer_own_backup_of_the_same_sidecar_whose_task_files_fail(self):
+        self.night('first', hours_ago=48)
+        self.put_back()
+        before = (self.backups / admin.BACKUP_COPY_RUN_NAME).read_bytes()
+        self.own_backup('first', task_files=['alpha'])
+        self.assertEqual(sha(self.target / 'alpha.coordination.json'), sha(self.backups / 'alpha.coordination.json'))
+        self.assert_parts(self.here()[1], self.TASK_FILES)
+        self.assertEqual(before, (self.backups / admin.BACKUP_COPY_RUN_NAME).read_bytes())
+
+    def test_a_newer_own_backup_that_is_good_ends_the_warning_the_old_time_and_the_older_interviews(self):
+        self.night('first', task_files=['alpha'], interviews=['alpha'], hours_ago=48)
+        self.put_back()
+        self.interviews('alpha.interviews.json', 'alpha.interviews.last-complete.json')
+        out, err = self.here()
+        self.assertEqual(4, self.code, err)
+        self.assertIn('from backups/alpha.interviews.last-complete.json', out)
+        self.assertRegex(out, r'48 h 00 min old; completed_at in backups/backup-copy-run\.json')
+        self.own_backup('first', hours_ago=5)
+        out, err = self.here()
+        self.assertEqual(0, self.code, err)
+        self.assertNotIn('failed', out + err)
+        self.assertIn('from backups/alpha.interviews.json (current generation)', out)
+        self.assertRegex(out, r'5 h 00 min old; completed_at in backups/backup-status\.json')
+
+    def test_only_the_project_that_was_backed_up_leaves_its_copy_entry(self):
+        self.night('zero', hours_ago=72)
+        self.night('first', bad=['gamma'], task_files=['alpha', 'beta'], hours_ago=48)
+        self.put_back()
+        self.own_backup('first', names=['alpha'])
+        _, err = self.here('alpha')
+        self.assertEqual(0, self.code, err)
+        self.assert_parts(self.here('beta')[1], 'failed part of beta: task files (no space left on the disk)')
+
+    def test_a_newer_own_backup_of_another_sidecar_does_not_speak_for_the_pair_that_was_put_back(self):
+        self.night('first', task_files=['alpha'], hours_ago=48)
+        self.own_backup('own', hours_ago=5)
+        self.put_back('alpha', 'alpha.coordination.json', admin.BACKUP_COPY_RUN_NAME)
+        self.assert_parts(self.here()[1], self.TASK_FILES)
+
+    def test_an_own_pair_that_failed_leaves_the_entry_of_the_copy(self):
+        self.night('zero', hours_ago=72)
+        self.night('first', bad=['gamma'], task_files=['alpha'], hours_ago=48)
+        self.put_back()
+        self.own_backup('own', bad=['alpha'])
+        self.assert_parts(self.here()[1], self.TASK_FILES)
+
+    def test_an_own_backup_that_is_not_later_does_not_decide(self):
+        for hours_ago in (48, 50):
+            with self.subTest(hours_ago=hours_ago):
+                self.night('first', task_files=['alpha'], hours_ago=48)
+                run = self.copy_record()
+                self.put_back()
+                self.own_backup('first', hours_ago=hours_ago)
+                record = self.record()                        # to the second, whatever the clock did meanwhile
+                if hours_ago == 48:
+                    record['projects'][0]['completed_at'] = self.copied('alpha', run)['generation']['completed_at']
+                    (self.backups / admin.BACKUP_STATUS_NAME).write_text(json.dumps(record), encoding='utf-8')
+                self.assert_parts(self.here()[1], self.TASK_FILES)
+
+    def test_a_status_record_of_an_older_kit_does_not_decide(self):
+        self.night('first', task_files=['alpha'], hours_ago=48)
+        self.put_back()
+        self.own_backup('first', hours_ago=5)
+        path = self.backups / admin.BACKUP_STATUS_NAME
+        record = json.loads(path.read_text(encoding='utf-8'))
+        for entry in record['projects']:
+            entry.pop('coordination_sha256', None)
+        path.write_text(json.dumps(record), encoding='utf-8')
+        admin.validate_backup_status(record, writing=True)
+        self.assert_parts(self.here()[1], self.TASK_FILES)
+
+    def test_backup_records_the_sidecar_it_made(self):
+        self.own_backup('first', bad=['beta'])
+        record = self.record()
+        entries = {entry['name']: entry for entry in record['projects']}
+        self.assertEqual(sha(self.backups / 'alpha.coordination.json'), entries['alpha'].get('coordination_sha256'))
+        self.assertNotIn('coordination_sha256', entries['beta'])
+        for name, value in (('alpha', 'x'), ('alpha', None), ('alpha', 'A' * 64), ('alpha', 1), ('beta', 'a' * 64)):
+            with self.subTest(name=name, value=value):
+                changed = json.loads(json.dumps(record))
+                next(entry for entry in changed['projects'] if entry['name'] == name)['coordination_sha256'] = value
+                with self.assertRaisesRegex(ValueError, name):
+                    admin.validate_backup_status(changed)
+
+
 # The classes reuse the helpers of their parents, not their tests.
 for _case, _parents in ((RestoreCodes, (RestoreSaysTheAge,)), (NightlyUnit, (CopyLeavesWhatIsBad,)),
-                        (OffMachineCopy, (RestoreCodes, NightlyUnit))):
+                        (OffMachineCopy, (RestoreCodes, NightlyUnit)), (LaterRuns, (OffMachineCopy,))):
     for _name in [name for _parent in _parents for name in dir(_parent)
                   if name.startswith('test_') and name not in vars(_case)]:
         setattr(_case, _name, None)
+del _case, _parents, _name      # a class under a second name would be run twice
 
 
 if __name__ == '__main__':
