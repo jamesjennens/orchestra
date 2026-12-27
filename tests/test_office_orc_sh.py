@@ -1433,6 +1433,7 @@ class Drill(TwoMachines):
 # ---------------------------------------------------------------------------------------------------
 
 import signal  # noqa: E402
+import stat  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
@@ -4514,16 +4515,19 @@ class WholeRecordsF3bu3(TwoMachines):
                                str(path)] + list(args), input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=60)
 
-    def prelude_for_writes(self, prelude):
-        """orc.sh itself runs every  helper write  with ``prelude`` before it."""
-        script = self.p.here / 'orc.sh'
+    def prelude_for(self, step, prelude, machine=None):
+        """The orc.sh of ``machine`` (the primary) runs every  helper STEP  with ``prelude`` before it."""
+        script = (machine or self.p).here / 'orc.sh'
         whole = script.read_text()
         old = '\nhelper() { "$HPY" -I -c "$HELPER_PY" "$@"; }\n'
         self.assertEqual(whole.count(old), 1)
         folder = self.rig.top / 'prelude'
         folder.write_text(prelude)
-        script.write_text(whole.replace(old, '\nhelper() { if [ "$1" = write ]; then "$HPY" -I -c "$(cat %s)\n$HELPER_PY" "$@"; '
-                                             'else "$HPY" -I -c "$HELPER_PY" "$@"; fi; }\n' % shlex_quote(str(folder))))
+        script.write_text(whole.replace(old, '\nhelper() { if [ "$1" = %s ]; then "$HPY" -I -c "$(cat %s)\n$HELPER_PY" "$@"; '
+                                             'else "$HPY" -I -c "$HELPER_PY" "$@"; fi; }\n' % (step, shlex_quote(str(folder)))))
+
+    def prelude_for_writes(self, prelude):
+        WholeRecordsF3bu3.prelude_for(self, 'write', prelude)      # (a class that borrows this one needs no other)
 
     def one_sentence(self, done):
         err = done.stderr.decode()
@@ -4867,6 +4871,338 @@ class RightTodayF3bu3(TwoMachines):
         self.assertIn('nothing was stopped', result.stderr.decode())
         self.assertTrue(alive(pid), 'the service was stopped')
         self.assertEqual([c for c in self.rig.calls()[calls:] if ' stop ' in c], [])
+
+
+# Put before the text of HELPER_PY: the sync of a folder fails, for the records whose path ends with %r.
+FOLDER_SYNC_FAILS = """import os as _o, stat as _st, sys as _sy
+_sync = _o.fsync
+def _fsync(fd):
+    if _st.S_ISDIR(_o.fstat(fd).st_mode) and _sy.argv[2].endswith(%r):
+        raise OSError(5, 'Input/output error')
+    return _sync(fd)
+_o.fsync = _fsync
+"""
+# The clean-up fails: a temporary file cannot be removed.
+UNLINK_FAILS = """import os as _o
+_unlink = _o.unlink
+def _un(path, **more):
+    if '.tmp-' in str(path):
+        raise OSError(30, 'Read-only file system')
+    return _unlink(path, **more)
+_o.unlink = _un
+"""
+# The record cannot take its name, in either mode.
+PUBLISH_FAILS = """import os as _o
+def _no(*names, **more):
+    raise OSError(5, 'Input/output error')
+_o.rename = _o.link = _no
+"""
+WRITTEN_NOT_SYNCED = 8            # the exit code of  helper write  for a record that is there and may not be on disk
+
+
+class OneMachine(TwoMachines):
+    """An installation of one machine, with the fault preludes of WholeRecordsF3bu3."""
+    helper = WholeRecordsF3bu3.helper
+    prelude_for = WholeRecordsF3bu3.prelude_for
+
+    def setUp(self):
+        super().setUp()
+        self.p.conf(SINGLE_MACHINE='yes')
+
+    def leftovers(self):
+        return sorted(n for n in os.listdir(str(self.p.base)) if '.tmp-' in n or n.startswith('gate.admit'))
+
+    def systemd_starts(self, since):
+        return [c for c in self.rig.calls()[since:] if c.startswith('systemctl --user start')]
+
+
+class BaseOthersCanWriteF3bu4(OneMachine):
+    """P1: a start under systemd whose BASE others can write is refused before systemd is asked."""
+
+    def mode(self):
+        return stat.S_IMODE(os.stat(str(self.p.base)).st_mode)
+
+    def test_it_is_refused_at_once_and_starts_after_the_command_it_names(self):
+        self.service_on(self.p)
+        for mode in (0o770, 0o775):
+            os.chmod(str(self.p.base), mode)
+            calls, began = len(self.rig.calls()), time.time()
+            result = self.p.run('start')
+            took = time.time() - began
+            err = result.stderr.decode()
+            self.assertNotEqual(result.returncode, 0, text(result))
+            self.assertLess(took, 5, err)
+            self.assertEqual(self.systemd_starts(calls), [], 'systemd was asked')
+            self.assertIn('%s is not a folder of this user that only this user can write (owner %d, mode %03o)'
+                          % (self.p.base, os.geteuid(), mode), err)
+            command = re.search(r"Run  (chmod go-w \S+)  ", err)
+            self.assertTrue(command, err)
+            self.assertEqual(self.mode(), mode, 'start changed the mode itself')
+            self.assertEqual(self.leftovers(), [])
+            subprocess.run(['sh', '-c', command.group(1)], check=True)
+            self.assertEqual(self.mode(), mode & ~0o022)
+            result = self.p.run('start')
+            self.assertEqual(result.returncode, 0, text(result))
+            self.assertTrue(self.p.is_running())
+            self.assertEqual(self.p.run('stop').returncode, 0)
+
+    def test_a_base_others_can_only_read_starts(self):
+        self.service_on(self.p)
+        os.chmod(str(self.p.base), 0o750)
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(self.p.is_running())
+        self.assertEqual(self.p.run('stop').returncode, 0)
+
+    def test_a_background_start_goes_on_as_before(self):
+        os.chmod(str(self.p.base), 0o770)
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertEqual(self.p.run('stop').returncode, 0)
+        self.assertEqual(self.mode(), 0o770)
+
+    def test_a_base_of_another_user_is_refused_without_the_chmod_that_would_not_help(self):
+        self.service_on(self.p)
+        self.prelude_for('admit-base', (OTHER_OWNER_PRELUDE % str(self.p.base)).replace('_real = _o.fstat', '_real = _o.lstat')
+                         .replace('_o.fstat = _fstat', '_o.lstat = _fstat'))
+        calls = len(self.rig.calls())
+        result = self.p.run('start')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('(owner %d, mode 700)' % (os.geteuid() + 1), result.stderr.decode())
+        self.assertNotIn('chmod', result.stderr.decode())
+        self.assertEqual(self.systemd_starts(calls), [])
+
+    def test_the_readme_says_who_may_write_base(self):
+        readme = README.read_text()
+        settings = readme[readme.index('## Settings'):readme.index('## Shipping copies')]
+        self.assertRegex(settings, r'`BASE`[^\n]* must be writable by its own account only')
+
+
+class WrittenNotSyncedF3bu4(OneMachine):
+    """P2, P3: a record that is published, and only the sync of its folder failed, counts as written; nothing says that
+    it is on disk."""
+
+    def sync_fails(self, name):
+        self.prelude_for('write', FOLDER_SYNC_FAILS % name)
+
+    def test_the_helper_has_an_exit_code_of_its_own_for_it(self):
+        for mode in ('create', 'replace'):
+            path = self.rig.top / ('record-' + mode)
+            done = self.helper(FOLDER_SYNC_FAILS % path.name, path, mode)
+            self.assertEqual(done.returncode, WRITTEN_NOT_SYNCED, done.stderr.decode())
+            self.assertEqual(path.read_bytes(), b'a new record of some length\n')
+            self.assertEqual(done.stderr.decode(), 'orc: %s is written, but its folder could not be synced '
+                                                   '(Input/output error)\n' % path)
+
+    def test_role_says_the_role_and_warns(self):
+        self.sync_fails('/role')
+        for role in ('primary', 'spare'):
+            (self.p.base / 'role').unlink()
+            result = self.p.run('role', role)
+            self.assertEqual(result.returncode, 0, text(result))
+            self.assertEqual(result.stdout.decode(), 'orc: ROLE %s\n' % role)
+            self.assertRegex(result.stderr.decode(), r'WARNING: the role is %s \(epoch 1\), .*power cut' % role)
+            self.assertNotIn('could not write', text(result))
+            self.assertEqual(self.p.role_now(), [role, '1'])
+            self.assertIn('role %s epoch 1: set by hand' % role, read(self.p.base / 'logs' / 'role.log'))
+
+    def test_role_with_a_marker_that_is_not_written_still_fails(self):
+        (self.p.base / 'role').unlink()
+        self.prelude_for('write', PUBLISH_FAILS)
+        result = self.p.run('role', 'primary')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('could not write the role marker', result.stderr.decode())
+        self.assertNotIn('ROLE primary', text(result))
+        self.assertIsNone(self.p.role_now())
+
+    def fence_a_running_service(self):
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(serving(self.p.base / 'runtime'))
+        self.sync_fails('/role')
+        result = self.p.run('fence', '5')
+        self.assertFalse(serving(self.p.base / 'runtime'), 'the service still runs: %s' % text(result))
+        self.assertEqual(self.p.role_now(), ['fenced', '5'])
+        self.assertNotIn('NOT fenced', text(result))
+        self.assertEqual(result.returncode, 1, text(result))
+        self.assertEqual(result.stdout.decode(), '', 'fence acknowledged')
+        self.assertNotIn('FENCED', text(result))
+        self.assertIn('marked fenced at epoch 5, service stopped, not confirmed on disk', result.stderr.decode())
+
+    def test_fence_stops_a_service_under_systemd_and_does_not_acknowledge(self):
+        self.service_on(self.p)
+        self.fence_a_running_service()
+        self.assertFalse(self.p.is_running())
+
+    def test_fence_stops_a_background_service_and_does_not_acknowledge(self):
+        self.fence_a_running_service()
+
+    def test_fence_whose_stop_fails_too_says_that_the_service_runs(self):
+        self.p.service_running()
+        systemd_flag(self.p, 'stop-fail')
+        self.sync_fails('/role')
+        result = self.p.run('fence', '5')
+        self.assertEqual(result.returncode, 1, text(result))
+        self.assertIn('FENCE INCOMPLETE: marked fenced at epoch 5, but the service is still running', result.stderr.decode())
+        self.assertNotIn('service stopped', text(result))
+        self.assertEqual(result.stdout.decode(), '')
+
+    def test_a_machine_that_fences_itself_goes_on_to_stop(self):
+        self.p.conf(PEER='spare', PEER_ORC=str(self.s.here / 'orc.sh'))
+        self.s.role('primary 5 2026-12-22T00:00:00Z')
+        self.p.service_running()
+        self.sync_fails('/role')
+        result = self.p.run('ship')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertFalse(self.p.is_running(), 'the service still runs: %s' % text(result))
+        self.assertEqual(self.p.role_now(), ['fenced', '5'])
+        self.assertIn('this one is stopped and fenced', result.stderr.decode())
+        self.assertRegex(result.stderr.decode(), r'WARNING: the role is fenced \(epoch 5\), .*power cut')
+
+    def test_a_start_under_systemd_goes_on_with_its_admission_record(self):
+        self.service_on(self.p)
+        self.sync_fails('/gate.admit')
+        result = self.p.run('start')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(self.p.is_running())
+        self.assertEqual(self.leftovers(), [])
+        self.assertNotIn('does not count', read(self.p.base / 'logs' / 'role.log'))
+        self.assertEqual(self.p.run('stop').returncode, 0)
+
+    def test_a_timer_file_that_is_not_synced_still_fails(self):
+        self.sync_fails('.timer')
+        result = self.p.run('timer', 'on')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('could not write', text(result))
+        self.assertFalse(enabled(self.p, 'orchestra-office-ship.timer'))
+
+
+class TakeOverNotSyncedF3bu4(TakeOverBase):
+    """The journal, the promotion, the way back and recover take a record that is not synced for a failed one."""
+    prelude_for = WholeRecordsF3bu3.prelude_for
+
+    def test_the_journal(self):
+        self.prelude_for('write', FOLDER_SYNC_FAILS % '/take-over.journal', self.s)
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('Nothing was changed', result.stderr.decode())
+        self.assertEqual(tree(self.s.base / 'runtime'), self.original_runtime)
+        self.assertEqual(self.s.role_now(), ['spare', '1'])
+
+    def test_the_promotion_the_way_back_and_recover(self):
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.prelude_for('write', FOLDER_SYNC_FAILS % '/role', self.s)
+        result = self.s.run('take-over')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('TAKE-OVER FAILED', result.stderr.decode())
+        self.assertIn('could not be set back to spare', result.stderr.decode())
+        self.assertFalse(self.s.is_running())
+        journal = self.s.base / 'take-over.journal'
+        self.assertTrue(journal.is_file())
+        result = self.s.run('recover')
+        self.assertNotEqual(result.returncode, 0, text(result))
+        self.assertIn('could not be written', result.stderr.decode())
+        self.assertTrue(journal.is_file())
+        script.write_text(whole)
+        result = self.s.run('recover')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assert_left_as_spare('2')
+
+
+class CleanUpFailsF3bu4(OneMachine):
+    """P4: a write whose clean-up fails too ends with one sentence that names what is left."""
+
+    def left(self, folder, record):
+        names = [n for n in os.listdir(str(folder)) if n.startswith(record + '.tmp-')]
+        self.assertEqual(len(names), 1, names)
+        return str(folder / names[0])
+
+    def test_a_record_that_is_not_written(self):
+        first = {PUBLISH_FAILS: 'Input/output error',
+                 SHORT_WRITES % {'after': 2, 'then': NO_SPACE}: 'No space left on device'}
+        for number, (fault, reason) in enumerate(sorted(first.items())):
+            for mode in ('create', 'replace'):
+                folder = self.rig.top / ('records-%d-%s' % (number, mode))
+                folder.mkdir()
+                path = folder / 'record'
+                if mode == 'replace':
+                    path.write_bytes(b'the record that was there\n')
+                done = self.helper(fault + UNLINK_FAILS, path, mode)
+                err = done.stderr.decode()
+                self.assertNotIn('Traceback', err)
+                self.assertEqual(done.returncode, 1, err)
+                self.assertEqual(err, 'orc: could not write %s (%s); %s is left (Read-only file system)\n'
+                                 % (path, reason, self.left(folder, 'record')))
+                self.assertEqual(path.read_bytes() if mode == 'replace' else path.exists(),
+                                 b'the record that was there\n' if mode == 'replace' else False)
+
+    def test_a_record_that_is_published_by_its_link_is_written(self):
+        for name, fault, code, middle in (
+                ('synced', '', 0, ''),
+                ('unsynced', FOLDER_SYNC_FAILS % '/record', WRITTEN_NOT_SYNCED,
+                 ', but its folder could not be synced (Input/output error)')):
+            folder = self.rig.top / name
+            folder.mkdir()
+            path = folder / 'record'
+            done = self.helper(fault + UNLINK_FAILS, path, 'create')
+            err = done.stderr.decode()
+            self.assertNotIn('Traceback', err)
+            self.assertEqual(done.returncode, code, err)
+            self.assertEqual(path.read_bytes(), b'a new record of some length\n')
+            self.assertEqual(err, 'orc: %s is written%s; %s is left (Read-only file system)\n'
+                             % (path, middle, self.left(folder, 'record')))
+
+    def test_the_role_marker(self):
+        (self.p.base / 'role').unlink()
+        self.prelude_for('write', PUBLISH_FAILS + UNLINK_FAILS)
+        result = self.p.run('role', 'primary')
+        err = result.stderr.decode()
+        self.assertNotIn('Traceback', err)
+        self.assertNotEqual(result.returncode, 0, err)
+        self.assertIn('%s is left (Read-only file system)\n' % self.left(self.p.base, 'role'), err)
+        self.assertIn('could not write the role marker', err)
+        self.assertIsNone(self.p.role_now())
+
+    def test_the_admission_record(self):
+        self.service_on(self.p)
+        self.prelude_for('write', PUBLISH_FAILS + UNLINK_FAILS)
+        calls = len(self.rig.calls())
+        result = self.p.run('start')
+        err = result.stderr.decode()
+        self.assertNotIn('Traceback', err)
+        self.assertNotEqual(result.returncode, 0, err)
+        self.assertIn('%s is left (Read-only file system)\n' % self.left(self.p.base, 'gate.admit'), err)
+        self.assertEqual(self.systemd_starts(calls), [])
+        self.assertFalse(self.p.is_running())
+
+
+class KilledStartF3bu4(OneMachine):
+    """P5: a start that is KILLed while systemd starts the service gives orc.lock back, although systemctl still waits."""
+
+    def test_the_lock_is_free_while_systemctl_waits(self):
+        self.service_on(self.p)
+        hold = StartHold(self.rig)
+        start = popen(self.p, 'start')
+        lock = ['flock', '-n', str(self.p.base / 'orc.lock'), 'true']
+        try:
+            self.assertTrue(hold.wait(), 'the start never reached systemctl start')
+            self.assertNotEqual(subprocess.run(lock).returncode, 0, 'the start did not hold orc.lock')
+            os.kill(start.pid, signal.SIGKILL)
+            start.wait(timeout=30)
+            free = until(lambda: subprocess.run(lock).returncode == 0, 5)
+            self.assertTrue(any(n.startswith('start-hold.') for n in os.listdir(str(self.rig.fake))), 'systemctl has ended')
+            self.assertTrue(free, 'systemctl start holds the orc.lock of a start that is gone')
+            hold.release()
+            self.assertTrue(until(self.p.is_running, 90), 'the unit never started')
+            self.assertEqual(self.p.run('stop').returncode, 0)
+        finally:
+            if start.poll() is None or not self.p.is_running():
+                try:
+                    os.killpg(start.pid, signal.SIGKILL)     # what is left of the start: its systemctl
+                except ProcessLookupError:
+                    pass
+            start.communicate(timeout=30)
 
 
 # CI addendum W-03: the module is imported on Windows, where os.getuid and the rest do not exist. The import must not
