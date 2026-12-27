@@ -90,6 +90,9 @@ enrolled one, at an empty input box (a grey suggestion counts as empty). Before 
 the pane is looked at again after that write. It never presses Enter twice and never clears a box. It reports
 `down (no-pane|identity-changed|no-process)` once per episode and every six hours.
 
+What became of a nudge is stored as not yet said, then said, then marked as said. A watch that dies in between leaves the
+line to the next one, so after a crash a line can come twice, but none is lost.
+
 A nudge that nothing lets through is not silent either: when every attempt for a due item has been held for an hour, counted
 from the first hold, because the pane is busy, blocked (copy mode, input off), too narrow, or in use by a person, or
 changed between two looks, or was not the bound one at a look before the text, it says
@@ -98,7 +101,8 @@ item is no longer due. An attempt that ends in any other way starts that hour ag
 
 What the pane shows is judged by `tools/nudge/pane_classifier.py`, pinned to captures of Claude Code 2.1.357. Any
 screen it does not know is `unknown`, and nothing is typed there. A box is empty only when it is whole: two equal rules as
-wide as any on the screen, with all corners and sides or none, and nothing near it that looks like a running turn.
+wide as any on the screen, with all corners and sides or none, and nothing near it that looks like a running turn. A
+prompt sign drawn grey is a running turn (`busy`), whatever stands around the box; only a dialog comes before it.
 
 ### Two ordinary screens that are not nudged
 
@@ -118,13 +122,15 @@ view changes nothing. Running the intake yourself settles the item that is due, 
 **What is left:**
 
 - **R1.** A human keystroke can still land between the last whole-box capture and the Enter, because no harness offers a
-  conditional edit of its own buffer. The PM accepted this. It is kept small by:
+  conditional edit of its own buffer. The PM accepted this. A dialog that the harness opens in that time gets no Enter
+  once it is drawn; one that isn't drawn yet at that moment can still get it. The time is kept small by:
 
   | Mitigation | Test in `tests/test_coordinator_watch_747.py` |
   |---|---|
   | every key goes to the bound pane id | `TmuxTypingTests` (the guard), `SequenceTests` (a nudge into an empty box) |
   | the guard is in the same tmux command, and checks the pane and the harness | `TmuxTypingTests` (any one difference, both keys) |
   | the whole box is read again after the durable intent, right before Enter | `CompareTests`, `SequenceTests` (a change before enter) |
+  | Enter goes only while the row with the prompt sign and exactly our line is on the screen, asked in the same tmux command | `TmuxTypingTests` (Enter goes only while the row is on the screen, a dialog after the last look) |
   | nothing is typed within 10 s of a client's activity | `SequenceTests` (nobody is typed under) |
   | any difference: no Enter, `NOT-SUBMITTED`, the text stays in the box | `SequenceTests` (a change before enter, what became of the Enter) |
 
@@ -132,13 +138,18 @@ view changes nothing. Running the intake yourself settles the item that is due, 
   stopped.
 - **R3.** A suspend or a clock step holds nudges back for an hour.
 - **R4.** The identity is the pane's process and the name of the program in front, not one launch: the same harness
-  started again inside a surviving shell counts as the same coordinator.
+  started again inside a surviving shell counts as the same coordinator. tmux may show a version number as the name of a
+  harness that was started from a versioned path: look at the real pane (`#{pane_current_command}`) before `--enroll`.
+  After an update that name changes, and the coordinator is reported as `down` until its `harness` in the config is the
+  new name and it is enrolled again.
 - **R5.** With coordinators configured, a lane request holds the lock while it is claimed and carried (a restart waits up
   to a minute). A tick that meets it says `lock-busy` and tries again at the next pass.
 - **R6.** A nudge counts as submitted when the line has appeared in the transcript once more, also while the harness is
   already at work on it (`busy` in the status file). If the transcript scrolled the line away within ten seconds, the
   result is `submit-unconfirmed` and the items stay open, so without an intake line the coordinator can be nudged again
   after the hour.
+- **R7.** All coordinators share one state file of at most 1 MiB. Very large files of one coordinator can fill it and stop
+  the nudges of all. It is reported (`state-write-failed`).
 
 ## The VS Code Bridge (a contract, not code)
 

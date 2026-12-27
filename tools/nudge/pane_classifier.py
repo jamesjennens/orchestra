@@ -190,7 +190,9 @@ def _is_intact(plain, box):
     if all(corners):
         return all(len(row) == len(top) and len(row) - len(row.lstrip()) == indent
                    and row[indent] in BORDERS and row[-1] in BORDERS for row in inside)
-    return all(end in '\u2500\u2501\u2550' for end in ends) and not any(row[:1] and row[0] in BORDERS for row in inside)
+    # The prompt glyph is in the first column (_find_box), so without sides the rules start there too.
+    return indent == 0 and all(end in '\u2500\u2501\u2550' for end in ends) \
+        and not any(row[:1] and row[0] in BORDERS for row in inside)
 
 
 def _box_state(rows, box):
@@ -210,9 +212,10 @@ def _box_state(rows, box):
 
 
 def classify(styled_screen, harness):
-    """The ``Classification`` of a styled capture. A dialog wins over a busy turn, and both win over the box; without
-    an intact box, or with a row that may be a running turn, the state is ``unknown``. ``harness`` is accepted for a later harness with other rules; today one
-    table of structural rules serves all, so it changes nothing."""
+    """The ``Classification`` of a styled capture. A dialog wins over a busy turn (a busy line, or a prompt sign drawn
+    grey), and both win over the box; without an intact box, or with a row that may be a running turn, the state is
+    ``unknown``. ``harness`` is accepted for a later harness with other rules; today one table of structural rules serves
+    all, so it changes nothing."""
     rows = _cells(styled_screen)
     plain = [''.join(char for char, _grey in cells) for cells, _known in rows]
     box = _find_box(plain, rows)
@@ -223,6 +226,9 @@ def classify(styled_screen, harness):
     for index in region:
         if _is_busy(plain[index], box is not None and box[0] < index < box[1]):
             return Classification('busy', box, plain[index])
+    if box is not None and _inside(rows[box[0] + 1][0])[0][1]:
+        # 2.1.357 draws the prompt sign grey while a turn runs, also when its spinner is out of the region.
+        return Classification('busy', box, plain[box[0] + 1])
     if box is None:
         return Classification('unknown', None, plain[region[-1]] if region else '')
     finished = [index for index in region if index < box[0] and FINISHED.fullmatch(plain[index].rstrip())]

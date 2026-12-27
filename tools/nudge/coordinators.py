@@ -680,6 +680,8 @@ class Watch:
             return False
         self.saved, self.doubt, self.inhibited = data, None, False
         self._over('state-write-failed')
+        for key in [key for key in self.loose if key[1].startswith('attempt:')]:
+            del self.loose[key]  # the attempt's own mark is on disk now
         return True
 
     def init_state(self):
@@ -788,16 +790,25 @@ class Watch:
         self.state['hold'] = hold
         return hold is not None
 
+    def _tell(self, label, outcome, prefix='!'):
+        """Say what became of the attempt, then mark it. The mark goes to disk with the next write of the state, so a
+        watch that dies in between leaves the line to the next one: twice is better than never. While that write fails,
+        this process says it again only after six hours."""
+        attempt = self._of(label)['attempt']
+        if not attempt['said'] and self._due(self.loose, (label, 'attempt:%s %s' % (attempt['id'], outcome))):
+            self.say(prefix, label, outcome)
+        attempt['said'] = True
+
     def _settle(self):
-        """Close every attempt that a dead holder, or a failed write, left open. Never a key, never a new anchor."""
+        """Close every attempt that a dead holder, or a failed write, left open, and say each outcome that nobody has
+        said yet. Never a key, never a new anchor."""
         settled = False
         for label in self.entries:
             attempt = self._of(label)['attempt']
-            if attempt is not None and attempt['phase'] in SETTLED:
-                outcome = SETTLED[attempt['phase']]
-                if not attempt['said']:
-                    self.say('!', label, outcome)
-                attempt.update(phase='done', outcome=outcome, said=True, events=[])
+            if attempt is not None and (attempt['phase'] in SETTLED or attempt['phase'] == 'done' and not attempt['said']):
+                outcome = SETTLED.get(attempt['phase'], attempt['outcome'])
+                self._tell(label, outcome, '-' if outcome == 'nudge submitted' else '!')
+                attempt.update(phase='done', outcome=outcome, events=[])
                 self.last[label] = outcome
                 settled = True
         return settled
@@ -996,11 +1007,11 @@ class Watch:
         return self._save()
 
     def _end(self, label, outcome, prefix='!'):
-        """Close the attempt with what became of it, then say so. When the write fails, the next tick settles what the
-        disk holds and says that instead."""
+        """Close the attempt with what became of it, not yet said; then say so. The last write of the tick stores that it
+        was said. When the first write fails, the next tick settles what the disk holds and says that instead."""
         self.last[label] = outcome
-        if self._phase(label, 'done', outcome=outcome, said=True, events=[]):
-            self.say(prefix, label, outcome)
+        if self._phase(label, 'done', outcome=outcome, events=[]):
+            self._tell(label, outcome, prefix)
 
     def _refused_before_send(self, label, reason):
         """It is proved that no key was sent: the hour goes back to what it was."""
@@ -1084,8 +1095,8 @@ class Watch:
             return False
         if answer != TYPED:
             self.last[label] = 'possible-send'
-            if self._phase(label, 'text-ambiguous', said=True):
-                self.say('!', label, 'possible-send')
+            if self._phase(label, 'text-ambiguous'):
+                self._tell(label, 'possible-send')
             return True
         if not self._phase(label, 'text-sent'):
             return True
@@ -1107,15 +1118,15 @@ class Watch:
                                      else 'pane-unreadable')
             self._end(label, 'NOT-SUBMITTED ' + reason)
             return True
-        # 9: Enter, once.
-        answer = terminal.press_enter(entry['binding'], min(CALL_LIMIT, deadline - self.mono()))
+        # 9: Enter, once, and only while the row that was just compared is still on the screen.
+        answer = terminal.press_enter(entry['binding'], wanted[0], min(CALL_LIMIT, deadline - self.mono()))
         if answer == REFUSED:
             self._end(label, 'NOT-SUBMITTED enter-refused')
             return True
         if answer != TYPED:
             self.last[label] = 'submit-unknown'
-            if self._phase(label, 'enter-ambiguous', said=True):
-                self.say('!', label, 'submit-unknown')
+            if self._phase(label, 'enter-ambiguous'):
+                self._tell(label, 'submit-unknown')
             return True
         if not self._phase(label, 'enter-sent'):
             return True

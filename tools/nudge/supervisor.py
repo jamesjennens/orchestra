@@ -353,13 +353,28 @@ class TmuxTerminal(Terminal):
             condition = '#{&&:%s,%s}' % (checks.pop(), condition)
         return condition
 
-    def _key(self, binding, keys, seconds):
-        """``typed`` or ``refused`` only when tmux says exactly that; anything else is ``ambiguous``."""
+    @staticmethod
+    def _on_screen(row):
+        """A tmux condition that is true only while a row of the visible screen is exactly ``row``, alone or between the
+        side borders of a box; blanks at its end do not count. It is the row's number, and 0 or nothing when there is
+        none, so it stands as it is: compared with 0, an answer of nothing would pass."""
+        import pane_classifier
+        # First for the search, an extended regular expression; then for the format around it.
+        row = re.sub(r'[][\\.()*+?{}|^$]', r'\\\g<0>', row)
+        side = '(%s)' % '|'.join('\\' + one if one == '|' else one for one in pane_classifier.BORDERS)
+        return '#{C/r:%s}' % re.sub('[#,}]', r'#\g<0>', '^(%s|%s%s *%s)$' % (row, side, row, side))
+
+    def _key(self, binding, keys, seconds, row=None):
+        """``typed`` or ``refused`` only when tmux says exactly that; anything else is ``ambiguous``. ``row``: what must
+        also be on the screen at that moment."""
         import coordinators
         if not coordinators.usable_binding(binding):
             return coordinators.REFUSED
+        condition = self._bound(binding)
+        if row is not None:
+            condition = '#{&&:%s,%s}' % (self._on_screen(row), condition)
         send = 'send-keys -t %s %s ; display-message -p %s' % (self._quoted(binding['pane_id']), keys, TYPED)
-        kind, out = self._call(['if-shell', '-F', '-t', binding['pane_id'], self._bound(binding), send,
+        kind, out = self._call(['if-shell', '-F', '-t', binding['pane_id'], condition, send,
                                 'display-message -p %s' % REFUSED], seconds)
         return {TYPED: coordinators.TYPED, REFUSED: coordinators.REFUSED}.get(
             out.strip() if kind == 'ok' else None, coordinators.AMBIGUOUS)
@@ -368,8 +383,10 @@ class TmuxTerminal(Terminal):
         """Type ``text`` into the bound pane, and no Enter."""
         return self._key(binding, '-l -- ' + self._quoted(text), seconds)
 
-    def press_enter(self, binding, seconds):
-        return self._key(binding, 'Enter', seconds)
+    def press_enter(self, binding, row, seconds):
+        """Press Enter in the bound pane while ``row``, the box row with the prompt sign and our line, is on its screen. A
+        dialog that opened since the last look has taken its place, and gets no Enter."""
+        return self._key(binding, 'Enter', seconds, row)
 
 
 def check_config_file(path):

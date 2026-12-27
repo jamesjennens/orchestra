@@ -1867,6 +1867,7 @@ class SaidTests(Rig):
         # The disk is free again: the mark goes down, and the line is not said another time.
         self.assertEqual([], self.about_the_nudge(self.tick()))
         self.assertTrue(self.attempt('said'))
+        self.assertEqual({}, self.watch.loose)
         # The next attempt with the same end is another one. It is said at once.
         self.pane.box = ''
         self.assertEqual(['! kitco: possible-send'], self.about_the_nudge(self.tick()))
