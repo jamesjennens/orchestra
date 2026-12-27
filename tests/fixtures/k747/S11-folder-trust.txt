@@ -1,0 +1,40 @@
+
+[93m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m [1m[93mTrust this folder?[0m[39m[49m           
+
+ [1m/home/lane01/kfix-newfolder[0m[39m[49m  
+
+ Files here can run code without asking. [2m[37mLearn more: https://code.claude.com/docs/en/permissions[0m[39m[49m                        
+
+ [97m❯ No, exit[39m                   
+   Yes, I trust this folder   
+
+ [2m[37menter to confirm · esc to cancel[0m[39m[49m                           
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

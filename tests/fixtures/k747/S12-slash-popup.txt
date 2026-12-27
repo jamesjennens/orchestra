@@ -1,0 +1,40 @@
+
+ [31m▐[40m▛███▛█[39m[49m   [1mClaude Code [0;2m[37m[49mv2.1.357[0m[39m[49m                                                                                         
+[31m▝▜[40m█████[49m█▀  [2m[37mHaiku 5.5 · Claude Ultra[0m[39m[49m                                                                                     
+[2m[37m [0m[31m[49m▝▝ [30m [31m ▝▝   [2m[37m~/work[0m[39m[49m                                                                                                       
+
+[2m[37m  [0m[31m[49m✉ [1m[39mYou've got mail [0;2m[37m[49m· a letter from the Claude Code team · [0;4m[39m[49m/letter[0m[39m[49m [2m[37mto open[0m[39m[49m                                              
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  [97m❯ /[1mcle[0m[97m[49mar[39m                            [97mStart a new session with empty context; loops carry over, and the old one stays[39m   
+                                      [97min /resume[39m            
+[97m    [2m[37m/code-review[0m[39m[49m                      [2m[37m3 free /ultrareview · Review the current diff or a PR for bugs[0m[39m[49m                    
+[2m[37m    /simplify[0m[39m[49m                         [1mCle[0;2m[37m[49man up the changed code without changing behavior[0m[39m[49m                               
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ /cle                                                                                                                  
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [95m⏵⏵ bypass permissions on [2m[37m(shift+tab to cycle)[0m[39m[49m                                                                         

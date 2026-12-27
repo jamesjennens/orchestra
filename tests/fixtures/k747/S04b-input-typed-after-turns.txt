@@ -1,0 +1,40 @@
+
+
+[37m[40m❯ [97mReply with exactly these eight lines and nothing else: line 1 'the footer says esc to interrupt', then line 2 to line[39m 
+  [97m8 each 'sample line' with its number.[39m                                                                                 
+
+[97m[49m● [39mthe footer says esc to interrupt                                                                                      
+  sample line 2                                                                                                         
+  sample line 3               
+  sample line 4                                                                                                         
+  sample line 5               
+  sample line 6                                             
+  sample line 7               
+  sample line 8               
+
+[2m[37m✻ Sautéed for 2s · done 11:39 PM[0m[39m[49m                            
+
+[37m[40m❯ [97mRun this one shell command with your Bash tool, in the foreground: sleep 45[39m                                           
+
+[49m  [2m[37mRan [0;1m[37m[49m1 [0;2m[37m[49mshell command[0m[39m[49m         
+
+[37m[40m❯ [97msecond message, queued[39m                                                                                                
+
+[97m[49m● [39mYour message came in while the 45-second sleep was running, and it only says "second message, queued", so I don't know
+  what you want me to do. The sleep is still running in the background and I'll report when it finishes. What would you 
+  like next?                  
+
+[2m[37m✻ Cooked for 16s · done 11:40 PM[0m[39m[49m                                                                                        
+
+[32m● [39mBackground command "Pause for 45 seconds" completed (exit code 0)                                                     
+
+[97m● [39mThe 45-second sleep finished with exit code 0.            
+
+  Your queued message said only "second message, queued", so I still don't know what you want next.                     
+
+[2m[37m✻ Churned for 0s · done 11:40 PM[0m[39m[49m                            
+
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ Run                                                                                                                   
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [95m⏵⏵ bypass permissions on [2m[37m(shift+tab to cycle)[0m[39m[49m                                                                         
