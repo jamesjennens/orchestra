@@ -431,6 +431,12 @@ MUTANTS = {
                                    [('--version >/dev/null 2>&1 9>&-', '--version >/dev/null 2>&1')]),
     'status-prints-a-bare-command': ('the command status prints is not quoted for a shell',
                                      [('an operator does, with  $(admin_cmd) coordinator', 'an operator does, with  admin.py --root $RT coordinator')]),
+    'settings-through-a-link': ('the new settings are written through a link at the temporary name',
+                                [('  rm -f "$CFG.new" 2>/dev/null || die', '  true || die')]),
+    'settings-into-a-folder': ('a folder in the place of the settings file is taken for it',
+                               [('  [ -d "$CFG" ] && die', '  false && die')]),
+    'bd-at-setup-says-nothing-was-replaced': ('setup says that nothing was replaced, although prepare may have done it',
+                                              [('$BD_SECONDS seconds): run', '$BD_SECONDS seconds): nothing was replaced; run')]),
 }
 
 
