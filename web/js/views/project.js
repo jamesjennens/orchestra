@@ -1207,6 +1207,20 @@ export function claimingPanel(ctx, project) {
   return host;
 }
 
+// Who may write to a task (kittrial-ebjl): one line on the Settings page, read only. The server's own warning is
+// shown with it, so a project that says "held" is never shown as protected by a kit that does not check it.
+export function taskWritesLine(project) {
+  const block = project.task_writes;
+  if (!block) return null;
+  return h('p', { class: 'small muted', 'data-note': 'task-writes' }, 'Who may write to a task: ',
+    block.task_writes === 'open' ? 'every member who may write tasks (open)' : 'only its holder and the coordinators (held)',
+    block.set_by ? [', set by ', h('span', { class: 'mono' }, block.set_by)] : null,
+    block.set_at ? [' ', time(block.set_at)] : null,
+    block.set_via ? [' (', block.set_via, ')'] : null,
+    block.source === 'default' ? ' — the default; nobody has changed it.' : '.',
+    block.warning ? [' ', h('span', { role: 'status' }, block.warning)] : null);
+}
+
 // How a coordinator agent is judged when it approves (kittrial-5bb.438). The server says whether this
 // caller may change it (can_set_agent_approval, the PUT route's own CAP_PROJECT_ADMIN check); every
 // member sees the value and who set it. Text only.
@@ -1623,7 +1637,8 @@ export async function settings(ctx, { pid }) {
     // kittrial-5bb.447: notes between the coordinators of linked projects, in the same line (no new panel).
     h('p', null, h('a', { href: ctx.href(`/p/${pid}/handover`), 'data-link': 'handover' }, 'Hand this project to a coordinator'),
       ' · ', h('a', { href: ctx.href(`/p/${pid}/notes`), 'data-link': 'notes' }, 'Notes between coordinators')),
-    claimingPanel(ctx, project), agentApprovalPanel(ctx, project), autoNudgePanel(ctx, project),
+    claimingPanel(ctx, project), taskWritesLine(project),
+    agentApprovalPanel(ctx, project), autoNudgePanel(ctx, project),
     // kittrial-5bb.434: the installation switches that refuse a web write, for a coordinator.
     switchesPanel(ctx, project),
     delegated.node, credsHost, auditHost, danger);
