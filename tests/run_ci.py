@@ -208,6 +208,8 @@ NATIVE_TEST_SKIP_ALLOWLIST = {
         'set ORCHESTRA_670_BASE_KIT to the exact 986aa976 checkout',
     'test_jjbp_interface_drafts.JJBPInterfaceDrafts.test_unchanged_v1_draft_reads_on_the_prior_kit':
         'set ORCHESTRA_670_BASE_KIT to the exact 986aa976 checkout',
+    'test_office_orc_sh.DrillBoundQ2yk.test_term_between_the_start_and_a_pid_that_the_kernel_gave_again':
+        'no pid namespace of its own can be made here',
     'test_stack_trial.FixtureTrials.test_c2_acceptance_replays_the_1207_stack':
         'set STACK1207_BUNDLE to stack1207-evidence.bundle (the coordinator runs this on git >= 2.38)',
     'test_stack_trial.VersionGate.test_real_old_git_is_refused':

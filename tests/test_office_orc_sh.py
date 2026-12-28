@@ -3252,6 +3252,33 @@ def processes():
         yield int(name), int(fields[1]), int(fields[2]), argv
 
 
+def stopped(pid):
+    """Whether the process ``pid`` is stopped by a signal now (its state is T)."""
+    try:
+        with open('/proc/%d/stat' % pid) as handle:
+            return handle.read().rsplit(')', 1)[1].split()[0] == 'T'
+    except OSError:
+        return False
+
+
+def waits_in_child_stop(pid):
+    """Whether the orc.sh ``pid`` is in child_stop now: its  sleep 0.1  runs. Only the children of that shell are read:
+    on a busy machine a walk over all of /proc takes longer than that sleep lives, and misses it."""
+    try:
+        with open('/proc/%d/task/%d/children' % (pid, pid)) as handle:
+            children = handle.read().split()
+    except OSError:
+        return False
+    for child in children:
+        try:
+            with open('/proc/%s/cmdline' % child, 'rb') as handle:
+                if handle.read() == b'sleep\x000.1\x00':
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def waits_for_the_lock(process):
     """Whether the orc.sh ``process`` (a group of its own) waits for orc.lock now: its  flock -w SECONDS 9  runs."""
     return any(group == process.pid and argv[:2] == ['flock', '-w'] and argv[3:] == ['9']
@@ -4141,11 +4168,12 @@ class SecondSignal(SlowWarmUp):
 
     def ctrl_c_twice(self, process, pid):
         """Two INT to the whole group, as from a terminal, the second while child_stop waits for the child: the child is
-        stopped (its TERM stays pending) until the second INT is sent."""
+        stopped (its TERM stays pending) until the second INT is sent. kill returns before the child has stopped, and a
+        TERM that comes in between ends it: so the first INT is sent only when its state is T."""
         os.kill(pid, signal.SIGSTOP)
+        self.assertTrue(until(lambda: stopped(pid), 20), 'the child was not stopped')
         os.killpg(process.pid, signal.SIGINT)
-        waits = until(lambda: any(parent == process.pid and argv == ['sleep', '0.1']
-                                  for _, parent, _, argv in processes()), 20)
+        waits = until(lambda: waits_in_child_stop(process.pid), 20)
         os.killpg(process.pid, signal.SIGINT)
         os.kill(pid, signal.SIGCONT)
         self.assertTrue(waits, 'the way back never waited for the child')
@@ -4346,7 +4374,7 @@ class DrillBoundQ2yk(TwoMachines):
                       'killed\n' % pid, out)
 
     def child_stop_waits(self):
-        return any(parent == self.drill.pid and argv == ['sleep', '0.1'] for _, parent, _, argv in processes())
+        return waits_in_child_stop(self.drill.pid)
 
     def passed_although_killed(self, mode):
         self.start(mode)
