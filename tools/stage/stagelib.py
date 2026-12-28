@@ -6,12 +6,14 @@ or uutils coreutils, and GNU findutils and tar. Every path goes there as an argu
 
 Every failure is a Refused: the program prints it on stderr, prints nothing on stdout and exits non-zero.
 """
+import contextlib
 import hashlib
 import json
 import os
 import posixpath
 import re
 import secrets
+import select
 import shlex
 import shutil
 import stat
@@ -19,11 +21,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 SOURCE_SUMS = 'SHA256SUMS'
 STAGE_SUMS = 'SHA256SUMS.stage'
 BLOCK = 1024 * 1024
 ASK_LIMIT = 600     # seconds for one far-side check; the tests set a smaller one
+COPY_LIMIT = 600    # seconds for one whole copy, up to the end of tar; a very large folder may need more
 SUMS_LINE = re.compile(r'([0-9a-fA-F]{64}) [ *](.+)')
 HEX = re.compile(r'[0-9a-f]{64}')
 RECEIPT = 'kit-stage-receipt-v1'
@@ -260,6 +264,7 @@ def host(name):
 #: from / down to $1 may be a symbolic link, so the path given is the physical path; below it, as below.
 #: steps: no folder from $1 on along the relative path $2 is a symbolic link (the last name is not looked at).
 #: inspect: every sum of $2 in the folder $1 verifies; got = the digest of $2, n = the number of files.
+#: A pipe has the status of its last command only, so the others say on 3 that they failed: n is then no number.
 PRELUDE = r'''
 LC_ALL=C; export LC_ALL
 no() { printf '%s\n' "$1" >&2; exit 1; }
@@ -316,7 +321,8 @@ inspect() {
   odd=$(find . ! -type f ! -type d -print) || exit 1
   [ -z "$odd" ] || no "neither a file nor a folder in $1: $odd"
   sha256sum -c --strict --quiet -- "$2" >&2 || no "$2 does not verify in $1"
-  n=$(find . -type f -print0 | tr -dc '\000' | wc -c) || exit 1
+  n=$({ { find . -type f -print0 || echo find >&3; } | { tr -dc '\000' || echo tr >&3; } | wc -c; } 3>&1) || exit 1
+  case $n in '' | *[!0-9' ']*) no "the files in $1 could not be counted" ;; esac
   got=$(sha256sum < "$2") || exit 1
   got=${got%% *}
 }
@@ -372,27 +378,35 @@ def script(text, *args):
     return ['sh', '-c', PRELUDE + text, 'stage'] + [str(each) for each in args]
 
 
-def ask(argv, what):
-    """Run a far-side check; its stdout. A sudo or ssh that fails is a refusal, never an answer, and so is one
-    that gives no answer within ASK_LIMIT seconds (sha256sum waits for ever on a FIFO, for one).
+@contextlib.contextmanager
+def given_up(process, what, limit):
+    """Around every wait for process: when its time is over, or the PM stops it by hand, kill it and go on.
 
     Not subprocess.run(timeout=...): it kills the child and then waits for it, but sudo runs as root, so the
     kill is not permitted and that wait would never end.
     """
     try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    except OSError as error:
-        raise Refused('%s: cannot run %s: %s' % (what, argv[0], error.strerror))
-    try:
-        out = process.communicate(timeout=ASK_LIMIT)[0]
-    except BaseException as error:                      # also when the PM stops it by hand
+        yield
+    except BaseException as error:
         try:
             process.kill()
         except OSError:
             pass
         if isinstance(error, subprocess.TimeoutExpired):
-            raise Refused('%s: no answer within %d seconds. Something may still run there' % (what, ASK_LIMIT))
+            raise Refused('%s: no answer within %d seconds. Something may still run there' % (what, limit))
         raise
+
+
+def ask(argv, what):
+    """Run a far-side check; its stdout. A sudo or ssh that fails is a refusal, never an answer, and so is one
+    that gives no answer within ASK_LIMIT seconds (sha256sum waits for ever on a FIFO, for one).
+    """
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    except OSError as error:
+        raise Refused('%s: cannot run %s: %s' % (what, argv[0], error.strerror))
+    with given_up(process, what, ASK_LIMIT):
+        out = process.communicate(timeout=ASK_LIMIT)[0]
     if process.returncode:
         raise Refused('%s failed (exit %d)' % (what, process.returncode))
     return out
@@ -406,8 +420,28 @@ def answer(data, pattern, what):
     return [os.fsdecode(each) for each in match.groups()]
 
 
+class TimedPipe:
+    """The write side of a pipe to a child, for tarfile: a write that is not taken by the deadline is given up."""
+
+    def __init__(self, pipe, deadline):
+        self.number, self.deadline = pipe.fileno(), deadline
+        os.set_blocking(self.number, False)
+
+    def write(self, data):
+        rest = memoryview(data)
+        while rest:
+            left = self.deadline - time.monotonic()
+            if left <= 0 or not select.select([], [self.number], [], left)[1]:
+                raise subprocess.TimeoutExpired('the copy', COPY_LIMIT)
+            try:
+                rest = rest[os.write(self.number, rest):]
+            except BlockingIOError:
+                pass
+        return len(data)
+
+
 def send_tree(argv, root, folders, files):
-    """Stream the tree into a far-side tar. Only tar runs there."""
+    """Stream the tree into a far-side tar, all of it within COPY_LIMIT seconds. Only tar runs there."""
     def member(rel, looked, kind, least):
         info = tarfile.TarInfo('./' + rel)
         info.type, info.mtime = kind, int(looked.st_mtime)
@@ -416,39 +450,43 @@ def send_tree(argv, root, folders, files):
 
     try:
         # stdout goes to our stderr: nothing of a failed copy may reach our stdout.
-        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=2)
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=2, bufsize=0)
     except OSError as error:
         raise Refused('the copy: cannot run %s: %s' % (argv[0], error.strerror))
     failure = None
-    try:
-        with tarfile.open(fileobj=process.stdin, mode='w|', format=tarfile.PAX_FORMAT) as archive:
-            for rel in folders:
-                archive.addfile(member(rel, os.stat(os.path.join(root, rel)), tarfile.DIRTYPE, 0o700))
-            for rel in files:
-                with open(os.path.join(root, rel), 'rb') as handle:
-                    looked = os.fstat(handle.fileno())
-                    info = member(rel, looked, tarfile.REGTYPE, 0o600)
-                    info.size = looked.st_size
-                    archive.addfile(info, handle)
-    except OSError as error:
-        failure = error
-    try:
-        process.stdin.close()
-    except OSError as error:
-        failure = failure or error
-    code = process.wait()
+    deadline = time.monotonic() + COPY_LIMIT
+    with given_up(process, 'the copy', COPY_LIMIT):
+        try:
+            with tarfile.open(fileobj=TimedPipe(process.stdin, deadline), mode='w|',
+                              format=tarfile.PAX_FORMAT) as archive:
+                for rel in folders:
+                    archive.addfile(member(rel, os.stat(os.path.join(root, rel)), tarfile.DIRTYPE, 0o700))
+                for rel in files:
+                    with open(os.path.join(root, rel), 'rb') as handle:
+                        looked = os.fstat(handle.fileno())
+                        info = member(rel, looked, tarfile.REGTYPE, 0o600)
+                        info.size = looked.st_size
+                        archive.addfile(info, handle)
+        except OSError as error:
+            failure = error
+        try:
+            process.stdin.close()
+        except OSError as error:
+            failure = failure or error
+        code = process.wait(timeout=deadline - time.monotonic())
     if code:
         raise Refused('the copy failed (exit %d)' % code)
     if failure:
         raise Refused('the copy failed: %s' % failure)
 
 
-def put(program, far, dest, root, name, folders_there=(), into='.', outside_home=False):
+def put(program, far, dest, root, name, folders_there=(), into='.', outside_home=False, sealed_note=''):
     """Put the tree root under the name dest on the far side, whole and checked, or not at all.
 
     root/name is its sums file. The tree goes into the folder `into` of dest. Three calls: is dest free (and
     make a partial folder beside it), tar and nothing else, check and rename. Returns the absolute dest.
-    dest must lie below the home folder there; with outside_home, an absolute dest need not.
+    dest must lie below the home folder there; with outside_home, an absolute dest need not. sealed_note: what
+    the caller has to say of a folder that got its final name although the last call failed.
     """
     folders, files = walk(root)
     sums = digest_of(os.path.join(root, name))
@@ -468,15 +506,18 @@ def put(program, far, dest, root, name, folders_there=(), into='.', outside_home
     if state == 'present':
         raise Refused('CLASH: %s is already there' % final)
     partial = partial_of(final)
+    left = 'left there, for you to remove: %s' % partial
     try:
         send_tree(far(['tar', '-xf', '-', '-C', posixpath.normpath(posixpath.join(partial, into))]),
                   root, folders, files)
+        # The last call may fail after its rename: its answer is lost, or it took too long.
+        left += '. If that is gone, it has its final name %s already%s' % (final, sealed_note)
         what = 'the check of what arrived'
         sealed, = answer(ask(far(script(SEAL, partial, into, final, name, sums, len(files))), what),
                          rb'sealed\n([0-9a-f]{64})\nend\n', what)
         if sealed != sums:
             raise Refused('%s there is not the one that was sent' % name)
     except BaseException:                               # also when the PM stops it by hand
-        tell(program, 'left there, for you to remove: %s' % partial)
+        tell(program, left)
         raise
     return final

@@ -4,6 +4,8 @@ Programs to **copy and run**, as `tools/wake/` and `tools/nudge/` are: not a ser
 as the account that looks after the lanes (the PM). They need Python 3.10 or newer and no packages. The lane
 side must be Linux with GNU or uutils coreutils, and GNU findutils and tar.
 
+**What is assumed.** The lane accounts are our own and don't attack the tool. One person or one coordinator writes in a receipt folder at a time. The receipt's owner is trusted.
+
 ## `stage.py`: stage
 
     python3 stage.py task --user U --task N --receipt R SRC
@@ -13,7 +15,9 @@ side must be Linux with GNU or uutils coreutils, and GNU findutils and tar.
 `into` makes the one folder D, which must lie below U's home folder (relative to it, or absolute). Both reach
 the lane through `sudo -n -H -u U`, which finds its home folder.
 
-- **SRC is only read.** The program works on its own copy, so a read-only source is fine.
+- **SRC is only read.** The program works on its own copy, so a read-only source is fine. Without
+  `--keep-stage` that copy lies in the scratch folder of Python (`TMPDIR`, or else `/tmp`): when that is inside SRC, the
+  run is refused before anything is made.
 - **One sums file arrives:** `SHA256SUMS.stage`, over every file. SRC's own top-level `SHA256SUMS` stays
   behind: it must verify if it is there, and `--require-sums` makes a missing one an error. Nested files with
   either name are ordinary inputs: they arrive and are listed. So a brief should say "check
@@ -36,9 +40,14 @@ the lane through `sudo -n -H -u U`, which finds its home folder.
   lane left under the final name is named on stderr for you to look at. A home folder that is itself reached through a link is
   fine: paths are taken by their physical form, and that is what the output line and the receipt name.
 
-- **Every check there has 600 seconds** (for `pm_deliver.py` too). After that the run is refused and names the
-  check. What was started there may still be running, so look before you remove a partial folder: a last
-  check that was only slow can still give the folder its final name, but there is no receipt for it.
+- **Every check there has 600 seconds, and so has the whole copy** (for `pm_deliver.py` too). After that the run
+  is refused and names the check or the copy, and the partial folder. A very large folder, or a slow line, may
+  need more for the copy: raise the constant `COPY_LIMIT` in `stagelib.py`. What was started there may still be
+  running, so look before you remove a partial folder: a last check that was only slow can still give the folder
+  its final name, but there is no receipt for it.
+- **Once the folder has its final name,** a stage that still fails (its own copy cannot be removed, the receipt or the
+  line on stdout cannot be written) names that folder and says that there is no receipt for it. A receipt that
+  was written already is voided. The next stage of the same name is then a CLASH until you remove the folder.
 - **Send stderr to a file, not into a pipe.** What still runs after that limit keeps our stderr open. A caller
   that reads stderr through a pipe (`2>&1 | tee`, `capture_output=True`) then waits until that sudo or ssh
   exits, long after the program itself has ended.
@@ -62,6 +71,11 @@ may be a symbolic link (a home folder that is itself reached through one is fine
 be the one in the receipt. It then renames R to `R.used`, so a receipt works once, and passes TYPER's exit code on. It takes neither `R.used` nor `R.void` as its
 `--receipt`. Otherwise TYPER never starts. IN is `work/N/in` after `task`, and D after `into`.
 
+**A refusal by `type` keeps R.** A second `type` asks everything again, so R can type only the folder it was made
+for, with the content that was checked. A slip in `--user` or `--dest` therefore costs no new stage.
+
+**The gate checks its own `--user` and `--dest`.** It does not know to whom TYPER types: give TYPER the same lane.
+
 A typer that is called directly skips the gate. R is never written over a file that is not a receipt.
 
 ## `stagein.sh`: for scripts that call `stagein SRC S U D`
@@ -71,21 +85,27 @@ A typer that is called directly skips the gate. R is never written over a file t
 
 The function runs `stage.py into` in a subshell. It changes none of the caller's variables, nor its folder or
 shell options, and a failure is its exit status, never an `exit` of the caller. S is the checked copy on this
-side: it must not exist yet, is kept after a good stage and is removed after a failed one. Trailing slashes
-on S are dropped, and an S that names no new folder (empty, `.`, `..`, `/`) is refused before anything
-runs. The same holds for `--keep-stage`, and the receipt may not lie inside that folder.
+side: it must not exist yet, but the folder it lies in must be there, as that also holds the receipt. S is kept
+after a good stage and is removed after a failed one. Trailing slashes on S are dropped, and an S that names no
+new folder (empty, `.`, `..`, `/`) is refused before anything runs. The same holds for `--keep-stage`, and the
+receipt may not lie inside that folder.
 
 `stage.py` checks `--receipt` first. If that argument is itself refused (empty, inside SRC, not a receipt, in a
-folder that cannot be written, `.` or `..`, a path with a `..` in it whose folder is not there, or a name that ends in `/`, `.used` or `.void`), nothing changes, and a receipt that
-is there stays. Otherwise an older receipt there becomes `R.void`, and only then is anything else checked. If
-`R.void` is there and is no receipt, it is left alone and the older R is removed. R is also removed when it cannot
-be renamed (a full disk, say). If that fails too, the run is refused and says that R may still be usable. Every argument is checked
-before any folder is made, and a run refused later removes every folder it made on this side. A refusal by
-`stagein` itself (the count of arguments, S, `KIT_STAGE_DIR`) comes before `stage.py` runs, so it leaves an
-older `S.receipt` as it is: join the gate with `&&`, as above.
+folder that is not there or cannot be written, `.` or `..`, or a name that ends in `/`, `.used` or `.void`),
+nothing changes, and a receipt that is there stays. Otherwise an older receipt there becomes `R.void`, and only
+then is anything else checked. If `R.void` is there and is no receipt, it is left alone and the older R is
+removed. R is also removed when it cannot be renamed (a full disk, say). If that fails too, the run is refused
+and says that R may still be usable. Every argument is checked before any folder is made, and a run refused
+later removes every folder it made on this side. A refusal by `stagein` itself (the count of arguments, S,
+`KIT_STAGE_DIR`) comes before `stage.py` runs, so it leaves an older `S.receipt` as it is: join the gate with
+`&&`, as above.
+
+The folder of R is never made, however it is spelled: a misspelled one would get the new receipt while an older
+one in the right folder stays usable. Only missing folders above `--keep-stage` are made.
 
 **A usage error touches nothing.** When the command line itself is refused (exit 2: a misspelled command such as
-`tsak`, a misspelled option, a missing value), `stage.py` changes no file, calls no sudo and says:
+`tsak`, a misspelled option, a missing value), `stage.py` changes no file, calls no sudo and says, as its last
+line:
 
     stage.py: usage error: nothing was changed. A receipt that was already at --receipt is still usable; run stage and type joined with &&.
 
@@ -110,15 +130,15 @@ space that was not quoted cannot slip by.
 2. ssh call B: `sudo -n -u LANE tar -C OUTDIR -cf - .` and nothing else. Never add an `echo` or a check to it.
 3. The stream must be one whole archive with only zeros after it. Tar readers pass over stray bytes between
    two members or at the end without an error, so a reader that trusts tar can lose files.
-4. What arrived must be what call A checked, and SHA256SUMS must list every file but itself and the marker.
-   For a file you know about, add `--allow-unlisted NAME`.
+4. What arrived must be what call A checked, the marker must be among it, and SHA256SUMS must list every file
+   but itself and the marker. For a file you know about, add `--allow-unlisted NAME`.
 5. The lane's sums become `SHA256SUMS.lane`, a new `SHA256SUMS` covers every file at every depth, the folder
    is made read-only and gets its final name. The one line on stdout gives the first 8 characters of its digest.
 
-The folder that holds NAME may not be, or pass through, a symbolic link. On failure there is no NAME,
-stdout is empty and the reason is on stderr. A partial folder that is left beside
-it is named there, for you to remove. Links are refused, also hard links: a lane delivers plain files. Call
-A refuses those, so nothing is copied for them.
+The folder that holds NAME may not be, or pass through, a symbolic link, and `--to` may not have a `..` in it.
+On failure there is no NAME, stdout is empty and the reason is on stderr. A partial folder that is left beside
+it is named there, for you to remove. Links are refused, also hard links: a lane delivers plain files. Call A
+refuses those, so nothing is copied for them.
 
 ## `pm_deliver.py push`: copy a locked delivery to another host
 

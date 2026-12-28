@@ -25,6 +25,7 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True      # a __pycache__ beside this file would break the sums of a kit folder
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stagelib  # noqa: E402
 from stagelib import SOURCE_SUMS, Refused  # noqa: E402
@@ -43,7 +44,8 @@ hard=$(find . -type f -links +1 -print) || exit 1
 [ -z "$hard" ] || no "a hard link (a file with more than one name) in $1: $hard"
 odd=$(find . \( -name '*[[:cntrl:]]*' -o -name '*\\*' \) -print) || exit 1
 [ -z "$odd" ] || no "a name with a control character or a backslash in $1, which a sums file must escape"
-find . -print0 | iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1 || no "a name in $1 is not UTF-8"
+failed=$({ { find . -print0 || echo find >&3; } | iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1 || echo iconv >&3; } 3>&1)
+case $failed in '') ;; *iconv*) no "a name in $1 is not UTF-8" ;; *) no "the names in $1 could not be listed" ;; esac
 grep -n -v -E -e '^[0-9a-fA-F]{64} [ *][^/]' -- "$3" >&2
 case $? in 0) no "$3 in $1 has a line above that is not a plain relative sums line (absolute or escaped?)" ;;
   1) ;; *) exit 1 ;; esac
@@ -94,11 +96,13 @@ def unpack(stream, target):
 
 
 def fetch(argv, stream, target):
-    """ssh call B: the stream into a file of ours, and only a stream that ended well is unpacked."""
+    """ssh call B: the stream into a file of ours, and only a stream that ended well, in time, is unpacked."""
     try:
         try:
             with open(stream, 'xb') as handle:
-                code = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=handle).returncode
+                process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=handle)
+                with stagelib.given_up(process, 'the copy', stagelib.COPY_LIMIT):
+                    code = process.wait(timeout=stagelib.COPY_LIMIT)
         except OSError as error:
             raise Refused('the copy: %s' % error)
         if code:
@@ -110,14 +114,16 @@ def fetch(argv, stream, target):
             os.unlink(stream)
 
 
-def verify(folder, sums, count, allowed):
-    """What arrived is what call A checked, and every file is in the lane's sums. Returns the files."""
+def verify(folder, sums, count, marker, allowed):
+    """What arrived is what call A checked, with the marker, and every other file is in the lane's sums. The files."""
     files = stagelib.walk(folder)[1]
     if SOURCE_SUMS not in files or stagelib.digest_of(os.path.join(folder, SOURCE_SUMS)) != sums:
         raise Refused('%s is not the one that was checked: the folder changed meanwhile' % SOURCE_SUMS)
     if len(files) != count:
         raise Refused('%d files arrived, %d were checked: the folder changed meanwhile' % (len(files), count))
-    unlisted = sorted(set(stagelib.check_sums(folder, SOURCE_SUMS, files)) - allowed)
+    if marker not in files:
+        raise Refused('the marker %s is not among the files that arrived: the folder changed meanwhile' % marker)
+    unlisted = sorted(set(stagelib.check_sums(folder, SOURCE_SUMS, files)) - allowed - {marker})
     if unlisted:
         raise Refused("not in the lane's %s: %s. Name each file you know about with --allow-unlisted"
                       % (SOURCE_SUMS, ', '.join(unlisted)))
@@ -145,6 +151,8 @@ def pull(args):
         raise Refused('not a marker name: %r' % args.marker)
     if not args.to:
         raise Refused('--to is empty')
+    if '..' in args.to.replace(os.sep, '/').split('/'):     # abspath() would drop link/.. as text
+        raise Refused('--to %s has a .. in it' % args.to)
     target = os.path.abspath(args.to)
     if os.path.lexists(target):
         raise Refused('%s is already there' % target)
@@ -165,7 +173,7 @@ def pull(args):
         fetch(far(sudo + ['tar', '-C', out, '-cf', '-', '.']),
               os.path.join(parent, '.%s.stream-%s' % (name, token)), partial)
         allowed = {each[2:] if each.startswith('./') else each for each in args.allow_unlisted}
-        files = verify(partial, sums, int(count), allowed | {args.marker})
+        files = verify(partial, sums, int(count), args.marker, allowed)
         digest, count = finish(partial, files)
         if os.path.lexists(target):
             raise Refused('%s appeared meanwhile' % target)

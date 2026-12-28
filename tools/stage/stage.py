@@ -20,12 +20,14 @@ if sys.version_info < (3, 10):
                      % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
     sys.exit(2)
 import argparse
+import errno
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 
+sys.dont_write_bytecode = True      # a __pycache__ beside this file would break the sums of a kit folder
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stagelib  # noqa: E402
 from stagelib import SOURCE_SUMS, STAGE_SUMS, Refused  # noqa: E402
@@ -76,7 +78,9 @@ def void_older_receipt(receipt, source):
 
     So whatever is refused after this, the older receipt cannot let this stage's message be typed over the old
     inputs. An argument that is itself refused changes nothing, and nothing inside source is ever renamed.
-    Returns R with its folder resolved, if that is there: every later check and the write use this one path.
+    The folder of R must be there: made here, a misspelled one would get the new receipt, and the older one in
+    the right folder would stay usable. Returns R with that folder resolved: every later check and the write use
+    this one path.
     """
     if not receipt:
         raise Refused('--receipt is empty')
@@ -86,42 +90,70 @@ def void_older_receipt(receipt, source):
         raise Refused('the receipt %s ends in a slash: give the path of a file' % receipt)
     if os.path.basename(receipt) in ('.', '..'):        # as in keep_folder()
         raise Refused('the receipt %s names a folder: give the path of a file' % receipt)
-    folder = os.path.dirname(receipt)                   # as given: abspath() would drop a missing folder before a ..
-    if os.path.isdir(folder):                           # once, here: abspath() would drop link/.. as text
-        receipt = os.path.join(os.path.realpath(folder), os.path.basename(receipt))
-    elif '..' in folder.split('/'):
+    folder = os.path.dirname(receipt) or os.curdir      # as given: abspath() would drop a missing folder before a ..
+    if not os.path.isdir(folder):
         raise Refused('the receipt %s: %s is not a folder that is there' % (receipt, folder))
+    # Once, here: abspath() would drop link/.. as text.
+    receipt = os.path.join(os.path.realpath(folder), os.path.basename(receipt))
     # A source that is not a folder is refused later, by its own check: '' would stand for the current folder here.
     if os.path.isdir(source) and stagelib.inside(receipt, source):
         raise Refused('the receipt %s is inside the source, which is only read' % receipt)
     older = stagelib.read_receipt(receipt)              # anything there that is not a receipt is refused
     can_be_made(receipt, 'the receipt')
-    if older is None:
-        return receipt
+    if older is not None:
+        void_receipt(receipt)
+    return receipt
+
+
+def void_receipt(receipt):
+    """Rename the receipt that is there to R.void, or remove it if that cannot be."""
     try:
         stagelib.read_receipt(receipt + VOID)           # never replace anything but a receipt
     except (Refused, OSError):
         remove_receipt(receipt)
-        stagelib.tell(PROGRAM, '%s is not a receipt and is left alone; the older receipt was removed instead'
+        stagelib.tell(PROGRAM, '%s is not a receipt and is left alone; the receipt was removed instead'
                       % (receipt + VOID))
-        return receipt
+        return
     try:
         os.replace(receipt, receipt + VOID)
     except OSError as error:                            # a full disk, or R.void of another account (sticky folder)
         remove_receipt(receipt)
-        stagelib.tell(PROGRAM, 'the older receipt could not be renamed (%s); it was removed instead' % error)
-    return receipt
+        stagelib.tell(PROGRAM, 'the receipt could not be renamed (%s); it was removed instead' % error)
 
 
 def remove_receipt(receipt):
-    """Remove the older receipt. If even that fails, say what it means: the gate may still take it."""
+    """Remove a receipt. If even that fails, say what it means: the gate may still take it."""
     try:
         os.unlink(receipt)
     except FileNotFoundError:                           # another stage was faster
         pass
     except OSError as error:
-        raise Refused('the older receipt %s could not be voided and may still be usable: remove it by hand (%s)'
+        raise Refused('the receipt %s could not be voided and may still be usable: remove it by hand (%s)'
                       % (receipt, error))
+
+
+def scratch_folders():
+    """Where tempfile.gettempdir() will look, in its order."""
+    named = [os.environ.get(name) for name in ('TMPDIR', 'TEMP', 'TMP')]
+    return [name for name in named if name] + ['/tmp', '/var/tmp', '/usr/tmp', os.curdir]
+
+
+def check_scratch(source):
+    """Refuse when the private copy would be made inside source (TMPDIR may point there).
+
+    gettempdir() tries a folder by writing a file into it, and even that would change the times of source. So the
+    first folder that it can use is looked at before it is asked.
+    """
+    def refuse_inside(folder):
+        if stagelib.inside(folder, source):
+            raise Refused('the scratch folder %s is inside the source, which is only read: set TMPDIR to another one'
+                          % folder)
+
+    for folder in scratch_folders():
+        if os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK):
+            refuse_inside(folder)
+            break
+    refuse_inside(tempfile.gettempdir())
 
 
 def check_staging(args, keep):
@@ -139,6 +171,8 @@ def check_staging(args, keep):
         if os.path.lexists(keep):
             raise Refused('%s is already there' % keep)
         can_be_made(keep, 'the stage folder')
+    else:
+        check_scratch(args.source)
 
 
 def can_be_made(path, what):
@@ -163,14 +197,53 @@ def make_folders(path, made):
         made.append(each)
 
 
-def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
-    """Stage, once every argument is checked and an older receipt is void."""
-    far = stagelib.lane(args.user)
-    made, copy, done = [], None, False
+def say(text):
+    """Print the one line on stdout, now: at the exit of Python it would be too late to void the receipt."""
     try:
-        make_folders(os.path.dirname(os.path.abspath(args.receipt)), made)
-        if not os.access(os.path.dirname(os.path.abspath(args.receipt)), os.W_OK | os.X_OK):
-            raise Refused('the receipt cannot be written in %s' % os.path.dirname(os.path.abspath(args.receipt)))
+        if sys.stdout is None:                          # started with a closed stdout: print() would say nothing
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        print(text, flush=True)
+    except BaseException as error:
+        if sys.stdout is not None:                      # what is left of the line must not be written at the exit
+            with open(os.devnull, 'w') as nowhere:
+                os.dup2(nowhere.fileno(), sys.stdout.fileno())
+        if isinstance(error, (OSError, ValueError)):
+            raise Refused('the line on stdout could not be written: %s' % error)
+        raise
+
+
+def withdraw_receipt(receipt):
+    """After a failure at or after the write of the receipt: void it. What is then to be said of it."""
+    try:
+        if stagelib.read_receipt(receipt) is not None:
+            void_receipt(receipt)
+    except (Refused, OSError) as error:
+        return str(error)
+    return 'there is no receipt for it'
+
+
+def clean_up(copy, made):
+    """After a failure: remove the copy and every folder that was made. A second failure must not hide the first."""
+    if copy is not None:
+        try:
+            stagelib.remove_tree(copy)
+        except OSError as error:
+            stagelib.tell(PROGRAM, 'the copy %s could not be removed: remove it by hand (%s)' % (copy, error))
+    for folder in reversed(made):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
+def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
+    """Stage, once every argument is checked and an older receipt is void.
+
+    Everything that can fail comes before the receipt; only the line on stdout comes after it.
+    """
+    far = stagelib.lane(args.user)
+    made, copy, final, issuing = [], None, None, False
+    try:
         if keep is not None:
             make_folders(os.path.dirname(os.path.abspath(keep)), made)
             try:
@@ -183,24 +256,27 @@ def stage(args, dest, folders_there=(), into='.', keep=None, open_to_all=False):
         sums, count = prepare(args.source, copy, args.require_sums)
         if open_to_all:
             stagelib.change_modes(copy, stagelib.readable_by_all)
-        final = stagelib.put(PROGRAM, far, dest, copy, STAGE_SUMS, folders_there, into)
+        final = stagelib.put(PROGRAM, far, dest, copy, STAGE_SUMS, folders_there, into,
+                             sealed_note=', and there is no receipt for it')
         if keep is not None:
             stagelib.change_modes(copy, stagelib.read_only)
-        staged = final if into == '.' else final + '/' + into
-        stagelib.write_receipt(args.receipt, args.user, staged, sums, count)
-        done = True
-    finally:
-        if not done:
-            if copy is not None:
-                stagelib.remove_tree(copy)
-            for folder in reversed(made):           # a refused run leaves no folder that it made
-                try:
-                    os.rmdir(folder)
-                except OSError:
-                    pass
-        elif keep is None:
+        else:
             stagelib.remove_tree(copy)
-    print('staged %s stage=%s files=%d' % (staged, sums[:8], count))
+            copy = None
+        staged = final if into == '.' else final + '/' + into
+        issuing = True
+        stagelib.write_receipt(args.receipt, args.user, staged, sums, count)
+        say('staged %s stage=%s files=%d' % (staged, sums[:8], count))
+    except BaseException as error:                      # also when the PM stops it by hand
+        receipt = withdraw_receipt(args.receipt) if issuing else 'there is no receipt for it'
+        clean_up(copy, made)
+        if final is None:
+            raise
+        told = '%s has its final name, but %s' % (final, receipt)
+        if isinstance(error, (Refused, OSError)):
+            raise Refused('%s. %s' % (error, told))
+        stagelib.tell(PROGRAM, told)
+        raise
     return 0
 
 

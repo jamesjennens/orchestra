@@ -1,6 +1,7 @@
 # To be sourced: stagein SRC S U D  - stage the folder SRC as the folder D of the lane U, and keep the
-# checked copy as S, which must not exist yet. The receipt for `stage.py type` is S.receipt. S is taken
-# without its trailing slashes; an S that names no new folder (empty, ., .., /) is refused.
+# checked copy as S, which must not exist yet. The receipt for `stage.py type` is S.receipt, so the folder
+# that S lies in must be there. S is taken without its trailing slashes; an S that names no new folder (empty,
+# ., .., /) is refused.
 #
 # The body is in parentheses, so it is a subshell: the caller's variables, folder and shell options stay as
 # they are, and its status is the program's. Any count of arguments but 4 is refused (exit 2). bash knows
