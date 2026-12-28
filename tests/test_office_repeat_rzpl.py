@@ -12,7 +12,8 @@
 Round 3 (r3p..: its properties and points, r3m..: mutants of the review before): the second look under the service's
 lock, an end for every trial of bd, a trial that cannot be made, and nothing changed through a link.
 Its addition (r3a..: its points): only the program that was read and tried is replaced, a slow program is never called
-one that cannot start, and versions.json without a member.
+one that cannot start, and versions.json without a member. Its third addition (r3a3_N..: its points, 14 is what older
+changes of the code went through without a test).
 
 The orc.sh side (P1 through setup, P7, P8, P9) is in tests/test_office_orc_sh.py. Everything here runs with
 stand-in programs in a temporary folder; nothing needs a real bd or dolt.
@@ -1134,6 +1135,42 @@ class TrialThatCannotBeMade(ThirdRound):
                 with mock.patch.object(subprocess, 'run', run):
                     self.unchanged(second, 'bd did not answer', 'nothing was replaced', 'scratch folder')
 
+    def test_r3a3_2_a_scratch_folder_that_goes_while_bd_runs_is_no_answer_whatever_bd_ends_with(self):
+        import shutil
+        for code in (0, 1):
+            with self.subTest(exit_code=code):
+                shutil.rmtree(str(self.root))
+                self.pins(release=b'#!/bin/sh\nrm -rf "$HOME"\nexit %d\n' % code)      # its HOME is that folder
+                self.assertIsNone(self.attempt(self.assets(self.base/'release-1', self.release))[1])
+                self.unchanged(self.assets(self.base/'release-2', self.static), 'bd did not answer',
+                               'nothing was replaced', 'its scratch folder was removed while it was tried')
+
+    def test_r3a3_12_with_tmpdir_the_scratch_folder_is_made_there_or_not_at_all(self):
+        place, seen, real = self.base/'place', [], subprocess.run
+
+        def run(command, *args, **kwargs):
+            seen.append(Path(str(kwargs['cwd'])))
+            return real(command, *args, **kwargs)
+        with mock.patch.dict(os.environ, {'TMPDIR': str(place)}), mock.patch.object(subprocess, 'run', run):
+            self.unchanged(self.second, 'bd did not answer', 'nothing was replaced',
+                           'no scratch folder can be made in %s: No such file or directory' % place)
+            self.assertEqual(seen, [])
+            place.mkdir()
+            said, error = self.attempt(self.second)
+        self.assertIsNone(error, said)
+        self.assertEqual({folder.parent for folder in seen}, {place})
+        self.assertEqual(list(place.iterdir()), [])
+
+    def test_r3a3_12_without_tmpdir_python_looks_for_the_place(self):
+        for value in (None, ''):
+            with self.subTest(TMPDIR=value), mock.patch.dict(os.environ), \
+                    mock.patch.object(tempfile, 'mkdtemp', side_effect=OSError(28, 'full')) as asked:
+                os.environ.pop('TMPDIR', None)
+                if value is not None:
+                    os.environ['TMPDIR'] = value
+                self.bootstrap._starts(self.root/'bin'/'bd')
+                self.assertIsNone(asked.call_args.kwargs.get('dir'))
+
     def test_r3p4_only_the_signals_of_a_program_that_cannot_run_here_mean_cannot_start(self):
         for name in ('XCPU', 'XFSZ', 'ALRM', 'QUIT', 'USR1', 'USR2', 'PIPE', 'TERM', 'KILL', 'HUP', 'INT',
                      'ILL', 'SEGV', 'BUS', 'FPE', 'ABRT', 'SYS'):
@@ -1185,6 +1222,21 @@ class TrialThatCannotBeMade(ThirdRound):
         self.assertIsNone(error, said)
         self.assertFalse(left.exists(), '.bd.new of a killed trial stays')
 
+    def test_r3a3_9_a_link_at_the_name_of_a_trial_goes_wherever_it_points(self):
+        folder, file, left = self.base/'elsewhere', self.base/'a-file', self.root/'bin'/'.bd.new'
+        folder.mkdir()
+        (folder/'kept').write_text('mine')
+        file.write_text('mine')
+        for target in (folder, file, self.base/'nowhere'):
+            with self.subTest(target=target.name):
+                if left.is_symlink():
+                    left.unlink()
+                left.symlink_to(target)
+                said, error = self.attempt(self.first)
+                self.assertIsNone(error, said)
+                self.assertFalse(os.path.lexists(str(left)), 'a link at .bd.new stays')
+                self.assertEqual(((folder/'kept').read_text(), file.read_text()), ('mine', 'mine'))
+
     def test_r3m4_the_other_build_is_for_bd_only(self):
         """dolt knows no --version: with a second pin it would be taken for a program that cannot start."""
         refuses = b'#!/bin/sh\n[ "$1" = version ] || exit 1\n'
@@ -1226,27 +1278,24 @@ class NoMember(BootstrapRig):
 
     def test_r3a3_without_a_member_the_name_of_the_program_is_taken(self):
         import shutil
-        for how in ('absent', None, ''):
-            for state in ('fresh', 'replaced'):
-                with self.subTest(member=how, runtime=state):
-                    shutil.rmtree(str(self.root), ignore_errors=True)
-                    self.pins()
-                    if state == 'replaced':
-                        self.assertIsNone(self.attempt(self.first)[1])
-                    for key in ('bd', 'bd_static'):
-                        self.lock[key]['member'] = how
-                        if how == 'absent':
-                            del self.lock[key]['member']
-                    said, error = self.attempt(self.second)
-                    self.assertIsNone(error, '%r %s' % (error, said))
-                    self.assertEqual((self.root/'bin'/'bd').read_bytes(), self.STARTS)
+        for state in ('fresh', 'replaced'):
+            with self.subTest(runtime=state):
+                shutil.rmtree(str(self.root), ignore_errors=True)
+                self.pins()
+                if state == 'replaced':
+                    self.assertIsNone(self.attempt(self.first)[1])
+                for key in ('bd', 'bd_static'):
+                    del self.lock[key]['member']
+                said, error = self.attempt(self.second)
+                self.assertIsNone(error, '%r %s' % (error, said))
+                self.assertEqual((self.root/'bin'/'bd').read_bytes(), self.STARTS)
 
     def test_r3a3_an_archive_without_that_name_is_one_sentence(self):
         del self.lock['dolt']['member']                        # its archive has bin/dolt, and no dolt
         self.assertIn('dolt: the archive', self.refused(self.second))
 
     def test_r3a3_a_member_that_is_no_text_stays_one_sentence(self):
-        for member in (12345, 0, False, ['bd'], {}):
+        for member in (12345, 0, False, ['bd'], {}, None, ''):
             with self.subTest(member=member):
                 self.lock['bd_static']['member'] = member
                 self.assertIn('that is no text', self.refused(self.second))
@@ -1407,6 +1456,76 @@ HOLDING_BD = FAKE_BD.replace("if args[:1] == ['--version']:\n", """if args[:1] =
 
 
 @unittest.skipUnless(LINUX, 'prepare and its stand-in programs are Linux only')
+class WithoutATestSoFar(SecondLook):
+    """Third addition, point 14: changes of the code that every test let through."""
+
+    # Those of SecondLook run in their own class.
+    for _name in [name for name in dir(SecondLook) if name.startswith('test')]:
+        locals()[_name] = None
+    del _name
+
+    def meanwhile(self, change):
+        """``change()`` once, when the lock of the service has just been taken: after the first look and trial."""
+        real = self.bootstrap._service_lock
+
+        @contextlib.contextmanager
+        def locked(root):
+            with real(root) as free:
+                change()
+                yield free
+        return mock.patch.object(self.bootstrap, '_service_lock', locked)
+
+    def test_r3a3_14_the_runtime_is_opened_without_following_a_link(self):
+        flags, real = [], os.open
+
+        def opened(path, how, *args, **kwargs):
+            flags.append((str(path), how))
+            return real(path, how, *args, **kwargs)
+        with mock.patch.object(os, 'open', opened), self.bootstrap.runtime_lock(self.root):
+            pass
+        self.assertEqual(flags[0][0], str(self.root))
+        self.assertTrue(flags[0][1] & os.O_NOFOLLOW)
+
+    def test_r3a3_14_a_file_that_was_not_written_whole_does_not_stay(self):
+        new = self.base/'new'
+        with mock.patch.object(os, 'fchmod', side_effect=OSError(28, 'No space left on device')), \
+                self.assertRaises(OSError):
+            self.bootstrap._write_new(new, b'half a program', 0o755)
+        self.assertFalse(new.exists())
+
+    def test_r3a3_14_a_bd_that_is_gone_at_the_second_look_is_said(self):
+        with self.meanwhile((self.root/'bin'/'bd').unlink):
+            self.assertRegex(self.refused(self.second), r'^bd: \S+/bin/bd was removed at this moment: nothing was '
+                                                        r'replaced\. Prepare again$')
+        self.assertFalse((self.root/'bin'/'bd').exists())
+        self.assertFalse((self.root/'bin'/'.bd.new').exists())
+
+    def test_r3a3_14_the_build_at_hand_does_not_replace_itself(self):
+        """Another one put the static build there after the first look; it starts under the temporary name only."""
+        self.pins(release=self.CANNOT, static=b'#!/bin/sh\ncase "$0" in *.bd.new) exit 0;; esac\nexit 1\n')
+        import shutil
+        shutil.rmtree(str(self.root))
+        first, second = self.assets(self.base/'release-3', self.release), self.assets(self.base/'release-4', self.static)
+        self.assertIsNone(self.attempt(first)[1])
+        aside = self.base/'other-runtime'
+        self.root, whole = aside, self.root
+        self.assertIsNone(self.attempt(second)[1])
+        self.root, seen = whole, []
+
+        def static_build():
+            for name in ('bd', 'bd.receipt.json'):
+                shutil.copy2(str(aside/'bin'/name), str(self.root/'bin'/name))
+        with self.meanwhile(static_build), self.watched(seen):
+            said = self.attempt(second)[0]
+        self.assertEqual([name for name, _, _ in seen], ['bd', 'bd'], said)
+        self.assertNotIn('replaced', said)
+
+    def test_r3a3_14_a_folder_at_the_temporary_name_of_the_receipt_is_seen_before_the_replacement(self):
+        folder = self.root/'bin'/'.bd.receipt.json.tmp'
+        folder.mkdir()
+        self.assertIn('%s is a folder' % folder, self.unchanged(self.second))
+
+
 class TwoPreparesAtOnce(PinnedArchives, unittest.TestCase):
     """Round 2, P2: real processes of office_service.py prepare and bootstrap.py, from a copy of the kit that bundles
     stand-ins of bd and dolt."""
@@ -1691,6 +1810,8 @@ class SlowInTheReleaseTool(ReleaseFixture):
                 code = self.tool.main([action, '--install-root', str(root)])
             except SystemExit as stop:
                 code = stop.code
+            except MemoryError:                                # it says nothing then: the test's to judge
+                code = 'MemoryError'
         return code, out.getvalue(), err.getvalue()
 
     def test_r3a2_3_rollback_with_a_slow_bd_says_only_that_nothing_was_changed(self):
@@ -1740,9 +1861,11 @@ class SlowInTheReleaseTool(ReleaseFixture):
         def ended(code):
             return lambda command, kwargs: subprocess.CompletedProcess(command, code, b'')
         for name, answer, slow, why in (
-                ('late', late, True, 'it did not answer within 120 seconds'),
-                ('no process', error(errno.EAGAIN), True, os.strerror(errno.EAGAIN)),
-                ('TERM', ended(-15), True, 'it said nothing'),
+                ('late', late, True, 'no answer within 120 seconds'),
+                ('no process', error(errno.EAGAIN), True, 'it could not be started: ' + os.strerror(errno.EAGAIN)),
+                ('no memory', error(errno.ENOMEM), True, 'it could not be started: ' + os.strerror(errno.ENOMEM)),
+                ('TERM', ended(-15), True, 'signal 15 ended it before it answered'),
+                ('KILL', ended(-9), True, 'signal 9 ended it before it answered'),
                 ('SEGV', ended(-11), False, 'it said nothing'),
                 ('no program', error(errno.ENOENT), False, os.strerror(errno.ENOENT)),
                 ('exit 1', ended(1), False, 'it said nothing')):
@@ -1756,9 +1879,85 @@ class SlowInTheReleaseTool(ReleaseFixture):
                 self.assertIn('(%s)' % why, said)
                 self.assertEqual('cannot be used' in said, not slow, said)
                 self.assertEqual('activate --release' in said, not slow, said)
-                self.assertNotIn(checked, (0, None))
-                self.assertEqual(verify, 'office-release: The current release, build-b, cannot be used: its own Python '
-                                         'cannot load the service (%s)\n' % why)
+                self.assertEqual((code, checked), (1, 1))
+                if slow:
+                    wrong = 'its own Python did not answer (%s): run it again when the machine is less busy\n' % why
+                    self.assertEqual(said, 'office-release: Nothing was changed: ' + wrong)
+                    self.assertEqual(verify, 'office-release: The current release, build-b: ' + wrong)
+                else:
+                    self.assertEqual(verify, 'office-release: The current release, build-b, cannot be used: its own '
+                                             'Python cannot load the service (%s)\n' % why)
+
+    #: What the tool says of a machine without room, after "Nothing was changed: " or the name of the release.
+    NO_ROOM = 'it could not be tried, so its programs did not answer (%s): run it again when the machine has room for it\n'
+
+    def without_room(self, root, links, why):
+        """rollback and verify say so in these words, and change no link."""
+        for action, begins in (('rollback', 'Nothing was changed: '), ('verify', '')):
+            code, _, said = self.in_process(action, root)
+            self.assertEqual(code, 1, said)
+            self.assertEqual(self.links(root), links)
+            self.assertEqual(said, 'office-release: ' + begins + self.NO_ROOM % why)
+
+    def test_r3a3_8_no_scratch_folder_is_no_fault_of_the_release(self):
+        root, links = self.two_releases()
+        real = tempfile.mkdtemp
+        for turn in (1, 2):                                    # 1: rollback's look at the programs, verify's at Python
+            for error in (OSError(28, 'No space left on device', '/tmp/x'), OSError(122, 'Disk quota exceeded', '/tmp/x'),
+                          FileNotFoundError(2, 'No usable temporary directory', '/tmp/x')):
+                for action, begins in (('rollback', 'Nothing was changed: '), ('verify', '')):
+                    with self.subTest(turn=turn, error=error.strerror, action=action):
+                        asked = []
+
+                        def mkdtemp(*args, **kwargs):
+                            asked.append(1)
+                            if len(asked) == turn:
+                                raise error
+                            return real(*args, **kwargs)
+                        with mock.patch.object(tempfile, 'mkdtemp', mkdtemp):
+                            code, _, said = self.in_process(action, root)
+                        self.assertEqual((code, self.links(root)), (1, links), said)
+                        if (action, turn) == ('verify', 1):
+                            begins = 'The current release, build-b: '
+                        self.assertEqual(said, 'office-release: ' + begins + self.NO_ROOM % (
+                            'no scratch folder can be made: cannot use /tmp/x: ' + error.strerror))
+
+    def test_r3a3_8_a_machine_that_lacks_something_is_no_fault_of_the_release(self):
+        import errno
+        root, links = self.two_releases()
+
+        def failing(method, name, error):
+            real = getattr(Path, method)
+
+            def fails(path, *args, **kwargs):
+                if path.name == name and '.git' not in str(path):
+                    raise error
+                return real(path, *args, **kwargs)
+            return mock.patch.object(Path, method, fails)
+        for method, name in (('write_bytes', 'bd'), ('read_text', 'versions.json'), ('read_bytes', 'dolt.tar.gz'),
+                             ('read_text', 'manifest.json')):
+            for number in (errno.ENOSPC, errno.EDQUOT, errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EAGAIN):
+                with self.subTest(what=name, error=errno.errorcode[number]), \
+                        failing(method, name, OSError(number, os.strerror(number))):
+                    self.without_room(root, links, os.strerror(number))
+        with failing('read_bytes', 'bd.tar.gz', MemoryError()):
+            self.without_room(root, links, os.strerror(errno.ENOMEM))
+        for number in (errno.ENOENT, errno.EIO, errno.EACCES):              # these stay a fault of the release
+            with self.subTest(hard=errno.errorcode[number]), \
+                    failing('read_text', 'versions.json', OSError(number, os.strerror(number))):
+                code, _, said = self.in_process('rollback', root)
+                self.assertEqual((code, self.links(root)), (1, links))
+                self.assertIn('build-a, cannot be used: Release lacks versions.json', said)
+                self.assertIn('activate --release', said)
+
+    def test_r3a3_14_a_path_that_is_no_text_is_refused_as_that(self):
+        for raw in (12345, None, ['a'], b'a'):
+            with self.subTest(path=raw):
+                try:
+                    said = str(self.tool._safe_path(raw))
+                except Exception as error:                     # noqa: BLE001 - another one is this test's failure
+                    said = '%s: %s' % (type(error).__name__, error)
+                self.assertTrue(said.startswith('ValueError: Unsafe archive path, no text: '), said)
 
 
 @unittest.skipUnless(LINUX, 'Linux release install only')
@@ -1898,7 +2097,7 @@ class StepBack(ReleaseFixture):
         for build, action in (('build-a', 'rollback'), ('build-b', 'verify')):
             pins = root/'releases'/build/'kit'/'versions.json'
             whole = pins.read_text()
-            for member in (12345, ['bd'], {}):
+            for member in (12345, ['bd'], {}, None, ''):
                 with self.subTest(action=action, member=member):
                     lock = json.loads(whole)
                     lock['bd']['member'] = member

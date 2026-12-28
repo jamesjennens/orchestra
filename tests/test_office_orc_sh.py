@@ -5367,6 +5367,13 @@ def snapshot(top):
     return found
 
 
+def real_tool(machine, before=''):
+    """The real office_release.py beside orc.sh; ``before``: what is run in its process first."""
+    write_exec(machine.here / 'office_release.py',
+               '%simport runpy, sys\nsys.path.insert(0, %r)\nrunpy.run_path(%r, run_name="__main__")\n'
+               % (before, str(KIT / 'tools'), str(KIT / 'tools' / 'office_release.py')))
+
+
 class SetupRig(unittest.TestCase):
     """One machine as setup meets it: the release file beside orc.sh, the release installed, no data folder."""
 
@@ -5394,14 +5401,40 @@ class SetupAgainRzpl(SetupRig):
     def test_p1_a_second_setup_finishes_a_first_that_stopped_in_prepare(self):
         (self.rig.fake / 'prepare-fail').write_text('')
         first = self.m.run('setup')
-        self.assertNotEqual(first.returncode, 0, text(first))
-        self.assertIn('prepare failed', text(first))
+        self.assertEqual(first.returncode, 1, text(first))
+        self.assertEqual(first.stderr.decode().splitlines(),    # the program has said why, and setup adds nothing
+                         ['office-service: %s/bin/bd cannot start: version GLIBC_2.34 not found (fixture)' % self.rt])
         self.assertTrue((self.rt / 'prepare.unfinished').is_file())
         second = self.m.run('setup')
         self.assertEqual(second.returncode, 0, text(second))
         self.assertEqual(len(self.prepares()), 2, 'the second setup did not prepare the data folder again')
         self.assertFalse((self.rt / 'prepare.unfinished').exists())
         self.assertIn('SETUP DONE', text(second))
+
+    def test_r3a3_7_setup_speaks_only_for_a_program_that_a_signal_ended(self):
+        killed = 'import os, signal, sys\nif sys.argv[1] == %r:\n    os.kill(os.getpid(), signal.SIGKILL)\n'
+        current = self.m.base / 'install' / 'current'
+        tool, service = self.m.here / 'office_release.py', current / 'kit' / 'office_service.py'
+        for action, what in (('verify', 'the check of the release (office_release.py verify)'),
+                             ('prepare', 'the preparation of the data folder (office_service.py prepare)'),
+                             ('install', 'the installation (office_release.py install)')):
+            with self.subTest(program=action):
+                write_exec(tool, killed % action)
+                write_exec(service, killed % action)
+                if action == 'install':
+                    current.rename(current.with_name('aside'))
+                result = self.m.run('setup')
+                self.assertEqual(result.returncode, 1, text(result))
+                ours = [line for line in text(result).splitlines() if 'STOPPED' in line]
+                self.assertEqual(ours, ['orc: STOPPED: %s was ended by a signal: run  sh orc.sh setup  again' % what])
+
+    def test_r3a3_7_an_installation_that_is_refused_is_said_once(self):
+        """The real office_release.py, and a release file that is not the one of its checksum."""
+        current = self.m.base / 'install' / 'current'
+        current.rename(current.with_name('aside'))
+        real_tool(self.m)
+        result = self.m.run('setup')
+        self.assertEqual((result.returncode, text(result)), (1, 'office-release: Release artifact SHA-256 mismatch\n'))
 
     def test_p1_setup_prepares_a_finished_data_folder_and_leaves_it_byte_for_byte(self):
         first = self.m.run('setup')
@@ -5566,8 +5599,14 @@ class RunningRuleRzpl(SetupRig):
         return ' '.join(lines[at[0]:at[0] + 2])
 
     def start(self):
+        self.next_second()                                      # else status cannot tell which came first
         started = self.m.run('start')
         self.assertEqual(started.returncode, 0, text(started))
+        self.next_second()
+
+    @staticmethod
+    def next_second():
+        time.sleep(1.05 - time.time() % 1)
 
     def changed_while_it_runs(self):
         self.start()
@@ -5607,6 +5646,76 @@ class RunningRuleRzpl(SetupRig):
         self.assertIn('it cannot be told when the service was started', said)
         self.assertIn(self.KEEPS, said)
 
+    def test_r3a3_5_settings_that_cannot_be_read_are_named_as_that(self):
+        cfg = self.m.base / 'office.json'
+        self.start()
+        cfg.unlink()
+        said = self.said()
+        self.assertIn('OWN_PARTY_RULE unknown', said)
+        self.assertIn('the settings file %s is missing: a running service %s' % (cfg, self.KEEPS), said)
+        self.assertNotIn('was changed after', said)             # nobody knows when
+        for damage in ('{"approval_by', '[]', '\xff'):
+            with self.subTest(damage=damage):
+                cfg.write_bytes(damage.encode('latin-1'))
+                said = self.said()
+                self.assertIn('OWN_PARTY_RULE unknown', said)
+                self.assertIn('the settings file %s is damaged (it is no JSON object), and the settings file was changed '
+                              'after the service was started: a running service %s' % (cfg, self.KEEPS), said)
+        if not root_here():
+            cfg.write_text('{}')
+            cfg.chmod(0)
+            self.assertIn('the settings file %s cannot be read, and the settings file was changed after' % cfg, self.said())
+            cfg.chmod(0o600)
+        cfg.unlink()
+        self.assertEqual(self.m.run('stop').returncode, 0)
+        said = self.said()
+        self.assertIn('the service is not running', said)
+        self.assertIn('the settings file %s is missing' % cfg, said)
+
+    def started_and_changed(self, wait):
+        """The office service, started here, and the settings changed ``wait`` seconds later, by the clock; what status
+        says."""
+        base, kit = self.m.base, self.m.base / 'install' / 'current' / 'kit'
+        for _ in range(10):
+            self.next_second()
+            child = subprocess.Popen([sys.executable, str(kit / 'office_service.py'), 'run', '--root', str(self.rt), '--logs',
+                                      str(base / 'logs'), '--config', str(base / 'office.json'), '--port', '7443',
+                                      '--stop-seconds', '5'], env=self.m.env(), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                began = int(time.time())
+                time.sleep(wait)
+                (base / 'office.json').chmod(0o600)              # the time of its last change is now
+                if int((base / 'office.json').stat().st_ctime) != began + wait:
+                    continue
+                (base / 'service.pid').write_text('%d\n' % child.pid)
+                return self.said()
+            finally:
+                child.kill()
+                child.wait()
+        self.fail('no start and change within one second')
+
+    def test_r3a3_5_within_one_second_it_cannot_be_told_which_came_first(self):
+        said = self.started_and_changed(0)
+        self.assertNotIn('was changed after', said)
+        self.assertNotIn(self.RUNS_WITH, said)
+        self.assertIn('it cannot be told when the service was started, before or after the last change of the settings file', said)
+        self.assertIn(self.KEEPS, said)
+        self.assertIn('the settings file was changed after the service was started', self.started_and_changed(1))
+
+    def test_r3a3_14_a_process_that_is_not_the_service_says_nothing_about_it(self):
+        self.m.service_running()
+        self.next_second()                                      # later than the settings: it would pass for a service
+        other = subprocess.Popen(['sleep', '60'])
+        try:
+            (self.m.home / '.fake-systemd-mainpid').write_text('%d\n' % other.pid)
+            said = self.said()
+        finally:
+            other.kill()
+            other.wait()
+        self.assertNotIn(self.RUNS_WITH, said)
+        self.assertIn('it cannot be told when the service was started', said)
+
 
 class BdAtSetupRzpl(SetupRig):
     """Round 3, P2: the bd that setup starts has an end too, and holds no lock when it leaves a child behind."""
@@ -5640,6 +5749,22 @@ class BdAtSetupRzpl(SetupRig):
                 result = self.setup_with('#!/bin/sh\n%s\nsleep 5\n' % body)
                 self.assertEqual(result.returncode, 1, text(result))
                 self.assertIn(words, text(result))
+
+    def test_r3a3_6_only_the_limit_and_a_signal_are_no_answer(self):
+        for codes, words in (((124, 125, 129, 130, 131, 133, 137, 138, 143, 152, 158, 160, 189, 190, 192), 'bd did not answer'),
+                             ((2, 126, 128, 193, 199, 200, 255), 'does not start on this machine')):
+            for code in codes:
+                with self.subTest(exit_code=code):
+                    result = self.setup_with('#!/bin/sh\nexit %d\n' % code)
+                    self.assertEqual(result.returncode, 1, text(result))
+                    self.assertIn(words, text(result))
+
+    def test_r3a3_14_every_signal_of_a_program_that_cannot_run_here_is_cannot_start(self):
+        for name in ('ILL', 'ABRT', 'BUS', 'FPE', 'SEGV', 'SYS'):
+            with self.subTest(signal=name):
+                result = self.setup_with('#!/bin/sh\nulimit -c 0\nkill -%s $$\nsleep 5\n' % name)
+                self.assertEqual(result.returncode, 1, text(result))
+                self.assertIn('does not start on this machine', text(result))
 
     def test_r3m9_a_child_that_bd_leaves_behind_does_not_hold_the_lock(self):
         import fcntl
@@ -5716,7 +5841,9 @@ class SlowAtVerifyRzpl(SetupRig):
         self.assertIn('bd did not answer (no answer within', text(result))
         self.assertIn('run it again when the machine is less busy', text(result))
         self.assertNotIn('cannot start', text(result))
-        self.assertIn('verify failed', text(result))
+        lines = result.stderr.decode().splitlines()             # the program has said why, and setup adds nothing
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith('office-release: bd did not answer'), lines)
         self.assertEqual(self.prepares(), [])
 
 
@@ -5740,9 +5867,7 @@ class AfterTheSwitchRig(SetupRig):
         conf.write_text(conf.read_text().replace('BASE=%s' % self.m.base, "BASE='%s'" % self.m.base))
         self.assertEqual(self.m.run('setup').returncode, 0)
         self.m.role('primary 1 2026-12-22T00:00:00Z')
-        write_exec(self.m.here / 'office_release.py',
-                   'import runpy, sys\nsys.path.insert(0, %r)\nrunpy.run_path(%r, run_name="__main__")\n'
-                   % (str(KIT / 'tools'), str(KIT / 'tools' / 'office_release.py')))
+        real_tool(self.m)
 
     def tearDown(self):
         self.m.run('stop')
@@ -5768,7 +5893,12 @@ class AfterTheSwitchRig(SetupRig):
         for name in ('admin.py', 'office_service.py'):
             whole = (kit / name).read_text()
             (kit / name).write_text('if __name__ == "__main__":\n    exec(compile(%r, __file__, "exec"))\n' % whole)
-        (kit / 'http_service.py').write_text('pass\n')
+        # With a number in python-ended, the import of that turn is ended by TERM, once.
+        (kit / 'http_service.py').write_text(
+            'import os, signal, time\nturns = os.path.join(os.environ["FAKE_DIR"], "python-ended")\n'
+            'if os.path.exists(turns):\n    left = int(open(turns).read()) - 1\n    os.unlink(turns)\n'
+            '    if left:\n        open(turns, "w").write(str(left))\n'
+            '    else:\n        os.kill(os.getpid(), signal.SIGTERM)\n        time.sleep(3)\n')
         (kit / 'vendor').mkdir()
         for name, body in (('bd', self.BD), ('dolt', '#!/bin/sh\nexit 0\n')):
             folder = self.rig.top / ('program-' + name)
@@ -5807,12 +5937,14 @@ class AfterTheSwitchRig(SetupRig):
         (self.rig.fake / 'bd-starts').write_text('')
 
     def person(self, word):
-        """Types  sh orc.sh WORD  and then only what the last line says, for a program that did not answer; where it
-        names no command, the same again, as the line of the tool says. (The first result, every command typed.)"""
+        """Types  sh orc.sh WORD  and then only what the last line says: for a program that did not answer, when a line
+        before it says so in these words, and else what comes after "otherwise". Where it names no command, the same
+        again, as the line of the tool says. (The first result, every command typed.)"""
         first = last = self.m.run(word)
         typed = []
         while last.returncode != 0 and len(typed) < 6:
-            line = text(last).splitlines()[-1].split('therwise')[0]
+            *before, line = text(last).splitlines()
+            line = line.split('therwise')[0 if 'did not answer' in ' '.join(before) else -1]
             says = [command for no, command in re.findall(r'(not )?(?:run|again with)  (\S.*?\S)(?=  [a-z]|$)', line)
                     if not no] or ['sh orc.sh ' + word]
             for command in says:
@@ -5880,6 +6012,63 @@ class SlowAfterTheSwitchRzpl(AfterTheSwitchRig):
         line = self.slow_verify(first)
         self.assertEqual(typed, ['sh orc.sh upgrade'])
         self.assertTrue(line.endswith('therwise run  sh orc.sh back'), line)
+
+    def no_scratch_folder_at(self, turn):
+        """The scratch folder of that trial cannot be made: once, and counted over every start of the tool."""
+        (self.rig.fake / 'scratch-full').write_text(str(turn))
+        real_tool(self.m, 'import os, tempfile\nreal, turns = tempfile.mkdtemp, os.path.join(os.environ["FAKE_DIR"], "scratch-full")\n'
+                          'def mkdtemp(*args, **more):\n'
+                          '    if more.get("prefix") == "office-release-verify-" and os.path.exists(turns):\n'
+                          '        left = int(open(turns).read()) - 1\n        os.unlink(turns)\n'
+                          '        if not left: raise OSError(28, "No space left on device")\n'
+                          '        open(turns, "w").write(str(left))\n'
+                          '    return real(*args, **more)\n'
+                          'tempfile.mkdtemp = mkdtemp\n')
+
+    def test_r3a3_3_a_python_that_a_signal_ends_after_upgrade_leads_to_the_newer_release(self):
+        self.two_releases(installed=False)
+        self.slow_at(0)
+        (self.rig.fake / 'python-ended').write_text('1')
+        first, typed = self.person('upgrade')
+        self.assertEqual((typed, self.links()), (['sh orc.sh upgrade'], ['releases/new', 'releases/old']), text(first))
+        self.assertEqual(first.returncode, 1)
+        self.assertIn('office-release: The current release, new: its own Python did not answer (signal 15 ended it before it '
+                      'answered): run it again when the machine is less busy\n', text(first))
+        self.assertNotIn('cannot be used', text(first))
+
+    def test_r3a3_3_a_python_that_a_signal_ends_after_back_leads_to_the_older_release(self):
+        self.two_releases(installed=True)
+        self.slow_at(0)
+        (self.rig.fake / 'python-ended').write_text('2')         # 1: before the switch, 2: after it
+        first, typed = self.person('back')
+        self.assertEqual((typed, self.links()), ([self.verify_command(), 'sh orc.sh start'], ['releases/old', 'releases/new']))
+        self.assertIn('The current release, old: its own Python did not answer', text(first))
+        self.assertNotIn('cannot be used', text(first))
+
+    def test_r3a3_8_without_room_for_the_check_the_same_command_again_is_enough(self):
+        self.two_releases(installed=False)
+        self.slow_at(0)
+        why = ('it could not be tried, so its programs did not answer (no scratch folder can be made: No space left on device): '
+               'run it again when the machine has room for it\n')
+        for turn in (1, 2):                                     # verify: for Python, and for bd and dolt
+            with self.subTest(command='upgrade', turn=turn):
+                (self.install / 'current').unlink()
+                (self.install / 'current').symlink_to('releases/old')
+                if os.path.lexists(str(self.install / 'previous')):
+                    (self.install / 'previous').unlink()
+                self.no_scratch_folder_at(turn)
+                first, typed = self.person('upgrade')
+                self.assertEqual((typed, self.links()), (['sh orc.sh upgrade'], ['releases/new', 'releases/old']), text(first))
+                self.assertIn(why, text(first))
+        for name, to in (('current', 'releases/new'), ('previous', 'releases/old')):
+            (self.install / name).unlink()
+            (self.install / name).symlink_to(to)
+        self.no_scratch_folder_at(1)
+        first, typed = self.person('back')
+        self.assertEqual((typed, self.links()), (['sh orc.sh back'], ['releases/old', 'releases/new']), text(first))
+        self.assertIn('office-release: Nothing was changed: ' + why, text(first))
+        self.assertNotIn('cannot be used', text(first))
+        self.assertNotIn('activate', text(first))
 
 
 class UnitAfterASlowBackRzpl(AfterTheSwitchRig):
@@ -5954,6 +6143,110 @@ class SettingsFileRzpl(SetupRig):
         self.assertEqual(len(result.stderr.decode().splitlines()), 1, text(result))
         self.assertIn('office.json.new cannot be removed', text(result))
         self.assertEqual((self.cfg.read_text(), os.listdir(str(self.new))), (before, ['kept']))
+
+    def ended(self, word):
+        """orc.sh WORD, or None when it still waits after 30 seconds."""
+        process = popen(self.m, word)
+        try:
+            out, err = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            return None
+        return subprocess.CompletedProcess([], process.returncode, out, err)
+
+    def test_r3a3_1_a_pipe_or_a_socket_in_the_place_of_the_settings_is_refused_and_nothing_waits(self):
+        import socket
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.m.role('primary 1 2026-12-22T00:00:00Z')
+        self.m.conf(SINGLE_MACHINE='yes')
+        self.cfg.unlink()
+        for what in ('pipe', 'socket'):
+            if what == 'pipe':
+                os.mkfifo(str(self.cfg), 0o600)
+            else:
+                self.cfg.unlink()
+                with socket.socket(socket.AF_UNIX) as made:
+                    here = os.getcwd()
+                    os.chdir(str(self.cfg.parent))              # a socket's path is short
+                    try:
+                        made.bind(self.cfg.name)
+                    finally:
+                        os.chdir(here)
+            mode = self.cfg.lstat().st_mode
+            for word in ('setup', 'start'):
+                with self.subTest(what=what, command=word):
+                    result = self.ended(word)
+                    self.assertIsNotNone(result, '%s waits for the %s' % (word, what))
+                    self.assertEqual(result.returncode, 1, text(result))
+                    self.assertEqual(result.stderr.decode().splitlines(), [
+                        'orc: STOPPED: %s is no regular file (a pipe, a socket or a device), and the settings file belongs '
+                        'there: refused. Remove it by hand and run this again' % self.cfg])
+                    self.assertEqual(self.cfg.lstat().st_mode, mode)
+                    self.assertFalse(os.path.lexists(str(self.new)))
+            with self.subTest(what=what, command='status'):
+                result = self.ended('status')
+                self.assertIsNotNone(result, 'status waits for the %s' % what)
+                self.assertIn('approval rules: OWN_PARTY_RULE unknown', text(result))
+                self.assertIn('the settings file %s is no regular file' % self.cfg, text(result))
+
+    def test_r3a3_1_a_link_to_a_pipe_is_replaced(self):
+        os.mkfifo(str(self.outside))
+        self.cfg.unlink()
+        self.cfg.symlink_to(self.outside)
+        result = self.ended('setup')
+        self.assertIsNotNone(result, 'setup waits for the pipe')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertFalse(self.cfg.is_symlink())
+        self.assertEqual(json.loads(self.cfg.read_text())['schema_version'], 1)
+        self.assertTrue(self.outside.is_fifo())
+
+    @unittest.skipIf(root_here(), 'mv does not ask root')
+    def test_r3a3_1_settings_of_mode_400_are_replaced_at_a_terminal_without_a_question(self):
+        import pty
+        self.cfg.write_text('{"old": true}')
+        self.cfg.chmod(0o400)
+        ours, theirs = pty.openpty()
+        try:
+            os.write(ours, b'\n' * 5)                           # Enter, whatever is asked
+            process = popen(self.m, 'setup', stdin=theirs)
+            out, err = process.communicate(timeout=60)
+        finally:
+            os.close(ours)
+            os.close(theirs)
+        said = (out + err).decode()
+        self.assertEqual(process.returncode, 0, said)
+        self.assertIn('SETUP DONE', said)
+        self.assertEqual(json.loads(self.cfg.read_text()).get('schema_version'), 1, 'SETUP DONE with the old settings')
+        self.assertEqual(self.cfg.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.lexists(str(self.new)))
+
+    def test_r3a3_10_a_temporary_file_that_stays_is_named(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        before = self.cfg.read_text()
+        write_exec(self.rig.bin / 'rm', '#!/bin/sh\nfor f; do case "$f" in *office.json.new) [ -s "$f" ] && exit 1 ;; esac; '
+                                        'done\nexec /bin/rm "$@"\n')
+        result = self.m.run('setup')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertTrue(self.new.exists())
+        self.assertEqual(self.cfg.read_text(), before)
+        self.assertEqual(len([line for line in text(result).splitlines()
+                              if '%s cannot be removed' % self.new in line]), 1, text(result))
+
+    def test_r3a3_14_a_link_to_the_same_settings_is_replaced(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.cfg.rename(self.outside)
+        self.cfg.symlink_to(self.outside)
+        whole = self.outside.read_text()
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.assertFalse(self.cfg.is_symlink())
+        self.assertEqual((self.cfg.read_text(), self.outside.read_text()), (whole, whole))
+
+    def test_r3a3_14_the_same_settings_with_other_rights_get_600(self):
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.cfg.chmod(0o644)
+        self.assertEqual(self.m.run('setup').returncode, 0)
+        self.assertEqual(self.cfg.stat().st_mode & 0o777, 0o600)
 
     def test_r3a2_4_start_refuses_a_folder_in_the_place_of_the_settings(self):
         self.assertEqual(self.m.run('setup').returncode, 0)
