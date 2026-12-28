@@ -169,13 +169,18 @@ def cleanup_stale_restore_logs(root):
     return removed
 
 
-def after_fork():
-    """Child-side hook: ask Linux to SIGKILL this child if its parent dies (SIGKILL included)."""
+def after_fork(parent):
+    """Child-side hook: ask Linux to SIGKILL this child if its parent dies (SIGKILL included).
+
+    ``parent`` is the pid of the process that forks, noted before the fork. A parent that died before the request
+    sends no signal: then this child has another parent (pid 1, or a subreaper such as the service manager of a
+    user, whose pid is not 1) and ends itself.
+    """
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
         err = ctypes.get_errno()
         raise OSError(err, 'PR_SET_PDEATHSIG failed')
-    if os.getppid() == 1:
+    if os.getppid() != parent:
         os._exit(1)
 
 
@@ -187,6 +192,7 @@ def spawn_process(command, root, log_path, env, ensure_dir=None):
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(str(target), flags, 0o600)
     os.fchmod(fd, 0o600)
+    parent = os.getpid()
     with os.fdopen(fd, 'ab', buffering=0) as stream:
         return subprocess.Popen(
             [str(part) for part in command],
@@ -196,7 +202,7 @@ def spawn_process(command, root, log_path, env, ensure_dir=None):
             stdout=stream,
             stderr=subprocess.STDOUT,
             start_new_session=True,
-            preexec_fn=after_fork,
+            preexec_fn=lambda: after_fork(parent),
         )
 
 
