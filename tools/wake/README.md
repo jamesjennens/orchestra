@@ -421,5 +421,83 @@ When the stored enrollments are damaged, the project's attention read answers
 the service cannot tell whose enrollment was lost. Sound enrollments of the
 caller are still read.
 
+### Damaged enrollments: what you see, and the repair
+
+The `wake_enrollments` block of the service's state file is damaged when it is
+there and is not an object, or when an entry in it is not one that the
+enrollment write makes: `project`, `recipient`, `carrier` and `owner` are not
+empty, `kind` is `desktop`, `parked` or `inbox`, an inbox entry has a
+`unix_uid` from 1 to 2147483647, and the entry stands under the one key of its
+project and recipient. An absent block and `{}` are sound. While it is damaged:
+
+- **The carrier feed** answers 200 with the carrier's own sound enrollments,
+  `complete: false` and `wake_error: Wake enrollment store is damaged`.
+- **Claim, begin and outcome** work for a sound enrollment. Any other request
+  gets 503 `unavailable`: the service cannot tell whether it is gone. The
+  kit's `wake_carrier.py` keeps such an outcome, tries it again at each pass,
+  and goes on with its other wakes. It does not deliver a wake again whose
+  outcome it still owes. While it owes 100 outcomes it claims no new wake, which
+  stays pending at the service, until the service takes one of them or answers
+  it with 404 or 409.
+- **The carrier says it** in one line on stderr, `Wake carrier: ...` with the
+  service's text: when a feed first names a `wake_error`, and when an outcome is
+  first refused with 503. It also says when it stops claiming new wakes. One
+  more line says when each is over.
+- **A restart of the carrier** loses the owed outcome. It forgets the owed outcome, which is held in memory only: it is never
+  reported, and the wake ends as `delivery-outcome-unknown` and is not repeated,
+  even if it was `busy` or `unavailable`. Waiting for the repair saves the
+  outcome only within the 45 seconds of its lease; after that the wake ends the
+  same way.
+- **An enrollment change**, `off` included, gets 503 `unavailable` and changes
+  nothing. A caller without the right to it gets the same 403 or 404 as ever.
+- **`GET /v1/me/owed`** shows the owed items with `complete: false` and the same
+  `wake_error`, on every page, also if the damage was there only during a part
+  of the read. It neither records nor clears an `undelivered` mark.
+- **Another writer of the state file:** if the service holds changes it could
+  not save yet, and the newer file is damaged, it carries none of them over to
+  the wake fields. The `state.reconcile` audit event names them as dropped,
+  before all else that was dropped, so an `off` may have to be given again after
+  the repair.
+- **Nothing is lost.** The block stays as it is in the state file, and no
+  request is withdrawn because its enrollment cannot be read.
+
+The service does not repair the block, and a new enrollment does not replace
+it. The operator restores the state file from a backup made before the damage.
+**Never use one from after it:** it holds the same damage. Each
+`admin.py backup` replaces `backups/http-state.json`, so after a scheduled
+backup the earlier file is only in your other copies. Stop that schedule first.
+
+1. Stop the web service.
+2. Run `python3 admin.py --root ROOT restore-new PROJECT NEWNAME --restore-http-state --credentials keep`
+   (or `revoke`). It keeps the live state file aside and puts back the one the
+   backup set holds. It also restores `PROJECT` into the new project `NEWNAME`.
+   It prints the time of the backup, and the accounts and agents that change.
+3. Start the web service. With `revoke`, every carrier credential is revoked
+   too: sign in, issue the carrier a new one and put it into its config, or the
+   next step gets 401.
+4. Read the feed: `wake_error` is gone.
+
+This puts back the **whole** web state, not only the enrollments: accounts,
+memberships and credentials return to the time of the backup, and every session
+is signed out. With `keep`, a credential revoked since then works again, and one
+issued since then is gone. What else changed since the backup is lost:
+
+- passwords, and accounts and agents that were created or disabled;
+- projects registered with the web service, and its settings;
+- coordinator notes, handover notes, nudges and wait snoozes;
+- wake enrollments, and the record of wakes: one delivered since the backup may
+  be delivered again if its move is still current;
+- the audit events, and the receipts by which a repeated request is known.
+
+Pending invites, unused password-reset links and unfinished interview links are
+revoked. Two things are left to clean up: the project `NEWNAME`
+(`retire-project`; its name cannot be used again), and the copies
+`<state file>.before-restore-<UTC time>`, which hold password and credential
+hashes. Delete those once the restore is verified, and not before you have
+looked in them for what you need.
+
+Read [Operations](../../docs/OPERATIONS.md) first. The kit has no command that
+restores the enrollments alone.
+
 The configured inbox directory path must not pass through a symlinked ancestor.
 The writer checks the final directory component and its files without following symlinks.
