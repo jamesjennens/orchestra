@@ -62,9 +62,9 @@ MUTANTS = (
     ('bhyw-2-in-flight-outcome-judged-as-inbox', 'http_service.py',
      "kind = None if begun_before else bindings[row['recipient']]['kind']\n",
      "kind = bindings[row['recipient']]['kind']\n"),
-    # The key as well: the damaged entries of test_wake_followups stand under a key that alone makes them damaged.
     ('R665-60-an-inbox-entry-without-its-user-is-sound', 'wake_delivery.py',
-     "\n            and (entry['kind'] != 'inbox' or inbox_uid(entry.get('unix_uid')))"
+     "            and (entry['kind'] != 'inbox' or inbox_uid(entry.get('unix_uid')))\n", ''),
+    ('R665-60-an-entry-under-a-wrong-key-is-sound', 'wake_delivery.py',
      "\n            and key == identity(entry['project'], entry['recipient'], 'enrollment', None, 'recipient'))\n",
      ')\n'),
     ('A-P1OO-01-attempted-rows-deleted', 'wake_delivery.py',
