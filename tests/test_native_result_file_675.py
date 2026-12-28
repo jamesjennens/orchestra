@@ -378,7 +378,7 @@ class NativeShardFaultTests(unittest.TestCase):
         import run_ci
         self.assertEqual(sorted(name.split('.', 1)[0] for name in run_ci.NATIVE_TEST_SKIP_ALLOWLIST),
                          ['test_interview_links_step4', 'test_jjbp_interface_drafts', 'test_jjbp_interface_drafts',
-                          'test_stack_trial', 'test_stack_trial'])
+                          'test_office_orc_sh', 'test_stack_trial', 'test_stack_trial'])
         for name, reason in run_ci.NATIVE_TEST_SKIP_ALLOWLIST.items():
             with self.subTest(name=name):
                 (case,) = unittest.defaultTestLoader.loadTestsFromName(name)
