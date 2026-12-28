@@ -86,16 +86,21 @@ class DamagedEnrollments(FollowUpCase):
         self.enroll('parked')
         original = self.backend.deadline_snapshot
 
-        def damaging(*args, **options):
-            view = original(*args, **options)
-            self.service.state['wake_enrollments'] = 'x'
-            return view
+        sound = self.service.state['wake_enrollments']
+        for more in ({}, {'complete': False}):      # nothing is reconciled beside the second, so no other look sees it
+            with self.subTest(more=more):
+                self.service.state['wake_enrollments'] = sound
 
-        with mock.patch.object(self.backend, 'deadline_snapshot', side_effect=damaging):
-            answer = self.project_attention()
-        self.assertEqual(200, answer.status, answer.data)
-        self.assertIs(False, answer.data['complete'], answer.data)
-        self.assertTrue(answer.data.get('wake_error'), answer.data)
+                def damaging(*args, **options):
+                    view = original(*args, **options)
+                    self.service.state['wake_enrollments'] = 'x'
+                    return dict(view, **more)
+
+                with mock.patch.object(self.backend, 'deadline_snapshot', side_effect=damaging):
+                    answer = self.project_attention()
+                self.assertEqual(200, answer.status, answer.data)
+                self.assertIs(False, answer.data['complete'], answer.data)
+                self.assertTrue(answer.data.get('wake_error'), answer.data)
 
     def test_owned_bindings_skip_what_is_damaged(self):
         def owned(block):

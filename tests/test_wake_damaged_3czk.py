@@ -20,6 +20,7 @@ from unittest import mock
 
 import http_auth
 import http_authority
+import http_service
 import test_inbox_switch_on_p1oo as p1oo
 import test_owed_r2_664 as native
 import test_wake_followups as followups
@@ -545,6 +546,211 @@ class OwedIsIncomplete(DamagedStore):
                     answer = self.owed(self.carl)
                 self.assertEqual((200, True, 'Owed reconciliation is unavailable'),
                                  (answer.status, answer.data['complete'], answer.data.get('wake_error')), answer.data)
+
+
+class DamageStopsTheReconciliation(DamagedStore):
+    """Once a read has seen damage it changes no wake field, also when the block is sound again a moment later.
+
+    A mark and an active crossing of a task that is gone are planted. A sound and complete read clears the one and ends
+    the other.
+    """
+
+    def setUp(self):
+        super().setUp()
+        sound = self.sound['wake_enrollments']
+        self.blocks = ([1], dict(sound, **{self.her_key: {}}), dict(sound, **{self.own_key: {}}))
+        self.plant(self.project)
+
+    def plant(self, project):
+        mark = json.dumps([project, self.actor, 'gone-1'], separators=(',', ':'))
+        since = datetime.fromtimestamp(self.clock[0], tz=timezone.utc) - timedelta(hours=3)
+        crossing = '%s:%s' % (json.dumps([project, self.actor], separators=(',', ':')),
+                              json.dumps(['gone-1', ['source', 'planted']], separators=(',', ':')))
+        self.service.state.setdefault('wake_undelivered', {})[mark] = followups.MARK
+        self.service.state.setdefault('wake_owed_crossings', {})[crossing] = {
+            'project': project, 'recipient': self.actor, 'task': 'gone-1', 'source': 'planted',
+            'since': since.isoformat(), 'active': True, 'generation': 1, 'crossed_at': since.isoformat(),
+            'observed_at': since.isoformat()}
+        self.prepared = copy.deepcopy(self.service.state)
+
+    def left(self, project):
+        """What the planted mark and crossing of a project say: (True, True) as planted, (False, False) reconciled."""
+        [active] = [row['active'] for row in self.service.state['wake_owed_crossings'].values()
+                    if row['project'] == project and row['source'] == 'planted']
+        marks = [json.loads(key)[0] for key in self.service.state['wake_undelivered']]
+        return project in marks, active
+
+    def attention(self):
+        return self.request('GET', '/v1/projects/%s/attention' % self.project, token=self.carl)
+
+    def around(self, owner, name, block, when=lambda *args: True):
+        """Damage from just before ``owner.name`` runs until it has ended, for the calls that ``when`` picks."""
+        original = getattr(owner, name)
+
+        def damaged(*args, **options):
+            if not when(*args):
+                return original(*args, **options)
+            self.damage(block)
+            try:
+                return original(*args, **options)
+            finally:
+                self.damage(self.sound['wake_enrollments'])
+        return mock.patch.object(owner, name, damaged)
+
+    def repaired_after(self, name):
+        original = getattr(self.backend, name)
+
+        def repairing(*args, **options):
+            view = original(*args, **options)
+            self.damage(self.sound['wake_enrollments'])
+            return view
+        return mock.patch.object(self.backend, name, repairing)
+
+    def reads(self):
+        return (('owed', lambda: self.owed(self.carl)), ('attention', self.attention))
+
+    def test_a_sound_read_changes_both(self):
+        for name, read in self.reads():
+            with self.subTest(read=name):
+                self.restore(self.prepared)
+                self.assertEqual((True, True), self.left(self.project))
+                answer = read()
+                self.assertEqual((200, True, None), (answer.status, answer.data['complete'],
+                                                     answer.data.get('wake_error')), answer.data)
+                self.assertEqual((False, False), self.left(self.project))
+
+    def test_damage_at_the_first_look_that_is_repaired_during_the_read(self):
+        for (name, read), during in zip(self.reads(), ('waiting_read', 'deadline_snapshot')):
+            for block in self.blocks:
+                with self.subTest(read=name, block=block):
+                    self.restore(self.prepared)
+                    # An ordinary wake is no matter of the owed set, so attention may still look at its moves.
+                    fields = ALL if name == 'owed' else ('wake_undelivered', 'wake_owed_crossings')
+                    before = self.saved(fields)
+                    self.damage(block)
+                    with self.repaired_after(during):
+                        answer = read()
+                    self.assert_incomplete(answer)
+                    self.assertEqual(before, self.saved(fields))
+                    self.assertEqual((True, True), self.left(self.project))
+
+    def test_damage_only_around_the_lookup_of_the_binding(self):
+        for name, read in self.reads():
+            for block in self.blocks:
+                with self.subTest(read=name, block=block):
+                    self.restore(self.prepared)
+                    before = self.saved(ALL)
+                    with self.around(http_service.ApiHandler, '_canonical_owed_for_reconciliation', block):
+                        answer = read()
+                    self.assert_incomplete(answer)
+                    self.assertEqual(before, self.saved(ALL))
+                    self.assertEqual((True, True), self.left(self.project))
+                    self.assertEqual(self.sound['wake_enrollments'], self.service.state['wake_enrollments'])
+
+    def test_damage_after_the_lookup_that_is_gone_before_the_answer(self):
+        """Seen beside the write in both reads; the lookup itself was sound."""
+        original = self.backend.owed_for_wake
+        for name, read in self.reads():
+            for block in self.blocks:
+                with self.subTest(read=name, block=block):
+                    self.restore(self.prepared)
+                    before = self.saved(ALL)
+
+                    def damaging(*args, **options):
+                        view = original(*args, **options)
+                        self.damage(block)
+                        return view
+                    gone = (self.repaired_at_the_sort() if name == 'owed' else
+                            self.repaired_after_the_reconciliation())
+                    with mock.patch.object(self.backend, 'owed_for_wake', damaging), gone:
+                        answer = read()
+                    self.assertEqual(self.sound['wake_enrollments'], self.service.state['wake_enrollments'])
+                    self.assert_incomplete(answer)
+                    self.assertEqual(before, self.saved(ALL))
+
+    def test_damage_beside_a_view_that_is_incomplete(self):
+        """Nothing is reconciled then, and the owed read still sees the damage that is there beside the project."""
+        for block in self.blocks:
+            with self.subTest(block=block):
+                self.restore(self.prepared)
+
+                def damaging(*args, **options):
+                    self.damage(block)
+                    return {'items': [], 'complete': False}
+                with mock.patch.object(self.backend, 'owed_for_wake', damaging), self.repaired_at_the_sort():
+                    self.assert_incomplete(self.owed(self.carl))
+                self.assertEqual((True, True), self.left(self.project))
+
+    def repaired_at_the_sort(self):
+        original = work.owed_sort_key
+
+        def repairing(entry):
+            self.damage(self.sound['wake_enrollments'])
+            return original(entry)
+        return mock.patch.object(work, 'owed_sort_key', repairing)
+
+    def repaired_after_the_reconciliation(self):
+        original = http_service.ApiHandler._reconcile_attention_owed
+
+        def repairing(*args, **options):
+            try:
+                return original(*args, **options)
+            finally:
+                self.damage(self.sound['wake_enrollments'])
+        return mock.patch.object(http_service.ApiHandler, '_reconcile_attention_owed', repairing)
+
+    def test_damage_at_the_second_project_keeps_the_first_and_stops_the_rest(self):
+        for name in ('Second', 'Third'):
+            self.plant(self.create_project(self.carl, name))
+        order, original = [], http_service.ApiHandler._canonical_owed_for_reconciliation
+
+        def noting(handler, project, *args, **options):
+            order.append(project)
+            return original(handler, project, *args, **options)
+        with mock.patch.object(http_service.ApiHandler, '_canonical_owed_for_reconciliation', noting):
+            self.assertNotIn('wake_error', self.owed(self.carl).data)
+        self.assertEqual(3, len(order))
+        self.assertEqual([(False, False)] * 3, [self.left(project) for project in order])
+
+        def at_the_lookup(block):
+            return self.around(http_service.ApiHandler, '_canonical_owed_for_reconciliation', block,
+                               lambda _handler, project, *_args: project == order[1])
+
+        def before_the_lookup(block):
+            # Seen beside the write of the second project, and gone when the third one is read.
+            real = self.backend.waiting_read
+
+            def reading(project, *args, **options):
+                if project in order[1:]:
+                    self.damage(block if project == order[1] else self.sound['wake_enrollments'])
+                return real(project, *args, **options)
+            return mock.patch.object(self.backend, 'waiting_read', reading)
+        for moment in (at_the_lookup, before_the_lookup):
+            for block in self.blocks:
+                with self.subTest(moment=moment.__name__, block=block):
+                    self.restore(self.prepared)
+                    with moment(block):
+                        answer = self.owed(self.carl)
+                    self.assert_incomplete(answer)
+                    self.assertEqual([(False, False), (True, True), (True, True)],
+                                     [self.left(project) for project in order])
+                    self.assertEqual(self.sound['wake_enrollments'], self.service.state['wake_enrollments'])
+
+    def test_attention_looks_at_its_end_when_it_reconciles_nothing(self):
+        """A project that was read incompletely is not reconciled, so no other look of the read sees this damage."""
+        original = self.backend.deadline_snapshot
+        for name, token in (('own wakes', self.carl), ('no wakes', self.vera)):
+            for block in self.blocks:
+                with self.subTest(reader=name, block=block):
+                    self.restore(self.prepared)
+
+                    def damaging(*args, **options):
+                        view = dict(original(*args, **options), complete=False)
+                        self.damage(block)
+                        return view
+                    with mock.patch.object(self.backend, 'deadline_snapshot', damaging):
+                        answer = self.request('GET', '/v1/projects/%s/attention' % self.project, token=token)
+                    self.assert_incomplete(answer)
 
 
 class RightsComeFirst(DamagedStore):
@@ -1142,21 +1348,103 @@ class CarrierGoesOn(unittest.TestCase):
                 self.assertNotIn(old[7], carrier.unreported)
                 self.assertEqual(100, len(carrier.unreported))
 
+    STOPS = 'Wake carrier: no new wake is claimed: 100 outcomes are owed'
+    AGAIN = 'Wake carrier: new wakes are claimed again'
+
     def test_that_nothing_new_is_claimed_is_said_once_and_so_is_its_end(self):
+        """Room alone is no end: it is said when a wake is claimed again."""
         carrier, old, _new = self.full(99, 3)
 
         def before(number):
             if number == 3:
                 self.offers.clear()
                 del self.refused[old[0]]
+            elif number == 4:
+                self.offers.append(wake_id(500))
             elif number == 5:
                 self.refused.clear()
         said = self.lines(carrier, 7, before)
-        self.assertEqual([2, 0, 0, 1, 0, 1, 0], [len(some) for some in said], said)
-        self.assertEqual(1, sum(ERROR in line for line in said[0]))
-        self.assertEqual(1, sum('100' in line and 'claim' in line for line in said[0]), said)
-        self.assertIn('claim', said[3][0])
+        self.assertEqual([2, 0, 0, 0, 1, 1, 0], [len(some) for some in said], said)
+        self.assertIn(ERROR, said[0][0])
+        self.assertEqual([self.STOPS], said[0][1:])
+        self.assertEqual([self.AGAIN], said[4])
         self.assertNotIn('claim', said[5][0])
+
+    def test_claiming_again_and_stopping_again_in_one_pass_are_both_said(self):
+        carrier, old, new = self.full(100, 3)
+
+        def before(number):
+            if number in (2, 4):
+                del self.refused[old[number]]
+        said = self.lines(carrier, 6, before)
+        self.assertEqual([self.STOPS], said[0][1:])
+        self.assertEqual([[], [self.AGAIN, self.STOPS]] * 2 + [[]], said[1:])
+        self.assertEqual((new[:2], 100), (self.delivered, len(carrier.unreported)))
+
+    def test_a_pass_that_claims_many_says_it_once(self):
+        carrier, old, new = self.full(100, 3)
+
+        def before(number):
+            if number == 1:
+                for key in old[:5] + new[:2]:
+                    del self.refused[key]
+        said = self.lines(carrier, 3, before)
+        self.assertEqual([[self.AGAIN], []], said[1:])
+        self.assertEqual((new, 96), (self.delivered, len(carrier.unreported)))
+
+    def test_room_without_a_wake_that_is_claimed_says_nothing(self):
+        for name in ('no offer', 'an offer that is gone'):
+            with self.subTest(name):
+                carrier, old, new = self.full(100, 1)
+                if name == 'no offer':
+                    self.offers.clear()
+                request = carrier.request
+
+                def gone(method, path, body=None):
+                    if path.endswith('/claim'):
+                        raise HttpApiError(404, 'not_found', 'Wake request not found')
+                    return request(method, path, body)
+                carrier.request = gone
+                said = self.lines(carrier, 4, lambda number: number == 1 and self.refused.pop(old[0]))
+                self.assertEqual([self.STOPS], said[0][1:])
+                self.assertEqual([[]] * 3, said[1:])
+                self.assertEqual(([], 99), (self.delivered, len(carrier.unreported)))
+
+    def test_an_error_that_ends_the_pass_does_not_lose_the_lines(self):
+        """Also one that ends the carrier, and one that comes between the claim and the delivery."""
+        for name, step, error, ends, stops in (
+                ('the network', 'outcome', OSError('down'), False, True),
+                ('no right any more', 'outcome', HttpApiError(401, 'unauthenticated', 'x'), True, True),
+                ('another refusal', 'begin', HttpApiError(500, 'x', 'x'), False, False),
+                ('no right to begin', 'begin', HttpApiError(403, 'forbidden', 'x'), True, False),
+                ('a fault', 'begin', ValueError('x'), True, False)):
+            with self.subTest(name):
+                carrier, old, new = self.full(100, 1)
+                request = carrier.request
+
+                def failing(method, path, body=None):
+                    if path.endswith('%s/%s' % (new[0], step)):
+                        raise error
+                    return request(method, path, body)
+                carrier.request = failing
+
+                class Enough(Exception):
+                    pass
+                err, said, ended = io.StringIO(), [], None
+
+                def sleep(_delay):
+                    said.append(err.getvalue().splitlines())
+                    if len(said) == 2:
+                        raise Enough()
+                    self.refused.pop(old[0], None)
+                with contextlib.redirect_stderr(err):
+                    try:
+                        wake_carrier.foreground(carrier, sleep=sleep)
+                    except Exception as raised:
+                        ended = raised
+                self.assertIs(type(error) if ends else Enough, type(ended), repr(ended))
+                self.assertEqual(1 if ends else 2, len(said))
+                self.assertEqual([self.AGAIN] + [self.STOPS] * stops, err.getvalue().splitlines()[len(said[0]):])
 
     def test_a_refusal_without_a_text_is_still_told(self):
         for text in ('', ' \n', None):
