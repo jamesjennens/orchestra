@@ -4,6 +4,7 @@ Two people hold a parked enrollment and one offered wake each: carl, who calls, 
 one damage into the stored state, makes one request as carl or his carrier, and compares the stored block and the
 stored requests, in memory and in the file, before and after.
 """
+import collections
 import contextlib
 import copy
 import io
@@ -11,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +24,7 @@ import test_inbox_switch_on_p1oo as p1oo
 import test_owed_r2_664 as native
 import test_wake_followups as followups
 import wake_delivery
+import work
 from http_client import HttpApiError
 from tools import wake_carrier
 
@@ -164,8 +167,7 @@ class DamageTable(DamagedStore):
         def check(block, readable):
             before = self.saved(ALL)
             answer = self.owed(self.carl)
-            self.assertEqual(200, answer.status, answer.data)
-            self.assertEqual(ERROR, answer.data.get('wake_error'), answer.data)
+            self.assert_incomplete(answer)
             self.assertEqual(self.healthy_owed.data['items'], answer.data['items'])
             self.assertEqual(before, self.saved(ALL))
 
@@ -456,6 +458,95 @@ class NothingIsLost(DamagedStore):
                 self.cells(check, prepared)
 
 
+class OwedIsIncomplete(DamagedStore):
+    """``GET /v1/me/owed`` never says ``complete: true`` when damage was seen at any time of the read."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertIs(True, self.healthy_owed.data['complete'])
+        sound = self.sound['wake_enrollments']
+        self.blocks = ([1], dict(sound, **{self.her_key: {}}), dict(sound, **{self.own_key: {}}))
+
+    def changing(self, owner, name, block, before=False):
+        """Put ``block`` into the store when ``owner.name`` is called, once it has answered or before."""
+        original = getattr(owner, name)
+
+        def change(*args, **options):
+            if before:
+                self.damage(block)
+            view = original(*args, **options)
+            if not before:
+                self.damage(block)
+            return view
+        return mock.patch.object(owner, name, side_effect=change)
+
+    def assert_still_owed(self, answer, before):
+        self.assert_incomplete(answer)
+        self.assertEqual(self.healthy_owed.data['items'], answer.data['items'])
+        self.assertEqual(before, self.saved(ALL))
+
+    def test_damage_that_comes_during_the_read(self):
+        for block in self.blocks:
+            for owner, name in ((self.backend, 'owed_snapshot'), (work, 'owed_sort_key')):
+                with self.subTest(block=block, during=name):
+                    self.restore()
+                    before = self.saved(ALL)
+                    with self.changing(owner, name, block):
+                        answer = self.owed(self.carl)
+                    self.assert_still_owed(answer, before)
+                    self.assertEqual(block, self.saved(('wake_enrollments',))['wake_enrollments'])
+
+    def test_damage_that_goes_during_the_read(self):
+        sound = self.sound['wake_enrollments']
+        for block in self.blocks:
+            with self.subTest(block=block):
+                self.restore()
+                self.damage(block)
+                with self.changing(self.backend, 'waiting_read', sound):
+                    answer = self.owed(self.carl)
+                self.assert_incomplete(answer)
+                self.assertEqual(self.healthy_owed.data['items'], answer.data['items'])
+                self.assertEqual(sound, self.saved(('wake_enrollments',))['wake_enrollments'])
+                self.assertIs(True, self.owed(self.carl).data['complete'])
+
+    def test_damage_that_comes_and_goes_during_the_read(self):
+        for block in self.blocks:
+            with self.subTest(block=block):
+                self.restore()
+                before = self.saved(ALL)
+                with self.changing(self.backend, 'owed_snapshot', block), \
+                     self.changing(work, 'owed_sort_key', self.sound['wake_enrollments'], before=True):
+                    answer = self.owed(self.carl)
+                self.assert_still_owed(answer, before)
+
+    def test_the_second_page(self):
+        second = self.create_task(self.carl, self.project, 'Third task').data['id']
+        self.claim(self.carl, second)
+        first = self.owed(self.carl, '?limit=1')
+        self.assertEqual((200, True, 2), (first.status, first.data['complete'], first.data['total']), first.data)
+        query = '?limit=1&cursor=' + first.data['next_cursor']
+        healthy = self.owed(self.carl, query)
+        self.assertEqual((True, 1), (healthy.data['complete'], len(healthy.data['items'])), healthy.data)
+        self.assertNotEqual(first.data['items'], healthy.data['items'])
+        for block in self.blocks:
+            for name, page in (('?limit=1', first), (query, healthy)):
+                with self.subTest(block=block, page=name):
+                    self.damage(block)
+                    answer = self.owed(self.carl, name)
+                    self.assert_incomplete(answer)
+                    self.assertEqual(page.data['items'], answer.data['items'])
+
+    def test_a_reconciliation_that_is_not_possible_leaves_complete_as_it_is(self):
+        incomplete = {'items': [], 'complete': False}
+        for name, behaviour in (('it raises', {'side_effect': ValueError('x')}),
+                                ('it is incomplete', {'return_value': incomplete})):
+            with self.subTest(name):
+                with mock.patch.object(self.backend, 'owed_for_wake', **behaviour):
+                    answer = self.owed(self.carl)
+                self.assertEqual((200, True, 'Owed reconciliation is unavailable'),
+                                 (answer.status, answer.data['complete'], answer.data.get('wake_error')), answer.data)
+
+
 class RightsComeFirst(DamagedStore):
     def step_refusals(self):
         """Every refusal a step gives for lack of rights, by caller and step."""
@@ -609,6 +700,89 @@ class ReconcileKeepsTheDamage(DamagedStore):
         _carried, dropped = http_auth.reconcile_states(state(sound, {'c': {'id': 'c'}}), mine, theirs)
         self.assertEqual(({}, [self.her_key], []), (theirs['credentials'], list(theirs['wake_enrollments']), dropped))
         self.assertTrue(all(list(theirs[field]) == ['y'] for field in ALL))
+
+
+class ReconcileNamesWhatItDropped(unittest.TestCase):
+    """The ``state.reconcile`` event has 200 characters. The wake fields come first in them, and each one whole."""
+    FIELDS = ('wake_enrollments', 'wake_ended_enrollments', 'wake_requests', 'wake_heartbeats',
+              'wake_retired_requests', 'wake_owed_crossings', 'wake_undelivered')
+    OTHERS = ['%s_setting_with_a_rather_long_name_%02d' % (letter, number) for letter in 'az' for number in range(25)]
+
+    def reconcile(self, changes):
+        """Unsaved ``changes`` meet a newer file with a damaged block. The audit reason, the stderr line, the counts."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'state.json'
+            store = http_auth.Store(path)
+            store.save()
+            other = http_auth.Store(path)
+            other.state['wake_enrollments'] = [1]
+            other.save()
+            store.state.update(copy.deepcopy(changes))
+            said, counts, real = io.StringIO(), [], http_auth.reconcile_states
+
+            def counted(*args, **options):
+                carried, dropped = real(*args, **options)
+                counts.extend((len(dropped), len(carried)))
+                return carried, dropped
+            with mock.patch.object(http_auth, 'reconcile_states', counted), contextlib.redirect_stderr(said):
+                store._reconcile(5)
+            stored = json.loads(path.read_text(encoding='utf-8'))
+        [event] = [event for event in stored['audit'] if event['action'] == 'state.reconcile']
+        [line] = said.getvalue().splitlines()
+        return event['reason'], line, counts
+
+    def names(self, text, counts):
+        """The names in ``text``, which has the one form, with both counts whole."""
+        head, tail = 'dropped %d: ' % counts[0], '; carried %d' % counts[1]
+        self.assertIn(head, text)
+        self.assertTrue(text.rstrip("'").endswith(tail), text)
+        return text[text.index(head) + len(head):text.rindex(tail)].split(', ')
+
+    def test_the_seven_wake_fields_beside_many_others(self):
+        self.assertEqual(sorted(self.FIELDS), sorted(ALL + ('wake_enrollments',)))
+        wakes = {field: {'x': {}} for field in self.FIELDS}
+        for others in (self.OTHERS, self.OTHERS[:1], self.OTHERS[:3]):
+            with self.subTest(others=len(others)):
+                reason, line, counts = self.reconcile(dict(wakes, **dict.fromkeys(others, 1)))
+                self.assertEqual(7 + len(others), counts[0])
+                self.assertLessEqual(len(reason), 200)
+                told = self.names(reason, counts)
+                self.assertEqual([*self.FIELDS, *sorted(others)][:len(told) - 1], told[:-1])
+                self.assertGreater(len(told), 7)
+                self.assertEqual('...' if len(others) > 1 else others[0], told[-1])
+                told = self.names(line, counts)
+                self.assertEqual([*self.FIELDS, *sorted(others)][:40], told[:40])
+                self.assertEqual(['...'] if len(others) > 33 else [], told[40:])
+
+    def test_the_seven_alone_are_all_of_the_list(self):
+        reason, line, counts = self.reconcile({field: {'x': {}} for field in self.FIELDS})
+        self.assertEqual(list(self.FIELDS), self.names(reason, counts))
+        self.assertEqual(list(self.FIELDS), self.names(line, counts))
+
+    def test_some_wake_fields_leave_room_for_others(self):
+        changes = {'wake_undelivered': {'x': {}}, 'wake_requests': {'x': {}}, **dict.fromkeys(self.OTHERS, 1)}
+        reason, _line, counts = self.reconcile(changes)
+        self.assertLessEqual(len(reason), 200)
+        told = self.names(reason, counts)
+        self.assertEqual(['wake_requests', 'wake_undelivered', *self.OTHERS[:len(told) - 3], '...'], told)
+        self.assertGreater(len(told), 4)
+
+    def test_no_wake_field(self):
+        reason, line, counts = self.reconcile(dict.fromkeys(self.OTHERS, 1))
+        self.assertLessEqual(len(reason), 200)
+        told = self.names(reason, counts)
+        self.assertEqual([*self.OTHERS[:len(told) - 1], '...'], told)
+        self.assertGreater(len(told), 3)
+        self.assertEqual([*self.OTHERS[:40], '...'], self.names(line, counts))
+        reason, _line, counts = self.reconcile(dict.fromkeys(self.OTHERS[:2], 1))
+        self.assertEqual(self.OTHERS[:2], self.names(reason, counts))
+
+    def test_one_name_that_does_not_fit(self):
+        for changes, first in (({'x' * 300: 1}, []), ({'x' * 300: 1, 'wake_requests': {'x': {}}}, ['wake_requests'])):
+            with self.subTest(first=first):
+                reason, _line, counts = self.reconcile(changes)
+                self.assertLessEqual(len(reason), 200)
+                self.assertEqual([*first, '...'], self.names(reason, counts))
 
 
 class SoundStoreIsUnchanged(DamagedStore):
@@ -909,6 +1083,93 @@ class CarrierGoesOn(unittest.TestCase):
         self.assertEqual([1, 0, 0, 0, 1, 0, 0], [len(some) for some in said], said)
         self.assertIn(ERROR, said[0][0])
         self.assertEqual([first, second], self.delivered)
+
+    def one_pass(self, carrier):
+        """A pass, which the service may end with a 503."""
+        try:
+            carrier.pass_once()
+        except HttpApiError as error:
+            self.assertEqual(503, error.status)
+
+    def test_a_service_that_refuses_for_long_is_owed_a_bounded_number(self):
+        self.assertEqual(100, getattr(wake_delivery, 'MAX_UNREPORTED', None))
+        wakes = [wake_id(number) for number in range(150)]
+        carrier = self.carrier([], dict.fromkeys(wakes, self.DAMAGED))
+        deliver, most = carrier.adapters['parked'].deliver, []
+        carrier.adapters['parked'].deliver = lambda *args: most.append(len(carrier.unreported)) or deliver(*args)
+        for number in range(len(wakes)):
+            self.offers[:] = [key for key in wakes[:number + 1] if key not in self.delivered]
+            self.calls.clear()
+            owed = list(carrier.unreported)
+            self.one_pass(carrier)
+            most.append(len(carrier.unreported))
+            self.assertEqual([('outcome', key) for key in owed], self.calls[1:1 + len(owed)], 'the retries go on')
+        self.assertEqual(100, max(most))
+        self.assertEqual(wakes[:100], self.delivered)
+        self.assertEqual([], [call for call in self.calls if call[0] == 'claim'], 'nothing new is claimed')
+        self.refused.clear()
+        self.offers[:] = wakes[100:]
+        self.one_pass(carrier)
+        self.assertEqual({}, carrier.unreported)
+        self.assertEqual(dict.fromkeys(wakes, 1), dict(collections.Counter(self.delivered)))
+
+    def full(self, owed, offers):
+        """A carrier that owes ``owed`` outcomes, all refused, with that many new offers, refused too."""
+        old, new = [wake_id(1000 + number) for number in range(owed)], [wake_id(number) for number in range(offers)]
+        carrier = self.carrier(new, dict.fromkeys(old + new, self.DAMAGED))
+        carrier.unreported.update((key, {'lease': 'x', 'result': 'accepted'}) for key in old)
+        return carrier, old, new
+
+    def test_the_bound_holds_inside_a_pass(self):
+        carrier, _old, new = self.full(99, 3)
+        for _ in range(3):
+            self.one_pass(carrier)
+            self.assertEqual((new[:1], 100), (self.delivered, len(carrier.unreported)))
+
+    def test_it_claims_again_in_the_pass_in_which_a_receipt_goes(self):
+        for name, error in (('accepted', None), ('404', HttpApiError(404, 'not_found', 'x')),
+                            ('409', HttpApiError(409, 'conflict', 'x'))):
+            with self.subTest(name):
+                carrier, old, new = self.full(100, 2)
+                self.one_pass(carrier)
+                self.assertEqual([], self.delivered)
+                if error is None:
+                    del self.refused[old[7]]
+                else:
+                    self.refused[old[7]] = error
+                self.one_pass(carrier)
+                self.assertEqual(new[:1], self.delivered)
+                self.assertNotIn(old[7], carrier.unreported)
+                self.assertEqual(100, len(carrier.unreported))
+
+    def test_that_nothing_new_is_claimed_is_said_once_and_so_is_its_end(self):
+        carrier, old, _new = self.full(99, 3)
+
+        def before(number):
+            if number == 3:
+                self.offers.clear()
+                del self.refused[old[0]]
+            elif number == 5:
+                self.refused.clear()
+        said = self.lines(carrier, 7, before)
+        self.assertEqual([2, 0, 0, 1, 0, 1, 0], [len(some) for some in said], said)
+        self.assertEqual(1, sum(ERROR in line for line in said[0]))
+        self.assertEqual(1, sum('100' in line and 'claim' in line for line in said[0]), said)
+        self.assertIn('claim', said[3][0])
+        self.assertNotIn('claim', said[5][0])
+
+    def test_a_refusal_without_a_text_is_still_told(self):
+        for text in ('', ' \n', None):
+            for owed in (True, False):
+                with self.subTest(text=text, owed=owed):
+                    key = wake_id(1)
+                    carrier = self.carrier([] if owed else [key], {key: HttpApiError(503, 'unavailable', text)})
+                    if owed:
+                        carrier.unreported[key] = {}
+                    said = self.lines(carrier, 4, lambda number: number == 2 and self.refused.clear())
+                    self.assertEqual([1, 0, 1, 0], [len(some) for some in said], said)
+                    self.assertRegex(said[0][0], r'tried again: \w')
+                    self.assertNotIn('None', said[0][0])
 
     def test_the_two_are_told_apart(self):
         owed = wake_id(1)
