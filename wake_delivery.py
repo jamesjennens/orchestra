@@ -30,6 +30,13 @@ ENROLLMENT_KINDS = ('desktop', 'parked', 'inbox')
 INBOX_UIDS = range(1, 2147483647 + 1)     # never root
 
 
+class EnrollmentsDamaged(ValueError):
+    """The stored enrollments were seen damaged. The whole read that meets this is incomplete and reconciles nothing."""
+
+    def __init__(self):
+        super().__init__(ENROLLMENTS_DAMAGED)
+
+
 def inbox_uid(uid):
     """Whether this is the Unix user ID of an inbox enrollment: a whole number, and no boolean."""
     return type(uid) is int and uid in INBOX_UIDS
@@ -412,6 +419,8 @@ class Carrier:
 
     ``feed_error`` is the ``wake_error`` of the last feed that was read, and ``outcome_error`` the error of an outcome
     that the service last refused with 503. Each is None when there is none. ``full`` says why nothing new is claimed.
+    ``claim_changes`` holds what changed about that in the last pass, in order: the text of ``full`` when claiming
+    stopped, None when a wake was claimed again. It is right also after a pass that an error ended.
     """
 
     def __init__(self, request, project, adapters):
@@ -421,6 +430,8 @@ class Carrier:
         self.cursor = None
         self.unreported = {}
         self.feed_error = self.outcome_error = None
+        self.stopped = False        # whether the last change said was that nothing new is claimed
+        self.claim_changes = []
 
     @property
     def full(self):
@@ -434,6 +445,16 @@ class Carrier:
         return str(error.message or '').strip() or 'the service gave no reason'
 
     def pass_once(self):
+        self.claim_changes = []
+        try:
+            return self._pass()
+        finally:
+            # A pass can fill up only at its end: an outcome that is refused after a claim ends it.
+            if self.full and not self.stopped:
+                self.stopped = True
+                self.claim_changes.append(self.full)
+
+    def _pass(self):
         from http_client import HttpApiError
         from urllib.parse import quote
         path = '/v1/projects/%s/wake-requests' % quote(self.project, safe='')
@@ -463,6 +484,9 @@ class Carrier:
             step = path + '/' + key
             try:
                 lease = self.request('POST', step + '/claim', {})['lease']
+                if self.stopped:
+                    self.stopped = False
+                    self.claim_changes.append(None)
                 authorization = self.request('POST', step + '/begin', {'lease': lease})
                 if authorization.get('deliver') is not True:
                     continue

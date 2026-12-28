@@ -68,6 +68,7 @@ def foreground(carrier, *, sleep=time.sleep, secret=None):
     """Keep the foreground carrier running at the feed's bounded cadence.
 
     What the service cannot serve or take is said on stderr when it begins and when it is over, not at each pass.
+    An error that ends the carrier comes after the lines of its last pass.
     """
     told = set()
 
@@ -82,16 +83,19 @@ def foreground(carrier, *, sleep=time.sleep, secret=None):
     while True:
         delay = 30
         try:
-            delay = carrier.pass_once()
+            try:
+                delay = carrier.pass_once()
+            finally:
+                report('feed', carrier.feed_error, 'the feed is incomplete: %s', 'the feed names no error any more')
+                report('outcome', carrier.outcome_error, 'an outcome is refused for now, kept and tried again: %s',
+                       'no outcome is refused any more')
+                for stopped in carrier.claim_changes:
+                    report('full', stopped, 'no new wake is claimed: %s', 'new wakes are claimed again')
         except HttpApiError as error:
             if error.status in (401, 403, 404):
                 raise
         except OSError:
             pass
-        report('feed', carrier.feed_error, 'the feed is incomplete: %s', 'the feed names no error any more')
-        report('outcome', carrier.outcome_error, 'an outcome is refused for now, kept and tried again: %s',
-               'no outcome is refused any more')
-        report('full', carrier.full, 'no new wake is claimed: %s', 'new wakes are claimed again')
         sleep(delay)
 
 

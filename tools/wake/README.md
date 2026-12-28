@@ -419,7 +419,8 @@ reconciles nothing.
 When the stored enrollments are damaged, the project's attention read answers
 200 with `complete: false` and a `wake_error`, for every reader of the project:
 the service cannot tell whose enrollment was lost. Sound enrollments of the
-caller are still read.
+caller are still read. From the moment the read sees the damage it reconciles no
+owed set.
 
 ### Damaged enrollments: what you see, and the repair
 
@@ -441,8 +442,9 @@ project and recipient. An absent block and `{}` are sound. While it is damaged:
   it with 404 or 409.
 - **The carrier says it** in one line on stderr, `Wake carrier: ...` with the
   service's text: when a feed first names a `wake_error`, and when an outcome is
-  first refused with 503. It also says when it stops claiming new wakes. One
-  more line says when each is over.
+  first refused with 503. One more line says when each is over. It also says
+  when it stops claiming new wakes, and when it claims one again. If both happen
+  in one pass, it says both, in that order.
 - **A restart of the carrier** loses the owed outcome. It forgets the owed outcome, which is held in memory only: it is never
   reported, and the wake ends as `delivery-outcome-unknown` and is not repeated,
   even if it was `busy` or `unavailable`. Waiting for the repair saves the
@@ -451,8 +453,12 @@ project and recipient. An absent block and `{}` are sound. While it is damaged:
 - **An enrollment change**, `off` included, gets 503 `unavailable` and changes
   nothing. A caller without the right to it gets the same 403 or 404 as ever.
 - **`GET /v1/me/owed`** shows the owed items with `complete: false` and the same
-  `wake_error`, on every page, also if the damage was there only during a part
-  of the read. It neither records nor clears an `undelivered` mark.
+  `wake_error`, on every page. The service looks at the enrollments at the
+  start, beside each project and at the end. Damage that one of these looks sees
+  counts for the whole answer, also if it is repaired before the end. From then
+  on the read neither records nor clears an `undelivered` mark and changes no
+  other wake record. What it recorded for an earlier project, when the
+  enrollments were still sound, stays.
 - **Another writer of the state file:** if the service holds changes it could
   not save yet, and the newer file is damaged, it carries none of them over to
   the wake fields. The `state.reconcile` audit event names them as dropped,

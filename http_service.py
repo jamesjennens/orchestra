@@ -16402,6 +16402,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         from datetime import datetime, timezone
         from lane_state import due_moment
         from program_view import area_keys, link_state, program_side
+        import wake_delivery
         from work import attention_for, deadline_order
         pid = ctx.params['pid']
         self._project(ctx, CAP_READ)
@@ -16498,7 +16499,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         body = self._paged(ctx, found, limit, cursor, complete=complete)
         if include_wakes:
             import copy
-            import wake_delivery
             with self.service.store.lock:
                 self._project(ctx, CAP_READ)
                 bindings = self._owned_wake_bindings(ctx, pid)
@@ -16526,9 +16526,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                     except (ValueError, TypeError, KeyError, AttributeError, IndexError):
                         body['wake_error'] = 'Wake receipt store is unavailable'
         for project in projects:
+            if wakes_damaged:
+                break       # seen once in this read, it stops every reconciliation that would follow
             if project_complete.get(project) is True:
-                if not self._reconcile_attention_owed(ctx.principal, project, now):
-                    body['wake_error'] = 'Owed reconciliation is incomplete'
+                try:
+                    if not self._reconcile_attention_owed(ctx.principal, project, now):
+                        body['wake_error'] = 'Owed reconciliation is incomplete'
+                except wake_delivery.EnrollmentsDamaged:
+                    wakes_damaged = True
         with self.service.store.lock:
             wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()
         if wakes_damaged:
@@ -23413,10 +23418,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise busy() from None
 
     def _canonical_owed_for_reconciliation(self, project, actor, now, principal=None, binding=None):
-        """Use the carrier projection for wake state, never the display scope."""
+        """Use the carrier projection for wake state, never the display scope.
+
+        Without a ``binding`` it is looked up here, and damaged enrollments raise EnrollmentsDamaged: the lookup leaves
+        a damaged entry out, so what it finds may be wrong (kittrial-3czk).
+        """
+        import wake_delivery
         from work import merge_owed_project, owed_wait_pages, owed_wait_page_problems
         if binding is None:
             with self.service.store.lock:
+                if self._wake_enrollments_damaged():
+                    raise wake_delivery.EnrollmentsDamaged()
                 binding = next((b for b in self.service.live_wake_enrollments().values()
                                 if b['project'] == project and b['recipient'] == actor
                                 and self.service.wake_transport_enabled(b['kind'])), None)
@@ -23436,8 +23448,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         return {'items': items, 'complete': not unreadable and not truncated}
 
     def _reconcile_attention_owed(self, principal, project, now):
-        """Reconcile the same recipient snapshot used by the carrier."""
+        """Reconcile the same recipient snapshot used by the carrier. EnrollmentsDamaged is for the caller."""
         import threading
+        import wake_delivery
         actor = self._lanes_actor(principal)
         with self.service.store.lock:
             if not self._agent_may_read(principal, project):
@@ -23453,6 +23466,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self._reconcile_owed_snapshot(project, actor, view['items'], complete,
                                                   observed_at=self.service._now())
                     return complete
+            except wake_delivery.EnrollmentsDamaged:
+                raise
             except (HttpError, ValueError, OSError, TypeError, KeyError, AttributeError, IndexError):
                 return False
 
@@ -23465,7 +23480,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         from overdue_inbox import crossing_source, crossings, delivery_result, gaps, DEFAULT_THRESHOLD_MINUTES
         if self._wake_enrollments_damaged():
             # Whether this actor has a live carrier cannot be read, so no mark may say that there is none.
-            raise ValueError(wake_delivery.ENROLLMENTS_DAMAGED)
+            raise wake_delivery.EnrollmentsDamaged()
         unknown_tasks = {gap['task'] for gap in gaps(entries)}
         bindings = self.service.live_wake_enrollments()
         has_live = any(b['project'] == project and b['recipient'] == actor
@@ -24231,6 +24246,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         earliest addressed wait. The store's wait facts reach this route only (``OWED_WAIT_FACTS``).
         """
         from datetime import datetime, timezone
+        import wake_delivery
         from work import merge_owed_project, owed_sort_key, owed_wait_page_problems, owed_wait_pages
         principal = ctx.principal
         if principal.via == 'credential':
@@ -24251,7 +24267,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         unavailable = []
         wake_error = False
         with self.service.store.lock:
-            # Damage seen once in this read counts, also when it is repaired before the answer (kittrial-3czk).
+            # Damage seen once in this read counts, also when it is repaired before the answer, and from then on
+            # nothing is reconciled, for this project and all that follow (kittrial-3czk).
             enrollments_damaged = self._wake_enrollments_damaged()
         for project in projects[:ME_WORK_MAX_PROJECTS]:
             pid = project['id']
@@ -24301,6 +24318,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if project_error is None:
                     try:
                         reconcile_view = self._canonical_owed_for_reconciliation(pid, actor, now, principal)
+                    except wake_delivery.EnrollmentsDamaged:
+                        enrollments_damaged = True
                     except Exception:  # Reconciliation is best-effort; display remains independent.
                         reconcile_error = True
                 with self.service.store.lock:
@@ -24317,7 +24336,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         unavailable.append({'project': pid, 'reason': 'unreadable_tasks',
                                             'tasks': project_unreadable})
                     entries = list(entries)
-                    if reconcile_view is not None:
+                    if reconcile_view is not None and not enrollments_damaged:
                         try:
                             if reconcile_view.get('complete') is not True:
                                 wake_error = True
@@ -24347,7 +24366,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         with self.service.store.lock:
             enrollments_damaged = enrollments_damaged or self._wake_enrollments_damaged()
             if enrollments_damaged:
-                import wake_delivery
                 body['complete'] = False
                 body['wake_error'] = wake_delivery.ENROLLMENTS_DAMAGED
         return 200, body
