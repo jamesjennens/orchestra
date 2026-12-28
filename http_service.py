@@ -24250,6 +24250,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         found = []
         unavailable = []
         wake_error = False
+        with self.service.store.lock:
+            # Damage seen once in this read counts, also when it is repaired before the answer (kittrial-3czk).
+            enrollments_damaged = self._wake_enrollments_damaged()
         for project in projects[:ME_WORK_MAX_PROJECTS]:
             pid = project['id']
             if not self._agent_may_read(principal, pid):
@@ -24301,6 +24304,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     except Exception:  # Reconciliation is best-effort; display remains independent.
                         reconcile_error = True
                 with self.service.store.lock:
+                    enrollments_damaged = enrollments_damaged or self._wake_enrollments_damaged()
                     if not self._agent_may_read(principal, pid):
                         continue
                     wake_error = wake_error or reconcile_error
@@ -24341,8 +24345,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         if wake_error:
             body['wake_error'] = 'Owed reconciliation is unavailable'
         with self.service.store.lock:
-            if self._wake_enrollments_damaged():
+            enrollments_damaged = enrollments_damaged or self._wake_enrollments_damaged()
+            if enrollments_damaged:
                 import wake_delivery
+                body['complete'] = False
                 body['wake_error'] = wake_delivery.ENROLLMENTS_DAMAGED
         return 200, body
 

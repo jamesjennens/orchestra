@@ -17,6 +17,7 @@ MAX_ATTEMPTS = 3
 MAX_REQUESTS = 1000
 MAX_ENROLLMENTS = 1000
 MAX_IDLE_FEEDS = 1000
+MAX_UNREPORTED = 100     # outcomes that a carrier owes the service; it claims nothing new beside that many
 RECEIPT_RETENTION_SECONDS = 24 * 60 * 60
 TERMINAL_STATES = frozenset({'accepted', 'appended', 'failed', 'inactive'})
 ACTIVE_STATES = frozenset({'pending', 'claimed', 'sending'})
@@ -410,7 +411,7 @@ class Carrier:
     """One bounded pass of the existing HTTP carrier credential's wake lane.
 
     ``feed_error`` is the ``wake_error`` of the last feed that was read, and ``outcome_error`` the error of an outcome
-    that the service last refused with 503. Each is None when there is none.
+    that the service last refused with 503. Each is None when there is none. ``full`` says why nothing new is claimed.
     """
 
     def __init__(self, request, project, adapters):
@@ -420,6 +421,17 @@ class Carrier:
         self.cursor = None
         self.unreported = {}
         self.feed_error = self.outcome_error = None
+
+    @property
+    def full(self):
+        """A text while as many outcomes are owed as may be, else None. A wake that is not claimed stays pending."""
+        owed = len(self.unreported)
+        return '%d outcomes are owed' % owed if owed >= MAX_UNREPORTED else None
+
+    @staticmethod
+    def refusal(error):
+        """The text of a 503, never an empty one: an empty text would read as no refusal."""
+        return str(error.message or '').strip() or 'the service gave no reason'
 
     def pass_once(self):
         from http_client import HttpApiError
@@ -439,13 +451,15 @@ class Carrier:
                 if error.status not in (404, 409):
                     raise
             del self.unreported[key]
-        self.outcome_error = refused and refused.message
+        self.outcome_error = refused and self.refusal(refused)
         for offer in feed['items']:
             key = offer['id']
             if not re.fullmatch(r'wake-[a-f0-9]{64}', key):
                 raise ValueError('Wake request id is invalid')
             if key in self.unreported:
                 continue        # it was delivered, and only its outcome is owed
+            if self.full:
+                break           # each new wake could add one more; the service offers these again
             step = path + '/' + key
             try:
                 lease = self.request('POST', step + '/claim', {})['lease']
@@ -472,7 +486,7 @@ class Carrier:
                 self.request('POST', step + '/outcome', receipt)
             except HttpApiError as error:
                 if error.status == 503:
-                    self.outcome_error = error.message
+                    self.outcome_error = self.refusal(error)
                 raise
             del self.unreported[key]
         self.cursor = feed['cursor']

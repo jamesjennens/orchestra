@@ -91,6 +91,7 @@ def foreground(carrier, *, sleep=time.sleep, secret=None):
         report('feed', carrier.feed_error, 'the feed is incomplete: %s', 'the feed names no error any more')
         report('outcome', carrier.outcome_error, 'an outcome is refused for now, kept and tried again: %s',
                'no outcome is refused any more')
+        report('full', carrier.full, 'no new wake is claimed: %s', 'new wakes are claimed again')
         sleep(delay)
 
 

@@ -1245,6 +1245,25 @@ def reconcile_states(base, mine, theirs, appended=None):
 
 
 
+def reconcile_reason(dropped, carried, limit):
+    """``dropped N: names; carried M`` in at most ``limit`` characters, for what :func:`reconcile_states` returned.
+
+    Dropped wake fields come first, in one order and each one whole: their names and both counts fit into the 200
+    characters of an audit reason. The others follow sorted, as far as there is room, and ``...`` stands for the rest.
+    """
+    import wake_delivery
+    first = [field for field in ('wake_enrollments', 'wake_ended_enrollments') + wake_delivery.STORE_FIELDS
+             if field in dropped]
+    names = first + sorted(name for name in dropped if name not in first)
+    head, tail = 'dropped %d: ' % len(dropped), '; carried %d' % len(carried)
+    count = min(len(names), RECONCILE_LISTED)
+    while True:
+        listed = ', '.join(names[:count] + (['...'] if count < len(names) else [])) or '-'
+        if count == 0 or len(head + listed + tail) <= limit:
+            return head + listed + tail
+        count -= 1
+
+
 def stat_fast_path(platform=None):
     """Whether a path stat and a handle fstat name the same file identity here (kittrial-5bb.592 r3 C2).
 
@@ -1596,12 +1615,10 @@ class Store:
             known = {id(event) for event in self._audit_known}
             appended = [event for event in mine.get('audit') or [] if id(event) not in known]
             carried, dropped = reconcile_states(base, mine, theirs, appended=appended)
-            listed = dropped[:RECONCILE_LISTED] + (['...'] if len(dropped) > RECONCILE_LISTED else [])
-            reason = 'dropped %d: %s; carried %d' % (len(dropped), ', '.join(listed) or '-', len(carried))
             theirs['audit'].append({
                 'time': now_iso(self.clock()), 'request_id': None, 'user_id': None, 'actor': None,
                 'credential_id': None, 'project_id': None, 'action': 'state.reconcile', 'outcome': 'committed',
-                'reason': reason[:200]})
+                'reason': reconcile_reason(dropped, carried, 200)})
             self.state = theirs
             try:
                 self._write()
@@ -1613,7 +1630,8 @@ class Store:
             self._suspended_unsaved = []
             try:
                 print('Another writer changed the service state while this process held unsaved changes; '
-                      'they were reconciled onto it: %s' % ascii(reason[:2000]), file=sys.stderr, flush=True)
+                      'they were reconciled onto it: %s' % ascii(reconcile_reason(dropped, carried, 2000)),
+                      file=sys.stderr, flush=True)
             except (OSError, ValueError):
                 pass
 

@@ -436,10 +436,13 @@ project and recipient. An absent block and `{}` are sound. While it is damaged:
   gets 503 `unavailable`: the service cannot tell whether it is gone. The
   kit's `wake_carrier.py` keeps such an outcome, tries it again at each pass,
   and goes on with its other wakes. It does not deliver a wake again whose
-  outcome it still owes.
+  outcome it still owes. While it owes 100 outcomes it claims no new wake, which
+  stays pending at the service, until the service takes one of them or answers
+  it with 404 or 409.
 - **The carrier says it** in one line on stderr, `Wake carrier: ...` with the
   service's text: when a feed first names a `wake_error`, and when an outcome is
-  first refused with 503. One more line says when each is over.
+  first refused with 503. It also says when it stops claiming new wakes. One
+  more line says when each is over.
 - **A restart of the carrier** loses the owed outcome. It forgets the owed outcome, which is held in memory only: it is never
   reported, and the wake ends as `delivery-outcome-unknown` and is not repeated,
   even if it was `busy` or `unavailable`. Waiting for the repair saves the
@@ -447,12 +450,14 @@ project and recipient. An absent block and `{}` are sound. While it is damaged:
   same way.
 - **An enrollment change**, `off` included, gets 503 `unavailable` and changes
   nothing. A caller without the right to it gets the same 403 or 404 as ever.
-- **`GET /v1/me/owed`** shows the owed items with the same `wake_error`. It
-  neither records nor clears an `undelivered` mark.
+- **`GET /v1/me/owed`** shows the owed items with `complete: false` and the same
+  `wake_error`, on every page, also if the damage was there only during a part
+  of the read. It neither records nor clears an `undelivered` mark.
 - **Another writer of the state file:** if the service holds changes it could
   not save yet, and the newer file is damaged, it carries none of them over to
-  the wake fields. The `state.reconcile` audit event names them as dropped, so
-  an `off` may have to be given again after the repair.
+  the wake fields. The `state.reconcile` audit event names them as dropped,
+  before all else that was dropped, so an `off` may have to be given again after
+  the repair.
 - **Nothing is lost.** The block stays as it is in the state file, and no
   request is withdrawn because its enrollment cannot be read.
 
