@@ -89,8 +89,8 @@ def _member(name, item, data, source):
     """The binary out of the pinned archive ``data``; one sentence when the archive cannot be read."""
     member = item.get('member', name)                          # without one: the name of the program
     if not member or not isinstance(member, str):
-        raise SystemExit(f'{name}: versions.json names a member of the archive that is no text: the release is damaged. '
-                         'Install the release again')
+        raise SystemExit(f'{name}: the member of the archive that versions.json names must be a name that is not empty: '
+                         'the release is damaged. Install the release again')
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
             found = archive.getmember(member)
@@ -239,7 +239,7 @@ START_SECONDS = 60
 #: The errors that say the program itself cannot be started here. Any other one (no memory, too many processes, the
 #: file busy) says something about the machine at this moment.
 _CANNOT_ERRORS = (errno.ENOEXEC, errno.ENOENT, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTDIR,
-                  getattr(errno, 'ELIBBAD', errno.ENOEXEC))
+                  errno.ENAMETOOLONG, getattr(errno, 'ELIBBAD', errno.ENOEXEC))
 #: The signals a program ends itself with when it cannot run on this processor or system. Any other one came from
 #: outside, or from a limit of the machine.
 _CANNOT_SIGNALS = tuple(getattr(signal, name) for name in ('SIGILL', 'SIGSEGV', 'SIGBUS', 'SIGFPE', 'SIGABRT', 'SIGSYS')
@@ -284,9 +284,10 @@ def _starts(path):
     could not be made is NO_ANSWER. For bd only: dolt knows ``version``, not ``--version``."""
     scratch = None
     # A TMPDIR that is set is the place, or the trial is not made: Python would look for another place by itself.
-    place = os.path.abspath(os.environ['TMPDIR']) if os.environ.get('TMPDIR') else None
+    place = os.environ.get('TMPDIR') or None
     try:
         try:
+            place = place and os.path.abspath(place)           # it fails when the working folder is gone
             scratch = Path(tempfile.mkdtemp(prefix='orchestra-start-check-', dir=place))
             # A file, no pipe: a child that bd leaves behind cannot keep this waiting.
             said = open(str(scratch/'said'), 'w+b', buffering=0)

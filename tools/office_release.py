@@ -25,7 +25,7 @@ import tarfile
 import tempfile
 import time
 import zlib
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 try:
@@ -311,7 +311,7 @@ def vendored(lock, name, data):
     pin = pin_of(lock, name, data)
     wanted = lock[pin].get('member', name)
     if not wanted or not isinstance(wanted, str):
-        raise ValueError('versions.json is damaged: the member of %s is no text' % pin)
+        raise ValueError('versions.json is damaged: the member of %s must be a name that is not empty' % pin)
     return archive_member(data, wanted)
 
 
@@ -360,7 +360,7 @@ def remove_scratch(scratch):
 #: limit, the errors and the signals of a program that cannot run here. Anything else says something about the machine.
 START_SECONDS = 60
 _CANNOT_ERRORS = (errno.ENOEXEC, errno.ENOENT, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTDIR,
-                  getattr(errno, 'ELIBBAD', errno.ENOEXEC))
+                  errno.ENAMETOOLONG, getattr(errno, 'ELIBBAD', errno.ENOEXEC))
 _CANNOT_SIGNALS = tuple(getattr(signal, name) for name in ('SIGILL', 'SIGSEGV', 'SIGBUS', 'SIGFPE', 'SIGABRT', 'SIGSYS')
                         if hasattr(signal, name))
 
@@ -452,7 +452,6 @@ def start_vendored(kit, scratch):
         if getattr(error, 'errno', None) in _NO_ROOM:
             raise
         raise ValueError('Release lacks versions.json or a vendored bd or dolt archive') from None
-    scratch.mkdir(parents=True, exist_ok=True)
     said = {}
     try:
         for name, arguments in BINARIES:
@@ -462,8 +461,12 @@ def start_vendored(kit, scratch):
             except DAMAGED as error:
                 raise ValueError('its bundled %s archive cannot be read: it is cut short or damaged (%s)'
                                  % (name, plain(error))) from None
-            target.write_bytes(program)
-            target.chmod(0o755)
+            try:
+                scratch.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(program)
+                target.chmod(0o755)
+            except OSError as error:                       # about the scratch folder, not about the release
+                raise _not_tried('the scratch folder cannot be written: %s' % plain(error)) from None
             pin = pin_of(lock, name, archives[name])
             said[name] = '%s%s' % ('' if pin == name else '(%s) ' % pin,
                                    starts(name, target, arguments, scratch))
@@ -1010,13 +1013,20 @@ def _usable_to_go_back(root, prior):
 
 
 def rollback(args):
-    root = _existing_root(args.install_root)
-    _writable(root)
-    with release_lock(root):
-        _rollback(args, root)
+    with ExitStack() as held:
+        try:
+            with _trying():                                # it ends before the first link: nothing was changed so far
+                root = _existing_root(args.install_root)
+                _writable(root)
+                held.enter_context(release_lock(root))
+                checked = _checked_to_go_back(args, root)
+        except NoAnswer as error:
+            raise NoAnswer('Nothing was changed: %s' % plain(error)) from None
+        _go_back(root, *checked)
 
 
-def _rollback(args, root):
+def _checked_to_go_back(args, root):
+    """All that rollback looks at before its first link, for _go_back."""
     prior = _current(root, 'previous')
     current = _current(root, 'current')
     if not prior or not (root/prior).is_dir():
@@ -1037,27 +1047,32 @@ def _rollback(args, root):
     try:
         with _trying():
             _usable_to_go_back(root, prior)
-    except NoAnswer as error:
-        raise NoAnswer('Nothing was changed: %s' % plain(error)) from None
+    except NoAnswer:
+        raise
     except (OSError, ValueError) + DAMAGED as error:
         raise ValueError('Nothing was changed: the release to go back to, %s, cannot be used: %s. `activate --release '
                          'ID` picks another one (installed: %s)'
                          % (prior.rpartition('/')[2], plain(error).rstrip('.'), ', '.join(_installed_names(root)))) from None
     # (C1, C3): the interface check only warns, and the warnings come before the switch.
+    record = None
     try:
         raw, _, findings = _check_interfaces(root/prior, records, warn_only=True)
-        checked = True
+        record = (records, raw, left, 'rollback', prior.rpartition('/')[2], False, findings)
     except (OSError, ValueError) as error:          # ManifestError is a ValueError; so is a missing companion
         print('WARNING: the installed-interfaces record was not updated: %s' % plain(error))
-        checked = False
+    return prior, current, record
+
+
+def _go_back(root, prior, current, record):
+    """The links and the record of a rollback, after _checked_to_go_back."""
     # kittrial-5bb.618 r3 (GLM N-4, C3): `current` first, then the record, then `previous`. Interrupted after the
     # first link, the record is written next; interrupted at `previous`, the record already names what `current`
     # names (and previous == current, which this command refuses with its sentence until activate repairs it).
     _link(root, 'current', prior)
     print('Current release is now ' + prior)
-    if checked:
+    if record:
         try:
-            _record(records, raw, left, 'rollback', prior.rpartition('/')[2], False, findings)
+            _record(*record)
         except (OSError, ValueError) as error:
             print('WARNING: the installed-interfaces record was not updated: %s' % plain(error))
     if current:
@@ -1070,12 +1085,12 @@ def _rollback(args, root):
 
 
 def verify(args):
-    root = _existing_root(args.install_root)
-    current = _current(root, 'current')
-    if not current:
-        raise ValueError('No current release')
-    release = root/current
     with _trying():
+        root = _existing_root(args.install_root)
+        current = _current(root, 'current')
+        if not current:
+            raise ValueError('No current release')
+        release = root/current
         manifest = _installed_manifest(release)
         python = release/'python-runtime'/_safe_path(manifest['python_executable'])
         try:

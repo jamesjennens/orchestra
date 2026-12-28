@@ -1054,18 +1054,19 @@ approval_status() {
   spid=; [ "$1" = stopped ] || spid=$(running_pid 2>/dev/null)
   own=$("$PY" -I -c 'import json, os, stat, sys, time
 path, state, pid = sys.argv[1:]
-rule, changed, started = "unknown", None, None
+rule, what, changed, started = "unknown", "unread", None, None
 try:
     # Looked at before it is opened: a pipe in its place would be waited for.
     info = os.stat(path)
-    changed, what = info.st_ctime, "unread"
+    changed = info.st_ctime
     if not stat.S_ISREG(info.st_mode):
         changed, what = None, "special"
     else:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as handle:
             changed = os.fstat(handle.fileno()).st_ctime
             text = handle.read()
-        rule = "on" if json.loads(text).get("approval_by_another_party") is True else "off"
+        # As UTF-8 only, as the service reads it: no rule out of a file that the service refuses.
+        rule = "on" if json.loads(text.decode("utf-8")).get("approval_by_another_party") is True else "off"
         what = "ok"
 except FileNotFoundError:
     changed, what = None, "missing"
@@ -1184,12 +1185,13 @@ write_config() {
   # What stands at the temporary name goes first: nothing is written through a link.
   rm -f "$CFG.new" 2>/dev/null || die "$CFG.new cannot be removed, and the new settings are written there first: remove it by hand and run this again"
   "$PY" -I -c "$CONFIG_PY" "$MODE" "$ADDRESS" "$PORT" "$RT" "$BASE" "${OWN_PARTY_RULE:-off}" "$SI" "$SH" > "$CFG.new" \
-    && chmod 600 "$CFG.new" || die "could not write $CFG"
+    && chmod 600 "$CFG.new" || { rm -f "$CFG.new" 2>/dev/null; die "could not write $CFG"; }
   # kittrial-rzpl: the same settings are not written again: status compares the time of their last change with the start.
   # mv -f: without it mv asks at a terminal before it replaces a file of mode 400, and ends with 0 when the answer is no.
+  # -T: without it mv looks where a link leads, and fails on one that names itself.
   if [ ! -L "$CFG" ] && cmp -s "$CFG.new" "$CFG" && [ "$(stat -c %a "$CFG" 2>/dev/null)" = 600 ]; then
     rm -f "$CFG.new" 2>/dev/null || say "WARNING: $CFG.new cannot be removed: remove it by hand ($CFG is as it should be)"
-  else mv -f "$CFG.new" "$CFG" || die "could not write $CFG"; fi
+  else mv -fT "$CFG.new" "$CFG" || { rm -f "$CFG.new" 2>/dev/null; die "could not write $CFG"; }; fi
 }
 address_line() {
   case "$MODE" in
