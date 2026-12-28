@@ -5428,6 +5428,18 @@ class SetupAgainRzpl(SetupRig):
                 ours = [line for line in text(result).splitlines() if 'STOPPED' in line]
                 self.assertEqual(ours, ['orc: STOPPED: %s was ended by a signal: run  sh orc.sh setup  again' % what])
 
+    def test_r3a4_9_a_program_that_signal_1_2_or_6_ended_is_named_too(self):
+        for number in (1, 2, 6):
+            with self.subTest(signal=number):
+                write_exec(self.m.here / 'office_release.py',
+                           'import os, resource, signal\nresource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n'
+                           'signal.signal(%d, signal.SIG_DFL)\nos.kill(os.getpid(), %d)\n' % (number, number))
+                result = self.m.run('setup')
+                self.assertEqual(result.returncode, 1, text(result))
+                self.assertEqual([line for line in text(result).splitlines() if 'STOPPED' in line],
+                                 ['orc: STOPPED: the check of the release (office_release.py verify) was ended by a signal: '
+                                  'run  sh orc.sh setup  again'])
+
     def test_r3a3_7_an_installation_that_is_refused_is_said_once(self):
         """The real office_release.py, and a release file that is not the one of its checksum."""
         current = self.m.base / 'install' / 'current'
@@ -5671,6 +5683,39 @@ class RunningRuleRzpl(SetupRig):
         said = self.said()
         self.assertIn('the service is not running', said)
         self.assertIn('the settings file %s is missing' % cfg, said)
+
+    def test_r3a4_1_settings_that_cannot_be_looked_at_cannot_be_read(self):
+        cfg = self.m.base / 'office.json'
+        self.start()
+        cfg.unlink()
+        cfg.symlink_to(cfg.name)                                # a link that names itself
+        cannot = 'the settings file %s cannot be read' % cfg
+        said = self.said()
+        self.assertIn('OWN_PARTY_RULE unknown', said)
+        self.assertIn('%s: a running service %s' % (cannot, self.KEEPS), said)
+        cfg.unlink()                                            # stop reads it too
+        cfg.write_text('{}')
+        self.assertEqual(self.m.run('stop').returncode, 0)
+        cfg.unlink()
+        cfg.symlink_to(cfg.name)
+        said = self.said()
+        self.assertIn('OWN_PARTY_RULE unknown', said)
+        self.assertIn('(the service is not running): ' + cannot, said)
+
+    def damaged_when_stopped(self, data):
+        cfg = self.m.base / 'office.json'
+        cfg.write_bytes(data)
+        said = self.said()
+        self.assertIn('OWN_PARTY_RULE unknown', said)
+        self.assertIn('(the service is not running): the settings file %s is damaged (it is no JSON object)' % cfg, said)
+
+    def test_r3a4_2_settings_that_are_not_plain_utf_8_are_damaged_as_for_the_service(self):
+        for code in ('utf-16', 'utf-16-le', 'utf-8-sig'):
+            with self.subTest(encoding=code):
+                self.damaged_when_stopped('{"approval_by_another_party": true}'.encode(code))
+
+    def test_r3a4_9_settings_nested_too_deeply_are_damaged(self):
+        self.damaged_when_stopped(b'[' * 200000)
 
     def started_and_changed(self, wait):
         """The office service, started here, and the settings changed ``wait`` seconds later, by the clock; what status
@@ -6036,6 +6081,26 @@ class SlowAfterTheSwitchRzpl(AfterTheSwitchRig):
                       'answered): run it again when the machine is less busy\n', text(first))
         self.assertNotIn('cannot be used', text(first))
 
+    def test_r3a4_5_a_python_whose_name_is_too_long_leads_to_back(self):
+        self.two_releases(installed=True)
+        self.slow_at(0)
+        path = self.install / 'releases' / 'new' / 'manifest.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), python_executable='python/bin/' + 'p' * 300)))
+        package = self.m.here / 'orchestra-office-20261226.tar.gz'               # the same release, with that manifest
+        with tarfile.open(str(package)) as archive:
+            parts = {item.name: archive.extractfile(item).read() for item in archive}
+        parts['manifest.json'] = path.read_bytes()
+        with tarfile.open(str(package), mode='w:gz') as archive:
+            for name, data in parts.items():
+                item = tarfile.TarInfo(name)
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+        package.with_name(package.name + '.sha256').write_text(hashlib.sha256(package.read_bytes()).hexdigest() + '\n')
+        first, typed = self.person('upgrade')
+        self.assertEqual((typed, self.links()), (['sh orc.sh back'], ['releases/old', 'releases/new']), text(first))
+        self.assertIn('office-release: The current release, new, cannot be used: ', text(first))
+        self.assertNotIn('did not answer (', text(first))
+
     def test_r3a3_3_a_python_that_a_signal_ends_after_back_leads_to_the_older_release(self):
         self.two_releases(installed=True)
         self.slow_at(0)
@@ -6200,6 +6265,28 @@ class SettingsFileRzpl(SetupRig):
         self.assertFalse(self.cfg.is_symlink())
         self.assertEqual(json.loads(self.cfg.read_text())['schema_version'], 1)
         self.assertTrue(self.outside.is_fifo())
+
+    def test_r3a4_6_a_link_that_names_itself_is_replaced(self):
+        self.cfg.unlink()
+        self.cfg.symlink_to(self.cfg.name)
+        result = self.m.run('setup')
+        self.assertEqual(result.returncode, 0, text(result))
+        self.assertFalse(self.cfg.is_symlink())
+        self.assertEqual(json.loads(self.cfg.read_text())['schema_version'], 1)
+        self.assertFalse(os.path.lexists(str(self.new)))
+
+    def test_r3a4_6_settings_that_cannot_be_put_in_their_place_leave_no_temporary_file(self):
+        self.cfg.write_text('{"old": true}')
+        for name in ('mv', 'chmod'):
+            with self.subTest(fails=name):
+                write_exec(self.rig.bin / name, '#!/bin/sh\nfor f; do case "$f" in *office.json.new) exit 1 ;; esac; done\n'
+                                                'exec /bin/%s "$@"\n' % name)
+                result = self.m.run('setup')
+                (self.rig.bin / name).unlink()
+                self.assertEqual(result.returncode, 1, text(result))
+                self.assertEqual(text(result).splitlines()[-1], 'orc: STOPPED: could not write %s' % self.cfg)
+                self.assertFalse(os.path.lexists(str(self.new)), 'office.json.new stays')
+                self.assertEqual(self.cfg.read_text(), '{"old": true}')
 
     @unittest.skipIf(root_here(), 'mv does not ask root')
     def test_r3a3_1_settings_of_mode_400_are_replaced_at_a_terminal_without_a_question(self):

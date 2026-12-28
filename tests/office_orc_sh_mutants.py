@@ -452,7 +452,7 @@ MUTANTS = {
                             [('    if not stat.S_ISREG(info.st_mode):\n', '    if False:\n'),
                              ('os.open(path, os.O_RDONLY | os.O_NONBLOCK)', 'os.open(path, os.O_RDONLY)')]),
     'mv-asks-at-a-terminal': ('settings of mode 400 stay when mv asks and the answer is no',
-                              [('  else mv -f "$CFG.new" "$CFG"', '  else mv "$CFG.new" "$CFG"')]),
+                              [('  else mv -fT "$CFG.new" "$CFG"', '  else mv -T "$CFG.new" "$CFG"')]),
     'unknown-time-says-changed': ('P2: status says changed when a time is not known',
                                   [('elif changed is None or started is None or int(changed) == int(started):\n'
                                     '    since = "unknown"\n', 'elif changed is None or started is None:\n    since = "changed"\n')]),
@@ -475,6 +475,23 @@ MUTANTS = {
                                           [('  if [ ! -L "$CFG" ] && cmp', '  if cmp')]),
     'the-rights-of-the-settings-stay': ('the same settings keep other rights than 600',
                                         [(' && [ "$(stat -c %a "$CFG" 2>/dev/null)" = 600 ]; then', '; then')]),
+    # addition 4
+    'what-is-not-set-first': ('P1: status says nothing of settings that cannot be looked at',
+                              [('rule, what, changed, started = "unknown", "unread", None, None',
+                                'rule, changed, started = "unknown", None, None')]),
+    'status-reads-what-the-service-refuses': ('status names a rule out of a file that is no plain UTF-8',
+                                              [('json.loads(text.decode("utf-8"))', 'json.loads(text)')]),
+    'mv-looks-where-the-link-leads': ('settings that are a link that names itself cannot be replaced',
+                                      [('  else mv -fT "$CFG.new"', '  else mv -f "$CFG.new"')]),
+    'a-failed-mv-leaves-the-new-settings': ('a failed mv leaves the temporary settings file',
+                                            [('"$CFG" || { rm -f "$CFG.new" 2>/dev/null; die', '"$CFG" || { die')]),
+    'a-failed-write-leaves-the-new-settings': ('a failed write leaves the temporary settings file',
+                                               [('chmod 600 "$CFG.new" || { rm -f "$CFG.new" 2>/dev/null; die',
+                                                 'chmod 600 "$CFG.new" || { die')]),
+    'settings-nested-too-deeply': ('status says nothing of settings that are nested too deeply',
+                                   [('except (ValueError, AttributeError, RecursionError):', 'except (ValueError, AttributeError):')]),
+    'setup-is-silent-about-the-first-signals': ('nobody says that signal 1 to 8 ended the program that setup called',
+                                                [('  [ "$1" -le 128 ] || die "$2 was', '  [ "$1" -le 136 ] || die "$2 was')]),
 }
 
 

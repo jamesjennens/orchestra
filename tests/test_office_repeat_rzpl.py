@@ -1161,6 +1161,50 @@ class TrialThatCannotBeMade(ThirdRound):
         self.assertEqual({folder.parent for folder in seen}, {place})
         self.assertEqual(list(place.iterdir()), [])
 
+    def test_r3a4_4_a_relative_tmpdir_in_a_working_folder_that_is_gone_is_no_answer(self):
+        gone, here = self.base/'gone', os.getcwd()
+        gone.mkdir()
+        os.chdir(str(gone))
+        try:
+            gone.rmdir()
+            with mock.patch.dict(os.environ, {'TMPDIR': 'place'}):
+                self.unchanged(self.second, 'bd did not answer', 'nothing was replaced',
+                               'no scratch folder can be made in place: No such file or directory')
+        finally:
+            os.chdir(here)
+
+    def test_r3a4_9_with_a_relative_tmpdir_bd_gets_an_absolute_home(self):
+        seen, real, here = [], subprocess.run, os.getcwd()
+
+        def run(command, *args, **kwargs):
+            seen.append((kwargs['env']['HOME'], str(kwargs['cwd'])))
+            return real(command, *args, **kwargs)
+        (self.base/'place').mkdir()
+        os.chdir(str(self.base))
+        try:
+            with mock.patch.dict(os.environ, {'TMPDIR': 'place'}), mock.patch.object(subprocess, 'run', run):
+                said, error = self.attempt(self.second)
+        finally:
+            os.chdir(here)
+        self.assertIsNone(error, said)
+        self.assertTrue(seen)
+        for home, folder in seen:
+            self.assertEqual((os.path.dirname(home), folder), (os.path.realpath(str(self.base/'place')), home))
+
+    def test_r3a4_9_a_signal_stays_the_reason_when_the_scratch_folder_is_gone_too(self):
+        import shutil
+        shutil.rmtree(str(self.root))
+        self.pins(release=b'#!/bin/sh\nrm -rf "$HOME"\nkill -TERM $$\nsleep 5\n')
+        self.assertIsNone(self.attempt(self.assets(self.base/'release-1', self.release))[1])
+        said = self.unchanged(self.assets(self.base/'release-2', self.static), 'bd did not answer',
+                              'signal 15 ended it before it answered', 'nothing was replaced')
+        self.assertNotIn('scratch folder', said)
+
+    def test_r3a4_5_a_name_that_is_too_long_is_a_program_that_cannot_start(self):
+        trial = self.bootstrap._starts(self.base/('b'*300))
+        self.assertEqual((trial.answer, trial.why),
+                         (self.bootstrap.CANNOT, 'it could not be started: ' + os.strerror(36)))
+
     def test_r3a3_12_without_tmpdir_python_looks_for_the_place(self):
         for value in (None, ''):
             with self.subTest(TMPDIR=value), mock.patch.dict(os.environ), \
@@ -1298,7 +1342,8 @@ class NoMember(BootstrapRig):
         for member in (12345, 0, False, ['bd'], {}, None, ''):
             with self.subTest(member=member):
                 self.lock['bd_static']['member'] = member
-                self.assertIn('that is no text', self.refused(self.second))
+                self.assertIn('the member of the archive that versions.json names must be a name that is not empty: '
+                              'the release is damaged', self.refused(self.second))
 
 
 class NothingOutside(ThirdRound):
@@ -1899,6 +1944,107 @@ class SlowInTheReleaseTool(ReleaseFixture):
             self.assertEqual(self.links(root), links)
             self.assertEqual(said, 'office-release: ' + begins + self.NO_ROOM % why)
 
+    @staticmethod
+    def failing(method, name, error):
+        """That method of a Path called ``name`` raises ``error``."""
+        real = getattr(Path, method)
+
+        def fails(path, *args, **kwargs):
+            if path.name == name and '.git' not in str(path):
+                raise error
+            return real(path, *args, **kwargs)
+        return mock.patch.object(Path, method, fails)
+
+    @staticmethod
+    def lock_fails(root, number):
+        """The lock of the install root cannot be made or opened."""
+        real, lock = os.open, str(root/'.office-release.lock')
+
+        def opened(path, *args, **kwargs):
+            if str(path) == lock:
+                raise OSError(number, os.strerror(number), lock)
+            return real(path, *args, **kwargs)
+        return mock.patch.object(os, 'open', opened)
+
+    def test_r3a4_3_without_room_for_the_lock_nothing_was_changed(self):
+        import errno
+        root, links = self.two_releases()
+        lock = root/'.office-release.lock'
+        for number, there in ((errno.ENOSPC, False), (errno.EMFILE, True)):
+            with self.subTest(error=errno.errorcode[number]):
+                if not there:
+                    lock.unlink()
+                with self.lock_fails(root, number):
+                    code, _, said = self.in_process('rollback', root)
+                self.assertEqual((code, self.links(root)), (1, links))
+                self.assertEqual(said, 'office-release: Nothing was changed: ' + self.NO_ROOM % (
+                    'cannot use %s: %s' % (lock, os.strerror(number))))
+                lock.touch()
+
+    def test_r3a4_3_without_room_for_the_first_looks_nothing_is_blamed(self):
+        import errno
+        root, links = self.two_releases()
+        why, real = os.strerror(errno.ENOMEM), os.readlink
+
+        def readlink(path, *args, **kwargs):
+            if str(path) == str(root/'current'):
+                raise OSError(errno.ENOMEM, why)
+            return real(path, *args, **kwargs)
+        for what, fails in (('root', self.failing('is_dir', root.name, OSError(errno.ENOMEM, why))),
+                            ('current', mock.patch.object(os, 'readlink', readlink))):
+            for action, begins in (('rollback', 'Nothing was changed: '), ('verify', '')):
+                with self.subTest(look=what, action=action):
+                    with fails:
+                        code, _, said = self.in_process(action, root)
+                    self.assertEqual((code, self.links(root)), (1, links))
+                    self.assertEqual(said, 'office-release: ' + begins + self.NO_ROOM % why)
+
+    def test_r3a4_3_from_the_first_link_on_nobody_says_that_nothing_was_changed(self):
+        import errno
+        root, links = self.two_releases()
+        for name in ('.current.new', '.previous.new'):         # in this order: the second one after `current` has changed
+            for number in (errno.ENOSPC, errno.EMFILE):
+                with self.subTest(link=name, error=errno.errorcode[number]):
+                    for link, target in zip(('current', 'previous'), links):
+                        (root/link).unlink()
+                        (root/link).symlink_to(target)
+                    with self.failing('symlink_to', name, OSError(number, os.strerror(number), str(root/name))):
+                        code, _, said = self.in_process('rollback', root)
+                    self.assertEqual((code, said), (1, 'office-release: cannot use %s: %s\n' % (
+                        root/name, os.strerror(number))))
+                    self.assertEqual(self.links(root), links if name == '.current.new' else [links[1], links[1]])
+
+    def test_r3a4_5_a_python_whose_name_is_too_long_is_a_fault_of_the_release(self):
+        root, links = self.two_releases()
+        for build in ('build-a', 'build-b'):
+            path = root/'releases'/build/'manifest.json'
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), python_executable='bin/' + 'p'*300)))
+        for action, says in (('verify', 'The current release, build-b, cannot be used: '),
+                             ('rollback', 'Nothing was changed: the release to go back to, build-a, cannot be used: ')):
+            with self.subTest(action=action):
+                code, _, said = self.in_process(action, root)
+                self.assertEqual((code, self.links(root)), (1, links))
+                self.assertTrue(said.startswith('office-release: ' + says), said)
+                self.assertNotIn('did not answer', said)
+                self.assertNotIn('run it again', said)
+
+    def test_r3a4_7_a_scratch_folder_that_cannot_be_written_is_no_fault_of_the_release(self):
+        import errno
+        root, links = self.two_releases()
+        for method, name in (('mkdir', 'start-check'), ('write_bytes', 'bd'), ('chmod', 'dolt')):
+            for number in (errno.EROFS, errno.EIO, errno.ENOSPC):
+                with self.subTest(what=method, error=errno.errorcode[number]), \
+                        self.failing(method, name, OSError(number, os.strerror(number), '/tmp/x')):
+                    self.without_room(root, links, 'the scratch folder cannot be written: cannot use /tmp/x: '
+                                                   + os.strerror(number))
+
+    def test_r3a4_8_an_empty_member_is_no_name(self):
+        for member in ('', None, 12345):
+            with self.subTest(member=member), self.assertRaises(ValueError) as refused:
+                self.tool.vendored({'bd': {'sha256': self.tool.digest(b''), 'member': member}}, 'bd', b'')
+            self.assertEqual(str(refused.exception),
+                             'versions.json is damaged: the member of bd must be a name that is not empty')
+
     def test_r3a3_8_no_scratch_folder_is_no_fault_of_the_release(self):
         root, links = self.two_releases()
         real = tempfile.mkdtemp
@@ -1925,26 +2071,17 @@ class SlowInTheReleaseTool(ReleaseFixture):
     def test_r3a3_8_a_machine_that_lacks_something_is_no_fault_of_the_release(self):
         import errno
         root, links = self.two_releases()
-
-        def failing(method, name, error):
-            real = getattr(Path, method)
-
-            def fails(path, *args, **kwargs):
-                if path.name == name and '.git' not in str(path):
-                    raise error
-                return real(path, *args, **kwargs)
-            return mock.patch.object(Path, method, fails)
-        for method, name in (('write_bytes', 'bd'), ('read_text', 'versions.json'), ('read_bytes', 'dolt.tar.gz'),
+        for method, name in (('read_text', 'versions.json'), ('read_bytes', 'dolt.tar.gz'),
                              ('read_text', 'manifest.json')):
             for number in (errno.ENOSPC, errno.EDQUOT, errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EAGAIN):
                 with self.subTest(what=name, error=errno.errorcode[number]), \
-                        failing(method, name, OSError(number, os.strerror(number))):
+                        self.failing(method, name, OSError(number, os.strerror(number))):
                     self.without_room(root, links, os.strerror(number))
-        with failing('read_bytes', 'bd.tar.gz', MemoryError()):
+        with self.failing('read_bytes', 'bd.tar.gz', MemoryError()):
             self.without_room(root, links, os.strerror(errno.ENOMEM))
         for number in (errno.ENOENT, errno.EIO, errno.EACCES):              # these stay a fault of the release
             with self.subTest(hard=errno.errorcode[number]), \
-                    failing('read_text', 'versions.json', OSError(number, os.strerror(number))):
+                    self.failing('read_text', 'versions.json', OSError(number, os.strerror(number))):
                 code, _, said = self.in_process('rollback', root)
                 self.assertEqual((code, self.links(root)), (1, links))
                 self.assertIn('build-a, cannot be used: Release lacks versions.json', said)
