@@ -22,7 +22,7 @@ MUTANTS = (
      "                if bindings and damaged:\n"
      "                    queue.withdraw_unbound({(entry['project'], entry['recipient'])\n"
      "                                            for entry in self.service.live_wake_enrollments().values()})\n"),
-    ('NothingIsLost', '2-an-owed-read-marks-no-carrier', 'http_service.py',
+    ('DamageStopsTheReconciliation', '2-an-owed-read-marks-no-carrier', 'http_service.py',
      "        if self._wake_enrollments_damaged():\n            # Whether", "        if False:\n            # Whether"),
     ('DamageTable', '3-the-feed-says-complete', 'http_service.py',
      "len(offers) <= 50 and not damaged)", "len(offers) <= 50)"),
@@ -118,10 +118,10 @@ MUTANTS = (
      "                if entry['project'] == project and entry['owner']"),
     ('RightsComeFirst', 'H2-an-empty-owner-is-another-owner', 'http_auth.py',
      "holder not in ('', principal.user_id)", "holder != principal.user_id"),
-    ('NothingIsLost', 'M1-attention-looks-only-before-the-read', 'http_service.py',
+    ('DamageStopsTheReconciliation', 'M1-attention-looks-only-before-the-read', 'http_service.py',
      "        with self.service.store.lock:\n"
      "            wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()\n", ''),
-    ('NothingIsLost', 'M1-only-for-a-caller-with-wakes', 'http_service.py',
+    ('DamageStopsTheReconciliation', 'M1-only-for-a-caller-with-wakes', 'http_service.py',
      "            wakes_damaged = wakes_damaged or self._wake_enrollments_damaged()\n",
      "            wakes_damaged = wakes_damaged or include_wakes and self._wake_enrollments_damaged()\n"),
     ('CarrierGoesOn', 'M2-one-refused-outcome-ends-the-pass', 'wake_delivery.py',
@@ -162,7 +162,7 @@ MUTANTS = (
     ('OwedIsIncomplete', 'owed-does-not-look-at-the-start', 'http_service.py',
      "            enrollments_damaged = self._wake_enrollments_damaged()\n        for project in projects",
      "            enrollments_damaged = False\n        for project in projects"),
-    ('OwedIsIncomplete', 'owed-does-not-look-beside-a-project', 'http_service.py',
+    ('DamageStopsTheReconciliation', 'owed-does-not-look-beside-a-project', 'http_service.py',
      "                    enrollments_damaged = enrollments_damaged or self._wake_enrollments_damaged()\n", ''),
     ('OwedIsIncomplete', 'owed-does-not-look-at-the-end', 'http_service.py',
      "            enrollments_damaged = enrollments_damaged or self._wake_enrollments_damaged()\n"
@@ -189,10 +189,40 @@ MUTANTS = (
      "        for key, receipt in list(self.unreported.items()):\n",
      "        for key, receipt in [] if self.full else list(self.unreported.items()):\n"),
     ('CarrierGoesOn', 'a-full-carrier-says-nothing', 'tools/wake_carrier.py',
-     "        report('full', carrier.full, ", "        report('full', None, "),
+     "                for stopped in carrier.claim_changes:\n", "                for stopped in ():\n"),
     ('CarrierGoesOn', 'an-empty-refusal-is-none', 'wake_delivery.py',
      "        return str(error.message or '').strip() or 'the service gave no reason'\n",
      "        return error.message\n"),
+    # round 4
+    ('DamageStopsTheReconciliation', 'reconcile-after-damage', 'http_service.py',
+     "                    if reconcile_view is not None and not enrollments_damaged:\n",
+     "                    if reconcile_view is not None:\n"),
+    ('DamageStopsTheReconciliation', 'the-lookup-forgets-damage', 'http_service.py',
+     "                if self._wake_enrollments_damaged():\n"
+     "                    raise wake_delivery.EnrollmentsDamaged()\n", ''),
+    ('DamageStopsTheReconciliation', 'owed-takes-a-damaged-lookup-for-any-error', 'http_service.py',
+     "                    except wake_delivery.EnrollmentsDamaged:\n                        enrollments_damaged = True\n",
+     ''),
+    ('DamageStopsTheReconciliation', 'attention-takes-damage-for-any-error', 'http_service.py',
+     "            except wake_delivery.EnrollmentsDamaged:\n                raise\n", ''),
+    ('DamageStopsTheReconciliation', 'attention-reconciles-after-damage', 'http_service.py',
+     "            if wakes_damaged:\n                break ", "            if False:\n                break "),
+    ('CarrierGoesOn', 'only-the-end-of-the-pass-is-told', 'wake_delivery.py',
+     "            if self.full and not self.stopped:\n                self.stopped = True\n"
+     "                self.claim_changes.append(self.full)\n",
+     "            self.claim_changes = [self.full] if self.full else [None]\n"),
+    ('CarrierGoesOn', 'room-alone-is-said', 'wake_delivery.py',
+     "        self.outcome_error = refused and self.refusal(refused)\n",
+     "        self.outcome_error = refused and self.refusal(refused)\n"
+     "        if self.stopped and not self.full:\n            self.stopped = False\n"
+     "            self.claim_changes.append(None)\n"),
+    ('CarrierGoesOn', 'an-error-loses-the-stop', 'wake_delivery.py',
+     "        try:\n            return self._pass()\n        finally:\n",
+     "        delay = self._pass()\n        try:\n            return delay\n        finally:\n"),
+    ('CarrierGoesOn', 'an-error-that-ends-the-carrier-loses-the-lines', 'tools/wake_carrier.py',
+     "            try:\n                delay = carrier.pass_once()\n            finally:\n",
+     "            try:\n                delay = carrier.pass_once()\n            except HttpApiError as error:\n"
+     "                if error.status in (401, 403, 404):\n                    raise\n            if True:\n"),
     # those of the review that survived, or ended in an error
     ('SoundStoreIsUnchanged', 'AGY-2-bool-unix-uid-is-sound', 'wake_delivery.py',
      "    return type(uid) is int and", "    return isinstance(uid, (int, bool)) and"),
