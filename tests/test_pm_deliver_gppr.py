@@ -75,6 +75,92 @@ class PullTests(PullCase):
         self.assertEqual(code, 1, told)
         self.assertFalse(self.outlived, 'the ssh that hung still runs')
 
+    def test_a_copy_that_stands_still_is_refused_after_the_limit(self):
+        """r8 point 2: call B sends a part and then nothing, also when ssh cannot be killed. No stream is left."""
+        body = '%s "$@" | head -c 3000; exec sleep 60' % shlex.quote(shutil.which('tar'))
+        for number, killable in enumerate((True, False)):
+            with self.subTest(killable=killable):
+                self.fresh_shelf(number)
+                self.forget_calls()
+                code, told = self.hanging('pm_deliver', self.pull_args(), killable, hangs='the copy', name='tar',
+                                          body=body)
+                self.assertEqual(code, 1, told)
+                self.assertIn('the copy: no answer within 2 seconds. Something may still run there', told)
+                self.assertNotIn('Traceback', told)
+                self.assertEqual(list(self.shelf.iterdir()), [])
+                if killable:
+                    self.assertFalse(self.outlived, 'the ssh that hung still runs')
+
+    def test_a_file_that_can_be_executed_still_can_after_the_pull(self):
+        """r8 point 10, mutant T1: the mode of a file is made anew here, and keeps its execute bits."""
+        (self.out / 'run.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+        (self.out / 'run.sh').chmod(0o755)
+        (self.out / 'SHA256SUMS').unlink()
+        (self.out / 'DONE-job').unlink()
+        shared.write_sums(self.out)
+        (self.out / 'DONE-job').write_text('done\n', encoding='utf-8')
+        self.assertRan(self.pull())
+        self.assertEqual((self.target / 'run.sh').stat().st_mode & 0o777, 0o555)
+        self.assertEqual((self.target / 'REPORT.md').stat().st_mode & 0o777, 0o444)
+
+    def test_an_archive_ends_with_two_zero_blocks_or_more(self):
+        """r8 point 10, mutant T2: exactly two are enough, and one is not."""
+        whole = self.tmp / 'whole.tar'
+        subprocess.run(['tar', '-C', str(self.out), '-cf', str(whole), '.'], check=True)
+        with tarfile.open(str(whole), 'r:') as archive:
+            last = archive.getmembers()[-1]
+        end = last.offset_data + (last.size + 511) // 512 * 512
+        path = self.env['PATH']
+        for number, blocks in enumerate((2, 1)):
+            with self.subTest(blocks=blocks):
+                self.fresh_shelf(number)
+                self.forget_calls()
+                self.first_on_path('tar', 'head -c %d %s' % (end + blocks * 512, shlex.quote(str(whole))))
+                ran = self.pull()
+                self.env['PATH'] = path
+                if blocks == 2:
+                    self.assertRan(ran)
+                else:
+                    self.assertNoDelivery(ran, 'no end of archive')
+
+    def test_a_marker_that_does_not_arrive_is_refused(self):
+        """r8 point 5: another allowed file came in its place, so the count fits."""
+        self.rules({'ssh2': {'before': 'cd %s && mv DONE-job late.log' % shlex.quote(str(self.out))}})
+        ran = self.pull('--allow-unlisted=late.log')
+        self.assertNoDelivery(ran, 'the marker DONE-job is not among the files that arrived')
+        self.assertEqual(len(self.calls('ssh')), 2)
+
+    def test_a_listing_that_fails_in_call_a_is_refused(self):
+        """r8 point 6: the status of a pipe is that of its last command."""
+        for number, (name, when, word) in enumerate((('find', "*' . -print0 '*", 'could not be listed'),
+                                                     ('iconv', '*', 'UTF-8'),
+                                                     ('find', "*' -type f -print0 '*", 'could not be counted'),
+                                                     ('tr', '*', 'could not be counted'))):
+            with self.subTest(name, when=when):
+                self.fresh_shelf(number)
+                self.forget_calls()
+                path = self.env['PATH']
+                failed = self.fails_at_the_end(name, when)
+                ran = self.pull()
+                self.env['PATH'] = path
+                self.assertTrue((failed / 'ran').exists(), 'the stand-in did not fail')
+                self.assertRefusedByCallA(ran, word)
+
+    def test_a_target_with_a_dot_dot_is_refused_before_any_call(self):
+        """r8 point 8: link/../job was written beside where the link leads, and landed beside the link."""
+        (self.tmp / 'outside' / 'sub').mkdir(parents=True)
+        (self.shelf / 'link').symlink_to(self.tmp / 'outside' / 'sub')
+        here = self.tmp / 'here'                        # what a wrong program makes in .. goes away with the test
+        here.mkdir()
+        before = self.state()
+        for to in (str(self.shelf) + '/link/../job', '../deliveries/link/../job', '../deliveries/job', '../job', '..'):
+            with self.subTest(to):
+                ran = self.run_program([sys.executable, shared.STAGE / 'pm_deliver.py'] + self.pull_args(to=to),
+                                       cwd=str(here))
+                self.assertEqual(self.calls('ssh'), [])
+                self.assertRefused(ran, '..')
+                self.assertEqual(self.state(), before)
+
     def test_a_delivery_arrives_whole_with_new_sums_over_every_file(self):
         before = shared.snapshot(self.out)
         ran = self.assertRan(self.pull())

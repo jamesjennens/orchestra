@@ -24,6 +24,7 @@ class StageinTests(shared.StageCase):
         super().setUp()
         self.fill()
         self.kept = self.tmp / 'stages' / 'one'
+        self.kept.parent.mkdir()                        # the folder of S holds the receipt, so it must be there
         self.dest = self.home / 'far' / 'dest'
 
     def shell(self, name, body):
@@ -81,6 +82,17 @@ class StageinTests(shared.StageCase):
                     self.assertIn('mine-d', '\n'.join(kept[0]))
                     self.assertEqual(kept[0], kept[1])
                     self.clean()
+
+    def test_an_s_in_a_folder_that_is_not_there_is_refused(self):
+        """r8 point 3: S.receipt lies beside S, and the folder of a receipt is never made."""
+        self.kept = self.tmp / 'stagse' / 'one'
+        before = self.state()
+        for name in SHELLS:
+            with self.subTest(name):
+                ran = self.shell(name, self.call())
+                self.assertEqual(self.calls('sudo'), [])
+                self.assertRefused(ran, '%s is not a folder that is there' % self.kept.parent)
+                self.assertEqual(self.state(), before)
 
     def test_a_failure_is_the_functions_status_and_the_caller_lives_on(self):
         for name in SHELLS:

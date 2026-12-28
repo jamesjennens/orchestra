@@ -3,8 +3,8 @@
 The programs are started as subprocesses and nothing of tools/stage is imported here, so a missing
 program is a FAIL and never an ERROR. `sudo` and `ssh` are only ever the stand-ins of StageCase: scripts
 in a temporary folder that is first on the child's PATH. They log their arguments and run the command
-locally, with a temporary folder as the lane's home. run_program() asserts that both names resolve to
-the stand-ins before every run, so no real lane or host can be reached.
+locally, with a temporary folder as the lane's home. run_program() and probe() assert that both names
+resolve to the stand-ins before every run, so no real lane or host can be reached.
 
 StageCase, need() and the source builders are shared by the other test_*_gppr.py files.
 """
@@ -23,6 +23,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 KIT = Path(__file__).resolve().parents[1]
 STAGE = KIT / 'tools' / 'stage'
@@ -141,20 +142,57 @@ def unlock(root):
         os.chmod(path, 0o700)
 
 
+def write_script(path, body):
+    path.write_text('#!/bin/sh\n%s\n' % body, encoding='utf-8', newline='\n')
+    path.chmod(0o755)
+
+
+def make_stand_ins(base):
+    """The stand-ins for sudo, ssh and python3 in base/bin, and an environment with them first on PATH."""
+    (base / 'bin').mkdir(parents=True)
+    (base / 'stand_in.py').write_text(STAND_IN, encoding='utf-8')
+    for name in ('sudo', 'ssh'):
+        write_script(base / 'bin' / name, 'exec %s -I -S %s %s "$@"' % (
+            shlex.quote(sys.executable), shlex.quote(str(base / 'stand_in.py')), name))
+        if os.name == 'nt':                         # only for a probe: which() needs a suffix there
+            (base / 'bin' / (name + '.bat')).write_text('@exit /b 99\n', encoding='utf-8')
+    write_script(base / 'bin' / 'python3', 'printf "%%s\\n" "$*" >> %s; exec %s "$@"' % (
+        shlex.quote(str(base / 'python3.log')), shlex.quote(sys.executable)))
+    (base / 'rules.json').write_text('{}', encoding='utf-8')
+    return dict(os.environ, PATH=str(base / 'bin') + os.pathsep + os.environ.get('PATH', os.defpath),
+                STAND_IN_DIR=str(base), PYTHONDONTWRITEBYTECODE='1')
+
+
+def check_stand_ins(case, env, base):
+    """Fail, before anything is started, unless sudo and ssh are the stand-ins of base."""
+    for name in ('sudo', 'ssh'):
+        wanted = str(base / 'bin' / name) + ('.bat' if os.name == 'nt' else '')
+        case.assertEqual(os.path.normcase(shutil.which(name, path=env['PATH']) or ''), os.path.normcase(wanted),
+                         '%s is not the stand-in: nothing was run' % name)
+
+
+def probe(case, argv):
+    """Start a program of tools/stage outside a StageCase: with stand-ins of its own, which are looked at first."""
+    with tempfile.TemporaryDirectory(prefix='gppr-') as folder:
+        base = Path(folder).resolve() / 'standins'
+        env = make_stand_ins(base)
+        check_stand_ins(case, env, base)
+        return subprocess.run([str(each) for each in argv], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True)
+
+
 #: The commands need() has found already, so that it asks once.
 FOUND = set()
 
 
-def need(case, name, *probe):
+def need(case, name, *words):
     """Fail (never error) when a program of tools/stage, or one command of it, is not there."""
     if not (STAGE / name).is_file():
         case.fail('tools/stage/%s is not there' % name)
-    if probe and (name, probe) not in FOUND:
-        ran = subprocess.run([sys.executable, str(STAGE / name)] + list(probe) + ['--help'],
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        if ran.returncode:
-            case.fail('tools/stage/%s has no command %s' % (name, ' '.join(probe)))
-        FOUND.add((name, probe))
+    if words and (name, words) not in FOUND:
+        if probe(case, [sys.executable, STAGE / name] + list(words) + ['--help']).returncode:
+            case.fail('tools/stage/%s has no command %s' % (name, ' '.join(words)))
+        FOUND.add((name, words))
 
 
 class StageCase(unittest.TestCase):
@@ -168,24 +206,14 @@ class StageCase(unittest.TestCase):
         self.addCleanup(unlock, str(self.tmp))
         self.base = self.tmp / 'standins'
         self.bin = self.base / 'bin'
-        self.bin.mkdir(parents=True)
+        self.env = make_stand_ins(self.base)
         self.home = self.base / 'homes' / LANE
         self.home.mkdir(parents=True)
-        (self.base / 'stand_in.py').write_text(STAND_IN, encoding='utf-8')
-        for name in ('sudo', 'ssh'):
-            self.script(self.bin / name, 'exec %s -I -S %s %s "$@"' % (
-                shlex.quote(sys.executable), shlex.quote(str(self.base / 'stand_in.py')), name))
-        self.script(self.bin / 'python3', 'printf "%%s\\n" "$*" >> %s; exec %s "$@"' % (
-            shlex.quote(str(self.base / 'python3.log')), shlex.quote(sys.executable)))
-        self.rules({})
-        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ.get('PATH', os.defpath),
-                        STAND_IN_DIR=str(self.base), PYTHONDONTWRITEBYTECODE='1')
         self.source = self.tmp / 'source'
         self.receipt = self.tmp / 'job.receipt'
 
     def script(self, path, body):
-        path.write_text('#!/bin/sh\n%s\n' % body, encoding='utf-8', newline='\n')
-        path.chmod(0o755)
+        write_script(path, body)
 
     def rules(self, rules):
         (self.base / 'rules.json').write_text(json.dumps(rules), encoding='utf-8')
@@ -207,17 +235,34 @@ class StageCase(unittest.TestCase):
 
     def run_program(self, argv, **options):
         """Run argv with the stand-ins first on PATH, and only if sudo and ssh are the stand-ins."""
-        for name in ('sudo', 'ssh'):
-            self.assertEqual(shutil.which(name, path=self.env['PATH']), str(self.bin / name),
-                             '%s is not the stand-in: nothing was run' % name)
-        return subprocess.run([str(each) for each in argv], env=self.env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, cwd=options.pop('cwd', str(self.tmp)), **options)
+        check_stand_ins(self, self.env, self.base)
+        options = dict({'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, 'cwd': str(self.tmp)}, **options)
+        return subprocess.run([str(each) for each in argv], env=self.env, stdin=subprocess.DEVNULL, text=True,
+                              **options)
+
+    def first_on_path(self, name, body):
+        """A stand-in for the program `name`, for the far side too, after sudo and ssh on PATH. Its folder."""
+        folder = Path(tempfile.mkdtemp(prefix='late-', dir=str(self.base)))
+        self.script(folder / name, body)
+        self.env['PATH'] = self.env['PATH'].replace(str(self.bin), str(self.bin) + os.pathsep + str(folder), 1)
+        return folder
+
+    def fails_at_the_end(self, name, when):
+        """Put a stand-in for `name` on PATH: the real one does all its work, and then its exit code is 1 where the
+        shell pattern `when` fits its arguments. Its folder; the file ran is there once it has failed."""
+        real = shutil.which(name)
+        folder = self.first_on_path(name, 'true')
+        self.script(folder / name, '%s "$@" || exit; case " $* " in %s) : > %s; exit 1 ;; esac' % (
+            shlex.quote(real), when, shlex.quote(str(folder / 'ran'))))
+        return folder
 
     def program(self, name, *args):
         return self.run_program([sys.executable, STAGE / name] + list(args))
 
-    def hanging(self, program, args, killable=True, limit=2, hangs='the check of what arrived'):
-        """Run program with a far-side sha256sum that never ends, and `limit` seconds for that check.
+    def hanging(self, program, args, killable=True, limit=2, hangs='the check of what arrived',
+                name='sha256sum', body='exec sleep 60'):
+        """Run program with a far-side sha256sum (or `name`, which runs `body`) that never ends, and `limit` seconds
+        for that check. With hangs='the copy' it is COPY_LIMIT that is set, for the one copy of the run.
 
         The seam is the constant ASK_LIMIT of stagelib, set in the child just before the check whose name begins
         with `hangs`: every other check keeps the real limit, so a loaded host cannot time it out.
@@ -226,10 +271,9 @@ class StageCase(unittest.TestCase):
         self.outlived: whether the sudo or ssh that hung still ran 5 seconds after the program had ended.
         """
         late = Path(tempfile.mkdtemp(prefix='late-', dir=str(self.tmp)))
-        self.script(late / 'sha256sum', ': > %s; exec sleep 60' % shlex.quote(str(late / 'ran')))
+        self.script(late / name, ': > %s; %s' % (shlex.quote(str(late / 'ran')), body))
         env = dict(self.env, PATH=str(self.bin) + os.pathsep + str(late) + os.pathsep + self.env['PATH'])
-        for name in ('sudo', 'ssh'):
-            self.assertEqual(shutil.which(name, path=env['PATH']), str(self.bin / name))
+        check_stand_ins(self, env, self.base)
         code = ('import subprocess, sys\n'
                 'sys.path.insert(0, sys.argv[1])\n'
                 'import stagelib\n'
@@ -237,6 +281,8 @@ class StageCase(unittest.TestCase):
                 '    stagelib.ASK_LIMIT = float(sys.argv[2]) if what.startswith(sys.argv[5]) else usual\n'
                 '    return real(argv, what)\n'
                 'stagelib.ask = ask\n'
+                'if sys.argv[5] == "the copy":\n'
+                '    stagelib.COPY_LIMIT = float(sys.argv[2])\n'
                 'if sys.argv[3] == "unkillable":\n'
                 '    def refuse(self, number):\n'
                 '        raise PermissionError(1, "Operation not permitted")\n'
@@ -248,7 +294,7 @@ class StageCase(unittest.TestCase):
             process = subprocess.Popen([str(each) for each in argv], env=env, cwd=str(self.tmp), text=True,
                                        stdin=subprocess.DEVNULL, stdout=told, stderr=told, start_new_session=True)
             try:
-                code = process.wait(timeout=limit + 40)      # less than the sleep
+                code = process.wait(timeout=limit + 25)      # less than the sleep
                 child = int((self.base / ('sudo.pid' if program == 'stage' else 'ssh.pid')).read_text())
                 for _ in range(50 if killable else 0):
                     if not runs(child):
@@ -258,11 +304,14 @@ class StageCase(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 code = None
             finally:
-                os.killpg(process.pid, signal.SIGKILL)      # the sleep, and whatever else is left of it
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)      # the sleep, and whatever else is left of it
+                except ProcessLookupError:                      # nothing is
+                    pass
                 process.wait()
             told.seek(0)
             text = told.read()
-        self.assertTrue((late / 'ran').exists(), 'the far-side sha256sum did not run: ' + text)
+        self.assertTrue((late / 'ran').exists(), 'the far-side %s did not run: %s' % (name, text))
         self.assertIsNotNone(code, 'it still hangs after the limit')
         return code, text
 
@@ -434,6 +483,75 @@ class StageTests(StageCase):
         self.assertEqual(code, 1, told)
         self.assertFalse(self.outlived, 'the sudo that hung still runs')
 
+    #: r8 point 2: what the far-side tar does that never lets the copy end.
+    STALLS = (('it reads nothing', 'exec sleep 60'),
+              ('it never ends after the last byte', 'cat > /dev/null; exec sleep 60'),
+              ('it reads, but too slowly', 'while :; do dd bs=4096 count=1 > /dev/null 2>&1; sleep 0.3; done'))
+
+    def test_a_copy_that_stands_still_is_refused_after_the_limit(self):
+        """r8 point 2: a write, the close and the wait have one limit together, also when sudo cannot be killed."""
+        self.fill(sums=False)
+        (self.source / 'large').write_bytes(b'x' * 1000000)     # more than a pipe holds
+        for number, (what, body) in enumerate(self.STALLS):
+            for killable in (True, False) if number < 2 else (True,):
+                with self.subTest(what, killable=killable):
+                    self.forget_calls()
+                    job = self.home / 'work' / ('job%d%d' % (number, killable))
+                    code, told = self.hanging('stage', ['task', '--user', LANE, '--task', job.name, '--receipt',
+                                                        self.receipt, self.source], killable, hangs='the copy',
+                                              name='tar', body=body)
+                    self.assertEqual(code, 1, told)
+                    self.assertIn('the copy: no answer within 2 seconds. Something may still run there', told)
+                    self.assertNotIn('Traceback', told)
+                    left, = job.parent.glob('.%s.partial-*' % job.name)
+                    self.assertIn('left there, for you to remove: %s\n' % left, told)
+                    self.assertEqual(len(self.calls('sudo')), 2)
+                    self.assertFalse(job.exists())
+                    self.assertFalse(self.receipt.exists())
+                    if killable:
+                        self.assertFalse(self.outlived, 'the sudo that hung still runs')
+
+    def test_a_count_of_the_files_whose_find_or_tr_fails_is_refused(self):
+        """r8 point 6: the status of a pipe is that of its last command, so a listing that broke off could pass."""
+        self.fill()
+        for name, when in (('find', "*' -type f -print0 '*"), ('tr', '*')):
+            with self.subTest(name):
+                self.job = self.home / 'work' / name
+                self.receipt = self.tmp / (name + '.receipt')
+                path = self.env['PATH']
+                failed = self.fails_at_the_end(name, when)
+                ran = self.task(name=name)
+                self.env['PATH'] = path
+                self.assertTrue((failed / 'ran').exists(), 'the stand-in did not fail')
+                self.assertRefused(ran, 'could not be counted')
+                self.assertFalse(self.job.exists())
+                self.assertFalse(self.receipt.exists())
+
+    def test_the_scratch_folder_never_lies_inside_the_source(self):
+        """r8 point 4: TMPDIR may point there. tempfile.gettempdir() alone would write a file there to try it."""
+        self.fill()
+        (self.source / 'tmp').mkdir()
+        (self.tmp / 'linked').symlink_to(self.source / 'tmp')
+        scratch = self.tmp / 'scratch'
+        scratch.mkdir()
+        before = snapshot(self.source)
+        for number, place in enumerate((self.source, self.source / 'tmp', self.tmp / 'linked', 'source/tmp')):
+            with self.subTest(str(place)):
+                self.env['TMPDIR'] = str(place)
+                ran = self.task(name='job%d' % number)
+                self.assertEqual(snapshot(self.source), before)
+                self.assertRefused(ran, 'scratch folder', 'inside the source')
+                self.assertEqual(self.calls('sudo'), [])
+        for place in (scratch, self.tmp / 'not-there'):     # tempfile passes over a folder that is not there
+            with self.subTest(str(place)):
+                self.env['TMPDIR'] = str(place)
+                self.assertRan(self.task(name='good-' + place.name))
+                self.assertEqual(snapshot(self.source), before)
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.env['TMPDIR'] = str(self.source)               # --keep-stage needs no scratch folder
+        self.assertRan(self.into('dest', '--keep-stage', self.tmp / 'kept'))
+        self.assertEqual(snapshot(self.source), before)
+
     def test_a_clash_leaves_the_old_folder_alone(self):
         self.fill()
         for what in ('a folder', 'a file', 'a dangling link'):
@@ -560,10 +678,11 @@ class StageTests(StageCase):
         """Item 3 (M3)."""
         self.fill()
         kept = self.tmp / 'mykeep'
-        for receipt in (kept / 'r', kept / 'sub' / 'r', kept):
+        for receipt, word in ((kept / 'r', 'not a folder that is there'), (kept, 'inside'),
+                              (kept / 'sub' / 'r', 'not a folder that is there')):
             with self.subTest(str(receipt)):
                 self.receipt = receipt
-                self.assertRefused(self.into(self.home / 'dest', '--keep-stage', kept), 'inside')
+                self.assertRefused(self.into(self.home / 'dest', '--keep-stage', kept), word)
                 self.assertFalse(kept.exists())
                 self.assertEqual(self.calls('sudo'), [])
 
@@ -588,24 +707,21 @@ class StageTests(StageCase):
                 self.assertEqual(self.calls('sudo'), [])
                 self.assertEqual(self.state(), before)
         self.receipt = self.tmp / 'a-file' / 'r'
-        self.assertRefused(self.task(), 'cannot be made', 'a-file')
+        self.assertRefused(self.task(), 'is not a folder that is there', 'a-file')
 
     def test_a_refused_run_leaves_no_new_folder(self):
         """Item 3 (M3): every argument is checked before anything is made or removed; what was made goes again."""
         self.fill()
         before = self.state()
-        self.receipt = self.tmp / 'new1' / 'new2' / 'r'
         for name in ('a/b', ''):
             with self.subTest(task=name):
                 self.assertRefused(self.task(name=name), 'task folder name')
                 self.assertEqual(self.state(), before)
-        self.receipt = self.tmp / 'r1' / 'r'
         for rules in ({'sudo1': {'exit': 1}}, {'sudo2': {'exit': 1}}, {'sudo3': {'exit': 1}}):
             with self.subTest(rules):
                 self.rules(rules)
                 self.assertRefused(self.into('dest', '--keep-stage', self.tmp / 'k1' / 'k2' / 'S'))
-                for made in ('k1', 'r1'):
-                    self.assertFalse((self.tmp / made).exists(), made)
+                self.assertFalse((self.tmp / 'k1').exists())
 
     def test_nothing_is_written_inside_the_source(self):
         self.fill()
@@ -847,12 +963,49 @@ class GenericTests(unittest.TestCase):
                 if '__main__' not in source:
                     continue                            # the shared module; only the programs import it
                 ast.parse(source, feature_version=(3, 6))
-                ran = subprocess.run([sys.executable, '-c', 'import runpy, sys; sys.version_info = (3, 9, 1); '
-                                      'runpy.run_path(sys.argv[1], run_name="__main__")', str(path)],
-                                     capture_output=True, text=True)
+                ran = probe(self, [sys.executable, '-c', 'import runpy, sys; sys.version_info = (3, 9, 1); '
+                                   'runpy.run_path(sys.argv[1], run_name="__main__")', path])
                 self.assertEqual((ran.returncode, ran.stdout), (2, ''))
                 self.assertIn('%s needs Python 3.10 or newer and was started with Python 3.9.1' % path.name,
                               ran.stderr)
+
+    def test_no_program_starts_without_the_stand_ins(self):
+        """r8 point 9: need() and the test of the old interpreter start a program with stand-ins of their own."""
+        seen, real = [], subprocess.run
+
+        def looked_at(argv, **options):
+            path = (options.get('env') or os.environ)['PATH']
+            seen.append([Path(shutil.which(name, path=path) or '').parent.name for name in ('sudo', 'ssh')]
+                        + [Path(shutil.which('sudo', path=path) or '').parent.parent.name])
+            return real(argv, **options)
+
+        old = GenericTests('test_every_program_compiles_and_refuses_an_old_interpreter')
+        for what, run, count in (('need()', lambda: need(self, 'stage.py', 'task'), 1),
+                                 ('the old interpreter', old.debug, 2)):
+            with self.subTest(what), mock.patch.object(subprocess, 'run', looked_at):
+                FOUND.discard(('stage.py', ('task',)))
+                del seen[:]
+                run()
+                self.assertEqual(seen, [['bin', 'bin', 'standins']] * count)
+
+    def test_no_program_writes_bytecode_beside_itself(self):
+        """r8 point 7: a __pycache__ in a kit folder breaks the sums of that folder."""
+        with tempfile.TemporaryDirectory(prefix='gppr-') as folder:
+            base = Path(folder).resolve() / 'standins'
+            env = make_stand_ins(base)
+            for name in ('PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX'):
+                env.pop(name, None)
+            tools = Path(folder) / 'tools'
+            shutil.copytree(STAGE, tools, ignore=shutil.ignore_patterns('__pycache__'))
+            before = sorted(os.listdir(tools))
+            for name in ('stage.py', 'pm_deliver.py'):
+                with self.subTest(name):
+                    check_stand_ins(self, env, base)
+                    ran = subprocess.run([sys.executable, str(tools / name), '--help'], env=env, cwd=folder,
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+                    self.assertEqual(sorted(os.listdir(tools)), before)
+                    shutil.rmtree(tools / '__pycache__', ignore_errors=True)
 
     def test_the_readme_is_there(self):
         need(self, 'README.md')

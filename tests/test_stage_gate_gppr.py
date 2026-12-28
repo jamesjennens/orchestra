@@ -130,6 +130,7 @@ class ReceiptTests(GateCase):
         self.assertEqual(self.state(), before)
         self.assertEqual((self.calls('sudo'), self.calls('ssh')), ([], []))
         self.assertEqual(ran.stderr.splitlines().count(USAGE_ERROR), 1, ran.stderr)
+        self.assertEqual(ran.stderr.splitlines()[-1], USAGE_ERROR)      # argparse's own lines may come before it
 
     def receipt_in_source(self):
         """An unused receipt that lies inside SRC."""
@@ -366,20 +367,127 @@ class ReceiptTests(GateCase):
 
     def test_a_receipt_behind_a_missing_folder_and_dot_dot_is_refused_with_the_arguments(self):
         """r5 S1: nonexist/../r was found only when the receipt was written, after the seal."""
-        for number, place in enumerate(('nonexist/../r', '%s/nonexist/../r' % self.tmp, 'source/../nonexist/r',
-                                        '../%s-nonexist/r' % self.tmp.name)):
+        here = self.tmp / 'here'                        # it and ../nonexist both go away with the test
+        here.mkdir()
+
+        def task(name):
+            return self.run_program([sys.executable, shared.STAGE / 'stage.py', 'task', '--user', LANE, '--task', name,
+                                     '--receipt', self.receipt, self.source], cwd=str(here))
+
+        for number, place in enumerate(('nonexist/../r', '%s/nonexist/../r' % here, '../source/../nonexist/r',
+                                        '../nonexist/r')):
             with self.subTest(place):
                 before = self.state()
                 self.receipt = place
                 self.forget_calls()
-                ran = self.task(name='up%d' % number)
+                ran = task('up%d' % number)
                 self.assertEqual(self.calls('sudo'), [])
                 self.assertFalse((self.home / 'work' / ('up%d' % number)).exists(), 'a lane folder was sealed')
                 self.assertRefused(ran, 'is not a folder that is there')
                 self.assertEqual(self.state(), before)
-        self.receipt = 'source/../r'                    # a .. between folders that are there is fine
-        self.assertRan(self.task(name='up'))
+        self.receipt = '../source/../r'                 # a .. between folders that are there is fine
+        self.assertRan(task('up'))
         self.assertTrue((self.tmp / 'r').is_file())
+
+    def test_a_receipt_folder_that_is_not_there_is_refused_and_never_made(self):
+        """r8 point 3: a misspelled folder got the new receipt, and an older one in the right folder stayed usable."""
+        (self.tmp / 'stages').mkdir()
+        self.receipt = self.tmp / 'stages' / 'r'
+        self.assertRan(self.task(name='old'))
+        self.forget_calls()
+        before = self.state()
+        for number, place in enumerate(('stagse/r', './stagse/r', self.tmp / 'stagse' / 'r', 'stages/new/deep/r',
+                                        'stagse//r')):
+            for words in (['task', '--task', 'new%d' % number], ['into', '--dest', 'new%d' % number],
+                          ['into', '--dest', 'new%d' % number, '--keep-stage', 'stagse/S']):
+                with self.subTest(str(place), words=words):
+                    ran = self.program('stage.py', *words, '--user', LANE, '--receipt', place, self.source)
+                    self.assertEqual(self.calls('sudo'), [])
+                    self.assertRefused(ran, 'the receipt', 'is not a folder that is there')
+                    self.assertEqual(self.state(), before)
+        self.receipt = 'r'                              # no folder part: the current one
+        self.assertRan(self.task(name='here'))
+        self.assertTrue((self.tmp / 'r').is_file())
+
+    def assertSealedWithoutReceipt(self, ran, name, *words):
+        """The stage failed after the rename: the folder is named, and there is no receipt that the gate takes."""
+        job = self.home / 'work' / name
+        self.assertTrue((job / 'in' / 'TASK-x.md').is_file(), 'the stage failed too early')
+        self.assertEqual(ran.returncode, 1, ran.stderr)
+        self.assertFalse(ran.stdout)
+        self.assertNotIn('Traceback', ran.stderr)
+        self.assertNotIn('Exception ignored', ran.stderr)
+        for word in words:
+            self.assertIn(word, ran.stderr)
+        self.assertFalse(os.path.lexists(self.receipt), 'there is a receipt')
+        self.assertIn('%s has its final name, but there is no receipt for it' % job, ran.stderr.splitlines()[-1])
+        self.assertNotTyped(self.gate(dest='work/%s/in' % name), 'no receipt')
+
+    def test_a_stage_that_fails_after_the_rename_leaves_no_receipt_and_names_the_folder(self):
+        """r8 point 1: the private copy was removed after the receipt was written; when that failed, R was usable."""
+        if not hasattr(os, 'geteuid') or os.geteuid() == 0:
+            self.skipTest('root, or no os.geteuid to tell: root writes into a read-only folder')
+        scratch, shelf = self.tmp / 'scratch', self.tmp / 'shelf'
+        scratch.mkdir()
+        shelf.mkdir()
+        self.env['TMPDIR'] = str(scratch)
+        self.receipt = shelf / 'r'
+        for name, closed in (('the copy cannot be removed', scratch), ('the receipt cannot be written', shelf)):
+            with self.subTest(name):
+                self.forget_calls()
+                self.rules({'sudo3': {'before': 'chmod 500 %s' % shlex.quote(str(closed))}})
+                try:
+                    ran = self.task(name=closed.name)
+                finally:
+                    closed.chmod(0o700)
+                self.rules({})
+                self.assertSealedWithoutReceipt(ran, closed.name, 'Permission denied')
+                left = [str(path) for path in scratch.iterdir()]
+                if closed == scratch:
+                    self.assertEqual(len(left), 1)
+                    self.assertIn('the copy %s could not be removed' % left[0], ran.stderr)
+                    shutil.rmtree(left[0])
+                else:
+                    self.assertEqual(left, [])
+
+    def test_a_stage_whose_line_cannot_be_printed_voids_its_receipt(self):
+        """r8 point 1: the one line on stdout is all that comes after the receipt."""
+        def closed_pipe():
+            reader, writer = os.pipe()
+            os.close(reader)
+            return os.fdopen(writer, 'w')
+
+        cases = [('a pipe without a reader', closed_pipe, []),
+                 ('a closed stdout', None, ['sh', '-c', 'exec "$@" >&-', 'sh'])]
+        if os.path.exists('/dev/full'):
+            cases.append(('a full disk', lambda: open('/dev/full', 'w'), []))
+        for number, (what, opened, front) in enumerate(cases):
+            with self.subTest(what):
+                name = 'job%d' % number
+                void = Path(str(self.receipt) + '.void')
+                if void.exists():
+                    void.unlink()
+                argv = front + [sys.executable, shared.STAGE / 'stage.py', 'task', '--user', LANE, '--task', name,
+                                '--receipt', self.receipt, self.source]
+                if opened is None:
+                    ran = self.run_program(argv)
+                else:
+                    with opened() as stdout:
+                        ran = self.run_program(argv, stdout=stdout)
+                self.assertSealedWithoutReceipt(ran, name, 'the line on stdout could not be written')
+                self.assertTrue(void.is_file(), 'the receipt was not voided as an older one is')
+
+    def test_a_last_call_that_fails_after_the_rename_names_the_folder(self):
+        """r8 point 1: only the answer is lost, so the partial folder is gone and the folder has its final name."""
+        for number, rule in enumerate(({'end': 'bye\n'}, {'code': 1})):
+            with self.subTest(rule):
+                job = self.home / 'work' / ('job%d' % number)
+                self.forget_calls()
+                self.rules({'sudo3': rule})
+                ran = self.assertRefused(self.task(name=job.name))
+                self.assertTrue((job / 'in').is_dir())
+                self.assertIn('it has its final name %s already, and there is no receipt for it' % job, ran.stderr)
+                self.assertFalse(self.receipt.exists())
 
     def test_a_receipt_behind_a_link_and_dot_dot_is_refused_when_the_real_folder_is_closed(self):
         """r6 S1: sym/../r, where sym leads into a closed folder, was found only at the write, after the seal."""
@@ -413,10 +521,14 @@ class ReceiptTests(GateCase):
                                         '--receipt', 'sym/../r', *names, self.source], cwd=str(here))
                 self.assertRan(ran)
                 self.assertEqual(sorted(os.listdir(str(there))), ['r', 'sub'])
+                staged = self.home / 'work' / 'one' / 'in' if command == 'task' else self.home / 'two'
+                self.assertEqual(json.loads((there / 'r').read_text(encoding='utf-8')), {
+                    'schema': 'kit-stage-receipt-v1', 'user': LANE, 'dest': str(staged),
+                    'sums': shared.digest(staged / 'SHA256SUMS.stage'), 'files': 5})
                 self.assertEqual(os.listdir(str(here)), ['sym'])
 
     def test_a_folder_that_cannot_be_written_is_refused_with_the_arguments(self):
-        """r3 item 4 (S2, 2F-2): --keep-stage, or a receipt with missing folders, below a folder that is closed."""
+        """r3 item 4 (S2, 2F-2): --keep-stage, or a receipt in a missing folder, below a folder that is closed."""
         if not hasattr(os, 'geteuid') or os.geteuid() == 0:
             self.skipTest('root, or no os.geteuid to tell: root writes into a read-only folder')
         closed = self.tmp / 'closed'
@@ -437,7 +549,8 @@ class ReceiptTests(GateCase):
         with self.subTest('a missing folder of the receipt'):
             self.receipt = closed / 'new' / 'r'
             self.forget_calls()
-            self.assertRefused(self.task(name='jf'), 'the receipt', 'cannot be written in %s' % closed)
+            self.assertRefused(self.task(name='jf'), 'the receipt',
+                               '%s is not a folder that is there' % (closed / 'new'))
             self.assertEqual(self.calls('sudo'), [])
 
     def test_the_receipt_is_never_written_into_the_source(self):
@@ -607,6 +720,22 @@ class GateTests(GateCase):
         self.assertTrue(self.typed.exists())
         self.typed.unlink()
         self.assertNotTyped(self.gate(dest='work/job1/in'), 'no receipt')
+
+    def test_a_count_whose_find_or_tr_fails_is_refused(self):
+        """r8 point 6: the gate counts the files as the last call of a stage does."""
+        self.assertRan(self.task())
+        for name, when in (('find', "*' -type f -print0 '*"), ('tr', '*')):
+            with self.subTest(name):
+                path = self.env['PATH']
+                failed = self.fails_at_the_end(name, when)
+                ran = self.gate()
+                self.env['PATH'] = path
+                self.assertTrue((failed / 'ran').exists(), 'the stand-in did not fail')
+                if self.typed.exists():                 # this one typed: the next has to answer for itself
+                    self.typed.unlink()
+                    os.replace(str(self.receipt) + '.used', self.receipt)
+                    self.fail('the typer ran')
+                self.assertNotTyped(ran, 'could not be counted')
 
     def test_a_failed_sudo_or_a_noisy_answer_is_refused(self):
         self.assertRan(self.task())
