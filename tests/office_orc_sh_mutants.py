@@ -1,9 +1,10 @@
-"""Mutant runner for office-install/orc.sh (kittrial-kmzx).
+"""Mutant runner for office-install/orc.sh (kittrial-kmzx), and for the parent-death hook of office_dolt.py.
 
 Each mutant is one exact text change to a copy of orc.sh that breaks one property the tests in
 tests/test_office_orc_sh.py guard. The runner applies it, runs that test module against the copy
 (ORC_SH_UNDER_TEST), and expects it to FAIL. A mutant whose text is not found is reported, not
-skipped silently. Exit 0 only when the unmutated script passes and every mutant is killed.
+skipped silently. Exit 0 only when the unmutated script passes and every mutant is killed. DOLT_MUTANTS does the same
+with office_dolt.py and tests/test_office_dolt_parent_death.py (OFFICE_DOLT_UNDER_TEST).
 
     python3 tests/office_orc_sh_mutants.py [NAME ...]
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[1]
 ORC = KIT / 'office-install' / 'orc.sh'
+DOLT = KIT / 'office_dolt.py'
 
 # name: (property, [(old, new), ...])
 MUTANTS = {
@@ -200,7 +202,7 @@ MUTANTS = {
     'r2-O4-cleanup-failure-passes': ('item 11 (O4): a drill whose scratch was not deleted still says PASSED',
                                      [('    drill_end "$count projects restored, check PASSED" || exit 1', '    drill_end "$count projects restored, check PASSED" || exit 0')]),
     'r2-O4-no-interrupt-handler': ('item 11 (O4): an interrupted drill leaves its scratch runtime',
-                                   [("  trap 'drill_end \"FAILED: interrupted\"; exit 1' INT TERM HUP\n", '')]),
+                                   [("  trap 'drill_end \"FAILED: interrupted\"; exit 1' INT TERM HUP\n  \"$PY\"", '  "$PY"')]),
     'r2-O4-no-drill-port-default': ('item 11 (O4): an older orc.conf has no drill ports',
                                     [('DRILL_PORT=${DRILL_PORT:-7453}; DRILL_DBPORT=${DRILL_DBPORT:-13317}', ':')]),
     # kittrial-kmzx r2, after the full mutant run: four single mutants above survive because another check
@@ -413,19 +415,36 @@ MUTANTS = {
                           [('      child_stop "$DPID" 30\n', '      child_stop "$DPID" 30; dsr=$?\n'),
                            ('      [ -z "$CSKILL" ] || say "WARNING: the scratch',
                             '      [ $dsr -ne 137 ] || say "WARNING: the scratch')]),
-    'q2yk2-no-starting': ('P2: between the fork and DPID=$! the scratch service is not found',
-                          [('  DPREV=$!; DPID=starting\n', '  DPREV=$!; DPID=\n')]),
-    'q2yk2-old-pid': ('P3: before the fork the pid in $! (the warm-up child, long ended) is signalled',
-                      [('DPID=$!; [ "$DPID" != "$DPREV" ] || DPID=; fi\n', 'DPID=$!; fi\n')]),
     'q2yk2-25-seconds': ('P4: the limit is 25 seconds',
                          [('      child_stop "$DPID" 30\n', '      child_stop "$DPID" 25\n')]),
+    # kittrial-q2yk round 3: a signal around the start of the scratch service is noted.
+    'the-number-decides': ('P1: a scratch service with the number that $! held before is taken for the older process',
+                           [("  DSIG=; trap 'DSIG=yes' INT TERM HUP\n", '  DSIG=; DPREV=$!; DPID=starting\n'),
+                            ('    if [ -n "$DPID" ]; then\n',
+                             '    if [ "$DPID" = starting ]; then DPID=$!; [ "$DPID" != "$DPREV" ] || DPID=; fi\n'
+                             '    if [ -n "$DPID" ]; then\n')]),
+    'the-old-number-is-signalled': ('P2: before the fork the pid in $! (the warm-up child, long ended) is signalled',
+                                    [('    if [ -n "$DPID" ]; then\n', '    DPID=${DPID:-$!}\n    if [ -n "$DPID" ]; then\n')]),
+    'q2yk3-not-noted': ('P1: a signal between the fork and DPID=$! ends the drill before it knows its service',
+                        [("  DSIG=; trap 'DSIG=yes' INT TERM HUP\n", '  DSIG=\n')]),
+    'q2yk3-ignored': ('P1: around the start a signal is ignored, by the drill and by its service',
+                      [("  DSIG=; trap 'DSIG=yes' INT TERM HUP\n", "  DSIG=; trap '' INT TERM HUP\n")]),
+    'q2yk3-forgotten': ('P1: a noted signal does not end the drill',
+                        [('  [ -z "$DSIG" ] || { drill_end "FAILED: interrupted"; exit 1; }\n', '')]),
+}
+# The same for office_dolt.py.
+DOLT_MUTANTS = {
+    'only-parent-1-counts': ('P3: a child of a dead parent goes on when a subreaper adopted it',
+                             [('    if os.getppid() != parent:\n', '    if os.getppid() == 1:\n')]),
 }
 
 
 def run_tests(script):
-    """(exit code, the tests that failed) for the test module run against ``script``."""
-    env = dict(os.environ, ORC_SH_UNDER_TEST=str(script))
-    done = subprocess.run([sys.executable, '-m', 'unittest', 'tests.test_office_orc_sh'], cwd=str(KIT), env=env,
+    """(exit code, the tests that failed) for the test module of ``script`` (orc.sh or office_dolt.py) run against it."""
+    under, module = (('OFFICE_DOLT_UNDER_TEST', 'tests.test_office_dolt_parent_death') if script.name == DOLT.name
+                     else ('ORC_SH_UNDER_TEST', 'tests.test_office_orc_sh'))
+    env = dict(os.environ, **{under: str(script)})
+    done = subprocess.run([sys.executable, '-m', 'unittest', module], cwd=str(KIT), env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     return done.returncode, outcomes(done.stdout.decode(errors='replace'))
 
@@ -441,16 +460,17 @@ def outcomes(output):
 
 
 def main(names):
-    original = ORC.read_text()
+    names = names or list(MUTANTS) + list(DOLT_MUTANTS)
     status = 0
-    base, failed = run_tests(ORC)
-    print('baseline (unmutated orc.sh): %s %s' % ('PASS' if base == 0 else 'FAIL', ' '.join(failed)))
-    if base != 0:
-        status = 1
+    for script in [s for s, group in ((ORC, MUTANTS), (DOLT, DOLT_MUTANTS)) if any(name in group for name in names)]:
+        base, failed = run_tests(script)
+        print('baseline (unmutated %s): %s %s' % (script.name, 'PASS' if base == 0 else 'FAIL', ' '.join(failed)))
+        if base != 0:
+            status = 1
     with tempfile.TemporaryDirectory(prefix='orc-mutant-') as top:
-        for name in names or MUTANTS:
-            prop, changes = MUTANTS[name]
-            text = original
+        for name in names:
+            script, (prop, changes) = (DOLT, DOLT_MUTANTS[name]) if name in DOLT_MUTANTS else (ORC, MUTANTS[name])
+            text = original = script.read_text()
             missing = [old for old, _ in changes if text.count(old) != 1]
             if missing:
                 print('%-38s NOT APPLIED (text not found exactly once: %r)  %s' % (name, missing[0], prop))
@@ -458,7 +478,7 @@ def main(names):
                 continue
             for old, new in changes:
                 text = text.replace(old, new)
-            path = Path(top) / name / 'orc.sh'
+            path = Path(top) / name / script.name
             path.parent.mkdir()
             path.write_text(text)
             code, failed = run_tests(path)
