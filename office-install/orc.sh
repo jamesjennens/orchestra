@@ -537,6 +537,8 @@ rm_tree() {
 # on $BASE/orc.lock from its first state read to its last state write. A command run by the one holding it (take-over
 # runs  orc.sh start) inherits the open lock (descriptor 9) and the variable that names it; nothing else does: the
 # service and the warm-up are started with descriptor 9 closed, and systemd never passes it on. $1: seconds to wait.
+# The first command of all makes $BASE itself without the lock, since the lock lies in it; everything else happens under
+# the lock.
 lock_take() {
   if [ "${ORC_LOCK_HELD:-}" = "$LOCKF" ] && [ -e "/proc/$$/fd/9" ] && [ "/proc/$$/fd/9" -ef "$LOCKF" ]; then return 0; fi
   command -v flock > /dev/null 2>&1 || die "flock (util-linux) is needed for $LOCKF; install util-linux"
@@ -1045,29 +1047,46 @@ running_pid() {
   helper argv "$mpid" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config "$CFG" --port any --stop-seconds 5 && echo "$mpid"
 }
 # Which approval rule is on, from the settings file of the service and the data folder, not from orc.conf. The service
-# reads the settings file once, at its start, and the data folder at every request: so a settings file that was changed
-# after the start says nothing about the running service, and status says so. $1: the state of the service.
+# reads the settings file once, at its start, and the data folder when a request uses the rule: so a settings file that
+# was changed after the start says nothing about the running service, and status says so. It says "changed" only when it
+# knows both times and the file's is the later one; within one second it cannot tell. $1: the state of the service.
 approval_status() {
   spid=; [ "$1" = stopped ] || spid=$(running_pid 2>/dev/null)
-  own=$("$PY" -I -c 'import json, os, sys, time
+  own=$("$PY" -I -c 'import json, os, stat, sys, time
 path, state, pid = sys.argv[1:]
+rule, changed, started = "unknown", None, None
 try:
-    with open(path) as handle:
-        changed = os.fstat(handle.fileno()).st_ctime
-        rule = "on" if json.load(handle).get("approval_by_another_party") is True else "off"
-except (OSError, ValueError, AttributeError):
-    changed, rule = None, "unknown"
-since = "stopped"
-if state != "stopped":
-    try:
-        with open("/proc/%d/stat" % int(pid)) as handle:
-            ticks = int(handle.read().rpartition(")")[2].split()[19])
-        started = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf("SC_CLK_TCK")
-        since = "same" if changed is not None and changed < started else "changed"
-    except (OSError, ValueError, IndexError):
-        since = "unknown"
-print(rule, since)' "$CFG" "$1" "$spid" 2>/dev/null)
-  since=${own#* }; own=${own%% *}
+    # Looked at before it is opened: a pipe in its place would be waited for.
+    info = os.stat(path)
+    changed, what = info.st_ctime, "unread"
+    if not stat.S_ISREG(info.st_mode):
+        changed, what = None, "special"
+    else:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as handle:
+            changed = os.fstat(handle.fileno()).st_ctime
+            text = handle.read()
+        rule = "on" if json.loads(text).get("approval_by_another_party") is True else "off"
+        what = "ok"
+except FileNotFoundError:
+    changed, what = None, "missing"
+except (ValueError, AttributeError, RecursionError):
+    what = "damaged"
+except OSError:
+    pass
+try:
+    with open("/proc/%d/stat" % int(pid)) as handle:
+        ticks = int(handle.read().rpartition(")")[2].split()[19])
+    started = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf("SC_CLK_TCK")
+except (OSError, ValueError, IndexError):
+    pass
+if state == "stopped":
+    since = "stopped"
+elif changed is None or started is None or int(changed) == int(started):
+    since = "unknown"
+else:
+    since = "changed" if changed > started else "same"
+print(rule, since, what)' "$CFG" "$1" "$spid" 2>/dev/null)
+  what=${own##* }; since=${own#* }; since=${since%% *}; own=${own%% *}
   if grep -q installation-rule "$KIT/admin.py" 2>/dev/null; then
     ind=$("$PY" "$KIT/admin.py" --root "$RT" installation-rule status --rule independent_approval 2>/dev/null | "$PY" -I -c 'import json,sys
 try: print("on" if json.load(sys.stdin).get("on") is True else "off")
@@ -1076,20 +1095,32 @@ except ValueError: print("unknown")' 2>/dev/null)
     ind="unknown (this release cannot say)"
   fi
   keeps="a running service keeps the OWN_PARTY_RULE it was started with until it is started again (sh orc.sh stop, then  sh orc.sh start)"
-  case "$since" in
+  # What is wrong with the settings file, when something is.
+  case "$what" in
+    ok|'') what= ;;
+    missing) what="the settings file $CFG is missing" ;;
+    special) what="the settings file $CFG is no regular file" ;;
+    damaged) what="the settings file $CFG is damaged (it is no JSON object)" ;;
+    *) what="the settings file $CFG cannot be read" ;;
+  esac
+  case "$since${what:+ but}" in
     same) say "approval rules: OWN_PARTY_RULE $own, INDEPENDENT_APPROVAL ${ind:-unknown} (what the service runs with)" ;;
     stopped) say "approval rules: OWN_PARTY_RULE $own, INDEPENDENT_APPROVAL ${ind:-unknown} (in the settings file and the data folder; the service is not running)" ;;
+    'stopped but') say "approval rules: OWN_PARTY_RULE unknown, INDEPENDENT_APPROVAL ${ind:-unknown} (the service is not running): $what" ;;
     *)
       say "approval rules: OWN_PARTY_RULE ${own:-unknown} in the settings file, INDEPENDENT_APPROVAL ${ind:-unknown}"
-      if [ "$since" = changed ]; then say "the settings file was changed after the service was started: $keeps"
-      else say "it cannot be told when the service was started, so not whether it runs with that settings file: $keeps"; fi ;;
+      if [ "$since" = changed ]; then say "${what:+$what, and }the settings file was changed after the service was started: $keeps"
+      elif [ -n "$what" ]; then say "$what: $keeps"
+      else say "it cannot be told when the service was started, before or after the last change of the settings file, so not whether it runs with that file: $keeps"; fi ;;
   esac
   if [ "${ind%% *}" = on ] && [ "${INDEPENDENT_APPROVAL:-off}" != on ]; then
     say "INDEPENDENT_APPROVAL is on in the data folder although orc.conf does not say on: orc.sh never switches it off; an operator does, with  $(admin_cmd) coordinator-rules off --rule independent_approval --actor NAME"
   fi
 }
 # kittrial-rzpl: bd as setup leaves it, started as a person would, within BD_SECONDS and without orc.lock. Dies when it
-# cannot start, or gives no answer: KILLed at the limit (137), or ended by a signal that says nothing about bd. Not
+# cannot start, or gives no answer: KILLed at the limit (124, with --foreground), a timeout that could not run it (125), or
+# ended by a signal that says nothing about bd (128 and its number, up to 192). A bd that ends by itself with a number
+# from 129 to 192 cannot be told from one that a signal ended here; prepare has tried it just before, and can tell. Not
 # said here: that nothing was replaced, since prepare may have done it just before.
 BD_SECONDS=60
 bd_starts() {
@@ -1097,9 +1128,15 @@ bd_starts() {
   case $? in
     0) ;;
     126|127|132|134|135|136|139|159) die "the bd program in $RT/bin does not start on this machine" ;;
-    12[4-9]|1[3-9]?|2??) die "bd did not answer ($RT/bin/bd, tried for at most $BD_SECONDS seconds): run  sh orc.sh setup  again when the machine is less busy" ;;
+    124|125|129|1[3-8]?|19[0-2]) die "bd did not answer ($RT/bin/bd, tried for at most $BD_SECONDS seconds): run  sh orc.sh setup  again when the machine is less busy" ;;
     *) die "the bd program in $RT/bin does not start on this machine" ;;
   esac
+}
+# A program that setup called has failed, and has said why itself: setup ends without a sentence of its own. Only one that a
+# signal ended could not say it. $1: its exit code, $2: what it did.
+setup_ends() {
+  [ "$1" -le 128 ] || die "$2 was ended by a signal: run  sh orc.sh setup  again"
+  exit 1
 }
 hc() { [ -f "$CFG" ] || die "no settings file yet: run  sh orc.sh setup"; if [ "$MODE" = tunnel ]; then "$@"; else "$@" --config "$CFG"; fi; }
 release_file() {
@@ -1118,6 +1155,8 @@ write_config() {
   fi
   number PORT "$PORT"
   [ -d "$CFG" ] && die "$CFG is a folder, or a link to one, and the settings file belongs there: refused. Remove it by hand and run this again"
+  # A link is replaced below and never opened; anything else but a file would be waited for, or read as something else.
+  [ -L "$CFG" ] || [ ! -e "$CFG" ] || [ -f "$CFG" ] || die "$CFG is no regular file (a pipe, a socket or a device), and the settings file belongs there: refused. Remove it by hand and run this again"
   if [ "$MODE" != tunnel ]; then
     case "$ADDRESS" in ''|*[!A-Za-z0-9.:-]*) die "ADDRESS in orc.conf must be a host name or an address (letters, digits, dots, dashes and colons only)" ;; esac
   fi
@@ -1147,9 +1186,10 @@ write_config() {
   "$PY" -I -c "$CONFIG_PY" "$MODE" "$ADDRESS" "$PORT" "$RT" "$BASE" "${OWN_PARTY_RULE:-off}" "$SI" "$SH" > "$CFG.new" \
     && chmod 600 "$CFG.new" || die "could not write $CFG"
   # kittrial-rzpl: the same settings are not written again: status compares the time of their last change with the start.
+  # mv -f: without it mv asks at a terminal before it replaces a file of mode 400, and ends with 0 when the answer is no.
   if [ ! -L "$CFG" ] && cmp -s "$CFG.new" "$CFG" && [ "$(stat -c %a "$CFG" 2>/dev/null)" = 600 ]; then
-    rm -f "$CFG.new"
-  else mv "$CFG.new" "$CFG" || die "could not write $CFG"; fi
+    rm -f "$CFG.new" 2>/dev/null || say "WARNING: $CFG.new cannot be removed: remove it by hand ($CFG is as it should be)"
+  else mv -f "$CFG.new" "$CFG" || die "could not write $CFG"; fi
 }
 address_line() {
   case "$MODE" in
@@ -1512,13 +1552,13 @@ setup)
   lock_take
   mkdir -p "$BASE" "$LOGS" || die "cannot create $BASE"
   if [ -e "$IR/current" ]; then say "already installed; skipping install (use upgrade for a newer release)"
-  else "$INSTPY" "$HERE/office_release.py" install --archive "$REL" --sha256 "$SHA" --install-root "$IR" || die "install failed"; fi
-  "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || die "verify failed"
+  else "$INSTPY" "$HERE/office_release.py" install --archive "$REL" --sha256 "$SHA" --install-root "$IR" || setup_ends $? "the installation (office_release.py install)"; fi
+  "$INSTPY" "$HERE/office_release.py" verify --install-root "$IR" || setup_ends $? "the check of the release (office_release.py verify)"
   number DBPORT "$DBPORT"
   approval_word
   # kittrial-rzpl: prepare runs at every setup. It finishes a prepare that stopped halfway, and leaves a finished
   # data folder as it is (it checks the two programs again). It ends with 0 only when bd has started, within its limit.
-  "$PY" "$KIT/office_service.py" prepare --root "$RT" --db-port "$DBPORT" || die "prepare failed; run  sh orc.sh setup  again once the line above is dealt with"
+  "$PY" "$KIT/office_service.py" prepare --root "$RT" --db-port "$DBPORT" || setup_ends $? "the preparation of the data folder (office_service.py prepare)"
   bd_starts
   approval_apply "orc.sh setup"
   write_config

@@ -87,13 +87,13 @@ def runtime_lock(root):
 
 def _member(name, item, data, source):
     """The binary out of the pinned archive ``data``; one sentence when the archive cannot be read."""
-    member = item.get('member')
-    if member is not None and not isinstance(member, str):
+    member = item.get('member', name)                          # without one: the name of the program
+    if not member or not isinstance(member, str):
         raise SystemExit(f'{name}: versions.json names a member of the archive that is no text: the release is damaged. '
                          'Install the release again')
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
-            found = archive.getmember(member or name)          # without one: the name of the program
+            found = archive.getmember(member)
             if not found.isfile():
                 raise SystemExit('Expected a regular binary member')
             return archive.extractfile(found).read()
@@ -283,13 +283,16 @@ def _starts(path):
     """Try the bd ``path`` with ``--version``, in a scratch folder of its own under TMPDIR: the Trial. A trial that
     could not be made is NO_ANSWER. For bd only: dolt knows ``version``, not ``--version``."""
     scratch = None
+    # A TMPDIR that is set is the place, or the trial is not made: Python would look for another place by itself.
+    place = os.path.abspath(os.environ['TMPDIR']) if os.environ.get('TMPDIR') else None
     try:
         try:
-            scratch = Path(tempfile.mkdtemp(prefix='orchestra-start-check-'))
+            scratch = Path(tempfile.mkdtemp(prefix='orchestra-start-check-', dir=place))
             # A file, no pipe: a child that bd leaves behind cannot keep this waiting.
             said = open(str(scratch/'said'), 'w+b', buffering=0)
         except OSError as error:
-            return Trial(NO_ANSWER, f'it could not be tried, no scratch folder can be made: {_plain(error)}')
+            where = f' in {place}' if place else ''
+            return Trial(NO_ANSWER, f'it could not be tried, no scratch folder can be made{where}: {_plain(error)}')
         with said:
             trial = tried(lambda: subprocess.run(
                 [str(path), '--version'], stdout=subprocess.DEVNULL, stderr=said, stdin=subprocess.DEVNULL, check=True,
@@ -298,8 +301,9 @@ def _starts(path):
             if trial.answer == CANNOT:
                 said.seek(0)
                 trial = trial._replace(why=_words(said.read(4000)) or trial.why)
-                if not os.path.isdir(str(scratch)):            # its working folder: that says nothing about bd
-                    trial = Trial(NO_ANSWER, 'its scratch folder was removed while it was tried')
+            # Its working folder: without it, what bd did says nothing about bd, whatever its exit code.
+            if trial.answer != NO_ANSWER and not os.path.isdir(str(scratch)):
+                trial = Trial(NO_ANSWER, 'its scratch folder was removed while it was tried')
             return trial
     finally:
         for _ in range(50 if scratch else 0):
@@ -417,7 +421,7 @@ def _install(root, asset_dir):
     lock = json.loads(Path(__file__).with_name('versions.json').read_text())
     folder = _real_bin(root)
     left = folder/'.bd.new'                                    # of a trial that was killed; never what runs
-    if os.path.lexists(str(left)) and not left.is_dir():
+    if left.is_symlink() or os.path.lexists(str(left)) and not left.is_dir():      # a link goes, wherever it points
         os.unlink(str(left))
     trial = None
     for name in ('bd', 'dolt'):

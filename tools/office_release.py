@@ -309,10 +309,10 @@ def pin_of(lock, name, data):
 def vendored(lock, name, data):
     """The binary ``name`` out of its pinned archive (``member`` in versions.json, else the name itself)."""
     pin = pin_of(lock, name, data)
-    wanted = lock[pin].get('member')
-    if wanted is not None and not isinstance(wanted, str):
+    wanted = lock[pin].get('member', name)
+    if not wanted or not isinstance(wanted, str):
         raise ValueError('versions.json is damaged: the member of %s is no text' % pin)
-    return archive_member(data, wanted or name)
+    return archive_member(data, wanted)
 
 
 #: How a scratch directory is removed when a bundled binary leaves a detached child behind.
@@ -369,6 +369,36 @@ class NoAnswer(ValueError):
     """A program did not answer. That says something about the machine, not about the program or its release."""
 
 
+#: The errors that say the machine lacks something now: space, quota, open files, memory, a process.
+_NO_ROOM = (errno.ENOSPC, getattr(errno, 'EDQUOT', errno.ENOSPC), errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EAGAIN)
+
+
+def _not_tried(why):
+    return NoAnswer('it could not be tried, so its programs did not answer (%s): run it again when the machine has room '
+                    'for it' % why)
+
+
+@contextmanager
+def _trying():
+    """While an installed release is tried: when the machine lacks something, that is no fault of the release."""
+    try:
+        yield
+    except MemoryError:
+        raise _not_tried(os.strerror(errno.ENOMEM)) from None
+    except OSError as error:
+        if error.errno not in _NO_ROOM:
+            raise
+        raise _not_tried(plain(error)) from None
+
+
+def _scratch():
+    """The scratch folder of a trial."""
+    try:
+        return Path(tempfile.mkdtemp(prefix='office-release-verify-'))
+    except OSError as error:
+        raise _not_tried('no scratch folder can be made: %s' % plain(error)) from None
+
+
 def starts(label, path, arguments, scratch):
     """Start ``path`` with ``arguments``; return what it said, or raise saying why it cannot start here, or that it did
     not answer.
@@ -418,7 +448,9 @@ def start_vendored(kit, scratch):
         archives = {name: (kit/'vendor'/(name + '.tar.gz')).read_bytes() for name, _ in BINARIES}
         if not isinstance(lock, dict):
             raise ValueError('not an object')
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
+        if getattr(error, 'errno', None) in _NO_ROOM:
+            raise
         raise ValueError('Release lacks versions.json or a vendored bd or dolt archive') from None
     scratch.mkdir(parents=True, exist_ok=True)
     said = {}
@@ -765,6 +797,8 @@ def _installed_manifest(release):
     except FileNotFoundError:
         raise ValueError('the release has no manifest: %s is missing, so it is incomplete' % path) from None
     except OSError as error:
+        if error.errno in _NO_ROOM:
+            raise
         raise ValueError('its manifest cannot be read (%s)' % plain(error)) from None
     except (ValueError, RecursionError):
         raise ValueError('%s is not JSON: the release cannot be read' % path) from None
@@ -799,7 +833,7 @@ def _starts_as_installed(release, manifest):
         raise ValueError('Bundled Python executable missing')
     # Everything is started from a scratch directory of its own (it is HOME and the working
     # directory of what is started): nothing is written into the installed release.
-    scratch = Path(tempfile.mkdtemp(prefix='office-release-verify-'))
+    scratch = _scratch()
     try:
         result = starts('The bundled Python', executable, ['--version'], scratch)
         if not re.search(r'Python 3\.(1[0-9]|[2-9][0-9])\.', result):
@@ -932,13 +966,13 @@ def _installed_names(root):
 
 
 def _loads_the_service(release, manifest):
-    """The release's own Python imports the service modules from the release's own kit, or a ValueError says why not.
+    """The release's own Python imports the service modules from the release's own kit, or a ValueError says why not:
+    NoAnswer when it did not answer.
 
     -E -s -B: no PYTHONPATH or other PYTHON* setting and no user site-packages, so a module that the release lacks is
     not taken from somewhere else; and no byte code is written into the installed release."""
     python = release/'python-runtime'/_safe_path(manifest['python_executable'])
-    scratch = Path(tempfile.mkdtemp(prefix='office-release-verify-'))
-    wrong = ValueError
+    scratch, slow = _scratch(), None
     try:
         done = subprocess.run([str(python), '-E', '-s', '-B', '-c', 'import admin, office_service, http_service'],
                               cwd=str(release/'kit'), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -946,17 +980,19 @@ def _loads_the_service(release, manifest):
         said = [line.strip() for line in done.stdout.decode('utf-8', 'replace').split('\n') if line.strip()]
         code = done.returncode
         if code < 0 and -code not in _CANNOT_SIGNALS:
-            wrong = NoAnswer
+            slow = 'signal %d ended it before it answered' % -code
     except subprocess.TimeoutExpired:
-        code, said, wrong = None, ['it did not answer within 120 seconds'], NoAnswer
+        slow = 'no answer within 120 seconds'
     except OSError as error:
         code, said = None, [plain(error)]
         if error.errno not in _CANNOT_ERRORS:
-            wrong = NoAnswer
+            slow = 'it could not be started: %s' % said[0]
     finally:
         remove_scratch(scratch)
+    if slow:
+        raise NoAnswer('its own Python did not answer (%s): run it again when the machine is less busy' % slow)
     if code != 0:
-        raise wrong('its own Python cannot load the service (%s)' % ((said[-1] if said else 'it said nothing')[:300]))
+        raise ValueError('its own Python cannot load the service (%s)' % ((said[-1] if said else 'it said nothing')[:300]))
 
 
 def _usable_to_go_back(root, prior):
@@ -999,7 +1035,8 @@ def _rollback(args, root):
     # kittrial-rzpl: the release gone back to is checked BEFORE the first link. When it is damaged or cannot
     # start here, neither link changes.
     try:
-        _usable_to_go_back(root, prior)
+        with _trying():
+            _usable_to_go_back(root, prior)
     except NoAnswer as error:
         raise NoAnswer('Nothing was changed: %s' % plain(error)) from None
     except (OSError, ValueError) + DAMAGED as error:
@@ -1038,17 +1075,20 @@ def verify(args):
     if not current:
         raise ValueError('No current release')
     release = root/current
-    manifest = _installed_manifest(release)
-    python = release/'python-runtime'/_safe_path(manifest['python_executable'])
-    try:
-        _loads_the_service(release, manifest)
-    except ValueError as error:
-        raise ValueError('The current release, %s, cannot be used: %s' % (manifest['build_id'], error)) from None
-    scratch = Path(tempfile.mkdtemp(prefix='office-release-verify-'))
-    try:
-        said = start_vendored(release/'kit', scratch/'start-check')
-    finally:
-        remove_scratch(scratch)
+    with _trying():
+        manifest = _installed_manifest(release)
+        python = release/'python-runtime'/_safe_path(manifest['python_executable'])
+        try:
+            _loads_the_service(release, manifest)
+        except NoAnswer as error:
+            raise NoAnswer('The current release, %s: %s' % (manifest['build_id'], error)) from None
+        except ValueError as error:
+            raise ValueError('The current release, %s, cannot be used: %s' % (manifest['build_id'], error)) from None
+        scratch = _scratch()
+        try:
+            said = start_vendored(release/'kit', scratch/'start-check')
+        finally:
+            remove_scratch(scratch)
     print('release=%s source=%s python=%s' % (manifest['build_id'],
                                              manifest.get('source_commit'), python))
     for name, _ in BINARIES:

@@ -119,7 +119,9 @@ python3 tools/office_release.py build ... --bd-archive <BD_STATIC_TARBALL>   --d
   that the system had no room to start, or that a signal from outside ended, is not
   called one that cannot start: the refusal (exit code 1, nothing switched) says
   `bd did not answer (why): run it again when the machine is less busy`. `activate`
-  and `rollback` say the same.
+  and `rollback` say the same, and so do `verify` and `rollback` of the release's own
+  Python. When the machine has no room for the check itself (no scratch folder, disk,
+  memory or open files), they say that it could not be tried, and why.
 - `prepare` installs the bundled bd into a NEW runtime. A runtime that already
   has a bd keeps it, whichever pinned entry it is, as long as it starts: only a bd
   that cannot start here is replaced, by the other pinned build of the same

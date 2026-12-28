@@ -422,9 +422,9 @@ MUTANTS = {
                                 [('start "$UNITNAME.service" 9>&- ||', 'start "$UNITNAME.service" ||')]),
     # kittrial-rzpl round 3
     'the-file-speaks-for-the-service': ('P3: status takes changed settings for the rule of the running service',
-                                        [('changed < started else "changed"', 'changed < started else "same"')]),
+                                        [('since = "changed" if changed > started else "same"', 'since = "same"')]),
     'an-unknown-start-counts-as-known': ('P3: a start that cannot be told is not said',
-                                         [('        since = "unknown"\n', '        since = "same"\n')]),
+                                         [('    since = "unknown"\n', '    since = "same"\n')]),
     'setup-waits-for-bd-without-end': ('P2: the bd that setup starts has no limit',
                                        [('  timeout --foreground -s KILL "$BD_SECONDS" "$RT/bin/bd"', '  "$RT/bin/bd"')]),
     'bd-at-setup-holds-the-lock': ('a child that bd leaves behind holds orc.lock',
@@ -445,6 +445,36 @@ MUTANTS = {
     'start-goes-on-with-a-folder-as-settings': ('start passes over a folder in the place of the settings file',
                                                 [('  fi\n  write_config\n  managed && unit_ensure\n',
                                                   '  fi\n  [ -d "$CFG" ] || write_config\n  managed && unit_ensure\n')]),
+    # kittrial-rzpl round 3, addition 3
+    'fifo-at-config': ('P3: a pipe in the place of the settings file is opened, and waited for',
+                       [('  [ -L "$CFG" ] || [ ! -e "$CFG" ] || [ -f "$CFG" ] || die', '  true || die')]),
+    'status-opens-a-pipe': ('P3: status opens whatever stands in the place of the settings file',
+                            [('    if not stat.S_ISREG(info.st_mode):\n', '    if False:\n'),
+                             ('os.open(path, os.O_RDONLY | os.O_NONBLOCK)', 'os.open(path, os.O_RDONLY)')]),
+    'mv-asks-at-a-terminal': ('settings of mode 400 stay when mv asks and the answer is no',
+                              [('  else mv -f "$CFG.new" "$CFG"', '  else mv "$CFG.new" "$CFG"')]),
+    'unknown-time-says-changed': ('P2: status says changed when a time is not known',
+                                  [('elif changed is None or started is None or int(changed) == int(started):\n'
+                                    '    since = "unknown"\n', 'elif changed is None or started is None:\n    since = "changed"\n')]),
+    'the-same-second-is-told': ('P2: two times within one second are told apart',
+                                [(' or int(changed) == int(started):', ':')]),
+    'every-high-exit-code-is-no-answer': ('an exit code of the program itself is taken for no answer',
+                                          [('    124|125|129|1[3-8]?|19[0-2]) die', '    12[4-9]|1[3-9]?|2??) die')]),
+    'setup-says-it-twice': ('setup adds a sentence to the one of the program it called',
+                            [('  [ "$1" -le 128 ] || die "$2 was', '  false || die "$2 was')]),
+    'setup-is-silent-about-a-signal': ('nobody says why setup ended when a signal ended the program it called',
+                                       [('  [ "$1" -le 128 ] || die "$2 was', '  true || die "$2 was')]),
+    'a-temporary-file-stays-unsaid': ('a temporary settings file that cannot be removed is not named',
+                                      [('    rm -f "$CFG.new" 2>/dev/null || say', '    rm -f "$CFG.new" 2>/dev/null || true || say')]),
+    'systemd-names-any-process': ('the process that systemd names is taken for the service, whatever it runs',
+                                  [('  helper argv "$mpid" "$KIT/office_service.py" run --root "$RT" --logs "$LOGS" --config '
+                                    '"$CFG" --port any --stop-seconds 5 && echo "$mpid"', '  echo "$mpid"')]),
+    'only-ill-is-cannot-start': ('the other signals of a program that cannot run here are no answer',
+                                 [('    126|127|132|134|135|136|139|159) die', '    126|127|132) die')]),
+    'a-link-to-the-same-settings-stays': ('a link in the place of the settings file stays when its file says the same',
+                                          [('  if [ ! -L "$CFG" ] && cmp', '  if cmp')]),
+    'the-rights-of-the-settings-stay': ('the same settings keep other rights than 600',
+                                        [(' && [ "$(stat -c %a "$CFG" 2>/dev/null)" = 600 ]; then', '; then')]),
 }
 
 
