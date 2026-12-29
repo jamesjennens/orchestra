@@ -3,11 +3,11 @@
 This is a write boundary, independent of configurable policy rules and of the
 legacy reader trust decision. Dedicated lifecycle and operator paths bypass it.
 """
-import csv
 import re
 
 from lifecycle import DIMENSIONS, ENABLED, LIVE
-from reserved_comments import _bd_scan, _parse_go_bool, expand_bd_attachments, write_targets
+from reserved_comments import (UnreadableList, _bd_scan, _parse_go_bool, expand_bd_attachments, list_flag_values,
+                               write_targets)
 
 NAMES = frozenset((*DIMENSIONS, 'lifecycle-scope', ENABLED, LIVE))
 ADVICE = 'Use the dedicated lifecycle action (lifecycle.py record); no native write was attempted.'
@@ -31,16 +31,13 @@ def reserved_label(label):
 
 
 def labels(value):
-    # pflag StringSlice uses CSV, including quoted fields and repeated flags.
+    # The one reader of list flags, with this guard's own refusal.
     if not isinstance(value, str):
         refuse('an incomplete label value cannot be checked')
     try:
-        parsed = list(csv.reader([value], strict=True))
-    except (csv.Error, TypeError):
+        return [item.strip() for item in list_flag_values('--labels', value)]
+    except UnreadableList:
         refuse('an ambiguous label value cannot be checked')
-    if len(parsed) != 1:
-        refuse('an ambiguous label value cannot be checked')
-    return [item.strip() for item in parsed[0]]
 
 
 def event_shape(row):

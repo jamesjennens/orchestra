@@ -42,9 +42,9 @@ from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd
                                check_raw_request, comment_target, expand_bd_attachments,
                                first_reserved_label, is_record_anchor, label_guard_request,
                                operator_only_in_args, raw_file_flag_in_args,
-                               is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
+                               ID_LIST_FLAGS, list_flag_values, is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
                                reserved_label_in_args, refuse_http_actor, status_change_targets, title_change_targets,
-                               unresolved_bd_flags)
+                               unclear_words, unresolved_bd_flags, UnreadableList)
 from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_standing, descriptor_clock
 
 #: One warning per line on stderr (kittrial-5bb.197 review request 01a12894, item 6):
@@ -151,20 +151,8 @@ from field_limits import DESCRIPTION_MAX,DESCRIPTION_TOO_LONG,NOTES_MAX,NOTES_TO
 def _description_over_limit(args,attachments):
     # create/update only: an inline --description/-d value, or an attached --body-file text, over the bound.
     if not args or args[0] not in ('create','update'):return False
-    n=len(args)
-    for i,a in enumerate(args[1:],1):
-        if a=='--':break
-        if a.startswith('@attachment:'):
-            item=(attachments or {}).get(a.partition(':')[2])
-            if isinstance(item,dict) and item.get('flag')=='--body-file' and isinstance(item.get('text'),str) and len(item['text'])>DESCRIPTION_MAX:return True
-        elif a in ('--description','-d') and i+1<n and not args[i+1].startswith('@attachment:') and len(args[i+1])>DESCRIPTION_MAX:return True
-        else:
-            # pflag spellings with the value joined: --description=V, -d=V and -dV.
-            for lead in ('--description=','-d=','-d'):
-                if a.startswith(lead):
-                    if len(a)-len(lead)>DESCRIPTION_MAX:return True
-                    break
-    return False
+    return any(name in ('--description','-d','--body-file') and isinstance(value,str) and len(value)>DESCRIPTION_MAX
+               for name,value in bd_flag_values(args,attachments))
 
 
 def _notes_over_limit(args,attachments):
@@ -178,13 +166,48 @@ def _validate_bd_attachments(args,attachments):
     for a in args:
         if isinstance(a,str) and a.startswith('@attachment:'):
             item=(attachments or {}).get(a.partition(':')[2]) if isinstance(attachments,dict) else None
-            if not isinstance(item,dict) or item.get('flag') not in FILE_FLAGS or not isinstance(item.get('text'),str):
-                raise ValueError('Invalid attachment')
+            if not isinstance(item,dict) or not isinstance(item.get('flag'),str) or item['flag'] not in FILE_FLAGS or not isinstance(item.get('text'),str):
+                raise ValueError('Invalid attachment: it has a text, and the option it was attached for, one of %s'%', '.join(sorted(FILE_FLAGS)))
             # bd refuses an empty body file; refuse it here, before any native call, so the
             # caller gets a clear refusal and not an uncertain outcome (review 01a10352).
             if item['flag']=='--body-file' and not item['text'].strip():
                 raise ValueError('An attached description is empty; send an empty value inline to clear it')
 
+
+def _raw_command(request):
+    """The words and the attached texts of a raw bd request, once they can be read one way only.
+
+    Asked before bd is started for anything, so that a command that is refused for its words starts none, not even for
+    the read that settles who the caller is (kittrial-rtuv). It answers from the request alone.
+    """
+    args=request.get('args',[])
+    if not isinstance(args,list) or not args or any(not isinstance(a,str) or '\0' in a for a in args):raise ValueError('Refusing this command: Expected argument list, each argument a text. Nothing was written.')
+    if args[0] not in ALLOWED:
+        # Refused as always - only the ANSWER changed (kittrial-5bb.283): the old one pointed a
+        # worker at the installation operator's own host tool and gave it no commands at all.
+        outside_contributor_interface(args[0])
+    if [a for a in args if a!='--json'][:2]==['comments','list']:
+        # The native tool answers this with its whole usage text (kittrial-5bb.97).
+        raise ValueError('There is no `comments list`. Use `comments TASK` to list the comments of a task, and '
+                         '`comments add TASK ...` to add one.')
+    attachments=request.get('attachments',{})
+    _validate_bd_attachments(args,attachments)
+    unclear=unclear_words(args,attachments) or attachment_value_refusal(args,attachments)
+    if unclear is not None:raise ValueError('Refusing %s: %s. Nothing was written.'%(args[0],unclear))
+    # Identity/connection/file flags in every pflag spelling (short, joined,
+    # =value, boolean cluster) are operator-only. Shorthand knowledge is
+    # per-command, so -a is --assignee on list/ready/search/count/create/update
+    # but --author on `comments add`, -f is --force on close but --file on
+    # comments/create, and an unknown shorthand fails closed so `-rC`/`-uC`
+    # cannot switch project. `--` ends flag parsing, as in bd itself, so a body
+    # operand after it is not a flag.
+    flag=operator_only_in_args(args)
+    if flag is not None:
+        raise ValueError('Connection/identity/file configuration flags are operator-only'
+                         +('' if flag not in FILE_FLAGS|{'--reason-file'} else
+                           '. A path is not read on the server: give a reason as text, --reason=TEXT, and let the client '
+                           'send a file with --body-file, --design-file or --file. Nothing was written.'))
+    return args,attachments
 
 def _expand_bd_argv(args,attachments,tmp):
     _validate_bd_attachments(args,attachments)
@@ -2319,6 +2342,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # descriptor on every action, with or without --require-authority (review 01a10262).
     denied=http_actor_denial(request,authority_config)
     if denied is not None:return denied
+    raw=_raw_command(request) if request.get('action','bd')=='bd' else None
     # And a name WITHOUT that shape, sent by the web service with a descriptor, is written only
     # by a worker credential inside a namespace that is nobody else's (kittrial-5bb.184).
     denied=descriptor_actor_denial(request,authority_config,lambda rows=False,own=():reserved_actors(root,path,rows,own))
@@ -4843,24 +4867,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             rows=host_snapshot(rows, run=refresh_run, project=path)
             return {'returncode':0,'stdout':json.dumps(render(rows,path/'views',configured_operators(root),configured_verifiers(root)))+'\n','stderr':p.stderr+''.join(refresh_warnings)}
     if action!='bd':raise ValueError('Unknown action')
-    args=request.get('args',[])
-    if not isinstance(args,list) or not args or any(not isinstance(a,str) or '\0' in a for a in args):raise ValueError('Expected argument list')
-    if args[0] not in ALLOWED:
-        # Refused as always - only the ANSWER changed (kittrial-5bb.283): the old one pointed a
-        # worker at the installation operator's own host tool and gave it no commands at all.
-        outside_contributor_interface(args[0])
-    if args[:2]==['comments','list']:
-        # The native tool answers this with its whole usage text (kittrial-5bb.97).
-        raise ValueError('There is no `comments list`. Use `comments TASK` to list the comments of a task, and '
-                         '`comments add TASK ...` to add one.')
-    # Identity/connection/file flags in every pflag spelling (short, joined,
-    # =value, boolean cluster) are operator-only. Shorthand knowledge is
-    # per-command, so -a is --assignee on list/ready/search/count/create/update
-    # but --author on `comments add`, -f is --force on close but --file on
-    # comments/create, and an unknown shorthand fails closed so `-rC`/`-uC`
-    # cannot switch project. `--` ends flag parsing, as in bd itself, so a body
-    # operand after it is not a flag.
-    if operator_only_in_args(args) is not None:raise ValueError('Connection/identity/file configuration flags are operator-only')
+    args,attachments=raw
     # The reserved coordination/requirement label namespaces are written only
     # by coordination.py and requirement_records.py through their internal run
     # paths; the raw contributor bd path must not plant request:/
@@ -4871,11 +4878,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     label=reserved_label_in_args(args)
     if label==MERGE_SLOT_LABEL:raise ValueError('The label %s marks the merge slot of a project and is reserved: it is not added, removed or replaced on any task. Only `coordinate` writes it (merge-create restores it on a damaged slot).'%label)
     if label is not None:raise ValueError('Reserved coordination/requirement labels are operator-only; use the coordination request workflow (coordination.py) or the requirement command (requirement_records.py draft|revise); `open-item:` labels belong to open item records, which no command writes yet')
-    attachments=request.get('attachments',{})
-    _validate_bd_attachments(args,attachments)
-    bad_value_attachment=attachment_value_refusal(args,attachments)
-    if bad_value_attachment is not None:
-        raise ValueError('Refusing %s: %s. Nothing was written.'%(args[0],bad_value_attachment))
+    for flag,value in bd_flag_values(args):
+        if flag in ID_LIST_FLAGS:list_flag_values(flag,value)       # a list bd may read otherwise is refused here
     # bd 1.2.2 accepts the undocumented `create --label` alias of --labels, so a
     # table built only from --help missed a whole label-writing spelling. Every
     # accepted alias is now in the table above; an unresolvable create/update
@@ -5480,7 +5484,7 @@ def main():
             # and never on user payloads that happen to contain '[Errno ...]' (kittrial-5bb.570 r8).
             answer['fault']='os-error'
         import raw_lifecycle
-        if isinstance(e,raw_lifecycle.Refusal):
+        if isinstance(e,(raw_lifecycle.Refusal,UnreadableList)):
             answer['stderr']=f'ValueError: {e}\n'
         from review_workflow import CiGateRefusal, CoordinatorRuleRefusal, SameCommitChangesRequested
         if isinstance(e,CiGateRefusal):

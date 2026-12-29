@@ -221,7 +221,7 @@ class NativeLifecycleTests(fixture.RealBdLabelAliasTests):
         for flags, sentence in ((['--status=open'], 'editing a lifecycle event'),
                                 (['--assignee=worker-two'], 'editing a lifecycle event'),
                                 (['--labels=a,b'], 'unrecognized flag.*--labels=a,b.*no native write'),
-                                (['-la', '-lb'], 'configuration flags are operator-only')):
+                                (['-la', '-lb'], 'unrecognized flag -la.*no native write')):
             with self.subTest(flags=flags):
                 self.no_write(['update', fact['id'], *flags],
                               regex=sentence)
@@ -280,8 +280,11 @@ class NativeLifecycleTests(fixture.RealBdLabelAliasTests):
         self.assertEqual(answer['returncode'], 0, answer)
         self.assertIn('Reviewed:passed', json.loads(answer['stdout'])['labels'])
         for flags in (['--labels=a,reviewed:passed'], ['-la', '-lreviewed:passed'],
-                      ['-l', ' reviewed:passed '], ['-l', '\nreviewed:passed']):
+                      ['-l', ' reviewed:passed ']):
             self.no_write(['create', 'reserved label attempt', *flags])
+        # A line break is refused before the lifecycle guard, by the reader of list flags.
+        self.no_write(['create', 'reserved label attempt', '-l', '\nreviewed:passed'],
+                      regex='cannot be read for certain as a list.*Nothing was written')
 
     def test_incomplete_ambiguous_reads_refuse_and_guard_holds_project_lock(self):
         import raw_lifecycle
@@ -577,8 +580,8 @@ class NativeUpdateLabelSpellings(fixture.RealBdLabelAliasTests):
                     'args': ['update', created, *flags, '--json']})
                 self.assertEqual(result['returncode'], 0, result)
                 self.assertTrue(expected <= set(labels_now()), labels_now())
-        # A leading newline is NOT an accepted spelling: bd's own value parser
-        # refuses it, so the write fails and the row keeps its labels.
+        # A leading newline is NOT an accepted spelling here: bd itself drops the empty
+        # first line and writes the label, and the kit refuses the value before it runs bd.
         before = labels_now()
         with self.assertRaises(Exception):
             endpoint.execute(self.root, {

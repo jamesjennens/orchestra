@@ -499,40 +499,54 @@ def _short_flag_table(command, subcommand=None):
     return table
 
 
+def _joined_value(rest):
+    """The value of a short flag that has ``rest`` joined to its letter: one ``=`` before a value is dropped.
+
+    bd (pflag) drops it only when something follows it, so ``-t=x`` has the value ``x``, and ``-t==`` and ``-t=`` have
+    ``=``. A flag with something joined never takes the next argument.
+    """
+    return rest[1:] if len(rest) > 1 and rest[0] == '=' else rest
+
+
+#: The flags without a value that `bd dep` and `bd comments` know before the subcommand is found. --help is not among
+#: them: bd adds it to a command only when it runs it.
+_BOOL_FLAGS_BEFORE_A_SUBCOMMAND = (BD_GLOBAL_BOOL_FLAGS - {'--help', '-h'}) | {'--no-cycle-check'}
+
+
+def _subcommand_word(args):
+    """The word bd takes for the subcommand of ``args[0]``, or None when it finds none.
+
+    bd (cobra) looks for it before it knows the flags of the subcommand: a long flag without ``=``, or a dash and one
+    letter, takes the next argument with it unless it is a flag known to have no value. So `add` is the subcommand in
+    `dep -t list add A B` and in `comments -h A add TEXT`. An empty argument and a lone dash are passed over.
+    A token such as `-=x` names no flag and bd refuses it: None.
+    """
+    index = 1
+    while index < len(args):
+        token = args[index]
+        index += 1
+        if not isinstance(token, str) or token == '':
+            continue
+        if token == '--' or token.startswith('-='):
+            return None
+        if not token.startswith('-'):
+            return token
+        if '=' not in token and (len(token) == 2 or token.startswith('--')) \
+                and token not in _BOOL_FLAGS_BEFORE_A_SUBCOMMAND:
+            index += 1
+    return None
+
+
 def _dep_subcommand(args):
     """Alias-normalized subcommand of a `bd dep` invocation, or None.
 
     `bd dep <issue-id> --blocks <id>` puts a positional issue ID where a
     subcommand would be, so an operand that is not a known subcommand resolves
     to None: the parent table, the only place `-b` is defined. Flag values are
-    consumed so a value cannot be mistaken for the subcommand.
+    consumed as bd consumes them (``_subcommand_word``), so a value cannot be
+    mistaken for the subcommand.
     """
-    index = 1
-    while index < len(args):
-        token = args[index]
-        if not isinstance(token, str):
-            index += 1
-            continue
-        if token == '--':
-            return None
-        if len(token) > 1 and token.startswith('--'):
-            name, sep, _ = token.partition('=')
-            if name in BD_DEP_VALUE_LONG_FLAGS or name in BD_GLOBAL_VALUE_FLAGS:
-                index += 1 if sep else 2
-            else:
-                index += 1
-            continue
-        if len(token) > 1 and token.startswith('-'):
-            body = token[1:]
-            eq = body.find('=')
-            chars = body[:eq] if eq != -1 else body
-            if eq == -1 and 'C' in chars and chars.index('C') == len(chars) - 1:
-                index += 2
-            else:
-                index += 1
-            continue
-        return BD_DEP_SUBCOMMAND_ALIASES.get(token)
-    return None
+    return BD_DEP_SUBCOMMAND_ALIASES.get(_subcommand_word(args))
 
 
 def _bd_command_context(args):
@@ -575,6 +589,8 @@ def _classify_bd_flag(token):
     end = body.find('=')
     if end != -1:
         chars, attached = body[:end], True
+        if not chars:
+            return None                 # `-=x` names no flag, and bd refuses it
     else:
         chars, attached = body, False
     for index, ch in enumerate(chars):
@@ -664,6 +680,11 @@ def _comments_parts(args):
             'the body from the reserved-prefix guard; no native write was '
             'attempted. Place attachments after the subcommand.'
             % (before[0], subcommand))
+    if subcommand != 'add' and _subcommand_word(args) == 'add':
+        raise ValueError(
+            'Refusing comments request: a flag before the subcommand hides '
+            '`add` from this interface; no native write was attempted. Place '
+            'flags after `add`.')
     unknown = [token for kind, token in tokens if kind == 'unknown']
     if subcommand is None:
         if unknown:
@@ -692,7 +713,7 @@ OPERATOR_ONLY_LONG_FLAGS = {
     '--directory', '--db', '--repo', '--global', '--actor', '--author',
     '--profile', '--graph', '--config', '--metadata',
 }
-OPERATOR_ONLY_FILE_FLAGS = {'--file', '--body-file', '--design-file'}
+OPERATOR_ONLY_FILE_FLAGS = {'--file', '--body-file', '--design-file', '--reason-file'}
 OPERATOR_ONLY_SHORT_VALUE = {'a': '--author', 'C': '--directory', 'f': '--file'}
 
 
@@ -718,6 +739,8 @@ def operator_only_flag(token, command=None, subcommand=None):
     body = token[1:]
     end = body.find('=')
     chars = body[:end] if end != -1 else body
+    if not chars:
+        return token                    # `-=x` names no flag: ambiguous, as an unknown shorthand
     table = _short_flag_table(command, subcommand)
     for ch in chars:
         if table is None:
@@ -789,6 +812,8 @@ def _raw_file_flag_token(token, command, subcommand):
     body = token[1:]
     end = body.find('=')
     chars = body[:end] if end != -1 else body
+    if not chars:
+        return token
     table = _short_flag_table(command, subcommand)
     for ch in chars:
         if ch == 'f' and (command is None or command in ('comments', 'create')):
@@ -893,64 +918,72 @@ LABEL_WRITE_FLAGS = {
 }
 
 
-def _label_values(args):
-    """Label values written by create/update label flags in an argv list."""
-    command = args[0] if args and isinstance(args[0], str) else None
-    flags = LABEL_WRITE_FLAGS.get(command)
-    if not flags:
+#: The id flag bd reads as a list. The other flags that name rows are plain strings to bd, not lists, and quotes in
+#: them are part of the id: ``_id_pieces``.
+ID_LIST_FLAGS = ('--deps',)
+#: One entry of a list value: in double quotes, where a doubled quote is one quote, or without any quote.
+_LIST_ENTRY = re.compile(r'"((?:[^"]|"")*)"|([^",]*)')
+
+
+class UnreadableList(ValueError):
+    """A list flag's value that cannot be read for certain; ``reason`` is the sentence without its end."""
+
+    def __init__(self, flag, value):
+        value = value if isinstance(value, str) else repr(value)
+        self.reason = ('the value of %s cannot be read for certain as a list: %s; give one %s for each flag, without '
+                       'quotes or line breaks' % (flag, json.dumps(value[:80], ensure_ascii=True),
+                                                  'id' if flag in ID_LIST_FLAGS else 'label'))
+        super().__init__('Refusing this command: %s. Nothing was written.' % self.reason)
+
+
+def list_flag_values(flag, value):
+    """The entries bd reads from one value of a list flag, spaces kept, or raise ``UnreadableList``.
+
+    The one reader of such a value for every check (kittrial-rtuv). bd's flag parser (pflag StringSlice) takes the
+    value as CSV with Go's encoding/csv: a comma separates; an entry may stand in double quotes, a doubled quote
+    inside them is one quote, and only a comma or the end may follow the closing one; a quote anywhere else is an
+    error; an empty value has no entry. Of a value with several lines it keeps the first that is not empty. A line
+    break is refused here instead: what bd would drop is not what the caller wrote. Python's csv module is not
+    used, because it accepts a quote inside an unquoted entry, one after a space among them. None, a flag without
+    its value, has no entry; anything else that is not text is refused.
+    """
+    if value is None or value == '':
         return []
-    table = _short_flag_table(command)
-    values = []
-    index = 0
-    end_of_flags = False
-    while index < len(args):
-        token = args[index]
-        if not isinstance(token, str):
-            index += 1
-            continue
-        if end_of_flags:
-            index += 1
-            continue
-        if token == '--':
-            end_of_flags = True
-            index += 1
-            continue
-        if token.startswith('--'):
-            name, sep, value = token.partition('=')
-            if name in flags:
-                if sep:
-                    values.append(value)
-                else:
-                    index += 1
-                    if index < len(args) and isinstance(args[index], str):
-                        values.append(args[index])
-            index += 1
-            continue
-        if len(token) > 1 and token.startswith('-'):
-            body = token[1:]
-            end = body.find('=')
-            chars = body[:end] if end != -1 else body
-            attached = body[end + 1:] if end != -1 else None
-            for position, ch in enumerate(chars):
-                if ch == 'l' and command == 'create':
-                    if attached is not None and position == len(chars) - 1:
-                        values.append(attached)
-                    elif position < len(chars) - 1:
-                        values.append(chars[position + 1:])
-                    else:
-                        index += 1
-                        if index < len(args) and isinstance(args[index], str):
-                            values.append(args[index])
-                    break
-                spec = table.get(ch) if table else None
-                if spec == 'bool':
-                    continue
-                # A value-taking (or unknown) shorthand consumes the rest.
-                break
-            index += 1
-            continue
-        index += 1
-    return values
+    if not isinstance(value, str):
+        raise UnreadableList(flag, value)
+    if '\n' in value or '\r' in value:
+        raise UnreadableList(flag, value)
+    if '"' not in value:
+        return value.split(',')
+    entries, position = [], 0
+    while True:
+        found = _LIST_ENTRY.match(value, position)
+        quoted, plain = found.groups()
+        entries.append(plain if quoted is None else quoted.replace('""', '"'))
+        position = found.end()
+        if position == len(value):
+            return entries
+        if value[position] != ',':
+            raise UnreadableList(flag, value)
+        position += 1
+
+
+#: The other names bd takes for a type, in any case, and the type it stores. Every other name it takes as written.
+_TYPE_ALIASES = {'dec': 'decision', 'adr': 'decision', 'feat': 'feature', 'enhancement': 'feature'}
+
+
+def stored_type(value):
+    """The issue type bd stores for the ``--type`` a caller gave; a name bd refuses comes back as it is."""
+    return _TYPE_ALIASES.get(value.lower(), value) if isinstance(value, str) else value
+
+
+def _label_values(args):
+    """(flag, value) of each create/update label flag in an argv list, found by the shared scan (``_bd_scan``)."""
+    command = args[0] if args and isinstance(args[0], str) else None
+    if command not in LABEL_WRITE_FLAGS:
+        return []
+    flags, _, _ = _bd_scan(args, command)
+    return [(name, value) for name, value in flags if name in LABEL_WRITE_FLAGS[command] and isinstance(value, str)]
 
 
 def reserved_label(label):
@@ -1139,11 +1172,13 @@ def hide_records(rows):
 
 
 def reserved_label_in_args(args):
-    """First reserved-namespace label written by a create/update label flag."""
+    """First reserved-namespace label written by a create/update label flag.
+
+    Raises ``UnreadableList`` for a label value that cannot be read for certain."""
     if not isinstance(args, list):
         return None
-    for value in _label_values(args):
-        for part in value.split(','):
+    for flag, value in _label_values(args):
+        for part in list_flag_values(flag, value):
             label = reserved_label(part.strip())
             if label is not None:
                 return label
@@ -1327,6 +1362,8 @@ def attachment_value_refusal(args, attachments=None):
                         return ('%s does not take %s as its value; only --append-notes and --notes '
                                 'take a file attachment (--file or -f)'
                                 % (shown_token(flag_name), shown_token(att_flag)))
+                    if '\0' in item['text']:
+                        return 'the text attached for %s holds a NUL character, which no command can carry' % shown_token(flag_name)
             index += 2
             continue
         index += 1
@@ -1457,21 +1494,19 @@ def _bd_scan(args, command, *, value_slots=None):
             body = token[1:]
             end = body.find('=')
             chars = body[:end] if end != -1 else body
-            attached = body[end + 1:] if end != -1 else None
+            if not chars:
+                unknown.append(token)   # `-=x` names no flag
             position = 0
             while position < len(chars):
                 ch = chars[position]
                 spec = table.get(ch) if table else None
-                if spec is None:
-                    unknown.append(token)
+                if spec is None or body.startswith('test.', position):
+                    unknown.append(token)   # bd drops what begins with `-test.`: it is no --type
                     break
                 if spec == 'value':
-                    if attached is not None and position == len(chars) - 1:
-                        value = attached
-                        prefix = end + 2
-                    elif position < len(chars) - 1:
-                        value = body[position + 1:]
-                        prefix = position + 2
+                    if position < len(body) - 1:
+                        value = _joined_value(body[position + 1:])
+                        prefix = len(token) - len(value)
                     else:
                         has_next = index + 1 < len(args)
                         value = (args[index + 1]
@@ -1921,15 +1956,30 @@ def is_merge_slot_id(value):
     return isinstance(value, str) and MERGE_SLOT_ID.fullmatch(value) is not None
 
 
-def _id_pieces(value):
-    """The ids in a flag value such as ``blocks:a,b`` (a list, each perhaps ``type:id``)."""
+def _list_flag_ids(flag, value):
+    """The ids in a value of a flag bd reads as a list, or raise ``UnreadableList``."""
+    entries = list_flag_values(flag, value)
+    if not entries:
+        return []
+    if '"' in value and any('"' in entry or ',' in entry for entry in entries):
+        raise UnreadableList(flag, value)        # no id holds either, so what bd would make of it is not known
+    return _id_pieces(value, entries) if value.strip() else []
+
+
+def _id_pieces(value, entries=None):
+    """The ids in the value of a flag or operand that names rows, each perhaps ``type:id``.
+
+    ``entries`` are those of ``--deps``, the one list among them, already read. The others are plain strings to bd;
+    their value is split at each comma all the same, quotes kept, so that every piece must name a row, and a quoted
+    id names none and the write is refused."""
     pieces = []
-    for part in str(value).split(','):
+    for part in str(value).split(',') if entries is None else entries:
         part = part.strip()
         if part.startswith('external:'):
             continue
-        # An id holds no colon: in `blocks:pp-1` the id is what follows it.
-        pieces.append(part.rpartition(':')[2].strip())
+        # As bd reads `type:id`: the id is all that follows the first colon. One that holds a colon names no row.
+        kind, colon, rest = part.partition(':')
+        pieces.append(rest.strip() if colon else kind)
     return pieces
 
 
@@ -2001,7 +2051,7 @@ def _dep_targets(args, attachments):
             continue
         if len(token) > 1 and token.startswith('-'):
             # `-b ID`, `-bID`, `-b=ID` (the parent form's --blocks) and `-t TYPE`; nothing else names a row.
-            letter, rest = token[1], token[2:].lstrip('=')
+            letter, rest = token[1], _joined_value(token[2:])
             if letter == 'b':
                 if not rest:
                     rest = tokens[index] if index < len(tokens) and isinstance(tokens[index], str) else ''
@@ -2110,6 +2160,8 @@ def _read_writes(args, label):
             body = token[1:]
             cut = body.find('=')
             letters = body if cut == -1 else body[:cut]
+            if not letters:             # `-=x` names no flag, and bd refuses it
+                return 'the flag %s is not one this interface can resolve to tasks' % shown_token(token)
             value = '' if cut == -1 else body[cut + 1:]
             for position, letter in enumerate(letters):
                 name = guarded.get('-'+letter)
@@ -2121,6 +2173,86 @@ def _read_writes(args, label):
                 if short_table.get(letter) == 'value':
                     break
         index += 1
+    return None
+
+
+#: Said of an option that is not in the tables, or is none.
+NOT_KNOWN = ('unrecognized flag %s for `%s`, so no native write is attempted; check its spelling, and join a value that begins '
+             'with a dash to its option: --option=value')
+#: Said of an attached text where bd would take the name of its option, or of its file, for an ordinary word.
+NO_PLACE = ('an attached text stands %s, where no option can stand; put it after the subcommand, and before a `--`')
+#: Said where a command has no such option for a file.
+NO_FILE = '; where this command takes a text, give it in the command itself'
+
+
+def unclear_words(args, attachments=None):
+    """Why the words of a raw bd command cannot be told apart for certain, or None.
+
+    Every check reads a command for itself, and so does bd. They can only differ where a word that begins with a dash
+    may be the value of the option before it, or where the subcommand is not the first word. Neither is let through, so
+    each word means the same to every reader: up to a ``--``, a word that begins with a dash is an option, and nothing
+    else is one. Asked once, before the other checks (kittrial-rtuv). A value with a dash is joined to its option:
+    ``--title=-5 degrees``.
+
+    bd does not get the words as they stand here: each ``@attachment:N`` becomes the option it was attached for and the
+    name of a file. So an attached text is judged as that option, and stands only where an option can stand.
+    """
+    verb = label = args[0]
+    first = 1
+    if verb in ('comments', 'dep'):
+        while args[first:first + 1] == ['--json']:      # the one option taken before a subcommand
+            first += 1
+        rest = args[first:]
+        if rest and rest[0].startswith('@attachment:'):
+            return NO_PLACE % 'before the subcommand'
+        if rest and (not rest[0] or rest[0].startswith('-')):
+            return ('no native write is made with an option or an empty word before the subcommand; the word after `%s` '
+                    'must be the subcommand or a task, and options come after it' % verb)
+        word = rest[0] if rest else None
+        word = BD_DEP_SUBCOMMAND_ALIASES.get(word) if verb == 'dep' else word if word == 'add' else None
+        label = '%s %s' % (verb, word) if word else verb
+    known = set().union(WRITE_FLAGS.get(label, ()), READ_FLAGS.get(label, ()), BD_LONG_VALUE_FLAGS.get(label, ()),
+                        BD_LONG_BOOL_FLAGS.get(label, ()), BD_GLOBAL_VALUE_FLAGS, BD_GLOBAL_BOOL_FLAGS)
+    _, value_long, _ = _command_value_inventory(args)
+    letters = _short_flag_table(verb, label.partition(' ')[2] or None) or {}
+    waiting = None                                      # the option whose value the next word is
+    for at in range(first, len(args)):
+        word = args[at]
+        attached = word.startswith('@attachment:')
+        if attached and waiting is None:
+            word = ((attachments or {}).get(word.partition(':')[2]) or {}).get('flag') or '--file'
+            if word not in known if word.startswith('--') else letters.get(word[1:]) != 'value':
+                return '`%s` takes no attached text as its %s' % (label, shown_token(word)) + NO_FILE
+        elif not word.startswith('-'):
+            waiting = None
+        elif waiting is not None:
+            return ('the value of %s begins with a dash, and such a word is read as an option; join the two with an equals '
+                    'sign: --option=value' % waiting)
+        elif word == '--':
+            if any(later.startswith('@attachment:') for later in args[at:]):
+                return NO_PLACE % 'after a `--`'
+            return None
+        elif word.startswith('--'):
+            name, joined, _ = word.partition('=')
+            if name not in known:
+                if name in OPERATOR_ONLY_FILE_FLAGS:
+                    return '`%s` has no %s, and a path is not read on the server' % (label, name) + NO_FILE
+                return NOT_KNOWN % (shown_token(word), label)
+            waiting = name if name in value_long and not joined else None
+        else:
+            if word == '-' or word.startswith('-='):
+                return NOT_KNOWN % (shown_token(word), label)
+            for place, letter in enumerate(word[1:].partition('=')[0], 2):
+                kind = letters.get(letter)
+                if letter == 'f' and kind is None:
+                    return '`%s` has no -f, and a path is not read on the server' % label + NO_FILE
+                if kind is None or word.startswith('test.', place - 1):     # bd drops what begins with `-test.`
+                    return NOT_KNOWN % (shown_token(word), label)
+                if kind == 'value':
+                    waiting = '-' + letter if place == len(word) else None
+                    break
+    if waiting is not None:
+        return 'the option %s has no value' % waiting
     return None
 
 
@@ -2148,7 +2280,12 @@ def write_targets(args, attachments=None):
         if unknown and refusal is None:
             refusal = 'the flag %s is not one this interface can resolve to tasks' % shown_token(unknown[0])
         for name, value in flags:
-            if name in _ID_VALUE_FLAGS and isinstance(value, str) and value.strip():
+            if name in ID_LIST_FLAGS and isinstance(value, str):
+                try:
+                    targets += _list_flag_ids(name, value)
+                except UnreadableList as error:
+                    refusal = refusal or error.reason
+            elif name in _ID_VALUE_FLAGS and isinstance(value, str) and value.strip():
                 targets += _id_pieces(value)
         if command == 'create':
             ids = [value for name, value in flags if name == '--id']
@@ -2343,7 +2480,6 @@ def raw_comment_bodies(args, attachments):
     if not isinstance(attachments, dict):
         attachments = {}
     bodies = []
-    file_body = None
     # Transported file inputs arrive as @attachment: tokens.
     remaining = []
     for token in parts[1]:
@@ -2352,15 +2488,11 @@ def raw_comment_bodies(args, attachments):
             item = attachments.get(key)
             if isinstance(item, dict) and isinstance(item.get('text'), str):
                 bodies.append((item['text'], 'file-transport'))
-                if item.get('flag') in ('--file', '-f'):
-                    file_body = item['text']
         else:
             remaining.append(token)
-    # Positional body: the second operand after `comments add TASK`.
-    if file_body is None and len(remaining) >= 2:
-        token = remaining[1]
-        if isinstance(token, str):
-            bodies.append((token, 'positional'))
+    # Positional bodies: every operand after `comments add TASK`. bd stores one text and drops the others without a word:
+    # which one is bd's choice, so each is judged, beside an attached text too (kittrial-rtuv).
+    bodies.extend((token, 'positional') for token in remaining[1:] if isinstance(token, str))
     return bodies
 
 

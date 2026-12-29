@@ -281,10 +281,9 @@ class EndpointTests(unittest.TestCase):
                   ['dep', OTHER, '--blocks', SLOT], ['dep', 'remove', OTHER, SLOT], ['dep', 'relate', OTHER, SLOT],
                   ['create', 'a child', '--parent', SLOT, '--no-inherit-labels'],
                   ['create', 'x', '--deps', 'blocks:' + SLOT], ['update', OTHER, '--parent', SLOT],
-                  # The short spellings bd resolves to the same row, the lone dash among them.
+                  # The short spellings bd resolves to the same row.
                   ['update', 'merge-slot', '--title', 'x'], ['update', 'slot', '--title', 'x'],
                   ['comments', 'add', 'erge-slo', 'a note'], ['update', OTHER, 'slot', '--priority', '1'],
-                  ['update', '-', '--title', 'x'], ['comments', 'add', '-', 'a note'], ['dep', 'add', OTHER, '-'],
                   ['update', 'e-s', '--title', 'x'], ['update', 'pp-merge', '--title', 'x'])
         for args in writes:
             with self.subTest(args=args):
@@ -293,10 +292,17 @@ class EndpointTests(unittest.TestCase):
                 self.assertIn('Nothing but `coordinate` writes it', said)
                 self.assertIn('merge-create operation repairs a damaged slot', said)
 
+    def test_a_lone_dash_names_no_row(self):
+        # bd would find the slot with it. It is refused before that, as any word that is not clear (kittrial-rtuv).
+        for args in (['update', '-', '--title', 'x'], ['comments', 'add', '-', 'a note'], ['dep', 'add', OTHER, '-']):
+            with self.subTest(args=args):
+                self.assertIn('unrecognized flag', self.refused(args))
+        self.assertEqual(self.bd.reads, [])
+
     def test_a_slot_without_its_label_is_refused_the_same(self):
         self.bd.rows[0]['labels'] = []
         self.assertIn(SENTENCE, self.refused(['update', SLOT, '--title', 'x']))
-        self.assertIn(SENTENCE, self.refused(['comments', 'add', '-', 'a note']))
+        self.assertIn(SENTENCE, self.refused(['comments', 'add', 'slot', 'a note']))
         self.assertIn(SENTENCE, self.refused(['update', SLOT, '--claim']))
 
     def test_a_file_of_edges_that_names_the_slot_is_refused(self):
@@ -376,8 +382,8 @@ class EndpointTests(unittest.TestCase):
 
     def test_a_value_that_is_a_flag_is_not_an_id(self):
         # `--parent` swallows the next token as its value; bd would read it as a flag of the lookup.
-        said = self.refused(['update', OTHER, '--parent', '--json'])
-        self.assertIn('--json is not a task id', said)
+        self.assertIn('the value of --parent begins with a dash', self.refused(['update', OTHER, '--parent', '--json']))
+        self.assertIn('--json is not a task id', self.refused(['update', OTHER, '--parent=--json']))
         self.assertEqual(self.bd.reads, [])
 
     def test_a_failed_read_refuses_the_write(self):
