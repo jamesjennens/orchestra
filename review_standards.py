@@ -6899,6 +6899,8 @@ def inspect_review_git_prelock(
         return None
 
     task_id = clean_args[0]
+    if not task_id or task_id.startswith('-'):
+        return None                                     # no task: bd would read it as an option
     cid = payload.get('contribution')
     if not (isinstance(cid, str) and cid):
         return None

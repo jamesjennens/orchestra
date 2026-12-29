@@ -1953,14 +1953,17 @@ def _is_plain_dry_run(argv):
     """True only for an unambiguous ``--dry-run`` before any ``--`` terminator.
 
     Any ``--dry-run=VALUE`` spelling counts as a possible write, so a value such as
-    ``--dry-run=false`` can never be mistaken for a read.
+    ``--dry-run=false`` can never be mistaken for a read. A title or a note may be the text ``--dry-run``: the words are
+    read with their options (kittrial-rtuv), and what cannot be read for certain is a possible write.
     """
-    options = list(argv[1:])
-    if '--' in options:
-        options = options[:options.index('--')]
-    if any(isinstance(a, str) and a.startswith('--dry-run=') for a in options):
+    try:
+        from reserved_comments import _bd_scan
+        flags, _operands, unknown = _bd_scan(list(argv), argv[0])
+    except Exception:  # noqa: BLE001 - a scan that fails is no dry run
         return False
-    return '--dry-run' in options
+    given = [value for name, value in flags if name == '--dry-run']
+    whole = not unknown and all(value is not None for _name, value in flags)     # None: an option without its value
+    return whole and bool(given) and all(value is True for value in given)
 
 
 def _help_flags(argv):
@@ -1970,6 +1973,7 @@ def _help_flags(argv):
     VALUE. A token that is the value of another flag, or stands after ``--``, is not a
     flag. The inventories are the kit's own tables of bd's flags; a flag none of them
     knows makes the answer None, because its value could be what looks like the help flag.
+    So does an option without its value: bd refuses that command.
     """
     import reserved_comments as rc
     verb = argv[0]
@@ -2005,6 +2009,8 @@ def _help_flags(argv):
                 return None
         elif len(token) > 1 and token.startswith('-'):
             letters, joined, value = token[1:].partition('=')
+            if not letters:
+                return None                              # `-=x` names no flag, and bd refuses it
             for position, letter in enumerate(letters):
                 kind = table.get(letter)
                 if kind is None:
@@ -2015,7 +2021,7 @@ def _help_flags(argv):
                     break                                # else the rest of the token is its value
                 if letter == 'h':
                     found.append(value if joined and position == len(letters) - 1 else True)
-    return found
+    return found if index <= len(argv) else None         # past the end: the last option lacks its value
 
 
 def _asks_for_help(argv):
@@ -2084,7 +2090,7 @@ def is_mutating_invocation(argv):
         return _writes_rows(argv)
     if verb in READ_ONLY_BD_VERBS:
         return False
-    if verb in ('create', 'update') and _is_plain_dry_run(argv):
+    if verb == 'create' and _is_plain_dry_run(argv):         # bd's `update` has no such option
         # A validation preflight (`create ... --dry-run`) writes nothing, so a refusal
         # from it is a clean pre-effect failure, not an uncertain write.
         return False

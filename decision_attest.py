@@ -504,8 +504,11 @@ def gated_change(args):
 
     ``change`` is {'status': bool, 'type': value or None, 'add': [...], 'remove': [...], 'set': [...] or None}.
     ``targets`` is None when the scan is ambiguous or names no issue, which the guard refuses. Flags are read by the
-    same structural scan as the record-anchor guard, so no spelling of a flag is missed (reserved_comments)."""
-    from reserved_comments import _bd_scan, _moves_status_or_assignee, status_change_targets
+    same structural scan as the record-anchor guard, so no spelling of a flag is missed (reserved_comments), and the
+    labels by the one reader of list flags, which raises ``UnreadableList`` for a value it cannot read for certain. The
+    type is the one bd stores: it takes other names for some (``stored_type``)."""
+    from reserved_comments import (_bd_scan, _moves_status_or_assignee, list_flag_values, status_change_targets,
+                                   stored_type)
     if not isinstance(args, list) or not args or args[0] not in ('close', 'reopen', 'update'):
         return None
     if args[0] != 'update':
@@ -516,17 +519,20 @@ def gated_change(args):
               'type': None, 'add': [], 'remove': [], 'set': None}
     touched = change['status']
     for name, value in flags:
-        words = [word for word in str(value or '').split(',') if word]
         if name in ('--type', '-t'):
-            change['type'] = value
+            change['type'] = stored_type(value)
             touched = True
-        elif name == '--add-label':
+        if name not in ('--add-label', '--remove-label', '--set-labels'):
+            continue
+        # Spaces stay: bd keeps them on an update, so ` decision` is another label than `decision`.
+        words = [word for word in list_flag_values(name, value) if word]
+        if name == '--add-label':
             change['add'] += words
             touched = touched or 'decision' in words        # no other label starts or stops a decision
         elif name == '--remove-label':
             change['remove'] += words
             touched = touched or 'decision' in words
-        elif name == '--set-labels':
+        else:
             change['set'] = (change['set'] or []) + words
             touched = True
     if not touched and not unknown:

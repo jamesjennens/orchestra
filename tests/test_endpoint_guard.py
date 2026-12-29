@@ -618,12 +618,24 @@ class EndpointAssignmentTargetTests(_EndpointRootMixin, unittest.TestCase):
              mock.patch.object(endpoint, '_assignee_export_rows', return_value=[]) as export, \
              mock.patch.object(endpoint.subprocess, 'run', _rows_run([row])):
             for options in (['--description', 'Updated description'], ['--assignee', ''],
-                            ['--assignee='], ['-a', ''], ['-a='], ['-qa=']):
+                            ['--assignee='], ['-a', '']):
                 with self.subTest(options=options):
                     reply = self.bd(['update', 'pp-1', *options])
                     self.assertEqual(0, reply['returncode'], reply)
             roster.assert_not_called()
             export.assert_not_called()
+
+    def test_a_short_assignee_flag_that_ends_in_an_equals_sign_names_the_equals_sign(self):
+        row = {'id': 'pp-1', 'title': 'Fixture task', 'issue_type': 'task',
+               'status': 'open', 'assignee': 'fixture-worker', 'labels': [], 'comments': []}
+        for option in ('-a=', '-qa=', '-a=='):
+            with self.subTest(option=option), \
+                 mock.patch.object(endpoint, '_assignment_rosters', return_value=([], None)) as roster, \
+                 mock.patch.object(endpoint, '_assignee_export_rows', return_value=[]), \
+                 mock.patch.object(endpoint.subprocess, 'run', _rows_run([row])):
+                with self.assertRaisesRegex(ValueError, 'the web roster could not be read'):
+                    self.bd(['update', 'pp-1', option])
+                roster.assert_called_once()
 
     def test_lifecycle_row_refusals_precede_an_unreadable_assignee_roster(self):
         event = {'id': 'pp-event', 'title': 'State change: deployed → failed',

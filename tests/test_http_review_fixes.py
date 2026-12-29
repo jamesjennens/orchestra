@@ -2909,7 +2909,8 @@ class PreEffectValidationCase(unittest.TestCase):
 
     def test_plain_dry_run_preflight_is_not_a_write(self):
         self.assertFalse(is_mutating_invocation(['create', 'x', '--parent', 'p-1', '--dry-run']))
-        self.assertFalse(is_mutating_invocation(['update', 'task-1', '--status', 'open', '--dry-run']))
+        # bd's `update` has no `--dry-run` and refuses it: not a preflight (kittrial-rtuv).
+        self.assertTrue(is_mutating_invocation(['update', 'task-1', '--status', 'open', '--dry-run']))
         self.assertTrue(is_mutating_invocation(['create', 'x', '--dry-run=false']))
         self.assertTrue(is_mutating_invocation(['create', 'x', '--dry-run', '--dry-run=false']))
         self.assertTrue(is_mutating_invocation(['create', 'x', '--', '--dry-run']))
