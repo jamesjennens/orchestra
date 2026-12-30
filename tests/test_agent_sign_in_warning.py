@@ -3,6 +3,7 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from unittest import mock
 import http_auth
 import http_client
 import http_service
+from client import agent_key_ends_line
 from test_http_agents import AgentHarness, Response
 
 DAY = 86400
@@ -263,7 +265,7 @@ class AgentSignInWarning(AgentHarness):
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             self.assertEqual(0, http_client.main(args))
         self.assertEqual(json.dumps(who.data, indent=2) + '\n', stdout.getvalue())
-        self.assertEqual('Agent sign-in ends at %s (urgent).\n' % end, stderr.getvalue())
+        self.assertEqual(agent_key_ends_line(end, 'urgent') + '\n', stderr.getvalue())
 
         self.deadline(self.credential, 15)
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -282,6 +284,58 @@ class AgentSignInWarning(AgentHarness):
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertEqual(json.dumps(expected.data, indent=2) + '\n', proc.stdout)
         self.assertEqual('Agent sign-in ends at %s (urgent).\n' % end, proc.stderr)
+
+    def test_client_keeps_stdout_and_exit_status_when_stderr_is_missing_or_unwritable(self):
+        self.deadline(self.credential, 3)
+        who = self.request('GET', '/v1/sessions/current', token=self.key)
+        args = ['--base-url', 'http://127.0.0.1:%d' % self.port, '--token=' + self.key, 'whoami']
+        broken_write, broken_flush = mock.Mock(), mock.Mock()
+        broken_write.write.side_effect = OSError('synthetic stderr write failure')
+        broken_flush.flush.side_effect = OSError('synthetic stderr flush failure')
+        for stream in (None, broken_write, broken_flush):
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stream):
+                self.assertEqual(0, http_client.main(args))
+            self.assertEqual(json.dumps(who.data, indent=2) + '\n', stdout.getvalue())
+
+    @unittest.skipUnless(os.path.exists('/dev/full'), 'requires Linux /dev/full')
+    def test_full_stderr_does_not_change_exit_status_at_shutdown(self):
+        self.deadline(self.credential, 3)
+        who = self.request('GET', '/v1/sessions/current', token=self.key)
+        with open('/dev/full', 'wb') as full:
+            proc = subprocess.run([sys.executable, http_client.__file__, '--base-url',
+                                   'http://127.0.0.1:%d' % self.port, '--token=' + self.key, 'whoami'],
+                                  stdout=subprocess.PIPE, stderr=full, text=True, timeout=30)
+        self.assertEqual(0, proc.returncode)
+        self.assertEqual(json.dumps(who.data, indent=2) + '\n', proc.stdout)
+
+    def test_standalone_http_client_does_not_import_a_neighbouring_client_module(self):
+        end = self.deadline(self.credential, 3)
+        expected = self.request('GET', '/v1/sessions/current', token=self.key)
+        standalone = self.tmp_path / 'http_client.py'
+        shutil.copyfile(http_client.__file__, standalone)
+        (self.tmp_path / 'client.py').write_text('raise SystemExit(37)\n', encoding='utf-8')
+        proc = subprocess.run([sys.executable, '-E', str(standalone), '--base-url',
+                               'http://127.0.0.1:%d' % self.port, '--token=' + self.key, 'whoami'],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(json.dumps(expected.data, indent=2) + '\n', proc.stdout)
+        self.assertEqual(agent_key_ends_line(end, 'urgent') + '\n', proc.stderr)
+
+    def test_client_ignores_malformed_warning_headers(self):
+        args = ['--base-url', 'http://127.0.0.1:%d' % self.port, '--token=' + self.key, 'whoami']
+
+        def whoami(client):
+            client.on_key_ends('tomorrow; level=urgent')
+            client.on_key_ends('2026-12-31T17:00:00Z; level=unexpected')
+            return {'fixture': True}
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(http_client.Client, 'whoami', whoami), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(0, http_client.main(args))
+        self.assertEqual({'fixture': True}, json.loads(stdout.getvalue()))
+        self.assertEqual('', stderr.getvalue())
 
     def test_sessions_workers_and_unusable_agent_keys_get_no_warning_header(self):
         self.deadline(self.credential, 3)
