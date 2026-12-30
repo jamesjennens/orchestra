@@ -491,19 +491,32 @@ class ReservedComments(Both):
                     self.assertEqual(self.stored(), [])
         self.assertEqual(list((self.root / 'raw').iterdir()), [], 'refused before the body is put in a file')
 
+    def beside(self, words, flag, text):
+        """An attached file with other words beside it."""
+        return {'project': 'pp', 'actor': WORKER, 'action': 'bd', 'args': ['comments', 'add', TASK] + words + ['@attachment:0'],
+                'attachments': {'0': {'flag': flag, 'text': text}}}
+
     def test_an_attached_file_is_the_comment(self):
-        """The guard judges the file and not a text beside it, so the file is what is kept, as it was sent."""
+        """Beside an ordinary text the file is what is kept, as it was sent."""
         prose = 'Kind words.\nTwo lines, \u00e9 and all.'
         # A lone carriage return ends no line for the guard, so it must not be kept as one that does.
         lookalike = rw.PREFIX.rstrip('\n') + '\r{}'
         for flag in ('--file', '-f'):
-            for beside in ([], ['Words beside it.']) + tuple([body] for body in self.BODIES):
-                with self.subTest(flag=flag, beside=beside):
+            for words in ([], ['Words beside it.']):
+                with self.subTest(flag=flag, words=words):
                     for text in (prose, lookalike):
-                        self.assertIsNone(self.refusal(self.raw, {
-                            'project': 'pp', 'actor': WORKER, 'action': 'bd', 'args': ['comments', 'add', TASK] + beside +
-                            ['@attachment:0'], 'attachments': {'0': {'flag': flag, 'text': text}}}))
+                        self.assertIsNone(self.refusal(self.raw, self.beside(words, flag, text)))
                         self.assertEqual(self.stored()[-1], text)
+
+    def test_a_reserved_text_beside_an_attached_file_is_refused(self):
+        """The guard judges every text of the command, so nothing of it is kept."""
+        for flag in ('--file', '-f'):
+            for body in self.BODIES:
+                with self.subTest(flag=flag, body=body[:30]):
+                    request = self.beside([body], flag, 'Kind words.')
+                    self.assertIn('Refusing raw positional', str(self.refusal(self.raw, request)))
+                    self.assertEqual(self.refusal(self.raw, request), self.refusal(self.real, request))
+                    self.assertEqual(self.stored(), [])
 
     def test_a_request_without_an_actor_registers_no_plan(self):
         plan = worker_gate.body_for(worker_gate.payload_for('pp', TASK, WORKER, 'launch-1', 'c3' * 32, 4, 'Plan', '/x', 'd4' * 32))
