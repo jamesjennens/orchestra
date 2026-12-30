@@ -114,8 +114,7 @@ def _decode_history(raw, project, task, deadline):
             if type(count) is not int or count < 0:
                 raise ValueError('Missing comment count')
             counts[rid] = count
-            row.update(_comments=[], _dependents=0)
-            row.setdefault('_blocking_dependents', 0)
+            row['_comments'] = []
             agent_page_direct._check_row(row)
             for dep in row['_deps'] or ():
                 if (not set(agent_page_direct.DEPENDENCY_COLUMNS).issubset(dep) or dep['issue_id'] != rid

@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -43,6 +44,61 @@ def values(kind):
     if kind.startswith(('int', 'bigint', 'tinyint')):
         return [None, '', '0', '1', '紙']
     return [None, '', '0', '紙']
+
+
+@unittest.skipUnless(sys.platform == 'linux' and helpers.fixture.BD, 'Linux with real bd and dolt')
+class ClosedSources(helpers.RulesHelpers, unittest.TestCase):
+    def check_closed_sources(self, issue_type, links, expected_count):
+        import admin
+        created = self.r.bd('create', 'Open target', '--type', issue_type, '--json')
+        self.assertEqual(created.returncode, 0, created.stderr)
+        target = json.loads(created.stdout)['id']
+        sources = []
+        for link in links:
+            source = self.task('Closed source for ' + link)
+            sources.append(source)
+            added = self.r.bd('dep', 'add', source, target, '--type', link)
+            self.assertEqual(added.returncode, 0, added.stderr)
+            closed = self.r.bd('close', source, '--force')
+            self.assertEqual(closed.returncode, 0, closed.stderr)
+
+        # Wait for the ordinary index cut to pass the stored (rounded) times.
+        exported = {row['id']: row for row in self.rows() if row.get('_type') == 'issue'}
+        latest = max(exported[key]['updated_at'] for key in sources).replace('T', ' ').rstrip('Z')
+        db = admin.project_metadata_document(self.root, 'pp')['dolt_database']
+        projects = [('pp', db)]
+        stop = time.monotonic() + 15
+        while True:
+            clock = direct.batch_clock(direct.run_batch(self.root, direct.build_guard_batch(projects)))
+            cut = direct.index_time(clock)
+            if cut > latest:
+                break
+            self.assertLess(time.monotonic(), stop)
+            time.sleep(0.25)
+        batch = direct.build_batch(projects, {'pp': dict(t=cut, closed_open=[])})
+        answer = direct.run_batch(self.root, batch)
+        ids = [row['id'] for row in answer['pp/rows']]
+        self.assertIn(target, ids)
+        for source, link in zip(sources, links):
+            self.assertEqual(exported[source]['status'], 'closed')
+            self.assertNotIn(source, ids)
+            self.assertIn((link, target), [(d['type'], d['depends_on_id']) for d in exported[source]['dependencies']])
+        self.assertEqual(exported[target]['status'], 'open')
+        self.assertEqual(exported[target]['dependency_count'], 0)
+        self.assertEqual(exported[target]['dependent_count'], expected_count)
+        try:
+            rows = direct.export_rows(answer, 'pp')
+        except ValueError as exc:
+            self.fail('Direct project read refused: %s' % exc)
+        self.assertCountEqual([r['id'] for r in rows], ids)
+        for row in rows:
+            self.assertEqual(json.dumps(row, sort_keys=True), json.dumps(exported[row['id']], sort_keys=True))
+
+    def test_open_epic_with_omitted_closed_child(self):
+        self.check_closed_sources('epic', ['parent-child'], 0)
+
+    def test_open_task_with_omitted_blocking_and_related_sources(self):
+        self.check_closed_sources('task', ['blocks', 'related'], 1)
 
 
 @unittest.skipUnless(sys.platform == 'linux' and helpers.fixture.BD, 'Linux with real bd and dolt')
@@ -134,9 +190,6 @@ class ExportContract(helpers.RulesHelpers, unittest.TestCase):
                     direct.export_rows({'pp/rows': [row]}, 'pp')
             else:
                 valid.append(row)
-        target = next(row for row in valid if row['id'] == 'pp-end')
-        with self.subTest(case='unknown incoming edge types'), self.assertRaises(ValueError):
-            direct.export_rows({'pp/rows': [target]}, 'pp')
         result = direct.export_rows({'pp/rows': valid}, 'pp')
         self.assertCountEqual([r['id'] for r in result], [r['id'] for r in valid])
         for item in result:
@@ -219,6 +272,13 @@ class Guards(unittest.TestCase):
                 patch('briefing.time.monotonic', side_effect=[0, 0, 3]):
             self.assertIsNone(briefing._direct_history_rows(self.root, 'pp', 'pp-a'))
             self.run_sql.assert_called_once()
+
+    def test_missing_incoming_count_is_not_zero(self):
+        lines = history.answer('plain').splitlines(keepends=True)
+        issue = json.loads(bytes.fromhex(lines[1].decode()[2:]))
+        del issue['_blocking_dependents']
+        lines[1] = b'i:' + history.encode(issue) + b'\n'
+        self.refuse(b''.join(lines))
 
     def test_duplicate_comment_id(self):
         self.refuse(self.native(duplicate=True))

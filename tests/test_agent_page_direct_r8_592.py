@@ -19,7 +19,7 @@ import agent_page_direct as direct  # noqa: E402
 
 ROW = {'id': 'alpha-1', 'title': 't', 'status': 'open', 'priority': 2, 'issue_type': 'task',
        'created_at': '2026-12-04 10:00:00.000000', 'updated_at': '2026-12-04 10:00:00.000000',
-       '_labels': None, '_deps': None, '_comments': None, '_dependents': 0}   # r9: the projected keys are present
+       '_labels': None, '_deps': None, '_comments': None, '_blocking_dependents': 0}   # r9: the projected keys are present
 
 
 def answer(**over):
@@ -58,7 +58,7 @@ class Shapes(unittest.TestCase):
         # codexrev 4: a string labels aggregate, a boolean comments aggregate: 200, complete:true, the index replaced.
         for over in ({'_labels': 'x'}, {'_labels': True}, {'_labels': [7]}, {'_comments': True}, {'_comments': 'x'},
                      {'_comments': [7]}, {'_comments': [None]}, {'_deps': False}, {'_deps': 'x'}, {'_deps': [3]},
-                     {'_dependents': 'x'}):
+                     {'_blocking_dependents': 'x'}):
             with self.subTest(over=over), self.assertRaises(ValueError):
                 direct.export_rows(answer(**over), 'alpha')
 

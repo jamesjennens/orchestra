@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agent_page_direct as direct  # noqa: E402
 
 ROW = {'id': 'alpha-1', 'title': 't', 'status': 'closed', 'priority': 2, 'issue_type': 'task',
-       'created_at': '2026-12-04 10:00:00.000000', '_labels': None, '_deps': None, '_comments': None, '_dependents': 0}
+       'created_at': '2026-12-04 10:00:00.000000', '_labels': None, '_deps': None, '_comments': None, '_blocking_dependents': 0}
 COMMENT = {'id': 'c-1', 'issue_id': 'alpha-1', 'author': 'a', 'text': 't', 'created_at': '2026-12-04 10:00:00.000000'}
 
 
@@ -54,10 +54,12 @@ class Shoulds(unittest.TestCase):
             rows(dict(ROW, _comments=[{k: v for k, v in COMMENT.items() if k != 'author'}]))
 
     def test_the_dependents_count_is_an_integer(self):
-        self.assertEqual(['alpha-1'], [r['id'] for r in rows(dict(ROW, _dependents=3))])
-        for bad in (True, False, '3', 1.5, []):
+        result = rows(dict(ROW, _blocking_dependents=3))
+        self.assertEqual(['alpha-1'], [r['id'] for r in result])
+        self.assertEqual(3, result[0]['dependent_count'])
+        for bad in (None, -1, True, False, '3', 1.5, []):
             with self.subTest(dependents=bad), self.assertRaises(ValueError):
-                rows(dict(ROW, _dependents=bad))
+                rows(dict(ROW, _blocking_dependents=bad))
 
 
 if __name__ == '__main__':

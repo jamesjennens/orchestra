@@ -153,7 +153,8 @@ def _project_queries(pid, db, entry):
               ", '_deps', (SELECT JSON_ARRAYAGG({dep}) FROM {d}.`dependencies` x LEFT JOIN {d}.`issues` o "
               "ON o.`id` = x.`depends_on_issue_id` WHERE x.`issue_id` = i.`id`)"
               ", '_comments', (SELECT JSON_ARRAYAGG({com}) FROM {d}.`comments` c WHERE c.`issue_id` = i.`id`)"
-              ", '_dependents', (SELECT COUNT(*) FROM {d}.`dependencies` z WHERE z.`depends_on_issue_id` = i.`id`))"
+              ", '_blocking_dependents', (SELECT COUNT(*) FROM {d}.`dependencies` z WHERE z.`depends_on_issue_id` = i.`id` "
+              "AND z.`type` = 'blocks'))"
               ).format(d=d, dep=dep, com=_json_object(COMMENT_COLUMNS, 'c'))
     q.append("SELECT '{p}/rows' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i JOIN ({rows}) r ON r.`id` = i.`id`;".format(
         p=pid, o=nested, d=d, rows=rows))
@@ -300,8 +301,8 @@ def _clean(record, columns, datetimes=DATETIME_COLUMNS):
     return out
 
 
-#: The aggregates the rows statement projects for every issue (r9: each key must be present, its value may be null).
-PROJECTED_AGGREGATES = ('_labels', '_deps', '_comments', '_dependents')
+#: Every key must be present. Empty array aggregates may be null. COUNT always returns an integer.
+PROJECTED_AGGREGATES = ('_labels', '_deps', '_comments', '_blocking_dependents')
 #: The fields every issue row must carry, and their types (r8, codexrev 4): a row with only an id was read as a task.
 REQUIRED_ROW_FIELDS = (('title', str), ('status', str), ('priority', int), ('issue_type', str), ('created_at', str))
 
@@ -317,7 +318,7 @@ def _check_row(issue):
         if not isinstance(value, kind) or isinstance(value, bool):
             raise ValueError('A row without its %s' % field)
     # r9 (codexrev 1): the query projects every aggregate, so each key must be PRESENT; an absent key is not an explicit
-    # SQL null (which, like [], is a legitimately empty aggregate).
+    # SQL null (which, like [], is legitimate for an empty array aggregate).
     for field in PROJECTED_AGGREGATES:
         if field not in issue:
             raise ValueError('A row without its %s' % field)
@@ -332,8 +333,8 @@ def _check_row(issue):
         if any(not isinstance(comment.get(member), str) for member in ('id', 'issue_id', 'text', 'created_at')) or \
                 'author' not in comment or not isinstance(comment['author'], (str, type(None))):
             raise ValueError('A comment without its members')
-    dependents = issue['_dependents']
-    if dependents is not None and (not isinstance(dependents, int) or isinstance(dependents, bool)):
+    dependents = issue['_blocking_dependents']
+    if type(dependents) is not int or dependents < 0:
         raise ValueError('A malformed dependent count')
 
 
@@ -434,21 +435,12 @@ def _export_dependency(edge):
 
 def export_rows(answer, pid):
     """Assemble bd export rows. The Agents query additionally supplies the target status."""
-    from collections import Counter
     rows = answer.get('%s/rows' % pid) if isinstance(answer, dict) else None
     if not isinstance(rows, list):
         raise ValueError('The answer has no rows for this project')
-    incoming, blocking = Counter(), Counter()
-    for issue in rows:
-        _check_row(issue)
-        for edge in issue['_deps'] or ():
-            target = edge.get('depends_on_issue_id')
-            if target is not None:
-                incoming[target] += 1
-                if edge.get('type') == 'blocks':
-                    blocking[target] += 1
     out = []
     for issue in rows:
+        _check_row(issue)
         row = dict(_export_issue(issue), _type='issue')
         if issue['_labels']:
             row['labels'] = sorted(issue['_labels'])
@@ -459,20 +451,7 @@ def export_rows(answer, pid):
         if comments:
             row['comments'] = sorted(comments, key=lambda c: (c['created_at'], c['id']))
         row['dependency_count'] = sum(edge['type'] == 'blocks' for edge in deps)
-        # The Agents aggregate counts every type. An omitted source leaves its type unknown.
-        key = issue['id']
-        total = issue['_dependents'] or 0
-        if '_blocking_dependents' in issue:
-            count = issue['_blocking_dependents']
-            if type(count) is not int or count < 0:
-                raise ValueError('Invalid incoming block count')
-        elif total == incoming[key]:
-            count = blocking[key]
-        elif set(ISSUE_COLUMNS).issubset(issue):
-            raise ValueError('Incomplete incoming dependencies')
-        else:
-            count = total
-        row['dependent_count'] = count
+        row['dependent_count'] = issue['_blocking_dependents']
         row['comment_count'] = len(comments)
         out.append(row)
     return out

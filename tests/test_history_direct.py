@@ -30,7 +30,7 @@ def answer(text='text, "quotes", \r\n零'):
     d = direct
     row = dict.fromkeys(d.ISSUE_COLUMNS)
     row.update(id='pp-a', title='Example', issue_type='task', status='open', priority=2,
-               created_at='2026-10-01 00:00:00', _labels=['blue'], _deps=[], _count=1)
+               created_at='2026-10-01 00:00:00', _labels=['blue'], _deps=[], _blocking_dependents=0, _count=1)
     comment = dict(id='one', issue_id='pp-a', author='author', created_at=row['created_at'])
     comment['_bytes'] = len(text.encode())
     records = io.StringIO(newline='')

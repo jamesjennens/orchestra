@@ -112,10 +112,10 @@ class TheRows(unittest.TestCase):
                        'id': 'dep-uuid', 'depends_on_status': 'closed'}],
             '_comments': [{'id': 'c-1', 'issue_id': 'alpha-1', 'author': 'opusw', 'text': 'hello comment',
                            'created_at': '2026-12-03 18:47:54.000000'}],
-            '_dependents': 0}, {
+            '_blocking_dependents': 0}, {
             'id': 'alpha-2', 'title': 'blocker', 'status': 'open', 'priority': 0, 'issue_type': 'task',
             'created_at': '2026-12-03 18:47:38.000000', 'created_by': 'opusw', 'updated_at': '2026-12-03 18:47:38.000000',
-            '_labels': None, '_deps': [], '_comments': None, '_dependents': 1}]}
+            '_labels': None, '_deps': [], '_comments': None, '_blocking_dependents': 1}]}
         rows = direct.export_rows(answer, 'alpha')
         self.assertEqual([{
             '_type': 'issue', 'id': 'alpha-1', 'title': 'probe main', 'status': 'open', 'priority': 2, 'issue_type': 'task',
@@ -135,7 +135,7 @@ class TheRows(unittest.TestCase):
         # The real-shape probe against `bd export --all`: these six were the only difference (0 here, absent there).
         flags = {'compaction_level': 0, 'ephemeral': 0, 'is_template': 0, 'no_history': 0, 'pinned': 0, 'timeout_ns': 0}
         base = {'title': 't', 'issue_type': 'task', 'created_at': '2026-12-04 10:00:00.000000',   # r8/r9: required
-                '_labels': None, '_deps': None, '_comments': None, '_dependents': 0}
+                '_labels': None, '_deps': None, '_comments': None, '_blocking_dependents': 0}
         row = direct.export_rows({'alpha/rows': [dict(base, id='alpha-1', status='open', priority=0, **flags)]}, 'alpha')[0]
         self.assertEqual([], [k for k in flags if k in row])
         self.assertEqual(0, row['priority'])                   # priority 0 is written by bd export: kept
@@ -169,7 +169,7 @@ class TheJsonColumns(unittest.TestCase):
 
     def row(self, issue_meta, dep_meta):
         return {'alpha/rows': [{'id': 'alpha-1', 'status': 'open', 'priority': 2, 'metadata': issue_meta, 'title': 't',
-                                'issue_type': 'task', 'created_at': '2026-12-04 10:00:00.000000', '_labels': None, '_deps': None, '_comments': None, '_dependents': 0,
+                                'issue_type': 'task', 'created_at': '2026-12-04 10:00:00.000000', '_labels': None, '_deps': None, '_comments': None, '_blocking_dependents': 0,
                                 '_deps': [{'issue_id': 'alpha-1', 'depends_on_issue_id': 'alpha-2', 'type': 'blocks',
                                            'metadata': dep_meta, 'depends_on_status': 'open'}]}]}
 

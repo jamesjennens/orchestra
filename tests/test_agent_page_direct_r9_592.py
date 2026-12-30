@@ -1,8 +1,8 @@
 """kittrial-5bb.592 r9: codexrev's short delta REQUEST CHANGES on r8 (2026-12-05 08:33Z), the pure parts.
 
 comments-key-and-calendar (MUST):
-- the projected aggregate keys (_labels, _deps, _comments, _dependents) must be PRESENT: an absent key is not an
-  explicit SQL null; explicit null and [] stay valid;
+- the projected aggregate keys (_labels, _deps, _comments, _blocking_dependents) must be PRESENT: an absent key is not an
+  explicit SQL null. Only array aggregates accept null and [].
 - each comment carries its members (id, issue_id, text, created_at as strings; author a string or null): an empty
   object is refused;
 - the batch clock is a real calendar time (a leap day in a leap year passes; 2026-02-29 and 2026-04-31 do not).
@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agent_page_direct as direct  # noqa: E402
 
 ROW = {'id': 'alpha-1', 'title': 't', 'status': 'closed', 'priority': 2, 'issue_type': 'task',
-       'created_at': '2026-12-04 10:00:00.000000', '_labels': None, '_deps': None, '_comments': None, '_dependents': 0}
+       'created_at': '2026-12-04 10:00:00.000000', '_labels': None, '_deps': None, '_comments': None, '_blocking_dependents': 0}
 COMMENT = {'id': 'c-1', 'issue_id': 'alpha-1', 'author': 'a', 'text': 'Kind: contribution-review-v1', 'created_at':
            '2026-12-04 10:00:00.000000'}
 
@@ -29,7 +29,7 @@ class ProjectedKeys(unittest.TestCase):
     def test_an_absent_projected_key_is_refused_explicit_null_and_empty_are_not(self):
         self.assertEqual(['alpha-1'], [r['id'] for r in rows(dict(ROW))])
         self.assertEqual(['alpha-1'], [r['id'] for r in rows(dict(ROW, _labels=[], _deps=[], _comments=[]))])
-        for key in ('_labels', '_deps', '_comments', '_dependents'):
+        for key in ('_labels', '_deps', '_comments', '_blocking_dependents'):
             with self.subTest(absent=key), self.assertRaises(ValueError):
                 row = dict(ROW); row.pop(key)
                 rows(row)
