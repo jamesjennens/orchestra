@@ -5098,8 +5098,21 @@ def restore_destination_state(root,destination):
 #: ``restore_failure_notice`` can say what is true after it fails (kittrial-5bb.202 rev-2).
 MERGE_SLOT_STEP='merge-slot provisioning'
 
+# Retiring reserves the very name a same-name restore must keep.
+SAME_NAME_RECOVERY=('Do not retire the project or use this runtime for it again. '
+                    'Create a new, empty runtime, put the same backup set in its backups/ with its file '
+                    'times (cp -a), and run the same command there. The source backup was not modified.')
+
+def http_restore_recovery(args,subject):
+    """What to do when the project was restored but the HTTP state was not."""
+    if args.same_name:return SAME_NAME_RECOVERY
+    return ('To restore %s, run restore-new %s NEWNAME --restore-http-state --credentials %s into a NEW name; '
+            'the clone %s can then be retired (admin.py retire-project %s --actor OPERATOR --reason REASON, '
+            'with --force when it holds issues), and its name stays reserved: a retired name is never reused.'
+            %(subject,args.project,args.credentials,args.destination,args.destination))
+
 def restore_failure_notice(destination,error,state='partial',step='native restore',merge_slot=None,
-                           journals_restored=None,authority_note=None):
+                           journals_restored=None,authority_note=None,same_name=False):
     """What an operator must do after the native step of ``restore-new`` did not complete.
 
     ``state`` is ``restore_destination_state``'s answer: the notice says "partial" only
@@ -5129,22 +5142,22 @@ def restore_failure_notice(destination,error,state='partial',step='native restor
     retry_force=(' If it is refused because the half-restored DB has issues or the server is unreachable, '
                  'read its output and repeat it with --force.'
                  if state in ('partial','uninitialized') else '')
+    retry='restore-new again into another unused destination name; the source backup was not modified.'
     if state=='missing':
         return ('restore-new did not complete: %s. The directory of project %s is no longer there (it was moved '
                 'or retired while the restore ran), so nothing more was written: no re-point, no coordination '
-                'sidecar, no journals. Its database may hold restored data. Run restore-new again into another '
-                'unused destination name; the source backup was not modified.'%(cause,destination))
+                'sidecar, no journals. Its database may hold restored data. %s'
+                %(cause,destination,SAME_NAME_RECOVERY if same_name else 'Run '+retry))
     if state=='uninitialized':
+        advice=SAME_NAME_RECOVERY if same_name else 'Retire it with %s.%s Run %s'%(retire,retry_force,retry)
         return ('restore-new did not complete: %s. The directory projects/%s exists but the project was not '
                 'initialized, so it is not a working project: nothing was restored into it, and its database '
-                'may or may not have been created. Do not use it as a tracker. Retire it with %s.%s Run '
-                'restore-new again into another unused destination name; the source backup was not modified.'
-                %(cause,destination,retire,retry_force))
+                'may or may not have been created. Do not use it as a tracker. %s'%(cause,destination,advice))
     if state=='empty' and step!=MERGE_SLOT_STEP:
+        advice=SAME_NAME_RECOVERY if same_name else 'Retire it (%s) and run %s'%(retire,retry)
         return ('restore-new did not complete: %s. Project %s exists as an empty, working project: nothing '
                 'was restored into it (and its coordination sidecar, journals and operation journal were NOT '
-                'restored). Do not use it as a tracker. Retire it (%s) and run restore-new again into another '
-                'unused destination name; the source backup was not modified.'%(cause,destination,retire))
+                'restored). Do not use it as a tracker. %s'%(cause,destination,advice))
     if step==MERGE_SLOT_STEP:
         # This step runs LAST, after the re-point, the coordination sidecar and the journals
         # (kittrial-5bb.202 rev-3 item 1, review F1): so the clone really does hold the
@@ -5165,28 +5178,30 @@ def restore_failure_notice(destination,error,state='partial',step='native restor
         where=(merge_slot or {}).get('state')
         detail=(merge_slot or {}).get('detail')
         if where in ('missing','damaged'):
-            return ('restore-new did not complete: %s. %s Its merge slot is still %s: %s Run the merge-create '
-                    'coordination operation for %s, or retire it with %s.%s Run restore-new again into another '
-                    'unused destination name; the source backup was not modified.%s'
-                    %(cause,in_place,where,detail or 'the host read it as unusable.',destination,retire,retry_force,
-                      authority))
-        if where=='healthy':
-            return ('restore-new did not complete: %s. %s Its merge slot reads healthy, so the failure was in the '
-                    '%s step and not in the slot: nothing is left to mend, and merge-check and the read-only '
-                    'merge-slot-report are expected to agree. Confirm with merge-check before using it, or retire '
-                    'it with %s.%s Run restore-new again into another unused destination name; the source backup '
-                    'was not modified.%s'%(cause,in_place,MERGE_SLOT_STEP,retire,retry_force,authority))
-        return ('restore-new did not complete: %s. %s Whether it has a usable merge slot could not be read: the '
-                'same fault stopped the %s step, so this notice does not claim it is missing. Run merge-check for '
-                '%s, or the read-only merge-slot-report, and if it names the merge-create operation run that; else '
-                'retire it with %s.%s Run restore-new again into another unused destination name. The source backup '
-                'was not modified.%s'%(cause,in_place,MERGE_SLOT_STEP,destination,retire,retry_force,authority))
-    return ('restore-new did not complete: %s. Project %s exists but holds a partial restore (its '
-            'coordination sidecar, journals and operation journal were NOT restored). Preserve it for '
-            'inspection, do not use or back it up as a tracker, and run restore-new again into another '
-            'unused destination name; the source backup was not modified. While it stays in the runtime '
-            'its backup fails and the backup gate reports the runtime incomplete: retire it with %s.%s'
-            %(cause,destination,retire,retry_force))
+            message=('restore-new did not complete: %s. %s Its merge slot is still %s: %s Run the merge-create '
+                     'coordination operation for %s'
+                     %(cause,in_place,where,detail or 'the host read it as unusable.',destination))
+        elif where=='healthy':
+            message=('restore-new did not complete: %s. %s Its merge slot reads healthy, so the failure was in the '
+                     '%s step and not in the slot: nothing is left to mend, and merge-check and the read-only '
+                     'merge-slot-report are expected to agree. Confirm with merge-check before using it'
+                     %(cause,in_place,MERGE_SLOT_STEP))
+        else:
+            message=('restore-new did not complete: %s. %s Whether it has a usable merge slot could not be read: the '
+                     'same fault stopped the %s step, so this notice does not claim it is missing. Run merge-check for '
+                     '%s, or the read-only merge-slot-report, and if it names the merge-create operation run that'
+                     %(cause,in_place,MERGE_SLOT_STEP,destination))
+            if not same_name:
+                return message+('; else retire it with %s.%s Run restore-new again into another unused destination '
+                                'name. The source backup was not modified.%s'%(retire,retry_force,authority))
+        if same_name:return message+'.'+authority+' If you start over instead: '+SAME_NAME_RECOVERY
+        return message+', or retire it with %s.%s Run %s%s'%(retire,retry_force,retry,authority)
+    message=('restore-new did not complete: %s. Project %s exists but holds a partial restore (its '
+             'coordination sidecar, journals and operation journal were NOT restored). Preserve it for '
+             'inspection, do not use or back it up as a tracker'%(cause,destination))
+    gate='While it stays in the runtime its backup fails and the backup gate reports the runtime incomplete'
+    if same_name:return message+'. '+gate+'. '+SAME_NAME_RECOVERY
+    return message+', and run %s %s: retire it with %s.%s'%(retry,gate,retire,retry_force)
 
 def merge_slot_step_in_place(destination,journals_restored=None):
     """What the clone holds when the merge-slot provisioning step failed, as one sentence.
@@ -5260,14 +5275,17 @@ def recorded_authority_not_compared(root,source,args=None):
     actor=getattr(args,'actor',None)
     reason=getattr(args,'reason',None)
     commands=authority_regrant_commands(root,missing,unlisted,actor,reason)
+    retry=('In the new runtime, --restore-operators/--restore-verifiers re-establish the whole recorded list in one step.'
+           if getattr(args,'same_name',False) else
+           'Re-run restore-new into another unused destination name with --restore-operators/--restore-verifiers '
+           'to re-establish the whole recorded list in one step.')
     return ('The deployment-authority step runs AFTER this one, so it did not run either: the operators and '
             'verifiers the backup records were NOT compared (the "NOT restored: ..." line a complete restore prints '
             'was not printed) and NOT re-granted (--restore-operators/--restore-verifiers re-granted nothing). The '
             'backup records %s. Compare this installation with the backup:\n  admin.py --root %s backup-authority '
-            '%s\nRe-grant what you decide to with:\n  %s\n%sRe-run restore-new into another unused destination name '
-            'with --restore-operators/--restore-verifiers to re-establish the whole recorded list in one step.'
+            '%s\nRe-grant what you decide to with:\n  %s\n%s%s'
             %('; '.join(named),shlex.quote(str(root)),shlex.quote(source),'\n  '.join(commands),
-              authority_regrant_replace_note(actor,reason)))
+              authority_regrant_replace_note(actor,reason),retry))
 
 def provision_merge_slot(root,name):
     """Create the project's merge slot once, tolerating an existing slot.
@@ -9811,11 +9829,16 @@ def refuse_same_name_held(root,name,locked=None):
         projects=same_name_web_projects(root)
     except ValueError as error:
         raise ValueError(str(error).replace('Nothing was changed.',tail)) from None
-    for project in projects.values():
-        if project['name'].lower()==name.lower() \
-                    and project['archived'] is True:
+    for key,project in projects.items():
+        if not project['archived']:continue
+        # Registration uses the canonical name as the key. Only a service-generated
+        # id (http_auth.Service.create_project) leaves the name as our sole match.
+        display=project['name']
+        identity=display if re.fullmatch(r'proj_[0-9a-f]{16}',key) else key
+        if identity.lower()==name.lower():
+            label=name if display.lower()==name.lower() else '%s (display name: %r)'%(name,display)
             raise ValueError('restore-new --same-name: the web state of this runtime lists project %s as '
-                             'archived. Restore into a runtime that does not hold it. %s'%(name,tail))
+                             'archived. Restore into a runtime that does not hold it. %s'%(label,tail))
 
 def refuse_same_name_database(root,name):
     """kittrial-9oyn R6: the database server already holds a database for NAME (add-project names it NAME)."""
@@ -16537,7 +16560,7 @@ def _main():
                                 print(restore_failure_notice(args.destination,error,destination_state,step=step[0],
                                                              merge_slot=slot,
                                                              journals_restored=getattr(args,'journal_restored',None),
-                                                             authority_note=authority),
+                                                             authority_note=authority,same_name=args.same_name),
                                       file=sys.stderr)
                             raise
                         finally:
@@ -16548,13 +16571,8 @@ def _main():
                                  or ('SIGINT' if isinstance(error,KeyboardInterrupt) else type(error).__name__))
                     if args.restore_http_state:
                         print('The project %s was restored, but restore-new was stopped while its temporary Dolt '
-                              'was being stopped (%s): the HTTP state was NOT restored. To restore it, run '
-                              'restore-new %s NEWNAME --restore-http-state --credentials %s into a NEW name; '
-                              'the clone %s can then be retired (admin.py retire-project %s --actor OPERATOR '
-                              '--reason REASON, with --force when it holds issues), and its name stays reserved: '
-                              'a retired name is never reused.'
-                              %(args.destination,stop_reason,args.project,args.credentials,
-                                args.destination,args.destination),
+                              'was being stopped (%s): the HTTP state was NOT restored. %s'
+                              %(args.destination,stop_reason,http_restore_recovery(args,'it')),
                               file=sys.stderr)
                     else:
                         print('The project %s was restored, but restore-new was stopped while its temporary Dolt '
@@ -16604,14 +16622,10 @@ def _main():
                                'left as it was'%half)
                     else:
                         state='the HTTP state was NOT restored'
-                    print('The project %s was restored, but %s: %s.%s To restore the HTTP state, run restore-new %s '
-                          'NEWNAME --restore-http-state --credentials %s into a NEW name; the clone %s can then be '
-                          'retired (admin.py retire-project %s --actor OPERATOR --reason REASON, with --force when it '
-                          'holds issues), and its name stays reserved: a retired name is never reused.'
+                    print('The project %s was restored, but %s: %s.%s %s'
                           %(args.destination,state,str(error).rstrip('.'),
                             (' The live HTTP state before this restore is kept as %s (mode 0600).'%', '.join(map(str,kept)))
-                            if kept else '',
-                            args.project,args.credentials,args.destination,args.destination),
+                            if kept else '',http_restore_recovery(args,'the HTTP state')),
                           file=sys.stderr)
                     raise
         print('Restored only into the newly created project; retained original issue IDs. Never use this clone as a second live tracker.')

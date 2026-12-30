@@ -12,14 +12,17 @@ The real-bd round trip (T7) is in tests/test_restore_same_name_real_bd.py.
 """
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
@@ -82,6 +85,29 @@ class SameNameBase(unittest.TestCase):
         self.sql = sql.start()
         self.addCleanup(sql.stop)
 
+    def web_service(self):
+        import http_auth
+        store = http_auth.Store(self.root / 'http-state.json')
+        http_auth.Service.bootstrap_superuser(store, 'admin', 'fixture-password')
+        service = http_auth.Service(store)
+        return service, service.authenticate(service.login('admin', 'fixture-password')['session_token'])
+
+    def web_project(self, project_id, display):
+        """Write disposable web state through the two project writers, with no HTTP server."""
+        import http_service
+        service, principal = self.web_service()
+        if project_id is None:
+            project_id = service.create_project(principal, display)['id']
+            self.assertRegex(project_id, r'^proj_[0-9a-f]{16}$')
+        else:
+            # Run the registration callback locally. Only the canonical existence probe
+            # and the route's HTTP response/audit machinery are outside this fixture.
+            handler = SimpleNamespace(service=service, backend=SimpleNamespace(project_exists=lambda pid: True),
+                                      _usable=lambda view: view, _mutate=lambda ctx, route, pid, action, **kw: action())
+            http_service.ApiHandler._project_register(handler, SimpleNamespace(principal=principal),
+                                                      {'project_id': project_id, 'name': display})
+        return lambda: service.archive_project(principal, project_id)
+
     def family_bytes(self):
         found = {}
         for path in sorted(self.backups.rglob('*')):
@@ -106,7 +132,195 @@ class SameNameBase(unittest.TestCase):
                 admin.main()
             finally:
                 self.created = created
+                self.stderr = err.getvalue()
         return out.getvalue(), err.getvalue(), created
+
+
+class WebProjectIdentity(SameNameBase):
+    def check_project(self, project_id, display, *, archived, refused):
+        archive = self.web_project(project_id, display)
+        if archived:
+            archive()
+        (self.backups / 'gamma').mkdir()
+        try:
+            self.run_restore('--same-name', source='gamma', destination='gamma')
+        except ValueError as error:
+            self.assertTrue(refused, str(error))
+            self.assertIn('project gamma', str(error))
+            self.assertIn('archived', str(error))
+            self.assertRegex(str(error), LOCKS_INTERFACE + '$')
+            if display.lower() != 'gamma':
+                self.assertIn(display, str(error))
+            self.created.assert_not_called()
+        else:
+            self.assertFalse(refused, 'archived project gamma was accepted')
+            self.created.assert_called_once()
+
+    def test_archived_registration_matches_its_key(self):
+        self.check_project('gamma', 'Gamma project', archived=True, refused=True)
+
+    def test_archived_registration_does_not_block_its_display_name(self):
+        self.check_project('delta', 'gamma', archived=True, refused=False)
+
+    def test_archived_generated_id_matches_its_display_name(self):
+        self.check_project(None, 'Gamma', archived=True, refused=True)
+
+    def test_live_registration(self):
+        self.check_project('gamma', 'Gamma project', archived=False, refused=False)
+
+    def test_live_registration_sharing_the_display_name(self):
+        self.check_project('delta', 'gamma', archived=False, refused=False)
+
+    def test_live_generated_id(self):
+        self.check_project(None, 'Gamma', archived=False, refused=False)
+
+    def test_only_exact_generated_ids_use_the_display_name(self):
+        service, principal = self.web_service()
+        for pid in ('proj_1', 'proj_0123456789abcdeg', 'proj_0123456789abcdef0', 'proj_0123456789ABCDEF',
+                    'PROJ_0123456789abcdef'):
+            service.create_project(principal, 'gamma', pid)
+            service.archive_project(principal, pid)
+        try:
+            admin.refuse_same_name_held(self.root, 'gamma')
+        except ValueError as error:
+            self.fail(str(error))
+        service.create_project(principal, 'Other', 'GAMMA')
+        service.archive_project(principal, 'GAMMA')
+        with self.assertRaisesRegex(ValueError, 'project gamma.*Other'):
+            admin.refuse_same_name_held(self.root, 'gamma')
+
+
+STEPS = ('add-project', 'native restore', 're-point and coordination', admin.MERGE_SLOT_STEP,
+         'task files', 'restore marker')
+STATES = ('missing', 'uninitialized', 'empty', 'partial')
+
+
+def slot_states(state, step):
+    if step == admin.MERGE_SLOT_STEP and state in ('partial', 'empty'):
+        return ('missing', 'damaged', 'healthy', 'unreadable')
+    return (None,)
+
+
+class OrdinaryRestoreNotices(unittest.TestCase):
+    def test_text_matches_the_base_for_each_state(self):
+        # SHA-256 of the NUL-separated UTF-8 notices from 0298d15c, in the order below.
+        expected = {
+            'missing': '5d6d2d984246dcab3750744ff58cd425ad858ed36bc4d588f2740d9158c70f17',
+            'uninitialized': 'd6c5582fcbdc62b5a27e2d78462e27fba909bb216ab725c120ae5aae9d440249',
+            'empty': 'a1415e560cdbab025dad28444286cea754357bfa9bb6566a9dfac7183285e175',
+            'partial': '752dd1fe589a13bf48c778bc91b707e680b77d290806e3d6e474c29d50607e53',
+        }
+        with patch.object(admin, 'missing_operators', return_value=['operator']), \
+                patch.object(admin, 'missing_verifiers', return_value=['verifier']):
+            authority = admin.recorded_authority_not_compared('ROOT', NAME)
+        for state in STATES:
+            with self.subTest(state=state):
+                notices = [admin.restore_failure_notice(NAME, error, state, step, {'state': slot}, journals, authority)
+                           for step in STEPS for slot in slot_states(state, step)
+                           for journals in (True, False, None)
+                           for error in (RuntimeError(), KeyboardInterrupt(), subprocess.TimeoutExpired('bd', 1))]
+                digest = hashlib.sha256('\0'.join(notices).encode('utf-8')).hexdigest()
+                self.assertEqual(digest, expected[state])
+
+
+class SameNameFailureNotices(SameNameBase):
+    def assert_recovery(self, text):
+        self.assertNotIn('another unused destination name', text)
+        self.assertNotIn('NEWNAME', text)
+        self.assertNotIn('retire-project', text)
+        self.assertNotRegex(text.lower().replace('do not retire the project', ''), r'\bretire\b|can then be retired')
+        self.assertIn('Do not retire the project or use this runtime for it again. '
+                      'Create a new, empty runtime, put the same backup set in its backups/ with its file '
+                      'times (cp -a), and run the same command there. The source backup was not modified.', text)
+
+    def test_recovery_for_every_state_and_step(self):
+        facts = {'missing': 'no longer there', 'uninitialized': 'not a working project',
+                 'empty': 'an empty, working project', 'partial': 'holds a partial restore'}
+        checks = {'missing': 'Run the merge-create', 'damaged': 'Run the merge-create',
+                  'healthy': 'Confirm with merge-check', 'unreadable': 'Run merge-check'}
+
+        def fail(*args, **kwargs):
+            raise RuntimeError('stopped')
+
+        def finish(root, args, snapshot, current):
+            current[0] = step
+            args.sidecar_restored = True
+            args.journal_restored = False
+            fail()
+
+        for step in STEPS:
+            for state in STATES:
+                for slot in slot_states(state, step):
+                    with self.subTest(step=step, state=state, slot=slot), \
+                            patch.object(admin, 'write_restore_marker'), \
+                            patch.object(admin, 'native_restore', side_effect=fail if step == 'native restore' else None), \
+                            patch.object(admin, 'finish_restore', side_effect=finish), \
+                            patch.object(admin, 'restore_destination_state', return_value=state), \
+                            patch.object(admin, 'project_merge_slot_state', return_value={'state': slot}), \
+                            patch.object(admin, 'missing_operators', return_value=['operator']), \
+                            patch.object(admin, 'missing_verifiers', return_value=['verifier']):
+                        with self.assertRaisesRegex(RuntimeError, 'stopped'):
+                            create = fail if step == 'add-project' else lambda *a, **k: None
+                            self.run_restore('--same-name', add_project=create)
+                        text = self.stderr
+                        self.assert_recovery(text)
+                        self.assertIn(step, text)
+                        if slot:
+                            # What mends this runtime comes first, the commands for its operators too.
+                            mend, _, _ = text.partition('. If you start over instead: Do not retire')
+                            self.assertNotEqual(mend, text)
+                            for part in (checks[slot], 'operation journal starts empty', 'NOT re-granted',
+                                         'operators add operator', 'verifiers add verifier'):
+                                self.assertIn(part, mend)
+                            self.assertEqual(text.count('The source backup was not modified.'), 1)
+                        else:
+                            self.assertIn(facts[state], text)
+
+    def test_ordinary_web_failures_keep_the_original_advice(self):
+        @contextlib.contextmanager
+        def stopped(root, **options):
+            yield
+            if shutdown:
+                raise RuntimeError('stopped')
+
+        for shutdown, destination in ((True, 'beta'), (False, 'gamma')):
+            with self.subTest(shutdown=shutdown), patch.object(admin, 'prepare_http_state_restore'), \
+                    patch.object(admin, 'temporary_office_dolt', stopped), \
+                    patch.object(admin, 'restore_http_state', side_effect=RuntimeError('stopped')), \
+                    self.assertRaisesRegex(RuntimeError, 'stopped'):
+                self.run_restore('--restore-http-state', '--credentials', 'keep', destination=destination)
+            reason = ('restore-new was stopped while its temporary Dolt was being stopped (stopped): '
+                      'the HTTP state was NOT restored. To restore it' if shutdown else
+                      'the HTTP state was NOT restored: stopped. To restore the HTTP state')
+            self.assertEqual(self.stderr, (
+                'The project %s was restored, but %s, run restore-new alpha NEWNAME --restore-http-state '
+                '--credentials keep into a NEW name; the clone %s can then be retired (admin.py retire-project '
+                '%s --actor OPERATOR --reason REASON, with --force when it holds issues), and its name stays '
+                'reserved: a retired name is never reused.\n' % (destination, reason, destination, destination)))
+
+    def test_stopped_while_shutting_down_before_web_restore(self):
+        @contextlib.contextmanager
+        def stop(*args, **kwargs):
+            yield
+            raise RuntimeError('stopped')
+
+        with patch.object(admin, 'prepare_http_state_restore'), patch.object(admin, 'temporary_office_dolt', stop), \
+                self.assertRaisesRegex(RuntimeError, 'stopped'):
+            self.run_restore('--same-name', '--restore-http-state', '--credentials', 'keep')
+        self.assertIn('HTTP state was NOT restored', self.stderr)
+        self.assert_recovery(self.stderr)
+
+    def test_web_restore_stopped_after_json(self):
+        error = RuntimeError('stopped')
+        error.http_state_json_restored = 'state.json'
+        error.http_state_kept = ['kept.json']
+        with patch.object(admin, 'prepare_http_state_restore'), \
+                patch.object(admin, 'restore_http_state', side_effect=error), \
+                self.assertRaisesRegex(RuntimeError, 'stopped'):
+            self.run_restore('--same-name', '--restore-http-state', '--credentials', 'keep')
+        self.assertIn('HALF restored', self.stderr)
+        self.assertIn('kept.json', self.stderr)
+        self.assert_recovery(self.stderr)
 
 
 class Refusals(SameNameBase):
@@ -165,15 +379,14 @@ class Refusals(SameNameBase):
         self.assert_refused(r'^Project name alpha is retired \(retired/alpha-20261222T000000Z\)', '--same-name')
 
     def test_r5_an_archived_web_project_of_that_name(self):
-        (self.root / 'http-state.json').write_text(json.dumps(
-            {'schema_version': 1, 'projects': {'proj_1': {'name': 'Alpha', 'archived': True}}}), encoding='utf-8')
+        archive = self.web_project(None, 'Alpha')
+        archive()
         self.assert_refused(r'^restore-new --same-name: the web state of this runtime lists project alpha as '
                             r'archived\. Restore into a runtime that does not hold it\. ' + LOCKS_INTERFACE + '$',
                             '--same-name')
 
     def test_r5_a_live_web_registration_of_that_name_is_not_a_refusal(self):
-        (self.root / 'http-state.json').write_text(json.dumps(
-            {'schema_version': 1, 'projects': {'proj_1': {'name': NAME, 'archived': False}}}), encoding='utf-8')
+        self.web_project(None, NAME)
         self.run_restore('--same-name')
         self.created.assert_called_once()
 
@@ -399,23 +612,20 @@ class HeldCopyR2(SameNameBase):
 class ArchivedNameUnderTheLockR2(SameNameBase):
     """kittrial-9oyn r2 SN2: the archived-name check runs under the office lock and refuses unusable state."""
 
-    def archive_when_locked(self, state):
+    def test_an_archive_written_before_the_lock_is_seen_under_it(self):
+        archive = self.web_project('gamma', 'Gamma project')
+        (self.backups / 'gamma').mkdir()
         real = admin.office_service_lock
 
         def lock(root, **options):
             fd = real(root, **options)
-            # Written after any check before the lock, while this restore holds it: a late archive.
-            (root / 'http-state.json').write_text(json.dumps(state), encoding='utf-8')
+            archive()
             return fd
-        return patch.object(admin, 'office_service_lock', side_effect=lock)
 
-    def test_an_archive_written_before_the_lock_is_seen_under_it(self):
-        state = {'schema_version': 1, 'projects': {'proj_1': {'name': NAME, 'archived': True}}}
-        with self.archive_when_locked(state), \
-                self.assertRaisesRegex(ValueError, r'^restore-new --same-name: the web state of this runtime lists '
-                                                   r'project alpha as archived\. Restore into a runtime that does '
-                                                   r'not hold it\. ' + LOCKS_BACKUP + '$'):
-            self.run_restore('--same-name')
+        with patch.object(admin, 'office_service_lock', side_effect=lock), \
+                self.assertRaisesRegex(ValueError, r'project gamma.*Gamma project.*' +
+                                       LOCKS_BACKUP.replace('alpha', 'gamma') + '$'):
+            self.run_restore('--same-name', source='gamma', destination='gamma')
         self.created.assert_not_called()
         self.assertFalse((self.root / 'restore-held').exists())
 
