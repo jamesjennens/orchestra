@@ -11465,9 +11465,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 found.append({'task': task.get('id'), 'title': task.get('title')})
         return found[:bound], len(found) > bound
 
+    _READ_MISS = object()
+
     def _cached_read(self, kind, project_id, load, shared=False):
         """One canonical read per request, optionally reused across requests.
 
+        With ``load=None``, reuse hits as usual but return ``_READ_MISS`` on a miss.
         Within a request a read of ``(kind, project_id)`` happens once. With ``shared``
         and a backend ``READ_CACHE_SECONDS`` above zero, the result is also kept in the
         server's small read cache for that long, keyed by the *principal* (user id and
@@ -11499,6 +11502,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             if hit is not None and hit[0] > now and (len(hit) < 3 or hit[2] == usable):
                 memo[(kind, project_id)] = hit[1]
                 return hit[1]
+        if load is None:
+            return self._READ_MISS
         result = load()
         memo[(kind, project_id)] = result
         if ttl and self.read_cache is not None:
@@ -24775,7 +24780,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self.backend.task_detail(pid, tid)
             if pid not in batches:
                 batches[pid] = {}
-                batches[pid] = self.backend.task_details(pid, groups[pid])
+                # This task just missed. Probe its siblings with the same
+                # expiry and usability checks, retaining hits for this request.
+                missing = [t for t in groups[pid] if t == tid or
+                           self._cached_read('detail:' + t, pid, None, shared=True) is self._READ_MISS]
+                batches[pid] = self.backend.task_details(pid, missing)
             if tid not in batches[pid]:
                 # As for a failed single brief, never cache the failure.
                 raise uncertain('Task detail unavailable')

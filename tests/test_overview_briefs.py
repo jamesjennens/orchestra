@@ -4,6 +4,7 @@ import json
 import subprocess
 import tempfile
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,7 +44,31 @@ class GroupingTests(unittest.TestCase):
         self.assertEqual(answer['one', 't03']['waiting_since'], 't03')
         self.assertNotIn(('detail:t02', 'one'), handler._request_reads)
         handler._me_work_details(reads, 'me')
-        self.assertEqual([p for p, _ in groups], ['two', 'one', 'one'])
+        self.assertEqual(groups[2:], [('one', ['t02'])])
+
+    def test_only_request_and_shared_cache_misses_are_batched(self):
+        handler = object.__new__(web.ApiHandler)
+        batch = Mock(side_effect=lambda pid, tasks: {t: {} for t in tasks if t != 'failed'})
+        handler.backend = SimpleNamespace(task_detail=Mock(side_effect=AssertionError),
+                                          task_details=batch, READ_CACHE_SECONDS=20)
+        handler._principal = SimpleNamespace(user_id='u', credential_id='one')
+        handler.read_cache_lock = threading.Lock()
+        def key(t):
+            return ('u', 'one', 'pp', 'detail:' + t)
+        handler._request_reads = {('detail:memo', 'pp'): {}}
+        handler.read_cache = {key('live'): (101, {}, True), key('stale'): (100, {}, True),
+                              key('changed'): (101, {}, False), key('old'): (101, {})}
+        tasks = ['changed', 'failed', 'live', 'memo', 'old', 'stale']
+        reads = [({'id': 'pp'}, [], {'items': [dict(id=t, assignee='me') for t in tasks]})]
+        with patch.object(web.time, 'monotonic', return_value=100):
+            details = handler._me_work_details(reads, 'me')
+            batch.assert_called_once_with('pp', ['changed', 'failed', 'stale'])
+            self.assertEqual(list(details), [('pp', t) for t in tasks if t != 'failed'])
+            self.assertNotIn(key('failed'), handler.read_cache)
+            self.assertNotIn(('detail:failed', 'pp'), handler._request_reads)
+            handler._request_reads = {}
+            handler._me_work_details(reads, 'me')
+            batch.assert_called_with('pp', ['failed', 'memo'])
 
     def test_old_endpoint_and_malformed_sibling(self):
         backend = object.__new__(web.EndpointBackend)
