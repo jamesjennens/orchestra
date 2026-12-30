@@ -1878,15 +1878,19 @@ def _validate_agent_credential_policy(policy):
     days = validate_agent_credential_days(policy['agent_credential_days'])
     warning = policy['agent_credential_warning_days']
     urgent = policy['agent_credential_urgent_days']
-    default_bands = (AGENT_CREDENTIAL_WARNING_DAYS_DEFAULT, AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT)
-    if type(warning) is not int or warning < 0 or (warning > days and (warning, urgent) != default_bands):
-        raise ValueError('agent_credential_warning_days must be zero or a whole number up to the lifetime, '
-                         'or use the default warning and urgent thresholds')
+    if type(warning) is not int or not 0 <= warning <= days:
+        raise ValueError('agent_credential_warning_days must be zero or a whole number up to the lifetime')
     if type(urgent) is not int or urgent < 0 or (urgent and urgent >= warning):
         raise ValueError('agent_credential_urgent_days must be zero or a whole number below the warning threshold')
     for field in ('agent_credential_extend_all', 'revoke_agent_credentials_on_account_change'):
         if type(policy[field]) is not bool:
             raise ValueError('%s must be a boolean' % field)
+
+
+def _default_agent_warning_days(days):
+    warning = min(AGENT_CREDENTIAL_WARNING_DAYS_DEFAULT, days)
+    urgent = min(AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT, max(0, warning - 1))
+    return warning, urgent
 
 
 def stored_agent_credential_policy(state):
@@ -2187,6 +2191,8 @@ class Service:
         if legacy is not None:
             policy['source'] = 'legacy-launch'
             policy['agent_credential_days'] = legacy // 86400
+        policy['agent_credential_warning_days'], policy['agent_credential_urgent_days'] = \
+            _default_agent_warning_days(policy['agent_credential_days'])
         return policy
 
     @property
@@ -2225,6 +2231,12 @@ class Service:
                 profile = validate_agent_credential_profile(changes.get('profile', previous['profile']))
                 baseline = previous if profile == previous['profile'] else _AGENT_CREDENTIAL_POLICIES[profile]
                 values = {field: changes.get(field, baseline[field]) for field in AGENT_CREDENTIAL_POLICY_FIELDS}
+                warning, urgent = 'agent_credential_warning_days', 'agent_credential_urgent_days'
+                if (warning not in changes and urgent not in changes
+                        and (baseline[warning], baseline[urgent]) ==
+                        _default_agent_warning_days(baseline['agent_credential_days'])):
+                    values[warning], values[urgent] = _default_agent_warning_days(
+                        validate_agent_credential_days(values['agent_credential_days']))
                 saved = dict(values, schema_version=1, profile=profile,
                              saved_from=previous.get('saved_from', previous['source']))
                 _validate_agent_credential_policy(saved)

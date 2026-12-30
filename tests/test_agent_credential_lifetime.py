@@ -109,14 +109,25 @@ class LifetimeSettings(unittest.TestCase):
         self.assertEqual(('home', 'legacy-launch', 30), tuple(legacy.agent_credential_policy()[k] for k in (
             'profile', 'source', 'agent_credential_days')))
 
-    def test_short_legacy_office_lifetime_still_uses_default_warning_bands(self):
+    def test_short_legacy_office_lifetime_uses_capped_warning_bands(self):
         legacy, _ = self.launched('--agent-credential-days', '1')
         moment = legacy._expiry_now()
         key = dict(legacy._agent_expiry_metadata(moment), id='cred_fixture', agent_id='agent_fixture')
         expiry = legacy.agent_credential_expiry_view(key, moment=moment)
         self.assertTrue(expiry['expires_soon'])
-        self.assertEqual(14, expiry['agent_credential_warning_days'])
-        self.assertEqual('urgent', expiry['expiry_warning'])
+        self.assertEqual(1, expiry['agent_credential_warning_days'])
+        self.assertEqual(0, expiry['agent_credential_urgent_days'])
+        self.assertEqual('warning', expiry['expiry_warning'])
+
+    def test_every_default_lifetime_passes_the_previous_policy_check(self):
+        for days in range(1, 367):
+            with self.subTest(days=days):
+                policy = http_auth.Service(self.store, agent_credential_days=days).agent_credential_policy()
+                warning = policy['agent_credential_warning_days']
+                urgent = policy['agent_credential_urgent_days']
+                self.assertTrue(type(warning) is int and 0 <= warning <= days)
+                self.assertTrue(type(urgent) is int and urgent >= 0 and (not urgent or urgent < warning))
+                self.assertEqual((min(14, days), min(3, max(0, min(14, days) - 1))), (warning, urgent))
 
     def test_startup_says_once_when_saved_warnings_are_off(self):
         _, enabled = self.launched()
@@ -347,12 +358,57 @@ class AgentCredentialPolicyAdminHttp(agents.AgentHarness):
         answer = self.request('PATCH', POLICY_PATH, {'reason': 'Save a short lifetime',
             'agent_credential_days': 7}, token=admin)
         self.assertEqual(200, answer.status, answer.data)
-        self.assertEqual((7, 14, 3), tuple(answer.data['policy'][field] for field in (
+        self.assertEqual((7, 7, 3), tuple(answer.data['policy'][field] for field in (
             'agent_credential_days', 'agent_credential_warning_days', 'agent_credential_urgent_days')))
         changed = self.request('PATCH', POLICY_PATH, {'reason': 'Enable bulk extension',
             'agent_credential_extend_all': True}, token=admin)
         self.assertEqual(200, changed.status, changed.data)
         self.assertIs(self.request('GET', '/v1/agents?limit=100', token=admin).data['extend_all_expiring'], True)
+
+    def test_previous_release_starts_on_each_saved_lifetime(self):
+        previous = os.environ.get('ORCHESTRA_CREDENTIAL_PREVIOUS_KIT')
+        if not previous:
+            self.skipTest('set ORCHESTRA_CREDENTIAL_PREVIOUS_KIT to the owned actual released reader')
+        previous = Path(previous).resolve()
+        self.assertTrue((previous / 'http_service.py').is_file())
+        admin = self.admin_token()
+        code = ('import json,sys; from http_auth import Service,Store; from http_service import InProcessBackend,create_server; '
+                'service=Service(Store(sys.argv[1])); '
+                'server=create_server(service, InProcessBackend(service), host="127.0.0.1", port=0); server.server_close(); '
+                'print(json.dumps(service.agent_credential_policy()))')
+        for days in (30, 14, 13, 7, 2, 1, 2, 7, 13, 14, 30, 45):
+            with self.subTest(days=days):
+                answer = self.request('PATCH', POLICY_PATH, {
+                    'reason': 'Check saved policy with the previous reader', 'agent_credential_days': days}, token=admin)
+                self.assertEqual(200, answer.status, answer.data)
+                # Open a copy so the older server cannot write to the current server's state.
+                state = self.tmp_path / 'previous-reader' / 'state.json'
+                state.parent.mkdir(exist_ok=True)
+                state.write_bytes(self.store.path.read_bytes())
+                child = subprocess.run([sys.executable, '-B', '-c', code, str(state)], cwd=previous,
+                                       capture_output=True, text=True, timeout=45)
+                self.assertEqual(0, child.returncode, child.stderr)
+                self.assertEqual(answer.data['policy'], json.loads(child.stdout))
+
+    def test_custom_warning_bands_stay_in_force_and_must_fit_the_lifetime(self):
+        admin = self.admin_token()
+
+        def save(**changes):
+            return self.request('PATCH', POLICY_PATH, dict(changes, reason='Check custom bands'), token=admin)
+
+        self.assertEqual(200, save(agent_credential_warning_days=10, agent_credential_urgent_days=0).status)
+        self.assertEqual(200, save(agent_credential_days=12).status)
+        before = self.policy()
+        self.assertEqual((10, 0), (before['agent_credential_warning_days'], before['agent_credential_urgent_days']))
+        refused = save(agent_credential_days=9)
+        self.assertEqual(422, refused.status, refused.data)
+        self.assertIn('agent_credential_warning_days must be zero or a whole number up to the lifetime',
+                      json.dumps(refused.data))
+        self.assertEqual(before, self.policy())
+        changed = save(profile='home', agent_credential_days=2)
+        self.assertEqual(200, changed.status, changed.data)
+        self.assertEqual((2, 1), (changed.data['policy']['agent_credential_warning_days'],
+                                  changed.data['policy']['agent_credential_urgent_days']))
 
     def test_warnings_off_notice_is_superuser_only(self):
         admin = self.admin_token()
