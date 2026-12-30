@@ -22,7 +22,7 @@ They are git's own, set in the clone you push from. Use whole paths; on Windows,
 | setting | what it is |
 |---|---|
 | `orchestra.mergeKit` | the folder of a kit that has `tools/merge_push/`; its `coordination.py` asks for the slot |
-| `orchestra.mergeConfig` | the client configuration; the hook passes on its path and doesn't read it |
+| `orchestra.mergeConfig` | the client configuration, one for `ssh` or `local`; with one for HTTP every push to the protected branch is refused. The hook passes on its path and doesn't read it |
 | `orchestra.mergeProject` | the project whose merge slot counts |
 | `orchestra.mergeActor` | the actor you take the slot as |
 | `orchestra.mergePython` | a Python 3.10 or newer |
@@ -35,6 +35,14 @@ git config orchestra.mergeProject example
 git config orchestra.mergeActor alex/session1
 git config orchestra.mergePython python3
 ```
+
+On Windows, give the whole path of the Python:
+
+```sh
+git config orchestra.mergePython "C:/Program Files/Python312/python.exe"
+```
+
+The hook hasn't been used on Windows yet, only tested there: try one push of each kind before you rely on it.
 
 `mergeBranch` decides for every push whether the kit is asked. If it isn't the full name of a branch, every push is
 refused until it is.
@@ -90,6 +98,11 @@ printf '%s\n' "$lines" | "$here/pre-push-merge-slot" "$@"
 - `git push --no-verify` goes past it, and so does another value for a setting on the command line (`git -c`). That is
   then a decision, not a slip.
 - Another clone isn't guarded until the hook is installed there, and a merge on the forge's own page never comes by here.
-- Between the look and the push the slot could be given back, but only by the same actor.
+- Between the look and the push the slot can be given back by the same actor, or released by a project owner or
+  administrator.
 - It compares holder and head, not the `target` the slot was taken for.
+- It doesn't look at the approval again: a hold, or an approval withdrawn after the slot was taken, isn't seen.
+- Names are compared as text: a second name for the protected branch at the remote isn't guarded.
+- Whatever calls this hook must hand on git's lines unchanged. With no lines there is nothing to judge, and it passes. Run
+  the command that shows the hook again after every change to such a caller.
 - On Windows a client that is stopped after 30 seconds can leave its `ssh` running for a while.

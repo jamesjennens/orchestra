@@ -5,8 +5,9 @@
 # git calls this as the hook `pre-push`, with one line per ref on standard input. In doubt it refuses: only the last
 # line of this file ends with 0. It reads and asks; it never acquires, releases or writes anything.
 
-GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1    # compare what the remote will see, and fetch nothing
-export GIT_NO_REPLACE_OBJECTS GIT_NO_LAZY_FETCH
+# Compare what the remote will see, without the replaced commits and grafts of this clone, and fetch nothing.
+GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_NO_LAZY_FETCH=1
+export GIT_NO_REPLACE_OBJECTS GIT_GRAFT_FILE GIT_NO_LAZY_FETCH
 
 refuse() {
     printf 'pre-push: refused: %s\n' "$1" >&2
@@ -20,7 +21,11 @@ setting() {
 
 # Prints `held for COMMIT`, or `no: ` and the sentence of the refusal. Whatever else comes out is a no as well.
 ask_slot() {
-    PATH=${PATH#"$(git --exec-path):"}    # git puts its own folder in front for a hook
+    own=$(git --exec-path)    # git puts this folder in front for a hook
+    PATH=${PATH#"$own:"}
+    if command -v cygpath >/dev/null; then    # Git for Windows: PATH has it as /..., git names it C:/...
+        PATH=${PATH#"$(cygpath -u "$own"):"}
+    fi
     "$python" -I - "$kit" "$config" "$project" "$actor" "$1" <<'PYTHON'
 import json, os, re, signal, subprocess, sys
 
@@ -40,6 +45,7 @@ def shown(text):
 if sys.version_info < (3, 10):
     no('orchestra.mergePython is older than Python 3.10; set it to a newer one')
 kit, config, project, actor, pushed = sys.argv[1:]
+kit, config, python = os.path.abspath(kit), os.path.abspath(config), os.path.abspath(sys.executable)
 client = os.path.join(kit, 'coordination.py')
 question = os.path.join(kit, 'tools', 'merge_push', 'merge-check.json')
 if not os.path.isfile(client) or not os.path.isfile(question):
@@ -47,13 +53,16 @@ if not os.path.isfile(client) or not os.path.isfile(question):
 if not os.path.isfile(config):
     no('orchestra.mergeConfig names no file; set it to the client configuration')
 
+# git starts this hook in the tree that is pushed. Nothing of that tree may answer for the kit: the client starts in the
+# kit's folder, and without PYTHONPATH and its like, for itself and for what it starts.
 # The client's own error text is not shown: it can hold paths. -B: no compiled files in the kit's folder.
 posix = os.name == 'posix'
 try:
     asked = subprocess.Popen(
-        [sys.executable, '-B', '-X', 'utf8', client, '--config=' + config, '--project=' + project,
+        [python, '-B', '-X', 'utf8', client, '--config=' + config, '--project=' + project,
          '--actor=' + actor, '--file=' + question],
-        env={name: value for name, value in os.environ.items() if not name.upper().startswith('GIT_')},
+        cwd=kit, env={name: value for name, value in os.environ.items()
+                      if not name.upper().startswith(('GIT_', 'PYTHON'))},
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=posix,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 except OSError:
@@ -144,8 +153,8 @@ while IFS= read -r line || [ -n "$line" ]; do
     there=${line##* }; line=${line% *}
     ref=${line##* }; line=${line% *}
     pushed=${line##* }
-    case $there in
-        '' | *[!0-9a-f]*) ref= ;;
+    case $there:$pushed in
+        :* | *: | *[!0-9a-f:]*) ref= ;;
     esac
     case $ref in
         "$branch") check_push "$pushed" "$there" ;;
