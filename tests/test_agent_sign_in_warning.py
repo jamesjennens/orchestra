@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import unittest
@@ -140,10 +141,26 @@ class AgentSignInWarning(AgentHarness):
                     return original(*args, **kwargs)
 
                 view.side_effect = first_fails
-                answer = self.request(method, route, body, token=secret, key=key)
+                payload = b'' if body is None else json.dumps(body).encode('utf-8')
+                headers = [f'{method} {route} HTTP/1.1', 'Host: 127.0.0.1', 'Connection: close',
+                           'Authorization: Bearer ' + secret]
+                if body is not None:
+                    headers.extend(('Content-Type: application/json', 'Content-Length: %d' % len(payload)))
+                if key is not None:
+                    headers.append('Idempotency-Key: ' + key)
+                with socket.create_connection(('127.0.0.1', self.port), timeout=15) as sock:
+                    sock.sendall(('\r\n'.join(headers) + '\r\n\r\n').encode('ascii') + payload)
+                    with sock.makefile('rb') as stream:
+                        wire = stream.read()
+                self.assertEqual(1, wire.count(b'HTTP/1.1 '), wire)
+                header_block, separator, reply_body = wire.partition(b'\r\n\r\n')
+                self.assertTrue(separator, wire)
+                status, *lines = header_block.decode('iso-8859-1').split('\r\n')
+                self.assertEqual('HTTP/1.1 200 OK', status)
+                answer = Response(200, [line.split(': ', 1) for line in lines], reply_body)
                 self.assertEqual(1, view.call_count)
-                self.assertEqual(200, answer.status, answer.body)
                 self.assertNotIn(KEY_ENDS, answer.headers)
+                self.assertEqual(len(reply_body), int(answer.headers['content-length']))
                 self.assertIsNotNone(answer.data)
                 return answer.data
 
