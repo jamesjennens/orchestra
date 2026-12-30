@@ -2038,6 +2038,10 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     from reserved_comments import is_record_anchor
     from review_workflow import author_key
     from coordination import is_merge_slot
+    # Index the final lifecycle snapshot once for both attention and the
+    # displayed checkpoint fields, including unassigned tasks.
+    from briefing import snapshot_index
+    snap_index = snapshot_index(rows)
     dep_index=dependency_index(rows)
     malformed_named=[]
     unparseable_count=0
@@ -2284,7 +2288,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         full = None
         if state != 'error' and row.get('status') != 'closed' and row.get('assignee'):
             try:
-                full = checkpoint_snapshot(rows, row, checkpoint_data)
+                full = checkpoint_snapshot(rows, row, checkpoint_data, index=snap_index)
                 attention_snapshots[row['id']] = full
             except (ValueError, TypeError, KeyError, StopIteration):
                 pass
@@ -2571,9 +2575,10 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         row, state, full = task_rows[task], checkpoint_states.get(task), attention_snapshots.get(task)
         if comment_caller is None:
             item.update(checkpoint_queue_fields(rows,row,state,provenance_writes=provenance_writes,
-                                                full=full,selection_cache=attention_selections))
+                                                full=full,selection_cache=attention_selections,index=snap_index))
         else:
-            item.update(coordinator_checkpoint_fields(rows,row,comment_caller,state,full,attention_selections))
+            item.update(coordinator_checkpoint_fields(rows,row,comment_caller,state,full,attention_selections,
+                                                       snap_index=snap_index))
     # The count of the QUEUE's items where the next move is the caller's, from the same
     # reconciled rows the sort used, so every page reports the same number
     # (kittrial-5bb.249 review, item 2a).
