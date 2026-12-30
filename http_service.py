@@ -7459,6 +7459,38 @@ class EndpointBackend:
         # attaches its caller's itself, from the snapshot rule (``warm_scores_read``).
         data = self._run('brief', project_id, self.actor_namespace + '/read',
                          [str(task_id), '--json', '--no-scores', '--items-limit', '1'])
+        return self._brief_detail(data)
+
+    def task_details(self, project_id, tasks):
+        """Read the bounded Overview selection. Legacy endpoints answer just the first task."""
+        first = tasks[0]
+        try:
+            data = self._run('brief', project_id, self.actor_namespace + '/read',
+                             [first, '--json', '--no-scores', '--items-limit', '1'],
+                             extra={'overview_tasks': tasks})
+        except HttpError as error:
+            # Only a legacy endpoint can reject the first individual task here.
+            # Preserve its siblings, without replaying a failed transport or gate.
+            if error.status not in (404, 422):
+                raise
+            data = None
+        replies = data.get('overview_briefs') if isinstance(data, dict) else None
+        details = {}
+        for task in tasks:
+            try:
+                if isinstance(replies, dict):
+                    if isinstance(replies.get(task), str):
+                        details[task] = self._brief_detail(_canonical_payload(replies[task]))
+                elif task == first:
+                    details[task] = self._brief_detail(data)
+                else:
+                    details[task] = self.task_detail(project_id, task)
+            except (HttpError, TypeError, ValueError, AttributeError):
+                continue
+        return details
+
+    @staticmethod
+    def _brief_detail(data):
         if not isinstance(data, dict):
             raise uncertain('Canonical brief returned an unexpected shape')
         review = data.get('review') or {}
@@ -24684,7 +24716,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         The canonical ``work`` projection gives a review state and a count of pending
         request items per task, but no request item ids, no review times and no
         checkpoint state. A backend that offers ``task_detail`` (the canonical binding:
-        one ``brief`` read per task) is asked for at most :data:`ME_WORK_DETAIL_MAX`
+        one group of briefs per project) is asked for at most :data:`ME_WORK_DETAIL_MAX`
         tasks per request, highest value first: the caller's own changes-requested
         tasks (pending item ids), contributions awaiting the caller's review (wait
         time), the caller's own claimed tasks, then other claimed tasks where the
@@ -24716,11 +24748,28 @@ class ApiHandler(BaseHTTPRequestHandler):
         ranked.sort()
         details = {}
         attention_rows={(project['id'],item.get('id')):item for project,_,read in reads for item in read['items']}
-        for _, _, task_id, project_id in ranked[:ME_WORK_DETAIL_MAX]:
+        selected = ranked[:ME_WORK_DETAIL_MAX]
+        groups = {}
+        for _, _, tid, pid in selected:
+            groups.setdefault(pid, []).append(tid)
+        batches = {}
+
+        def load(pid, tid):
+            if not hasattr(self.backend, 'task_details'):
+                return self.backend.task_detail(pid, tid)
+            if pid not in batches:
+                batches[pid] = {}
+                batches[pid] = self.backend.task_details(pid, groups[pid])
+            if tid not in batches[pid]:
+                # As for a failed single brief, never cache the failure.
+                raise uncertain('Task detail unavailable')
+            return batches[pid][tid]
+
+        for _, _, task_id, project_id in selected:
             try:
                 detail = self._cached_read(
                     'detail:' + task_id, project_id,
-                    lambda p=project_id, t=task_id: self.backend.task_detail(p, t),
+                    lambda p=project_id, t=task_id: load(p, t),
                     shared=True)
             except HttpError:
                 continue

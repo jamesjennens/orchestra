@@ -3927,6 +3927,16 @@ def exported_rows(run):
     from lifecycle import read_event_rows
     return read_event_rows(run)
 
+def _overview_rows(root, path, run, cache):
+    """Only raw tracker rows can be reused. Each brief holds its own lock."""
+    from lifecycle import read_event_rows
+    from read_cache import cached_export_snapshot, project_generation
+    if not cache.get('generation') or cache['generation'] != project_generation(root, path.name):
+        cache.clear()
+        cache.update(cached_export_snapshot(root, path, run))
+    return read_event_rows(run, rows=cache['rows'])
+
+
 def checkpoint_writes_enabled(root):
     """Reader-first rollout: only an installation operator enables new writes."""
     from admin import config
@@ -3995,7 +4005,7 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
 def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
             standards_same_party_pair=None,standards_active_person=None,authority_state=None,score_scope=None,
-            score_context=None,score_own_actors=None):
+            score_context=None,score_own_actors=None,overview_cache=None):
     """Endpoint holds project coordination lock. History caches are disposable.
 
     ``score_scope`` is the lanes scope the transport decided for this caller (``'all'`` or
@@ -4097,6 +4107,8 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         if action=='history':
             rows=_direct_history_rows(root,project,a.task)
         direct_history=rows is not None
+        if action=='brief' and overview_cache is not None:
+            rows=_overview_rows(root,path,run,overview_cache)
         if rows is None:rows=exported_rows(run)
         if action=='brief':
             def field_history(task_id):

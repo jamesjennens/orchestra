@@ -2173,6 +2173,13 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
         if not matches:
             return {'returncode': 2, 'stdout': '', 'records_status': 403,
                     'stderr': 'JJBP staging requires the running staging wrapper.\n'}
+    if isinstance(request, dict) and 'overview_tasks' in request:
+        if (request.get('action') != 'brief' or authority_config is None or require_authority
+                or key_principal is not None or key_projects is not None or frame is not None
+                or _jjbp_wrapper is not None or request.get('actor') != authority_config.service_namespace + '/read'
+                or request.get('authority') is not None or request.get('operation_id') is not None):
+            raise ValueError('Overview briefs are available only to the web service')
+        return _overview_briefs(root, request, authority_config)
     import interface_lock
     try:
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
@@ -2180,6 +2187,31 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
                         jjbp_wrapper=_jjbp_wrapper)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
+
+
+def _overview_briefs(root, request, authority_config):
+    """One web-service process, with the ordinary pre-lock, gate and lock for each brief."""
+    from briefing import identity
+    tasks = request['overview_tasks']
+    flags = ['--json', '--no-scores', '--items-limit', '1']
+    if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 10
+            or request.get('args') != [tasks[0], *flags]):
+        raise ValueError('Expected one to ten Overview tasks')
+    cache, replies = {}, {}
+    single = dict(request)
+    del single['overview_tasks']
+    for task in tasks:
+        try:
+            args = [identity(task), *flags]
+            result = _execute(root, dict(single, args=args), authority_config, overview_cache=cache)
+            if result.get('returncode') == 0:
+                replies[task] = result['stdout']
+        except Exception:
+            # Identical boundary to main() for one process per task. A failed
+            # brief contributes no detail and no diagnostic to a sibling row.
+            continue
+    return {'returncode': 0, 'stderr': '',
+            'stdout': json.dumps({'overview_briefs': replies}, ensure_ascii=False) + '\n'}
 
 
 def _briefing_membership(root,authority_config=None):
@@ -2206,7 +2238,7 @@ def _briefing_membership(root,authority_config=None):
     return state if isinstance(state,dict) else None
 
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-             rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None):
+             rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None,overview_cache=None):
     wake_owed_requested = isinstance(request, dict) and 'wake_owed_recipient' in request
     if wake_owed_requested and (request.get('action') != 'work' or authority_config is None or require_authority
             or key_principal is not None or key_projects is not None
@@ -3766,6 +3798,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              owners=brief_owners,
                                                              identity_names=assignee_display_names(root,path,authority_config),
                                                              git_observation=brief_git_obs,
+                                                             overview_cache=overview_cache,
                                                              standards_same_party_pair=std_pair,
                                                              standards_active_person=std_active,
                                                              score_scope=score_scope,
