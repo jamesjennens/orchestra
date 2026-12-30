@@ -23,8 +23,7 @@ Design points (see ``docs/HTTP_TRANSPORT_DESIGN.md`` sections 6 and 7):
 * errors are surfaced as :class:`HttpApiError` with the server's stable code,
   message, detail and request id.
 
-No third-party packages. ``client.py`` (the SSH/local transport) is untouched and
-remains the operator path.
+No third-party packages. ``client.py`` provides the SSH/local transport.
 """
 import sys
 if sys.version_info < (3, 10):
@@ -176,7 +175,7 @@ class UncertainOutcome(HttpApiError):
 
 class Client:
     def __init__(self, base_url, *, timeout=30, ca_file=None, insecure=False,
-                 allow_plaintext=False, use_cookie=False, request_id=None):
+                 allow_plaintext=False, use_cookie=False, request_id=None, on_key_ends=None):
         parts = urlsplit(base_url)
         if parts.scheme not in ('http', 'https') or not parts.hostname:
             raise ValueError('base_url must be an absolute http(s) URL')
@@ -193,6 +192,7 @@ class Client:
         self.insecure = insecure
         self.use_cookie = use_cookie
         self.request_id = request_id
+        self.on_key_ends = on_key_ends
         self.token = None
         self.csrf = None
         self.cookie = None
@@ -276,6 +276,8 @@ class Client:
         try:
             connection.request(method, self.prefix + path, body=payload, headers=headers)
             response = connection.getresponse()
+            if self.on_key_ends is not None:
+                self.on_key_ends(response.getheader('Orchestra-Key-Ends'))
             raw = response.read()
             status = response.status
             header_list = response.getheaders()
@@ -827,6 +829,8 @@ class Client:
         try:
             connection.request('GET', self.prefix + path, headers=headers)
             response = connection.getresponse()
+            if self.on_key_ends is not None:
+                self.on_key_ends(response.getheader('Orchestra-Key-Ends'))
             if response.status >= 400:
                 raw = response.read()
                 data = self._decode_body(raw)
@@ -1484,8 +1488,20 @@ def main(argv=None):
             return 1
     if not args.base_url:
         parser.error('--base-url or ORCHESTRA_HTTP_URL is required')
+    from client import agent_key_ends_line
+
+    warned = False
+
+    def warn_key_ends(value):
+        nonlocal warned
+        if not warned:
+            line = agent_key_ends_line(value)
+            if line:
+                print(line, file=sys.stderr)
+                warned = True
+
     client = Client(args.base_url, ca_file=args.ca_file, insecure=args.insecure,
-                    use_cookie=args.use_cookie)
+                    use_cookie=args.use_cookie, on_key_ends=warn_key_ends)
     if args.token:
         client.token = args.token
     if getattr(args, 'credential', None):

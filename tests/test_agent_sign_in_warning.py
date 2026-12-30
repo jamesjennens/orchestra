@@ -1,8 +1,13 @@
 """Sign-in warnings over a disposable loopback HTTP service."""
+import contextlib
 import http.client
+import io
+import json
 import unittest
+from unittest import mock
 
 import http_auth
+import http_client
 from test_http_agents import AgentHarness, Response
 
 DAY = 86400
@@ -88,6 +93,31 @@ class AgentSignInWarning(AgentHarness):
                 self.assertEqual(status, reply.status, reply.data)
                 self.assertNotIn(KEY_ENDS, reply.headers)
                 self.assertIs(connection.sock, sock)
+
+    def test_http_client_prints_once_across_responses_and_preserves_stdout(self):
+        end = self.deadline(self.credential, 3)
+        who = self.request('GET', '/v1/sessions/current', token=self.key)
+        original = http_client.Client
+
+        class TwoReads(original):
+            def whoami(self):
+                super().whoami()
+                return super().whoami()
+
+        args = ['--base-url', 'http://127.0.0.1:%d' % self.port,
+                '--token=' + self.key, 'whoami']
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(http_client, 'Client', TwoReads), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(0, http_client.main(args))
+        self.assertEqual(json.dumps(who.data, indent=2) + '\n', stdout.getvalue())
+        self.assertEqual('Agent sign-in ends at %s (urgent).\n' % end, stderr.getvalue())
+
+        self.deadline(self.credential, 15)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(0, http_client.main(args))
+        self.assertEqual('', stderr.getvalue())
 
     def test_sessions_workers_and_unusable_agent_keys_get_no_warning_header(self):
         self.deadline(self.credential, 3)
