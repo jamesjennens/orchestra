@@ -15009,7 +15009,8 @@ def _main():
     a.add_argument('--any-actor',action='store_true',dest='any_actor',
                    help='with --disposition released (or failed on a receipt with no recorded actor), open the request ID to any actor')
     a=sub.add_parser('service');a.add_argument('action',choices=['start','stop','restart','status'])
-    a=sub.add_parser('agent-credentials-ending',help='list agents whose last working key is ending (reads only)')
+    ending_help = ('A scheduled list can call this read-only command for agents whose last working key is ending.')
+    a=sub.add_parser('agent-credentials-ending',help=ending_help,description=ending_help)
     a.add_argument('--days',type=int,default=14,help='maximum days remaining (default 14)')
     a.add_argument('--state',help='the web service state document (the --state of http_service.py)')
     a=sub.add_parser('credential-actors',help='list the web service\'s worker credentials and whether the name each writes under is somebody else\'s on this host (reads only)')

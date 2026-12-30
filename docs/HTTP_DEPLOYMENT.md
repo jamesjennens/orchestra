@@ -5026,8 +5026,9 @@ service says at startup and the Agents page tells a superuser.
 **My work** lists an agent once for its owner and for a superuser when its last working
 key is in the warning window. A key ending sooner may still warn the agent that calls
 with it. Disabled agents and revoked or suspended keys are excluded from these warnings.
-Host operators can check the [sign-ins ending soon](OPERATIONAL_WORKFLOW.md#agent-sign-ins-ending-soon)
-while the service runs.
+A scheduled list can call `admin.py --root RUNTIME agent-credentials-ending --days 14`
+while the service runs and print one line per agent from the JSON fields `agent`, `owner`,
+`end` and `level`.
 
 Issuing a new secret is a separate action for the agent's own account or a superuser.
 It retains the existing scope confirmation rules and the bounds of 20 working and five
