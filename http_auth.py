@@ -4546,8 +4546,13 @@ class Service:
                 'created_at': credential['created_at'], 'last_used': last_used,
                 'expires_at': now_iso(credential['expires_at'])}
         if credential.get('agent_id'):
-            view.update(self.agent_credential_expiry_view(
-                credential, moment=moment, working=working, raw_moment=raw_moment))
+            try:
+                view.update(self.agent_credential_expiry_view(
+                    credential, moment=moment, working=working, raw_moment=raw_moment))
+            except Exception:
+                # Next also embeds the agent view. Its baseline credential fields can
+                # still be sent when the optional expiry enrichment fails.
+                pass
         # A revoke that stated the key was compromised names when (kittrial-5bb.669): the one
         # fact the scores fold lists voids by.
         if credential.get('compromised_at'):

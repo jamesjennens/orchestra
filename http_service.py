@@ -9997,7 +9997,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         accepted ONLY for an 'answered' outcome whose exact body was sent with 200, bound to the scope that authorized
         it, and the post-reply offer tries the store lock without waiting."""
         if status == 200:
-            response['credential_expiry'] = self._credential_expiry_view(ctx.principal)
+            response['credential_expiry'] = self._warning_expiry_view(ctx.principal)
         self._send_json(status, response)
         done, self._wait_completion = self._wait_completion, None
         if (done is not None and done[0] == 'answered' and status == 200 and done[2] is response
@@ -10007,12 +10007,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             if self.service.accept_wait_activity(ctx.principal, done[1]):
                 self.service.offer_activity()
 
-    def _send_key_ends(self):
-        # Read the calling key at send time, including on a replay of a stored response.
-        expiry = self._credential_expiry_view(getattr(self, '_principal', None))
-        if expiry and expiry['expiry_warning'] and expiry['expires_at']:
-            self.send_header('Orchestra-Key-Ends', '%s; level=%s' %
-                             (expiry['expires_at'], expiry['expiry_warning']))
+    def _warning_expiry_view(self, principal, moment=None):
+        try:
+            return self._credential_expiry_view(principal, moment=moment)
+        except Exception:
+            return None
+
+    def _key_ends_header(self):
+        # Compute the optional header before starting the reply, including for a stored replay.
+        try:
+            expiry = self._credential_expiry_view(getattr(self, '_principal', None))
+            if expiry and expiry['expiry_warning'] and expiry['expires_at']:
+                return '%s; level=%s' % (expiry['expires_at'], expiry['expiry_warning'])
+        except Exception:
+            pass
+        return None
 
     def _send_json(self, status, body):
         self._expect_100 = False            # r2 (s4c): one request's Expect ends with its answer
@@ -10020,6 +10029,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         # HTTP/1.1 keep-alive connection.
         payload = b'' if status in (204, 304) else \
             (json.dumps(body, ensure_ascii=False) + '\n').encode('utf-8')
+        key_ends = self._key_ends_header()
         self.send_response(status)
         if payload:
             self.send_header('Content-Type', 'application/json; charset=utf-8')
@@ -10028,7 +10038,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self._send_hsts()
-        self._send_key_ends()
+        if key_ends is not None:
+            self.send_header('Orchestra-Key-Ends', key_ends)
         self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
         # kittrial-5bb.581: the installed build on every answer (what /healthz already says to anyone), so an
         # open page can offer a reload when the installation was upgraded under it.
@@ -10569,6 +10580,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 sent = 0
                 ends = time.monotonic() + task_files.transfer_seconds(size, limit)
                 try:
+                    key_ends = self._key_ends_header()
                     self.send_response(200)
                     self.send_header('Content-Type', task_files.OPAQUE)
                     self.send_header('Content-Length', str(size))
@@ -10579,7 +10591,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self.send_header('Referrer-Policy', 'no-referrer')
                     self.send_header('X-Orchestra-SHA256', sha256)
                     self._send_hsts()
-                    self._send_key_ends()
+                    if key_ends is not None:
+                        self.send_header('Orchestra-Key-Ends', key_ends)
                     self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
                     self.end_headers()
                     while sent < size:
@@ -15777,7 +15790,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(agent.get('id'))
         return 200, {
             'agent': agent,
-            'credential_expiry': self._credential_expiry_view(ctx.principal, moment=moment),
+            'credential_expiry': self._warning_expiry_view(ctx.principal, moment=moment),
             'attention': self._agent_attention_view(agent, attention),
             # The agent's own claim limit and what holds it (kittrial-5bb.276), so an
             # agent can see what is in the way without reading the queue itself.
@@ -22035,6 +22048,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         from review_workflow import BUNDLE_BLOCK_BYTES
         headers_sent = False
         try:
+            key_ends = self._key_ends_header()
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('Content-Length', str(verified['bytes']))
@@ -22048,7 +22062,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
             self._send_hsts()
-            self._send_key_ends()
+            if key_ends is not None:
+                self.send_header('Orchestra-Key-Ends', key_ends)
             self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
             if getattr(self, '_say_close', False):
                 self.send_header('Connection', 'close')
@@ -25143,6 +25158,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         safe_cid = re.sub(r'[^A-Za-z0-9_.-]+', '_', str((so or {}).get('contribution_id') or 'latest'))
         filename = '%s-%s-sign-off.md' % (safe_tid, safe_cid)
         encoded = md_text.encode('utf-8')
+        key_ends = self._key_ends_header()
         self.send_response(200)
         self.send_header('Content-Type', 'text/markdown; charset=utf-8')
         self.send_header('Content-Disposition', 'attachment; filename="%s"' % filename)
@@ -25151,7 +25167,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self._send_hsts()
-        self._send_key_ends()
+        if key_ends is not None:
+            self.send_header('Orchestra-Key-Ends', key_ends)
         self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
         self.end_headers()
         if self.command != 'HEAD':

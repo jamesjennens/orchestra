@@ -11,6 +11,7 @@ from unittest import mock
 
 import http_auth
 import http_client
+import http_service
 from test_http_agents import AgentHarness, Response
 
 DAY = 86400
@@ -68,6 +69,79 @@ class AgentSignInWarning(AgentHarness):
         self.assertEqual(200, replay.status, replay.data)
         self.assertEqual(first.data, replay.data)
         self.assertNotIn(KEY_ENDS, replay.headers)
+
+    def claim_fixture(self):
+        project = self.create_project(self.owner, 'Warning recovery')
+        agent, secret, _ = self.agent_secret(self.owner, name='Claiming agent', projects=[project])
+        task = self.create_task(self.owner, project, 'Claim despite warning failure')
+        self.assertEqual(201, task.status, task.data)
+        path = '/v1/projects/%s/tasks/%s/claim' % (project, task.data['id'])
+        return agent, secret, path
+
+    def test_unreadable_running_policy_leaves_claim_replay_and_reads_whole(self):
+        agent, secret, path = self.claim_fixture()
+        with self.store.lock:
+            self.store.state['agent_credential_policy'] = {'schema_version': 1}
+            self.store.save()
+        with self.assertRaises(ValueError):
+            self.service.agent_credential_policy()
+        first = self.request('POST', path, {}, token=secret, key='claim-unreadable-policy')
+        replay = self.request('POST', path, {}, token=secret, key='claim-unreadable-policy')
+        read = self.request('GET', '/v1/projects', token=secret)
+        for answer in (first, replay, read):
+            self.assertEqual(200, answer.status, answer.body)
+            self.assertNotIn(KEY_ENDS, answer.headers)
+            self.assertIsNotNone(answer.data)
+        self.assertEqual(agent, first.data['assignee'])
+        self.assertEqual(first.data, replay.data)
+
+    def test_one_failed_warning_leaves_one_answer_for_claim_replay_and_read(self):
+        agent, secret, path = self.claim_fixture()
+        original = http_service.ApiHandler._credential_expiry_view
+
+        def request(method, route, body=None, key=None):
+            with mock.patch.object(http_service.ApiHandler, '_credential_expiry_view', autospec=True) as view:
+                # Subsequent calls work, so an accidental second response can reach the socket.
+                def first_fails(*args, **kwargs):
+                    if view.call_count == 1:
+                        raise ValueError('temporary policy read failure')
+                    return original(*args, **kwargs)
+
+                view.side_effect = first_fails
+                answer = self.request(method, route, body, token=secret, key=key)
+                self.assertEqual(1, view.call_count)
+                self.assertEqual(200, answer.status, answer.body)
+                self.assertNotIn(KEY_ENDS, answer.headers)
+                self.assertIsNotNone(answer.data)
+                return answer.data
+
+        first = request('POST', path, {}, key='claim-transient-warning')
+        self.assertEqual(agent, first['assignee'])
+        self.assertEqual(first, request('POST', path, {}, key='claim-transient-warning'))
+        request('GET', '/v1/projects')
+
+    def test_failed_warning_is_null_in_next_and_wait(self):
+        with mock.patch.object(self.service, 'agent_credential_expiry_view', side_effect=ValueError('unreadable')):
+            for path in (ME + '/next', ME + '/wait'):
+                with self.subTest(path=path):
+                    answer = self.request('GET', path, token=self.key)
+                    self.assertEqual(200, answer.status, answer.body)
+                    self.assertIsNone(answer.data['credential_expiry'])
+                    self.assertNotIn(KEY_ENDS, answer.headers)
+
+    def test_sign_off_download_warns_the_calling_key(self):
+        project = self.create_project(self.owner, 'Sign-off download')
+        _, secret, made = self.agent_secret(self.owner, name='Sign-off agent', scopes=['read'], projects=[project])
+        end = self.deadline(made['credential']['id'], 3)
+        task = self.create_task(self.owner, project, 'Sign-off')
+        self.assertEqual(201, task.status, task.data)
+        markdown = '# Synthetic sign-off\n'
+        with mock.patch.object(self.backend, 'standards_task_signoff', return_value={'markdown': markdown}):
+            answer = self.request('GET', '/v1/projects/%s/tasks/%s/sign-off.md' % (project, task.data['id']),
+                                  token=secret)
+        self.assertEqual(200, answer.status, answer.body)
+        self.assertEqual(markdown.encode('utf-8'), answer.body)
+        self.assertEqual(end + '; level=urgent', answer.headers[KEY_ENDS])
 
     def test_keep_alive_clears_the_warning_before_early_refusals(self):
         self.deadline(self.credential, 3)
