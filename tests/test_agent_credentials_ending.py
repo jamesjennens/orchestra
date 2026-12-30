@@ -112,8 +112,7 @@ class AgentCredentialsEnding(AgentHarness):
         foreign = dict(key, id='cred_other_owner', user_id=other, expires_at=now + 30 * DAY,
                        agent_raw_expires_at=now + 30 * DAY)
         self.store.state['credentials'][foreign['id']] = foreign
-        row, = self.rows_for_report()
-        self.assertEqual(now_iso(now + 2 * DAY), row['end'])
+        self.assertEqual([now_iso(now + 2 * DAY)], [row['end'] for row in self.rows_for_report()])
 
     def test_host_omits_agents_of_disabled_owners(self):
         _, _, key = self.key_for_report()
@@ -125,8 +124,8 @@ class AgentCredentialsEnding(AgentHarness):
         _, now, key = self.key_for_report()
         key.update(expires_at=now + 12 * DAY, agent_raw_expires_at=now + 20 * DAY)
         self.store.records.monotonic_now(now + 10 * DAY)
-        row, = self.rows_for_report(days=3)
-        self.assertEqual((now_iso(now + 12 * DAY), 'urgent'), (row['end'], row['level']))
+        self.assertEqual([(now_iso(now + 12 * DAY), 'urgent')],
+                         [(row['end'], row['level']) for row in self.rows_for_report(days=3)])
 
     def test_host_uses_the_saved_urgent_threshold(self):
         admin, _, _ = self.key_for_report()

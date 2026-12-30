@@ -190,7 +190,7 @@ class AgentSignInWarning(AgentHarness):
                                   token=secret)
         self.assertEqual(200, answer.status, answer.body)
         self.assertEqual(markdown.encode('utf-8'), answer.body)
-        self.assertEqual(end + '; level=urgent', answer.headers[KEY_ENDS])
+        self.assertEqual(end + '; level=urgent', answer.headers.get(KEY_ENDS))
 
     def test_keep_alive_clears_the_warning_before_early_refusals(self):
         self.deadline(self.credential, 3)
