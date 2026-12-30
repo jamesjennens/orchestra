@@ -72,6 +72,17 @@ class QueueIndexTests(unittest.TestCase):
     def test_event_with_two_parents_and_a_repeated_edge(self):
         self.compare([task(1), task(2), event('pp-t1', 'pp-t2', 'pp-t1')])
 
+    def test_an_event_without_an_id_hides_no_other_task(self):
+        """The one difference to the scan per task: that left the fields of every task empty."""
+        damaged = event('pp-t1')
+        del damaged['id']
+        for caller, coverage in ((None, None), ('coordinator', 'snapshot')):
+            with self.subTest(caller=caller):
+                page = work.queue([task(1), task(2), damaged], 'reader', ['--whole'], comment_caller=caller, now=NOW)
+                self.assertEqual([item['task'] for item in page['items']], ['pp-t1', 'pp-t2'])
+                self.assertTrue(all(item['wait_newer_activity_marker'].startswith('pp-t') for item in page['items']))
+                self.assertEqual({item['newer_activity_coverage'] for item in page['items']}, {coverage})
+
     def test_checkpoint_and_later_comment(self):
         data = rows()
         save_cp(data, 'cp1')
