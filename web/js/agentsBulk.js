@@ -46,7 +46,7 @@ export async function loadAllAgents(api, { unconfirmed = false, maxPages = LIST_
   const items = [...byId.values()];
   return { items, total: total === null ? items.length : total, pages, clipped, short: total !== null && items.length < total,
     multipleOwners: last && typeof last.multiple_owners === 'boolean' ? last.multiple_owners : null,
-    extendAllExpiring: Boolean(last && last.extend_all_expiring === true),
+    extendAllExpiring: last && typeof last.extend_all_expiring === 'boolean' ? last.extend_all_expiring : null,
     credentialWarningsOff: Boolean(last && last.credential_warnings_off === true),
     complete: incomplete ? false : (last && typeof last.complete === 'boolean' ? last.complete : undefined) };
 }
@@ -112,8 +112,9 @@ export function revokeOrder(entries) {
 export function extendTargets(agents, mode) {
   const out = [];
   for (const raw of agents || []) {
+    if (raw.enabled === false) continue;
     for (const c of credentialsOf(raw)) {
-      if (!works(c)) continue;
+      if (c.revoked || c.suspended || !works(c)) continue;
       if (mode === 'expiring' && !c.expires_soon) continue;
       out.push({ agent: raw, credential: c });
     }

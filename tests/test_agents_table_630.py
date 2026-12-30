@@ -50,6 +50,11 @@ class BulkExtend(unittest.TestCase):
         self.assertEqual((0, 1, 1), (got['off'], got['on'], got['selectedOffered']))
         self.assertEqual('Extend all expiring (2)', got['onLabel'])
 
+    def test_policy_notices_link_to_the_settings_for_superusers_even_with_no_agents(self):
+        got = seen(self, 'policyNotes')
+        link = '#/admin/users?section=agent-credential-policy'
+        self.assertEqual({'warningLink': link, 'extendLink': link, 'memberNotices': 0}, got)
+
     def test_extend_selected_sends_each_working_key_once_with_its_own_key_and_goes_on_after_a_refusal(self):
         got = seen(self, 'extendSelected')
         self.assertEqual(['c1', 'k1', 'k2'], got['paths'])          # k3 is dead: not sent

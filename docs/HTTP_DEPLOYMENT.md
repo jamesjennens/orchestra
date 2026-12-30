@@ -5006,13 +5006,15 @@ within it never performs another extension. This is not an indefinite retry cont
 
 **Extend all expiring (kittrial-5bb.630).** The Agents page can extend every working key the
 server marks `expires_soon` among the agents it shows, one extend request per key through the route
-above (so the same authority, receipts and audit apply to each). It offers this only when the
-installation says so: `"agent_credential_extend_all": true` in `deployment.private.json`. Absent,
-false or any other value means off (a value that is not the JSON true or false is warned about on
-stderr); an unreadable file answers the agents list with the usual 503. The paged
-`GET /v1/agents` carries the answer as `extend_all_expiring`, read on every request, so a change
-needs no restart. "Extend selected" is always offered: it is the per-key extend, repeated. The
-setting's admin display and its change audit come with kittrial-5bb.629.
+above, with the same authority, receipts and audit for each. A saved agent credential policy
+sets **Extend all expiring**, with the `agent_credential_extend_all` key in
+`deployment.private.json` as the fallback when present and the profile default otherwise.
+The paged `GET /v1/agents` reports the effective setting in `extend_all_expiring` on every
+request. An invalid legacy value is treated as off and an unreadable file returns 503 when
+the service needs that file. Superusers can save **Allow Extend all** under
+**Administration → People & access → Agent credential policy**. **Extend selected** remains
+available for working keys of the selected agents. Both actions skip disabled agents and
+revoked or suspended keys.
 
 The Agents page and the owner’s project settings show expiry, the applicable warning
 band and **Extend existing credential**. Warnings use the earlier remaining time on the

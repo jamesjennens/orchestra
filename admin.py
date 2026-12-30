@@ -2739,21 +2739,15 @@ def invites_enabled(root, doc=None, warnings=None):
 
 
 def agent_credential_extend_all(root, doc=None, warnings=None):
-    """The installation switch ``agent_credential_extend_all`` from `deployment.private.json` (kittrial-5bb.630).
-
-    When true, the Agents page offers "Extend all expiring" (one extend request per credential, through the existing
-    owner-or-superuser route). Absent or false means OFF; a value that is neither true nor false is read as OFF with a
-    warning naming it, as ``invites_enabled`` reads its own. Read on every paged agents list, so a change needs no
-    restart. Its admin display and change audit come with kittrial-5bb.629.
-    """
+    """Read the optional deployment switch. None means defer to the profile."""
     if doc is None:
         marker = Path(root) / 'deployment.private.json'
         if not marker.is_file():
-            return False
+            return None
         doc = deployment_document(marker)
-    if not isinstance(doc, dict):
-        return False
-    value = doc.get('agent_credential_extend_all')
+    if not isinstance(doc, dict) or 'agent_credential_extend_all' not in doc:
+        return None
+    value = doc['agent_credential_extend_all']
     if value is None or value is False:
         return False
     if value is True:

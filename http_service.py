@@ -767,7 +767,7 @@ class InProcessBackend:
     #: The installation switch for interview links (kittrial-5bb.672): OFF, and separate from
     #: ``invites_enabled``: an interview link is a way into a project for a person outside it.
     interview_links_enabled = False
-    agent_credential_extend_all = False   # kittrial-5bb.630: tests turn it on
+    agent_credential_extend_all = None   # no deployment switch unless set by a test
     # Disposable local installations use the same opt-in write semantics.
     review_workflow_writes = False
     lane_state_defer_writes = False
@@ -848,7 +848,7 @@ class InProcessBackend:
         return self.interview_links_enabled is True
 
     def get_agent_credential_extend_all(self):
-        return self.agent_credential_extend_all is True
+        return self.agent_credential_extend_all
 
     def get_delivery_serve_max_bytes(self):
         return int(self.delivery_serve_max_bytes)
@@ -7258,14 +7258,13 @@ class EndpointBackend:
         return value is True
 
     def get_agent_credential_extend_all(self):
-        """kittrial-5bb.630: ``agent_credential_extend_all`` from this installation's deployment.private.json, read on
-        every paged agents list (absent or not true: off; unreadable: the usual 503)."""
+        """Read the optional legacy deployment switch (unreadable: the usual 503)."""
         from admin import agent_credential_extend_all
         warnings = []
         value = self._read_deployment_setting(lambda root: agent_credential_extend_all(root, warnings=warnings))
         for line in warnings[:1]:
             print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
-        return value is True
+        return value
 
     def task_delivery_record(self, project_id, task_id, contribution_id=None):
         reply = self._endpoint(
@@ -17132,14 +17131,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             # kittrial-5bb.592 r5 (PM e): complete is false when any project on this page took the work path instead
             # of the direct read (no usable index yet, a guard that moved, or a failed read); the web page shows it.
             fallback = getattr(self, '_agents_page_fallback', None) or []
-            # kittrial-5bb.630 (C4): whether the page may offer "Extend all expiring"; unreadable is the usual 503.
-            read = getattr(self.backend, 'get_agent_credential_extend_all', None)
-            extend_all = read is not None and read() is True
+            policy = self.service.agent_credential_policy()
+            extend_all = policy['agent_credential_extend_all']
+            if policy['source'] != 'stored':
+                read = getattr(self.backend, 'get_agent_credential_extend_all', None)
+                override = read() if read is not None else None
+                if override is not None:
+                    extend_all = override is True
             return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners, 'extend_all_expiring': extend_all,
                          'complete': not fallback,
                          **({'credential_warnings_off': True}
-                            if ctx.principal.superuser and not self.service.agent_credential_policy()[
-                                'agent_credential_warning_days'] else {}),
+                            if ctx.principal.superuser and not policy['agent_credential_warning_days'] else {}),
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
                          if state['o'] + limit < total else None,

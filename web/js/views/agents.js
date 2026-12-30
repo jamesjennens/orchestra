@@ -1052,11 +1052,17 @@ export async function list(ctx) {
     const incomplete = data && data.complete === false
       ? h('p', { class: 'small banner', role: 'status', 'data-agents-incomplete': '' },
         'Some projects on this page were read the slower, full way this time, so the page took longer to load. What is shown is current.') : null;
+    const policyLink = () => h('a', { href: ctx.href('/admin/users?section=agent-credential-policy') },
+      'Agent credential policy');
     const warningsOff = ctx.me && ctx.me.superuser && data.credentialWarningsOff
       ? h('p', { class: 'small banner', role: 'status', 'data-credential-warnings-off': '' },
         'Agent credential expiry warnings are off. To turn them on, go to Administration, People & access, ',
-        h('a', { href: ctx.href('/admin/users?section=agent-credential-policy') }, 'Agent credential policy'), '.') : null;
-    host.replaceChildren(...[warningsOff, incomplete, showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
+        policyLink(), '.') : null;
+    const extendAllOff = ctx.me && ctx.me.superuser && data.extendAllExpiring === false
+      ? h('p', { class: 'small muted', 'data-extend-all-off': '' },
+        'Extend all expiring is off under the installation policy. To turn it on, save Allow Extend all in ',
+        policyLink(), '.') : null;
+    host.replaceChildren(...[warningsOff, extendAllOff, incomplete, showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
       accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length || extending ? bulkBar(shown) : null,
       shown.length ? tableWrap = h('div', { class: 'table-wrap agent-table-wrap' }, h('table', { class: 'agent-table' },
         h('thead', null, h('tr', null, h('th', { scope: 'col', class: 'col-select' }, h('span', { class: 'visually-hidden' }, 'Select')),
