@@ -654,11 +654,12 @@ child_up() {
   return 2
 }
 # kittrial-kmzx r4c A-R4-01: end the child $1 of this command: TERM, $2 seconds (5), KILL, and collect it, so it is gone
-# when this returns.
+# when this returns. q2yk2: CSKILL says yes when the KILL was sent here (a status of 137 can be somebody else's KILL).
 child_stop() {
+  CSKILL=
   kill -TERM "$1" 2>/dev/null; ki=0
   while [ $ki -lt $((${2:-5} * 10)) ] && pid_live "$1"; do sleep 0.1; ki=$((ki+1)); done
-  if pid_live "$1"; then kill -KILL "$1" 2>/dev/null; fi
+  if pid_live "$1"; then kill -KILL "$1" 2>/dev/null && CSKILL=yes; fi
   wait "$1" 2>/dev/null
 }
 must_be_stopped() {
@@ -2235,8 +2236,10 @@ drill)
     # r3 item 3: the warm-up and the scratch service are stopped, and seen stopped, before the scratch goes.
     warm_end || { printf 'drill %s: copy %s, %s; FAILED: the warm-up service did not stop, the scratch is kept at %s\n' "$WHEN" "$C" "$1" "$SCR" > "$BASE/drill.last"; cat "$BASE/drill.last"; return 1; }
     if [ -n "$DPID" ]; then
-      kill -TERM "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null
-      if kill -0 "$DPID" 2>/dev/null; then kill -KILL "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; fi
+      # q2yk: TERM, 30 seconds, KILL (child_stop, as warm_end), so a scratch service that ignores TERM or is stopped
+      # does not hold orc.lock. Its database and web children have PDEATHSIG (office_dolt.after_fork): a KILL ends them.
+      child_stop "$DPID" 30
+      [ -z "$CSKILL" ] || say "WARNING: the scratch service (pid $DPID) did not stop within 30 seconds of TERM: it was killed"
       if kill -0 "$DPID" 2>/dev/null; then
         printf 'drill %s: copy %s, %s; FAILED: the scratch service (pid %s) did not stop, the scratch is kept at %s\n' "$WHEN" "$C" "$1" "$DPID" "$SCR" > "$BASE/drill.last"
         cat "$BASE/drill.last"; return 1
@@ -2275,8 +2278,15 @@ drill)
     if "$PY" "$KIT/admin.py" --root "$RUN" "$@" >> "$LOGS/drill.out" 2>&1 < /dev/null; then count=$((count+1)); else bad="$bad $n"; fi
   done < "$SCR/names"
   [ -z "$bad" ] || { drill_end "FAILED: restore failed for$bad (see $LOGS/drill.out)"; exit 1; }
+  # q2yk3: from before the fork until DPID names the scratch service a signal is only noted; then it ends the drill. So
+  # drill_end never has to ask $!, which until the fork is the warm-up child: that ended long ago, and its number can be
+  # another process now, or be given to the scratch service itself. (A command as the trap, never "": a child starts with
+  # the default action of a trapped signal, but would ignore an ignored one, and TERM is what ends it.)
+  DSIG=; trap 'DSIG=yes' INT TERM HUP
   nohup "$PY" "$KIT/office_service.py" run --root "$RUN" --logs "$SCR/logs" --config "$SCR/drill.json" --port "$DRILL_PORT" --stop-seconds 5 > "$SCR/logs/run.out" 2>&1 9>&- &
   DPID=$!
+  trap 'drill_end "FAILED: interrupted"; exit 1' INT TERM HUP
+  [ -z "$DSIG" ] || { drill_end "FAILED: interrupted"; exit 1; }
   up=no; i=0; while [ $i -lt 30 ]; do
     sleep 2; i=$((i+1))
     kill -0 "$DPID" 2>/dev/null || break

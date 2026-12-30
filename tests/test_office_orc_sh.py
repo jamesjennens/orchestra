@@ -328,6 +328,15 @@ FAKE_SERVICE = r'''
 # and OWN_PARTY_RULE=on)
 import json, os, sys
 from pathlib import Path
+REAL_KIT = @REAL_KIT@
+
+
+def read_pids_for(root):
+    path = Path(os.environ['FAKE_DIR']) / 'run-pids'
+    return [line for line in (path.read_text().splitlines() if path.is_file() else [])
+            if line.partition(' ')[2] == str(root)]
+
+
 with open(Path(os.environ['FAKE_DIR']) / 'calls.log', 'a') as log:
     log.write('office_service ' + ' '.join(sys.argv[1:]) + '\n')
 if sys.argv[1:2] == ['health']:
@@ -340,7 +349,14 @@ if sys.argv[1:2] == ['health']:
         settings = json.loads(server.read_text())
         if settings.get('data_dir') != str(root / 'data') or not (root / 'data').is_dir():
             db = 'down'
-    print('version=fixture db=%s web=up' % db)
+    web = 'up'
+    logs = root.parent / 'logs'
+    if (Path(os.environ['FAKE_DIR']) / 'run-hard').is_file() and (logs / 'warm-up.pid').is_file():
+        # kittrial-q2yk: a drill's scratch service (its warm-up has ended) is up only once it has its two children.
+        warm = (logs / 'warm-up.pid').read_text().strip()
+        if not os.path.exists('/proc/%s' % warm) and not (logs / 'hard-ready').is_file():
+            web = 'down'
+    print('version=fixture db=%s web=%s' % (db, web))
 if sys.argv[1:2] == ['run']:
     import time
     # kittrial-kmzx r3 items 4/5: as office_service.py run does, the supervisor holds <root>/office-service.lock
@@ -378,6 +394,34 @@ if sys.argv[1:2] == ['run']:
         with open(alter.read_text().strip(), 'ab') as handle:
             handle.write(b'changed after it was selected')
         alter.unlink()
+    hard = Path(os.environ['FAKE_DIR']) / 'run-hard'
+    if hard.is_file() and len(read_pids_for(run_root)) > 1:
+        # kittrial-q2yk: the drill's scratch service (a later run on its root than the warm-up) has a database and a
+        # web child, started as the real supervisor starts them (the REAL kit's office_dolt.spawn_process: their own
+        # session, PDEATHSIG), and then: "children" does nothing more, "ignore" ignores TERM, "stop" stops itself,
+        # "note" does not stop at TERM either, and writes when it came (run-term, seconds since the boot).
+        import signal
+        mode = hard.read_text().strip()
+        if mode == 'ignore':
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if mode == 'note':
+            def note(number, frame):
+                with open(Path(os.environ['FAKE_DIR']) / 'run-term', 'a') as came:
+                    came.write('%.2f\n' % time.clock_gettime(time.CLOCK_BOOTTIME))
+            signal.signal(signal.SIGTERM, note)
+        if REAL_KIT not in sys.path:
+            sys.path.insert(0, REAL_KIT)
+        import office_dolt
+        logs = Path(sys.argv[sys.argv.index('--logs') + 1])
+        loop = ('import os, sys, time\nfor _ in range(480):\n    if not os.path.isdir(sys.argv[1]):\n        break\n'
+                '    time.sleep(0.25)\n')
+        kids = [office_dolt.spawn_process([sys.executable, '-c', loop, os.environ['FAKE_DIR'], name], run_root,
+                                          logs / (name + '.log'), dict(os.environ)) for name in ('fake-db', 'fake-web')]
+        with open(Path(os.environ['FAKE_DIR']) / 'run-children', 'a') as pids:
+            pids.write('%s\n' % ' '.join(str(kid.pid) for kid in kids))
+        (logs / 'hard-ready').write_text('')
+        if mode == 'stop':
+            os.kill(os.getpid(), signal.SIGSTOP)
     # Up to 120 s, and not past the end of the test rig (a process of a finished test does not linger).
     for _ in range(480):
         if not Path(os.environ['FAKE_DIR']).is_dir():
@@ -419,7 +463,7 @@ if sys.argv[1:2] == ['prepare']:
     (root / 'bin' / 'bd').chmod(0o755)
     if not (fake / 'prepare-leaves-mark').exists():
         mark.unlink()
-'''
+'''.replace('@REAL_KIT@', repr(str(KIT)))
 
 # ssh [options] HOST COMMAND: runs COMMAND with sh in FAKE_SSH_HOSTS/HOST (HOME there too), stdin passed
 # through. A host with no folder is unreachable (exit 255, as ssh does).
@@ -3288,6 +3332,33 @@ def processes():
         yield int(name), int(fields[1]), int(fields[2]), argv
 
 
+def stopped(pid):
+    """Whether the process ``pid`` is stopped by a signal now (its state is T)."""
+    try:
+        with open('/proc/%d/stat' % pid) as handle:
+            return handle.read().rsplit(')', 1)[1].split()[0] == 'T'
+    except OSError:
+        return False
+
+
+def waits_in_child_stop(pid):
+    """Whether the orc.sh ``pid`` is in child_stop now: its  sleep 0.1  runs. Only the children of that shell are read:
+    on a busy machine a walk over all of /proc takes longer than that sleep lives, and misses it."""
+    try:
+        with open('/proc/%d/task/%d/children' % (pid, pid)) as handle:
+            children = handle.read().split()
+    except OSError:
+        return False
+    for child in children:
+        try:
+            with open('/proc/%s/cmdline' % child, 'rb') as handle:
+                if handle.read() == b'sleep\x000.1\x00':
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def waits_for_the_lock(process):
     """Whether the orc.sh ``process`` (a group of its own) waits for orc.lock now: its  flock -w SECONDS 9  runs."""
     return any(group == process.pid and argv[:2] == ['flock', '-w'] and argv[3:] == ['9']
@@ -4177,11 +4248,12 @@ class SecondSignal(SlowWarmUp):
 
     def ctrl_c_twice(self, process, pid):
         """Two INT to the whole group, as from a terminal, the second while child_stop waits for the child: the child is
-        stopped (its TERM stays pending) until the second INT is sent."""
+        stopped (its TERM stays pending) until the second INT is sent. kill returns before the child has stopped, and a
+        TERM that comes in between ends it: so the first INT is sent only when its state is T."""
         os.kill(pid, signal.SIGSTOP)
+        self.assertTrue(until(lambda: stopped(pid), 20), 'the child was not stopped')
         os.killpg(process.pid, signal.SIGINT)
-        waits = until(lambda: any(parent == process.pid and argv == ['sleep', '0.1']
-                                  for _, parent, _, argv in processes()), 20)
+        waits = until(lambda: waits_in_child_stop(process.pid), 20)
         os.killpg(process.pid, signal.SIGINT)
         os.kill(pid, signal.SIGCONT)
         self.assertTrue(waits, 'the way back never waited for the child')
@@ -4237,6 +4309,14 @@ class SecondSignalTakeOverF3bu2(SecondSignal, TakeOverBase):
     def test_hup_in_put_back(self):
         self.in_put_back('HUP')
 
+    def test_hup_first_to_the_group_then_term_in_warm_end(self):
+        # kittrial-q2yk: HUP as the first signal, to the whole group as a hang-up sends it.
+        self.slow_warm_up(self.s)
+        self.second('TERM', '\nwarm_end() {\n  wer=0\n')
+        take, pid = self.begin()
+        os.killpg(take.pid, signal.SIGHUP)
+        self.whole(take, pid)
+
     def test_a_second_ctrl_c_while_the_child_is_awaited(self):
         self.slow_warm_up(self.s)
         take, pid = self.begin()
@@ -4283,10 +4363,373 @@ class SecondSignalDrillF3bu2(SecondSignal, TwoMachines):
     def test_hup_in_drill_end(self):
         self.cut('HUP')
 
+    def test_hup_first_to_the_group_then_term_in_drill_end(self):
+        # kittrial-q2yk: HUP as the first signal, to the whole group as a hang-up sends it.
+        self.second('TERM', '\nwarm_end() {\n  wer=0\n')
+        drill, pid = self.begin()
+        os.killpg(drill.pid, signal.SIGHUP)
+        self.whole(drill, pid)
+
     def test_a_second_ctrl_c_while_the_child_is_awaited(self):
         drill, pid = self.begin()
         self.ctrl_c_twice(drill, pid)
         self.whole(drill, pid)
+
+
+class DrillBoundQ2yk(TwoMachines):
+    """kittrial-q2yk: the end of a drill has a time limit: TERM, 30 seconds, KILL. A scratch service that ignores TERM
+    or is stopped does not hold orc.lock; after its KILL its database and web children are gone too (PDEATHSIG), the
+    scratch folder is deleted and the lock is free. No hook shortens the 30 seconds: these tests wait them. Each has its
+    own limit, under the 120 s a fake service lives, so on a head without the bound it fails by assertion."""
+
+    LIMIT = 90
+
+    def setUp(self):
+        super().setUp()
+        self.p.service_running()
+        self.assertEqual(self.p.run('ship').returncode, 0)
+        self.rig.same_name(True)
+        self.drill = None
+
+    def tearDown(self):
+        if self.drill is not None and self.drill.poll() is None:
+            os.killpg(self.drill.pid, signal.SIGKILL)
+            self.drill.communicate()
+        for pid in self.ours():
+            os.kill(pid, signal.SIGKILL)
+        super().tearDown()
+
+    def service_pids(self):
+        return [int(line.partition(' ')[0]) for line in read(self.rig.fake / 'run-pids').splitlines()
+                if '/drill-scratch/' in line.partition(' ')[2]]
+
+    def child_pids(self):
+        return [int(word) for word in read(self.rig.fake / 'run-children').split()]
+
+    def ours(self):
+        """The drill's services and their children that still live (each checked by its argv: this rig's)."""
+        mine = set(self.service_pids()) | set(self.child_pids())
+        return [pid for pid, _, _, argv in processes()
+                if pid in mine and alive(pid) and any(str(self.rig.top) in word for word in argv)]
+
+    def start(self, mode, hold=False):
+        """The drill, with a scratch service in ``mode`` (FAKE_SERVICE run-hard). ``hold``: the drill keeps asking
+        for health and does not go on to the check, so a test can signal it while the scratch service runs."""
+        (self.rig.fake / 'run-hard').write_text(mode)
+        if hold:
+            script = self.s.here / 'orc.sh'
+            whole = script.read_text()
+            self.assertEqual(whole.count('*db=up*web=up*) up=yes; break ;;'), 1)
+            script.write_text(whole.replace('*db=up*web=up*) up=yes; break ;;', '*db=up*web=up*) : ;;'))
+        self.began = time.monotonic()
+        self.drill = popen(self.s, 'drill')
+
+    def scratch_service(self):
+        """The pid of the scratch service, once it has started its two children."""
+        self.assertTrue(until(lambda: len(self.child_pids()) == 2 and len(self.service_pids()) >= 2, 60),
+                        'the scratch service never started its children')
+        return self.service_pids()[-1]
+
+    def ended(self):
+        try:
+            out, err = self.drill.communicate(timeout=self.LIMIT)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.drill.pid, signal.SIGKILL)
+            out, err = self.drill.communicate()
+            self.fail('the drill did not end within %d seconds: %s' % (self.LIMIT, (out + err).decode()))
+        return self.drill.returncode, out.decode(), err.decode(), time.monotonic() - self.began
+
+    def assert_nothing_left(self, why):
+        self.assertEqual(len(self.child_pids()), 2, 'the scratch service started no children')
+        self.assertTrue(until(lambda: not self.ours(), 10), '%s: left running: %s' % (why, self.ours()))
+        folder = self.s.base / 'drill-scratch'
+        self.assertEqual([p.name for p in folder.iterdir()] if folder.is_dir() else [], [], why)
+        lock = self.s.base / 'orc.lock'
+        self.assertTrue(lock.is_file())
+        free = subprocess.run(['flock', '-n', '-E', '75', str(lock), 'true'])
+        self.assertEqual(free.returncode, 0, '%s: orc.lock is still held' % why)
+
+    def killed(self, out, pid):
+        self.assertIn('orc: WARNING: the scratch service (pid %d) did not stop within 30 seconds of TERM: it was '
+                      'killed\n' % pid, out)
+
+    def child_stop_waits(self):
+        return waits_in_child_stop(self.drill.pid)
+
+    def passed_although_killed(self, mode):
+        self.start(mode)
+        pid = self.scratch_service()
+        rc, out, err, seconds = self.ended()
+        self.assertEqual(rc, 0, out + err)
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, 2 projects restored, check PASSED\n$')
+        self.assertIn(last, out)
+        self.killed(out, pid)
+        self.assertGreaterEqual(seconds, 30, 'killed before the 30 seconds')
+        self.assert_nothing_left('a scratch service that %s' % mode)
+
+    def test_a_scratch_service_that_ignores_term_is_killed_after_30_seconds(self):
+        self.passed_although_killed('ignore')
+
+    def test_a_stopped_scratch_service_is_killed_after_30_seconds(self):
+        self.passed_although_killed('stop')
+
+    def interrupted(self, out, pid):
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, FAILED: interrupted\n$')
+        self.assertIn(last, out)
+        self.killed(out, pid)
+
+    def test_a_second_term_while_the_drill_waits_for_the_scratch_service(self):
+        self.start('ignore', hold=True)
+        pid = self.scratch_service()
+        os.kill(self.drill.pid, signal.SIGTERM)
+        self.assertTrue(until(self.child_stop_waits, 30), 'the end of the drill never waited for the scratch service '
+                                                          'with a limit')
+        os.kill(self.drill.pid, signal.SIGTERM)
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        self.interrupted(out, pid)
+        self.assert_nothing_left('a second TERM')
+
+    def test_hup_first_to_the_group_while_the_scratch_service_ignores_term(self):
+        # As a hang-up does: to the whole group. The scratch service runs under nohup: HUP does not reach it.
+        self.start('ignore', hold=True)
+        pid = self.scratch_service()
+        os.killpg(self.drill.pid, signal.SIGHUP)
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        self.interrupted(out, pid)
+        self.assert_nothing_left('HUP first')
+
+    def test_a_scratch_service_that_stops_at_term_ends_the_drill_as_before(self):
+        self.start('children')
+        self.scratch_service()
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 0, out + err)
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, 2 projects restored, check PASSED\n$')
+        self.assertIn(last, out)
+        self.assertNotIn('WARNING', out + err)
+        self.assert_nothing_left('a scratch service that stops at TERM')
+
+    # kittrial-q2yk round 2. P1: the WARNING only when child_stop itself sent the KILL. P2: a signal between the start of
+    # the scratch service and DPID=$! leaves no service, also when that service has the number that $! held before (round
+    # 3). P3: a signal before that start signals no older pid ($! is the warm-up child's then, which ended long ago).
+    # P4: the limit is 30 seconds, from the TERM.
+    RESTORED = '\n  [ -z "$bad" ] || { drill_end '
+    START = '\n  nohup "$PY" "$KIT/office_service.py" run --root "$RUN" --logs "$SCR/logs"'
+    KNOWN = '\n  DPID=$!\n'
+    VERIFY = '\n  if "$PY" "$KIT/tools/office_verify.py"'
+
+    def put(self, anchor, words):
+        """``words`` run in the drill at one exact line: just before the line that ``anchor`` begins, on that line."""
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count(anchor), 1)
+        script.write_text(whole.replace(anchor, '\n  %s; %s' % (words, anchor[1:].lstrip(' '))))
+
+    def log_kills(self):
+        """Every kill of orc.sh is written to the file kills with its arguments, then done. kill is built into the shell,
+        so a function of that name in front of it is what sees them all, also one to a pid that no process has."""
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual(whole.count('\numask 077\n'), 1)
+        self.kills = self.rig.fake / 'kills'
+        script.write_text(whole.replace('\numask 077\n', "\numask 077\nkill() { echo \"$*\" >> '%s'; command kill \"$@\"; }\n"
+                                        % self.kills))
+
+    def kills_after_the_mark(self):
+        """The pid that $! held at the mark, and the kills after it (without  kill -0  and the test's own signal)."""
+        before, mark, after = read(self.kills).partition('mark ')
+        self.assertTrue(mark, 'the drill never came to the line')
+        lines = after.splitlines()
+        own = ['-%s %d' % (name, self.drill.pid) for name in ('TERM', 'INT', 'HUP')]
+        self.assertIn(lines[1], own)
+        return lines[0], [line for line in lines[2:] if not line.startswith('-0 ')], before
+
+    # P1 ------------------------------------------------------------------------------------------------------------
+    def killed_from_outside(self, out, err, rc):
+        self.assertNotIn('did not stop within', out + err)
+        self.assertNotIn('WARNING', out + err)
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(read(self.s.base / 'drill.last'), r'^drill .*: copy [0-9TZ]+, 2 projects restored, check PASSED\n$')
+        self.assert_nothing_left('a scratch service killed from outside')
+
+    def test_a_service_killed_from_outside_before_the_end_is_not_said_to_ignore_term(self):
+        self.put(self.VERIFY, '/bin/kill -KILL "$DPID"')
+        self.start('children')
+        rc, out, err, _ = self.ended()
+        self.killed_from_outside(out, err, rc)
+
+    def test_a_service_killed_from_outside_within_the_30_seconds_is_not_said_to_ignore_term(self):
+        self.start('note')
+        pid = self.scratch_service()
+        self.assertTrue(until(lambda: read(self.rig.fake / 'run-term'), 60), 'the TERM never came')
+        os.kill(pid, signal.SIGKILL)
+        rc, out, err, _ = self.ended()
+        self.killed_from_outside(out, err, rc)
+
+    # P2 ------------------------------------------------------------------------------------------------------------
+    def between(self, name):
+        """The signal comes on the line of DPID=$!, before it, when the service has its two children."""
+        self.put(self.KNOWN, 'while [ ! -e "$SCR/logs/hard-ready" ]; do sleep 0.1; done; kill -%s $$' % name)
+        self.start('children')
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        self.assertRegex(read(self.s.base / 'drill.last'), r'^drill .*: copy [0-9TZ]+, FAILED: interrupted\n$')
+        self.assert_nothing_left('%s between the start of the scratch service and DPID=$!' % name)
+
+    def test_term_between_the_start_and_the_pid(self):
+        self.between('TERM')
+
+    def test_int_between_the_start_and_the_pid(self):
+        self.between('INT')
+
+    def test_hup_between_the_start_and_the_pid(self):
+        self.between('HUP')
+
+    def test_term_at_once_after_the_start_goes_to_the_new_service(self):
+        self.log_kills()
+        self.put(self.KNOWN, 'echo "mark $!" >> "%s"; kill -TERM $$' % self.kills)
+        self.start('children')
+        rc, out, err, _ = self.ended()
+        new, kills, _ = self.kills_after_the_mark()
+        self.assertEqual(kills[:1], ['-TERM %s' % new], 'the new service got no TERM')
+        self.assertEqual({line.split()[1] for line in kills}, {new})
+        self.assertEqual(rc, 1, out + err)
+        self.assertFalse(alive(int(new)), 'the scratch service was left')
+        self.assertEqual(self.ours(), [])
+        self.assertEqual(list((self.s.base / 'drill-scratch').glob('*')), [])
+
+    # The number of the new service is the one that $! held before the fork (a number that was given back is given again).
+    def test_term_between_the_start_and_a_pid_that_is_the_older_one(self):
+        # A changed copy starts the service some lines earlier, so for the script $! is the same number, that of the
+        # living service, before the place of its fork and after it. (The next test has the kernel do it.)
+        script = self.s.here / 'orc.sh'
+        whole = script.read_text()
+        self.assertEqual((whole.count(self.START), whole.count(self.RESTORED)), (1, 1))
+        begin = whole.index(self.START)
+        end = whole.index('\n', begin + 1)
+        launch = whole[begin:end]
+        self.assertTrue(launch.endswith(' 9>&- &'))
+        whole = whole[:begin] + whole[end:]
+        after = whole.index('\n', whole.index(self.RESTORED) + 1)
+        script.write_text(whole[:after] + launch + whole[after:])
+        self.between('TERM')
+
+    def test_term_between_the_start_and_a_pid_that_the_kernel_gave_again(self):
+        # In a pid namespace of its own, where the last number given can be set. The namespace takes every process with
+        # it at its end, so what the drill leaves is looked at inside.
+        # (unshare --fork leaves TERM and INT ignored in what it runs, and a shell cannot trap those: undone first.)
+        usual = ('import os, signal, sys\nfor n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n'
+                 '    signal.signal(n, signal.SIG_DFL)\nos.execv(sys.argv[1], sys.argv[1:])\n')
+        space = ['unshare', '--user', '--map-current-user', '--keep-caps', '--pid', '--fork', '--mount-proc',
+                 sys.executable, '-c', usual, shutil.which(SH), '-c']
+        try:
+            can = subprocess.run(space + ['echo 5000 > /proc/sys/kernel/ns_last_pid && { : & [ $! = 5001 ]; }'],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0
+        except OSError:
+            can = False
+        if not can:
+            self.skipTest('no pid namespace of its own can be made here')
+        numbers = self.rig.fake / 'numbers'
+        self.put(self.START, 'echo "$!" > "%s"; echo $(($! - 1)) > /proc/sys/kernel/ns_last_pid' % numbers)
+        self.put(self.KNOWN, 'echo "$!" >> "%s"; while [ "$(grep -c /drill-scratch/ "$FAKE_DIR/run-pids")" != 2 ]; do '
+                             'sleep 0.1; done; kill -TERM $$' % numbers)
+        done = subprocess.run(space + ['"$@"; echo "rc=$?"; read -r new < "$FAKE_DIR/numbers"; '
+                                       'if kill -0 "$new" 2>/dev/null; then echo LEFT; else echo gone; fi',
+                                       'sh', SH, str(self.s.here / 'orc.sh'), 'drill'],
+                              cwd=str(self.s.here), env=machine_env(self.s), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, timeout=self.LIMIT)
+        before, after = read(numbers).split()
+        self.assertEqual(before, after, 'the kernel gave another number: nothing is tested')
+        self.assertEqual(len(self.service_pids()), 2)
+        self.assertEqual(set(self.service_pids()), {int(before)})
+        self.assertEqual(done.stdout.decode().splitlines()[-2:], ['rc=1', 'gone'], text(done))
+        self.assertRegex(read(self.s.base / 'drill.last'), r'^drill .*: copy [0-9TZ]+, FAILED: interrupted\n$')
+        self.assertEqual(list((self.s.base / 'drill-scratch').glob('*')), [])
+
+    def test_the_scratch_service_ignores_no_term(self):
+        # A signal that the drill only notes must not be one that its child ignores: TERM is how the service is ended.
+        self.start('children', hold=True)
+        pid = self.scratch_service()
+        ignored = int(re.search(r'^SigIgn:\s*([0-9a-f]+)$', read('/proc/%d/status' % pid), re.M).group(1), 16)
+        self.assertEqual(ignored >> (signal.SIGTERM - 1) & 1, 0, 'the scratch service ignores TERM')
+        os.kill(self.drill.pid, signal.SIGTERM)
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        self.assertNotIn('WARNING', out + err)
+        self.assert_nothing_left('TERM while the scratch service runs')
+
+    # P3 ------------------------------------------------------------------------------------------------------------
+    def before(self, name, anchor=START):
+        """The signal comes before the fork, just before it or some lines earlier: $! still names the warm-up child. Only
+        a scratch service that was started all the same gets a signal, never the older pid."""
+        self.log_kills()
+        self.put(anchor, 'echo "mark $!" >> "%s"; kill -%s $$' % (self.kills, name))
+        self.start('children')
+        rc, out, err, _ = self.ended()
+        old, kills, earlier = self.kills_after_the_mark()
+        self.assertEqual(old, str(self.service_pids()[0]), '$! is not the warm-up child: nothing is tested')
+        self.assertIn('-TERM %s\n' % old, earlier)        # its own end, when it lived: the log sees such a kill
+        self.assertFalse(alive(int(old)))
+        signalled = {line.split()[1] for line in kills}
+        self.assertNotIn(old, signalled, 'a signal to an old pid')
+        self.assertLessEqual(len(signalled), 1)
+        if anchor != self.START:
+            self.assertEqual((kills, len(self.service_pids())), ([], 1), 'the drill went on after the signal')
+        self.assertEqual(rc, 1, out + err)
+        self.assertRegex(read(self.s.base / 'drill.last'), r'^drill .*: copy [0-9TZ]+, FAILED: interrupted\n$')
+        self.assertEqual(self.ours(), [])
+        self.assertEqual(list((self.s.base / 'drill-scratch').glob('*')), [])
+
+    def test_term_before_the_start_signals_no_older_pid(self):
+        self.before('TERM')
+
+    def test_term_some_lines_before_the_start_signals_no_older_pid(self):
+        self.before('TERM', self.RESTORED)
+
+    def test_int_before_the_start_signals_no_older_pid(self):
+        self.before('INT')
+
+    def test_hup_before_the_start_signals_no_older_pid(self):
+        self.before('HUP')
+
+    # P4 ------------------------------------------------------------------------------------------------------------
+    def test_the_limit_is_30_seconds_from_the_term(self):
+        # child_stop waits in steps of  sleep 0.1 . Both are measured from the TERM: the time, and the steps (on a busy
+        # machine 25 seconds of steps can take 30 seconds).
+        steps = self.rig.fake / 'steps'
+        write_exec(self.rig.bin / 'sleep', '#!/bin/sh\n[ "$1" != 0.1 ] || echo "$PPID" >> \'%s\'\n'
+                                           'exec /bin/sleep "$@"\n' % steps)
+        self.put(self.START, ': > "%s"' % steps)          # (not the steps of the end of the warm-up)
+        self.start('note')
+        pid = self.scratch_service()
+        self.assertTrue(until(lambda: read(self.rig.fake / 'run-term'), 60), 'the TERM never came')
+        self.assertTrue(until(lambda: not alive(pid), self.LIMIT), 'never killed')
+        gone = time.clock_gettime(time.CLOCK_BOOTTIME)
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 0, out + err)
+        came = [float(word) for word in read(self.rig.fake / 'run-term').split()]
+        self.assertEqual(len(came), 1, 'TERM came more than once')
+        self.assertGreaterEqual(gone - came[0], 30, 'killed before the 30 seconds')
+        waited = [line for line in read(steps).splitlines() if line == str(self.drill.pid)]
+        self.assertEqual(len(waited), 300, 'not 30 seconds of steps of 0.1')
+        self.killed(out, pid)
+        self.assert_nothing_left('the limit')
+
+    def test_a_drill_whose_check_failed_and_whose_service_ignores_term(self):
+        (self.rig.fake / 'verify-fail').write_text('')
+        self.start('ignore')
+        pid = self.scratch_service()
+        rc, out, err, _ = self.ended()
+        self.assertEqual(rc, 1, out + err)
+        last = read(self.s.base / 'drill.last')
+        self.assertRegex(last, r'^drill .*: copy [0-9TZ]+, 2 projects restored, check FAILED \(see [^\n]*drill\.out\)\n$')
+        self.assertIn(last, out)
+        self.killed(out, pid)
+        self.assert_nothing_left('a failed check and a service that ignores TERM')
 
 
 class ShipRecordRequiredR4(TwoMachines):
@@ -4453,8 +4896,8 @@ class ManagedStartF3bu3(TwoMachines):
         """A start that gave orc.lock back and waits for the health of the service (which never says it is up)."""
         kit = self.p.base / 'install' / 'current' / 'kit' / 'office_service.py'
         whole = kit.read_text()
-        self.assertEqual(whole.count("print('version=fixture db=%s web=up' % db)"), 1)
-        kit.write_text(whole.replace("print('version=fixture db=%s web=up' % db)", "print('db=%s web=down' % db)"))
+        self.assertEqual(whole.count("print('version=fixture db=%s web=%s' % (db, web))"), 1)
+        kit.write_text(whole.replace("print('version=fixture db=%s web=%s' % (db, web))", "print('db=%s web=down' % db)"))
         start = popen(self.p, 'start')
         self.addCleanup(lambda: start.poll() is None and (os.killpg(start.pid, signal.SIGKILL), start.communicate()))
         asked = 'office_service health'
