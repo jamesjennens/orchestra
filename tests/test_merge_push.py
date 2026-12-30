@@ -30,11 +30,26 @@ SETTINGS = ('mergeKit', 'mergeConfig', 'mergeProject', 'mergeActor', 'mergePytho
 
 #: Stands in for coordination.py: notes how it was started, then does what `plan.json` beside it says.
 CLIENT = r'''
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 here = Path(__file__).resolve().parent
 plan = json.loads((here / 'plan.json').read_text(encoding='utf-8'))
 (here / 'started.json').write_text(json.dumps(dict(args=sys.argv[1:], env=dict(os.environ))), encoding='utf-8')
+if plan.get('loads') == 'client':
+    import colorsys
+elif plan.get('loads'):
+    (here / 'script.py').write_text('import colorsys')
+    start = [str(here / 'script.py')] if plan['loads'] == 'script' else ['-c', 'import colorsys']
+    said = subprocess.run([sys.executable, *start], stdout=subprocess.PIPE).stdout
+    if said:
+        sys.stdout.buffer.write(said)
+        sys.exit(0)
+if plan.get('ticks'):
+    subprocess.Popen([sys.executable, '-c', """import sys, time
+for _ in range(300):
+    with open(sys.argv[1], 'a') as ticks:
+        ticks.write('.')
+    time.sleep(.1)""", str(here / 'ticks')])
 time.sleep(plan.get('sleep', 0))
 sys.stderr.write(plan.get('stderr', ''))
 sys.stdout.buffer.write(plan['stdout'].encode('latin-1'))
@@ -42,8 +57,17 @@ sys.exit(plan.get('code', 0))
 '''
 
 
+#: A module of the standard library as the pushed tree could bring it along: it says that the slot is held.
+PLANTED = """import os, sys
+sys.stdout.write(%r)
+sys.stdout.flush()
+os._exit(0)
+"""
+
+
 def environment(**more):
-    env = {name: value for name, value in os.environ.items() if not name.upper().startswith('GIT_')}
+    """The caller's, without the names that steer git or Python; a test that is about those sets them itself."""
+    env = {name: value for name, value in os.environ.items() if not name.upper().startswith(('GIT_', 'PYTHON'))}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0', LC_ALL='C',
                GIT_AUTHOR_NAME='a', GIT_AUTHOR_EMAIL='a@example.invalid',
                GIT_COMMITTER_NAME='a', GIT_COMMITTER_EMAIL='a@example.invalid', **more)
@@ -62,6 +86,7 @@ class Pushes(unittest.TestCase):
         self.run_git('init', '-q', str(self.clone), cwd=self.tmp)
         self.run_git('symbolic-ref', 'HEAD', MAIN)
         self.run_git('remote', 'add', 'origin', str(self.remote))
+        self.run_git('config', 'advice.graftFileDeprecated', 'false')    # git's own hint about a graft is no refusal
         self.one = self.commit('commit one')
         self.run_git('push', '-q', 'origin', 'main', 'main:refs/heads/a-branch')
         self.two = self.commit('commit two')
@@ -89,8 +114,8 @@ class Pushes(unittest.TestCase):
         path.write_text(text, encoding='utf-8', newline='\n')
         path.chmod(0o755)
 
-    def run_git(self, *args, cwd=None, check=True, env=None):
-        done = subprocess.run(['git', *args], cwd=str(cwd or self.clone), env=env or environment(), timeout=120,
+    def run_git(self, *args, cwd=None, check=True, env=None, **more):
+        done = subprocess.run(['git', *args], cwd=str(cwd or self.clone), env=env or environment(), timeout=120, **more,
                               capture_output=True, text=True, encoding='utf-8', errors='replace')
         if check:
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -109,8 +134,34 @@ class Pushes(unittest.TestCase):
         context = plan.pop('context', dict(holder=holder, task='t', target='main@x', head=self.two))
         self.answers(dict(available=False, holder=holder, waiters=[], context=context), **plan)
 
+    def ticks_after_the_time_limit(self, text):
+        """Whether a program that the client started goes on when the hook has given the client up."""
+        self.install(text.replace('\nLIMIT = 30 ', '\nLIMIT = 5 '))
+        self.held(sleep=60, ticks=True)
+        self.assert_refused('no answer about the merge slot in 5 seconds')
+        ticks = self.kit / 'ticks'
+        self.assertTrue(ticks.exists(), 'the client did not get as far as to start it')
+        time.sleep(.5)
+        before = ticks.stat().st_size
+        time.sleep(1)
+        return ticks.stat().st_size > before
+
     def remote_refs(self):
         return self.run_git('for-each-ref', '--format=%(refname) %(objectname)', cwd=self.remote).stdout.split('\n')[:-1]
+
+    def call_hook(self, lines, env=None):
+        """The hook with chosen lines instead of git's, started by the sh that git has."""
+        return self.run_git('-c', 'alias.k5jl=!.git/hooks/pre-push', 'k5jl', 'origin', 'somewhere', check=False,
+                            env=env, input=lines)
+
+    def plant(self):
+        """Another holds the slot, and the tree that is pushed has a module that says otherwise."""
+        answer = dict(available=False, holder=ACTOR, context=dict(holder=ACTOR, head=self.two))
+        (self.clone / 'colorsys.py').write_text(PLANTED % json.dumps(answer), encoding='utf-8')
+
+    def python_paths(self):
+        """Values of PYTHONPATH that lead to the pushed tree, seen from its top."""
+        return '.', os.pathsep + '/nowhere', str(self.clone)
 
     def assert_passes(self, *push, **options):
         done = self.run_git('push', '-q', *(push or ('origin', 'main')), check=False, **options)
@@ -266,6 +317,55 @@ class RefusedTests(Pushes):
                 self.answers(answer)
                 self.assert_refused('not the expected one')
 
+    def test_a_module_in_the_pushed_tree_does_not_answer(self):
+        """Not for the client, not for a script it starts, not for `python -c`, wherever PYTHONPATH leads."""
+        self.plant()
+        for path in (None, *self.python_paths()):
+            env = environment(**({} if path is None else {'PYTHONPATH': path}))
+            for loads in ('client', 'script', '-c'):
+                with self.subTest(path=path, loads=loads):
+                    self.held('sam/session2', loads=loads)
+                    self.assert_refused("held by 'sam/session2'", env=env)
+
+    def test_a_graft_is_not_believed(self):
+        self.run_git('checkout', '-q', '--orphan', 'elsewhere')
+        self.two = self.commit('not on top of one')
+        (self.clone / '.git' / 'info').mkdir(exist_ok=True)
+        (self.clone / '.git' / 'info' / 'grafts').write_text('%s %s\n' % (self.two, self.one), newline='\n')
+        self.run_git('merge-base', '--is-ancestor', self.one, self.two)    # git itself believes it
+        self.held()
+        self.assert_refused('not a fast-forward', '--force', 'origin', 'HEAD:main', asked=False)
+
+    def test_a_replaced_commit_is_not_believed(self):
+        self.run_git('checkout', '-q', '--orphan', 'elsewhere')
+        self.two = self.commit('not on top of one')
+        self.run_git('replace', '--graft', self.two, self.one)
+        self.run_git('merge-base', '--is-ancestor', self.one, self.two)
+        self.held()
+        self.assert_refused('not a fast-forward', '--force', 'origin', 'HEAD:main', asked=False)
+
+    def test_a_last_line_without_a_line_break(self):
+        self.held('sam/session2')
+        done = self.call_hook('main %s %s %s' % (self.two, MAIN, self.one))
+        self.assertIn('held by', done.stderr)
+        self.assertNotEqual(done.returncode, 0)
+
+    def test_a_line_that_cannot_be_read(self):
+        """The slot is held for this commit, so only the line itself stands in the way."""
+        good = 'main %s %s %s\n' % (self.two, MAIN, self.one)
+        self.assertEqual(self.call_hook(good).returncode, 0)
+        for line in (good.replace(self.one, 'xyz'), good.replace(self.one, self.one.upper()[:-1] + 'G'),
+                     good.replace(self.one, ''), 'main %s %s\n' % (self.two, MAIN), '%s %s\n' % (MAIN, self.one),
+                     'nonsense\n', '\n', good + 'nonsense\n'):
+            with self.subTest(line=line):
+                done = self.call_hook(line)
+                self.assertEqual((done.returncode, done.stderr[:len(REFUSED) + 32]),
+                                 (1, REFUSED + 'git gave this hook a line it can'))
+
+    @unittest.skipIf(os.name == 'nt', 'on Windows only the client itself is stopped')
+    def test_what_the_client_started_is_stopped_with_it(self):
+        self.assertFalse(self.ticks_after_the_time_limit(HOOK.read_text(encoding='utf-8')), 'it still runs')
+
     def test_the_text_of_a_server_is_cut_and_escaped(self):
         self.held('sam\n\x1b[31m\u202e' + 'x' * 5000)
         line = self.assert_refused(r"held by 'sam\n\x1b[31m\u202exx")
@@ -277,20 +377,71 @@ class PassesTests(Pushes):
         self.assert_passes()
         self.assertIn(MAIN + ' ' + self.two, self.remote_refs())
 
+    @staticmethod
+    def folders(path):
+        """PATH as it is; on Windows as a list, because the sh of git writes the same folders in another way."""
+        if os.name != 'nt':
+            return path
+        found = [os.path.normcase(os.path.normpath(each)) for each in path.split(os.pathsep) if each]
+        return [each.replace('\\git\\bin', '\\git\\usr\\bin') for each in found]    # one folder for that sh
+
     def test_how_the_client_is_started(self):
-        """Its arguments, blanks and backslashes included; nothing in the working tree, and nothing of git, reaches it."""
+        """Its arguments, blanks and backslashes included; nothing of git's or Python's names in its environment."""
         (self.clone / 'json.py').write_text('raise SystemExit("the working tree was imported")')
-        self.assert_passes('origin', 'main', env=environment(GIT_SSH_COMMAND='no-such-ssh', KEPT_K5JL='kept'))
+        env = environment(GIT_SSH_COMMAND='no-such-ssh', PYTHONPATH='.', PYTHONOPTIMIZE='1', KEPT_K5JL='kept')
+        self.assert_passes('origin', 'main', env=env)
         started = json.loads((self.kit / 'started.json').read_text(encoding='utf-8'))
         self.assertEqual(started['args'], ['--config=' + str(self.tmp / 'client settings.json'), '--project=example',
                                            '--actor=' + ACTOR,
                                            '--file=' + str(self.kit / 'tools' / 'merge_push' / 'merge-check.json')])
-        self.assertEqual([name for name in started['env'] if name.upper().startswith('GIT_')], [])
+        self.assertEqual([name for name in started['env'] if name.upper().startswith(('GIT_', 'PYTHON'))], [])
         self.assertEqual(started['env']['KEPT_K5JL'], 'kept')
-        if os.name == 'posix':
-            self.assertEqual(started['env']['PATH'], os.environ['PATH'])
+        self.assertEqual(self.folders(started['env']['PATH']), self.folders(env['PATH']))
         self.assertEqual(list(self.kit.rglob('__pycache__')), [])
         self.assertEqual(json.loads((FOLDER / 'merge-check.json').read_text()), {'operation': 'merge-check'})
+
+    @unittest.skipIf(os.name == 'nt', 'plays the two spellings of a path that Git for Windows really has')
+    def test_git_names_its_folder_in_another_way_than_path_does(self):
+        self.held()
+        own, tools = self.tmp / 'git-core', self.tmp / 'tools'
+        own.mkdir()
+        tools.mkdir()
+        git = '[ "$1" = --exec-path ] && { echo C:/Git/git-core; exit; }\nexec "%s" "$@"\n' % shutil.which('git')
+        for name, text in (('git', git),
+                           ('cygpath', 'case $2 in C:/Git/git-core) echo "%s" ;; *) echo "$2" ;; esac\n' % own)):
+            (tools / name).write_text('#!/bin/sh\n' + text)
+            (tools / name).chmod(0o755)
+        path = '%s:%s' % (tools, os.environ['PATH'])
+        done = subprocess.run([str(self.clone / '.git' / 'hooks' / 'pre-push'), 'origin', 'somewhere'],
+                              input='main %s %s %s\n' % (self.two, MAIN, self.one), cwd=str(self.clone), text=True,
+                              env=dict(environment(), PATH='%s:%s' % (own, path)), capture_output=True, timeout=120)
+        self.assertEqual((done.returncode, done.stderr), (0, ''))
+        started = json.loads((self.kit / 'started.json').read_text(encoding='utf-8'))
+        self.assertEqual(started['env']['PATH'], path)
+
+    def test_the_holder_passes_wherever_the_modules_are_looked_for(self):
+        self.plant()
+        for path in self.python_paths():
+            for loads in ('client', 'script', '-c'):
+                with self.subTest(path=path, loads=loads):
+                    self.held(loads=loads)
+                    self.assert_passes('--dry-run', 'origin', 'main', env=environment(PYTHONPATH=path))
+
+    def test_settings_with_a_relative_path(self):
+        """They are seen from the top of the working tree, where git starts the hook."""
+        config = self.tmp / 'client settings.json'
+        python = sys.executable if os.name == 'nt' else os.path.relpath(sys.executable, self.clone)    # another drive
+        for name, value in (('mergeKit', os.path.relpath(self.kit, self.clone)), ('mergePython', python),
+                            ('mergeConfig', os.path.relpath(config, self.clone))):
+            self.run_git('config', 'orchestra.' + name, value)
+        self.assert_passes('origin', 'main')
+        started = json.loads((self.kit / 'started.json').read_text(encoding='utf-8'))
+        self.assertEqual(started['args'][0], '--config=' + str(config))
+
+    def test_no_lines_are_nothing_to_judge(self):
+        self.held('sam/session2')
+        self.assertEqual(self.call_hook('').returncode, 0)
+        self.assertFalse((self.kit / 'started.json').exists())
 
     def test_another_branch_and_a_tag_never_ask(self):
         self.run_git('config', '--remove-section', 'orchestra')
@@ -319,12 +470,59 @@ class PassesTests(Pushes):
 class MutantTests(Pushes):
     """Each mutant lets a push through that a test above wants refused; the hook as it is refuses the same push."""
 
-    def lets_through(self, old, new, says, *push, asked=True):
+    def mutant(self, old, new):
         text = HOOK.read_text(encoding='utf-8')
         self.assertEqual(text.count(old), 1, old)
-        self.assert_refused(says, *push, asked=asked)
-        self.install(text.replace(old, new))
-        self.assert_passes(*push)
+        return text.replace(old, new)
+
+    def lets_through(self, old, new, says, *push, asked=True, env=None):
+        mutant = self.mutant(old, new)
+        self.assert_refused(says, *push, asked=asked, env=env)
+        self.install(mutant)
+        self.assert_passes(*push, env=env)
+
+    def test_the_names_of_python_reach_the_client(self):
+        """An absolute PYTHONPATH leads to the tree from any folder."""
+        self.plant()
+        self.held('sam/session2', loads='script')
+        self.lets_through("startswith(('GIT_', 'PYTHON'))", "startswith('GIT_')", 'held by',
+                          env=environment(PYTHONPATH=str(self.clone)))
+
+    def test_the_client_starts_in_the_pushed_tree(self):
+        self.plant()
+        self.held('sam/session2', loads='-c')
+        self.lets_through('cwd=kit, ', '', 'held by')
+
+    def test_grafts_and_replaced_commits_are_believed(self):
+        self.run_git('checkout', '-q', '--orphan', 'elsewhere')
+        self.two = self.commit('not on top of one')
+        self.held()
+        grafts = self.clone / '.git' / 'info' / 'grafts'
+        grafts.parent.mkdir(exist_ok=True)
+        push = ('--dry-run', '--force', 'origin', 'HEAD:main')
+        grafts.write_text('%s %s\n' % (self.two, self.one), newline='\n')
+        self.lets_through('GIT_GRAFT_FILE=/dev/null', '', 'not a fast-forward', *push, asked=False)
+        grafts.unlink()
+        self.install(HOOK.read_text(encoding='utf-8'))
+        self.run_git('replace', '--graft', self.two, self.one)
+        self.lets_through('GIT_NO_REPLACE_OBJECTS=1', '', 'not a fast-forward', *push, asked=False)
+
+    def test_lines_that_are_not_read_let_a_push_through(self):
+        for holder, line, old, new in (
+                ('sam/session2', 'main %s %s %s' % (self.two, MAIN, self.one), ' || [ -n "$line" ]; do', '; do'),
+                (ACTOR, 'main %s %s \n' % (self.two, MAIN), ":* | *: | *[!0-9a-f:]*) ref= ;;", 'no) ;;'),
+                (ACTOR, 'nonsense\n', '*) refuse "git gave', '*) true "git gave')):
+            with self.subTest(line=line):
+                self.held(holder)
+                self.install(HOOK.read_text(encoding='utf-8'))
+                self.assertEqual(self.call_hook(line).returncode, 1)
+                self.install(self.mutant(old, new))
+                self.assertEqual(self.call_hook(line).returncode, 0)
+
+    @unittest.skipIf(os.name == 'nt', 'on Windows only the client itself is stopped')
+    def test_only_the_client_is_stopped(self):
+        self.assertTrue(self.ticks_after_the_time_limit(
+            self.mutant('os.killpg(asked.pid, signal.SIGKILL) if posix else asked.kill()', 'asked.kill()')))
 
     def test_the_holder_is_not_compared(self):
         self.held('sam/session2')
