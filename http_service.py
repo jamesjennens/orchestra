@@ -7387,7 +7387,17 @@ class EndpointBackend:
                 argv += ['--kind', kind]
             if cursor:
                 argv += ['--cursor', cursor]
+            # Old endpoints ignore this envelope field and answer one canonical
+            # page. Keep their existing continuation loop without another probe.
+            if pages == 1:
+                run_options['extra'] = {'web_history_limit': min(10000, needed)}
+            else:
+                run_options.pop('extra', None)
             reply = self._history_endpoint_call(project_id, actor, argv, opt_in=opt_in_endpoint, **run_options)
+            if isinstance(reply, dict) and reply.get('web_history_too_large'):
+                raise HttpError(413, 'payload_too_large',
+                                'History exceeds the %d-byte endpoint limit. Request fewer entries.'
+                                % reply['web_history_too_large'])
             if isinstance(reply, list):
                 collected.extend(reply)
                 total = len(_logical_entries(reply))
@@ -7423,7 +7433,7 @@ class EndpointBackend:
                 remaining_bytes -= added_bytes
                 if reply.get('byte_limited') or remaining_bytes <= 0:
                     break
-            if cursor is None or not entries:
+            if reply.get('web_history') or cursor is None or not entries:
                 break
         items = (_slice_logical_entries(collected, 0, limit) if canonical
                  else _slice_logical_entries(collected, offset, limit))

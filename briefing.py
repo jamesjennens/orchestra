@@ -3318,7 +3318,7 @@ def history_entry(data,project,task,entry_id):
 
 def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=4000,
                  recent=None,kind=None,since_checkpoint=False,actor=None,since_my_checkpoint=False,
-                 order=None,whole=False,whole_page_bytes=None,*,_verified_digest=None):
+                 order=None,whole=False,whole_page_bytes=None,*,_verified_digest=None,_activity=None):
     """One page of an immutable snapshot, oldest-first or newest-first.
 
     ``recent`` (the CLI's ``--recent``/``--last``) pages the same snapshot newest-first
@@ -3404,7 +3404,7 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
         if index>len(entries) or (index==len(entries) and start) or (index<len(entries) and start>len(entries[index]['body'])):raise ValueError('Invalid cursor position')
     elif index>=0 and (index>=len(entries) or start>len(entries[index]['body'])):raise ValueError('Invalid cursor position')
     coverage,unverified,note=checkpoint_gaps(data,checkpoint,mine=mine) if use_checkpoint else (None,0,None)
-    act_cursor=activity_cursor(data)
+    act_cursor=_activity or activity_cursor(data)
     coverage_text='Snapshot of exported comments and native task events, not every database mutation. Continue this snapshot or restart for new activity.'
     # The released token shape is unchanged for a plain oldest-first page; the extra
     # keys appear only when a direction or filter is actually in force.
@@ -3503,6 +3503,44 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
             index+=-1 if order=='newest' else 1;start=0
     next_value=None if over_limit_info is not None else _make_cursor(index,start)
     return _build_result(page,next_value,byte_limited,over_limit_info)
+
+def _history_answer(data, project, actor, a, digest, web_limit):
+    """Walk the exact canonical pages of one verified snapshot for the web collector.
+
+    The CLI takes one step. A web page uses the same fragment and whole-body
+    boundaries as the legacy HTTP loop, including its 500-step stop.
+    """
+    cursor, budget, activity = a.cursor, a.whole_budget, None
+    if web_limit is not None and a.whole and budget is None:
+        budget = HISTORY_WHOLE_PAGE_BYTES
+    entries = []
+    remaining = web_limit
+    for _ in range(500):
+        limit = a.limit if remaining is None else min(HISTORY_LIMIT_MAX, remaining)
+        page = history_page(data, project, a.task, limit, a.since, cursor, a.body_budget,
+                            limit if a.recent is not None else None, a.kind, a.since_checkpoint,
+                            actor=actor, since_my_checkpoint=a.since_my_checkpoint,
+                            order=a.order, whole=a.whole, whole_page_bytes=budget,
+                            _verified_digest=digest, _activity=activity)
+        if remaining is None:
+            return page
+        if page.get('over_limit') and entries:
+            # Leave the prior cursor at the rejected entry for the next request.
+            break
+        result = page
+        part = page['entries']
+        entries.extend(part)
+        remaining -= sum(1 for item in part if not item.get('continued'))
+        cursor = page['next_cursor']
+        activity = page['activity_cursor']
+        if not cursor or not part or remaining <= 0:
+            break
+        if a.whole:
+            budget -= sum(len(json.dumps(item, ensure_ascii=False).encode('utf-8')) + 64 for item in part)
+            if page.get('byte_limited') or budget <= 0:
+                break
+    return dict(result, entries=entries, web_history=True)
+
 
 class Parser(argparse.ArgumentParser):
     hints={}
@@ -4002,7 +4040,7 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
             'invalid_checkpoint_comments':state['invalid'][:5],
             'evidence':{'history':'history '+task,'checkpoint_entry':task+'-c'+str(c['id'])}}
 
-def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,
+def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,*,web_limit=None,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
             standards_same_party_pair=None,standards_active_person=None,authority_state=None,score_scope=None,
             score_context=None,score_own_actors=None,overview_cache=None):
@@ -4200,10 +4238,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          'rules_version':HISTORY_SNAPSHOT_RULES_VERSION,'data':data})
             saved=_read_history_snapshot(file, data if direct_history else None)
     # Just computed from data or verified against the saved immutable snapshot.
-    result=history_page(data,project,a.task,a.limit,a.since,a.cursor,a.body_budget,a.recent,a.kind,a.since_checkpoint,
-                        actor=actor,since_my_checkpoint=a.since_my_checkpoint,
-                        order=getattr(a,'order',None),whole=bool(getattr(a,'whole',False)),
-                        whole_page_bytes=getattr(a,'whole_budget',None),_verified_digest=digest)
+    result=_history_answer(data, project, actor, a, digest, web_limit)
     result['captured_at']=saved['captured_at']
     # JSON for both modes keeps fragments and opaque continuation cursors exact.
     return json.dumps(result,ensure_ascii=False,indent=2)+'\n'

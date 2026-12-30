@@ -1417,6 +1417,17 @@ READ_ONLY_ACTIONS={
     'assignment-roster':_read_only_always,
 }
 
+# The entire UTF-8 endpoint envelope, including JSON escaping and final newline.
+WEB_HISTORY_BYTES = 8 * 1024 * 1024
+
+
+def _bounded_web_history(answer):
+    if len(json.dumps(answer, ensure_ascii=False).encode('utf-8')) + 1 <= WEB_HISTORY_BYTES:
+        return answer
+    return {'returncode': 0, 'stderr': '',
+            'stdout': json.dumps({'web_history_too_large': WEB_HISTORY_BYTES}) + '\n'}
+
+
 def coordination_lock_shared(request,action=None,args=None,operation=None):
     """Whether THIS request may hold the project's ``.coordination.lock`` SHARED.
 
@@ -3717,6 +3728,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                  require_authority=require_authority,runner=runner)
     if action in ('brief','history','checkpoint'):
         from briefing import execute as briefing_execute
+        web_limit = request.get('web_history_limit') if action == 'history' else None
+        if web_limit is not None:
+            if (authority_config is None or key_projects is not None or key_principal is not None
+                    or type(web_limit) is not int or not 1 <= web_limit <= 10000):
+                raise ValueError('Invalid web history collection')
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
         run_warnings=[]
@@ -3792,6 +3808,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                          if authority_config is not None else None)
                 return work.scores_fold_context(state, name, brief_operators, clock)
             return {'returncode':0,'stdout':briefing_execute(root,path,name,actor,action,args,request.get('attachments',{}),runner,
+                                                             web_limit=web_limit,
                                                              operators=brief_operators,
                                                              verifiers=configured_verifiers(root),
                                                              independent_approval=rules['independent_approval'],
@@ -3807,9 +3824,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
                                                              authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
-            return guarded_write(root,request,journal_path(path),briefing_effect,
-                               authority_config=authority_config,
-                               require_authority=require_authority,runner=runner)
+            answer=guarded_write(root,request,journal_path(path),briefing_effect,
+                                 authority_config=authority_config,
+                                 require_authority=require_authority,runner=runner)
+        return _bounded_web_history(answer) if web_limit is not None else answer
     if action in ('assignment-roster','task-assign','task-release'):
         from http_authority import CAP_COORDINATE, CAP_TASKS, http_actor_id, server_time
         from task_assignment import AssignmentError, validate_request, apply as assignment_apply
