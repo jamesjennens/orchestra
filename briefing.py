@@ -1,6 +1,13 @@
 """Compact task state, explicit checkpoints and lossless snapshot history pages."""
 import argparse
 import base64
+import binascii
+import csv
+import io
+import itertools
+import subprocess
+import sys
+import time
 import hashlib
 import json
 import record_json
@@ -14,9 +21,233 @@ from lifecycle import project_facts
 from requirements import _unique_object, canonical_bytes, content_hash
 
 
-def _read_history_snapshot(path):
+# One task and its child events on the pinned Linux server. This supplies data
+# only. The ordinary history path owns selection, visibility, hashes and errors.
+def _history_json(text):
+    return record_json.loads(text, object_pairs_hook=_unique_object)
+
+
+# Leave time for process teardown, decoding and validation on a failed read.
+_HISTORY_CLIENT_SECONDS = 1.65
+_HISTORY_READ_SECONDS = 1.85
+
+
+def _history_query(database, task):
+    """Both selects use the same working set, including uncommitted SQL edits.
+
+    Emit a single safe CSV field per record. Keep the text itself OUT of the
+    JSON decoder. The old hashes still need the UTF-8 of every visible body.
+    """
+    import agent_page_direct
+    if not isinstance(database, str) or not agent_page_direct.DATABASE_NAME.fullmatch(database):
+        raise ValueError('Invalid database')
+    if not isinstance(task, str) or not agent_page_direct.ISSUE_ID.fullmatch(task):
+        raise ValueError('Invalid task')
+    d = '`%s`' % database
+    ids = (f"SELECT id FROM {d}.issues WHERE id = '{task}' "
+           f"UNION SELECT e.id FROM {d}.dependencies x JOIN {d}.issues e ON e.id=x.issue_id "
+           f"WHERE x.depends_on_issue_id='{task}' AND x.type='parent-child' AND e.issue_type='event'")
+    # Deliberately omit the Agents-only depends_on_status. It would change the
+    # hash of the task's dependencies even when the task has not changed.
+    dep = agent_page_direct._json_object(agent_page_direct.DEPENDENCY_COLUMNS, 'x')
+    issue = agent_page_direct._json_object(agent_page_direct.ISSUE_COLUMNS, 'i')[:-1] + (
+        f", '_labels', (SELECT JSON_ARRAYAGG(l.label) FROM {d}.labels l WHERE l.issue_id=i.id)"
+        f", '_deps', (SELECT JSON_ARRAYAGG({dep}) FROM {d}.dependencies x WHERE x.issue_id=i.id)"
+        f", '_count', (SELECT COUNT(*) FROM {d}.comments c WHERE c.issue_id=i.id))")
+    comment = agent_page_direct._json_object([k for k in agent_page_direct.COMMENT_COLUMNS if k != 'text'], 'c')[:-1] + (
+        ", '_bytes', OCTET_LENGTH(c.text))")
+    return (
+        "START TRANSACTION READ ONLY;\n"
+        f"SELECT CONCAT('i:',HEX(CAST({issue} AS CHAR))) AS record_data FROM {d}.issues i "
+        f"JOIN ({ids}) s ON s.id=i.id;\n"
+        f"SELECT CONCAT('c:',HEX(CAST({comment} AS CHAR)),':',c.text) AS record_data FROM {d}.comments c "
+        f"JOIN ({ids}) s ON s.id=c.issue_id;\n"
+        "SELECT 'end' AS record_data;\nCOMMIT;\n"
+    )
+
+
+def _history_records(raw):
+    """One field per row. Fast path for unescaped text, including quoted commas.
+
+    Iterate by physical line without newline translation. A quote within a
+    field or a record spanning lines needs the full CSV reader, which consumes
+    as many lines from the same iterator as that one record requires.
+    """
+    stream = io.BytesIO(raw)
+    for raw_line in stream:
+        line = raw_line.removesuffix(b'\n').removesuffix(b'\r')
+        if len(line) >= 2 and line.startswith(b'"') and line.endswith(b'"') and b'"' not in line[1:-1]:
+            yield line[1:-1].decode('utf-8')
+        elif b'"' not in line and b',' not in line and b'\r' not in line:
+            yield line.decode('utf-8')
+        else:
+            chunks = itertools.chain((raw_line,), stream)
+            field, = next(csv.reader((part.decode('utf-8') for part in chunks), strict=True))
+            yield field
+
+
+def _decode_history(raw, project, task, deadline):
+    import agent_page_direct
+    rows = {}
+    counts = {}
+    comments = set()
+    finished = False
+    for line in _history_records(raw):
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        if line in ('', 'record_data'):
+            continue
+        if finished:
+            raise ValueError('Unexpected data after final tag')
+        if line == 'end':
+            finished = True
+            continue
+        tag, payload = line.split(':', 1)
+        if tag == 'i':
+            row = _history_json(binascii.unhexlify(payload).decode('utf-8'))
+            rid = row['id']
+            if rid in rows or not set(agent_page_direct.ISSUE_COLUMNS).issubset(row):
+                raise ValueError('Duplicate or incomplete issue')
+            count = row.pop('_count')
+            if type(count) is not int or count < 0:
+                raise ValueError('Missing comment count')
+            counts[rid] = count
+            row.update(_comments=[], _dependents=0)
+            agent_page_direct._check_row(row)
+            for dep in row['_deps'] or ():
+                if (not set(agent_page_direct.DEPENDENCY_COLUMNS).issubset(dep) or dep['issue_id'] != rid
+                        or not dep.get('depends_on_issue_id') or not dep.get('type')
+                        or dep.get('depends_on_wisp_id') or dep.get('depends_on_external')):
+                    raise ValueError('Unsupported dependency')
+            if rid != task:
+                parents = [x['depends_on_issue_id'] for x in row['_deps'] or () if x['type'] == 'parent-child']
+                if row['issue_type'] != 'event' or parents != [task]:
+                    raise ValueError('Ambiguous event')
+            rows[rid] = row
+        elif tag == 'c':
+            metadata, body = payload.split(':', 1)
+            c = _history_json(binascii.unhexlify(metadata).decode('utf-8'))
+            if c['id'] in comments:
+                raise ValueError('Duplicate comment')
+            comments.add(c['id'])
+            if len(body.encode('utf-8')) != c.pop('_bytes'):
+                raise ValueError('Incomplete comment')
+            c['text'] = body
+            rows[c['issue_id']]['_comments'].append(c)
+        else:
+            raise ValueError('Unrecognized output')
+    if not finished or task not in rows or any(len(r['_comments']) != counts[k] for k, r in rows.items()):
+        raise ValueError('Incomplete result')
+    return agent_page_direct.export_rows({project+'/rows': list(rows.values())}, project)
+
+
+def _history_direct_enabled(root):
+    if sys.platform != 'linux':
+        return False
+    import admin
+    try:
+        return admin.config(Path(root)).get('history_direct_read', True) is True
+    except Exception:
+        return False
+
+
+def _direct_history_rows(root, project, task):
+    """Use exactly one read-only client. Errors never travel with the result."""
+    start = time.monotonic()
+    if not _history_direct_enabled(root):
+        return None
+    import admin
+    import agent_page_direct
+    root = Path(root)
+    try:
+        db = agent_page_direct.project_database(root, project)
+        if agent_page_direct.database_owners(root).get(db) != [project]:
+            return None
+        sql = _history_query(db, task)
+        env = admin.environment(root)
+        secret = env.get('DOLT_CLI_PASSWORD')
+        env = {k: v for k, v in env.items() if k == 'DOLT_CLI_PASSWORD' or v != secret}
+        argv = agent_page_direct.dolt_argv(root)
+        if argv[-2:] != ['--result-format', 'json']:
+            return None
+        argv[-1] = 'csv'
+        remaining = start + _HISTORY_CLIENT_SECONDS - time.monotonic()
+        if remaining <= 0:
+            return None
+        result = subprocess.run(argv, input=sql.encode('ascii'), env=env, cwd=root,
+                                capture_output=True, timeout=remaining)
+        if result.returncode or result.stderr.strip():
+            return None
+        end = start + _HISTORY_READ_SECONDS
+        rows = _decode_history(result.stdout, project, task, end)
+        return rows if time.monotonic() < end else None
+    except Exception:
+        # Unsupported metadata, CLI, output, launch failure or timeout. Let
+        # the normal export supply the exact existing error, if any.
+        return None
+
+
+def _known_history_snapshot(text, data, version):
+    """Recognize the exact coordination.atomic serialization of a fresh result.
+
+    On a first page the data is already in hand. Avoid sending the entire saved
+    history through the JSON decoder again. Match every character, even after
+    an atomic rename race. A foreign layout or damaged file goes to the original
+    strict reader. Never use this shortcut to validate a continuation.
+    """
+    prefix = '{"captured_at": "'
+    end = text.find('", "data": ', len(prefix), 120)
+    if not text.startswith(prefix) or end < 0:
+        return None
+    captured = text[len(prefix):end]
+    expected = dict(captured_at=captured, data=data, rules_version=version)
+    if text == json.dumps(expected, ensure_ascii=False, sort_keys=True, allow_nan=False):
+        return expected
+    return None
+
+
+# For a page of large comments the HTTP layer invokes many independent
+# continuations. Leave their file, cursor and integrity checks unchanged. Take
+# large plain string values out of the JSON parser only if we can reproduce
+# the exact original file. Escaped strings still use the ordinary JSON decoder.
+_PLAIN_HISTORY_BODY = re.compile(r'"body": "([^"\\\x00-\x1f]{4096,})"')
+
+
+def _large_history_snapshot(text):
+    bodies = []
+
+    def remove(match):
+        bodies.append(match.group(1))
+        return '"body": ' + str(len(bodies)-1)
+
+    compact = _PLAIN_HISTORY_BODY.sub(remove, text)
+    if not bodies:
+        return None
+    try:
+        value = _history_json(compact)
+        for entry in value['data']['entries']:
+            index = entry['body']
+            if type(index) is int:
+                entry['body'] = bodies[index]
+        if json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) == text:
+            return value
+    except (ValueError, KeyError, IndexError, TypeError):
+        pass
+    return None
+
+
+def _read_history_snapshot(path, known=None, *, skip_bodies=False):
     from admin import read_regular_text
-    value = record_json.loads(read_regular_text(path), object_pairs_hook=_unique_object)
+    raw = read_regular_text(path)
+    if known is not None:
+        matched = _known_history_snapshot(raw, known, HISTORY_SNAPSHOT_RULES_VERSION)
+        if matched is not None:
+            return matched
+    if skip_bodies and len(raw) >= 1024*1024:
+        matched = _large_history_snapshot(raw)
+        if matched is not None:
+            return matched
+    value = _history_json(raw)
     canonical_bytes(value)
     return value
 
@@ -3087,7 +3318,7 @@ def history_entry(data,project,task,entry_id):
 
 def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=4000,
                  recent=None,kind=None,since_checkpoint=False,actor=None,since_my_checkpoint=False,
-                 order=None,whole=False,whole_page_bytes=None):
+                 order=None,whole=False,whole_page_bytes=None,*,_verified_digest=None):
     """One page of an immutable snapshot, oldest-first or newest-first.
 
     ``recent`` (the CLI's ``--recent``/``--last``) pages the same snapshot newest-first
@@ -3120,7 +3351,7 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
         raise ValueError('History --whole-budget must be 1..%d' % HISTORY_WHOLE_PAGE_BYTES)
     if data.get('project')!=project or data.get('task')!=task:raise ValueError('History scope mismatch')
     if since_my_checkpoint and not actor:raise ValueError('History --since-my-checkpoint requires a caller actor')
-    digest=content_hash(data);index=0;start=0
+    digest=_verified_digest or content_hash(data);index=0;start=0
     requested_order=order
     effective_order='newest' if (recent is not None or requested_order=='newest') else 'oldest'
     since=utc_text(parse_moment(since,'--since')) if since is not None else None
@@ -3854,7 +4085,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         file=cache/(digest+'.json')
         if file.is_symlink():raise ValueError('Invalid snapshot path')
         if not file.exists():raise ValueError('History snapshot unavailable/expired; restart history without a cursor')
-        saved=_read_history_snapshot(file)
+        saved=_read_history_snapshot(file, skip_bodies=_history_direct_enabled(root))
         if not isinstance(saved,dict) or saved.get('rules_version')!=HISTORY_SNAPSHOT_RULES_VERSION:
             raise ValueError('History snapshot unavailable/expired; restart history without a cursor')
         if type(c.get('v')) is not int or c.get('v')!=HISTORY_SNAPSHOT_RULES_VERSION:
@@ -3862,7 +4093,11 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         data=saved['data']
         if content_hash(data)!=digest:raise ValueError('History cache integrity mismatch')
     else:
-        rows=exported_rows(run)
+        rows=None
+        if action=='history':
+            rows=_direct_history_rows(root,project,a.task)
+        direct_history=rows is not None
+        if rows is None:rows=exported_rows(run)
         if action=='brief':
             def field_history(task_id):
                 # One bounded read-only `bd history` per stale brief, through the read
@@ -3946,16 +4181,17 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         digest=content_hash(data);cache.mkdir(exist_ok=True)
         file=cache/(digest+'.json')
         if file.is_symlink():raise ValueError('Invalid snapshot path')
-        saved=_read_history_snapshot(file) if file.exists() else None
+        saved=_read_history_snapshot(file, data if direct_history else None) if file.exists() else None
         if not isinstance(saved,dict) or saved.get('rules_version')!=HISTORY_SNAPSHOT_RULES_VERSION:
             from coordination import atomic
             atomic(file,{'captured_at':datetime.now(timezone.utc).isoformat(),
                          'rules_version':HISTORY_SNAPSHOT_RULES_VERSION,'data':data})
-            saved=_read_history_snapshot(file)
+            saved=_read_history_snapshot(file, data if direct_history else None)
+    # Just computed from data or verified against the saved immutable snapshot.
     result=history_page(data,project,a.task,a.limit,a.since,a.cursor,a.body_budget,a.recent,a.kind,a.since_checkpoint,
                         actor=actor,since_my_checkpoint=a.since_my_checkpoint,
                         order=getattr(a,'order',None),whole=bool(getattr(a,'whole',False)),
-                        whole_page_bytes=getattr(a,'whole_budget',None))
+                        whole_page_bytes=getattr(a,'whole_budget',None),_verified_digest=digest)
     result['captured_at']=saved['captured_at']
     # JSON for both modes keeps fragments and opaque continuation cursors exact.
     return json.dumps(result,ensure_ascii=False,indent=2)+'\n'
