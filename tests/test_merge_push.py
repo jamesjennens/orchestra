@@ -163,6 +163,40 @@ class Pushes(unittest.TestCase):
         """Values of PYTHONPATH that lead to the pushed tree, seen from its top."""
         return '.', os.pathsep + '/nowhere', str(self.clone)
 
+    def plant_programs(self, folder):
+        """A Python in the pushed tree that says the slot is held, and a cygpath that leads to it."""
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, text in (('python3', 'printf "held for %s"' % self.two), ('cygpath', 'echo "${0%/*}/python3"')):
+            (folder / name).write_text('#!/bin/sh\n%s\n' % text, newline='\n')
+            (folder / name).chmod(0o755)
+
+    def paths_into_the_tree(self):
+        """What PATH can look like when it leads into the pushed tree; the real Python stays in each."""
+        first, *rest = [os.path.dirname(sys.executable)] + self.whole_path().split(os.pathsep)
+        plain, tree = [first, *rest], str(self.clone)
+        return {name: os.pathsep.join(entries) for name, entries in {
+            'dot first': ['.', *plain], 'dot last': [*plain, '.'], 'folder below': ['.venv/bin', *plain],
+            'empty first': ['', *plain], 'empty in the middle': [first, '', *rest], 'empty last': [*plain, ''],
+            'tree first': [tree, *plain], 'tree last': [*plain, tree],
+            'folder in the tree': [os.path.join(tree, '.venv', 'bin'), *plain]}.items()}
+
+    @staticmethod
+    def whole_path():
+        """The caller's PATH, without what isn't a whole path."""
+        return os.pathsep.join(each for each in os.environ['PATH'].split(os.pathsep) if os.path.isabs(each))
+
+    def relative_settings(self):
+        """Settings seen from the clone; the kit lies deeper, so that the same path leads nowhere from there."""
+        deeper = self.tmp / 'two' / 'deeper' / self.kit.name
+        deeper.parent.mkdir(parents=True)
+        self.kit = self.kit.rename(deeper)
+        config = self.tmp / 'client settings.json'
+        python = sys.executable if os.name == 'nt' else os.path.relpath(sys.executable, self.clone)    # another drive
+        for name, value in (('mergeKit', os.path.relpath(self.kit, self.clone)), ('mergePython', python),
+                            ('mergeConfig', os.path.relpath(config, self.clone))):
+            self.run_git('config', 'orchestra.' + name, value)
+        return config
+
     def assert_passes(self, *push, **options):
         done = self.run_git('push', '-q', *(push or ('origin', 'main')), check=False, **options)
         self.assertEqual((done.returncode, done.stderr), (0, ''))
@@ -327,6 +361,31 @@ class RefusedTests(Pushes):
                     self.held('sam/session2', loads=loads)
                     self.assert_refused("held by 'sam/session2'", env=env)
 
+    def test_a_program_in_the_pushed_tree_does_not_answer(self):
+        """Neither a python3, when the setting is just that name, nor a cygpath, when it is a whole path."""
+        for folder in (self.clone, self.clone / '.venv' / 'bin'):
+            self.plant_programs(folder)
+        for python in ('python3', sys.executable):
+            self.run_git('config', 'orchestra.mergePython', python)
+            for name, path in self.paths_into_the_tree().items():
+                with self.subTest(python=python, path=name):
+                    self.held('sam/session2')
+                    self.assert_refused("held by 'sam/session2'", env=environment(PATH=path))
+                    self.held()
+                    (self.kit / 'started.json').unlink()
+                    self.assert_passes('--dry-run', 'origin', 'main', env=environment(PATH=path))
+                    self.assertTrue((self.kit / 'started.json').exists(), 'not the kit has answered')
+
+    @unittest.skipIf(os.name == 'nt', 'calls the hook without git, which puts a whole path in front')
+    def test_a_path_with_nothing_but_the_tree(self):
+        """An empty PATH would mean the working directory again."""
+        (self.clone / 'git').write_text('#!/bin/sh\nexit 1\n')
+        (self.clone / 'git').chmod(0o755)
+        done = subprocess.run([str(self.clone / '.git' / 'hooks' / 'pre-push'), 'origin', 'somewhere'],
+                              input='main %s refs/heads/other %s\n' % (self.two, self.one), cwd=str(self.clone),
+                              text=True, env=environment(PATH='.'), capture_output=True, timeout=120)
+        self.assertEqual((done.returncode, done.stderr[:len(REFUSED) + 18]), (1, REFUSED + 'git could not read'))
+
     def test_a_graft_is_not_believed(self):
         self.run_git('checkout', '-q', '--orphan', 'elsewhere')
         self.two = self.commit('not on top of one')
@@ -388,7 +447,8 @@ class PassesTests(Pushes):
     def test_how_the_client_is_started(self):
         """Its arguments, blanks and backslashes included; nothing of git's or Python's names in its environment."""
         (self.clone / 'json.py').write_text('raise SystemExit("the working tree was imported")')
-        env = environment(GIT_SSH_COMMAND='no-such-ssh', PYTHONPATH='.', PYTHONOPTIMIZE='1', KEPT_K5JL='kept')
+        env = environment(GIT_SSH_COMMAND='no-such-ssh', PYTHONPATH='.', PYTHONOPTIMIZE='1', KEPT_K5JL='kept',
+                          PATH=self.whole_path())
         self.assert_passes('origin', 'main', env=env)
         started = json.loads((self.kit / 'started.json').read_text(encoding='utf-8'))
         self.assertEqual(started['args'], ['--config=' + str(self.tmp / 'client settings.json'), '--project=example',
@@ -429,11 +489,7 @@ class PassesTests(Pushes):
 
     def test_settings_with_a_relative_path(self):
         """They are seen from the top of the working tree, where git starts the hook."""
-        config = self.tmp / 'client settings.json'
-        python = sys.executable if os.name == 'nt' else os.path.relpath(sys.executable, self.clone)    # another drive
-        for name, value in (('mergeKit', os.path.relpath(self.kit, self.clone)), ('mergePython', python),
-                            ('mergeConfig', os.path.relpath(config, self.clone))):
-            self.run_git('config', 'orchestra.' + name, value)
+        config = self.relative_settings()
         self.assert_passes('origin', 'main')
         started = json.loads((self.kit / 'started.json').read_text(encoding='utf-8'))
         self.assertEqual(started['args'][0], '--config=' + str(config))
@@ -492,6 +548,27 @@ class MutantTests(Pushes):
         self.plant()
         self.held('sam/session2', loads='-c')
         self.lets_through('cwd=kit, ', '', 'held by')
+
+    def test_relative_entries_of_path_are_kept(self):
+        self.plant_programs(self.clone)
+        self.run_git('config', 'orchestra.mergePython', 'python3')
+        self.held('sam/session2')
+        self.lets_through('/*) PATH=$PATH', '*) PATH=$PATH', 'held by',
+                          env=environment(PATH=self.paths_into_the_tree()['dot first']))
+
+    def test_folders_of_the_tree_are_kept_in_path(self):
+        self.plant_programs(self.clone)
+        self.run_git('config', 'orchestra.mergePython', 'python3')
+        self.held('sam/session2')
+        self.lets_through('"$tree" | "$tree"/*) ;; ', '', 'held by',
+                          env=environment(PATH=self.paths_into_the_tree()['tree first']))
+
+    def test_the_path_of_the_kit_stays_relative(self):
+        """The only mutant that refuses: the rightful holder no longer gets through."""
+        self.relative_settings()
+        self.assert_passes('--dry-run', 'origin', 'main')
+        self.install(self.mutant('os.path.abspath(kit)', 'kit'))
+        self.assert_refused('could not read the merge slot', asked=False)
 
     def test_grafts_and_replaced_commits_are_believed(self):
         self.run_git('checkout', '-q', '--orphan', 'elsewhere')
