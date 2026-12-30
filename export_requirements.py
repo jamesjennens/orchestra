@@ -16,9 +16,12 @@ META = ('schema_version', 'baseline', 'state', 'canonical_project', 'job',
         'authority', 'hash_convention')
 
 
-def parse_json(text):
+def parse_json(text, *, require_canonical=False):
+    """Check representability and, for immutable records, the exact stored bytes in one pass."""
     value = record_json.loads(text, object_pairs_hook=_unique)
-    canonical_bytes(value)
+    encoded = canonical_bytes(value)
+    if require_canonical and encoded.decode('utf-8') != text:
+        raise ValueError('Noncanonical record text')
     return value
 
 

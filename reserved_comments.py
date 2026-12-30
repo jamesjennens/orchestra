@@ -127,8 +127,8 @@ def parse_requirement_record(body):
     rest = body[len(REQUIREMENT_PREFIX):]
     try:
         from export_requirements import parse_json
-        from requirements import canonical_bytes, content_hash
-        record = parse_json(rest)
+        from requirements import content_hash
+        record = parse_json(rest, require_canonical=True)
     except (ValueError, TypeError):
         return None
     if not isinstance(record, dict) or not {'id', 'revision', 'sha256'} <= set(record):
@@ -142,8 +142,6 @@ def parse_requirement_record(body):
     except (ValueError, TypeError):
         return None
     if content_hash(record) != record.get('sha256'):
-        return None
-    if canonical_bytes(record).decode() != rest:
         return None
     return record
 
