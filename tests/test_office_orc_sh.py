@@ -4975,6 +4975,24 @@ def _no(*names, **more):
     raise OSError(5, 'Input/output error')
 _o.rename = _o.link = _no
 """
+# Closing fails, after the descriptor is gone: that of the file that is written, or that of its folder.
+CLOSE_FAILS = """import os as _o, stat as _sc
+_close = _o.close
+def _cl(fd):
+    kind = _sc.%s(_o.fstat(fd).st_mode)
+    _close(fd)
+    if kind:
+        raise OSError(122, 'Disk quota exceeded')
+_o.close = _cl
+"""
+FILE_SYNC_FAILS = """import os as _o, stat as _sf
+_syncf = _o.fsync
+def _fs(fd):
+    if _sf.S_ISREG(_o.fstat(fd).st_mode):
+        raise OSError(5, 'Input/output error')
+    return _syncf(fd)
+_o.fsync = _fs
+"""
 WRITTEN_NOT_SYNCED = 8            # the exit code of  helper write  for a record that is there and may not be on disk
 
 
@@ -5214,6 +5232,45 @@ class CleanUpFailsF3bu4(OneMachine):
                                  % (path, reason, self.left(folder, 'record')))
                 self.assertEqual(path.read_bytes() if mode == 'replace' else path.exists(),
                                  b'the record that was there\n' if mode == 'replace' else False)
+
+    def test_the_first_error_is_told_when_closing_fails_too(self):
+        close = CLOSE_FAILS % 'S_ISREG'
+        for number, (fault, reason) in enumerate((
+                (SHORT_WRITES % {'after': 2, 'then': NO_SPACE}, 'No space left on device'),
+                (FILE_SYNC_FAILS, 'Input/output error'), ('', 'Disk quota exceeded'))):
+            for mode in ('create', 'replace'):
+                for clean in (True, False):
+                    with self.subTest(reason=reason, mode=mode, clean=clean):
+                        folder = self.rig.top / ('closed-%d-%s-%s' % (number, mode, clean))
+                        folder.mkdir()
+                        path = folder / 'record'
+                        if mode == 'replace':
+                            path.write_bytes(b'the record that was there\n')
+                        done = self.helper(fault + close + ('' if clean else UNLINK_FAILS), path, mode)
+                        err = done.stderr.decode()
+                        self.assertEqual(done.returncode, 1, err)
+                        left = '' if clean else '; %s is left (Read-only file system)' % self.left(folder, 'record')
+                        self.assertEqual(err, 'orc: could not write %s (%s)%s\n' % (path, reason, left))
+                        self.assertEqual(sorted(os.listdir(str(folder))),
+                                         sorted((['record'] if mode == 'replace' else [])
+                                                + ([] if clean else [os.path.basename(self.left(folder, 'record'))])))
+                        if mode == 'replace':
+                            self.assertEqual(path.read_bytes(), b'the record that was there\n')
+
+    def test_a_folder_that_is_synced_and_cannot_be_closed_is_synced(self):
+        close = CLOSE_FAILS % 'S_ISDIR'
+        for name, fault, code, middle in (('synced', '', 0, ''), ('unsynced', FOLDER_SYNC_FAILS % '/record', WRITTEN_NOT_SYNCED,
+                                           'its folder could not be synced (Input/output error)')):
+            for mode in ('create', 'replace'):
+                with self.subTest(name=name, mode=mode):
+                    folder = self.rig.top / ('folder-%s-%s' % (name, mode))
+                    folder.mkdir()
+                    done = self.helper(fault + close, folder / 'record', mode)
+                    err = done.stderr.decode()
+                    self.assertEqual(done.returncode, code, err)
+                    self.assertIn(middle, err)
+                    self.assertEqual(bool(err), bool(middle))
+                    self.assertEqual((folder / 'record').read_bytes(), b'a new record of some length\n')
 
     def test_a_record_that_is_published_by_its_link_is_written(self):
         for name, fault, code, middle in (

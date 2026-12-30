@@ -387,7 +387,7 @@ MUTANTS = {
                                  [('  lock_take\n  running || die "start the service first:  sh orc.sh start"\n  command -v git >/dev/null || die "no git found; set GITDIR in orc.conf"\n  "$PY" "$KIT/admin.py" --root "$RT" add-project',
                                    '  running || die "start the service first:  sh orc.sh start"\n  command -v git >/dev/null || die "no git found; set GITDIR in orc.conf"\n  "$PY" "$KIT/admin.py" --root "$RT" add-project')]),
     'one-write-is-enough': ('P4: a record is published after one write, whatever that write took',
-                            [('                left = left[taken:]\n', '                break\n')]),
+                            [('            left = left[taken:]\n', '            break\n')]),
     'the-port-must-match': ('P5: the background service is not named once PORT was changed',
                             [('svc_pid() { pid_named "$PIDF" "$LOGS" "$CFG" any; }', 'svc_pid() { pid_named "$PIDF" "$LOGS" "$CFG" "$PORT"; }')]),
     'unreadable-is-free': ('P6: a lock in a folder that cannot be looked into counts as not there',
@@ -492,6 +492,10 @@ MUTANTS = {
                                    [('except (ValueError, AttributeError, RecursionError):', 'except (ValueError, AttributeError):')]),
     'setup-is-silent-about-the-first-signals': ('nobody says that signal 1 to 8 ended the program that setup called',
                                                 [('  [ "$1" -le 128 ] || die "$2 was', '  [ "$1" -le 136 ] || die "$2 was')]),
+    'the-error-of-closing-is-told': ('P4 a1: closing fails after the write failed, and the first error is lost',
+                                     [('        first = first or error\n', '        first = error\n')]),
+    'closing-the-folder-counts-as-its-sync': ('P2 a1: a folder that is synced and cannot be closed counts as not synced',
+                                              [('            os.close(fd)\n        except OSError:\n            pass\n', '            os.close(fd)\n        except ZeroDivisionError:\n            pass\n')]),
 }
 
 

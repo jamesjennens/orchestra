@@ -144,7 +144,11 @@ def fsync_dir(path):
     try:
         os.fsync(fd)
     finally:
-        os.close(fd)
+        # kittrial-f3bu4 a1: the folder is only read, so closing it can lose nothing; the sync alone gives the answer.
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 # kittrial-kmzx r4 A-R3-01: a file is read to its end, never cut at a chunk. A small record (the role marker, the
 # journal, the admission record) is read whole up to SMALL_MAX bytes; a web-state file or the completeness record is
 # hashed as it is read, up to WEB_MAX bytes (1 GiB: CHECK_PY on the spare still reads each whole, A-R3-06). A larger
@@ -288,17 +292,24 @@ elif cmd == "write":
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except OSError as error:
         fail(1, "could not write %s (%s)" % (path, error.strerror))
+    first = None                                        # kittrial-f3bu4 a1: the first error is the one that is told
     try:
-        try:
-            left = memoryview(data)
-            while left:
-                taken = os.write(fd, left)
-                if taken < 1:
-                    raise OSError(errno.EIO, "a write took nothing")
-                left = left[taken:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        left = memoryview(data)
+        while left:
+            taken = os.write(fd, left)
+            if taken < 1:
+                raise OSError(errno.EIO, "a write took nothing")
+            left = left[taken:]
+        os.fsync(fd)
+    except OSError as error:
+        first = error
+    try:
+        os.close(fd)
+    except OSError as error:
+        first = first or error
+    try:
+        if first:
+            raise first
         if mode == "create":
             os.link(temp, path, follow_symlinks=False)
         else:
