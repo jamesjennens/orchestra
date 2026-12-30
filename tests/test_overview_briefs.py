@@ -94,17 +94,21 @@ class GroupingTests(unittest.TestCase):
         backend._run.assert_called_once()
 
     def test_generation_changes_or_absence_discard_rows(self):
-        path = Path('projects/pp')
+        path = Path('projects/other-directory')
         cache = {}
         snapshots = [dict(rows=[{'id': i}], generation=g)
                      for i, g in enumerate(('one', 'two', None, None))]
         with patch('read_cache.cached_export_snapshot', side_effect=snapshots) as fetch, \
-                patch('read_cache.project_generation', side_effect=['one', 'two', None]), \
+                patch('read_cache.project_generation', side_effect=['one', 'two', None]) as generation, \
                 patch('lifecycle.read_event_rows', side_effect=lambda run, rows: rows) as classify:
-            seen = [briefing._overview_rows(path.parent.parent, path, None, cache)[0]['id']
+            seen = [briefing._overview_rows(path.parent.parent, path, 'pp', None, cache)[0]['id']
                     for _ in range(5)]
         self.assertEqual(seen, [0, 0, 1, 2, 3])
         self.assertEqual(fetch.call_count, 4)
+        for call in fetch.call_args_list:
+            self.assertEqual(call.kwargs['name'], 'pp')
+        for call in generation.call_args_list:
+            self.assertEqual(call.args[1], 'pp')
         self.assertEqual(classify.call_count, 5)
 
 
@@ -123,6 +127,14 @@ class GroupFaultTests(unittest.TestCase):
 
     def call(self, **kwargs):
         return self.endpoint.execute(Path('.'), self.request, self.config, **kwargs)
+
+    def test_duplicate_success_and_failure_are_each_read_once(self):
+        self.tasks[:] = ['pp-0', 'pp-1', 'pp-1', 'pp-0', 'pp-2']
+        ok = dict(returncode=0, stdout='{}')
+        with patch.object(self.endpoint, '_execute', side_effect=[ok, ValueError('missing'), ok]) as read:
+            answer = self.call()
+        self.assertEqual([c.args[1]['args'][0] for c in read.call_args_list], ['pp-0', 'pp-1', 'pp-2'])
+        self.assertEqual(json.loads(answer['stdout'])['overview_briefs'], {'pp-0': '{}', 'pp-2': '{}'})
 
     def test_invalid_id_refuses_before_any_brief(self):
         with patch.object(self.endpoint, '_execute') as read:

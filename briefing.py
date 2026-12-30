@@ -4004,13 +4004,13 @@ def exported_rows(run):
     from lifecycle import read_event_rows
     return read_event_rows(run)
 
-def _overview_rows(root, path, run, cache):
+def _overview_rows(root, path, project, run, cache):
     """Only raw tracker rows can be reused. Each brief holds its own lock."""
     from lifecycle import read_event_rows
     from read_cache import cached_export_snapshot, project_generation
-    if not cache.get('generation') or cache['generation'] != project_generation(root, path.name):
+    if not cache.get('generation') or cache['generation'] != project_generation(root, project):
         cache.clear()
-        cache.update(cached_export_snapshot(root, path, run))
+        cache.update(cached_export_snapshot(root, path, run, name=project))
     return read_event_rows(run, rows=cache['rows'])
 
 
@@ -4185,7 +4185,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
             rows=_direct_history_rows(root,project,a.task)
         direct_history=rows is not None
         if action=='brief' and overview_cache is not None:
-            rows=_overview_rows(root,path,run,overview_cache)
+            rows=_overview_rows(root,path,project,run,overview_cache)
         if rows is None:rows=exported_rows(run)
         if action=='brief':
             def field_history(task_id):

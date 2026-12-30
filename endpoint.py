@@ -2220,7 +2220,7 @@ def _overview_briefs(root, request, authority_config):
             or request.get('args') != [tasks[0], *flags]):
         raise ValueError('Expected one to ten Overview tasks')
     import interface_lock
-    tasks = [identity(task) for task in tasks]
+    tasks = dict.fromkeys(identity(task) for task in tasks)
     cache, replies = {}, {}
     single = dict(request)
     del single['overview_tasks']
