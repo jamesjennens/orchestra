@@ -24,6 +24,28 @@ DAY=86400
 @unittest.skipIf(rb.BD is None,'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 @native.only_its_own_tests
 class NativeLifetimeTests(held.RealStackTests):
+    def test_native_project_and_agent_queue_report_expiring_sign_in(self):
+        now = self.store.now()
+        self.store.clock = lambda: now
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'Native warning', 'projects': ['pp'], 'scopes': ['read']},
+                            token=self.tokens['casey'])
+        self.assertEqual(201, made.status, made.data)
+        key = made.data['credential']
+        record = self.service.state['credentials'][key['id']]
+        deadline = now + DAY
+        record.update(expires_at=deadline, agent_raw_expires_at=deadline)
+        self.store.save()
+        task = self.new('Synthetic project read with a warning')
+        for path in ('/v1/projects/pp/tasks/' + task, '/v1/agents/me/next', '/v1/agents/me/wait'):
+            with self.subTest(path=path):
+                response = self.request('GET', path, token=key['secret'])
+                self.assertEqual(200, response.status, response.data)
+                self.assertEqual(http_auth.now_iso(deadline) + '; level=urgent',
+                                 response.headers['orchestra-key-ends'])
+                if path.startswith('/v1/agents/'):
+                    self.assertEqual(key['id'], response.data['credential_expiry']['id'])
+
     def test_home_credential_still_reads_a_native_project_after_thirty_days(self):
         tick = [self.store.now()]
         self.store.clock = lambda: tick[0]

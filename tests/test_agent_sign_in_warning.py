@@ -1,0 +1,120 @@
+"""Sign-in warnings over a disposable loopback HTTP service."""
+import http.client
+import unittest
+
+import http_auth
+from test_http_agents import AgentHarness, Response
+
+DAY = 86400
+KEY_ENDS = 'orchestra-key-ends'
+ME = '/v1/agents/me'
+
+
+class AgentSignInWarning(AgentHarness):
+    def setUp(self):
+        super().setUp()
+        self.now = self.store.now()
+        self.store.clock = lambda: self.now
+        self.owner = self.admin_token()
+        self.agent, self.key, made = self.agent_secret(self.owner, scopes=['read'])
+        self.credential = made['credential']['id']
+
+    def deadline(self, credential, days):
+        end = self.now + days * DAY
+        self.store.state['credentials'][credential].update(expires_at=end, agent_raw_expires_at=end)
+        return http_auth.now_iso(end)
+
+    def issue_second_key(self):
+        issued = self.request('POST', '/v1/agents/%s/credentials' % self.agent, {}, token=self.owner)
+        self.assertEqual(201, issued.status, issued.data)
+        return issued.data['credential']
+
+    def test_next_and_wait_warn_for_the_calling_key_only(self):
+        second = self.issue_second_key()
+        first_end = self.deadline(self.credential, 14)
+        second_end = self.deadline(second['id'], 3)
+        for token, credential, end, level in ((self.key, self.credential, first_end, 'warning'),
+                                               (second['secret'], second['id'], second_end, 'urgent')):
+            me = self.request('GET', ME, token=token)
+            for path in (ME, ME + '/next', ME + '/wait', '/v1/sessions/current'):
+                with self.subTest(path=path, level=level):
+                    answer = self.request('GET', path, token=token)
+                    self.assertEqual(200, answer.status, answer.data)
+                    self.assertEqual(end + '; level=' + level, answer.headers[KEY_ENDS])
+                    self.assertEqual(me.data['credential_expiry'], answer.data['credential_expiry'])
+                    self.assertEqual(credential, answer.data['credential_expiry']['id'])
+
+    def test_write_replay_reads_the_current_deadline_and_level(self):
+        expected = self.deadline(self.credential, 3)
+        payload = {'working_directory': '/synthetic/work'}
+        first = self.request('PATCH', ME, payload, token=self.key, key='sign-in-replay')
+        self.assertEqual(200, first.status, first.data)
+        self.assertEqual(expected + '; level=urgent', first.headers[KEY_ENDS])
+        expected = self.deadline(self.credential, 10)
+        replay = self.request('PATCH', ME, payload, token=self.key, key='sign-in-replay')
+        self.assertEqual(200, replay.status, replay.data)
+        self.assertEqual(first.data, replay.data)
+        self.assertEqual(expected + '; level=warning', replay.headers[KEY_ENDS])
+        self.deadline(self.credential, 15)
+        replay = self.request('PATCH', ME, payload, token=self.key, key='sign-in-replay')
+        self.assertEqual(200, replay.status, replay.data)
+        self.assertEqual(first.data, replay.data)
+        self.assertNotIn(KEY_ENDS, replay.headers)
+
+    def test_keep_alive_clears_the_warning_before_early_refusals(self):
+        self.deadline(self.credential, 3)
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        self.addCleanup(connection.close)
+
+        def request(method, path, token=None, body=None):
+            headers = {'Authorization': 'Bearer ' + token} if token else {}
+            if body is not None:
+                headers['Content-Type'] = 'application/json'
+            connection.request(method, path, body, headers)
+            reply = connection.getresponse()
+            return Response(reply.status, reply.getheaders(), reply.read())
+
+        first = request('GET', ME, self.key)
+        self.assertEqual(200, first.status, first.data)
+        self.assertIn(KEY_ENDS, first.headers)
+        sock = connection.sock
+        self.assertIsNotNone(sock)
+        for method, path, token, body, status in (
+                ('GET', '/v1/missing', None, None, 404),
+                ('PATCH', ME, self.owner, '{', 422),
+                ('GET', '/v1/sessions/current', self.owner, None, 200)):
+            with self.subTest(path=path):
+                reply = request(method, path, token, body)
+                self.assertEqual(status, reply.status, reply.data)
+                self.assertNotIn(KEY_ENDS, reply.headers)
+                self.assertIs(connection.sock, sock)
+
+    def test_sessions_workers_and_unusable_agent_keys_get_no_warning_header(self):
+        self.deadline(self.credential, 3)
+        person = self.request('GET', '/v1/sessions/current', token=self.owner)
+        self.assertEqual(200, person.status, person.data)
+        self.assertNotIn(KEY_ENDS, person.headers)
+        project = self.create_project(self.owner, 'Sign-in warning project')
+        issued = self.request('POST', '/v1/projects/%s/worker-credentials' % project,
+                              {'actor': 'synthetic-warning-worker', 'scopes': ['read']}, token=self.owner)
+        self.assertEqual(201, issued.status, issued.data)
+        worker = issued.data['credential']
+        self.store.state['credentials'][worker['id']]['expires_at'] = self.now + DAY
+        answer = self.request('GET', '/v1/sessions/current', token=worker['secret'])
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertNotIn(KEY_ENDS, answer.headers)
+        agent = self.store.state['agents'][self.agent]
+        record = self.store.state['credentials'][self.credential]
+        for row, field, blocked in ((agent, 'enabled', False), (record, 'suspended', {'reason': 'fixture'}),
+                                    (record, 'revoked', True)):
+            with self.subTest(field=field):
+                old = row.get(field)
+                row[field] = blocked
+                answer = self.request('GET', ME, token=self.key)
+                self.assertIn(answer.status, (401, 403), answer.data)
+                self.assertNotIn(KEY_ENDS, answer.headers)
+                row[field] = old
+
+
+if __name__ == '__main__':
+    unittest.main()

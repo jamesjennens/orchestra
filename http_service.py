@@ -9432,6 +9432,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         been made, or an idle keep-alive one) until the request has been read, and not while
         the service works on it. ``_dispatch`` stops it; a body is read under its own.
         """
+        self._principal = None  # A keep-alive request starts unauthenticated, including early refusals.
         if not getattr(self, '_guarded', False):
             return super().handle_one_request()
         self.server.watch(self.connection, self.server.client_seconds)
@@ -9876,7 +9877,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             # Half of a surrogate pair is valid JSON text and not valid Unicode: it cannot be hashed,
             # stored or sent on. It answered 500 on every route (kittrial-5bb.118 part 2 review).
             raise invalid('The request holds text that is not valid Unicode (half of a surrogate pair)') from None
-        self._principal = None
         self._set_cookie_token = None
         self._guest_cookie = None            # kittrial-5bb.672: the interview page's own cookie (a bind, a forget)
         auth_source = None
@@ -9997,6 +9997,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         _send_json returns; a write error raises and nothing is handed off). Then the private use observation is
         accepted ONLY for an 'answered' outcome whose exact body was sent with 200, bound to the scope that authorized
         it, and the post-reply offer tries the store lock without waiting."""
+        if status == 200:
+            response['credential_expiry'] = self._credential_expiry_view(ctx.principal)
         self._send_json(status, response)
         done, self._wait_completion = self._wait_completion, None
         if (done is not None and done[0] == 'answered' and status == 200 and done[2] is response
@@ -10005,6 +10007,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                 and ctx.principal is not None):
             if self.service.accept_wait_activity(ctx.principal, done[1]):
                 self.service.offer_activity()
+
+    def _send_key_ends(self):
+        # Read the calling key at send time, including on a replay of a stored response.
+        expiry = self._credential_expiry_view(getattr(self, '_principal', None))
+        if expiry and expiry['expiry_warning'] and expiry['expires_at']:
+            self.send_header('Orchestra-Key-Ends', '%s; level=%s' %
+                             (expiry['expires_at'], expiry['expiry_warning']))
 
     def _send_json(self, status, body):
         self._expect_100 = False            # r2 (s4c): one request's Expect ends with its answer
@@ -10020,6 +10029,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self._send_hsts()
+        self._send_key_ends()
         self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
         # kittrial-5bb.581: the installed build on every answer (what /healthz already says to anyone), so an
         # open page can offer a reload when the installation was upgraded under it.
@@ -10570,6 +10580,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self.send_header('Referrer-Policy', 'no-referrer')
                     self.send_header('X-Orchestra-SHA256', sha256)
                     self._send_hsts()
+                    self._send_key_ends()
                     self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
                     self.end_headers()
                     while sent < size:
@@ -12450,9 +12461,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         own stored deadline, capped at 366 days from the last legitimate write on read
         (item 4). This never looks at any other credential.
         """
-        credential_id = getattr(principal, 'credential_id', None)
-        credential = self.service.state['credentials'].get(credential_id) if credential_id else None
-        if credential and credential.get('agent_id'):
+        if principal is None or principal.via != 'credential' or not principal.agent_id:
+            return None
+        credential = self.service.state['credentials'].get(principal.credential_id)
+        if credential and credential.get('agent_id') == principal.agent_id:
             return self.service.agent_credential_expiry_view(credential, moment=moment)
         return None
 
@@ -15764,6 +15776,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(agent.get('id'))
         return 200, {
             'agent': agent,
+            'credential_expiry': self._credential_expiry_view(ctx.principal, moment=moment),
             'attention': self._agent_attention_view(agent, attention),
             # The agent's own claim limit and what holds it (kittrial-5bb.276), so an
             # agent can see what is in the way without reading the queue itself.
@@ -22031,6 +22044,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
             self._send_hsts()
+            self._send_key_ends()
             self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
             if getattr(self, '_say_close', False):
                 self.send_header('Connection', 'close')
@@ -25133,6 +25147,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self._send_hsts()
+        self._send_key_ends()
         self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
         self.end_headers()
         if self.command != 'HEAD':
