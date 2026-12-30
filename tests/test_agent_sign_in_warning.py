@@ -53,6 +53,36 @@ class AgentSignInWarning(AgentHarness):
                     self.assertEqual(me.data['credential_expiry'], answer.data['credential_expiry'])
                     self.assertEqual(credential, answer.data['credential_expiry']['id'])
 
+    def test_earlier_raw_deadline_sets_the_warning_level_and_displayed_date(self):
+        self.deadline(self.credential, 20)
+        record = self.store.state['credentials'][self.credential]
+        record['agent_raw_expires_at'] = self.now + 2 * DAY
+        end = http_auth.now_iso(record['agent_raw_expires_at'])
+        for path in (ME + '/next', ME + '/wait'):
+            with self.subTest(path=path):
+                answer = self.request('GET', path, token=self.key)
+                self.assertEqual(200, answer.status, answer.data)
+                self.assertEqual(end + '; level=urgent', answer.headers.get(KEY_ENDS))
+                self.assertEqual(end, answer.data['credential_expiry']['expires_at'])
+                self.assertEqual('urgent', answer.data['credential_expiry']['expiry_warning'])
+        work = self.request('GET', '/v1/me/work', token=self.owner)
+        self.assertEqual(200, work.status, work.data)
+        warning, = work.data['agent_credential_warnings']
+        self.assertEqual((end, 'urgent'), (warning['expires_at'], warning['expiry_warning']))
+
+    def test_my_work_omits_agents_of_disabled_owners(self):
+        owner = self.create_account(self.owner, 'warning-owner', 'warning-owner-password-1')
+        session = self.login('warning-owner', 'warning-owner-password-1')[0]
+        aid, _, made = self.agent_secret(session, name='Agent of another owner', scopes=['read'])
+        self.deadline(made['credential']['id'], 2)
+        work = self.request('GET', '/v1/me/work', token=self.owner)
+        self.assertEqual(200, work.status, work.data)
+        self.assertEqual([aid], [row['agent_id'] for row in work.data['agent_credential_warnings']])
+        self.store.state['users'][owner]['disabled'] = True
+        work = self.request('GET', '/v1/me/work', token=self.owner)
+        self.assertEqual(200, work.status, work.data)
+        self.assertEqual([], work.data['agent_credential_warnings'])
+
     def test_write_replay_reads_the_current_deadline_and_level(self):
         expected = self.deadline(self.credential, 3)
         payload = {'working_directory': '/synthetic/work'}

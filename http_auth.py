@@ -4501,6 +4501,9 @@ class Service:
         if working and deadline is not None:
             raw_now = self._raw_now() if raw_moment is None else raw_moment
             remaining = self.agent_credential_time_left(credential, moment, raw_now, self.credential_ttl)
+            raw_deadline = self.agent_credential_raw_deadline(credential, self.credential_ttl)
+            if raw_deadline is not None:
+                deadline = min(deadline, raw_deadline)
         warning = policy['agent_credential_warning_days']
         urgent = policy['agent_credential_urgent_days']
         soon = bool(working and remaining is not None and warning and remaining <= warning * 86400)

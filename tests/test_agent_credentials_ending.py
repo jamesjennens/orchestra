@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 
+from http_auth import now_iso
 from test_http_agents import ADMIN, ROOT, AgentHarness
 
 DAY = 86400
@@ -32,7 +33,6 @@ class AgentCredentialsEnding(AgentHarness):
         def set_end(key, days):
             end = now + days * DAY
             self.store.state['credentials'][key['id']].update(expires_at=end, agent_raw_expires_at=end)
-            from http_auth import now_iso
             return now_iso(end)
 
         first_end = set_end(first['credential'], 2)
@@ -85,3 +85,53 @@ class AgentCredentialsEnding(AgentHarness):
         result = self.report()
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(['Work and nudges'], [row['agent'] for row in json.loads(result.stdout)])
+
+    def key_for_report(self):
+        admin = self.admin_token()
+        _, _, made = self.agent_secret(admin, name='Ending work key', scopes=['read'])
+        now = self.store.now()
+        key = self.store.state['credentials'][made['credential']['id']]
+        key.update(expires_at=now + 2 * DAY, agent_raw_expires_at=now + 2 * DAY)
+        return admin, now, key
+
+    def rows_for_report(self, days=14):
+        self.store.save()
+        result = self.report(days=days)
+        self.assertEqual(0, result.returncode, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_host_reports_the_earlier_raw_deadline(self):
+        _, now, key = self.key_for_report()
+        key['expires_at'] = now + 20 * DAY
+        row, = self.rows_for_report()
+        self.assertEqual(now_iso(now + 2 * DAY), row['end'])
+
+    def test_host_ignores_a_key_belonging_to_a_different_owner(self):
+        admin, now, key = self.key_for_report()
+        other = self.create_account(admin, 'other-owner', 'other-owner-password-1')
+        foreign = dict(key, id='cred_other_owner', user_id=other, expires_at=now + 30 * DAY,
+                       agent_raw_expires_at=now + 30 * DAY)
+        self.store.state['credentials'][foreign['id']] = foreign
+        row, = self.rows_for_report()
+        self.assertEqual(now_iso(now + 2 * DAY), row['end'])
+
+    def test_host_omits_agents_of_disabled_owners(self):
+        _, _, key = self.key_for_report()
+        self.assertEqual(1, len(self.rows_for_report()))
+        self.store.state['users'][key['user_id']]['disabled'] = True
+        self.assertEqual([], self.rows_for_report())
+
+    def test_host_uses_the_persisted_auth_clock_floor(self):
+        _, now, key = self.key_for_report()
+        key.update(expires_at=now + 12 * DAY, agent_raw_expires_at=now + 20 * DAY)
+        self.store.records.monotonic_now(now + 10 * DAY)
+        row, = self.rows_for_report(days=3)
+        self.assertEqual((now_iso(now + 12 * DAY), 'urgent'), (row['end'], row['level']))
+
+    def test_host_uses_the_saved_urgent_threshold(self):
+        admin, _, _ = self.key_for_report()
+        saved = self.request('PATCH', '/v1/admin/agent-credential-policy',
+                             {'reason': 'Use warning only', 'agent_credential_urgent_days': 0}, token=admin)
+        self.assertEqual(200, saved.status, saved.data)
+        row, = self.rows_for_report()
+        self.assertEqual('warning', row['level'])
