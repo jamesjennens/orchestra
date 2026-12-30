@@ -150,9 +150,16 @@ class Pushes(unittest.TestCase):
         return self.run_git('for-each-ref', '--format=%(refname) %(objectname)', cwd=self.remote).stdout.split('\n')[:-1]
 
     def call_hook(self, lines, env=None):
-        """The hook with chosen lines instead of git's, started by the sh that git has."""
-        return self.run_git('-c', 'alias.k5jl=!.git/hooks/pre-push', 'k5jl', 'origin', 'somewhere', check=False,
-                            env=env, input=lines)
+        """The hook with chosen lines instead of git's, started by the sh that git has.
+
+        They go in as bytes: git ends a line with a line feed on Windows too, and text would get a carriage return there.
+        """
+        done = subprocess.run(['git', '-c', 'alias.k5jl=!.git/hooks/pre-push', 'k5jl', 'origin', 'somewhere'],
+                              cwd=str(self.clone), env=env or environment(), timeout=120, capture_output=True,
+                              input=lines.encode('utf-8'))
+        done.stdout, done.stderr = (each.decode('utf-8', 'replace').replace('\r\n', '\n')
+                                    for each in (done.stdout, done.stderr))
+        return done
 
     def plant(self):
         """Another holds the slot, and the tree that is pushed has a module that says otherwise."""
@@ -456,7 +463,12 @@ class PassesTests(Pushes):
                                            '--file=' + str(self.kit / 'tools' / 'merge_push' / 'merge-check.json')])
         self.assertEqual([name for name in started['env'] if name.upper().startswith(('GIT_', 'PYTHON'))], [])
         self.assertEqual(started['env']['KEPT_K5JL'], 'kept')
-        self.assertEqual(self.folders(started['env']['PATH']), self.folders(env['PATH']))
+        got, want = self.folders(started['env']['PATH']), self.folders(env['PATH'])
+        if os.name == 'nt':    # Git for Windows puts folders of its own in front, before it starts any hook
+            front, got = got[:-len(want)], got[-len(want):]
+            self.assertEqual([each for each in front if not os.path.isabs(each) or
+                              each.startswith(os.path.normcase(str(self.tmp)))], [])
+        self.assertEqual(got, want)
         self.assertEqual(list(self.kit.rglob('__pycache__')), [])
         self.assertEqual(json.loads((FOLDER / 'merge-check.json').read_text()), {'operation': 'merge-check'})
 
