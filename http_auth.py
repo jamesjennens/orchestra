@@ -4468,11 +4468,13 @@ class Service:
 
     @staticmethod
     def last_working_agent_key(credentials, moment, raw_moment, credential_ttl=CREDENTIAL_TTL_SECONDS):
-        """Return the key with the most time left and its remaining seconds."""
-        working = ((Service.agent_credential_time_left(key, moment, raw_moment, credential_ttl), key)
+        """Return the longest-lived working key, preferring ordinary keys when present."""
+        working = ((bool(set(key.get('scopes') or ()) - http_authority.CLOSED_AGENT_KEY_SCOPES),
+                    Service.agent_credential_time_left(key, moment, raw_moment, credential_ttl), key)
                    for key in credentials if http_authority.credential_live(
                        key, moment, raw_moment, credential_ttl=credential_ttl))
-        left, key = max(working, key=lambda pair: (pair[0], pair[1]['id']), default=(None, None))
+        _, left, key = max(working, key=lambda item: (item[0], item[1], item[2]['id']),
+                           default=(False, None, None))
         return key, left
 
     AGENT_CREDENTIAL_WARNING_FIELDS = ('agent_credential_warning_days', 'agent_credential_urgent_days', 'expiry_warning')

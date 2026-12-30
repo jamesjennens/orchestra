@@ -190,6 +190,32 @@ class AgentSignInWarning(AgentHarness):
         self.store.state['agents'][self.agent]['enabled'] = False
         self.assertEqual([], warnings())
 
+    def test_my_work_prefers_ordinary_keys_and_falls_back_to_closed_scopes(self):
+        second = self.issue_second_key()
+        records = self.store.state['credentials']
+        ordinary = records[self.credential]
+        narrow = records[second['id']]
+        self.deadline(self.credential, 2)
+
+        def warnings():
+            answer = self.request('GET', '/v1/me/work', token=self.owner)
+            self.assertEqual(200, answer.status, answer.data)
+            return [row['credential_id'] for row in answer.data['agent_credential_warnings']]
+
+        for scope in ('nudges', 'verify', 'rooms', 'interview'):
+            with self.subTest(scope=scope):
+                narrow['scopes'] = [scope]
+                self.deadline(second['id'], 30)
+                self.assertEqual([self.credential], warnings())
+                ordinary['suspended'] = {'reason': 'fixture'}
+                self.assertEqual([], warnings())
+                self.deadline(second['id'], 10)
+                self.assertEqual([second['id']], warnings())
+                del ordinary['suspended']
+
+        narrow['scopes'] = ['read', 'nudges']
+        self.assertEqual([second['id']], warnings())
+
     def test_http_client_prints_once_across_responses_and_preserves_stdout(self):
         end = self.deadline(self.credential, 3)
         who = self.request('GET', '/v1/sessions/current', token=self.key)

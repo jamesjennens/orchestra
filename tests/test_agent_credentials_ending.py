@@ -72,3 +72,16 @@ class AgentCredentialsEnding(AgentHarness):
                 self.assertEqual('', result.stdout)
                 self.assertIn('Cannot read the web service state', result.stderr)
         self.assertFalse(missing.exists())
+
+    def test_host_prefers_the_ordinary_working_key_to_a_nudge_key(self):
+        admin = self.admin_token()
+        aid, _, made = self.agent_secret(admin, name='Work and nudges', scopes=['read'])
+        issued = self.request('POST', '/v1/agents/%s/credentials' % aid, {'scopes': ['nudges']}, token=admin)
+        self.assertEqual(201, issued.status, issued.data)
+        end = self.store.now() + 2 * DAY
+        work = self.store.state['credentials'][made['credential']['id']]
+        work.update(expires_at=end, agent_raw_expires_at=end)
+        self.store.save()
+        result = self.report()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(['Work and nudges'], [row['agent'] for row in json.loads(result.stdout)])
