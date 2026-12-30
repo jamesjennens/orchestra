@@ -78,7 +78,8 @@ class RecordJsonGapTests(unittest.TestCase):
             '[word %s]', '[,%s]', '[{} %s]', '[{},,%s]', '[{} word, %s]',
             '[%s,]', '[%s junk]', '[%s 42]', '[%s,0]', '[null,%s]',
             '[%s,"{}"]', '[true,%s]', '[[{}],%s]', '[%s,[]]', '[%s]\n{}',
-            '[%s,\u00a0{}]', '%s {}', '%s,{}', '%s junk}', '%s}', '%s[]',
+            '[%s,\u00a0{}]', '\u00a0[%s]', '[%s]\u00a0',
+            '[{"x":[1},%s]', '[{"x":1]},%s]', '[{"x":1\\},%s]', '%s {}', '%s,{}', '%s junk}', '%s}', '%s[]',
         )
         for pattern in refused:
             with self.subTest(pattern=pattern):

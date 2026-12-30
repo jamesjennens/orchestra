@@ -30,6 +30,11 @@ class ClaimLimitGapTests(unittest.TestCase):
                 self.assertEqual(expected, claim_limit.refusal(limit, active, more=-2, blocked=waiting))
                 self.assertEqual(expected, claim_limit.check(limit, active, more=-2, blocked=waiting))
 
+    def test_unlisted_tasks_count_toward_the_hard_cap(self):
+        blocked = [{'id': 'b%d' % n} for n in range(claim_limit.hard_cap(3) - 1)]
+        self.assertIsNone(claim_limit.check(3, [], blocked=blocked))
+        self.assertIsNotNone(claim_limit.check(3, [], more=1, blocked=blocked))
+
     def test_check_passes_zero_to_refusal_for_negative_more(self):
         held = [{'id': 'task'}]
         with patch.object(claim_limit, 'refusal') as refusal:

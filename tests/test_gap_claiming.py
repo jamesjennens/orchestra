@@ -81,6 +81,14 @@ class ClaimingGapTests(unittest.TestCase):
         target.write_text(json.dumps(record), encoding='utf-8')
         self.assertEqual(previous, claiming.read(self.project)['previous'])
 
+    def test_refusal_says_when_the_previous_entry_is_the_invalid_one(self):
+        previous = {'claiming': 'open', 'set_by': 'owner', 'set_at': '2026-01-01T00:00:00Z', 'set_via': 'web'}
+        for field in previous:
+            with self.subTest(field=field):
+                broken = {key: value for key, value in previous.items() if key != field}
+                with self.assertRaisesRegex(ValueError, 'in previous$'):
+                    claiming.validate(self._valid_record(previous=broken))
+
     def test_invalid_previous_is_damaged_and_refused_on_restore(self):
         valid = {'claiming': 'assigned', 'set_by': 'owner', 'set_at': 'then', 'set_via': 'host'}
         invalid = [False, [], 'open', {}, dict(valid, claiming='unknown')]

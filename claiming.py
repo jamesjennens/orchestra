@@ -77,15 +77,15 @@ def _history(value):
     return out[-HISTORY_LIMIT:]
 
 
-def _validate_entry(record):
+def _validate_entry(record, where=''):
     if record.get('claiming') not in VALUES:
-        raise ValueError('Invalid claiming value')
+        raise ValueError('Invalid claiming value' + where)
     if not _clean(record.get('set_by')):
-        raise ValueError('Invalid claiming set_by')
+        raise ValueError('Invalid claiming set_by' + where)
     if not _clean(record.get('set_at')):
-        raise ValueError('Invalid claiming set_at')
+        raise ValueError('Invalid claiming set_at' + where)
     if not _clean(record.get('set_via')):
-        raise ValueError('Invalid claiming set_via')
+        raise ValueError('Invalid claiming set_via' + where)
 
 
 def validate(record):
@@ -103,7 +103,7 @@ def validate(record):
     if previous is not None:
         if not isinstance(previous, dict):
             raise ValueError('Invalid claiming previous entry')
-        _validate_entry(previous)
+        _validate_entry(previous, ' in previous')
     if not isinstance(record.get('history', []), list):
         raise ValueError('Invalid claiming history')
     for item in record.get('history') or []:

@@ -240,7 +240,8 @@ def loads_array_rows(text):
     If the text raises RecursionError or exceeds ROW_NESTING_MAX, each element is parsed
     iteratively using loads_row, recovering malformed items with their IDs preserved.
     Truncated inputs, non-JSON text, or syntax errors outside depth-limit failures
-    raise ValueError as json.loads does.
+    raise ValueError as json.loads does. A row whose brackets do not match has no
+    certain end, so the whole text is refused.
     """
     if isinstance(text, list):
         return text
