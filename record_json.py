@@ -261,63 +261,53 @@ def loads_array_rows(text):
         except (ValueError, json.JSONDecodeError):
             raise
 
-    stripped = text.strip()
-    if stripped.startswith('{') and stripped.endswith('}'):
-        row = loads_row(stripped)
-        return [row] if row is not None else []
+    # In recovery mode loads_row owns the contents of each object. Check
+    # the surrounding JSON here so no non-row item or separator is lost.
+    stripped = text.strip(' \t\r\n')
+    if stripped.startswith('{'):
+        if _row_end(stripped, 0) != len(stripped):
+            raise ValueError('Trailing data after JSON object')
+        return [loads_row(stripped)]
     if not stripped.startswith('['):
         raise ValueError('Truncated or invalid JSON array')
 
     rows = []
-    start = stripped.find('[')
-    i = start + 1
-    n = len(stripped)
-    in_string = False
-    escape = False
-    item_start = None
-    depth = 0
-
-    found_end = False
-    while i < n:
-        c = stripped[i]
-        if escape:
-            escape = False
-            i += 1
-            continue
-        if c == '\\' and in_string:
-            escape = True
-            i += 1
-            continue
-        if c == '"':
-            in_string = not in_string
-            i += 1
-            continue
-        if in_string:
-            i += 1
-            continue
-
-        if c == '{':
-            if depth == 0:
-                item_start = i
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0 and item_start is not None:
-                item_text = stripped[item_start:i + 1]
-                row = loads_row(item_text)
-                if row is not None:
-                    rows.append(row)
-                item_start = None
-            elif depth < 0:
-                raise ValueError('Truncated or invalid JSON array')
-        elif c == ']' and depth == 0:
-            found_end = True
-            if stripped[i + 1:].strip():
+    i = _SPACE.match(stripped, 1).end()
+    if i == len(stripped) - 1 and stripped[i] == ']':
+        return rows
+    while stripped.startswith('{', i):
+        end = _row_end(stripped, i)
+        rows.append(loads_row(stripped[i:end]))
+        i = _SPACE.match(stripped, end).end()
+        if stripped.startswith(']', i):
+            if i + 1 != len(stripped):
                 raise ValueError('Trailing data after JSON array')
+            return rows
+        if not stripped.startswith(',', i):
             break
-        i += 1
+        i = _SPACE.match(stripped, i + 1).end()
+    raise ValueError('Truncated or invalid JSON array')
 
-    if not found_end or depth != 0 or item_start is not None:
-        raise ValueError('Truncated or invalid JSON array')
 
-    return rows
+_SPACE = re.compile(r'[ \t\r\n]*')
+
+
+def _row_end(text, start):
+    """Find the end of one object without recursing into its nested values."""
+    closers = ['}']
+    in_string = False
+    for match in _TOKEN.finditer(text, start + 1):
+        token = match.group()
+        if token == '"':
+            in_string = not in_string
+        elif in_string:
+            continue
+        elif token == '{':
+            closers.append('}')
+        elif token == '[':
+            closers.append(']')
+        elif token != closers.pop():
+            raise ValueError('Truncated or invalid JSON object')
+        elif not closers:
+            return match.end()
+    raise ValueError('Truncated or invalid JSON object')

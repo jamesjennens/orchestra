@@ -77,16 +77,7 @@ def _history(value):
     return out[-HISTORY_LIMIT:]
 
 
-def validate(record):
-    """Refuse a record this kit could not have written.
-
-    The whole record is checked before a write, and a backup carrying one is refused
-    rather than restored as a setting nobody can trust.
-    """
-    if not isinstance(record, dict):
-        raise ValueError('Invalid claiming record')
-    if record.get('schema_version') != SCHEMA_VERSION:
-        raise ValueError('Invalid claiming record schema')
+def _validate_entry(record):
     if record.get('claiming') not in VALUES:
         raise ValueError('Invalid claiming value')
     if not _clean(record.get('set_by')):
@@ -95,6 +86,24 @@ def validate(record):
         raise ValueError('Invalid claiming set_at')
     if not _clean(record.get('set_via')):
         raise ValueError('Invalid claiming set_via')
+
+
+def validate(record):
+    """Refuse a record this kit could not have written.
+
+    The whole record is checked before a write, and a backup carrying one is refused
+    rather than restored as a setting nobody can trust.
+    """
+    if not isinstance(record, dict):
+        raise ValueError('Invalid claiming record')
+    if type(record.get('schema_version')) is not int or record['schema_version'] != SCHEMA_VERSION:
+        raise ValueError('Invalid claiming record schema')
+    _validate_entry(record)
+    previous = record.get('previous')
+    if previous is not None:
+        if not isinstance(previous, dict):
+            raise ValueError('Invalid claiming previous entry')
+        _validate_entry(previous)
     if not isinstance(record.get('history', []), list):
         raise ValueError('Invalid claiming history')
     for item in record.get('history') or []:
@@ -131,7 +140,8 @@ def read(project_dir):
                 'warning': ("The claiming setting in %s is not a valid record, so the restrictive value "
                             "'assigned' is used; set it again to repair it." % FILENAME)}
     result = dict(_entry(record))
-    result['previous'] = record.get('previous') if isinstance(record.get('previous'), dict) else None
+    previous = record.get('previous')
+    result['previous'] = _entry(previous) if previous is not None else None
     result['history'] = _history(record.get('history'))
     result['source'] = 'record'
     return result

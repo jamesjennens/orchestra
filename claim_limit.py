@@ -197,31 +197,26 @@ def refusal(limit, held, more=0, blocked=()):
     """
     cap = hard_cap(limit)
     blocked = list(blocked or [])
-    if limit is not None and limit >= 1 and len(held) + max(0, more) < limit:
-        combined = list(held) + blocked
-        total = len(combined) + max(0, more)
-        shown = names(combined)
-        extra = max(0, len(combined) - len(shown)) + max(0, more)
-        if shown:
-            what = 'it holds %s' % ', '.join(shown)
-            if extra:
-                what += ' and %d more' % extra
-        else:
-            what = 'it holds %d undelivered task(s)' % total
+    more = max(0, more)
+    by_cap = limit is not None and limit >= 1 and len(held) + more < limit
+    tasks = list(held) + blocked if by_cap else held
+    total = len(tasks) + more
+    shown = names(tasks)
+    if shown:
+        what = 'it holds %s' % ', '.join(shown)
+        extra = total - len(shown)
+        if extra:
+            what += ' and %d more' % extra
+    else:
+        what = 'it holds %d undelivered task(s)' % total
+    if by_cap:
         return ('This agent already holds %d claimed undelivered task(s) (%d blocked) and its '
                 'hard cap including blocked tasks is %d (limit is %d, plus %d blocked): %s. '
                 'Deliver or release one before claiming another.'
                 % (total, len(blocked), cap, limit, BLOCKED_SLACK, what))
-    shown = names(held)
-    if shown:
-        what = 'it holds %s' % ', '.join(shown)
-        if more:
-            what += ' and %d more' % more
-    else:
-        what = 'it holds %d undelivered task(s)' % (len(held) + more)
     return ('This agent already holds %d claimed undelivered task(s) and its limit is %d '
             '(hard cap %d including blocked tasks): %s. Deliver or release one before claiming another.'
-            % (len(held) + more, limit, cap, what))
+            % (total, limit, cap, what))
 
 
 def check(limit, held, more=0, blocked=()):
@@ -236,7 +231,7 @@ def check(limit, held, more=0, blocked=()):
     if limit is None:
         return None
     blocked = list(blocked or [])
-    extra = max(0, more)
-    if limit < 1 or len(held) + extra >= limit or len(held) + len(blocked) + extra >= hard_cap(limit):
+    more = max(0, more)
+    if limit < 1 or len(held) + more >= limit or len(held) + len(blocked) + more >= hard_cap(limit):
         return refusal(limit, held, more, blocked=blocked)
     return None
