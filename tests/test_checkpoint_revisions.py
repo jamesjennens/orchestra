@@ -122,7 +122,12 @@ class CheckpointRevisionTests(unittest.TestCase):
         # an ordinary one there and the refusals below never happened (candidate CI, 1005ae).
         deep = '{"id":"bad-row","unknown":' + ('['*200000) + '0' + (']'*200000) + '}'
         export_text = json.dumps(data[0]) + '\n' + deep + '\n'
-        run = lambda argv: export_text
+        calls = []
+
+        def run(argv):
+            calls.append(argv[0])
+            # The unreadable row is no event: the native list, one JSON array, doesn't name it.
+            return {'export': export_text, 'list': '[]'}[argv[0]]
         # Per-row guarded decoding: reading a valid task succeeds even when another row in the export is over 64 levels
         for args in ([TASK, '--verify'], [TASK, '--provenance']):
             with self.subTest(args=args):
@@ -137,6 +142,7 @@ class CheckpointRevisionTests(unittest.TestCase):
         self.assertIn(TASK, brief_res)
         with self.assertRaisesRegex(ValueError, 'malformed'):
             b.execute(Path('.'), Path('.'), PROJECT, 'alice/session', 'brief', ['bad-row', '--json'], {}, run)
+        self.assertEqual({'export', 'list'}, set(calls))
 
     def test_altered_older_map_is_rejected_before_native_write(self):
         data=rows()
