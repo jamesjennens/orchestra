@@ -451,7 +451,9 @@ sys.exit(tool.main(sys.argv[4:]))
                 self.assertEqual(self.links(root), links)
                 self.assertEqual(self.run_tool('activate', '--install-root', root, '--release', 'build-b').returncode, 0)
                 self.assertEqual(self.links(root), ('build-b', 'build-a'))
-                self.assertEqual(sorted(entry.name for entry in root.iterdir()), ['current', 'previous', 'releases'])
+                # kittrial-rzpl: the release lock (ruling 4) is the one other entry of the install root.
+                self.assertEqual(sorted(entry.name for entry in root.iterdir() if entry.name != '.office-release.lock'),
+                                 ['current', 'previous', 'releases'])
 
     def test_a_link_planted_under_a_release_id_is_not_followed_by_install(self):
         """A folder elsewhere with the archive's very manifest, linked under the id: not an installed release."""

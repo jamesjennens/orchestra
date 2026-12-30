@@ -9,18 +9,23 @@ Linux only: install, activate, rollback and verify switch releases by renaming t
 `register-installed` run anywhere (kittrial-5bb.618).
 """
 import argparse
+import errno
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import signal
+import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import zlib
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 try:
@@ -30,6 +35,21 @@ except ImportError:
 
 
 ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$')
+
+
+def plain(error):
+    """What went wrong in words, on one line (kittrial-rzpl): for an OSError the file and the system's text, never the
+    bare error number."""
+    if isinstance(error, OSError) and error.strerror:
+        what = getattr(error, 'filename', None)
+        said = '%s%s' % ('cannot use %s: ' % what if what else '', error.strerror)
+    else:
+        said = str(error)
+    return ' '.join(said.split()) or type(error).__name__
+
+
+#: What reading a damaged archive raises, beside OSError.
+DAMAGED = (tarfile.TarError, EOFError, zlib.error)
 
 
 def digest(data):
@@ -48,6 +68,8 @@ def member(name, payload):
 
 
 def _safe_path(raw):
+    if not isinstance(raw, str):
+        raise ValueError('Unsafe archive path, no text: %.80r' % (raw,))
     if not raw or raw.startswith('/') or '\\' in raw:
         raise ValueError('Unsafe archive path: ' + raw)
     parts = []
@@ -286,7 +308,11 @@ def pin_of(lock, name, data):
 
 def vendored(lock, name, data):
     """The binary ``name`` out of its pinned archive (``member`` in versions.json, else the name itself)."""
-    return archive_member(data, lock[pin_of(lock, name, data)].get('member') or name)
+    pin = pin_of(lock, name, data)
+    wanted = lock[pin].get('member', name)
+    if not wanted or not isinstance(wanted, str):
+        raise ValueError('versions.json is damaged: the member of %s must be a name that is not empty' % pin)
+    return archive_member(data, wanted)
 
 
 #: How a scratch directory is removed when a bundled binary leaves a detached child behind.
@@ -330,8 +356,52 @@ def remove_scratch(scratch):
     return not scratch.exists()
 
 
+#: What a trial says about the program itself, as in bootstrap.py (this tool runs alone, so it has its own copy): the
+#: limit, the errors and the signals of a program that cannot run here. Anything else says something about the machine.
+START_SECONDS = 60
+_CANNOT_ERRORS = (errno.ENOEXEC, errno.ENOENT, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENOTDIR,
+                  errno.ENAMETOOLONG, getattr(errno, 'ELIBBAD', errno.ENOEXEC))
+_CANNOT_SIGNALS = tuple(getattr(signal, name) for name in ('SIGILL', 'SIGSEGV', 'SIGBUS', 'SIGFPE', 'SIGABRT', 'SIGSYS')
+                        if hasattr(signal, name))
+
+
+class NoAnswer(ValueError):
+    """A program did not answer. That says something about the machine, not about the program or its release."""
+
+
+#: The errors that say the machine lacks something now: space, quota, open files, memory, a process.
+_NO_ROOM = (errno.ENOSPC, getattr(errno, 'EDQUOT', errno.ENOSPC), errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EAGAIN)
+
+
+def _not_tried(why):
+    return NoAnswer('it could not be tried, so its programs did not answer (%s): run it again when the machine has room '
+                    'for it' % why)
+
+
+@contextmanager
+def _trying():
+    """While an installed release is tried: when the machine lacks something, that is no fault of the release."""
+    try:
+        yield
+    except MemoryError:
+        raise _not_tried(os.strerror(errno.ENOMEM)) from None
+    except OSError as error:
+        if error.errno not in _NO_ROOM:
+            raise
+        raise _not_tried(plain(error)) from None
+
+
+def _scratch():
+    """The scratch folder of a trial."""
+    try:
+        return Path(tempfile.mkdtemp(prefix='office-release-verify-'))
+    except OSError as error:
+        raise _not_tried('no scratch folder can be made: %s' % plain(error)) from None
+
+
 def starts(label, path, arguments, scratch):
-    """Start ``path`` with ``arguments``; return what it said, or raise saying why it cannot start here.
+    """Start ``path`` with ``arguments``; return what it said, or raise saying why it cannot start here, or that it did
+    not answer.
 
     Both bundled binaries leave a detached child behind unless they are told not to: bd queues its
     usage-metrics event kit, and dolt re-executes itself as ``dolt send-metrics`` after the command
@@ -342,14 +412,18 @@ def starts(label, path, arguments, scratch):
     path = os.path.abspath(str(path))             # it is started from the scratch directory
     try:
         done = subprocess.run([path] + list(arguments), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, timeout=60, cwd=str(scratch),
+                              stdin=subprocess.DEVNULL, timeout=START_SECONDS, cwd=str(scratch),
                               env=dict(os.environ, HOME=str(scratch), BD_DISABLE_METRICS='1',
                                        DOLT_DISABLE_EVENT_FLUSH='1'))
         code, said = done.returncode, done.stdout.decode('utf-8', 'replace')
+        slow = 'signal %d ended it before it answered' % -code if code < 0 and -code not in _CANNOT_SIGNALS else None
     except subprocess.TimeoutExpired:
-        code, said = None, 'it did not answer within 60 seconds'
+        slow = 'no answer within %d seconds' % START_SECONDS
     except OSError as error:
         code, said = None, error.strerror or str(error)
+        slow = None if error.errno in _CANNOT_ERRORS else 'it could not be started: %s' % ' '.join(said.split())
+    if slow:
+        raise NoAnswer('%s did not answer (%s): run it again when the machine is less busy' % (label, slow))
     if code == 0:
         return said.strip()
     lines = [line.strip() for line in said.split('\n') if line.strip()]
@@ -372,15 +446,27 @@ def start_vendored(kit, scratch):
     try:
         lock = json.loads((kit/'versions.json').read_text(encoding='utf-8'))
         archives = {name: (kit/'vendor'/(name + '.tar.gz')).read_bytes() for name, _ in BINARIES}
-    except (OSError, ValueError):
-        raise ValueError('Release lacks versions.json or a vendored bd or dolt archive')
-    scratch.mkdir(parents=True, exist_ok=True)
+        if not isinstance(lock, dict):
+            raise ValueError('not an object')
+    except (OSError, ValueError) as error:
+        if getattr(error, 'errno', None) in _NO_ROOM:
+            raise
+        raise ValueError('Release lacks versions.json or a vendored bd or dolt archive') from None
     said = {}
     try:
         for name, arguments in BINARIES:
             target = scratch/name
-            target.write_bytes(vendored(lock, name, archives[name]))
-            target.chmod(0o755)
+            try:
+                program = vendored(lock, name, archives[name])
+            except DAMAGED as error:
+                raise ValueError('its bundled %s archive cannot be read: it is cut short or damaged (%s)'
+                                 % (name, plain(error))) from None
+            try:
+                scratch.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(program)
+                target.chmod(0o755)
+            except OSError as error:                       # about the scratch folder, not about the release
+                raise _not_tried('the scratch folder cannot be written: %s' % plain(error)) from None
             pin = pin_of(lock, name, archives[name])
             said[name] = '%s%s' % ('' if pin == name else '(%s) ' % pin,
                                    starts(name, target, arguments, scratch))
@@ -521,13 +607,18 @@ def build(args):
 
 def _read_package(path):
     contents = {}
-    with tarfile.open(str(path), mode='r:gz') as package:
-        for item in package:
-            if item.name not in ('manifest.json', 'source.tar', 'python.tar.gz') or not item.isfile():
-                raise ValueError('Unexpected release package member: ' + item.name)
-            if item.name in contents:
-                raise ValueError('Duplicate release package member: ' + item.name)
-            contents[item.name] = package.extractfile(item).read()
+    try:
+        with tarfile.open(str(path), mode='r:gz') as package:
+            for item in package:
+                if item.name not in ('manifest.json', 'source.tar', 'python.tar.gz') or not item.isfile():
+                    raise ValueError('Unexpected release package member: ' + item.name)
+                if item.name in contents:
+                    raise ValueError('Duplicate release package member: ' + item.name)
+                contents[item.name] = package.extractfile(item).read()
+    except DAMAGED + (OSError,) as error:
+        # kittrial-rzpl: an archive cut short (its checksum file made from the short copy) was a traceback.
+        raise ValueError('The release archive %s cannot be read: it is cut short or damaged (%s). Copy it again, '
+                         'with its .sha256, and install again; nothing was changed' % (path, plain(error))) from None
     if set(contents) != {'manifest.json', 'source.tar', 'python.tar.gz'}:
         raise ValueError('Incomplete release package')
     try:
@@ -566,6 +657,57 @@ def _current(root, name):
 
 
 RESTART = 'Restart the supervised service after this release switch; running processes must not mix revisions.'
+
+#: kittrial-rzpl: one install, activate or rollback at a time in an install root. The second does not
+#: wait: it says that another one is running and changes nothing.
+LOCK_NAME = '.office-release.lock'
+
+
+class Busy(ValueError):
+    """Another install, activate or rollback holds the install root's lock."""
+
+
+@contextmanager
+def release_lock(root):
+    import fcntl
+    path = root/LOCK_NAME
+    refused = '%s is %s: refused, and nothing was changed. Remove it by hand and run this again'
+    try:
+        # A link in its place is never followed; O_NONBLOCK: nor is a FIFO waited for.
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError(refused % (path, 'a symbolic link')) from None
+        if error.errno in (errno.EISDIR, errno.ENXIO):
+            raise ValueError(refused % (path, 'not a regular file')) from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(refused % (path, 'not a regular file'))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy('Another install, activate or rollback is running in %s (it holds %s): nothing was changed. '
+                       'Run this again when it has ended' % (root, path)) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _existing_root(raw):
+    """The install root of activate, rollback and verify: it must exist; one sentence when it does not."""
+    root = Path(raw).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError('The install root %s does not exist (or is not a folder): name the folder the release was '
+                         'installed in' % root)
+    return root
+
+
+def _writable(root):
+    """One sentence when this account cannot write in ``root``."""
+    if not os.access(str(root), os.W_OK | os.X_OK):
+        raise ValueError('This account may not write in %s: nothing was changed. Use a folder this account can '
+                         'write, or the account that owns it' % root)
 
 
 def _needs_manifest():
@@ -655,7 +797,13 @@ def _installed_manifest(release):
     path = release/'manifest.json'
     try:
         manifest = json.loads(path.read_text(encoding='utf-8'))
-    except ValueError:
+    except FileNotFoundError:
+        raise ValueError('the release has no manifest: %s is missing, so it is incomplete' % path) from None
+    except OSError as error:
+        if error.errno in _NO_ROOM:
+            raise
+        raise ValueError('its manifest cannot be read (%s)' % plain(error)) from None
+    except (ValueError, RecursionError):
         raise ValueError('%s is not JSON: the release cannot be read' % path) from None
     if not isinstance(manifest, dict):
         raise ValueError('%s is not a JSON object: the release cannot be read' % path)
@@ -688,7 +836,7 @@ def _starts_as_installed(release, manifest):
         raise ValueError('Bundled Python executable missing')
     # Everything is started from a scratch directory of its own (it is HOME and the working
     # directory of what is started): nothing is written into the installed release.
-    scratch = Path(tempfile.mkdtemp(prefix='office-release-verify-'))
+    scratch = _scratch()
     try:
         result = starts('The bundled Python', executable, ['--version'], scratch)
         if not re.search(r'Python 3\.(1[0-9]|[2-9][0-9])\.', result):
@@ -726,11 +874,26 @@ def _switch_to_installed(root, build_id, manifest, compared, records=None, first
 
 def install(args):
     archive = Path(args.archive)
-    if digest(archive.read_bytes()) != args.sha256:
+    try:
+        data = archive.read_bytes()
+    except OSError as error:
+        raise ValueError('The release archive %s cannot be read (%s): nothing was changed'
+                         % (archive, error.strerror or error)) from None
+    if digest(data) != args.sha256:
         raise ValueError('Release artifact SHA-256 mismatch')
     manifest, contents = _read_package(archive)
     root = Path(args.install_root).expanduser().resolve()
+    probe = root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    _writable(probe if not root.exists() else root)
     root.mkdir(parents=True, exist_ok=True)
+    _writable(root)
+    with release_lock(root):
+        _install(args, root, manifest, contents)
+
+
+def _install(args, root, manifest, contents):
     releases = root/'releases'
     releases.mkdir(exist_ok=True)
     final = releases/manifest['build_id']
@@ -779,9 +942,15 @@ def install(args):
 
 def activate(args):
     """Switch to a release that is installed, by its build id, when there is no archive at hand."""
-    root = Path(args.install_root).expanduser().resolve()
+    root = _existing_root(args.install_root)
     if not ID.match(args.release or ''):
         raise ValueError('Not a release id: name the folder under releases/')
+    _writable(root)
+    with release_lock(root):
+        _activate(args, root)
+
+
+def _activate(args, root):
     final = root/'releases'/args.release
     if final.is_symlink() or not final.is_dir() or not (final/'manifest.json').is_file():
         raise ValueError('No installed release %s under %s' % (args.release, root/'releases'))
@@ -793,8 +962,71 @@ def activate(args):
                          _records(args, root), args.first_release)
 
 
+def _installed_names(root):
+    return sorted(entry.name for entry in (root/'releases').iterdir()
+                  if entry.is_dir() and not entry.is_symlink() and ID.match(entry.name)) \
+        if (root/'releases').is_dir() else []
+
+
+def _loads_the_service(release, manifest):
+    """The release's own Python imports the service modules from the release's own kit, or a ValueError says why not:
+    NoAnswer when it did not answer.
+
+    -E -s -B: no PYTHONPATH or other PYTHON* setting and no user site-packages, so a module that the release lacks is
+    not taken from somewhere else; and no byte code is written into the installed release."""
+    python = release/'python-runtime'/_safe_path(manifest['python_executable'])
+    scratch, slow = _scratch(), None
+    try:
+        done = subprocess.run([str(python), '-E', '-s', '-B', '-c', 'import admin, office_service, http_service'],
+                              cwd=str(release/'kit'), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              stdin=subprocess.DEVNULL, timeout=120, env=dict(os.environ, HOME=str(scratch)))
+        said = [line.strip() for line in done.stdout.decode('utf-8', 'replace').split('\n') if line.strip()]
+        code = done.returncode
+        if code < 0 and -code not in _CANNOT_SIGNALS:
+            slow = 'signal %d ended it before it answered' % -code
+    except subprocess.TimeoutExpired:
+        slow = 'no answer within 120 seconds'
+    except OSError as error:
+        code, said = None, [plain(error)]
+        if error.errno not in _CANNOT_ERRORS:
+            slow = 'it could not be started: %s' % said[0]
+    finally:
+        remove_scratch(scratch)
+    if slow:
+        raise NoAnswer('its own Python did not answer (%s): run it again when the machine is less busy' % slow)
+    if code != 0:
+        raise ValueError('its own Python cannot load the service (%s)' % ((said[-1] if said else 'it said nothing')[:300]))
+
+
+def _usable_to_go_back(root, prior):
+    """kittrial-rzpl: before rollback links anything, the release gone back to is checked as activate checks
+    one (its manifest, its interpreter, bd and dolt start here) and as verify starts it (its own Python imports the
+    service modules). Raises ValueError with what is wrong."""
+    release = root/prior
+    build_id = prior.rpartition('/')[2]
+    manifest = _installed_manifest(release)
+    if manifest.get('build_id') != build_id:
+        raise ValueError('the release installed under %s says it is %s' % (build_id, manifest.get('build_id')))
+    _starts_as_installed(release, manifest)
+    _loads_the_service(release, manifest)
+    return manifest
+
+
 def rollback(args):
-    root = Path(args.install_root).expanduser().resolve()
+    with ExitStack() as held:
+        try:
+            with _trying():                                # it ends before the first link: nothing was changed so far
+                root = _existing_root(args.install_root)
+                _writable(root)
+                held.enter_context(release_lock(root))
+                checked = _checked_to_go_back(args, root)
+        except NoAnswer as error:
+            raise NoAnswer('Nothing was changed: %s' % plain(error)) from None
+        _go_back(root, *checked)
+
+
+def _checked_to_go_back(args, root):
+    """All that rollback looks at before its first link, for _go_back."""
     prior = _current(root, 'previous')
     current = _current(root, 'current')
     if not prior or not (root/prior).is_dir():
@@ -810,17 +1042,39 @@ def rollback(args):
                          'again' % (current, ', '.join(installed)))
     records = _records(args, root)
     left = _component_of(root/current if current else None)
+    # kittrial-rzpl: the release gone back to is checked BEFORE the first link. When it is damaged or cannot
+    # start here, neither link changes.
+    try:
+        with _trying():
+            _usable_to_go_back(root, prior)
+    except NoAnswer:
+        raise
+    except (OSError, ValueError) + DAMAGED as error:
+        raise ValueError('Nothing was changed: the release to go back to, %s, cannot be used: %s. `activate --release '
+                         'ID` picks another one (installed: %s)'
+                         % (prior.rpartition('/')[2], plain(error).rstrip('.'), ', '.join(_installed_names(root)))) from None
+    # (C1, C3): the interface check only warns, and the warnings come before the switch.
+    record = None
+    try:
+        raw, _, findings = _check_interfaces(root/prior, records, warn_only=True)
+        record = (records, raw, left, 'rollback', prior.rpartition('/')[2], False, findings)
+    except (OSError, ValueError) as error:          # ManifestError is a ValueError; so is a missing companion
+        print('WARNING: the installed-interfaces record was not updated: %s' % plain(error))
+    return prior, current, record
+
+
+def _go_back(root, prior, current, record):
+    """The links and the record of a rollback, after _checked_to_go_back."""
     # kittrial-5bb.618 r3 (GLM N-4, C3): `current` first, then the record, then `previous`. Interrupted after the
     # first link, the record is written next; interrupted at `previous`, the record already names what `current`
     # names (and previous == current, which this command refuses with its sentence until activate repairs it).
     _link(root, 'current', prior)
     print('Current release is now ' + prior)
-    # (C1, C3): the check is re-run and only warns; the record follows the release gone back to.
-    try:
-        raw, _, findings = _check_interfaces(root/prior, records, warn_only=True)
-        _record(records, raw, left, 'rollback', prior.rpartition('/')[2], False, findings)
-    except (OSError, ValueError) as error:          # ManifestError is a ValueError; so is a missing companion
-        print('WARNING: the installed-interfaces record was not updated: %s' % error)
+    if record:
+        try:
+            _record(*record)
+        except (OSError, ValueError) as error:
+            print('WARNING: the installed-interfaces record was not updated: %s' % plain(error))
     if current:
         _link(root, 'previous', current)
     print('Restart the supervised service after rollback; running processes must not mix revisions.')
@@ -831,20 +1085,25 @@ def rollback(args):
 
 
 def verify(args):
-    root = Path(args.install_root).expanduser().resolve()
-    current = _current(root, 'current')
-    if not current:
-        raise ValueError('No current release')
-    release = root/current
-    manifest = _installed_manifest(release)
-    python = release/'python-runtime'/_safe_path(manifest['python_executable'])
-    subprocess.check_call([str(python), '-c', 'import admin, office_service, http_service'],
-                          cwd=str(release/'kit'))
-    scratch = Path(tempfile.mkdtemp(prefix='office-release-verify-'))
-    try:
-        said = start_vendored(release/'kit', scratch/'start-check')
-    finally:
-        remove_scratch(scratch)
+    with _trying():
+        root = _existing_root(args.install_root)
+        current = _current(root, 'current')
+        if not current:
+            raise ValueError('No current release')
+        release = root/current
+        manifest = _installed_manifest(release)
+        python = release/'python-runtime'/_safe_path(manifest['python_executable'])
+        try:
+            _loads_the_service(release, manifest)
+        except NoAnswer as error:
+            raise NoAnswer('The current release, %s: %s' % (manifest['build_id'], error)) from None
+        except ValueError as error:
+            raise ValueError('The current release, %s, cannot be used: %s' % (manifest['build_id'], error)) from None
+        scratch = _scratch()
+        try:
+            said = start_vendored(release/'kit', scratch/'start-check')
+        finally:
+            remove_scratch(scratch)
     print('release=%s source=%s python=%s' % (manifest['build_id'],
                                              manifest.get('source_commit'), python))
     for name, _ in BINARIES:
@@ -937,8 +1196,12 @@ def main(argv=None):
         globals()[args.action.replace('-', '_')](args)
     except InterfacesRefused:
         return 2
-    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
-        print('office-release: %s' % error, file=sys.stderr)
+    except OSError as error:
+        # kittrial-rzpl: one sentence, not a bare error number.
+        print('office-release: %s' % plain(error), file=sys.stderr)
+        return 1
+    except (ValueError, subprocess.CalledProcessError) + DAMAGED as error:
+        print('office-release: %s' % plain(error), file=sys.stderr)
         return 1
     return 0
 
