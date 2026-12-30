@@ -1133,11 +1133,17 @@ def reconcile_states(base, mine, theirs, appended=None):
     is dropped. Where both sides changed one value, the narrower one is kept. Returns (carried, dropped),
     the paths of each.
 
+    While ``wake_enrollments`` is damaged in ``theirs``, nothing of the wake fields is carried: a removal there
+    could erase the damaged entry, or withdraw a request for want of it (kittrial-3czk, H1).
+
     ``appended`` (r3, audit-multiplicity) is the list of audit events this process appended since ``base``, found
     by the Store by identity, not by value; when None, the older value search is used.
     """
+    import wake_delivery
     carried, dropped = [], []
     roles = http_authority.ROLES
+    kept = (('wake_enrollments', 'wake_ended_enrollments') + wake_delivery.STORE_FIELDS
+            if wake_delivery.enrollments_damaged(theirs.get('wake_enrollments', {})) else ())
 
     def note(where, path):
         where.append('/'.join(str(part) for part in path))
@@ -1223,7 +1229,10 @@ def reconcile_states(base, mine, theirs, appended=None):
         if key == 'audit':
             continue
         old, new = base.get(key), mine.get(key)
-        if isinstance(old, dict) and isinstance(new, dict) and isinstance(theirs.get(key), dict):
+        if key in kept:
+            if old != new:
+                note(dropped, [key])
+        elif isinstance(old, dict) and isinstance(new, dict) and isinstance(theirs.get(key), dict):
             walk(old, new, theirs[key], [key])
         elif old != new:
             note(dropped, [key])
@@ -1234,6 +1243,25 @@ def reconcile_states(base, mine, theirs, appended=None):
         carried.append('audit (%d)' % len(appended))
     return carried, dropped
 
+
+
+def reconcile_reason(dropped, carried, limit):
+    """``dropped N: names; carried M`` in at most ``limit`` characters, for what :func:`reconcile_states` returned.
+
+    Dropped wake fields come first, in one order and each one whole: their names and both counts fit into the 200
+    characters of an audit reason. The others follow sorted, as far as there is room, and ``...`` stands for the rest.
+    """
+    import wake_delivery
+    first = [field for field in ('wake_enrollments', 'wake_ended_enrollments') + wake_delivery.STORE_FIELDS
+             if field in dropped]
+    names = first + sorted(name for name in dropped if name not in first)
+    head, tail = 'dropped %d: ' % len(dropped), '; carried %d' % len(carried)
+    count = min(len(names), RECONCILE_LISTED)
+    while True:
+        listed = ', '.join(names[:count] + (['...'] if count < len(names) else [])) or '-'
+        if count == 0 or len(head + listed + tail) <= limit:
+            return head + listed + tail
+        count -= 1
 
 
 def stat_fast_path(platform=None):
@@ -1587,12 +1615,10 @@ class Store:
             known = {id(event) for event in self._audit_known}
             appended = [event for event in mine.get('audit') or [] if id(event) not in known]
             carried, dropped = reconcile_states(base, mine, theirs, appended=appended)
-            listed = dropped[:RECONCILE_LISTED] + (['...'] if len(dropped) > RECONCILE_LISTED else [])
-            reason = 'dropped %d: %s; carried %d' % (len(dropped), ', '.join(listed) or '-', len(carried))
             theirs['audit'].append({
                 'time': now_iso(self.clock()), 'request_id': None, 'user_id': None, 'actor': None,
                 'credential_id': None, 'project_id': None, 'action': 'state.reconcile', 'outcome': 'committed',
-                'reason': reason[:200]})
+                'reason': reconcile_reason(dropped, carried, 200)})
             self.state = theirs
             try:
                 self._write()
@@ -1604,7 +1630,8 @@ class Store:
             self._suspended_unsaved = []
             try:
                 print('Another writer changed the service state while this process held unsaved changes; '
-                      'they were reconciled onto it: %s' % ascii(reason[:2000]), file=sys.stderr, flush=True)
+                      'they were reconciled onto it: %s' % ascii(reconcile_reason(dropped, carried, 2000)),
+                      file=sys.stderr, flush=True)
             except (OSError, ValueError):
                 pass
 
@@ -6978,8 +7005,12 @@ class Service:
         return role not in ('assignee', 'member') or member != 'viewer'
 
     def live_wake_enrollments(self):
-        """Current enrollment bindings, called under the authority store lock."""
-        return {key: entry for key, entry in (self.state.get('wake_enrollments') or {}).items()
+        """Current enrollment bindings, called under the authority store lock.
+
+        Only what can be read: never store this, or withdraw what it lacks, while the block is damaged.
+        """
+        import wake_delivery
+        return {key: entry for key, entry in wake_delivery.sound_enrollments(self.state.get('wake_enrollments')).items()
                 if self.wake_recipient_live(entry)}
 
     def wake_enrollment(self, principal, project, payload):
@@ -6989,20 +7020,25 @@ class Service:
             raise forbidden('A signed-in person manages their own wake enrollment')
         actor, carrier, kind = (payload.get(key) for key in ('recipient', 'carrier', 'kind'))
         if (not isinstance(actor, str) or len(actor) > 160 or not isinstance(carrier, str)
-                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'inbox', 'off')):
+                or len(carrier) > 160 or kind not in wake_delivery.ENROLLMENT_KINDS + ('off',)):
             raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked, inbox or off')
         uid = payload.get('unix_uid')
         if kind == 'inbox':
-            if type(uid) is not int or not 1 <= uid <= 2147483647:
+            if not wake_delivery.inbox_uid(uid):
                 raise invalid('Inbox enrollment requires a non-root Unix user ID')
         elif 'unix_uid' in payload:
             raise invalid('unix_uid is only for inbox enrollment')
         self.check_authority(principal, project, CAP_READ)
         key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
         entry = {'project': project, 'recipient': actor, 'carrier': carrier, 'owner': principal.user_id, 'kind': kind}
-        old = (self.state.get('wake_enrollments') or {}).get(key)
-        if not self.wake_recipient_live(entry) or (old is not None and old['owner'] != principal.user_id):
+        block = self.state.get('wake_enrollments', {})
+        old = block.get(key) if isinstance(block, dict) else None
+        holder = old.get('owner') if isinstance(old, dict) else None
+        if not self.wake_recipient_live(entry) or (isinstance(holder, str) and holder not in ('', principal.user_id)):
             raise not_found('Wake enrollment not found')
+        if wake_delivery.enrollments_damaged(block):
+            raise HttpError(503, 'unavailable', wake_delivery.ENROLLMENTS_DAMAGED
+                            + ', so nothing was changed; an operator of the server must restore it')
         enrollments = self.live_wake_enrollments()
         if kind == 'inbox':
             if any(other.get('kind') == 'inbox' and other is not old and (
