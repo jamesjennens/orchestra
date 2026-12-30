@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
 import briefing as b
 import http_service as web
+import test_coordinator_rules_endpoint as helpers
 import test_endpoint_authority_block as auth
 from test_briefing import PROJECT, TASK, comment, rows, save_cp
 
@@ -74,6 +75,17 @@ class CollectTests(unittest.TestCase):
         file.write_text(file.read_text().replace('xxxx', 'yyyy', 1))
         with self.assertRaisesRegex(ValueError, 'integrity mismatch'):
             self.read(**args)
+
+    def test_whole_second_step_charges_headroom_per_entry(self):
+        self.rows[0]['comments'] = [comment('%03d' % i, '界') for i in range(21)]
+        argv = [TASK, '--whole', '--whole-budget', '50000', '--json']
+        with patch.object(b, 'history_page', wraps=b.history_page) as step:
+            answer = self.endpoint('history', PROJECT, 'http/read', argv, extra={'web_history_limit': 21})
+        entries = json.loads(answer['stdout'])['entries']
+        self.assertEqual(len(entries), 21)
+        self.assertEqual(step.call_count, 2)
+        used = sum(len(json.dumps(item, ensure_ascii=False).encode()) for item in entries[:20])
+        self.assertEqual(step.call_args.kwargs['whole_page_bytes'], 50000 - used - 20*64)
 
     def test_whole_budget_over_limit_and_resume(self):
         self.rows[0]['comments'] = [comment('%03d' % i, 'x'*24000) for i in range(30)]
@@ -180,11 +192,51 @@ class HistoryEnvelopeTests(auth.EndpointHarness):
         self.save()
         self.assertNotEqual(self.web(request, block)['returncode'], 0)
 
+    def test_endpoint_bounds_even_one_piece_that_cannot_fit(self):
+        import endpoint
+        with patch.object(endpoint, 'WEB_HISTORY_BYTES', 256):
+            answer = endpoint.execute(self.root, self.request, self.config)
+        self.assertEqual(json.loads(answer['stdout']), {'web_history_too_large': 256})
+
     def test_failed_history_answer_is_not_replaced_by_size_refusal(self):
         import endpoint
         failure = dict(returncode=2, stdout='', stderr='failure'*100)
         with patch.object(endpoint, 'guarded_write', return_value=failure), patch.object(endpoint, 'WEB_HISTORY_BYTES', 256):
             self.assertIs(endpoint.execute(self.root, self.request, self.config), failure)
+
+
+@unittest.skipUnless(helpers.fixture.endpoint and helpers.fixture.BD, 'requires POSIX and real bd')
+class ProjectHistoryTests(helpers.RulesHelpers, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        import endpoint
+        self.config = endpoint.AuthorityConfig(str(self.root / 'http-state.json'), service_namespace='web')
+        self.task_id = self.task('History boundary')
+        self.request = dict(project='pp', actor='web/read', action='history', attachments={},
+                            args=[self.task_id, '--json'], web_history_limit=1)
+
+    def test_collection_requires_service_configuration(self):
+        import endpoint
+        with self.assertRaisesRegex(ValueError, 'Invalid web history collection'):
+            endpoint.execute(self.root, self.request)
+        self.assertEqual(endpoint.execute(self.root, self.request, self.config)['returncode'], 0)
+
+    def test_collection_requires_bounded_integer(self):
+        import endpoint
+        for limit in (0, 10001, True, '1', None):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, 'Invalid web history collection'):
+                endpoint.execute(self.root, dict(self.request, web_history_limit=limit), self.config)
+        for limit in (1, 10000):
+            reply = endpoint.execute(self.root, dict(self.request, web_history_limit=limit), self.config)
+            self.assertTrue(json.loads(reply['stdout'])['web_history'])
+
+    def test_one_oversize_piece_reaches_the_endpoint_cap(self):
+        import endpoint
+        added = self.r.bd('comments', 'add', self.task_id, 'x'*4000)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        with patch.object(endpoint, 'WEB_HISTORY_BYTES', 1024):
+            reply = endpoint.execute(self.root, self.request, self.config)
+        self.assertEqual(json.loads(reply['stdout']), {'web_history_too_large': 1024})
 
 
 if __name__ == '__main__':

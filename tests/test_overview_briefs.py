@@ -2,8 +2,8 @@
 import io
 import json
 import subprocess
-import tempfile
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -86,12 +86,27 @@ class GroupingTests(unittest.TestCase):
     def test_legacy_first_refusal_does_not_suppress_other_tasks(self):
         backend = object.__new__(web.EndpointBackend)
         backend.actor_namespace = 'web'
-        backend._run = Mock(side_effect=[web.not_found('Task not found'), {'review': {}}])
-        self.assertEqual(list(backend.task_details('pp', ['gone', 'present'])), ['present'])
+        for error in (web.not_found('Task not found'), web.invalid('Malformed task')):
+            with self.subTest(status=error.status):
+                backend._run = Mock(side_effect=[error, {'review': {}}])
+                self.assertEqual(list(backend.task_details('pp', ['gone', 'present'])), ['present'])
+                self.assertEqual(backend._run.call_count, 2)
         backend._run = Mock(side_effect=web.uncertain('Unavailable'))
         with self.assertRaises(web.HttpError):
             backend.task_details('pp', ['a', 'b'])
         backend._run.assert_called_once()
+
+    def test_kept_rows_do_not_export_again_during_classification(self):
+        calls = []
+        def run(argv):
+            calls.append(argv)
+            return '{"id":"pp-a","issue_type":"task"}'
+        cache = dict(generation='current', rows=[dict(id='pp-a', issue_type='task')])
+        with patch('read_cache.project_generation', return_value='current'):
+            for _ in range(2):
+                rows = briefing._overview_rows(Path('.'), Path('projects/pp'), 'pp', run, cache)
+                self.assertEqual(rows[0]['id'], 'pp-a')
+        self.assertEqual(calls.count(['export', '--all']), 0)
 
     def test_generation_changes_or_absence_discard_rows(self):
         path = Path('projects/other-directory')
@@ -135,6 +150,21 @@ class GroupFaultTests(unittest.TestCase):
             answer = self.call()
         self.assertEqual([c.args[1]['args'][0] for c in read.call_args_list], ['pp-0', 'pp-1', 'pp-2'])
         self.assertEqual(json.loads(answer['stdout'])['overview_briefs'], {'pp-0': '{}', 'pp-2': '{}'})
+
+    def test_group_rejects_required_authority(self):
+        with patch.object(self.endpoint, '_execute') as read, self.assertRaisesRegex(ValueError, 'web service'):
+            self.call(require_authority=True)
+        read.assert_not_called()
+
+    def test_group_arguments_must_match_first_task_and_flags(self):
+        with patch.object(self.endpoint, '_execute') as read:
+            for index in (0, -1):
+                original = self.request['args'][index]
+                self.request['args'][index] = 'pp-other' if index == 0 else '2'
+                with self.assertRaisesRegex(ValueError, 'Overview tasks'):
+                    self.call()
+                self.request['args'][index] = original
+            read.assert_not_called()
 
     def test_invalid_id_refuses_before_any_brief(self):
         with patch.object(self.endpoint, '_execute') as read:
@@ -244,8 +274,10 @@ class CanonicalTests(helpers.RulesHelpers, unittest.TestCase):
         with patch.object(read_cache, 'project_generation', return_value='a'*32):
             read_cache.cached_export_rows(self.root, self.project, lambda args: self.r.bd(*args).stdout)
             with patch.object(read_cache, '_miss', side_effect=AssertionError('extra export')), \
+                    patch.object(endpoint.native, 'run', wraps=endpoint.native.run) as native_run, \
                     patch.object(endpoint, 'guarded_write', wraps=endpoint.guarded_write) as gate:
                 reply = call(group)
+        self.assertEqual(sum(c.args[0][-2:] == ['export', '--all'] for c in native_run.call_args_list), 0)
         self.assertEqual(json.loads(reply['stdout'])['overview_briefs'], expected)
         self.assertEqual([c.args[1]['args'][0] for c in gate.call_args_list], [a, 'pp-absent', b])
         with self.assertRaises(ValueError):
