@@ -272,6 +272,11 @@ class Canonical:
             if rest[:1] != ['add'] or len(rest) < 3:
                 return 2, '', 'unsupported comments form'
             task, text = rest[1], rest[2]
+            # As bd, and as the guard in dispatch() takes it: an attached file is the comment, also beside a
+            # positional text. Its bytes as they are: read_text would make a newline of a lone carriage return.
+            at = next((i for i, token in enumerate(rest[:-1]) if i > 1 and token in ('--file', '-f')), None)
+            if at is not None:
+                text = Path(rest[at + 1]).read_bytes().decode('utf-8')
 
             def change(state):
                 row = self._row(state, task)
@@ -310,11 +315,44 @@ def materialize(args, attachments, tmp):
             if item['flag'] == '--body-file' and not item['text'].strip():   # as endpoint.py refuses it
                 raise ValueError('An attached description is empty; send an empty value inline to clear it')
             destination = Path(tmp) / ('%d.txt' % index)
-            destination.write_text(item['text'], encoding='utf-8')
+            destination.write_bytes(item['text'].encode('utf-8'))      # one text on every platform
             final.extend([item['flag'], str(destination)])
         else:
             final.append(value)
     return final
+
+
+def configured_operators(root):
+    """The operator list, by the kit's one reader of it, as ``endpoint.py`` reads it (kittrial-x6yr)."""
+    import admin
+    try:
+        return admin.operators(root)
+    except RecursionError as error:
+        # Nested too deeply, so damaged. This try can go when the kit's own reader raises that class (kittrial-lmf4).
+        raise admin.ConfigurationUnreadable(str(error)) from None
+
+
+def configured_verifiers(root):
+    """The verifier list, by the kit's one reader of it (kittrial-x6yr)."""
+    from admin import verifiers
+    return verifiers(root)
+
+
+def party_owners(path):
+    """A lazy reader of the project's actor -> principal map, as ``endpoint.party_owner_loader`` is."""
+    def load():
+        import sessions
+        return sessions.owners(path)
+    return load
+
+
+def configuration_fault(root, error):
+    """Whether ``error`` is a failure to read the server's own configuration file, as ``endpoint.py`` marks it."""
+    import admin
+    unreadable = getattr(admin, 'ConfigurationUnreadable', None)
+    return (unreadable is not None and isinstance(error, unreadable)) or (
+        isinstance(error, OSError) and not isinstance(error, TimeoutError)
+        and str(getattr(error, 'filename', '') or '') == str(root / 'deployment.private.json'))
 
 
 def envelope(code, stdout='', stderr='', **extra):
@@ -335,6 +373,23 @@ def dispatch(canonical, request, tmp, run=None):
     if action == 'bd':
         if not args or args[0] not in ALLOWED:
             raise ValueError('Command is outside the contributor interface')
+        # endpoint.py's refusal of a machine record sent as a comment (kittrial-x6yr), before its text is in any file.
+        from reserved_comments import check_raw_request, comment_target, operator_only_in_args, raw_file_flag_in_args
+        try:
+            from reserved_comments import attachment_value_refusal
+        except ImportError:                    # a revision that predates it (kittrial-5bb.517) refuses nothing by it
+            def attachment_value_refusal(args, attachments):
+                return None
+        # First its refusals of flags, in its order and words: a flag that takes the attachment as its value hides the
+        # text from the check of the text.
+        if operator_only_in_args(args) is not None:
+            raise ValueError('Connection/identity/file configuration flags are operator-only')
+        bad_value = attachment_value_refusal(args, attachments)
+        if bad_value is not None:
+            raise ValueError('Refusing %s: %s. Nothing was written.' % (args[0], bad_value))
+        if raw_file_flag_in_args(args) is not None:
+            raise ValueError('Use client attachment transport; raw server file paths are not accepted')
+        check_raw_request(args, attachments, actor=actor or '', task=comment_target(args))
         final = materialize(args, attachments, tmp)
         code, stdout, stderr = canonical.bd(final)
         # endpoint.py's reading of a refusal bd makes before it writes (kittrial-5bb.185).
@@ -356,9 +411,7 @@ def dispatch(canonical, request, tmp, run=None):
         items = {k: dict(v, path=str(Path(tmp) / k)) for k, v in attachments.items()}
         options = {}
         if 'operators' in inspect.signature(briefing_execute).parameters:
-            config_file = canonical.root / 'deployment.private.json'
-            options['operators'] = (json.loads(config_file.read_text(encoding='utf-8')).get('operators') or []) \
-                if config_file.is_file() else []
+            options['operators'] = configured_operators(canonical.root)
         output = briefing_execute(canonical.root, canonical.path, project, actor, action,
                                   args, items, run, **options)
         return envelope(0, output)
@@ -372,9 +425,7 @@ def dispatch(canonical, request, tmp, run=None):
         options = {}
         parameters = inspect.signature(work_execute).parameters
         if 'operators' in parameters:
-            config_file = canonical.root / 'deployment.private.json'
-            options['operators'] = (json.loads(config_file.read_text(encoding='utf-8')).get('operators') or []) \
-                if config_file.is_file() else []
+            options['operators'] = configured_operators(canonical.root)
         try:
             from admin import review_workflow_writes
             review_writes = review_workflow_writes(canonical.root)
@@ -385,12 +436,16 @@ def dispatch(canonical, request, tmp, run=None):
         if 'ci_gate' in parameters:
             from admin import ci_gate_config
             options['ci_gate'] = ci_gate_config(canonical.path)
+        if 'owners' in parameters:
+            options['owners'] = party_owners(canonical.path)
         result = work_execute(canonical.path, actor, 'review', args, items, run, **options)
         return envelope(0, json.dumps(result, ensure_ascii=False) + '\n')
     if action in ('work', 'handoff'):
         from work import execute as work_execute
         items = {k: dict(v, path=str(Path(tmp) / k)) for k, v in attachments.items()}
         options = {}
+        if 'operators' in inspect.signature(work_execute).parameters:
+            options['operators'] = configured_operators(canonical.root)
         if action == 'work' and 'comment_authority' in inspect.signature(work_execute).parameters:
             from briefing import comment_author_allowed
             state = None
@@ -437,11 +492,11 @@ def dispatch(canonical, request, tmp, run=None):
         options = {}
         if 'ci_gate' in inspect.signature(apply_native).parameters:
             # As endpoint.py does (kittrial-2lqz). The project folder holds the task files the evidence is
-            # checked against, and the operator list decides an override. An older revision keeps its old call.
+            # checked against; the operator list and the session registry decide an override. An older revision
+            # keeps its old call.
             from admin import ci_gate_config, review_workflow_writes
-            config_file = canonical.root / 'deployment.private.json'
-            options['operators'] = (json.loads(config_file.read_text(encoding='utf-8')).get('operators') or []) \
-                if config_file.is_file() else []
+            options['operators'] = configured_operators(canonical.root)
+            options['owners'] = party_owners(canonical.path)
             options['journal'] = canonical.path
             options['ci_gate'] = ci_gate_config(canonical.path)
             options['review_writes'] = review_workflow_writes(canonical.root)
@@ -470,9 +525,7 @@ def dispatch(canonical, request, tmp, run=None):
             import http_authority as delegation_authority
         except ImportError:
             delegation_authority = None
-        config_file = canonical.root / 'deployment.private.json'
-        config_data = json.loads(config_file.read_text(encoding='utf-8')) if config_file.is_file() else {}
-        operators = config_data.get('operators') or []
+        operators = configured_operators(canonical.root)
         authority = request.get('authority') if isinstance(request.get('authority'), dict) else {}
 
         def refused(status, message):
@@ -532,8 +585,6 @@ def dispatch(canonical, request, tmp, run=None):
         except ImportError:  # a revision that predates the trace read
             raise ValueError('Unknown action')
         rows = [json.loads(line) for line in run(['export', '--all']).split('\n') if line.strip()]
-        config_file = canonical.root / 'deployment.private.json'
-        config_data = json.loads(config_file.read_text(encoding='utf-8')) if config_file.is_file() else {}
         members = None
         if canonical.authority_config is not None and http_authority is not None:
             members = (http_authority.read_state(canonical.authority_config.store).get('memberships') or {}).get(project) or {}
@@ -542,8 +593,8 @@ def dispatch(canonical, request, tmp, run=None):
         # resolves them (tests/test_qualified_pointers.py, natively).
         args = trace_read.split_readable(list(args))[0] if hasattr(trace_read, 'split_readable') else args
         result = trace_read.answer(rows, project, trace_read.parse_options(args),
-                                   operators=config_data.get('operators') or [],
-                                   verifiers=config_data.get('verifiers') or [], members=members,
+                                   operators=configured_operators(canonical.root),
+                                   verifiers=configured_verifiers(canonical.root), members=members,
                                    governance=trace_read.read_governance(rows, canonical.path, project))
         return envelope(0, json.dumps(result, ensure_ascii=False) + '\n')
     if action in ('ref', 'capability'):
@@ -554,10 +605,8 @@ def dispatch(canonical, request, tmp, run=None):
             records = reference_records if action == 'ref' else __import__('capability_records')
         except ImportError:  # a revision that predates the catalog
             raise ValueError('Unknown action')
-        config_file = canonical.root / 'deployment.private.json'
-        config_data = json.loads(config_file.read_text(encoding='utf-8')) if config_file.is_file() else {}
-        operators = config_data.get('operators') or []
-        verifiers = config_data.get('verifiers') or []
+        operators = configured_operators(canonical.root)
+        verifiers = configured_verifiers(canonical.root)
         launched = canonical.authority_config is not None
         by_service = launched and canonical.require_authority
         base_writes = reference_records.CONTRIBUTOR_OPERATIONS + ('verify',) if action == 'ref' else records.WRITE_COMMANDS
@@ -756,9 +805,7 @@ def dispatch(canonical, request, tmp, run=None):
             import proposal_records
         except ImportError:  # a revision that predates the action
             raise ValueError('Unknown action')
-        config = canonical.root / 'deployment.private.json'
-        operators = json.loads(config.read_text(encoding='utf-8')).get('operators') or [] \
-            if config.is_file() else []
+        operators = configured_operators(canonical.root)
         launched = canonical.authority_config is not None
         by_service = launched and canonical.require_authority
         writes = proposal_records.WRITE_COMMANDS + (proposal_records.HTTP_WRITE_COMMANDS if by_service else ())
@@ -812,10 +859,7 @@ def service_action(root, request, arguments):
     except Exception as error:  # noqa: BLE001
         answer = envelope(2, stderr='%s: %s\n' % (type(error).__name__, error))
         # As endpoint.main does: a failure to read the server's own configuration file is marked.
-        unreadable = getattr(admin, 'ConfigurationUnreadable', None)
-        if (unreadable is not None and isinstance(error, unreadable)) or (
-                isinstance(error, OSError) and not isinstance(error, TimeoutError)
-                and str(getattr(error, 'filename', '') or '') == str(root / 'deployment.private.json')):
+        if configuration_fault(root, error):
             answer['fault'] = 'configuration'
         return answer
 
@@ -993,9 +1037,18 @@ def main():
                           'require_authority': arguments.require_authority}
             if 'runner' in parameters:
                 kwargs['runner'] = runner
-            answer = http_authority.run_guarded(
-                request, journal_path,
-                lambda: dispatch(canonical, request, tmp, run_callable), **kwargs)
+
+            def effect():
+                try:
+                    return dispatch(canonical, request, tmp, run_callable)
+                except OSError as error:
+                    # endpoint.py reads its configuration before it reserves the operation, so a file it cannot open
+                    # refuses. Here the file is read inside: the same answer, while nothing was written, releases the
+                    # reservation. Any other OSError, or one after a write, leaves the outcome unknown.
+                    if runner is None or runner.attempted_write or not configuration_fault(root, error):
+                        raise
+                    return envelope(2, stderr='%s: %s\n' % (type(error).__name__, error), fault='configuration')
+            answer = http_authority.run_guarded(request, journal_path, effect, **kwargs)
         else:
             answer = dispatch(canonical, request, tmp, run_callable)
     except Exception as error:  # noqa: BLE001 - report, never traceback
@@ -1033,6 +1086,12 @@ def main():
             # A read without a merge slot is not transient: its own mark, so the service says
             # what to do (merge-create) rather than "try again shortly" (kittrial-5bb.202 item 1).
             answer['fault'] = 'merge-slot'
+        if configuration_fault(root, error):
+            # Not a fault of the request (kittrial-5bb.156): the service says so in its own words, and keeps
+            # the path this line names to its log.
+            if isinstance(error, ValueError):
+                answer['stderr'] = 'ValueError: %s\n' % error
+            answer['fault'] = 'configuration'
     print(json.dumps(answer, ensure_ascii=False))
 
 

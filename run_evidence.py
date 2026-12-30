@@ -481,9 +481,11 @@ def review_chain(issue, operators=None, journal=None):
     """The task's contributions, oldest first, each with a ``state``: ``live``, ``withdrawn`` or ``superseded``.
 
     After operator voids, as every reader sees them. Raises where the history cannot be reconciled.
+    ``operators`` of None names nobody, as an empty list does: no void counts, and the environment's
+    ``ORCHESTRA_OPERATORS`` is never asked.
     """
     from review_workflow import history, projection
-    chain = history(issue, operators, journal)
+    chain = history(issue, () if operators is None else operators, journal)
     projection(*chain)                                       # judges the chain as every reader does
     ended = {}
     for payload, comment in chain[0]:
@@ -507,12 +509,20 @@ def check_tested(payload, gate, chain, *, actor, assignee, files, task, operator
     ``chain()`` answers what :func:`review_chain` does. The commit must be the live contribution's wherever
     the gate is required, a field was sent, or the task has any contribution; a task without one, on a
     project without a gate, is written as it always was.
+
+    ``operators`` of None is a list that was not read: this refuses with ``the operator list is unreadable``
+    and calls no ``chain()``. An empty list was read, and names nobody. A caller that passes no gate either, and
+    no field, is not refused for it: its ``chain`` is called, and :func:`review_chain` then judges the voids by an
+    empty list, never by the environment's.
     """
     lead = TESTED + ' refused: '
+    as_before = gate is _NOT_PASSED and fact_field(payload) is None
     gate = {'mode': 'off'} if gate is _NOT_PASSED else gate
     if not isinstance(gate, dict) or gate.get('mode') not in ('off', 'required'):
         raise RunEvidenceRefusal(lead + 'project CI gate configuration is unreadable or invalid; an operator must repair it '
                                  'before this fact can be recorded.')
+    if operators is None and not as_before:
+        raise RunEvidenceRefusal(lead + 'the operator list is unreadable')
     try:
         contributions = chain()
     except ValueError as error:
