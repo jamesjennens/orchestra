@@ -1571,6 +1571,7 @@ class WithoutATestSoFar(SecondLook):
         self.assertIn('%s is a folder' % folder, self.unchanged(self.second))
 
 
+@unittest.skipUnless(LINUX, 'prepare and its stand-in programs are Linux only')
 class TwoPreparesAtOnce(PinnedArchives, unittest.TestCase):
     """Round 2, P2: real processes of office_service.py prepare and bootstrap.py, from a copy of the kit that bundles
     stand-ins of bd and dolt."""
