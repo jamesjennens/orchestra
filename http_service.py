@@ -14064,7 +14064,8 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/admin/agent-credential-policy')
     def agent_credential_policy(self, ctx):
-        return 200, {'policy': self.service.read_agent_credential_policy(ctx.principal)}
+        read_extend_all = getattr(self.backend, 'get_agent_credential_extend_all', None)
+        return 200, {'policy': self.service.read_agent_credential_policy(ctx.principal, read_extend_all=read_extend_all)}
 
     @route('PATCH', r'/v1/admin/agent-credential-policy')
     def agent_credential_policy_update(self, ctx):
@@ -14075,7 +14076,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         reason = changes.pop('reason', None)
         if not changes:
             raise invalid('Supply a profile or an agent credential policy setting to change')
-        policy = self.service.update_agent_credential_policy(principal, changes, reason, ctx.request_id)
+        read_extend_all = getattr(self.backend, 'get_agent_credential_extend_all', None)
+        policy = self.service.update_agent_credential_policy(principal, changes, reason, ctx.request_id,
+                                                             read_extend_all=read_extend_all)
         return 200, {'policy': policy}
 
     def _unusable(self, project_id):
@@ -17146,14 +17149,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             # kittrial-5bb.592 r5 (PM e): complete is false when any project on this page took the work path instead
             # of the direct read (no usable index yet, a guard that moved, or a failed read); the web page shows it.
             fallback = getattr(self, '_agents_page_fallback', None) or []
-            policy = self.service.agent_credential_policy()
-            extend_all = policy['agent_credential_extend_all']
-            if policy['source'] != 'stored':
-                read = getattr(self.backend, 'get_agent_credential_extend_all', None)
-                override = read() if read is not None else None
-                if override is not None:
-                    extend_all = override is True
-            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners, 'extend_all_expiring': extend_all,
+            policy = self.service.agent_credential_policy(
+                read_extend_all=getattr(self.backend, 'get_agent_credential_extend_all', None))
+            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
+                         'extend_all_expiring': policy['agent_credential_extend_all'],
                          'complete': not fallback,
                          **({'credential_warnings_off': True}
                             if ctx.principal.superuser and not policy['agent_credential_warning_days'] else {}),

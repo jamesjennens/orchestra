@@ -123,6 +123,31 @@ class AgentsListCarriesTheSettingTests(unittest.TestCase):
         self.marker.write_text('{broken', encoding='utf-8')
         self.assertIs(self.effective(), False)
 
+    def test_policy_panel_and_first_save_keep_the_file_switch(self):
+        path = '/v1/admin/agent-credential-policy'
+        self.write_file_switch(True)
+        status, body = self.call('GET', path)
+        self.assertEqual(200, status, body)
+        self.assertIs(body['policy']['agent_credential_extend_all'], True)
+        self.assertIs(self.effective(), True)
+
+        status, body = self.call('PATCH', path, {'agent_credential_days': 45, 'reason': 'Change only the lifetime'})
+        self.assertEqual(200, status, body)
+        self.assertIs(body['policy']['agent_credential_extend_all'], True)
+        self.write_file_switch(False)
+        self.assertIs(self.effective(), True)
+        event = next(e for e in self.service.state['audit'] if e['action'] == 'agent-credential-policy.update')
+        self.assertEqual({'agent_credential_days': {'before': 30, 'after': 45}}, event['changes'])
+
+    def test_first_save_carries_the_explicit_file_switch_across_a_profile_change(self):
+        self.write_file_switch(False)
+        status, body = self.call('PATCH', '/v1/admin/agent-credential-policy',
+                                 {'profile': 'home', 'reason': 'Use the Home lifetime'})
+        self.assertEqual(200, status, body)
+        self.assertEqual(365, body['policy']['agent_credential_days'])
+        self.assertIs(body['policy']['agent_credential_extend_all'], False)
+        self.assertIs(self.effective(), False)
+
     def test_a_backend_without_the_reader_uses_the_profile(self):
         with mock.patch.object(self.backend, 'get_agent_credential_extend_all', None):
             self.assertIs(self.effective(), False)

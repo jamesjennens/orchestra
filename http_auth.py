@@ -2177,7 +2177,7 @@ class Service:
     def state(self):
         return self.store.state
 
-    def agent_credential_policy(self):
+    def agent_credential_policy(self, *, read_extend_all=None):
         """Effective installation policy. Existing credentials keep their deadlines."""
         saved = stored_agent_credential_policy(self.state)
         if saved is not None:
@@ -2193,6 +2193,9 @@ class Service:
             policy['agent_credential_days'] = legacy // 86400
         policy['agent_credential_warning_days'], policy['agent_credential_urgent_days'] = \
             _default_agent_warning_days(policy['agent_credential_days'])
+        override = read_extend_all() if read_extend_all is not None else None
+        if override is not None:
+            policy['agent_credential_extend_all'] = override is True
         return policy
 
     @property
@@ -2216,21 +2219,27 @@ class Service:
         if not self._refresh_authority(principal).get('superuser'):
             raise forbidden('A superuser session is required for the agent credential policy')
 
-    def read_agent_credential_policy(self, principal):
+    def read_agent_credential_policy(self, principal, *, read_extend_all=None):
         with self.store.lock:
             self._require_agent_credential_policy_admin(principal)
-            return self.agent_credential_policy()
+            return self.agent_credential_policy(read_extend_all=read_extend_all)
 
-    def update_agent_credential_policy(self, principal, changes, reason, request_id=None):
+    def update_agent_credential_policy(self, principal, changes, reason, request_id=None, *, read_extend_all=None):
         with self.store.lock:
             self._require_agent_credential_policy_admin(principal)
             if not isinstance(reason, str) or not reason.strip() or len(reason) > 200 or not reason.isprintable():
                 raise invalid('Give a policy change reason of at most 200 printable characters')
             previous = self.agent_credential_policy()
+            switch = 'agent_credential_extend_all'
+            override = read_extend_all() if previous['source'] != 'stored' and read_extend_all is not None else None
+            if override is not None:
+                previous[switch] = override is True
             try:
                 profile = validate_agent_credential_profile(changes.get('profile', previous['profile']))
                 baseline = previous if profile == previous['profile'] else _AGENT_CREDENTIAL_POLICIES[profile]
                 values = {field: changes.get(field, baseline[field]) for field in AGENT_CREDENTIAL_POLICY_FIELDS}
+                if override is not None and switch not in changes:
+                    values[switch] = previous[switch]
                 warning, urgent = 'agent_credential_warning_days', 'agent_credential_urgent_days'
                 if (warning not in changes and urgent not in changes
                         and (baseline[warning], baseline[urgent]) ==
