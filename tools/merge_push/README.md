@@ -42,7 +42,13 @@ On Windows, give the whole path of the Python:
 git config orchestra.mergePython "C:/Program Files/Python312/python.exe"
 ```
 
-The hook hasn't been used on Windows yet, only tested there: try one push of each kind before you rely on it.
+The hook hasn't been used on Windows yet: try one push of each kind before you rely on it.
+
+`mergeKit` must not be the tree you push from, nor lie in it: take an installed release or a separate clone. Otherwise the
+pushed tree answers for itself. This holds above all for whoever pushes the kit's own repository.
+
+No program is taken from the pushed tree either: with `python3` as setting the system's Python is meant, even while an
+environment inside the tree is active; if you want that one, give its whole path.
 
 `mergeBranch` decides for every push whether the kit is asked. If it isn't the full name of a branch, every push is
 refused until it is.
@@ -103,6 +109,7 @@ printf '%s\n' "$lines" | "$here/pre-push-merge-slot" "$@"
 - It compares holder and head, not the `target` the slot was taken for.
 - It doesn't look at the approval again: a hold, or an approval withdrawn after the slot was taken, isn't seen.
 - Names are compared as text: a second name for the protected branch at the remote isn't guarded.
+- A folder of the tree that `PATH` names by another way, through a link, isn't recognised.
 - Whatever calls this hook must hand on git's lines unchanged. With no lines there is nothing to judge, and it passes. Run
   the command that shows the hook again after every change to such a caller.
 - On Windows a client that is stopped after 30 seconds can leave its `ssh` running for a while.

@@ -9,6 +9,14 @@
 GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_NO_LAZY_FETCH=1
 export GIT_NO_REPLACE_OBJECTS GIT_GRAFT_FILE GIT_NO_LAZY_FETCH
 
+# Nothing of the pushed tree may be found as a program: leave out of PATH what isn't a whole path, or lies in the tree.
+tree=$PWD rest=$PATH: PATH=
+while [ -n "$rest" ]; do
+    each=${rest%%:*} rest=${rest#*:}
+    case $each in "$tree" | "$tree"/*) ;; /*) PATH=$PATH${PATH:+:}$each ;; esac
+done
+PATH=${PATH:-/}    # an empty one would be the working directory
+
 refuse() {
     printf 'pre-push: refused: %s\n' "$1" >&2
     exit 1
