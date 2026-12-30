@@ -109,7 +109,8 @@ printf '%s\n' "$lines" | "$here/pre-push-merge-slot" "$@"
 - It compares holder and head, not the `target` the slot was taken for.
 - It doesn't look at the approval again: a hold, or an approval withdrawn after the slot was taken, isn't seen.
 - Names are compared as text: a second name for the protected branch at the remote isn't guarded.
-- A folder of the tree that `PATH` names by another way, through a link, isn't recognised.
+- A folder of the tree that `PATH` names by another whole path isn't recognised: through a link, with `..` or a doubled `/`
+  in it, or by its real name when you entered the tree through a link.
 - Whatever calls this hook must hand on git's lines unchanged. With no lines there is nothing to judge, and it passes. Run
   the command that shows the hook again after every change to such a caller.
 - On Windows a client that is stopped after 30 seconds can leave its `ssh` running for a while.
