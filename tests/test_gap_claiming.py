@@ -88,6 +88,8 @@ class ClaimingGapTests(unittest.TestCase):
                 broken = {key: value for key, value in previous.items() if key != field}
                 with self.assertRaisesRegex(ValueError, 'in previous$'):
                     claiming.validate(self._valid_record(previous=broken))
+        with self.assertRaisesRegex(ValueError, '^Invalid claiming value$'):
+            claiming.validate(self._valid_record(claiming='other', previous=previous))
 
     def test_invalid_previous_is_damaged_and_refused_on_restore(self):
         valid = {'claiming': 'assigned', 'set_by': 'owner', 'set_at': 'then', 'set_via': 'host'}
