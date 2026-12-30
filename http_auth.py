@@ -2282,6 +2282,11 @@ class Service:
             return local.moment
         return self.store.records.monotonic_now()
 
+    def _request_expiry_moment(self):
+        """Reuse the auth clock already read for this response."""
+        moment = getattr(getattr(self, '_request_clock', None), 'moment', None)
+        return self._expiry_now() if moment is None else moment
+
     def begin_request_clock(self):
         """Open a request clock on this thread: the next ``_expiry_now`` reads, the ones after it reuse that reading.
         Opening it again starts a new reading (the blocking wait does so before each pass)."""
@@ -4491,7 +4496,7 @@ class Service:
     def agent_credential_warnings(self, agents):
         """Warn owners about an agent only when its last working key is ending."""
         warnings = []
-        moment = self._expiry_now()
+        moment = self._request_expiry_moment()
         raw_now = self._raw_now()
         with self.store.lock:
             policy = self.agent_credential_policy()

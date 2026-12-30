@@ -12464,6 +12464,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return None
         credential = self.service.state['credentials'].get(principal.credential_id)
         if credential and credential.get('agent_id') == principal.agent_id:
+            if moment is None:
+                moment = self.service._request_expiry_moment()
             return self.service.agent_credential_expiry_view(credential, moment=moment)
         return None
 
