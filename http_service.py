@@ -17124,6 +17124,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             extend_all = read is not None and read() is True
             return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners, 'extend_all_expiring': extend_all,
                          'complete': not fallback,
+                         **({'credential_warnings_off': True}
+                            if ctx.principal.superuser and not self.service.agent_credential_policy()[
+                                'agent_credential_warning_days'] else {}),
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
                          if state['o'] + limit < total else None,
@@ -26104,6 +26107,9 @@ def main(argv=None):
     for line in settings_lines(service):
         print(line, file=sys.stderr, flush=True)
     policy = service.agent_credential_policy()
+    if not policy['agent_credential_warning_days']:
+        print('Agent credential expiry warnings are off. To turn them on, go to Administration, '
+              'People & access, Agent credential policy.', file=sys.stderr, flush=True)
     if policy['source'] == 'stored':
         for flag, value, field in (('--agent-credential-profile', args.agent_credential_profile, 'profile'),
                                    ('--agent-credential-days', args.agent_credential_days, 'agent_credential_days')):

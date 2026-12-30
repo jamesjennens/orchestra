@@ -47,6 +47,7 @@ export async function loadAllAgents(api, { unconfirmed = false, maxPages = LIST_
   return { items, total: total === null ? items.length : total, pages, clipped, short: total !== null && items.length < total,
     multipleOwners: last && typeof last.multiple_owners === 'boolean' ? last.multiple_owners : null,
     extendAllExpiring: Boolean(last && last.extend_all_expiring === true),
+    credentialWarningsOff: Boolean(last && last.credential_warnings_off === true),
     complete: incomplete ? false : (last && typeof last.complete === 'boolean' ? last.complete : undefined) };
 }
 

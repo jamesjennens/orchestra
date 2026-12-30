@@ -46,7 +46,7 @@ const page=await agents.list(own);await settle();
 const block=()=>{const b=page.all((e)=>e.attributes['data-open-row']===aid)[0];if(b&&b.attributes['aria-expanded']!=='true')b.dispatch('click');return page.all((e)=>e.tagName==='DIV'&&e.attributes['data-agent']===aid)[0];};
 block();await settle();
 const control=()=>block().all((e)=>e.attributes['data-extend']===cid)[0];
-const out={ownerSelector:page.all((e)=>e.attributes.id==='a-owner').length,warning:page.textContent.includes('within seven days'),expiry:page.textContent.includes('Expires ')};
+const out={ownerSelector:page.all((e)=>e.attributes.id==='a-owner').length,warning:page.textContent.includes('within 14 days'),expiry:page.textContent.includes('Expires ')};
 out.visibleExpiryDates=page.all((e)=>e.attributes['data-expiry']===cid).flatMap((row)=>row.all((e)=>e.tagName==='TIME').map((e)=>e.textContent));
 const before=sent.length;await confirm(control(),'Cancel');out.cancelSent=sent.length-before;
 out.confirmText=await confirm(control(),'Extend existing credential');

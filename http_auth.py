@@ -118,8 +118,8 @@ _AGENT_LIFETIME_DEFAULT = object()
 _AGENT_CREDENTIAL_POLICIES = {
     'office': {
         'agent_credential_days': 30,
-        'agent_credential_warning_days': 7,
-        'agent_credential_urgent_days': 0,
+        'agent_credential_warning_days': 14,
+        'agent_credential_urgent_days': 3,
         'agent_credential_extend_all': False,
         'revoke_agent_credentials_on_account_change': True,
     },
@@ -2181,10 +2181,6 @@ class Service:
         if legacy is not None:
             policy['source'] = 'legacy-launch'
             policy['agent_credential_days'] = legacy // 86400
-        days = policy['agent_credential_days']
-        warning = min(policy['agent_credential_warning_days'], days)
-        policy['agent_credential_warning_days'] = warning
-        policy['agent_credential_urgent_days'] = min(policy['agent_credential_urgent_days'], max(0, warning - 1))
         return policy
 
     @property
@@ -4431,11 +4427,6 @@ class Service:
             return raw
         return min(float(raw), cap)
 
-    @staticmethod
-    def _extended_agent_warning_policy(policy):
-        return (policy['profile'] == 'home' or policy['source'] == 'stored'
-                and (policy['agent_credential_warning_days'], policy['agent_credential_urgent_days']) != (7, 0))
-
     AGENT_CREDENTIAL_WARNING_FIELDS = ('agent_credential_warning_days', 'agent_credential_urgent_days', 'expiry_warning')
 
     def agent_credential_expiry_view(self, credential, moment=None, *, policy=None, working=None, raw_moment=None):
@@ -4459,13 +4450,11 @@ class Service:
         soon = bool(working and remaining is not None and warning and remaining <= warning * 86400)
         view = {'id': credential['id'], 'expires_at': now_iso(deadline) if deadline is not None else None,
                 'working': bool(working), 'revoked': bool(credential.get('revoked')), 'expires_soon': soon}
-        attention = self._extended_agent_warning_policy(policy)
-        if attention or warning != 7:
-            level = None
-            if attention and soon:
-                level = 'urgent' if urgent and remaining <= urgent * 86400 else 'warning'
-            view.update(agent_credential_warning_days=warning, agent_credential_urgent_days=urgent,
-                        expiry_warning=level)
+        level = None
+        if soon:
+            level = 'urgent' if urgent and remaining <= urgent * 86400 else 'warning'
+        view.update(agent_credential_warning_days=warning, agent_credential_urgent_days=urgent,
+                    expiry_warning=level)
         # kittrial-5bb.607 r2 (item 3b): suspended is its own state, never shown as expired.
         if isinstance(credential.get('suspended'), dict):
             view['suspended'] = {'at': credential['suspended'].get('at'), 'reason': credential['suspended'].get('reason')}

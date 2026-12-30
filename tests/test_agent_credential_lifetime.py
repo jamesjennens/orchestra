@@ -109,14 +109,28 @@ class LifetimeSettings(unittest.TestCase):
         self.assertEqual(('home', 'legacy-launch', 30), tuple(legacy.agent_credential_policy()[k] for k in (
             'profile', 'source', 'agent_credential_days')))
 
-    def test_short_legacy_office_lifetime_caps_the_display_without_adding_attention(self):
+    def test_short_legacy_office_lifetime_still_uses_default_warning_bands(self):
         legacy, _ = self.launched('--agent-credential-days', '1')
         moment = legacy._expiry_now()
         key = dict(legacy._agent_expiry_metadata(moment), id='cred_fixture', agent_id='agent_fixture')
         expiry = legacy.agent_credential_expiry_view(key, moment=moment)
         self.assertTrue(expiry['expires_soon'])
-        self.assertEqual(1, expiry['agent_credential_warning_days'])
-        self.assertIsNone(expiry['expiry_warning'])
+        self.assertEqual(14, expiry['agent_credential_warning_days'])
+        self.assertEqual('urgent', expiry['expiry_warning'])
+
+    def test_startup_says_once_when_saved_warnings_are_off(self):
+        _, enabled = self.launched()
+        self.assertNotIn('Agent credential expiry warnings are off', enabled)
+        self.store = http_auth.Store(self.store.path)
+        self.store.state['agent_credential_policy'] = dict(
+            schema_version=1, profile='office', saved_from='profile',
+            agent_credential_days=30, agent_credential_warning_days=0,
+            agent_credential_urgent_days=0, agent_credential_extend_all=False,
+            revoke_agent_credentials_on_account_change=True)
+        self.store.save()
+        _, disabled = self.launched()
+        self.assertEqual(1, disabled.count('Agent credential expiry warnings are off'))
+        self.assertIn('Administration, People & access, Agent credential policy', disabled)
 
     @unittest.skipIf(os.name == 'nt', 'office supervisor uses POSIX fcntl')
     def test_saved_policy_reports_an_ignored_later_office_override(self):
@@ -285,7 +299,7 @@ class AgentCredentialPolicyAdminHttp(agents.AgentHarness):
     def test_office_effective_policy_preserves_launch_default_and_explicit_override(self):
         baseline = self.policy()
         self.assertEqual('office', baseline['profile'])
-        self.assertEqual((30, 7, 0), tuple(baseline[k] for k in (
+        self.assertEqual((30, 14, 3), tuple(baseline[k] for k in (
             'agent_credential_days', 'agent_credential_warning_days', 'agent_credential_urgent_days')))
         self.assertFalse(baseline['agent_credential_extend_all'])
         self.assertTrue(baseline['revoke_agent_credentials_on_account_change'])
@@ -293,6 +307,54 @@ class AgentCredentialPolicyAdminHttp(agents.AgentHarness):
         self.assertEqual(90 * DAY, legacy.agent_credential_ttl)
         self.assertEqual('legacy-launch', legacy.agent_credential_policy()['source'])
         self.assertEqual(90, legacy.agent_credential_policy()['agent_credential_days'])
+
+    def test_warning_boundaries_for_default_lifetime_only_and_saved_policy(self):
+        admin = self.admin_token()
+        _, secret, made = self.agent_secret(admin, scopes=['read'])
+        record = self.service.state['credentials'][made['credential']['id']]
+        now = self.store.clock()
+        self.store.clock = lambda: now
+        situations = (
+            ('default', None, (None, 'warning', 'urgent', None)),
+            ('legacy launch', None, (None, 'warning', 'urgent', None)),
+            ('saved lifetime', {'agent_credential_days': 45}, (None, 'warning', 'urgent', None)),
+            ('saved legacy bands', {'agent_credential_days': 30, 'agent_credential_warning_days': 7,
+                                    'agent_credential_urgent_days': 0}, (None, None, 'warning', None)),
+            ('saved off', {'agent_credential_days': 30, 'agent_credential_warning_days': 0,
+                           'agent_credential_urgent_days': 0}, (None, None, None, None)),
+        )
+        for name, changes, levels in situations:
+            if name == 'legacy launch':
+                self.service.agent_credential_ttl = 45 * DAY
+            if changes is not None:
+                saved = self.request('PATCH', POLICY_PATH, dict(changes, reason='Set test policy'), token=admin)
+                self.assertEqual(200, saved.status, saved.data)
+            for days, level in zip((15, 14, 3, 0), levels):
+                with self.subTest(policy=name, days=days):
+                    deadline = now + days * DAY
+                    record.update(expires_at=deadline, agent_raw_expires_at=deadline)
+                    answer = self.request('GET', '/v1/agents/me', token=secret)
+                    if days == 0:
+                        self.assertEqual(401, answer.status, answer.data)
+                    else:
+                        self.assertEqual(200, answer.status, answer.data)
+                        expiry = answer.data['credential_expiry']
+                        self.assertIs(expiry['expires_soon'], level is not None)
+                        self.assertEqual(level, expiry['expiry_warning'])
+
+    def test_warnings_off_notice_is_superuser_only(self):
+        admin = self.admin_token()
+        self.create_account(admin, 'warning-notice-member', 'warning-notice-password-1')
+        member = self.login('warning-notice-member', 'warning-notice-password-1')[0]
+        path = '/v1/agents?limit=100'
+        self.assertNotIn('credential_warnings_off', self.request('GET', path, token=admin).data)
+        changed = self.request('PATCH', POLICY_PATH, {'reason': 'Turn warnings off',
+            'agent_credential_warning_days': 0, 'agent_credential_urgent_days': 0}, token=admin)
+        self.assertEqual(200, changed.status, changed.data)
+        self.assertIs(self.request('GET', path, token=admin).data['credential_warnings_off'], True)
+        ordinary = self.request('GET', path, token=member)
+        self.assertEqual(200, ordinary.status, ordinary.data)
+        self.assertNotIn('credential_warnings_off', ordinary.data)
 
     def test_stored_policy_precedes_legacy_cli_and_office_config(self):
         result = self.request('PATCH', POLICY_PATH, {'profile': 'home', 'agent_credential_days': 123,
@@ -334,7 +396,7 @@ class AgentCredentialPolicyAdminHttp(agents.AgentHarness):
                      if event['action'] == 'agent-credential-policy.update')
         self.assertEqual(admin_id, entry['actor'])
         self.assertEqual(changed['reason'], entry['reason'])
-        self.assertEqual({'before': 7, 'after': 15}, entry['changes']['agent_credential_warning_days'])
+        self.assertEqual({'before': 14, 'after': 15}, entry['changes']['agent_credential_warning_days'])
         self.assertEqual({'before': 'office', 'after': 'home'}, entry['changes']['profile'])
         self.create_account(admin, 'ordinary-policy-member', 'synthetic-password-1')
         member = self.login('ordinary-policy-member', 'synthetic-password-1')[0]
