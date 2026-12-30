@@ -66,7 +66,10 @@ function agentCredentialPolicyPanel(ctx, readPolicy, savePolicy) {
       const values = formValues(form);
       const changes = { profile: values['agent-policy-profile'], reason: values['agent-policy-reason'] };
       if (changes.profile === policy.profile) {
-        for (const [name] of dayFields) changes[name] = Number(values[name]);
+        for (const [name] of dayFields) {
+          const value = Number(values[name]);
+          if (name === 'agent_credential_days' || value !== policy[name]) changes[name] = value;
+        }
         for (const [name] of boolFields) {
           changes[name] = name === 'revoke_agent_credentials_on_account_change' && policy.profile === 'office' ? true : values[name] === 'on';
         }

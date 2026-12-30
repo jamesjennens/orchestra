@@ -533,10 +533,14 @@ class LifetimePagesHttp(AgentHarness):
         self.assertTrue(seen['profileChangeDisablesCustom'])
         self.assertTrue(seen['savedHomeProfile'])
         self.assertTrue(seen['policyHiddenFromMember'])
-        self.assertEqual(1, len(seen['policyWrite']))
-        write = seen['policyWrite'][0]
+        write, lifetime_write = seen['policyWrite']
         self.assertEqual(('PATCH', 200), (write['method'], write['status']))
         self.assertEqual({'profile': 'home', 'reason': 'Activate the Home profile from the page'}, write['body'])
+        self.assertEqual(('PATCH', 200), (lifetime_write['method'], lifetime_write['status']))
+        self.assertEqual(7, lifetime_write['body']['agent_credential_days'])
+        self.assertNotIn('agent_credential_warning_days', lifetime_write['body'])
+        self.assertNotIn('agent_credential_urgent_days', lifetime_write['body'])
+        self.assertEqual(['7', '7', '3'], seen['shortWarningBands'])
         self.assertEqual(2,sum(e['action']=='agents.credentials.extended' for e in self.service.state['audit']))
         self.assertEqual(2,len(self.service.state['agents']))
 

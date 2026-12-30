@@ -85,7 +85,8 @@ const admin = await import(adminUrl);
 const access = await admin.users(root);
 await settle();
 const source = () => access.all((e) => e.attributes['aria-labelledby'] === 'agent-policy-heading')[0];
-const lifetime = () => source().all((e) => e.attributes.name === 'agent_credential_days')[0];
+const policyField = (name) => source().all((e) => e.attributes.name === name)[0];
+const lifetime = () => policyField('agent_credential_days');
 out.officeProfile = source().textContent.includes('Legacy launch lifetime and profile defaults') && lifetime().value === '90';
 const profile = source().querySelector('#agent-policy-profile');
 profile.value = 'home';
@@ -95,6 +96,12 @@ source().querySelector('#agent-policy-reason').value = 'Activate the Home profil
 await source().querySelector('form').dispatch('submit');
 await settle();
 out.savedHomeProfile = source().textContent.includes('Saved policy') && lifetime().value === '365';
+lifetime().value = '7';
+source().querySelector('#agent-policy-reason').value = 'Change the lifetime from the page';
+await source().querySelector('form').dispatch('submit');
+await settle();
+out.shortWarningBands = ['agent_credential_days', 'agent_credential_warning_days', 'agent_credential_urgent_days']
+  .map((name) => policyField(name).value);
 out.policyWrite = sent.filter((row) => row.path === '/v1/admin/agent-credential-policy');
 const restricted = await admin.users(own);
 out.policyHiddenFromMember = !restricted.textContent.includes('Agent credential policy');
