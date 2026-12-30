@@ -1878,8 +1878,10 @@ def _validate_agent_credential_policy(policy):
     days = validate_agent_credential_days(policy['agent_credential_days'])
     warning = policy['agent_credential_warning_days']
     urgent = policy['agent_credential_urgent_days']
-    if type(warning) is not int or not 0 <= warning <= days:
-        raise ValueError('agent_credential_warning_days must be zero or a whole number up to the lifetime')
+    default_bands = (AGENT_CREDENTIAL_WARNING_DAYS_DEFAULT, AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT)
+    if type(warning) is not int or warning < 0 or (warning > days and (warning, urgent) != default_bands):
+        raise ValueError('agent_credential_warning_days must be zero or a whole number up to the lifetime, '
+                         'or use the default warning and urgent thresholds')
     if type(urgent) is not int or urgent < 0 or (urgent and urgent >= warning):
         raise ValueError('agent_credential_urgent_days must be zero or a whole number below the warning threshold')
     for field in ('agent_credential_extend_all', 'revoke_agent_credentials_on_account_change'):

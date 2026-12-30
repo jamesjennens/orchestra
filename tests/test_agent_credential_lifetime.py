@@ -342,6 +342,18 @@ class AgentCredentialPolicyAdminHttp(agents.AgentHarness):
                         self.assertIs(expiry['expires_soon'], level is not None)
                         self.assertEqual(level, expiry['expiry_warning'])
 
+    def test_short_lifetime_can_be_saved_with_the_installation_warning_defaults(self):
+        admin = self.admin_token()
+        answer = self.request('PATCH', POLICY_PATH, {'reason': 'Save a short lifetime',
+            'agent_credential_days': 7}, token=admin)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual((7, 14, 3), tuple(answer.data['policy'][field] for field in (
+            'agent_credential_days', 'agent_credential_warning_days', 'agent_credential_urgent_days')))
+        changed = self.request('PATCH', POLICY_PATH, {'reason': 'Enable bulk extension',
+            'agent_credential_extend_all': True}, token=admin)
+        self.assertEqual(200, changed.status, changed.data)
+        self.assertIs(self.request('GET', '/v1/agents?limit=100', token=admin).data['extend_all_expiring'], True)
+
     def test_warnings_off_notice_is_superuser_only(self):
         admin = self.admin_token()
         self.create_account(admin, 'warning-notice-member', 'warning-notice-password-1')

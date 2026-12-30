@@ -4939,7 +4939,8 @@ profile and source. `PATCH` accepts a profile or any of the five settings with a
 `reason` of up to 200 characters. Only a current enabled installation superuser’s session
 can read or change the policy. Changing profile applies the selected defaults before any
 explicit settings in the same PATCH. The lifetime is a whole number from 1 through 366.
-Warnings are zero to disable or whole days up to the lifetime. An enabled urgent band
+Custom warning thresholds are zero to disable or whole days up to the lifetime.
+The 14-day and 3-day defaults also apply to shorter lifetimes. An enabled urgent band
 must be below the warning band. The two switches require JSON booleans. Office always
 revokes agent credentials on account change: PATCH refuses `profile=office` together with
 `revoke_agent_credentials_on_account_change=false` with `Office always revokes agent
