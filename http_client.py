@@ -1488,17 +1488,24 @@ def main(argv=None):
             return 1
     if not args.base_url:
         parser.error('--base-url or ORCHESTRA_HTTP_URL is required')
-    from client import agent_key_ends_line
+    try:
+        from client import agent_key_ends_line
+    except ImportError:
+        # A copy of the HTTP client can run on its own.
+        def agent_key_ends_line(end, level):
+            return 'Agent sign-in ends at %s (%s).' % (end, level)
 
     warned = False
 
     def warn_key_ends(value):
         nonlocal warned
-        if not warned:
-            line = agent_key_ends_line(value)
-            if line:
-                print(line, file=sys.stderr)
-                warned = True
+        if warned or value is None:
+            return
+        match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z); level=(warning|urgent)',
+                             value)
+        if match:
+            print(agent_key_ends_line(*match.groups()), file=sys.stderr)
+            warned = True
 
     client = Client(args.base_url, ca_file=args.ca_file, insecure=args.insecure,
                     use_cookie=args.use_cookie, on_key_ends=warn_key_ends)

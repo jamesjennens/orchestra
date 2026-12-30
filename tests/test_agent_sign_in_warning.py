@@ -3,6 +3,9 @@ import contextlib
 import http.client
 import io
 import json
+import shutil
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -137,6 +140,18 @@ class AgentSignInWarning(AgentHarness):
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             self.assertEqual(0, http_client.main(args))
         self.assertEqual('', stderr.getvalue())
+
+    def test_standalone_http_client_reads_a_warning(self):
+        end = self.deadline(self.credential, 3)
+        expected = self.request('GET', '/v1/sessions/current', token=self.key)
+        standalone = self.tmp_path / 'http_client.py'
+        shutil.copyfile(http_client.__file__, standalone)
+        proc = subprocess.run([sys.executable, '-I', str(standalone), '--base-url',
+                               'http://127.0.0.1:%d' % self.port, '--token=' + self.key, 'whoami'],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual(json.dumps(expected.data, indent=2) + '\n', proc.stdout)
+        self.assertEqual('Agent sign-in ends at %s (urgent).\n' % end, proc.stderr)
 
     def test_sessions_workers_and_unusable_agent_keys_get_no_warning_header(self):
         self.deadline(self.credential, 3)

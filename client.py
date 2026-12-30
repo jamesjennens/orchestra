@@ -411,14 +411,9 @@ def server_text(text):
     return TERMINAL_CONTROL.sub(lambda match: '\\x%02x'%ord(match.group())
                                 if ord(match.group())<256 else '\\u%04x'%ord(match.group()),text)
 
-def agent_key_ends_line(value):
-    """Format the HTTP warning as one printable line for the command's stderr."""
-    if not isinstance(value, str):
-        return None
-    match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z); level=(warning|urgent)', value)
-    if match is None:
-        return None
-    return 'Agent sign-in ends at %s (%s).' % match.groups()
+def agent_key_ends_line(end, level):
+    """Format the validated HTTP sign-in warning for the command's stderr."""
+    return 'Agent sign-in ends at %s (%s).' % (end, level)
 
 
 #: What endpoint.py answers, and only that, when it was started by an interpreter too old for
