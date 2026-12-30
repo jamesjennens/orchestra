@@ -2197,7 +2197,8 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
     if overview:
         if (request.get('action') != 'brief' or authority_config is None or require_authority
                 or key_principal is not None or key_projects is not None or frame is not None
-                or _jjbp_wrapper is not None or request.get('actor') != authority_config.service_namespace + '/read'
+                or _jjbp_wrapper is not None or 'web_history_limit' in request
+                or request.get('actor') != authority_config.service_namespace + '/read'
                 or request.get('authority') is not None or request.get('operation_id') is not None):
             raise ValueError('Overview briefs are available only to the web service')
     import interface_lock

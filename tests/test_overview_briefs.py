@@ -151,6 +151,11 @@ class GroupFaultTests(unittest.TestCase):
         self.assertEqual([c.args[1]['args'][0] for c in read.call_args_list], ['pp-0', 'pp-1', 'pp-2'])
         self.assertEqual(json.loads(answer['stdout'])['overview_briefs'], {'pp-0': '{}', 'pp-2': '{}'})
 
+    def test_history_collection_cannot_be_hidden_in_a_group(self):
+        self.request['web_history_limit'] = 1
+        with self.assertRaisesRegex(ValueError, 'Overview briefs'):
+            self.call()
+
     def test_group_rejects_required_authority(self):
         with patch.object(self.endpoint, '_execute') as read, self.assertRaisesRegex(ValueError, 'web service'):
             self.call(require_authority=True)

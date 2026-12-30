@@ -192,6 +192,14 @@ class HistoryEnvelopeTests(auth.EndpointHarness):
         self.save()
         self.assertNotEqual(self.web(request, block)['returncode'], 0)
 
+    def test_bad_collection_envelopes_fail_before_project_lookup(self):
+        import endpoint
+        # An invalid collection must be refused even when there is no project
+        # to look up. The successful reads are covered on a real tracker below.
+        for config, limit in ((None, 1), (self.config, 0), (self.config, 10001)):
+            with self.subTest(config=config, limit=limit), self.assertRaisesRegex(ValueError, 'Invalid web history'):
+                endpoint.execute(self.root, dict(self.request, project='missing', web_history_limit=limit), config)
+
     def test_endpoint_bounds_even_one_piece_that_cannot_fit(self):
         import endpoint
         with patch.object(endpoint, 'WEB_HISTORY_BYTES', 256):
