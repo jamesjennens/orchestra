@@ -53,6 +53,8 @@ def _history_query(database, task):
     issue = agent_page_direct._json_object(agent_page_direct.ISSUE_COLUMNS, 'i')[:-1] + (
         f", '_labels', (SELECT JSON_ARRAYAGG(l.label) FROM {d}.labels l WHERE l.issue_id=i.id)"
         f", '_deps', (SELECT JSON_ARRAYAGG({dep}) FROM {d}.dependencies x WHERE x.issue_id=i.id)"
+        f", '_blocking_dependents', (SELECT COUNT(*) FROM {d}.dependencies b "
+        f"WHERE b.depends_on_issue_id=i.id AND b.type='blocks')"
         f", '_count', (SELECT COUNT(*) FROM {d}.comments c WHERE c.issue_id=i.id))")
     comment = agent_page_direct._json_object([k for k in agent_page_direct.COMMENT_COLUMNS if k != 'text'], 'c')[:-1] + (
         ", '_bytes', OCTET_LENGTH(c.text))")
@@ -113,16 +115,17 @@ def _decode_history(raw, project, task, deadline):
                 raise ValueError('Missing comment count')
             counts[rid] = count
             row.update(_comments=[], _dependents=0)
+            row.setdefault('_blocking_dependents', 0)
             agent_page_direct._check_row(row)
             for dep in row['_deps'] or ():
                 if (not set(agent_page_direct.DEPENDENCY_COLUMNS).issubset(dep) or dep['issue_id'] != rid
                         or not dep.get('depends_on_issue_id') or not dep.get('type')
                         or dep.get('depends_on_wisp_id') or dep.get('depends_on_external')):
                     raise ValueError('Unsupported dependency')
-            if rid != task:
-                parents = [x['depends_on_issue_id'] for x in row['_deps'] or () if x['type'] == 'parent-child']
-                if row['issue_type'] != 'event' or parents != [task]:
-                    raise ValueError('Ambiguous event')
+            parents = [x['depends_on_issue_id'] for x in row['_deps'] or () if x['type'] == 'parent-child']
+            if ((row['issue_type'] == 'event' and len(parents) > 1)
+                    or (rid != task and (row['issue_type'] != 'event' or parents != [task]))):
+                raise ValueError('Ambiguous event')
             rows[rid] = row
         elif tag == 'c':
             metadata, body = payload.split(':', 1)

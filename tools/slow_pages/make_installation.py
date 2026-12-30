@@ -67,7 +67,7 @@ def prepare(root):
     root.mkdir(mode=0o700)
     for name in ('bin', 'config', 'dolt-home', 'data', 'projects', 'backups'):
         (root / name).mkdir()
-    (root / 'home').symlink_to(home, target_is_directory=True)
+    (root / 'home').mkdir(mode=0o700)
     for name in ('bd', 'dolt'):
         (root / 'bin' / name).symlink_to(bin_path.with_name(name).resolve(strict=True))
     with socket.socket() as s:
