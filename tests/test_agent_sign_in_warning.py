@@ -94,6 +94,25 @@ class AgentSignInWarning(AgentHarness):
                 self.assertNotIn(KEY_ENDS, reply.headers)
                 self.assertIs(connection.sock, sock)
 
+    def test_my_work_warns_for_the_last_working_key_only(self):
+        second = self.issue_second_key()
+        self.deadline(self.credential, 2)
+        self.deadline(second['id'], 15)
+
+        def warnings():
+            answer = self.request('GET', '/v1/me/work', token=self.owner)
+            self.assertEqual(200, answer.status, answer.data)
+            return [(row['credential_id'], row['expiry_warning'])
+                    for row in answer.data['agent_credential_warnings']]
+
+        self.assertEqual([], warnings())
+        self.deadline(second['id'], 8)
+        self.assertEqual([(second['id'], 'warning')], warnings())
+        self.store.state['credentials'][second['id']]['suspended'] = {'reason': 'fixture'}
+        self.assertEqual([(self.credential, 'urgent')], warnings())
+        self.store.state['agents'][self.agent]['enabled'] = False
+        self.assertEqual([], warnings())
+
     def test_http_client_prints_once_across_responses_and_preserves_stdout(self):
         end = self.deadline(self.credential, 3)
         who = self.request('GET', '/v1/sessions/current', token=self.key)

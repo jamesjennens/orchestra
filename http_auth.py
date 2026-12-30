@@ -112,21 +112,23 @@ SESSION_LIMIT_SENTENCE = (
     '(1 hour to 7 days), and the absolute limit must not be shorter than the idle limit '
     '(got idle %r and absolute %r).')
 AGENT_CREDENTIAL_DAYS_DEFAULT = 30
+AGENT_CREDENTIAL_WARNING_DAYS_DEFAULT = 14
+AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT = 3
 #: The same ceiling the shared read cap applies (kittrial-5bb.294 item 4): one source.
 AGENT_CREDENTIAL_DAYS_MAX = CREDENTIAL_MAX_AGE_DAYS
 _AGENT_LIFETIME_DEFAULT = object()
 _AGENT_CREDENTIAL_POLICIES = {
     'office': {
         'agent_credential_days': 30,
-        'agent_credential_warning_days': 14,
-        'agent_credential_urgent_days': 3,
+        'agent_credential_warning_days': AGENT_CREDENTIAL_WARNING_DAYS_DEFAULT,
+        'agent_credential_urgent_days': AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT,
         'agent_credential_extend_all': False,
         'revoke_agent_credentials_on_account_change': True,
     },
     'home': {
         'agent_credential_days': 365,
-        'agent_credential_warning_days': 14,
-        'agent_credential_urgent_days': 3,
+        'agent_credential_warning_days': AGENT_CREDENTIAL_WARNING_DAYS_DEFAULT,
+        'agent_credential_urgent_days': AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT,
         'agent_credential_extend_all': True,
         'revoke_agent_credentials_on_account_change': False,
     },
@@ -1885,6 +1887,19 @@ def _validate_agent_credential_policy(policy):
             raise ValueError('%s must be a boolean' % field)
 
 
+def stored_agent_credential_policy(state):
+    """Read a versioned policy without applying launch or profile defaults."""
+    if 'agent_credential_policy' not in state:
+        return None
+    policy = state['agent_credential_policy']
+    fields = {'schema_version', 'profile', 'saved_from'} | set(AGENT_CREDENTIAL_POLICY_FIELDS)
+    if (not isinstance(policy, dict) or set(policy) != fields or type(policy['schema_version']) is not int
+            or policy['schema_version'] != 1 or policy['saved_from'] not in ('profile', 'legacy-launch')):
+        raise ValueError('Stored agent credential policy is unreadable')
+    _validate_agent_credential_policy(policy)
+    return policy
+
+
 def session_limit_refusal(idle_minutes=None, absolute_hours=None):
     """The one sentence a refused session limit is refused with, naming what was given."""
     return SESSION_LIMIT_SENTENCE % (SESSION_IDLE_MIN_MINUTES, SESSION_IDLE_MAX_MINUTES,
@@ -2076,7 +2091,7 @@ class Service:
         self.agent_credential_profile = validate_agent_credential_profile(agent_credential_profile)
         self._launch_agent_credential_ttl = (None if agent_credential_days is _AGENT_LIFETIME_DEFAULT
                                              else validate_agent_credential_days(agent_credential_days) * 86400)
-        self._stored_agent_credential_policy()
+        stored_agent_credential_policy(self.state)
         self.reset_ttl = reset_ttl
         self.idempotency_ttl = idempotency_ttl
         self.result_retention = result_retention
@@ -2156,20 +2171,9 @@ class Service:
     def state(self):
         return self.store.state
 
-    def _stored_agent_credential_policy(self):
-        if 'agent_credential_policy' not in self.state:
-            return None
-        policy = self.state['agent_credential_policy']
-        fields = {'schema_version', 'profile', 'saved_from'} | set(AGENT_CREDENTIAL_POLICY_FIELDS)
-        if (not isinstance(policy, dict) or set(policy) != fields or type(policy['schema_version']) is not int
-                or policy['schema_version'] != 1 or policy['saved_from'] not in ('profile', 'legacy-launch')):
-            raise ValueError('Stored agent credential policy is unreadable')
-        _validate_agent_credential_policy(policy)
-        return policy
-
     def agent_credential_policy(self):
         """Effective installation policy. Existing credentials keep their deadlines."""
-        saved = self._stored_agent_credential_policy()
+        saved = stored_agent_credential_policy(self.state)
         if saved is not None:
             effective = dict(saved, source='stored')
             if effective['profile'] == 'office':
@@ -2185,7 +2189,7 @@ class Service:
 
     @property
     def agent_credential_ttl(self):
-        saved = self._stored_agent_credential_policy()
+        saved = stored_agent_credential_policy(self.state)
         if saved is not None:
             return saved['agent_credential_days'] * 86400
         if self._launch_agent_credential_ttl is not None:
@@ -4400,7 +4404,8 @@ class Service:
             answer['actor_waived'] = dict(credential['actor_waived'])
         return answer
 
-    def credential_effective_expiry(self, credential):
+    @staticmethod
+    def credential_effective_expiry(credential):
         """The stored deadline AS READ, capped from the most recent legitimate write.
 
         The cap is the shared :func:`http_authority.credential_expiry_cap`: 366 days from
@@ -4417,7 +4422,8 @@ class Service:
             return expires
         return min(float(expires), cap)
 
-    def credential_effective_raw_expiry(self, credential):
+    @staticmethod
+    def credential_effective_raw_expiry(credential):
         """The raw deadline AS READ, capped like :meth:`credential_effective_expiry`."""
         raw = credential.get('agent_raw_expires_at')
         cap = credential_expiry_cap(credential)
@@ -4426,6 +4432,29 @@ class Service:
         if not math.isfinite(raw):
             return raw
         return min(float(raw), cap)
+
+    @staticmethod
+    def agent_credential_raw_deadline(credential, credential_ttl):
+        if 'agent_raw_expires_at' in credential:
+            return Service.credential_effective_raw_expiry(credential)
+        issued = credential.get('issued_raw')
+        return issued + credential_ttl if issued is not None else None
+
+    @staticmethod
+    def agent_credential_time_left(credential, moment, raw_moment, credential_ttl):
+        """Remaining time for a working key on the earlier of its two clocks."""
+        left = Service.credential_effective_expiry(credential) - moment
+        raw = Service.agent_credential_raw_deadline(credential, credential_ttl)
+        return left if raw is None else min(left, raw - raw_moment)
+
+    @staticmethod
+    def last_working_agent_key(credentials, moment, raw_moment, credential_ttl=CREDENTIAL_TTL_SECONDS):
+        """Return the key with the most time left and its remaining seconds."""
+        working = ((Service.agent_credential_time_left(key, moment, raw_moment, credential_ttl), key)
+                   for key in credentials if http_authority.credential_live(
+                       key, moment, raw_moment, credential_ttl=credential_ttl))
+        left, key = max(working, key=lambda pair: (pair[0], pair[1]['id']), default=(None, None))
+        return key, left
 
     AGENT_CREDENTIAL_WARNING_FIELDS = ('agent_credential_warning_days', 'agent_credential_urgent_days', 'expiry_warning')
 
@@ -4438,13 +4467,10 @@ class Service:
         expires = self.credential_effective_expiry(credential)
         deadline = expires if isinstance(expires, (int, float)) and \
             not isinstance(expires, bool) else None
-        remaining = deadline - moment if deadline is not None else None
-        if credential.get('agent_id') and 'agent_raw_expires_at' in credential and working:
-            raw = self.credential_effective_raw_expiry(credential)
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                raw_now = self._raw_now() if raw_moment is None else raw_moment
-                raw_remaining = raw - raw_now
-                remaining = raw_remaining if remaining is None else min(remaining, raw_remaining)
+        remaining = None
+        if working and deadline is not None:
+            raw_now = self._raw_now() if raw_moment is None else raw_moment
+            remaining = self.agent_credential_time_left(credential, moment, raw_now, self.credential_ttl)
         warning = policy['agent_credential_warning_days']
         urgent = policy['agent_credential_urgent_days']
         soon = bool(working and remaining is not None and warning and remaining <= warning * 86400)
@@ -4461,26 +4487,33 @@ class Service:
         return view
 
     def agent_credential_warnings(self, agents):
-        """Project current warnings from My work's authorized agent snapshot."""
+        """Warn owners about an agent only when its last working key is ending."""
         warnings = []
+        moment = self._expiry_now()
+        raw_now = self._raw_now()
         with self.store.lock:
+            policy = self.agent_credential_policy()
+            credentials = self.state['credentials']
             for agent in agents:
                 owner = self.state['users'].get(agent['owner'])
                 if not agent['enabled'] or not owner or owner.get('disabled'):
                     continue
-                for credential in agent['credentials']:
-                    if credential['agent'] != agent['id'] or credential['project'] is not None:
-                        continue
-                    if credential.get('expiry_warning'):
-                        warnings.append({
-                            'agent_id': agent['id'], 'agent_name': agent['name'],
-                            'credential_id': credential['id'], 'expires_at': credential['expires_at'],
-                            'expiry_warning': credential['expiry_warning'],
-                            'agent_credential_warning_days': credential['agent_credential_warning_days'],
-                            'agent_credential_urgent_days': credential['agent_credential_urgent_days'],
-                        })
+                keys = (credentials.get(view['id']) for view in agent['credentials'])
+                keys = (key for key in keys if key and key.get('agent_id') == agent['id']
+                        and key.get('user_id') == agent['owner'] and key.get('project_id') is None)
+                key, _ = self.last_working_agent_key(keys, moment, raw_now, self.credential_ttl)
+                if key is None:
+                    continue
+                expiry = self.agent_credential_expiry_view(key, moment=moment, policy=policy,
+                                                           working=True, raw_moment=raw_now)
+                if expiry['expiry_warning']:
+                    warnings.append({
+                        'agent_id': agent['id'], 'agent_name': agent['name'],
+                        'credential_id': key['id'], 'expires_at': expiry['expires_at'],
+                        **{field: expiry[field] for field in self.AGENT_CREDENTIAL_WARNING_FIELDS},
+                    })
         return sorted(warnings, key=lambda item: (item['expiry_warning'] != 'urgent', item['expires_at'],
-                                                   item['agent_id'], item['credential_id']))
+                                                item['agent_id']))
 
     def credential_view(self, credential, moment=None, *, working=None, raw_moment=None):
         stamp = self._pending_activity.get(('credential', credential['id']))
