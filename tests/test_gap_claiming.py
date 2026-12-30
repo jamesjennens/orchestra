@@ -53,6 +53,61 @@ class ClaimingGapTests(unittest.TestCase):
                 state = claiming.read(self.project)
                 self.assertEqual(('assigned', 'damaged'), (state['claiming'], state['source']))
 
+    def test_previous_survives_two_writes_and_restore(self):
+        target = claiming.path(self.project)
+        for start in ('absent', 'damaged'):
+            with self.subTest(start=start):
+                if start == 'damaged':
+                    target.write_text('broken', encoding='utf-8')
+                first = claiming.write(self.project, 'assigned', 'owner', via=None, at=None)
+                self.assertIsNone(claiming.backup_record(self.project)['previous'])
+                claiming.write(self.project, 'open', 'operator', via='web')
+                expected = {'claiming': 'assigned', 'set_by': 'owner',
+                            'set_at': first['set_at'], 'set_via': 'host'}
+                state = claiming.read(self.project)
+                self.assertEqual(('record', 'open'), (state['source'], state['claiming']))
+                self.assertEqual(expected, state['previous'])
+                self.assertEqual(expected, claiming.restore_record(claiming.backup_record(self.project))['previous'])
+
+    def test_previous_is_optional_and_only_public_fields_are_read(self):
+        target = claiming.path(self.project)
+        record = self._valid_record()
+        del record['previous']
+        target.write_text(json.dumps(record), encoding='utf-8')
+        state = claiming.read(self.project)
+        self.assertEqual(('record', None), (state['source'], state['previous']))
+        previous = {'claiming': 'assigned', 'set_by': 'owner', 'set_at': record['set_at'], 'set_via': 'web'}
+        record['previous'] = dict(previous, set_by=' owner ', extra={'private': True})
+        target.write_text(json.dumps(record), encoding='utf-8')
+        self.assertEqual(previous, claiming.read(self.project)['previous'])
+
+    def test_invalid_previous_is_damaged_and_refused_on_restore(self):
+        valid = {'claiming': 'assigned', 'set_by': 'owner', 'set_at': 'then', 'set_via': 'host'}
+        invalid = [False, [], 'open', {}, dict(valid, claiming='unknown')]
+        for key in valid:
+            invalid.append({k: v for k, v in valid.items() if k != key})
+            for value in (None, '  ', 1):
+                invalid.append(dict(valid, **{key: value}))
+        for previous in invalid:
+            with self.subTest(previous=previous):
+                record = self._valid_record(previous=previous)
+                with self.assertRaises(ValueError):
+                    claiming.validate(record)
+                with self.assertRaises(ValueError):
+                    claiming.restore_record(record)
+                text = json.dumps(record)
+                claiming.path(self.project).write_text(text, encoding='utf-8')
+                self.assertEqual({'text': text}, claiming.backup_record(self.project))
+                state = claiming.read(self.project)
+                self.assertEqual(('assigned', 'damaged', None),
+                                 (state['claiming'], state['source'], state['previous']))
+
+    def test_schema_version_must_be_an_integer(self):
+        for version in (True, 1.0):
+            with self.subTest(version=version):
+                with self.assertRaises(ValueError):
+                    claiming.validate(self._valid_record(schema_version=version))
+
     def test_history_retains_latest_entries_in_order(self):
         total_writes = claiming.HISTORY_LIMIT + 5
         for idx in range(total_writes):

@@ -47,6 +47,50 @@ class RecordJsonGapTests(unittest.TestCase):
         self.assertIsInstance(parsed_array, list)
         self.assertEqual(2, len(parsed_array))
 
+    def test_deep_row_boundaries(self):
+        limit = record_json.ROW_NESTING_MAX
+        # The array alone puts the first row over the scan threshold. The
+        # second row exceeds it on its own and must retain loads_row recovery.
+        boundary = '{"id":"ok","data":' + '[' * (limit - 1) + '0' + ']' * (limit - 1) + '}'
+        deep = '{"id":"deep","data":' + '[' * limit + '0' + ']' * limit + '}'
+        quoted = json.dumps({'text': '}, " ] { \\', 'items': [{}]})
+        accepted = (
+            ('boundary', '[' + boundary + ']'),
+            ('whitespace', ' \n[\t' + quoted + ' \r,\n ' + boundary + '\t] '),
+            ('mixed', '[' + deep + ',' + quoted + ',' + deep + ']'),
+            ('single', '\r ' + deep + '\n'),
+        )
+        for label, text in accepted:
+            with self.subTest(case=label):
+                self.assertGreater(record_json.nesting(text, limit), limit)
+                decoded = json.loads(text)
+                expected = decoded if isinstance(decoded, list) else [decoded]
+                actual = record_json.loads_array_rows(text)
+                self.assertEqual(len(expected), len(actual))
+                for row, result in zip(expected, actual):
+                    if row.get('id') == 'deep':
+                        self.assertEqual(row['id'], result['id'])
+                        self.assertEqual(record_json.loads_row(deep), result)
+                    else:
+                        self.assertEqual(row, result)
+
+        refused = (
+            '[word %s]', '[,%s]', '[{} %s]', '[{},,%s]', '[{} word, %s]',
+            '[%s,]', '[%s junk]', '[%s 42]', '[%s,0]', '[null,%s]',
+            '[%s,"{}"]', '[true,%s]', '[[{}],%s]', '[%s,[]]', '[%s]\n{}',
+            '[%s,\u00a0{}]', '%s {}', '%s,{}', '%s junk}', '%s}', '%s[]',
+        )
+        for pattern in refused:
+            with self.subTest(pattern=pattern):
+                text = pattern % deep
+                self.assertGreater(record_json.nesting(text, limit), limit)
+                with self.assertRaises(ValueError):
+                    record_json.loads_array_rows(text)
+
+    def test_empty_array_and_shallow_values_keep_normal_decoding(self):
+        for text in ('[ \t\n]', '[null, 1, [], "text"]'):
+            self.assertEqual(json.loads(text), record_json.loads_array_rows(text))
+
     def test_loads_array_rows_refuses_truncated_deep_object_and_stray_closing_brace(self):
         truncated_deep = '{"id":"proj-1","m":' + '[' * (record_json.ROW_NESTING_MAX + 1)
         with self.assertRaises(ValueError):
