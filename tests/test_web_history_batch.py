@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
 import briefing as b
 import http_service as web
+import test_endpoint_authority_block as auth
 from test_briefing import PROJECT, TASK, comment, rows, save_cp
 
 
@@ -117,6 +118,17 @@ class CollectTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             b.execute(*args, 1)
 
+    def test_invalid_cli_sizes_keep_the_same_refusal_in_web_collection(self):
+        for option in ('--recent', '--last', '--limit'):
+            for value in ('-5', '0', '21', '999'):
+                argv = [TASK, '--json', option, value]
+                with self.subTest(argv=argv):
+                    with self.assertRaises(ValueError) as cli:
+                        self.endpoint('history', PROJECT, 'http/read', argv)
+                    with self.assertRaises(ValueError) as web_error:
+                        self.endpoint('history', PROJECT, 'http/read', argv, extra={'web_history_limit': 5})
+                    self.assertEqual(str(cli.exception), str(web_error.exception))
+
     def test_cli_uses_one_canonical_body_budget(self):
         self.rows[0]['comments'] = [comment('1', 'a'*9000)]
         first = json.loads(self.endpoint('history', PROJECT, 'http/read', [TASK, '--json'])['stdout'])
@@ -140,6 +152,39 @@ class CollectTests(unittest.TestCase):
             self.read()
         self.assertEqual(error.exception.status, 413)
         call.assert_called_once()
+
+
+@auth.POSIX
+class HistoryEnvelopeTests(auth.EndpointHarness):
+    def setUp(self):
+        super().setUp()
+        self.request = dict(project=auth.PROJECT, action='history', actor='http/read',
+                            args=[auth.TASK, '--json'], attachments={}, web_history_limit=5)
+
+    def test_only_web_reads_or_live_caller_authority(self):
+        import endpoint
+        import jjbp_interface_drafts
+        for fields, options in ((dict(operation_id='op'), {}), (dict(actor='reader'), {}),
+                                (dict(action='brief'), {}), ({}, dict(frame=b'frame')),
+                                ({}, dict(key_projects={'pp'})), ({}, dict(require_authority=True)),
+                                ({}, dict(_jjbp_wrapper=jjbp_interface_drafts.running_program_file()))):
+            with self.subTest(fields=fields, options=options), self.assertRaisesRegex(ValueError, 'web history'):
+                endpoint.execute(self.root, dict(self.request, **fields), self.config, **options)
+        self.assertEqual(self.tracker.calls, [])
+        request = dict(self.request, actor=auth.OWNER, args=[auth.TASK, '--json', '--since-my-checkpoint'])
+        block = auth.session_block(auth.OWNER, 'read')
+        reply = self.web(request, block)
+        self.assertEqual(reply['returncode'], 0, reply)
+        self.assertTrue(json.loads(reply['stdout'])['web_history'])
+        self.state['sessions'][block['session_hash']]['revoked'] = True
+        self.save()
+        self.assertNotEqual(self.web(request, block)['returncode'], 0)
+
+    def test_failed_history_answer_is_not_replaced_by_size_refusal(self):
+        import endpoint
+        failure = dict(returncode=2, stdout='', stderr='failure'*100)
+        with patch.object(endpoint, 'guarded_write', return_value=failure), patch.object(endpoint, 'WEB_HISTORY_BYTES', 256):
+            self.assertIs(endpoint.execute(self.root, self.request, self.config), failure)
 
 
 if __name__ == '__main__':

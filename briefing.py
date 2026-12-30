@@ -3318,6 +3318,19 @@ def history_entry(data,project,task,entry_id):
     return {'task':task,'snapshot':digest,'found':True,'over_limit':False,
             'entry_id':found['entry_id'],'entry':item,'activity_cursor':activity_cursor(data)}
 
+def _validate_history_paging(limit, recent, order):
+    # `--recent` is validated before `--limit`: parse_args mirrors the recent value into
+    # the page size, so a caller that asked for too many newest entries must hear about
+    # --recent (the option it gave), not about the internal limit (kittrial-5bb.8 review, F7).
+    if recent is not None and (type(recent) is not int or not HISTORY_LIMIT_MIN<=recent<=HISTORY_LIMIT_MAX):
+        raise ValueError('History --recent/--last must be %d..%d' % (HISTORY_LIMIT_MIN,HISTORY_LIMIT_MAX))
+    if order is not None and order not in HISTORY_ORDERS:
+        raise ValueError('History --order must be oldest or newest')
+    if order is not None and recent is not None:
+        raise ValueError('History: use --order with --limit, or --recent/--last, not both')
+    if type(limit) is not int or not HISTORY_LIMIT_MIN<=limit<=HISTORY_LIMIT_MAX:raise ValueError('History limit must be %d..%d' % (HISTORY_LIMIT_MIN,HISTORY_LIMIT_MAX))
+
+
 def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=4000,
                  recent=None,kind=None,since_checkpoint=False,actor=None,since_my_checkpoint=False,
                  order=None,whole=False,whole_page_bytes=None,*,_verified_digest=None,_activity=None):
@@ -3336,16 +3349,7 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
     filters; a cursor written by the released kit keeps its oldest-first meaning, and
     unknown cursor keys are still refused.
     """
-    # `--recent` is validated before `--limit`: parse_args mirrors the recent value into
-    # the page size, so a caller that asked for too many newest entries must hear about
-    # --recent (the option it gave), not about the internal limit (kittrial-5bb.8 review, F7).
-    if recent is not None and (type(recent) is not int or not HISTORY_LIMIT_MIN<=recent<=HISTORY_LIMIT_MAX):
-        raise ValueError('History --recent/--last must be %d..%d' % (HISTORY_LIMIT_MIN,HISTORY_LIMIT_MAX))
-    if order is not None and order not in HISTORY_ORDERS:
-        raise ValueError('History --order must be oldest or newest')
-    if order is not None and recent is not None:
-        raise ValueError('History: use --order with --limit, or --recent/--last, not both')
-    if type(limit) is not int or not HISTORY_LIMIT_MIN<=limit<=HISTORY_LIMIT_MAX:raise ValueError('History limit must be %d..%d' % (HISTORY_LIMIT_MIN,HISTORY_LIMIT_MAX))
+    _validate_history_paging(limit, recent, order)
     if recent is not None:limit=recent
     if kind is not None and kind not in HISTORY_KINDS:raise ValueError('History --kind must be one of '+', '.join(HISTORY_KINDS))
     if type(body_budget) is not int or not HISTORY_BUDGET_MIN<=body_budget<=HISTORY_BUDGET_MAX:raise ValueError('History body budget must be %d..%d' % (HISTORY_BUDGET_MIN,HISTORY_BUDGET_MAX))
@@ -3517,6 +3521,9 @@ def _history_answer(data, project, actor, a, digest, web_limit, captured_at, web
     The CLI takes one step. A web page uses the same fragment and whole-body
     boundaries as the legacy HTTP loop, including its 500-step stop.
     """
+    if web_limit is not None:
+        # Collection replaces the step size, not the caller's validation.
+        _validate_history_paging(a.limit, a.recent, a.order)
     cursor, budget, activity = a.cursor, a.whole_budget, None
     if web_limit is not None and a.whole and budget is None:
         budget = HISTORY_WHOLE_PAGE_BYTES

@@ -2275,6 +2275,19 @@ def _briefing_membership(root,authority_config=None):
 
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
              rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None,overview_cache=None):
+    web_limit = None
+    if isinstance(request, dict) and 'web_history_limit' in request:
+        web_limit = request['web_history_limit']
+        # A caller's own checkpoint needs a live descriptor. The ordinary
+        # service read, like Overview, must use the fixed read actor.
+        caller = isinstance(request.get('authority'), dict)
+        if (authority_config is None or key_projects is not None or key_principal is not None
+                or request.get('action') != 'history' or frame is not None or jjbp_wrapper is not None
+                or request.get('operation_id') is not None
+                or type(web_limit) is not int or not 1 <= web_limit <= 10000
+                or (not caller and (require_authority or request.get('authority') is not None
+                                    or request.get('actor') != authority_config.service_namespace + '/read'))):
+            raise ValueError('Invalid web history collection')
     wake_owed_requested = isinstance(request, dict) and 'wake_owed_recipient' in request
     if wake_owed_requested and (request.get('action') != 'work' or authority_config is None or require_authority
             or key_principal is not None or key_projects is not None
@@ -3753,11 +3766,6 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                  require_authority=require_authority,runner=runner)
     if action in ('brief','history','checkpoint'):
         from briefing import execute as briefing_execute
-        web_limit = request.get('web_history_limit') if action == 'history' else None
-        if web_limit is not None:
-            if (authority_config is None or key_projects is not None or key_principal is not None
-                    or type(web_limit) is not int or not 1 <= web_limit <= 10000):
-                raise ValueError('Invalid web history collection')
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
         run_warnings=[]
@@ -3853,7 +3861,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             answer=guarded_write(root,request,journal_path(path),briefing_effect,
                                  authority_config=authority_config,
                                  require_authority=require_authority,runner=runner)
-        return _bounded_web_history(answer) if web_limit is not None else answer
+        if web_limit is not None and answer.get('returncode') == 0:
+            return _bounded_web_history(answer)
+        return answer
     if action in ('assignment-roster','task-assign','task-release'):
         from http_authority import CAP_COORDINATE, CAP_TASKS, http_actor_id, server_time
         from task_assignment import AssignmentError, validate_request, apply as assignment_apply
