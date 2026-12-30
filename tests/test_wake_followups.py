@@ -44,10 +44,14 @@ class FollowUpCase(p1oo.SwitchOnCase):
 class DamagedEnrollments(FollowUpCase):
     """A-R665-60: a damaged enrollment block answers the attention route's incomplete form, never a 500."""
     SOUND = {'project': 'p', 'recipient': 'a', 'carrier': 'c', 'owner': 'o', 'kind': 'parked'}
+    KEY = wake_delivery.identity('p', 'a', 'enrollment', None, 'recipient')
     BLOCKS = ([1], 'x', {'damaged': {}}, {'damaged': 5}, [], '', None, 0,
               {'damaged': {'project': 'p'}}, {'damaged': dict(SOUND, recipient=['a'])},
               {'damaged': dict(SOUND, owner={})}, {'damaged': dict(SOUND, kind=None)},
-              {'damaged': dict(SOUND, kind='inbox')}, {'damaged': dict(SOUND, kind='inbox', unix_uid='x')})
+              {'damaged': dict(SOUND, kind='inbox')}, {'damaged': dict(SOUND, kind='inbox', unix_uid='x')},
+              # Each of these has one fault alone: its user, or its key.
+              {KEY: dict(SOUND, kind='inbox')}, {KEY: dict(SOUND, kind='inbox', unix_uid='x')},
+              {'damaged': dict(SOUND, kind='inbox', unix_uid=1234)}, {'damaged': SOUND})
 
     def project_attention(self, query='', token=None):
         return self.request('GET', '/v1/projects/%s/attention%s' % (self.project, query), token=token or self.carl)
@@ -82,16 +86,21 @@ class DamagedEnrollments(FollowUpCase):
         self.enroll('parked')
         original = self.backend.deadline_snapshot
 
-        def damaging(*args, **options):
-            view = original(*args, **options)
-            self.service.state['wake_enrollments'] = 'x'
-            return view
+        sound = self.service.state['wake_enrollments']
+        for more in ({}, {'complete': False}):      # nothing is reconciled beside the second, so no other look sees it
+            with self.subTest(more=more):
+                self.service.state['wake_enrollments'] = sound
 
-        with mock.patch.object(self.backend, 'deadline_snapshot', side_effect=damaging):
-            answer = self.project_attention()
-        self.assertEqual(200, answer.status, answer.data)
-        self.assertIs(False, answer.data['complete'], answer.data)
-        self.assertTrue(answer.data.get('wake_error'), answer.data)
+                def damaging(*args, **options):
+                    view = original(*args, **options)
+                    self.service.state['wake_enrollments'] = 'x'
+                    return dict(view, **more)
+
+                with mock.patch.object(self.backend, 'deadline_snapshot', side_effect=damaging):
+                    answer = self.project_attention()
+                self.assertEqual(200, answer.status, answer.data)
+                self.assertIs(False, answer.data['complete'], answer.data)
+                self.assertTrue(answer.data.get('wake_error'), answer.data)
 
     def test_owned_bindings_skip_what_is_damaged(self):
         def owned(block):
@@ -108,7 +117,7 @@ class DamagedEnrollments(FollowUpCase):
             with self.subTest(damage=damage):
                 self.assertEqual({}, owned(damage))
                 if isinstance(damage, dict):
-                    self.assertEqual({'a': self.SOUND}, owned(dict(damage, sound=self.SOUND)))
+                    self.assertEqual({'a': self.SOUND}, owned(dict(damage, **{self.KEY: self.SOUND})))
 
 
 class AcceptedWakeClearsTheMark(FollowUpCase):
