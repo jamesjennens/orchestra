@@ -31,6 +31,9 @@ class SignIns(unittest.TestCase):
     def test_activity_window(self):
         self.check_case('activity')
 
+    def test_summary_counts(self):
+        self.check_case('counts')
+
     def test_summary_and_filters(self):
         self.check_case('summary')
 

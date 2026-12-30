@@ -33,6 +33,17 @@ const logic = {
     assert.deepEqual(ids('selected'), ['ok', 'later', 'legacy']);
     assert.deepEqual(ids('expiring'), ['ok']);
   },
+  counts() {
+    const own = agent('Ash', [key('soon'), key('done', { expires_at: at(1) }), later, fenced, revoked, held, ended]);
+    const other = agent('Elm', [key('theirs')], 'other');
+    const hidden = [agent('Oak', [key('hidden')])];
+    const summary = bulk.expiringSummary([own, other], hidden, a => a.owner === 'mine', new Set(['done']));
+    assert.deepEqual(summary.targets.map(t => t.credential.id), ['soon']);
+    assert.deepEqual(summary.others, [other]);
+    assert.equal(summary.hidden, 1);
+    assert.equal(summary.blocked, 1);
+    assert.equal(summary.first, Date.parse(at(48)));
+  },
   activity() {
     for (const [seconds, expected] of [[86399, 'in-use'], [86400, 'idle'], [86401, 'idle'], [0, 'in-use'], [-1, 'unknown']]) {
       const c = key('old', { last_used: now / 1000 - seconds });
