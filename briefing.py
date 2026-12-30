@@ -3504,7 +3504,12 @@ def history_page(data,project,task,limit=5,since=None,cursor=None,body_budget=40
     next_value=None if over_limit_info is not None else _make_cursor(index,start)
     return _build_result(page,next_value,byte_limited,over_limit_info)
 
-def _history_answer(data, project, actor, a, digest, web_limit):
+def _escaped_size(value):
+    pretty = json.dumps(value, ensure_ascii=False, indent=2) + '\n'
+    return len(json.dumps(pretty, ensure_ascii=False).encode()) - 2
+
+
+def _history_answer(data, project, actor, a, digest, web_limit, captured_at, web_budget):
     """Walk the exact canonical pages of one verified snapshot for the web collector.
 
     The CLI takes one step. A web page uses the same fragment and whole-body
@@ -3515,18 +3520,43 @@ def _history_answer(data, project, actor, a, digest, web_limit):
         budget = HISTORY_WHOLE_PAGE_BYTES
     entries = []
     remaining = web_limit
-    for _ in range(500):
-        limit = a.limit if remaining is None else min(HISTORY_LIMIT_MAX, remaining)
-        page = history_page(data, project, a.task, limit, a.since, cursor, a.body_budget,
+    previous_bytes = 0
+
+    def step(limit):
+        return history_page(data, project, a.task, limit, a.since, cursor, a.body_budget,
                             limit if a.recent is not None else None, a.kind, a.since_checkpoint,
                             actor=actor, since_my_checkpoint=a.since_my_checkpoint,
                             order=a.order, whole=a.whole, whole_page_bytes=budget,
                             _verified_digest=digest, _activity=activity)
+
+    for _ in range(500):
+        limit = a.limit if remaining is None else min(HISTORY_LIMIT_MAX, remaining)
+        page = step(limit)
         if remaining is None:
             return page
         if page.get('over_limit') and entries:
             # Leave the prior cursor at the rejected entry for the next request.
             break
+        if web_budget and page['entries']:
+            # Charge one canonical step at a time. Reuse the prior cursor on
+            # overflow so a fresh body budget never changes fragment boundaries.
+            def charge(candidate):
+                return _escaped_size(dict(candidate, web_history=True, captured_at=captured_at))
+            size = charge(page)
+            if previous_bytes + size > web_budget():
+                if entries:
+                    break
+                # Even the first step can contain several pieces. Ask the
+                # canonical pager for a shorter prefix and its exact cursor.
+                # The endpoint keeps its 413 if one piece still cannot fit.
+                for count in range(len(page['entries']) - 1, 0, -1):
+                    page = step(count)
+                    if charge(page) <= web_budget():
+                        break
+                return dict(page, web_history=True)
+            # Joining two pretty arrays replaces the first array's closing
+            # newline and two spaces (four escaped bytes) with a comma.
+            previous_bytes += size - charge(dict(page, entries=[])) - 3
         result = page
         part = page['entries']
         entries.extend(part)
@@ -4040,7 +4070,7 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
             'invalid_checkpoint_comments':state['invalid'][:5],
             'evidence':{'history':'history '+task,'checkpoint_entry':task+'-c'+str(c['id'])}}
 
-def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,*,web_limit=None,
+def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,*,web_limit=None,web_budget=None,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
             standards_same_party_pair=None,standards_active_person=None,authority_state=None,score_scope=None,
             score_context=None,score_own_actors=None,overview_cache=None):
@@ -4238,7 +4268,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          'rules_version':HISTORY_SNAPSHOT_RULES_VERSION,'data':data})
             saved=_read_history_snapshot(file, data if direct_history else None)
     # Just computed from data or verified against the saved immutable snapshot.
-    result=_history_answer(data, project, actor, a, digest, web_limit)
+    result=_history_answer(data, project, actor, a, digest, web_limit, saved['captured_at'], web_budget)
     result['captured_at']=saved['captured_at']
     # JSON for both modes keeps fragments and opaque continuation cursors exact.
     return json.dumps(result,ensure_ascii=False,indent=2)+'\n'

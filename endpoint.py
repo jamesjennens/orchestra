@@ -1421,6 +1421,15 @@ READ_ONLY_ACTIONS={
 WEB_HISTORY_BYTES = 8 * 1024 * 1024
 
 
+def _history_wire_budget(warnings):
+    # The reply wraps pretty-printed stdout in a second JSON string. Warnings
+    # from an export are known only after the read.
+    def available():
+        empty = dict(returncode=0, stdout='', stderr=''.join(warnings))
+        return WEB_HISTORY_BYTES - len(json.dumps(empty, ensure_ascii=False).encode()) - 1
+    return available
+
+
 def _bounded_web_history(answer):
     if len(json.dumps(answer, ensure_ascii=False).encode('utf-8')) + 1 <= WEB_HISTORY_BYTES:
         return answer
@@ -3809,6 +3818,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 return work.scores_fold_context(state, name, brief_operators, clock)
             return {'returncode':0,'stdout':briefing_execute(root,path,name,actor,action,args,request.get('attachments',{}),runner,
                                                              web_limit=web_limit,
+                                                             web_budget=_history_wire_budget(run_warnings),
                                                              operators=brief_operators,
                                                              verifiers=configured_verifiers(root),
                                                              independent_approval=rules['independent_approval'],
