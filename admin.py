@@ -2739,21 +2739,15 @@ def invites_enabled(root, doc=None, warnings=None):
 
 
 def agent_credential_extend_all(root, doc=None, warnings=None):
-    """The installation switch ``agent_credential_extend_all`` from `deployment.private.json` (kittrial-5bb.630).
-
-    When true, the Agents page offers "Extend all expiring" (one extend request per credential, through the existing
-    owner-or-superuser route). Absent or false means OFF; a value that is neither true nor false is read as OFF with a
-    warning naming it, as ``invites_enabled`` reads its own. Read on every paged agents list, so a change needs no
-    restart. Its admin display and change audit come with kittrial-5bb.629.
-    """
+    """Read the optional deployment switch. None means defer to the profile."""
     if doc is None:
         marker = Path(root) / 'deployment.private.json'
         if not marker.is_file():
-            return False
+            return None
         doc = deployment_document(marker)
-    if not isinstance(doc, dict):
-        return False
-    value = doc.get('agent_credential_extend_all')
+    if not isinstance(doc, dict) or 'agent_credential_extend_all' not in doc:
+        return None
+    value = doc['agent_credential_extend_all']
     if value is None or value is False:
         return False
     if value is True:
@@ -14253,6 +14247,80 @@ def authority_changes_baseline_command(root,operator,reason,accept_unexplained=F
         atomic_private_write(path,json.dumps(document))
     return baseline,kept,verdict
 
+def agent_credentials_ending(root, state_path, days):
+    """Read one durable state image and report the last working key of each agent."""
+    from http_auth import (AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT, Service, now_iso,
+                           stored_agent_credential_policy, validate_agent_credential_days)
+    from http_authority import CREDENTIAL_TTL_SECONDS, clock_state, load_state_document
+
+    validate_agent_credential_days(days)
+    try:
+        path, _ = resolve_http_state_path(root, state_path, strict=True)
+        if path is None:
+            raise ValueError('no HTTP service state file was found')
+        state, _ = load_state_document(path)
+        users, agents = state.get('users'), state.get('agents', {})
+        if not isinstance(users, dict) or not isinstance(agents, dict):
+            raise ValueError('invalid users or agents in the service state')
+        raw = time.time()
+        moment = raw
+        records = record_store_path(path)
+        try:
+            records.lstat()
+        except FileNotFoundError:
+            pass  # Older state can predate the auth clock sidecar.
+        else:
+            with contextlib.closing(sqlite3.connect(records.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                moment = max(raw, clock_state(db)['high_water'] or raw)
+        # Policy validation uses the same reader as the service and never constructs a Store.
+        policy = stored_agent_credential_policy(state)
+    except (OSError, ValueError, RecursionError, sqlite3.Error):
+        raise ValueError('Cannot read the web service state or its auth clock for agent-credentials-ending. '
+                         'Check the service state path and read access.') from None
+
+    urgent = (AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT if policy is None
+              else policy['agent_credential_urgent_days'])
+    by_agent = {}
+    for key in state['credentials'].values():
+        if not isinstance(key, dict):
+            raise ValueError('Cannot read credentials in the web service state')
+        if isinstance(key.get('agent_id'), str) and key.get('project_id') is None:
+            by_agent.setdefault(key['agent_id'], []).append(key)
+    rows = []
+    for agent_id, keys in by_agent.items():
+        agent = agents.get(agent_id)
+        if agent is None:
+            continue
+        if not isinstance(agent, dict) or not isinstance(agent.get('name'), str) or \
+                not isinstance(agent.get('owner'), str):
+            raise ValueError('Cannot read agents in the web service state')
+        if not agent.get('enabled'):
+            continue
+        owner_id = agent['owner']
+        owner = users.get(owner_id)
+        if owner is None:
+            continue
+        if not isinstance(owner, dict) or not isinstance(owner.get('username'), str):
+            raise ValueError('Cannot read agent owners in the web service state')
+        if owner.get('disabled'):
+            continue
+        key, remaining = Service.last_working_agent_key(
+            (key for key in keys if key.get('user_id') == owner_id), moment, raw)
+        if key is None or remaining > days * 86400:
+            continue
+        end = Service.credential_effective_expiry(key)
+        raw_end = Service.agent_credential_raw_deadline(key, CREDENTIAL_TTL_SECONDS)
+        if raw_end is not None:
+            end = min(end, raw_end)
+        try:
+            timestamp = now_iso(end)
+        except (ValueError, OverflowError, OSError):
+            raise ValueError('Cannot read an agent credential deadline in the web service state') from None
+        rows.append({'agent': agent['name'], 'owner': owner['username'], 'end': timestamp,
+                     'level': 'urgent' if urgent and remaining <= urgent * 86400 else 'warning'})
+    return sorted(rows, key=lambda row: (row['end'], row['agent'], row['owner']))
+
+
 def credential_actors(root,state_path,service_namespace=None):
     """Every worker credential of the web service with the name it writes under, and whether
     that name is somebody else's on this host (kittrial-5bb.184). Reads; changes nothing.
@@ -14964,6 +15032,10 @@ def _main():
     a.add_argument('--any-actor',action='store_true',dest='any_actor',
                    help='with --disposition released (or failed on a receipt with no recorded actor), open the request ID to any actor')
     a=sub.add_parser('service');a.add_argument('action',choices=['start','stop','restart','status'])
+    ending_help = ('A scheduled list can call this read-only command for agents whose last working key is ending.')
+    a=sub.add_parser('agent-credentials-ending',help=ending_help,description=ending_help)
+    a.add_argument('--days',type=int,default=14,help='maximum days remaining (default 14)')
+    a.add_argument('--state',help='the web service state document (the --state of http_service.py)')
     a=sub.add_parser('credential-actors',help='list the web service\'s worker credentials and whether the name each writes under is somebody else\'s on this host (reads only)')
     a.add_argument('--service-namespace',default=None,metavar='NS',dest='service_namespace',
                    help='the namespace the web service was started with (its --actor-namespace): a credential named '
@@ -15245,6 +15317,8 @@ def _main():
             guidance_report=guidance_status(path,args.actor,operators(root,strict=True),host=True)
         print(json.dumps(guidance_report,sort_keys=True,indent=2))
     elif args.command=='service':print(service(root,args.action))
+    elif args.command=='agent-credentials-ending':
+        print(json.dumps(agent_credentials_ending(root,args.state,args.days),indent=2,sort_keys=True))
     elif args.command=='credential-actors':
         report=credential_actors(root,args.state,getattr(args,'service_namespace',None))
         # kittrial-5bb.243 r3 review item 1: the count is part of the report the JSON prints,

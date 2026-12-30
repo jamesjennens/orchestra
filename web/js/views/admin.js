@@ -66,7 +66,10 @@ function agentCredentialPolicyPanel(ctx, readPolicy, savePolicy) {
       const values = formValues(form);
       const changes = { profile: values['agent-policy-profile'], reason: values['agent-policy-reason'] };
       if (changes.profile === policy.profile) {
-        for (const [name] of dayFields) changes[name] = Number(values[name]);
+        for (const [name] of dayFields) {
+          const value = Number(values[name]);
+          if (name === 'agent_credential_days' || value !== policy[name]) changes[name] = value;
+        }
         for (const [name] of boolFields) {
           changes[name] = name === 'revoke_agent_credentials_on_account_change' && policy.profile === 'office' ? true : values[name] === 'on';
         }
@@ -255,13 +258,15 @@ export async function users(ctx) {
 
   const policyPanel = agentCredentialPolicyPanel(ctx, readPolicy, savePolicy);
   refreshPolicyPanel = () => policyPanel.refresh(accountPolicy);
+  const policyFirst = ctx.query?.get?.('section') === 'agent-credential-policy';
   return h('div', { class: 'stack' },
     pageHead({ title: 'People & access', lede: ['Reset passwords, disable access and manage account grants. Create new accounts on ', h('a', { href: ctx.href('/people') }, 'People'), '; project membership is managed in each project’s People section.'] }),
+    policyFirst ? policyPanel.node : null,
     h('div', { class: 'toolbar' }, filter),
     disableStatus,
     host,
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants),
-    policyPanel.node);
+    policyFirst ? null : policyPanel.node);
 }
 
 export async function account(ctx) {

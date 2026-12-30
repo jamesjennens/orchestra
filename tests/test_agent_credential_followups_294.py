@@ -59,7 +59,9 @@ class AgentMeExpiryTests(extension.ExtensionHttp):
         self.assertEqual(200, who.status, who.data)
         # The SAME shape and meaning the sessions route already answers.
         self.assertEqual({'id', 'expires_at', 'working', 'revoked', 'expires_soon'},
-                         set(me.data['credential_expiry']))
+                         set(me.data['credential_expiry']) - set(self.service.AGENT_CREDENTIAL_WARNING_FIELDS))
+        self.assertEqual((14, 3, None), tuple(me.data['credential_expiry'][field]
+                         for field in self.service.AGENT_CREDENTIAL_WARNING_FIELDS))
         self.assertEqual(who.data['credential_expiry'], me.data['credential_expiry'])
         self.assertEqual(cid, me.data['credential_expiry']['id'])
         self.assertEqual(now_iso(credential['expires_at']),
@@ -67,9 +69,9 @@ class AgentMeExpiryTests(extension.ExtensionHttp):
         self.assertFalse(me.data['credential_expiry']['expires_soon'])
         self.assertIs(False, me.data['expires_soon'])
 
-    def test_agents_me_expires_soon_follows_the_seven_day_window(self):
+    def test_agents_me_expires_soon_follows_the_fourteen_day_window(self):
         admin, uid, token, pid, aid, secret, cid = self.setup_target()
-        for days, soon in ((8, False), (7, True), (1, True)):
+        for days, soon in ((15, False), (14, True), (1, True)):
             with self.subTest(days=days):
                 self.hand_edit(cid, self.tick[0] + days * DAY)
                 me = self.request('GET', '/v1/agents/me', token=secret)
@@ -162,7 +164,7 @@ class AgentMeExpiryTests(extension.ExtensionHttp):
         self.assertFalse(me.data['credential_expiry']['expires_soon'])
         who = self.request('GET', '/v1/sessions/current', token=secret)
         self.assertEqual(capped, who.data['credential_expiry']['expires_at'])
-        # Inside the seven-day window before the CAP, expires_soon follows the capped value.
+        # Inside the fourteen-day window before the CAP, expires_soon follows the capped value.
         self.tick[0] = self.start + CAP - DAY
         me = self.request('GET', '/v1/agents/me', token=secret)
         self.assertEqual(200, me.status, me.data)

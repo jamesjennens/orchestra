@@ -390,6 +390,7 @@ ROOMS_SCOPE = 'rooms'
 #: rooms, never in SCOPE_CAPABILITIES (so never issued by an ordinary path) and holding no project capability.
 INTERVIEW_SCOPE = 'interview'
 FENCED_SCOPES = frozenset({ROOMS_SCOPE, INTERVIEW_SCOPE})
+CLOSED_AGENT_KEY_SCOPES = FENCED_SCOPES | {NUDGES_SCOPE, VERIFY_SCOPE}
 
 ROLES = ('viewer', 'contributor', 'coordinator', 'owner')
 RANK = {'viewer': 0, 'contributor': 1, 'coordinator': 2, 'owner': 3}

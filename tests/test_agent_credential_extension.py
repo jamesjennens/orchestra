@@ -56,8 +56,11 @@ class ExtensionHttp(AgentLifetimeHttp):
         self.assertEqual(first.data, retry.data)
         self.assertEqual(after, credential)
         self.assertNotIn(secret, first.body.decode() + retry.body.decode() + json.dumps(self.service.state['audit']))
-        self.assertEqual({'id', 'expires_at', 'working', 'revoked', 'expires_soon'},
-                         set(first.data['credential']))
+        expiry = first.data['credential']
+        self.assertEqual({'id', 'expires_at', 'working', 'revoked', 'expires_soon',
+                          *self.service.AGENT_CREDENTIAL_WARNING_FIELDS}, set(expiry))
+        self.assertEqual((14, 3, None), tuple(expiry[field]
+                         for field in self.service.AGENT_CREDENTIAL_WARNING_FIELDS))
         self.assertFalse(first.data['secret_available'])
         self.assertEqual(1, sum(e['action']=='agents.credentials.extended' for e in self.service.state['audit']))
         self.assertEqual(200, self.request('GET', '/v1/sessions/current', token=secret).status)
@@ -79,7 +82,8 @@ class ExtensionHttp(AgentLifetimeHttp):
                 self.assertNotIn(secret, answer.body.decode())
                 self.assertFalse(answer.data['secret_available'])
         rows = self.request('GET', '/v1/projects/%s/agents'%pid, token=admin).data['items']
-        self.assertEqual({'id','expires_at','working','revoked','expires_soon'}, set(rows[0]['credentials'][0]))
+        self.assertEqual({'id', 'expires_at', 'working', 'revoked', 'expires_soon',
+                          *self.service.AGENT_CREDENTIAL_WARNING_FIELDS}, set(rows[0]['credentials'][0]))
         for field in ('working_directory','scopes','token_hash','label','notes','projects'):
             self.assertNotIn(field, rows[0])
 
@@ -191,10 +195,10 @@ class ExtensionHttp(AgentLifetimeHttp):
         self.assertEqual(stored,self.service.state['credentials'][cid])
         self.assertEqual(409,self.extend(token,aid,cid,key='receipt-fault').status)
 
-    def test_seven_day_warning_on_owner_project_and_whoami(self):
+    def test_fourteen_day_warning_on_owner_project_and_whoami(self):
         admin, _, token, pid, aid, secret, cid=self.setup_target()
         c=self.service.state['credentials'][cid]
-        for days,soon in ((8,False),(7,True),(1,True)):
+        for days,soon in ((15,False),(14,True),(1,True)):
             c['expires_at']=self.tick[0]+days*DAY;c['agent_raw_expires_at']=c['expires_at']
             with self.subTest(days=days):
                 who=self.request('GET','/v1/sessions/current',token=secret)
@@ -529,10 +533,14 @@ class LifetimePagesHttp(AgentHarness):
         self.assertTrue(seen['profileChangeDisablesCustom'])
         self.assertTrue(seen['savedHomeProfile'])
         self.assertTrue(seen['policyHiddenFromMember'])
-        self.assertEqual(1, len(seen['policyWrite']))
-        write = seen['policyWrite'][0]
+        write, lifetime_write = seen['policyWrite']
         self.assertEqual(('PATCH', 200), (write['method'], write['status']))
         self.assertEqual({'profile': 'home', 'reason': 'Activate the Home profile from the page'}, write['body'])
+        self.assertEqual(('PATCH', 200), (lifetime_write['method'], lifetime_write['status']))
+        self.assertEqual(7, lifetime_write['body']['agent_credential_days'])
+        self.assertNotIn('agent_credential_warning_days', lifetime_write['body'])
+        self.assertNotIn('agent_credential_urgent_days', lifetime_write['body'])
+        self.assertEqual(['7', '7', '3'], seen['shortWarningBands'])
         self.assertEqual(2,sum(e['action']=='agents.credentials.extended' for e in self.service.state['audit']))
         self.assertEqual(2,len(self.service.state['agents']))
 
