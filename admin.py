@@ -5194,7 +5194,7 @@ def restore_failure_notice(destination,error,state='partial',step='native restor
             if not same_name:
                 return message+('; else retire it with %s.%s Run restore-new again into another unused destination '
                                 'name. The source backup was not modified.%s'%(retire,retry_force,authority))
-        if same_name:return message+'. '+SAME_NAME_RECOVERY+authority
+        if same_name:return message+'. If you start over instead: '+SAME_NAME_RECOVERY+authority
         return message+', or retire it with %s.%s Run %s%s'%(retire,retry_force,retry,authority)
     message=('restore-new did not complete: %s. Project %s exists but holds a partial restore (its '
              'coordination sidecar, journals and operation journal were NOT restored). Preserve it for '
@@ -9834,7 +9834,7 @@ def refuse_same_name_held(root,name,locked=None):
         # Registration uses the canonical name as the key. Only a service-generated
         # id (http_auth.Service.create_project) leaves the name as our sole match.
         display=project['name']
-        identity=display if re.fullmatch(r'proj_[0-9a-fA-F]{16}',key) else key
+        identity=display if re.fullmatch(r'proj_[0-9a-f]{16}',key) else key
         if identity.lower()==name.lower():
             label=name if display.lower()==name.lower() else '%s (display name: %r)'%(name,display)
             raise ValueError('restore-new --same-name: the web state of this runtime lists project %s as '

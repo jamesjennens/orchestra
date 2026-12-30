@@ -176,7 +176,8 @@ class WebProjectIdentity(SameNameBase):
 
     def test_only_exact_generated_ids_use_the_display_name(self):
         service, principal = self.web_service()
-        for pid in ('proj_1', 'proj_0123456789abcdeg', 'proj_0123456789abcdef0'):
+        for pid in ('proj_1', 'proj_0123456789abcdeg', 'proj_0123456789abcdef0', 'proj_0123456789ABCDEF',
+                    'PROJ_0123456789abcdef'):
             service.create_project(principal, 'gamma', pid)
             service.archive_project(principal, pid)
         try:
@@ -266,6 +267,7 @@ class SameNameFailureNotices(SameNameBase):
                         self.assertIn(step, text)
                         if slot:
                             self.assertIn(checks[slot], text.split('Do not retire')[0])
+                            self.assertIn('. If you start over instead: Do not retire', text)
                             self.assertIn('operation journal starts empty', text)
                             self.assertIn('NOT re-granted', text)
                             self.assertIn('operators add operator', text)
