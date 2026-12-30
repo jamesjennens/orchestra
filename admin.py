@@ -5100,8 +5100,8 @@ MERGE_SLOT_STEP='merge-slot provisioning'
 
 # Retiring reserves the very name a same-name restore must keep.
 SAME_NAME_RECOVERY=('Do not retire the project or use this runtime for it again. '
-                    'Create a new, empty runtime, put the same backup set in its backups/, '
-                    'and run the same command there. The source backup was not modified.')
+                    'Create a new, empty runtime, put the same backup set in its backups/ with its file '
+                    'times (cp -a), and run the same command there. The source backup was not modified.')
 
 def http_restore_recovery(args,subject):
     """What to do when the project was restored but the HTTP state was not."""
@@ -5194,7 +5194,7 @@ def restore_failure_notice(destination,error,state='partial',step='native restor
             if not same_name:
                 return message+('; else retire it with %s.%s Run restore-new again into another unused destination '
                                 'name. The source backup was not modified.%s'%(retire,retry_force,authority))
-        if same_name:return message+'. If you start over instead: '+SAME_NAME_RECOVERY+authority
+        if same_name:return message+'.'+authority+' If you start over instead: '+SAME_NAME_RECOVERY
         return message+', or retire it with %s.%s Run %s%s'%(retire,retry_force,retry,authority)
     message=('restore-new did not complete: %s. Project %s exists but holds a partial restore (its '
              'coordination sidecar, journals and operation journal were NOT restored). Preserve it for '

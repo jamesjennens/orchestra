@@ -230,8 +230,8 @@ class SameNameFailureNotices(SameNameBase):
         self.assertNotIn('retire-project', text)
         self.assertNotRegex(text.lower().replace('do not retire the project', ''), r'\bretire\b|can then be retired')
         self.assertIn('Do not retire the project or use this runtime for it again. '
-                      'Create a new, empty runtime, put the same backup set in its backups/, '
-                      'and run the same command there. The source backup was not modified.', text)
+                      'Create a new, empty runtime, put the same backup set in its backups/ with its file '
+                      'times (cp -a), and run the same command there. The source backup was not modified.', text)
 
     def test_recovery_for_every_state_and_step(self):
         facts = {'missing': 'no longer there', 'uninitialized': 'not a working project',
@@ -266,12 +266,12 @@ class SameNameFailureNotices(SameNameBase):
                         self.assert_recovery(text)
                         self.assertIn(step, text)
                         if slot:
-                            self.assertIn(checks[slot], text.split('Do not retire')[0])
-                            self.assertIn('. If you start over instead: Do not retire', text)
-                            self.assertIn('operation journal starts empty', text)
-                            self.assertIn('NOT re-granted', text)
-                            self.assertIn('operators add operator', text)
-                            self.assertIn('verifiers add verifier', text)
+                            # What mends this runtime comes first, the commands for its operators too.
+                            mend, _, _ = text.partition('. If you start over instead: Do not retire')
+                            self.assertNotEqual(mend, text)
+                            for part in (checks[slot], 'operation journal starts empty', 'NOT re-granted',
+                                         'operators add operator', 'verifiers add verifier'):
+                                self.assertIn(part, mend)
                             self.assertEqual(text.count('The source backup was not modified.'), 1)
                         else:
                             self.assertIn(facts[state], text)
