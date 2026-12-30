@@ -380,13 +380,23 @@ def dispatch(canonical, request, tmp, run=None):
         except ImportError:                    # a revision that predates it (kittrial-5bb.517) refuses nothing by it
             def attachment_value_refusal(args, attachments):
                 return None
-        # First its refusals of flags, in its order and words: a flag that takes the attachment as its value hides the
-        # text from the check of the text.
-        if operator_only_in_args(args) is not None:
+        try:
+            from reserved_comments import unclear_words
+        except ImportError:                    # a revision that predates it (kittrial-rtuv) asks for the flags first
+            unclear_words = None
+        # First its refusals of words and flags, in its order and words: a flag that takes the attachment as its value
+        # hides the text from the check of the text.
+        if unclear_words is None and operator_only_in_args(args) is not None:
             raise ValueError('Connection/identity/file configuration flags are operator-only')
-        bad_value = attachment_value_refusal(args, attachments)
-        if bad_value is not None:
-            raise ValueError('Refusing %s: %s. Nothing was written.' % (args[0], bad_value))
+        unclear = (unclear_words(args, attachments) if unclear_words else None) or attachment_value_refusal(args, attachments)
+        if unclear is not None:
+            raise ValueError('Refusing %s: %s. Nothing was written.' % (args[0], unclear))
+        flag = operator_only_in_args(args)
+        if flag is not None:
+            raise ValueError('Connection/identity/file configuration flags are operator-only' + (
+                '' if flag not in FILE_FLAGS | {'--reason-file'} else
+                '. A path is not read on the server: give a reason as text, --reason=TEXT, and let the client '
+                'send a file with --body-file, --design-file or --file. Nothing was written.'))
         if raw_file_flag_in_args(args) is not None:
             raise ValueError('Use client attachment transport; raw server file paths are not accepted')
         check_raw_request(args, attachments, actor=actor or '', task=comment_target(args))
