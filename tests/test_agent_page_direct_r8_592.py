@@ -66,11 +66,12 @@ class Shapes(unittest.TestCase):
         # codexrev 4: an issue with only its id was read as a task.
         with self.assertRaises(ValueError):
             direct.export_rows({'alpha/rows': [{'id': 'alpha-1'}]}, 'alpha')
-        for field in ('title', 'status', 'priority', 'issue_type', 'created_at'):
+        for field in ('title', 'status', 'priority', 'issue_type', 'created_at', 'updated_at'):
             with self.subTest(missing=field), self.assertRaises(ValueError):
                 row = dict(ROW); row.pop(field)
                 direct.export_rows({'alpha/rows': [row]}, 'alpha')
-        for field, value in (('status', 7), ('priority', 'high'), ('priority', True), ('issue_type', None)):
+        for field, value in (('status', 7), ('priority', 'high'), ('priority', True), ('issue_type', None),
+                             ('updated_at', None), ('updated_at', 5)):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 direct.export_rows(answer(**{field: value}), 'alpha')
 

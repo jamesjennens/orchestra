@@ -30,7 +30,8 @@ def answer(text='text, "quotes", \r\n零'):
     d = direct
     row = dict.fromkeys(d.ISSUE_COLUMNS)
     row.update(id='pp-a', title='Example', issue_type='task', status='open', priority=2,
-               created_at='2026-10-01 00:00:00', _labels=['blue'], _deps=[], _blocking_dependents=0, _count=1)
+               created_at='2026-10-01 00:00:00', updated_at='2026-10-01 00:00:00', compaction_level=0,
+               _labels=['blue'], _deps=[], _blocking_dependents=0, _count=1)
     comment = dict(id='one', issue_id='pp-a', author='author', created_at=row['created_at'])
     comment['_bytes'] = len(text.encode())
     records = io.StringIO(newline='')
@@ -252,6 +253,31 @@ class CanonicalComparison(helpers.RulesHelpers, unittest.TestCase):
         with patch.object(briefing, '_direct_history_rows', side_effect=AssertionError('cursor queried live data')):
             self.assertEqual(self.history(tid, later), before)
         self.assertNotEqual(first['snapshot'], self.compare(tid)['snapshot'])
+
+    def test_refused_dependency_uses_export_for_history_and_cursors(self):
+        tid = self.task('History with numeric dependency metadata')
+        self.bd('dep', 'add', tid, self.task('Target'))
+        for text in ('First', 'Second', 'Third'):
+            self.bd('comments', 'add', tid, text)
+        self.bd('sql', """UPDATE dependencies SET metadata='{"a":-0}' WHERE issue_id='%s'""" % tid)
+
+        def pages():
+            first = self.history(tid, ['--limit', '2'])
+            self.assertEqual(first['returncode'], 0)
+            page = json.loads(first['stdout'])
+            for field in ('snapshot', 'activity_cursor', 'next_cursor'):
+                self.assertTrue(page[field])
+            second = self.history(tid, ['--cursor', page['next_cursor']])
+            self.assertEqual(second['returncode'], 0)
+            return first, second
+
+        with patch.object(briefing, '_history_direct_enabled', return_value=False):
+            expected = pages()
+        with patch.object(direct, 'export_rows', wraps=direct.export_rows) as decode, \
+                patch.object(briefing, 'exported_rows', wraps=briefing.exported_rows) as export:
+            self.assertEqual(pages(), expected)
+            decode.assert_called_once()
+            export.assert_called_once()
 
     def test_working_set_and_malformed_structured_record(self):
         tid = self.task('Changed before commit')

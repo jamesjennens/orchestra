@@ -304,7 +304,8 @@ def _clean(record, columns, datetimes=DATETIME_COLUMNS):
 #: Every key must be present. Empty array aggregates may be null. COUNT always returns an integer.
 PROJECTED_AGGREGATES = ('_labels', '_deps', '_comments', '_blocking_dependents')
 #: The fields every issue row must carry, and their types (r8, codexrev 4): a row with only an id was read as a task.
-REQUIRED_ROW_FIELDS = (('title', str), ('status', str), ('priority', int), ('issue_type', str), ('created_at', str))
+REQUIRED_ROW_FIELDS = (('title', str), ('status', str), ('priority', int), ('issue_type', str),
+                       ('created_at', str), ('updated_at', str))
 
 
 def _check_row(issue):
@@ -367,12 +368,10 @@ def _export_issue(issue):
             if row[key] != 1:
                 raise ValueError('Unsupported boolean value')
             row[key] = True
-    # Native rows always carry updated_at. Older sparse inputs used the storage name.
-    if issue.get('updated_at') is not None:
-        if 'compaction_level' in issue and issue['compaction_level'] is None:
-            raise ValueError('Cannot export a NULL compaction level')
-        if 'timeout_ns' in row:
-            row['timeout'] = row.pop('timeout_ns')
+    if 'compaction_level' in issue and issue['compaction_level'] is None:
+        raise ValueError('Cannot export a NULL compaction level')
+    if 'timeout_ns' in row:
+        row['timeout'] = row.pop('timeout_ns')
     if 'metadata' in row:
         row['metadata'] = _export_metadata(_json_text(row['metadata']))
         if row['metadata'] == {}:
@@ -390,29 +389,37 @@ def _export_issue(issue):
 
 
 def _export_metadata(value):
-    """Dolt expands exponent notation in a cast. bd uses it for magnitudes at least 1e21."""
+    """Issue metadata is a value. Leave large whole numbers to the native export."""
     if isinstance(value, list):
         return [_export_metadata(x) for x in value]
     if isinstance(value, dict):
         return {key: _export_metadata(value[key]) for key in sorted(value)}
-    if isinstance(value, int) and abs(value) >= 10**21:
-        return float(value)
+    if type(value) in (int, float) and abs(value) > 2**53:
+        raise ValueError('Unsupported issue metadata integer')
     return value
 
 
-def _dependency_json(value):
-    """bd writes compact, key-sorted JSON text. Match its decimal and exponent boundaries."""
+def _check_dependency_metadata(value):
     if isinstance(value, dict):
-        return '{' + ','.join(_dependency_json(k) + ':' + _dependency_json(value[k])
-                              for k in value) + '}'
-    if isinstance(value, list):
-        return '[' + ','.join(map(_dependency_json, value)) + ']'
-    if isinstance(value, float):
-        from decimal import Decimal
-        if 1e-6 <= abs(value) < 1e21:
-            return format(Decimal(repr(value)), 'f').removesuffix('.0')
-        return json.dumps(value, allow_nan=False).replace('e-0', 'e-')
-    return json.dumps(value, ensure_ascii=False)
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError('Unsupported dependency metadata key')
+            _check_dependency_metadata(key)
+            _check_dependency_metadata(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_dependency_metadata(item)
+    elif isinstance(value, str):
+        if not value.isascii() or not value.isprintable():
+            raise ValueError('Unsupported dependency metadata text')
+    elif value is not None and not isinstance(value, bool):
+        raise ValueError('Unsupported dependency metadata value')
+
+
+def _dependency_json(value):
+    """History hashes this exact text. Refuse numbers and non-printable or non-ASCII text."""
+    _check_dependency_metadata(value)
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
 
 
 def _export_dependency(edge):
@@ -429,7 +436,7 @@ def _export_dependency(edge):
         dep['depends_on_status'] = edge['depends_on_status']
     raw = edge.get('metadata')
     if raw is not None:
-        dep['metadata'] = _dependency_json(_export_metadata(_json_text(raw)))
+        dep['metadata'] = _dependency_json(_json_text(raw))
     return dep
 
 

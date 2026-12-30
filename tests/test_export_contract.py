@@ -24,11 +24,28 @@ BASE = dict(issues=dict(title='Item', description='', design='', notes='', accep
             dependencies=dict(type='blocks', created_by='worker', created_at=STAMP, depends_on_issue_id='pp-end'),
             comments=dict(author='reader', text='Note', created_at=STAMP), labels=dict(label='flag'))
 
+# Keep these as JSON text through the insert, in particular the sign of zero.
+LARGE_INTEGERS = (str(2**55), str(-2**63), str(10**17 + 16))
+UNSAFE_DEPENDENCIES = (
+    '{"s":"a\u2028b"}', '{"s":"a\u2029b"}', '{"k\u2028x":true}', '{"k\u2029x":true}',
+    *LARGE_INTEGERS, '-0', '-0.0', '{"a":-0}', '1.25', '[{"a":[[1]]}]',
+    '"é"', json.dumps('a\x1fb'), '"\x7f"',
+)
+SAFE_DEPENDENCY = '{"z":[" ~",true,false,null],"a":{"x":"<&>"}}'
+EXPONENTS = '[1e22,1e-9,1e-6,1e-5,-1.2,1.0]'
+
+
+def comparable(row):
+    """Only dependency order is unspecified. Keep duplicates and JSON types."""
+    if 'dependencies' in row:
+        row = dict(row, dependencies=sorted(row['dependencies'], key=lambda d: json.dumps(d, sort_keys=True)))
+    return json.dumps(row, sort_keys=True, ensure_ascii=False)
+
 
 def literal(value):
     if value is None:
         return 'NULL'
-    return "'" + str(value).replace("'", "''") + "'"
+    return "'" + str(value).replace('\\', '\\\\').replace("'", "''") + "'"
 
 
 def insert(table, data):
@@ -92,7 +109,7 @@ class ClosedSources(helpers.RulesHelpers, unittest.TestCase):
             self.fail('Direct project read refused: %s' % exc)
         self.assertCountEqual([r['id'] for r in rows], ids)
         for row in rows:
-            self.assertEqual(json.dumps(row, sort_keys=True), json.dumps(exported[row['id']], sort_keys=True))
+            self.assertEqual(comparable(row), comparable(exported[row['id']]))
 
     def test_open_epic_with_omitted_closed_child(self):
         self.check_closed_sources('epic', ['parent-child'], 0)
@@ -130,11 +147,31 @@ class ExportContract(helpers.RulesHelpers, unittest.TestCase):
         for field, value in (('waiters', '["sample","紙"]'), ('metadata', '"{}"'), ('payload', '{"a":1}'),
                              ('compaction_level', '3'), ('status', 'closed')):
             cases['pp-m%03d' % len(cases)] = ('issues', field, value)
-        failures = {}
+        # Keep SQL failures separate from rows stored successfully but refused on read.
+        direct_refusals = {key for key, (table, field, value) in cases.items()
+                           if (table, field) == ('dependencies', 'metadata')
+                           and value in ('0', '"紙"', '{"clé":"紙"}', '{"z":1,"a":"<&>"}')}
+
+        def metadata_case(table, value, *, refuse):
+            tid = 'pp-m%03d' % len(cases)
+            cases[tid] = (table, 'metadata', value)
+            if refuse:
+                direct_refusals.add(tid)
+
         for meta in ('{"b":0.0000001,"a":"a  b"}', '[1e15,1.0,0.00001]', '{"aa":1,"b":2}'):
-            cases['pp-m%03d' % len(cases)] = ('dependencies', 'metadata', meta)
+            metadata_case('dependencies', meta, refuse=True)
         for table in ('dependencies', 'issues'):
-            cases['pp-m%03d' % len(cases)] = (table, 'metadata', '[1e22,1e-9,1e-6,1e-5,-1.2,1.0]')
+            metadata_case(table, EXPONENTS, refuse=True)
+        self.assertEqual(len(cases), 330)
+        self.assertEqual(len(direct_refusals), 9)
+        for meta in UNSAFE_DEPENDENCIES:
+            metadata_case('dependencies', meta, refuse=True)
+        metadata_case('dependencies', SAFE_DEPENDENCY, refuse=False)
+        for meta in LARGE_INTEGERS:
+            metadata_case('issues', meta, refuse=True)
+        for limit in (2**53, -2**53):
+            metadata_case('issues', str(limit), refuse=False)
+        failures = {}
         queries = [sql, insert('issues', dict(BASE['issues'], id='pp-end'))]
         for tid, (table, column, value) in cases.items():
             data = dict(BASE[table])
@@ -178,18 +215,25 @@ class ExportContract(helpers.RulesHelpers, unittest.TestCase):
         actual = direct.run_batch(self.root, batch)['pp/rows']
         exported = {r['id']: r for r in self.rows() if r.get('_type', 'issue') == 'issue'}
         self.assertCountEqual([row['id'] for row in actual], exported.keys())
-        self.assertEqual(len(cases), 330)
-        self.assertEqual(len(actual), 291)
+        self.assertEqual(len(cases), 351)
+        self.assertEqual(len(actual), 312)
         for task in ('pp-end', 'pp-many'):
             with self.subTest(history=task):
-                self.assertEqual(briefing._direct_history_rows(self.root, 'pp', task), [exported[task]])
+                rows = briefing._direct_history_rows(self.root, 'pp', task)
+                self.assertIsNotNone(rows)
+                self.assertEqual([comparable(r) for r in rows], [comparable(exported[task])])
+        direct_refusals.update(('', '0', '紙'))
+        self.assertEqual(len(direct_refusals), 30)
+        self.assertTrue(direct_refusals.issubset(exported))
         valid = []
         for row in actual:
-            if row['id'] in ('', '0', '紙'):
-                with self.subTest(case=row['id']), self.assertRaises(ValueError):
+            tid = row['id']
+            if tid in direct_refusals:
+                with self.subTest(case=cases.get(tid, tid)), self.assertRaises(ValueError):
                     direct.export_rows({'pp/rows': [row]}, 'pp')
             else:
                 valid.append(row)
+        self.assertEqual(len(valid), 282)
         result = direct.export_rows({'pp/rows': valid}, 'pp')
         self.assertCountEqual([r['id'] for r in result], [r['id'] for r in valid])
         for item in result:
@@ -202,8 +246,70 @@ class ExportContract(helpers.RulesHelpers, unittest.TestCase):
                         self.assertIsNone(status)
                     else:
                         self.assertEqual(status, exported.get(dep['depends_on_id'], {}).get('status'))
-                self.assertEqual(json.dumps(item, sort_keys=True, ensure_ascii=False),
-                                 json.dumps(exported[tid], sort_keys=True, ensure_ascii=False))
+                self.assertEqual(comparable(item), comparable(exported[tid]))
+
+
+class RowContract(unittest.TestCase):
+    def export(self, **fields):
+        issue = dict(BASE['issues'], id='pp-a', status='open', priority=0, issue_type='task',
+                     compaction_level=0, _labels=None, _comments=None, _deps=None, _blocking_dependents=0)
+        issue.update(fields)
+        return direct.export_rows({'pp/rows': [issue]}, 'pp')[0]
+
+    def test_dependency_metadata_refusals(self):
+        for raw in (*UNSAFE_DEPENDENCIES, '0', EXPONENTS, '{"a":[{"é":null}]}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.export(_deps=[dict(BASE['dependencies'], metadata=raw)])
+
+    def test_printable_dependency_and_sql_null(self):
+        edge = BASE['dependencies']
+        dep, = self.export(_deps=[dict(edge, metadata=SAFE_DEPENDENCY)])['dependencies']
+        self.assertEqual(dep['metadata'], '{"a":{"x":"<&>"},"z":[" ~",true,false,null]}')
+        dep, = self.export(_deps=[dict(edge, metadata=None)])['dependencies']
+        self.assertNotIn('metadata', dep)
+        dep, = self.export(_deps=[dict(edge, metadata='null')])['dependencies']
+        self.assertEqual(dep['metadata'], 'null')
+
+    def test_issue_metadata_integer_boundaries(self):
+        safe = {'紙': [2**53, -(2**53), True, False, 1.25, None]}
+        self.assertEqual(json.dumps(self.export(metadata=json.dumps(safe))['metadata']), json.dumps(safe))
+        for n in (2**53 + 1, -(2**53 + 1)):
+            for raw in (str(n), json.dumps({'items': [True, {'value': n}]})):
+                with self.subTest(raw=raw), self.assertRaises(ValueError):
+                    self.export(metadata=raw)
+        with self.assertRaises(ValueError):
+            self.export(metadata=EXPONENTS)
+
+    def test_only_dependency_order_is_ignored(self):
+        a, b = {'type': 'blocks'}, {'type': 'related'}
+        row = dict(dependencies=[a, a, b], labels=['a', 'b'], comments=[1, 2])
+        self.assertEqual(comparable(row), comparable(dict(row, dependencies=[b, a, a])))
+        for change in (dict(dependencies=[a, b]), dict(dependencies=[a, b, b]),
+                       dict(labels=['b', 'a']), dict(comments=[2, 1])):
+            with self.subTest(change=change):
+                self.assertNotEqual(comparable(row), comparable(dict(row, **change)))
+
+    def test_non_boolean_integers(self):
+        for field in ('ephemeral', 'pinned', 'is_template', 'no_history'):
+            for value in (2, -1):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    self.export(**{field: value})
+
+    def test_non_string_waiter(self):
+        for raw in ('["alice",1]', '["alice",null]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.export(waiters=raw)
+
+    def test_empty_waiters_are_omitted(self):
+        self.assertNotIn('waiters', self.export(waiters='[]'))
+
+    def test_two_dependency_targets(self):
+        with self.assertRaises(ValueError):
+            self.export(_deps=[dict(BASE['dependencies'], depends_on_external='outside')])
+
+    def test_null_compaction_level(self):
+        with self.assertRaises(ValueError):
+            self.export(compaction_level=None)
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'History client needs Linux')
