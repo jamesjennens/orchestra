@@ -109,6 +109,14 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(tail['items'][0]['body'], 'a'*13)
         self.assertIsNone(tail['canonical_cursor'])
 
+    def test_previous_positional_arguments_and_keyword_only_collection(self):
+        args = (self.path, self.path, PROJECT, 'reader', 'history', [TASK, '--json'], {}, None,
+                None, None, True, None, None, None, None, None, None, None, None, None)
+        self.assertNotIn('web_history', json.loads(b.execute(*args)))
+        self.assertTrue(json.loads(b.execute(*args, web_limit=1))['web_history'])
+        with self.assertRaises(TypeError):
+            b.execute(*args, 1)
+
     def test_cli_uses_one_canonical_body_budget(self):
         self.rows[0]['comments'] = [comment('1', 'a'*9000)]
         first = json.loads(self.endpoint('history', PROJECT, 'http/read', [TASK, '--json'])['stdout'])
