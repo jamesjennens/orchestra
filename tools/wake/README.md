@@ -445,8 +445,9 @@ project and recipient. An absent block and `{}` are sound. While it is damaged:
   first refused with 503. One more line says when each is over. It also says
   when it stops claiming new wakes, and when it claims one again. If both happen
   in one pass, it says both, in that order.
-- **A restart of the carrier** loses the owed outcome. It forgets the owed outcome, which is held in memory only: it is never
-  reported, and the wake ends as `delivery-outcome-unknown` and is not repeated,
+- **A restart of the carrier** loses the owed outcome, which is held in memory
+  only: it is never reported, and the wake ends as `delivery-outcome-unknown`
+  and is not repeated,
   even if it was `busy` or `unavailable`. Waiting for the repair saves the
   outcome only within the 45 seconds of its lease; after that the wake ends the
   same way.
