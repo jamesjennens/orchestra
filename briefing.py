@@ -1239,7 +1239,7 @@ def coordinator_comment_fields(row, caller, checkpoint_at=None, coverage='unknow
             'newer_activity_own': None, 'unresolved_directions': None, 'wake_summary': None}
 
 
-def coordinator_checkpoint_fields(rows, row, caller, state=None, full=None, selection_cache=None):
+def coordinator_checkpoint_fields(rows, row, caller, state=None, full=None, selection_cache=None, snap_index=None):
     """Use the trigger's existing export, checkpoint provenance, and activity snapshot."""
     try:
         if state is None or state['invalid']:
@@ -1249,7 +1249,7 @@ def coordinator_checkpoint_fields(rows, row, caller, state=None, full=None, sele
                  for index, (cid, _payload) in enumerate(state['history']))
         baseline = coordinator_comment_baseline(chain, row.get('assignee'), caller)
         if full is None:
-            full = checkpoint_snapshot(rows, row, state)
+            full = checkpoint_snapshot(rows, row, state, index=snap_index)
         if baseline is None:
             return coordinator_comment_fields(row, caller, coverage='snapshot', entries=full['entries'])
         if not state['provenance']:
