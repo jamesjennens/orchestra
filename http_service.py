@@ -5607,6 +5607,10 @@ class EndpointBackend:
                                operation_id=operation_id, authority=authority,
                                require_authority=require_authority, route=route, extra=extra,
                                timeout=timeout)
+        # A busy first brief must not look like a legacy task refusal (422).
+        if (action == 'brief' and extra and 'overview_tasks' in extra
+                and isinstance(reply, dict) and reply.get('records_status') == 503):
+            raise busy()
         if (action in ('assignment-roster','task-assign','task-release') and isinstance(reply, dict)
                 and reply.get('returncode') == 2 and reply.get('assignment_status') in (403, 404, 409, 422, 503)):
             status = reply['assignment_status']
@@ -7485,6 +7489,8 @@ class EndpointBackend:
                 raise
             data = None
         replies = data.get('overview_briefs') if isinstance(data, dict) else None
+        if isinstance(replies, dict) and data.get('overview_stopped') in ('busy', 'timeout'):
+            print('Overview briefs stopped: ' + data['overview_stopped'], file=sys.stderr, flush=True)
         details = {}
         for task in tasks:
             try:

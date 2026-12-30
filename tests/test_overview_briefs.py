@@ -1,5 +1,8 @@
 """Overview ranks first and reuses export data within the normal per-task gates."""
+import io
 import json
+import subprocess
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -78,6 +81,112 @@ class GroupingTests(unittest.TestCase):
         self.assertEqual(seen, [0, 0, 1, 2, 3])
         self.assertEqual(fetch.call_count, 4)
         self.assertEqual(classify.call_count, 5)
+
+
+@unittest.skipUnless(helpers.fixture.endpoint, 'POSIX endpoint')
+class GroupFaultTests(unittest.TestCase):
+    def setUp(self):
+        import endpoint
+        self.endpoint = endpoint
+        self.config = endpoint.AuthorityConfig('unused', service_namespace='web')
+        self.tasks = ['pp-%d' % i for i in range(5)]
+        self.request = dict(project='pp', actor='web/read', action='brief', attachments={},
+                            args=[self.tasks[0], '--json', '--no-scores', '--items-limit', '1'],
+                            overview_tasks=self.tasks)
+        self.backend = object.__new__(web.EndpointBackend)
+        self.backend.actor_namespace = 'web'
+
+    def call(self, **kwargs):
+        return self.endpoint.execute(Path('.'), self.request, self.config, **kwargs)
+
+    def test_invalid_id_refuses_before_any_brief(self):
+        with patch.object(self.endpoint, '_execute') as read:
+            for bad in (123, 'invalid id'):
+                self.tasks[-1] = bad
+                with self.assertRaises(ValueError):
+                    self.call()
+            read.assert_not_called()
+
+    def test_broken_settings_reach_main_and_log_like_one_brief(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            metadata = root / 'projects/pp/.beads'
+            metadata.mkdir(parents=True)
+            (metadata / 'metadata.json').write_text('{}')
+            (root / 'deployment.private.json').write_text('{broken')
+            argv = ['endpoint', '--root', folder, '--authority-store', str(root / 'state'),
+                    '--service-namespace', 'web']
+            single = dict(self.request)
+            del single['overview_tasks']
+            logs = []
+            for request in (single, self.request):
+                with patch.object(sys, 'argv', argv), patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
+                        patch.object(sys, 'stdout', io.StringIO()) as output, \
+                        patch.object(self.endpoint, '_execute', wraps=self.endpoint._execute) as read:
+                    self.endpoint.main()
+                read.assert_called_once()
+                reply = json.loads(output.getvalue())
+                self.assertEqual(reply['fault'], 'configuration')
+                self.backend._ask = Mock(return_value=reply)
+                with patch.object(sys, 'stderr', io.StringIO()) as log, self.assertRaises(web.HttpError) as error:
+                    self.backend._endpoint('brief', 'pp', 'web/read', request['args'])
+                self.assertEqual(error.exception.status, 503)
+                logs.append(log.getvalue())
+            self.assertIn('configuration:', logs[0])
+            self.assertEqual(logs[0], logs[1])
+
+    def test_configuration_error_after_success_aborts_group(self):
+        error = PermissionError(13, 'denied', 'deployment.private.json')
+        with patch.object(self.endpoint, '_execute', side_effect=[dict(returncode=0, stdout='{}'), error]) as read:
+            with self.assertRaises(PermissionError) as refused:
+                self.call()
+            self.assertIs(refused.exception, error)
+            self.assertEqual(read.call_count, 2)
+
+    def test_first_stop_matches_one_brief(self):
+        import interface_lock
+        single = dict(self.request)
+        del single['overview_tasks']
+        for failure in (subprocess.TimeoutExpired('bd', 1), TimeoutError('lock'), interface_lock.Busy('busy'),
+                        dict(returncode=75), dict(returncode=124), dict(returncode=2, records_status=503)):
+            with self.subTest(failure=failure), patch.object(self.endpoint, '_execute', side_effect=[failure]*2) as read:
+                if isinstance(failure, (subprocess.TimeoutExpired, TimeoutError)):
+                    with self.assertRaises(type(failure)) as refused:
+                        self.call()
+                    self.assertIs(refused.exception, failure)
+                    read.assert_called_once()
+                else:
+                    expected = self.endpoint.execute(Path('.'), single, self.config)
+                    self.assertEqual(self.call(), expected)
+                    self.assertEqual(read.call_count, 2)
+                    self.backend._ask = Mock(return_value=expected)
+                    with self.assertRaises(web.HttpError):
+                        self.backend.task_details('pp', self.tasks)
+                    self.backend._ask.assert_called_once()
+
+    def test_third_stop_keeps_two_and_logs_only_fixed_reason(self):
+        import interface_lock
+        ok = dict(returncode=0, stdout='{}')
+        for failure, reason in ((subprocess.TimeoutExpired('bd', 1), 'timeout'), (TimeoutError('/lock'), 'busy'),
+                                (interface_lock.Busy('pp-2'), 'busy'), (dict(returncode=75), 'busy'),
+                                (dict(returncode=124), 'timeout'), (dict(returncode=2, records_status=503), 'busy')):
+            with self.subTest(failure=failure), \
+                    patch.object(self.endpoint, '_execute', side_effect=[ok, ok, failure, ok, ok]) as read:
+                reply = self.call()
+                self.assertEqual(read.call_count, 3)
+                self.assertEqual(json.loads(reply['stdout']), dict(overview_stopped=reason,
+                                 overview_briefs={t: '{}' for t in self.tasks[:2]}))
+                self.backend._ask = Mock(return_value=reply)
+                with patch.object(sys, 'stderr', io.StringIO()) as log:
+                    self.assertEqual(list(self.backend.task_details('pp', self.tasks)), self.tasks[:2])
+                self.assertEqual(log.getvalue().splitlines(), ['Overview briefs stopped: ' + reason])
+                self.backend._ask.assert_called_once()
+
+    def test_ordinary_failures_stay_local(self):
+        with patch.object(self.endpoint, '_execute', side_effect=[
+                ValueError('missing'), dict(returncode=2), dict(returncode=0, stdout='{}'),
+                FileNotFoundError(2, 'gone', 'other'), dict(returncode=0, stdout='{}')]):
+            self.assertEqual(json.loads(self.call()['stdout']), {'overview_briefs': {'pp-2': '{}', 'pp-4': '{}'}})
 
 
 @unittest.skipUnless(helpers.fixture.endpoint and helpers.fixture.BD, 'requires POSIX and real bd')

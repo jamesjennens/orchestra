@@ -2193,15 +2193,17 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
         if not matches:
             return {'returncode': 2, 'stdout': '', 'records_status': 403,
                     'stderr': 'JJBP staging requires the running staging wrapper.\n'}
-    if isinstance(request, dict) and 'overview_tasks' in request:
+    overview = isinstance(request, dict) and 'overview_tasks' in request
+    if overview:
         if (request.get('action') != 'brief' or authority_config is None or require_authority
                 or key_principal is not None or key_projects is not None or frame is not None
                 or _jjbp_wrapper is not None or request.get('actor') != authority_config.service_namespace + '/read'
                 or request.get('authority') is not None or request.get('operation_id') is not None):
             raise ValueError('Overview briefs are available only to the web service')
-        return _overview_briefs(root, request, authority_config)
     import interface_lock
     try:
+        if overview:
+            return _overview_briefs(root, request, authority_config)
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
                         rows=rows,authority_state=authority_state,attention_bound=attention_bound,
                         jjbp_wrapper=_jjbp_wrapper)
@@ -2217,21 +2219,35 @@ def _overview_briefs(root, request, authority_config):
     if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 10
             or request.get('args') != [tasks[0], *flags]):
         raise ValueError('Expected one to ten Overview tasks')
+    import interface_lock
+    tasks = [identity(task) for task in tasks]
     cache, replies = {}, {}
     single = dict(request)
     del single['overview_tasks']
+    payload = {'overview_briefs': replies}
     for task in tasks:
         try:
-            args = [identity(task), *flags]
-            result = _execute(root, dict(single, args=args), authority_config, overview_cache=cache)
-            if result.get('returncode') == 0:
+            result = _execute(root, dict(single, args=[task, *flags]), authority_config, overview_cache=cache)
+            code = result.get('returncode')
+            if code in (75, 124) or result.get('records_status') == 503:
+                if not replies:
+                    return result
+                payload['overview_stopped'] = 'timeout' if code == 124 else 'busy'
+                break
+            if code == 0:
                 replies[task] = result['stdout']
-        except Exception:
-            # Identical boundary to main() for one process per task. A failed
-            # brief contributes no detail and no diagnostic to a sibling row.
+        except (subprocess.TimeoutExpired, TimeoutError, interface_lock.Busy) as error:
+            if not replies:
+                raise
+            payload['overview_stopped'] = 'timeout' if isinstance(error, subprocess.TimeoutExpired) else 'busy'
+            break
+        except Exception as error:
+            if configuration_fault(root, error):
+                raise
+            # A task-specific failure costs only that row its detail.
             continue
     return {'returncode': 0, 'stderr': '',
-            'stdout': json.dumps({'overview_briefs': replies}, ensure_ascii=False) + '\n'}
+            'stdout': json.dumps(payload, ensure_ascii=False) + '\n'}
 
 
 def _briefing_membership(root,authority_config=None):
