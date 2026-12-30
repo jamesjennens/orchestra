@@ -55,8 +55,9 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     if (buildListener) { try { buildListener(value, knownBuild); } catch { /* the page's banner is not the API's concern */ } }
   }
 
-  async function call(method, path, { body, params, key, signal } = {}) {
+  async function call(method, path, { body, params, key, signal, minimal } = {}) {
     const headers = { Accept: 'application/json' };
+    if (minimal) headers.Prefer = 'return=minimal';
     const mutating = method !== 'GET';
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (mutating && csrf) headers['X-CSRF-Token'] = csrf;
@@ -506,7 +507,7 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
 
     // projects
     projects: () => call('GET', '/v1/projects'),
-    project: (pid) => call('GET', `/v1/projects/${pid}`),
+    project: (pid, { minimal = false } = {}) => call('GET', `/v1/projects/${pid}`, { minimal }),
     ownerFacts: (pid, params) => call('GET', pid
       ? `/v1/projects/${encodeURIComponent(pid)}/owner-facts` : '/v1/me/owner', { params }),
     ownerTodos: (params) => call('GET', '/v1/me/owner/todos', { params }),

@@ -2211,7 +2211,7 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
           independent_approval=False,owners=None,provenance_writes=True,identity_names=None,
           field_history=None,git_observation=None,standards_same_party_pair=None,
           standards_active_person=None,include_standards=True,include_lookup_hint=False,
-          warm_scores=None,score_scope=None,score_own_actors=None):
+          warm_scores=None,score_scope=None,score_own_actors=None,web_items=False):
     if type(offset) is not int or offset<BRIEF_ITEM_OFFSET_MIN or type(limit) is not int or not BRIEF_ITEM_LIMIT_MIN<=limit<=BRIEF_ITEM_LIMIT_MAX:
         raise ValueError('Invalid unresolved-item page: --items-offset must be >= %d and --items-limit must be %d..%d' % (BRIEF_ITEM_OFFSET_MIN,BRIEF_ITEM_LIMIT_MIN,BRIEF_ITEM_LIMIT_MAX))
     issue=task_row(rows,task);state=checkpoint_state(issue);current=state['current'];invalid=state['invalid']
@@ -2572,6 +2572,20 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
         result['resolved']={'items':p['resolved'][:limit],
                             'pointer_items':pointers.item_pointers(p['resolved'][:limit],'evidence'),
                             'total':len(p['resolved']),'omitted':max(0,len(p['resolved'])-limit)}
+    if web_items and p is not None and len(items)>limit and offset==0:
+        # The web template carries all unresolved items. Keep the displayed
+        # resolved items and their pointer budget exactly as on the short page.
+        if governance is None and journal is not None and needs_requirement_governance((items,'source')):
+            import requirement_governance
+            try:
+                governance=requirement_governance.snapshot(journal,project)
+            except (ValueError,OSError):
+                pass
+        carry=ContextPointers(rows,project,operators,governance=governance)
+        if description:
+            carry.item_pointers(description,'text')
+        result['web_unresolved']=dict(items=items,next_offset=None,total=len(items),
+                                      pointer_items=carry.item_pointers(items,'source'))
     if p is not None and not counted:
         # The brief states plainly WHY no direction is outstanding (kittrial-5bb.284):
         # a reader must not infer an unacknowledged instruction from a count that the
@@ -4089,7 +4103,7 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
             'invalid_checkpoint_comments':state['invalid'][:5],
             'evidence':{'history':'history '+task,'checkpoint_entry':task+'-c'+str(c['id'])}}
 
-def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,*,web_limit=None,web_budget=None,
+def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,*,web_limit=None,web_budget=None,web_items=False,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
             standards_same_party_pair=None,standards_active_person=None,authority_state=None,score_scope=None,
             score_context=None,score_own_actors=None,overview_cache=None):
@@ -4262,7 +4276,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          git_observation=git_observation,
                          standards_same_party_pair=standards_same_party_pair,
                          standards_active_person=standards_active_person,
-                         include_standards=not a.no_standards,
+                         include_standards=not a.no_standards,web_items=web_items,
                          warm_scores=warm_scores,score_scope=score_scope,score_own_actors=score_own_actors)
             return json.dumps(result,ensure_ascii=False,indent=2)+'\n' if a.json else format_brief(result)
         if action=='history':

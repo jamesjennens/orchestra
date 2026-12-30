@@ -3819,6 +3819,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             return {'returncode':0,'stdout':briefing_execute(root,path,name,actor,action,args,request.get('attachments',{}),runner,
                                                              web_limit=web_limit,
                                                              web_budget=_history_wire_budget(run_warnings),
+                                                             web_items=(action=='brief' and authority_config is not None
+                                                                        and key_projects is None and key_principal is None
+                                                                        and request.get('web_brief_items') is True),
                                                              operators=brief_operators,
                                                              verifiers=configured_verifiers(root),
                                                              independent_approval=rules['independent_approval'],
