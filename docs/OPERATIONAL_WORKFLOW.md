@@ -88,6 +88,28 @@ On Windows, invoke `C:\path\to\kit\beads.cmd` with the same client arguments; on
 
 Refresh generates `CURRENT.md`, `COORDINATION.md`, issue pages and journals. Do not append to or hand-edit these views on contribution branches. Put assertions, corrections and pointers in Beads, then refresh. Keep stable working rules in the project's entry-point documentation.
 
+## Agent sign-ins ending soon
+
+On the service host, run `python3 admin.py --root "$RUNTIME" agent-credentials-ending --days 14`.
+The command can run while the web service is up. It uses the configured HTTP state path or the
+runtime's `http-state.json` by default. Use `--state` to supply the service's explicit state path.
+The JSON contains one item per enabled agent whose last working key ends within the requested
+number of days. Each item gives the agent name, owner username, end in UTC and warning level.
+A failed read exits nonzero and explains the failure on stderr.
+
+For an hourly list, use the command's successful JSON output to print one line per agent.
+
+```sh
+ending=$(python3 admin.py --root "$RUNTIME" agent-credentials-ending --days 14) || exit $?
+printf '%s\n' "$ending" | python3 -c '
+import json
+import sys
+
+for row in json.load(sys.stdin):
+    print("{agent} ({owner}) ends {end} [{level}]".format(**row))
+'
+```
+
 ## Six independent lifecycle facts
 
 See [lifecycle write routes](LIFECYCLE_RAW_WRITES.md) for the contributor raw

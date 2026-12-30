@@ -4922,16 +4922,17 @@ An installation superuser can select and save a profile in **People & access**.
 | Setting | Home | Office |
 | --- | --- | --- |
 | `agent_credential_days` | 365 | 30, subject to an explicit legacy launch lifetime |
-| `agent_credential_warning_days` | 14 | 7 |
-| `agent_credential_urgent_days` | 3 | 0, off |
+| `agent_credential_warning_days` | 14 | 14 |
+| `agent_credential_urgent_days` | 3 | 3 |
 | `agent_credential_extend_all` | on | off |
 | `revoke_agent_credentials_on_account_change` | off | on |
 
 The saved versioned policy takes precedence. Before the first save, an explicit
 `--agent-credential-days DAYS` or Office `"agent_credential_days"` takes precedence over
-the selected profile’s lifetime. An explicit `30` is an override. A shorter legacy
-lifetime also caps its warning band. After a save, later differing launch options generate
-a startup warning. Use **People & access** or the policy PATCH to change the saved values.
+the selected profile’s lifetime. An explicit `30` is an override. Both profiles warn at
+14 days and mark warnings urgent at 3 days before the first save. After a save, differing
+launch options generate a startup warning. Use **Administration → People & access →
+Agent credential policy** or the policy PATCH to change the saved values.
 
 `GET /v1/admin/agent-credential-policy` returns the effective `policy`, including its
 profile and source. `PATCH` accepts a profile or any of the five settings with a printable
@@ -4949,8 +4950,7 @@ values together in the state and audit.
 
 Worker credentials, sessions, reset values and keys already issued keep their deadlines.
 The common issuance path applies the effective lifetime to agent creation, new keys,
-rotation and both invite flows. The shared switches supply the installation defaults
-for the Agents table and account-change controls.
+rotation and both invite flows. The account-change switch supplies the default for account-change controls.
 
 Each new agent key stores its monotone expiry and raw-clock deadline in the existing
 credential row, along with `agent_written_raw`, the raw clock of its most recent
@@ -5018,27 +5018,26 @@ revoked or suspended keys.
 
 The Agents page and the owner’s project settings show expiry, the applicable warning
 band and **Extend existing credential**. Warnings use the earlier remaining time on the
-monotone and raw clocks. Home shows warnings at 14 days and marks them urgent at three
-days. Office retains its seven-day indicator by default. Existing credential views can
-carry `agent_credential_warning_days`, `agent_credential_urgent_days` and `expiry_warning`
-when Home, a customized saved warning policy or a shorter legacy Office lifetime is
-active. A shorter legacy Office lifetime caps the display threshold and keeps the
-Office indicator. It does not add a My work attention entry. A credential’s new
-warning fields are scoped to its own expiry. The existing owner and project-owner views carry
-their permitted expiry data in the same response.
+monotone and raw clocks. Saved warning thresholds apply as set, including 7 warning days
+and 0 urgent days. Setting warning days to zero turns off expiry warnings, which the
+service says at startup and the Agents page tells a superuser.
 
-**My work** includes the current warnings for the agent’s owner and, within existing
-installation management access, the PM signed in as a superuser. One entry is shown per
-live credential. The entry clears when extension moves it outside the warning window or
-the key stops working.
-Issuing a new secret is a separate action for the agent's own account or a
-superuser; it retains the existing scope confirmation/widening rules and the
-20 working / five retained dead credential bounds. Extension makes no new key.
-`GET /v1/sessions/current` adds `credential_expiry` for an agent credential, and so
-does `GET /v1/agents/me` for the calling credential itself (the same secret-free shape,
-plus its `expires_soon`). That new expiry field answers only the calling credential; the
-same `GET /v1/agents/me` answer's `agent.credentials` list already shows the agent's own
-sibling credentials, as it did before this field existed. The `401` at credential
+**My work** lists an agent once for its owner and for a superuser when its last working
+key is in the warning window. A key ending sooner may still warn the agent that calls
+with it. Disabled agents and revoked or suspended keys are excluded from these warnings.
+Host operators can check the [sign-ins ending soon](OPERATIONAL_WORKFLOW.md#agent-sign-ins-ending-soon)
+while the service runs.
+
+Issuing a new secret is a separate action for the agent's own account or a superuser.
+It retains the existing scope confirmation rules and the bounds of 20 working and five
+retained dead credentials.
+
+`GET /v1/sessions/current`, `GET /v1/agents/me`, `GET /v1/agents/me/next` and
+`GET /v1/agents/me/wait` return the calling agent key's secret-free
+`credential_expiry`. While that key is in the warning window, HTTP responses also
+carry `Orchestra-Key-Ends: <UTC time>; level=warning` or `level=urgent`. The service
+reads this warning when it sends the response, including for a replay. The HTTP CLI
+prints it once per command on stderr. The `401` at credential
 expiry and revocation names who can act - an owner can extend an agent credential
 before it expires, and after it expires the owner's account or a superuser issues a new
 secret - and names no other credential. A stored expiry is capped at 366 days from the
