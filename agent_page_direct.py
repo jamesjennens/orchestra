@@ -287,10 +287,18 @@ def parse_answer(text):
     return found
 
 
+#: A database time bd export can write: from the year 1000 on, whole seconds (a fraction of zeros only).
+WHEN = re.compile(r'[1-9]\d{3}' + SECOND.pattern[5:] + r'(?:\.0+)?', re.ASCII)
+
+
 def _when(value):
-    """'YYYY-MM-DD HH:MM:SS[.ffffff]' -> 'YYYY-MM-DDTHH:MM:SSZ', as bd export writes it."""
-    if not isinstance(value, str) or len(value) < 19:
+    """'YYYY-MM-DD HH:MM:SS[.000000]' -> 'YYYY-MM-DDTHH:MM:SSZ', as bd export writes it; None stays None.
+
+    bd export fails on a year below 1000, and a fraction that is not zero would be lost: either is a ValueError."""
+    if value is None:
         return value
+    if not isinstance(value, str) or not WHEN.fullmatch(value):
+        raise ValueError('Not a time bd export writes')
     return value[:10] + 'T' + value[11:19] + 'Z'
 
 
