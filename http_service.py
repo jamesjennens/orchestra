@@ -10008,19 +10008,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.service.offer_activity()
 
     def _warning_expiry_view(self, principal, moment=None):
-        try:
-            return self._credential_expiry_view(principal, moment=moment)
-        except Exception:
-            return None
+        return self.service.optional_warning(self._credential_expiry_view, principal, moment=moment)
 
     def _key_ends_header(self):
         # Compute the optional header before starting the reply, including for a stored replay.
         try:
-            expiry = self._credential_expiry_view(getattr(self, '_principal', None))
+            expiry = self._warning_expiry_view(getattr(self, '_principal', None))
             if expiry and expiry['expiry_warning'] and expiry['expires_at']:
                 return '%s; level=%s' % (expiry['expires_at'], expiry['expiry_warning'])
         except Exception:
-            pass
+            self.service.warning_health(True)
         return None
 
     def _send_json(self, status, body):
@@ -12438,7 +12435,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     'create' if getattr(self.backend, 'PROJECT_CREATE', 'create') == 'create' else
                     'register' if principal.superuser and principal.via != 'credential' else 'operator-only')}
         if principal.credential_id:
-            expiry = self._credential_expiry_view(principal)
+            expiry = self._warning_expiry_view(principal)
             if expiry is not None:
                 body['credential_expiry'] = expiry
         # Additive (kittrial-5bb.330): a browser session also reads the installation's idle
@@ -15392,7 +15389,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         # extension read this route, and the read caps the stored expiry at 366 days from
         # issuance (item 4). No new disclosure: it is the caller's credential only, never
         # another credential's.
-        expiry = self._credential_expiry_view(ctx.principal, moment=moment)
+        expiry = self._warning_expiry_view(ctx.principal, moment=moment)
         if expiry is not None:
             body['credential_expiry'] = expiry
             body['expires_soon'] = bool(expiry.get('expires_soon'))
@@ -17149,13 +17146,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             # kittrial-5bb.592 r5 (PM e): complete is false when any project on this page took the work path instead
             # of the direct read (no usable index yet, a guard that moved, or a failed read); the web page shows it.
             fallback = getattr(self, '_agents_page_fallback', None) or []
-            policy = self.service.agent_credential_policy(
-                read_extend_all=getattr(self.backend, 'get_agent_credential_extend_all', None))
+            try:
+                policy = self.service.agent_credential_policy(
+                    read_extend_all=getattr(self.backend, 'get_agent_credential_extend_all', None))
+            except ValueError:
+                self.service.warning_health(True)
+                policy = {'agent_credential_extend_all': False}
             return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
                          'extend_all_expiring': policy['agent_credential_extend_all'],
                          'complete': not fallback,
                          **({'credential_warnings_off': True}
-                            if ctx.principal.superuser and not policy['agent_credential_warning_days'] else {}),
+                            if ctx.principal.superuser and policy.get('agent_credential_warning_days') == 0 else {}),
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
                          if state['o'] + limit < total else None,
@@ -24690,7 +24691,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                      'waiting_on_you': waiting_on_you,
                      'interview_notices': interview_notices,
                      'agents': agents, 'agent_prompts': prompts,
-                     'agent_credential_warnings': self.service.agent_credential_warnings(agents),
+                     'agent_credential_warnings': self.service.optional_warning(
+                         self.service.agent_credential_warnings, agents) or [],
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}
         if getattr(self.service, 'store', None) is not None:

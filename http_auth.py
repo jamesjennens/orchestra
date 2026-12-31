@@ -2098,6 +2098,8 @@ class Service:
         self._launch_agent_credential_ttl = (None if agent_credential_days is _AGENT_LIFETIME_DEFAULT
                                              else validate_agent_credential_days(agent_credential_days) * 86400)
         stored_agent_credential_policy(self.state)
+        self._warning_lock = threading.Lock()
+        self._warnings_failed = False
         self.reset_ttl = reset_ttl
         self.idempotency_ttl = idempotency_ttl
         self.result_retention = result_retention
@@ -2231,7 +2233,8 @@ class Service:
                 raise invalid('Give a policy change reason of at most 200 printable characters')
             previous = self.agent_credential_policy()
             switch = 'agent_credential_extend_all'
-            override = read_extend_all() if previous['source'] != 'stored' and read_extend_all is not None else None
+            override = (read_extend_all() if switch not in changes and previous['source'] != 'stored'
+                        and read_extend_all is not None else None)
             if override is not None:
                 previous[switch] = override is True
             try:
@@ -4488,35 +4491,74 @@ class Service:
 
     AGENT_CREDENTIAL_WARNING_FIELDS = ('agent_credential_warning_days', 'agent_credential_urgent_days', 'expiry_warning')
 
+    def warning_health(self, failed):
+        with self._warning_lock:
+            if self._warnings_failed == failed:
+                return
+            self._warnings_failed = failed
+            try:
+                print('Agent sign-in warnings unavailable.' if failed else 'Agent sign-in warnings restored.',
+                      file=sys.stderr, flush=True)
+            except Exception:
+                pass  # Logging must not cost the response either.
+
+    def optional_warning(self, read, *args, **kwargs):
+        try:
+            result = read(*args, **kwargs)
+        except Exception:
+            self.warning_health(True)
+            return None
+        if result is not None:  # A session without an agent key proves nothing about recovery.
+            self.warning_health(False)
+        return result
+
+    def _credential_end(self, credential):
+        try:
+            end = credential.get('expires_at')
+            if not http_authority._finite_clock(end):
+                return None
+            if credential.get('agent_id'):
+                end = self.credential_effective_expiry(credential)
+                if 'agent_raw_expires_at' in credential or credential.get('issued_raw') is not None:
+                    stamp = credential.get('agent_raw_expires_at', credential.get('issued_raw'))
+                    if not http_authority._finite_clock(stamp):
+                        return None
+                    end = min(end, self.agent_credential_raw_deadline(credential, self.credential_ttl))
+            if 1 <= time.gmtime(end).tm_year <= 9999:
+                return now_iso(end)
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+        return None
+
+    def _credential_status(self, credential, moment, working, raw_moment):
+        if working is None:
+            working = self._credential_live(credential, moment, raw_moment=raw_moment)
+        view = {'id': credential['id'], 'expires_at': self._credential_end(credential),
+                'working': bool(working), 'revoked': bool(credential.get('revoked')), 'expires_soon': False}
+        if isinstance(credential.get('suspended'), dict):
+            view['suspended'] = {'at': credential['suspended'].get('at'), 'reason': credential['suspended'].get('reason')}
+        return view
+
+    def _shown_expiry(self, credential, moment, working=None, raw_moment=None):
+        expiry = self.optional_warning(self.agent_credential_expiry_view, credential, moment=moment,
+                                       working=working, raw_moment=raw_moment)
+        return expiry if expiry is not None else self._credential_status(credential, moment, working, raw_moment)
+
     def agent_credential_expiry_view(self, credential, moment=None, *, policy=None, working=None, raw_moment=None):
         """Secret-free expiry metadata, also safe for a project's owner controls."""
         moment = self._expiry_now() if moment is None else moment
         policy = self.agent_credential_policy() if policy is None else policy
-        if working is None:
-            working = self._credential_live(credential, moment, raw_moment=raw_moment)
-        expires = self.credential_effective_expiry(credential)
-        deadline = expires if isinstance(expires, (int, float)) and \
-            not isinstance(expires, bool) else None
-        remaining = None
-        if working and deadline is not None:
-            raw_now = self._raw_now() if raw_moment is None else raw_moment
-            remaining = self.agent_credential_time_left(credential, moment, raw_now, self.credential_ttl)
-            raw_deadline = self.agent_credential_raw_deadline(credential, self.credential_ttl)
-            if raw_deadline is not None:
-                deadline = min(deadline, raw_deadline)
+        view = self._credential_status(credential, moment, working, raw_moment)
         warning = policy['agent_credential_warning_days']
         urgent = policy['agent_credential_urgent_days']
-        soon = bool(working and remaining is not None and warning and remaining <= warning * 86400)
-        view = {'id': credential['id'], 'expires_at': now_iso(deadline) if deadline is not None else None,
-                'working': bool(working), 'revoked': bool(credential.get('revoked')), 'expires_soon': soon}
         level = None
-        if soon:
-            level = 'urgent' if urgent and remaining <= urgent * 86400 else 'warning'
+        if view['working'] and view['expires_at'] and warning:
+            raw_now = self._raw_now() if raw_moment is None else raw_moment
+            remaining = self.agent_credential_time_left(credential, moment, raw_now, self.credential_ttl)
+            if remaining <= warning * 86400:
+                level = 'urgent' if urgent and remaining <= urgent * 86400 else 'warning'
         view.update(agent_credential_warning_days=warning, agent_credential_urgent_days=urgent,
-                    expiry_warning=level)
-        # kittrial-5bb.607 r2 (item 3b): suspended is its own state, never shown as expired.
-        if isinstance(credential.get('suspended'), dict):
-            view['suspended'] = {'at': credential['suspended'].get('at'), 'reason': credential['suspended'].get('reason')}
+                    expiry_warning=level, expires_soon=level is not None)
         return view
 
     def agent_credential_warnings(self, agents):
@@ -4558,15 +4600,11 @@ class Service:
                 'label': credential['label'], 'scopes': list(credential['scopes']),
                 'actor': credential.get('actor'), 'revoked': credential['revoked'],
                 'created_at': credential['created_at'], 'last_used': last_used,
-                'expires_at': now_iso(credential['expires_at'])}
+                'expires_at': None}
         if credential.get('agent_id'):
-            try:
-                view.update(self.agent_credential_expiry_view(
-                    credential, moment=moment, working=working, raw_moment=raw_moment))
-            except Exception:
-                # Next also embeds the agent view. Its baseline credential fields can
-                # still be sent when the optional expiry enrichment fails.
-                pass
+            view.update(self._shown_expiry(credential, moment, working, raw_moment))
+        else:
+            view['expires_at'] = self._credential_end(credential)
         # A revoke that stated the key was compromised names when (kittrial-5bb.669): the one
         # fact the scores fold lists voids by.
         if credential.get('compromised_at'):
@@ -5687,7 +5725,7 @@ class Service:
             'last_seen_at': self._agent_last_seen(agent),
         }
         shown = {c['id'] for c in self._agent_credentials_shown(agent, moment=moment)}
-        view['credentials'] = [self.agent_credential_expiry_view(c, moment=moment)
+        view['credentials'] = [self._shown_expiry(c, moment)
                                for c in self._agent_credentials(agent) if c['id'] in shown]
         if project_id is not None:
             # Whether this agent coordinates THIS project (kittrial-5bb.209): who granted it and

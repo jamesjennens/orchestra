@@ -14230,7 +14230,10 @@ def agent_credentials_ending(root, state_path, days):
                            stored_agent_credential_policy, validate_agent_credential_days)
     from http_authority import CREDENTIAL_TTL_SECONDS, clock_state, load_state_document
 
-    validate_agent_credential_days(days)
+    try:
+        validate_agent_credential_days(days)
+    except ValueError as error:
+        raise ValueError(str(error).replace('agent_credential_days', '--days')) from None
     try:
         path, _ = resolve_http_state_path(root, state_path, strict=True)
         if path is None:
@@ -14247,8 +14250,16 @@ def agent_credentials_ending(root, state_path, days):
         except FileNotFoundError:
             pass  # Older state can predate the auth clock sidecar.
         else:
-            with contextlib.closing(sqlite3.connect(records.resolve().as_uri() + '?mode=ro', uri=True)) as db:
-                moment = max(raw, clock_state(db)['high_water'] or raw)
+            uri = records.resolve().as_uri() + '?mode=ro'
+            wal = records.with_name(records.name + '-wal')
+            # Only a WAL-aware read sees a live writer's uncheckpointed clock.
+            live = wal.exists()
+            if not live:
+                with contextlib.closing(sqlite3.connect(uri + '&immutable=1', uri=True)) as db:
+                    moment = max(raw, clock_state(db)['high_water'] or raw)
+            if live or wal.exists():
+                with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+                    moment = max(raw, clock_state(db)['high_water'] or raw)
         # Policy validation uses the same reader as the service and never constructs a Store.
         policy = stored_agent_credential_policy(state)
     except (OSError, ValueError, RecursionError, sqlite3.Error):
@@ -14259,7 +14270,7 @@ def agent_credentials_ending(root, state_path, days):
               else policy['agent_credential_urgent_days'])
     by_agent = {}
     for key in state['credentials'].values():
-        if not isinstance(key, dict):
+        if not isinstance(key, dict) or not isinstance(key.get('id'), str):
             raise ValueError('Cannot read credentials in the web service state')
         if isinstance(key.get('agent_id'), str) and key.get('project_id') is None:
             by_agent.setdefault(key['agent_id'], []).append(key)
