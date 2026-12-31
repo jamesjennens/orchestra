@@ -8598,7 +8598,7 @@ class EndpointBackend:
             if prepared is not None and isinstance(guard, list) and len(guard) == 1 and \
                     direct.working_set_clean(answer, pid):
                 path, database, fingerprint = candidates[pid]
-                prepared[pid] = (path, database, fingerprint, clock, guard)
+                prepared[pid] = (path, database, fingerprint, clock, guard, started)
 
         def write_built(pid, guard, kept):
             path, database, fingerprint = candidates[pid]
@@ -8633,7 +8633,7 @@ class EndpointBackend:
                 write_built(pid, guard, kept)
         for pid, _database in chosen:
             guard = answer.get('%s/guard' % pid)
-            if not direct.guard_matches(index[pid], guard):
+            if not direct.guard_matches(index[pid], guard, direct.working_set_clean(answer, pid)):
                 prepare(pid)
                 continue
             try:
@@ -8668,21 +8668,23 @@ class EndpointBackend:
         except (direct.DirectReadFailed, KeyError, IndexError, TypeError, ValueError):
             self._direct_read_failed(started)
             return {}
-        return {pid: (path, database, fingerprint, clock, answer.get('%s/guard' % pid))
+        return {pid: (path, database, fingerprint, clock, answer.get('%s/guard' % pid), started)
                 for pid, (path, database, fingerprint) in candidates.items()
                 if isinstance(answer.get('%s/guard' % pid), list) and len(answer['%s/guard' % pid]) == 1
                 and direct.working_set_clean(answer, pid)}      # r10 (GLM MUST-1), as agent_page_direct's prepare
 
     def agent_page_record(self, prepared, snapshot):
-        """After the work path read a project: write its index from that read's kept closed rows."""
+        """After the work path read a project: write its index from that read's kept closed rows. Its T and guard are the
+        batch's, from before that read; its ``until`` is now, as the batch's clock and the time since (kittrial-c3rh)."""
         import agent_page_direct as direct
-        path, database, fingerprint, clock, guard = prepared
+        path, database, fingerprint, clock, guard, started = prepared
         if not isinstance(snapshot, dict) or not snapshot.get('complete'):
             return
         kept = [item.get('id') for item in snapshot.get('items') or []
                 if isinstance(item, dict) and item.get('status') == 'closed' and isinstance(item.get('id'), str)]
         try:
-            direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
+            direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint,
+                                                      later=time.monotonic() - started))
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
