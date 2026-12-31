@@ -60,3 +60,66 @@ class SignIns(unittest.TestCase):
 
     def test_row_date(self):
         self.check_case('row')
+
+    def test_expiry_order(self):
+        self.check_case('expiryOrder')
+
+    def test_uncertain(self):
+        self.check_case('uncertain')
+
+    def test_suspended(self):
+        self.check_case('suspended')
+
+    def test_overflow(self):
+        self.check_case('overflow')
+
+    def test_bad_scopes(self):
+        self.check_case('badScopes')
+
+    def test_retry(self):
+        self.check_case('retry')
+
+    def test_session(self):
+        self.check_case('session')
+
+    def test_single_failure(self):
+        self.check_case('singleFailure')
+
+    def test_single_pending(self):
+        self.check_case('singlePending')
+
+    def test_unmanaged(self):
+        self.check_case('unmanaged')
+
+    def test_advice(self):
+        self.check_case('advice')
+
+    def test_revoke_warnings(self):
+        self.check_case('revokeWarnings')
+
+    def test_urgency(self):
+        self.check_case('urgency')
+
+    def test_dates(self):
+        self.check_case('dates')
+
+    def test_skew(self):
+        self.check_case('skew')
+
+    def test_unanswered(self):
+        self.check_case('unanswered')
+
+    def test_focus(self):
+        self.check_case('focus')
+
+    def test_missing_owners(self):
+        self.check_case('missingOwners')
+
+    def test_hidden(self):
+        self.check_case('hidden')
+
+    def test_disabled(self):
+        self.check_case('disabled')
+
+    def test_future_end(self):
+        self.check_case('futureEnd')
