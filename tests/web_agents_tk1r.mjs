@@ -112,6 +112,7 @@ const page = {
       agent('Dove', [key('three')], 'other'), { ...agent('off', [key('off')]), enabled: false }], { admin: true, extend: true });
     assert.match(summary(p).textContent, /3 sign-ins end soon, the first on /);
     assert.deepEqual(times(summary(p)), [at(8)]);
+    assert.deepEqual([...summary(p).children].map(e => e.tagName), ['SPAN', 'BUTTON']);   // one flowing text, one button
     assert.equal(action(p, 'extend-all-expiring').textContent, 'Extend all expiring (3)');
     await tick(p).dispatch('click');
     assert.deepEqual(checked(p), ['Dove', 'Finch']);

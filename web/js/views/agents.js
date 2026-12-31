@@ -954,13 +954,14 @@ export async function list(ctx) {
     }
     const names = ownersNamed(others);
     return h('div', { class: 'banner', 'data-ending-soon': '', role: 'status' },
-      !count ? 'Sign-ins end soon. ' : null,
+      // .banner lays its children out side by side: the sentences go in as one of them.
+      h('span', null, !count ? 'Sign-ins end soon. ' : null,
       count ? [count === 1 ? '1 sign-in ends soon' : `${count} sign-ins end soon`,
         first === null ? null : [', the first on ', calendarTime(new Date(first).toISOString())], '. '] : null,
       hidden ? `${hidden} more ${hidden === 1 ? 'is' : 'are'} hidden by the filters. ` : null,
       [...byOwner.values()].map((n, i) => n === 1 ? `1 belongs to ${names[i]}, who can extend it. ` :
         `${n} belong to ${names[i]}, who can extend them. `),
-      blocked ? (blocked === 1 ? "1 can't be extended; issue a new one. " : `${blocked} can't be extended; issue new ones. `) : null,
+      blocked ? (blocked === 1 ? "1 can't be extended; issue a new one. " : `${blocked} can't be extended; issue new ones. `) : null),
       count ? h('button', { type: 'button', disabled: Boolean(extending), onclick: () => {
         selected.clear();
         for (const t of targets) selected.add(t.agent.id);

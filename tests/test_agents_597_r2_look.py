@@ -26,8 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_agents_597_look as look  # noqa: E402
 
 #: Tall enough that nothing scrolls the page: --screenshot draws from the document's top, so on a scrolled page the fixed
-#: panel would be drawn lower than a reader sees it. On a phone the table starts below the first screen.
-SIZES = ((1280, 1150), (1440, 1150), (390, 1800))
+#: panel would be drawn lower than a reader sees it. On a phone the table starts below the first screen. The line about
+#: sign-ins that end soon stands above the table, so the desktop windows are 50 taller than the table alone needs.
+SIZES = ((1280, 1200), (1440, 1200), (390, 1800))
 THEMES = ('light', 'dark')
 COUNTS = (0, 5, 200)
 
