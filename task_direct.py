@@ -223,8 +223,8 @@ def read(root, project, task, *, catalogs=True):
     start = time.monotonic()
     previous = signal.signal(signal.SIGALRM, _expire)
     try:
-        signal.setitimer(signal.ITIMER_REAL, 1.90)
-        return _read(root, project, task, catalogs, start + 1.85)
+        signal.setitimer(signal.ITIMER_REAL, briefing.DIRECT_TASK_READ_SECONDS + 0.05)
+        return _read(root, project, task, catalogs, start + briefing.DIRECT_TASK_READ_SECONDS)
     except _Expired:
         return None
     finally:

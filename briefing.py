@@ -27,9 +27,13 @@ def _history_json(text):
     return record_json.loads(text, object_pairs_hook=_unique_object)
 
 
+#: The one limit of a direct read of one task (the task page's read and the history read): a large task needs
+#: several seconds, and a read that fails after all then costs up to this much more than the slow way alone
+#: (kittrial-tu4j).
+DIRECT_TASK_READ_SECONDS = 8
 # Leave time for process teardown, decoding and validation on a failed read.
-_HISTORY_CLIENT_SECONDS = 1.65
-_HISTORY_READ_SECONDS = 1.85
+_HISTORY_CLIENT_SECONDS = DIRECT_TASK_READ_SECONDS - 0.20
+_HISTORY_READ_SECONDS = DIRECT_TASK_READ_SECONDS
 
 
 def _history_query(database, task, *, commit=True):
