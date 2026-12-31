@@ -17,6 +17,7 @@ from test_lifecycle import NativeStore
 import test_reference_records as refs
 import test_capability_records as caps
 import test_proposal_records as proposals
+import test_coordinator_rules_endpoint as helpers
 
 
 def fixture():
@@ -203,14 +204,88 @@ class CornerCases(unittest.TestCase):
 
     def test_pointer_discovery_skips_non_pointer_chains_and_handles_escapes(self):
         import task_direct
-        task = fixture()[0]
-        escaped = dict(task, comments=[dict(c, text=c['text'].replace('task:', r't\u0061sk:'))
-                                       for c in task['comments']])
-        self.assertEqual(task_direct._pointers(escaped, PROJECT), ({'trial-linked', 'trial-absent'}, {'linked'}))
+        # The only pointer of the only checkpoint is written with an escape, so no plain token is there to find.
+        for plain, spelled, found in (('task:trial-linked', r't\u0061sk:trial-linked', ({'trial-linked'}, set())),
+                                      ('decision:trial-linked', r'decision\u003atrial-linked', ({'trial-linked'}, set())),
+                                      ('comment:linked', r'c\u006fmment:linked', (set(), {'linked'}))):
+            with self.subTest(spelled=spelled):
+                data = rows()
+                save_cp(data, 'point', open_items=[dict(blocker(), source=plain)])
+                self.assertEqual(task_direct._pointers(data[0], PROJECT), found)
+                escaped = dict(data[0], comments=[dict(c, text=c['text'].replace(plain, spelled))
+                                                  for c in data[0]['comments']])
+                [body] = [c['text'] for c in escaped['comments'] if c['text'].startswith(b.PREFIX)]
+                self.assertIn(spelled, body)
+                for token in ('task:', 'decision:', 'comment:'):
+                    self.assertNotIn(token, body)
+                self.assertEqual(task_direct._pointers(escaped, PROJECT), found)
         simple = rows()
         save_cp(simple, 'point', open_items=[dict(blocker(), source='plain text')])
         with patch.object(b, 'checkpoint_state', side_effect=AssertionError('chain parsed twice')):
             self.assertEqual(task_direct._pointers(simple[0], PROJECT), (set(), set()))
+
+    def test_only_pointer_and_label_characters_enter_the_query(self):
+        """Every value that is put between quotes in a query passes _quoted (M-P1)."""
+        import task_direct
+        self.assertEqual(task_direct._quoted({'pp-b', 'a.b_c/d#e:f'}), "'a.b_c/d#e:f','pp-b'")
+        for bad in ("pp-a'", "x' OR '1", "'", 'a"b', 'a`b', 'a\\', 'a b', 'a;b', 'a\n', 'a,b', 'a(b', '紙', '', 'x' * 201):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                task_direct._quoted({'pp-b', bad})
+        with self.assertRaises(ValueError):
+            task_direct._quoted(set())
+
+    def test_a_pointer_asks_for_every_kind_of_record_anchor(self):
+        """A pointer may name any record anchor; without its records it would read as an ordinary task (M-P3)."""
+        import task_direct
+        from reserved_comments import RECORD_ANCHOR_LABELS
+        data = rows()
+        plain = task_direct._related_sql('pp', data, PROJECT, TASK)
+        self.assertNotIn("'open-item'", plain)               # no pointer: only the catalogs of the page
+        save_cp(data, 'point', open_items=[dict(blocker(), source='task:trial-anchor')])
+        asked = task_direct._related_sql('pp', data, PROJECT, TASK)
+        self.assertIn('open-item', RECORD_ANCHOR_LABELS)
+        for label in RECORD_ANCHOR_LABELS:
+            self.assertIn("'%s'" % label, asked)
+
+    def client(self, owners, environment):
+        """One task read against a client that answers at once; the rows and the call that started the client."""
+        import agent_page_direct as direct
+        import task_direct
+        from test_history_direct import answer
+        empty = b'related\ncomment_id,issue_id,author,created_at,size,text\n'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / 'deployment.private.json').write_text(json.dumps(dict(port='9876', password='synthetic')))
+            proc = Mock()
+            proc.communicate.return_value = (b'finished\ncomplete\n', b'')
+            proc.returncode = 0
+            with patch.object(direct, 'project_database', return_value='pp'), \
+                    patch.object(direct, 'database_owners', return_value=owners), \
+                    patch('admin.environment', return_value=environment), \
+                    patch.object(task_direct, '_read_until', side_effect=[answer(), empty, b'correction\nflag\n']), \
+                    patch('subprocess.Popen') as popen:
+                popen.return_value.__enter__.return_value = proc
+                return b._direct_task_rows(path, 'pp', 'pp-a'), popen
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux direct client')
+    def test_a_database_that_is_not_this_project_s_alone_is_not_read(self):
+        """A database that two projects name, or another one's, is left to the export (M-P5)."""
+        environment = dict(DOLT_CLI_PASSWORD='synthetic')
+        self.assertEqual(self.client({'pp': ['pp']}, environment)[0][0]['id'], 'pp-a')
+        for owners in ({'pp': ['pp', 'pq']}, {'pp': ['pq']}, {'pq': ['pp']}, {}):
+            with self.subTest(owners=owners):
+                result, popen = self.client(owners, environment)
+                self.assertIsNone(result)
+                popen.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux direct client')
+    def test_the_client_gets_the_password_under_one_name_only(self):
+        """No second variable, and no argument, carries the password to the client (M-P6)."""
+        result, popen = self.client({'pp': ['pp']}, dict(DOLT_CLI_PASSWORD='synthetic-word', COPY='synthetic-word',
+                                                         OTHER='keep'))
+        self.assertIsNotNone(result)
+        self.assertEqual(popen.call_args.kwargs['env'], dict(DOLT_CLI_PASSWORD='synthetic-word', OTHER='keep'))
+        self.assertNotIn('synthetic-word', ' '.join(popen.call_args.args[0]))
 
     def test_bad_catalog_or_duplicate_comment_cannot_change_pointer_visibility(self):
         import task_direct
@@ -244,3 +319,73 @@ class CornerCases(unittest.TestCase):
                     writer.writerow(fields)
             current = b._decode_history(stream.getvalue().encode(), 'pp', 'pp-a', float('inf'))
             self.assertEqual(prev, current)
+
+
+@unittest.skipUnless(sys.platform == 'linux' and helpers.fixture.BD, 'Linux with real bd and dolt')
+class RealBrief(helpers.RulesHelpers, unittest.TestCase):
+    """task_direct.read against the real bd and dolt: what `brief` says is what it says from the export."""
+
+    def ok(self, *args):
+        done = self.r.bd(*args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_the_direct_answer_is_the_export_s_byte_for_byte(self):
+        import task_direct
+        from reserved_comments import OPEN_ITEM_PREFIX, is_record_anchor
+        task = self.task('Direct "task", 紙')
+        targets = [self.task('Target %d' % n) for n in range(10)]
+        for n, target in enumerate(reversed(targets)):
+            self.ok('dep', 'add', task, target, '--type', 'related' if n % 3 == 0 else 'blocks')
+        # An anchor of the one family that is no catalog of the page: only the pointer brings its records.
+        anchor = self.task('Anchor')
+        self.ok('label', 'add', anchor, 'open-item')
+        self.ok('comments', 'add', anchor, OPEN_ITEM_PREFIX + '{}')
+        linked = self.task('Linked')
+        self.ok('comments', 'add', linked, 'Evidence, "quoted"\nsecond line')
+        self.ok('comments', 'add', task, 'First, "second", third\n\nrelated\nend, 紙\r\nboundary\n, last,')
+        rows = {r['id']: r for r in self.rows()}
+        self.assertTrue(is_record_anchor(rows[anchor]))
+        self.assertGreater(len(rows[task]['dependencies']), 8)
+        [evidence] = rows[linked]['comments']
+        source = 'task:%s task:%s comment:%s task:pp-absent' % (anchor, linked, evidence['id'])
+        point = dict(schema_version=1, task=task, previous=None,
+                     activity_cursor=b.activity_cursor(b.snapshot(self.rows(), 'pp', task)),
+                     source_commit='abc123', branch='work/sample', intent='Sample', acceptance='Sample',
+                     summary='Sample', next_action='Sample', open_items=[dict(blocker(), source=source)], resolved=[])
+        b.save_checkpoint(self.rows(), 'pp', task, point, 'op', lambda args: self.ok(*args), provenance_writes=True)
+
+        def answer(options, direct):
+            exports, given = [], []
+
+            def run(argv):
+                exports.append(argv)
+                return self.ok(*argv)
+            run.lifecycle_project = self.project
+            real = task_direct.read
+
+            def read(*args, **kwargs):
+                given.append(real(*args, **kwargs) if direct else None)
+                return given[-1]
+            with patch.object(task_direct, 'read', side_effect=read):
+                text = b.execute(self.root, self.project, 'pp', 'op', 'brief', [task, *options], {}, run)
+            self.assertEqual(len(given), 1)
+            if direct:
+                self.assertIsNotNone(given[0], 'the direct read was not used')
+                self.assertEqual(exports, [])
+            else:
+                self.assertEqual(exports, [['export', '--all']])
+            return text
+
+        for options in ([], ['--json'], ['--full'], ['--full', '--json']):
+            with self.subTest(options=options):
+                old, new = answer(options, False), answer(options, True)
+                self.assertEqual(new.encode('utf-8'), old.encode('utf-8'))
+        result = json.loads(answer(['--json'], True))
+        self.assertEqual((10, 2), (result['dependencies']['total'], result['dependencies']['omitted']))
+        [pointers] = [v['pointers'] for v in result['unresolved']['pointer_items'].values()]
+        self.assertEqual([p['state'] for p in pointers], ['unavailable', 'live', 'live', 'unavailable'])
+
+
+if __name__ == '__main__':
+    unittest.main()

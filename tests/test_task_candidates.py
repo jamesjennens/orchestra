@@ -119,6 +119,27 @@ class Evidence(unittest.TestCase):
         self.assertEqual(rows[-1]['id'], 'pp-a.1')
 
 
+    def test_a_correction_that_names_another_task_is_unreadable(self):
+        """A correction's comment stands on the task its binding names; the host journal alone does not say so (M-P7)."""
+        import lifecycle_voids as voids
+        import task_evidence
+        binding = dict(event_id='pp-a.1', task='pp-a', dimension='implemented', value='passed', created_by='reader',
+                       created_at='2026-01-02T03:04:05Z', payload=None, payload_sha256=None, native_sha256='a' * 64)
+        payload = dict(schema_version=1, operation='void', operation_id='void-1', actor='op', reason='Sample',
+                       evidence=['sample'], binding=binding, target_void=None)
+        text = voids.PREFIX + json.dumps(payload)
+
+        def inventory(task):
+            comment = dict(id='one', issue_id=task, author='op', text=text, created_at='2026-01-02 03:04:06')
+            return b'correction\n' + json.dumps(comment).encode().hex().encode() + b'\nflag\n'
+        journal = dict(entries={'void-1': dict(payload=payload)}, invalid=[])
+        with patch.object(voids, 'read_journal', return_value=journal):
+            _, _, found = task_evidence.corrections(inventory('pp-a'), None, time.monotonic() + 5)
+            self.assertEqual(found['void-1']['issue_id'], 'pp-a')
+            with self.assertRaisesRegex(ValueError, 'Unreadable correction'):
+                task_evidence.corrections(inventory('pp-b'), None, time.monotonic() + 5)
+
+
 class ExactCatalogText(unittest.TestCase):
     def test_check_canonical_text_once_per_revision(self):
         import capability_records

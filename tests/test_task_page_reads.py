@@ -14,6 +14,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
 import briefing as b
 import http_service as web
 import web_lifecycle
+import test_endpoint_authority_block as auth
 from test_task_projection import PROJECT, TASK, fixture
 
 
@@ -95,3 +96,39 @@ class Page(unittest.TestCase):
             self.assertEqual(rows.web_lifecycle_mark_directory, str(path))
             self.assertEqual(issue, b.task_row(host_snapshot(selected, project=path), TASK))
             run.assert_not_called()
+
+
+@auth.POSIX
+class WebItems(auth.EndpointHarness):
+    """Only the web service's own endpoint is asked for all open items in one answer (M-P8)."""
+
+    def asked(self, request=None, **options):
+        import endpoint
+        seen = []
+
+        def execute(*args, **kwargs):
+            seen.append(kwargs['web_items'])
+            return '{}\n'
+        request = dict(dict(project=auth.PROJECT, actor='reader', action='brief', args=[auth.TASK, '--no-standards'],
+                            attachments={}, web_brief_items=True), **(request or {}))
+        with patch.object(b, 'execute', side_effect=execute), \
+                patch.object(endpoint, 'key_principal_refusal', return_value=None):
+            answer = endpoint.execute(self.root, request, **options)
+        self.assertEqual(answer['returncode'], 0, answer)
+        [value] = seen
+        return value
+
+    def test_a_key_or_a_host_route_never_gets_the_web_items(self):
+        self.assertIs(self.asked(authority_config=self.config), True)
+        for options in (dict(), dict(authority_config=self.config, key_projects={auth.PROJECT}),
+                        dict(authority_config=self.config, key_principal='alice'),
+                        dict(key_projects={auth.PROJECT}, key_principal='alice')):
+            with self.subTest(options=sorted(options)):
+                self.assertIs(self.asked(**options), False)
+        for value in (1, 'true', None, False):
+            with self.subTest(value=value):
+                self.assertIs(self.asked(dict(web_brief_items=value), authority_config=self.config), False)
+
+
+if __name__ == '__main__':
+    unittest.main()
