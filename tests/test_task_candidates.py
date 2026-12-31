@@ -93,12 +93,12 @@ class Candidates(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'linux', 'Linux direct client')
     def test_slow_journal_cannot_extend_the_failed_attempt(self):
         def slow(*args):
-            time.sleep(4)
+            time.sleep(briefing.DIRECT_TASK_READ_SECONDS + 4)
             return dict(entries={}, invalid=[])
         with patch('lifecycle_voids.read_journal', side_effect=slow):
             start = time.monotonic()
             result = self.read(self.response())
-            self.assertLess(time.monotonic() - start, 2)
+            self.assertLess(time.monotonic() - start, briefing.DIRECT_TASK_READ_SECONDS + 1)
             self.assertIsNone(result)
 
 
