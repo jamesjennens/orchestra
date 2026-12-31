@@ -139,7 +139,8 @@ class ReaderTests(unittest.TestCase):
         self.assertIn("issue_type='event'", sql)
         self.assertNotIn('depends_on_status', sql)
         self.assertNotIn(self.cfg['password'], repr(args)+sql)
-        self.assertLess(kwargs['timeout'], 2)
+        self.assertLessEqual(kwargs['timeout'], briefing._HISTORY_CLIENT_SECONDS)
+        self.assertGreater(kwargs['timeout'], briefing._HISTORY_CLIENT_SECONDS - 1)
 
     def test_deployment_switch_and_platform(self):
         self.cfg['history_direct_read'] = False
@@ -172,13 +173,13 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual(json.loads(result)['total_entries'], 0)
                 run.assert_called_once_with(['export', '--all'])
 
-    def test_slow_client_is_reaped_before_two_seconds(self):
-        argv = [sys.executable, '-c', 'import time; time.sleep(5)', '--result-format', 'json']
+    def test_slow_client_is_reaped_at_the_limit(self):
+        argv = [sys.executable, '-c', 'import time; time.sleep(20)', '--result-format', 'json']
         self.run_sql.side_effect = RUN
         with patch.object(direct, 'dolt_argv', return_value=argv):
             start = time.monotonic()
             self.assertIsNone(briefing._direct_history_rows(self.root, 'pp', 'pp-a'))
-            self.assertLess(time.monotonic()-start, 2.0)
+            self.assertLess(time.monotonic()-start, briefing.DIRECT_TASK_READ_SECONDS + 1.0)
         self.run_sql.assert_called_once()
 
     def test_framing_cannot_add_comments_or_hide_bad_records(self):

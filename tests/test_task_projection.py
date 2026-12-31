@@ -143,13 +143,13 @@ class Limits(unittest.TestCase):
                 dict(port='9876', password='synthetic', history_direct_read=False)))
             with patch.object(agent_page_direct, 'project_database', return_value=PROJECT), \
                     patch.object(agent_page_direct, 'database_owners', return_value={PROJECT: [PROJECT]}):
-                for program in ("print('record_data\\nend')", "import time; time.sleep(10)"):
+                for program in ("print('record_data\\nend')", "import time; time.sleep(20)"):
                     with patch.object(agent_page_direct, 'dolt_argv', return_value=[
                             sys.executable, '-c', program, '--result-format', 'json']):
                         run = Mock(spec=[], return_value=json.dumps(rows()[0])+'\n')
                         start = time.monotonic()
                         result = b.execute(path, path, PROJECT, 'reader', 'brief', [TASK, '--json'], {}, run)
-                        self.assertLess(time.monotonic()-start, 2)
+                        self.assertLess(time.monotonic()-start, b.DIRECT_TASK_READ_SECONDS + 1.5)
                         self.assertEqual(json.loads(result)['task'], TASK)
                         run.assert_called_once_with(['export', '--all'])
 
