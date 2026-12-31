@@ -7,6 +7,7 @@ export const LIST_PAGE = 100;        // the route's MAX_PAGE (http_service.py); 
 export const LIST_MAX_PAGES = 20;    // 2000 agents; past that the page says the list is clipped
 export const SEARCH_QUERY_MS = 250;  // the search's write to the URL waits this long, as the task search does (views/project.js)
 export const IN_USE_HOURS = 24;      // an older working key used this recently may be on another machine
+export const CLOCK_SLACK_MS = 5 * 60000;  // the server's clock may be this far ahead of the browser's
 
 const credentialsOf = (raw) => (raw && Array.isArray(raw.credentials) ? raw.credentials.filter((c) => c && typeof c === 'object') : []);
 // An older service sends no `working`: then a credential that is not revoked counts.
@@ -33,7 +34,7 @@ export function signInState(c, now = Date.now()) {
   if (!works(c)) return 'ended';
   if (c.last_used == null) return 'never';
   const used = stamp(c.last_used);
-  if (used === null || used > now) return 'unknown';
+  if (used === null || used > now + CLOCK_SLACK_MS) return 'unknown';
   return now - used < IN_USE_HOURS * 3600000 ? 'in-use' : 'idle';
 }
 

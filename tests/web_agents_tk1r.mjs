@@ -45,7 +45,8 @@ const logic = {
     assert.equal(summary.first, Date.parse(at(48)));
   },
   activity() {
-    for (const [seconds, expected] of [[86399, 'in-use'], [86400, 'idle'], [86401, 'idle'], [0, 'in-use'], [-1, 'unknown']]) {
+    for (const [seconds, expected] of [[86399, 'in-use'], [86400, 'idle'], [86401, 'idle'], [0, 'in-use'],
+      [-1, 'in-use'], [-300, 'in-use'], [-301, 'unknown']]) {
       const c = key('old', { last_used: now / 1000 - seconds });
       assert.equal(bulk.signInState(c, now), expected);
       const [old] = bulk.supersededKeys(agent('one', [c, key('new', { created_at: at(-1) })]), now);
