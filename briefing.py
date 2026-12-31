@@ -2396,26 +2396,17 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
             activity['wake_summary']=wake_summary(issue,bc,activity,data)
         except StopIteration:
             activity=None
-    # Which of title, description and acceptance changed: only the tracker's version
-    # history knows (field_history.py), read ONLY when the checkpoint is stale and only
-    # here - never on a wait or next poll. ``field_history`` is the caller's bounded,
-    # read-only, cached reader; without one the section says the fields are not known.
+    # Which of title, description and acceptance changed: only the tracker's database
+    # knows (field_history.py), read ONLY when the checkpoint is stale and only here -
+    # never on a wait or next poll. ``field_history(task, moment)`` is the caller's
+    # read-only reader; without one the section says the fields are not known.
     changed_fields=[];fields_note=None
     if p is not None and stale:
         import field_history as field_versions
         if field_history is None:
             fields_note=field_versions.UNKNOWN_NOTE%'this route does not read the tracker history'
         else:
-            try:
-                history_text=field_history(task)
-            except field_versions.TooLarge:
-                history_text=False
-            except Exception:
-                history_text=None
-            if history_text is False:
-                changed_fields,fields_note=[],field_versions.TOO_LARGE_NOTE
-            else:
-                changed_fields,fields_note=field_versions.changes(history_text,issue,bc.get('created_at'))
+            changed_fields,fields_note=field_versions.changes(field_history,task,issue,bc.get('created_at'))
     section=changes_since_checkpoint(
         excluded if p is not None else data, retained_provenance(bstate) if p is not None else None,
         {'comment_id':bc['id'],'author':bc.get('author'),'timestamp':bc.get('created_at')} if p is not None else None,
@@ -4229,28 +4220,10 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                 rows=read_event_rows(run,rows=rows)
         if rows is None:rows=exported_rows(run)
         if action=='brief':
-            def field_history(task_id):
-                # One bounded read-only `bd history` per stale brief, through the read
-                # cache under the tracker's generation (kittrial-5bb.354), stopped at
-                # HISTORY_MAX_BYTES while it is read (kittrial-5bb.362); one smaller
-                # read follows a refused one, and a second refusal raises TooLarge.
+            def field_history(task_id,moment):
+                # One read-only client per stale brief (kittrial-jze1).
                 import field_history as field_versions
-                from read_cache import cached_task_history
-                def bounded(limit):
-                    argv=field_versions.command(task_id,limit)
-                    reader=getattr(run,'bounded',None)
-                    if reader is not None:
-                        return reader(argv,field_versions.HISTORY_MAX_BYTES)
-                    text=run(argv)          # a runner without a bounded read (a test double)
-                    if len(text.encode('utf-8'))>field_versions.HISTORY_MAX_BYTES:
-                        raise field_versions.TooLarge('history answer over the cap')
-                    return text
-                def fetch():
-                    try:
-                        return bounded(field_versions.HISTORY_LIMIT)
-                    except field_versions.TooLarge:
-                        return bounded(field_versions.RETRY_LIMIT)
-                return cached_task_history(root,path,task_id,fetch,name=project)
+                return field_versions.read(root,project,task_id,moment)
             import agent_scores
             # kittrial-5bb.650.4 Slice 2: the brief carries scores only from a WARM snapshot (a cold
             # one is never computed during a brief), read under the caller's lanes scope as the
