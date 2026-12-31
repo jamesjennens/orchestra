@@ -699,12 +699,12 @@ class ClockShiftGuardTests(unittest.TestCase):
         errors, summary = csr.validate_manifest(REPO_ROOT)
         self.assertEqual(errors, [], 'manifest drift errors: %s' % errors)
 
-        # Pin exact inventory counts derived from PLAN-681-r2 §3.1 table + R3/R9 updates (+1 agent_scores.py in .650.4, +1 wake_status.py in .637, +1 merge_gate.py in .750, +1 donewatch.py in .754, +1 task_writes.py in ebjl).
+        # Pin exact inventory counts derived from PLAN-681-r2 §3.1 table + R3/R9 updates (+1 agent_scores.py in .650.4, +1 wake_status.py in .637, +1 merge_gate.py in .750, +1 donewatch.py in .754, +1 task_writes.py in ebjl, +1 tools/slow_pages/task_timing.py in tu4j, -1 read_cache.py in jze1).
         self.assertEqual(summary['ast_wall_clock_readers'], 52)
-        self.assertEqual(summary['direct_compare_covered'], 31)
+        self.assertEqual(summary['direct_compare_covered'], 30)
         self.assertEqual(summary['direct_stamp_with_indirect_compare'], 1)
         self.assertEqual(summary['stamp_only_wall_clock'], 18)
-        self.assertEqual(summary['manual_probes'], 2)
+        self.assertEqual(summary['manual_probes'], 3)
         self.assertEqual(summary['indirect_compare_covered'], 4)
         self.assertEqual(summary['excluded_flag_paths'], 3)
         self.assertEqual(summary['unshifted_nested_paths'], 2)
@@ -1447,16 +1447,8 @@ class ClockShiftGuardTests(unittest.TestCase):
         manifest = csr.load_manifest(REPO_ROOT / 'tools' / 'clock_shift' / 'modules.json')
         ext_map = {e['module']: e for e in manifest['extended']}
         self.assertIn('tests.test_changes_since_checkpoint', ext_map)
-        self.assertIn('read_cache.py', ext_map['tests.test_changes_since_checkpoint'].get('covers', []))
-        f4_ids = [
-            'tests.test_changes_since_checkpoint.TheHistoryReadIsBoundedCase.test_an_aged_history_file_is_pruned_even_when_few_files_exist',
-            'tests.test_changes_since_checkpoint.TheHistoryReadIsBoundedCase.test_the_history_cache_is_pruned_by_age_and_count',
-            'tests.test_changes_since_checkpoint.TheReadIsReadOnlyCase.test_the_cache_serves_one_generation_and_refuses_a_tampered_file',
-        ]
-        for f4_id in f4_ids:
-            self.assertIn(f4_id, allowlist)
-            self.assertEqual(allowlist[f4_id]['added_in'], 'kittrial-5bb.681')
-            self.assertTrue(allowlist[f4_id]['reason'].strip())
+        # The history cache and its age limit are gone (kittrial-jze1): no entry may outlive its test.
+        self.assertEqual([], [tid for tid in allowlist if '.test_changes_since_checkpoint.' in tid])
 
     def test_f5_f6_preflight_shadowed_package_and_overflow_timeout_exit_2(self):
         """F5 & F6 pin: shadowed namespace package target and 10**310 manifest timeout both exit 2 cleanly."""

@@ -196,10 +196,9 @@
     },
     {
       "module": "tests.test_read_cache",
-      "covers": [
-        "read_cache.py"
-      ],
-      "timeout_seconds": 240
+      "covers": [],
+      "timeout_seconds": 240,
+      "note": "read_cache.py reads no wall clock any more; kept in fast as sanity coverage"
     },
     {
       "module": "tests.test_office_listener",
@@ -614,10 +613,9 @@
     },
     {
       "module": "tests.test_read_cache_real_bd",
-      "covers": [
-        "read_cache.py"
-      ],
-      "timeout_seconds": 600
+      "covers": [],
+      "timeout_seconds": 600,
+      "note": "read_cache.py reads no wall clock any more; kept in extended as sanity coverage"
     },
     {
       "module": "tests.test_task_files_ops_real_bd",
@@ -650,11 +648,9 @@
     },
     {
       "module": "tests.test_changes_since_checkpoint",
-      "covers": [
-        "read_cache.py"
-      ],
+      "covers": [],
       "timeout_seconds": 600,
-      "note": "covers read_cache.py:425 one-day history cache retention boundary (tests/test_changes_since_checkpoint.py:502, :821, :846)"
+      "note": "the history cache with its one-day limit is gone; kept in extended as sanity coverage"
     },
     {
       "module": "tests.test_wake_path_637",
@@ -692,7 +688,8 @@
   },
   "manual_probes": {
     "tools/http_rev4_probe.py": "manual HTTP rev4 probe fixture timestamps; no unit test module (:61, :79, :267)",
-    "tools/http_rev5_probe.py": "manual HTTP rev5 probe fixture timestamps; no unit test module (:123, :138, :213, :248)"
+    "tools/http_rev5_probe.py": "manual HTTP rev5 probe fixture timestamps; no unit test module (:123, :138, :213, :248)",
+    "tools/slow_pages/task_timing.py": "manual timing of the task page on a synthetic installation; utc stamp on each sample (:58), never compared"
   },
   "excluded_flag_paths": {
     "tests.test_bound_keys_only": "launches -E -s child at tests/test_bound_keys_only.py:527; -E ignores PYTHONPATH so sitecustomize.py cannot load (ssh_forced_command.py has 0 wall-clock reads)",
