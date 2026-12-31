@@ -411,11 +411,6 @@ def server_text(text):
     return TERMINAL_CONTROL.sub(lambda match: '\\x%02x'%ord(match.group())
                                 if ord(match.group())<256 else '\\u%04x'%ord(match.group()),text)
 
-def agent_key_ends_line(end, level):
-    """Format the validated HTTP sign-in warning for the command's stderr."""
-    return 'Agent sign-in ends at %s (%s).' % (end, level)
-
-
 #: What endpoint.py answers, and only that, when it was started by an interpreter too old for
 #: it: exit 2, nothing on stdout, this one line (kittrial-5bb.191).
 TOO_OLD=re.compile(r'(endpoint\.py needs Python 3\.10 or newer and was started with Python \d+\.\d+\.\d+ \([^\n]{0,400}\)\. '

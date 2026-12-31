@@ -47,10 +47,13 @@ function agentCredentialPolicyPanel(ctx, readPolicy, savePolicy) {
     if (!policy) return;
     acceptedPolicy = policy;
     const profile = field({ id: 'agent-policy-profile', label: 'Profile', type: 'select', value: policy.profile,
-      options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile applies its defaults.' });
+      options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile starts with its defaults.' });
     const custom = h('fieldset', { class: 'stack' }, h('legend', null, 'Effective settings'),
       h('div', { class: 'form-row' }, dayFields.map(([name, label, min]) => h('label', { class: 'field' }, label,
         h('input', { name, type: 'number', min, max: 366, step: 1, required: true, value: String(policy[name]) })))),
+      h('p', { class: 'small muted' },
+        'When both thresholds match the defaults, they follow changes to the lifetime, even if you chose those values. ',
+        'The first save keeps any explicit Extend all setting in the host file, even across a profile change, unless you change the switch.'),
       boolFields.map(([name, label]) => {
         const fixed = name === 'revoke_agent_credentials_on_account_change' && policy.profile === 'office';
         return h('label', { class: 'toolbar' }, h('input', { name, type: 'checkbox', checked: fixed ? true : policy[name], disabled: fixed }), label);

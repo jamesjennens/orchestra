@@ -4941,7 +4941,10 @@ can read or change the policy. The lifetime is a whole number from 1 through 366
 For a lifetime of `d` days, the default warning threshold is `min(14, d)` and the default
 urgent threshold is `min(3, max(0, warning - 1))`. A PATCH that omits both thresholds
 recalculates them for the new lifetime if the thresholds in force match the defaults.
+This also applies when you chose those exact default values yourself.
 Changing profile starts from the selected profile’s defaults and applies the same rule.
+On the first save, even when changing profile, an explicit **Extend all** setting in
+`deployment.private.json` carries over unless the request sets the switch itself.
 For example, with default thresholds, saving a lifetime of 7 days gives 7 warning days
 and 3 urgent days. Saving 45 days later gives 14 and 3 again. Custom thresholds carry over
 when the lifetime changes within a profile. A save that would make them invalid is refused.
@@ -5039,9 +5042,10 @@ agent has no working key with another scope. Disabled agents and owners, and rev
 suspended keys, are excluded from these warnings.
 A scheduled list can call `admin.py --root RUNTIME agent-credentials-ending --days 14`
 while the service runs and print one line per agent from the JSON fields `agent`, `owner`,
-`end` and `level`. The command uses the same rule for the last working key. SQLite may
-create and leave the `-wal` and `-shm` side files beside the records database if they are
-absent, which requires write access to that directory.
+`end` and `level`. The command uses the same rule for the last working key. With no
+`-wal` file, the command reads the clock without creating SQLite side files, even in
+a read-only directory. If a write-ahead log appears during that read, the command
+reads the clock again using SQLite’s normal read-only connection for a live service.
 
 Issuing a new secret is a separate action for the agent's own account or a superuser.
 It retains the existing scope confirmation rules and the bounds of 20 working and five
@@ -5053,8 +5057,9 @@ retained dead credentials.
 signed-in agent key also carry `Orchestra-Key-Ends: <UTC time>; level=warning` or
 `level=urgent`. The service reads this warning when it sends the response, including
 for a replay. If it cannot calculate the warning, it omits the header and returns a null
-`credential_expiry` in `next` and `wait` when that field cannot be calculated. The HTTP CLI
-prints it once per command on stderr. The `401` at credential
+`credential_expiry` in `next` and `wait` when that field cannot be calculated. The other
+two routes omit the field in that case. The service logs the first failure and recovery.
+The HTTP CLI prints the warning once per command on stderr. The `401` at credential
 expiry and revocation names who can act - an owner can extend an agent credential
 before it expires, and after it expires the owner's account or a superuser issues a new
 secret - and names no other credential. A stored expiry is capped at 366 days from the
