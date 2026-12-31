@@ -156,7 +156,8 @@ def _project_queries(pid, db, entry):
               ", '_labels', (SELECT JSON_ARRAYAGG(l.`label`) FROM {d}.`labels` l WHERE l.`issue_id` = i.`id`)"
               ", '_deps', (SELECT JSON_ARRAYAGG({dep}) FROM {d}.`dependencies` x WHERE x.`issue_id` = i.`id`)"
               ", '_comments', (SELECT JSON_ARRAYAGG({com}) FROM {d}.`comments` c WHERE c.`issue_id` = i.`id`)"
-              ", '_dependents', (SELECT COUNT(*) FROM {d}.`dependencies` z WHERE z.`depends_on_issue_id` = i.`id`))"
+              ", '_blocking_dependents', (SELECT COUNT(*) FROM {d}.`dependencies` z WHERE z.`depends_on_issue_id` = i.`id` "
+              "AND z.`type` = 'blocks'))"
               ).format(d=d, dep=dep, com=_json_object(COMMENT_COLUMNS, 'c'))
     q.append("SELECT '{p}/rows' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i JOIN ({rows}) r ON r.`id` = i.`id`;".format(
         p=pid, o=nested, d=d, rows=rows))
@@ -300,10 +301,18 @@ def parse_answer(text):
     return found
 
 
+#: A database time bd export can write: from the year 1000 on, whole seconds (a fraction of zeros only).
+WHEN = re.compile(r'[1-9]\d{3}' + SECOND.pattern[5:] + r'(?:\.0+)?', re.ASCII)
+
+
 def _when(value):
-    """'YYYY-MM-DD HH:MM:SS[.ffffff]' -> 'YYYY-MM-DDTHH:MM:SSZ', as bd export writes it."""
-    if not isinstance(value, str) or len(value) < 19:
+    """'YYYY-MM-DD HH:MM:SS[.000000]' -> 'YYYY-MM-DDTHH:MM:SSZ', as bd export writes it; None stays None.
+
+    bd export fails on a year below 1000, and a fraction that is not zero would be lost: either is a ValueError."""
+    if value is None:
         return value
+    if not isinstance(value, str) or not WHEN.fullmatch(value):
+        raise ValueError('Not a time bd export writes')
     return value[:10] + 'T' + value[11:19] + 'Z'
 
 
@@ -317,10 +326,11 @@ def _clean(record, columns, datetimes=DATETIME_COLUMNS):
     return out
 
 
-#: The aggregates the rows statement projects for every issue (r9: each key must be present, its value may be null).
-PROJECTED_AGGREGATES = ('_labels', '_deps', '_comments', '_dependents')
+#: Every key must be present. Empty array aggregates may be null. COUNT always returns an integer.
+PROJECTED_AGGREGATES = ('_labels', '_deps', '_comments', '_blocking_dependents')
 #: The fields every issue row must carry, and their types (r8, codexrev 4): a row with only an id was read as a task.
-REQUIRED_ROW_FIELDS = (('title', str), ('status', str), ('priority', int), ('issue_type', str), ('created_at', str))
+REQUIRED_ROW_FIELDS = (('title', str), ('status', str), ('priority', int), ('issue_type', str),
+                       ('created_at', str), ('updated_at', str))
 
 
 def _check_row(issue):
@@ -334,7 +344,7 @@ def _check_row(issue):
         if not isinstance(value, kind) or isinstance(value, bool):
             raise ValueError('A row without its %s' % field)
     # r9 (codexrev 1): the query projects every aggregate, so each key must be PRESENT; an absent key is not an explicit
-    # SQL null (which, like [], is a legitimately empty aggregate).
+    # SQL null (which, like [], is legitimate for an empty array aggregate).
     for field in PROJECTED_AGGREGATES:
         if field not in issue:
             raise ValueError('A row without its %s' % field)
@@ -349,8 +359,8 @@ def _check_row(issue):
         if any(not isinstance(comment.get(member), str) for member in ('id', 'issue_id', 'text', 'created_at')) or \
                 'author' not in comment or not isinstance(comment['author'], (str, type(None))):
             raise ValueError('A comment without its members')
-    dependents = issue['_dependents']
-    if dependents is not None and (not isinstance(dependents, int) or isinstance(dependents, bool)):
+    dependents = issue['_blocking_dependents']
+    if type(dependents) is not int or dependents < 0:
         raise ValueError('A malformed dependent count')
 
 
@@ -367,42 +377,113 @@ def batch_clock(answer):
     return value
 
 
+def _export_issue(issue):
+    row = _clean(issue, ISSUE_COLUMNS)
+    # bd writes these even when the value is the empty string.
+    for key in ('title', 'external_ref', 'compacted_at_commit'):
+        if issue.get(key) is not None:
+            row[key] = issue[key]
+    for key in ('closed_by_session', 'source_repo', 'hook_bead', 'role_bead', 'agent_state',
+                'last_activity', 'role_type', 'rig'):
+        row.pop(key, None)
+    if not row.get('original_size'):
+        row.pop('original_size', None)
+    for key in ('ephemeral', 'pinned', 'is_template', 'no_history'):
+        if key in row:
+            if row[key] != 1:
+                raise ValueError('Unsupported boolean value')
+            row[key] = True
+    if 'compaction_level' in issue and issue['compaction_level'] is None:
+        raise ValueError('Cannot export a NULL compaction level')
+    if 'timeout_ns' in row:
+        row['timeout'] = row.pop('timeout_ns')
+    if 'metadata' in row:
+        row['metadata'] = _export_metadata(_json_text(row['metadata']))
+        if row['metadata'] == {}:
+            del row['metadata']
+    if 'waiters' in row:
+        try:
+            waiters = _json_text(row.pop('waiters'))
+        except json.JSONDecodeError:
+            waiters = None
+        if isinstance(waiters, list) and waiters:
+            if not all(isinstance(name, str) for name in waiters):
+                raise ValueError('Unsupported waiters')
+            row['waiters'] = waiters
+    return row
+
+
+def _export_metadata(value):
+    """Issue metadata is a value. Leave large whole numbers to the native export."""
+    if isinstance(value, list):
+        return [_export_metadata(x) for x in value]
+    if isinstance(value, dict):
+        return {key: _export_metadata(value[key]) for key in sorted(value)}
+    if type(value) in (int, float) and abs(value) > 2**53:
+        raise ValueError('Unsupported issue metadata integer')
+    return value
+
+
+def _check_dependency_metadata(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError('Unsupported dependency metadata key')
+            _check_dependency_metadata(key)
+            _check_dependency_metadata(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_dependency_metadata(item)
+    elif isinstance(value, str):
+        if not value.isascii() or not value.isprintable():
+            raise ValueError('Unsupported dependency metadata text')
+    elif value is not None and not isinstance(value, bool):
+        raise ValueError('Unsupported dependency metadata value')
+
+
+def _dependency_json(value):
+    """History hashes this exact text. Refuse numbers and non-printable or non-ASCII text."""
+    _check_dependency_metadata(value)
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+
+def _export_dependency(edge):
+    targets = [edge[key] for key in ('depends_on_issue_id', 'depends_on_wisp_id', 'depends_on_external')
+               if edge.get(key) is not None]
+    if len(targets) != 1:
+        raise ValueError('Ambiguous dependency')
+    dep = dict(issue_id=edge.get('issue_id'), depends_on_id=targets[0],
+               type=edge.get('type'), created_at=_when(edge.get('created_at')))
+    for key in ('created_by', 'thread_id'):
+        if edge.get(key):
+            dep[key] = edge[key]
+    if edge.get('depends_on_status') is not None:
+        dep['depends_on_status'] = edge['depends_on_status']
+    raw = edge.get('metadata')
+    if raw is not None:
+        dep['metadata'] = _dependency_json(_json_text(raw))
+    return dep
+
+
 def export_rows(answer, pid):
-    """The project's rows in `bd export`'s shape, from its nested answer ('<p>/rows'). An empty inner aggregate may
-    come back as [] (dolt) or null (MySQL); both are none."""
-    out = []
+    """Assemble bd export rows. The Agents query additionally supplies the target status."""
     rows = answer.get('%s/rows' % pid) if isinstance(answer, dict) else None
     if not isinstance(rows, list):
-        # r6, Neon MUST-2 (PM e): never a silently empty project, and never an index rewritten from one.
         raise ValueError('The answer has no rows for this project')
+    out = []
     for issue in rows:
         _check_row(issue)
-        row = {'_type': 'issue'}
-        cleaned = _clean(issue, ISSUE_COLUMNS)
-        if 'metadata' in cleaned:
-            cleaned['metadata'] = _json_text(cleaned['metadata'])
-        if cleaned.get('metadata') in ({}, '{}'):
-            cleaned.pop('metadata')
-        row.update(cleaned)
-        labels = [x for x in (issue.get('_labels') or []) if isinstance(x, str)]
-        deps = []
-        for dep_row in issue.get('_deps') or []:
-            dep = {'issue_id': dep_row.get('issue_id'), 'depends_on_id': dep_row.get('depends_on_issue_id'),
-                   'type': dep_row.get('type'), 'created_at': _when(dep_row.get('created_at')),
-                   'created_by': dep_row.get('created_by'),
-                   'metadata': json.dumps(_json_text(dep_row.get('metadata')) or {}, separators=(',', ':'))}
-            if dep_row.get('depends_on_status') is not None:
-                dep['depends_on_status'] = dep_row['depends_on_status']
-            deps.append(dep)
-        comments = [_clean(c, COMMENT_COLUMNS) for c in issue.get('_comments') or []]
-        if labels:
-            row['labels'] = sorted(labels)
+        row = dict(_export_issue(issue), _type='issue')
+        if issue['_labels']:
+            row['labels'] = sorted(issue['_labels'])
+        deps = [_export_dependency(edge) for edge in issue['_deps'] or ()]
         if deps:
             row['dependencies'] = deps
+        comments = [dict(c, created_at=_when(c['created_at'])) for c in issue['_comments'] or ()]
         if comments:
-            row['comments'] = sorted(comments, key=lambda c: (c.get('created_at') or '', c.get('id') or ''))
-        row['dependency_count'] = len(deps)
-        row['dependent_count'] = int(issue.get('_dependents') or 0)
+            row['comments'] = sorted(comments, key=lambda c: (c['created_at'], c['id']))
+        row['dependency_count'] = sum(edge['type'] == 'blocks' for edge in deps)
+        row['dependent_count'] = issue['_blocking_dependents']
         row['comment_count'] = len(comments)
         out.append(row)
     return out

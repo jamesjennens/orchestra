@@ -213,7 +213,9 @@ OMP_NUM_THREADS=1 HEAVY_RUN_DIR=<your slot directory> bash helper/heavy-run.sh \
 - `test_delegations_native.NativeDelegationTests`
 - `test_description_bound.NativeBoundTests`
 - `test_export_line_separators_real_bd.NativeExportLineTests`
-- `test_field_history_real_bd.RealBdFieldHistoryTests`
+- `test_field_history_real_bd.FieldChanges`
+- `test_field_history_real_bd.FieldChangesInNewYork`
+- `test_field_history_real_bd.TheCostDoesNotGrowWithThePast`
 - `test_finding_work.RealStackOrderTests`
 - `test_followon_admin.FollowonAdminCommandTests`
 - `test_followon_real_bd.FollowonEndpointTests`

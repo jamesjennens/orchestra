@@ -5617,10 +5617,20 @@ class EndpointBackend:
 
     def _run(self, action, project, actor, args, attachments=None, operation_id=None,
              authority=None, require_authority=False, route=None, extra=None, timeout=None):
+        # Request the complete carry alongside the visible first page. The
+        # canonical arguments still work unchanged on an older endpoint.
+        if (action == 'brief' and extra is None and args[1:5] ==
+                ['--json', '--no-scores', '--items-limit', str(self.BRIEF_ITEMS)]
+                and '--items-offset' not in args):
+            extra = {'web_brief_items': True}
         reply = self._endpoint(action, project, actor, args, attachments,
                                operation_id=operation_id, authority=authority,
                                require_authority=require_authority, route=route, extra=extra,
                                timeout=timeout)
+        # A busy first brief must not look like a legacy task refusal (422).
+        if (action == 'brief' and extra and 'overview_tasks' in extra
+                and isinstance(reply, dict) and reply.get('records_status') == 503):
+            raise busy()
         if (action in ('assignment-roster','task-assign','task-release') and isinstance(reply, dict)
                 and reply.get('returncode') == 2 and reply.get('assignment_status') in (403, 404, 409, 422, 503)):
             status = reply['assignment_status']
@@ -7403,7 +7413,17 @@ class EndpointBackend:
                 argv += ['--kind', kind]
             if cursor:
                 argv += ['--cursor', cursor]
+            # Old endpoints ignore this envelope field and answer one canonical
+            # page. Keep their existing continuation loop without another probe.
+            if pages == 1:
+                run_options['extra'] = {'web_history_limit': min(10000, needed)}
+            else:
+                run_options.pop('extra', None)
             reply = self._history_endpoint_call(project_id, actor, argv, opt_in=opt_in_endpoint, **run_options)
+            if isinstance(reply, dict) and reply.get('web_history_too_large'):
+                raise HttpError(413, 'payload_too_large',
+                                'History exceeds the %d-byte endpoint limit. Request fewer entries.'
+                                % reply['web_history_too_large'])
             if isinstance(reply, list):
                 collected.extend(reply)
                 total = len(_logical_entries(reply))
@@ -7439,7 +7459,7 @@ class EndpointBackend:
                 remaining_bytes -= added_bytes
                 if reply.get('byte_limited') or remaining_bytes <= 0:
                     break
-            if cursor is None or not entries:
+            if reply.get('web_history') or cursor is None or not entries:
                 break
         items = (_slice_logical_entries(collected, 0, limit) if canonical
                  else _slice_logical_entries(collected, offset, limit))
@@ -7475,6 +7495,41 @@ class EndpointBackend:
         # attaches its caller's itself, from the snapshot rule (``warm_scores_read``).
         data = self._run('brief', project_id, self.actor_namespace + '/read',
                          [str(task_id), '--json', '--no-scores', '--items-limit', '1'])
+        return self._brief_detail(data)
+
+    def task_details(self, project_id, tasks):
+        """Read the bounded Overview selection. Legacy endpoints answer just the first task."""
+        tasks = list(dict.fromkeys(tasks))      # a task named twice is read once
+        first = tasks[0]
+        try:
+            data = self._run('brief', project_id, self.actor_namespace + '/read',
+                             [first, '--json', '--no-scores', '--items-limit', '1'],
+                             extra={'overview_tasks': tasks})
+        except HttpError as error:
+            # Only a legacy endpoint can reject the first individual task here.
+            # Preserve its siblings, without replaying a failed transport or gate.
+            if error.status not in (404, 422):
+                raise
+            data = None
+        replies = data.get('overview_briefs') if isinstance(data, dict) else None
+        if isinstance(replies, dict) and data.get('overview_stopped') in ('busy', 'timeout'):
+            print('Overview briefs stopped: ' + data['overview_stopped'], file=sys.stderr, flush=True)
+        details = {}
+        for task in tasks:
+            try:
+                if isinstance(replies, dict):
+                    if isinstance(replies.get(task), str):
+                        details[task] = self._brief_detail(_canonical_payload(replies[task]))
+                elif task == first:
+                    details[task] = self._brief_detail(data)
+                else:
+                    details[task] = self.task_detail(project_id, task)
+            except (HttpError, TypeError, ValueError, AttributeError):
+                continue
+        return details
+
+    @staticmethod
+    def _brief_detail(data):
         if not isinstance(data, dict):
             raise uncertain('Canonical brief returned an unexpected shape')
         review = data.get('review') or {}
@@ -7543,7 +7598,8 @@ class EndpointBackend:
             point = data['checkpoint']
             unresolved = data.get('unresolved') or {}
             pointer_items={}
-            carry = self._open_items_in_full(project_id, task_id, point.get('comment_id'), unresolved,pointer_items)
+            carry = self._open_items_in_full(project_id, task_id, point.get('comment_id'),
+                                             data.get('web_unresolved', unresolved), pointer_items)
             shown_items = [{'id': item.get('id'), 'kind': item.get('kind'),
                             'text': item.get('text'), 'source': item.get('source')}
                            for item in unresolved.get('items') or []
@@ -7757,7 +7813,7 @@ class EndpointBackend:
 
         The next checkpoint must carry each one forward unchanged, ``source`` included, so
         the checkpoint template needs all of them (kittrial-5bb.113 review). The task page
-        shows the first ten. A task with more costs ONE further ``brief`` read that asks for
+        shows the first ten. Only a legacy endpoint needs another ``brief`` read asking for
         all of them (a checkpoint holds at most 100). An endpoint older than that page size
         refuses it, and the items are then read ten at a time, at most ``OPEN_ITEM_PAGES``
         reads. A checkpoint written between two reads makes the list unusable, and the
@@ -11469,9 +11525,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 found.append({'task': task.get('id'), 'title': task.get('title')})
         return found[:bound], len(found) > bound
 
+    _READ_MISS = object()
+
     def _cached_read(self, kind, project_id, load, shared=False):
         """One canonical read per request, optionally reused across requests.
 
+        With ``load=None``, reuse hits as usual but return ``_READ_MISS`` on a miss.
         Within a request a read of ``(kind, project_id)`` happens once. With ``shared``
         and a backend ``READ_CACHE_SECONDS`` above zero, the result is also kept in the
         server's small read cache for that long, keyed by the *principal* (user id and
@@ -11503,6 +11562,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             if hit is not None and hit[0] > now and (len(hit) < 3 or hit[2] == usable):
                 memo[(kind, project_id)] = hit[1]
                 return hit[1]
+        if load is None:
+            return self._READ_MISS
         result = load()
         memo[(kind, project_id)] = result
         if ttl and self.read_cache is not None:
@@ -14678,7 +14739,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             gate_val = gate_read(ctx.params['pid'])
             if gate_val is not None:
                 result['standards_gate'] = gate_val
-        result['overdue_escalations'] = self._project_overdue_summary(ctx, ctx.params['pid'])
+        # The task view consumes project settings but no project-wide waits.
+        if self.headers.get('Prefer') != 'return=minimal':
+            result['overdue_escalations'] = self._project_overdue_summary(ctx, ctx.params['pid'])
         return 200, result
 
     def _project_overdue_summary(self, ctx, project_id):
@@ -24752,7 +24815,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         The canonical ``work`` projection gives a review state and a count of pending
         request items per task, but no request item ids, no review times and no
         checkpoint state. A backend that offers ``task_detail`` (the canonical binding:
-        one ``brief`` read per task) is asked for at most :data:`ME_WORK_DETAIL_MAX`
+        one group of briefs per project) is asked for at most :data:`ME_WORK_DETAIL_MAX`
         tasks per request, highest value first: the caller's own changes-requested
         tasks (pending item ids), contributions awaiting the caller's review (wait
         time), the caller's own claimed tasks, then other claimed tasks where the
@@ -24784,11 +24847,32 @@ class ApiHandler(BaseHTTPRequestHandler):
         ranked.sort()
         details = {}
         attention_rows={(project['id'],item.get('id')):item for project,_,read in reads for item in read['items']}
-        for _, _, task_id, project_id in ranked[:ME_WORK_DETAIL_MAX]:
+        selected = ranked[:ME_WORK_DETAIL_MAX]
+        groups = {}
+        for _, _, tid, pid in selected:
+            groups.setdefault(pid, []).append(tid)
+        batches = {}
+
+        def load(pid, tid):
+            if not hasattr(self.backend, 'task_details'):
+                return self.backend.task_detail(pid, tid)
+            if pid not in batches:
+                batches[pid] = {}
+                # This task just missed. Probe its siblings with the same
+                # expiry and usability checks, retaining hits for this request.
+                missing = [t for t in groups[pid] if t == tid or
+                           self._cached_read('detail:' + t, pid, None, shared=True) is self._READ_MISS]
+                batches[pid] = self.backend.task_details(pid, missing)
+            if tid not in batches[pid]:
+                # As for a failed single brief, never cache the failure.
+                raise uncertain('Task detail unavailable')
+            return batches[pid][tid]
+
+        for _, _, task_id, project_id in selected:
             try:
                 detail = self._cached_read(
                     'detail:' + task_id, project_id,
-                    lambda p=project_id, t=task_id: self.backend.task_detail(p, t),
+                    lambda p=project_id, t=task_id: load(p, t),
                     shared=True)
             except HttpError:
                 continue

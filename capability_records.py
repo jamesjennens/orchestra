@@ -163,7 +163,7 @@ def _pointers(value, where, limit, shapes):
         raise ValueError('%s must be at most %d unique pointers' % (where, limit))
     for pointer in value:
         if not isinstance(pointer, str) or len(pointer) > POINTER_MAX or \
-                any(unicodedata.category(ch)[0] in 'CZ' and ch != ' ' for ch in pointer):
+                not pointer.isprintable():
             raise ValueError('%s holds an invalid pointer' % where)
         rel, separator, target = split_pointer(pointer)
         if safe_relpath(rel) is None or separator not in shapes or (separator and not target.strip()):
@@ -243,12 +243,10 @@ def parse_entry(body):
     prefix = ENTRY_V2_PREFIX if body.startswith(ENTRY_V2_PREFIX) else ENTRY_PREFIX
     rest = body[len(prefix):]
     try:
-        record = parse_json(rest)
+        record = parse_json(rest, require_canonical=True)
         if record.get('schema_version') != (2 if prefix == ENTRY_V2_PREFIX else 1):
             return None
         validate_entry(record)
-        if canonical_bytes(record).decode('utf-8') != rest:
-            return None
     except (ValueError, TypeError, KeyError, UnicodeDecodeError):
         return None
     return record

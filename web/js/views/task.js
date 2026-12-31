@@ -51,7 +51,12 @@ export async function create(ctx, { pid }) {
 }
 
 export async function detail(ctx, { pid, tid }) {
-  const [project, brief] = await Promise.all([ctx.api.project(pid), ctx.api.brief(pid, tid)]);
+  const accepted = Promise.all([ctx.api.project(pid, { minimal: true }), ctx.api.brief(pid, tid)]);
+  // Observe both outcomes immediately. A refused brief discards the result,
+  // including any error, before the activity panel can be constructed.
+  let initialHistory = Promise.resolve().then(() => ctx.api.history(pid, tid, { limit: 20, cursor: null }))
+    .then(page => ({ page }), error => ({ error }));
+  const [project, brief] = await accepted;
   const t = brief.task;
   const review = { requests: [], ...brief.review };
   // Who decides on a contribution here: an owner or a coordinator (kittrial-5bb.209).
@@ -298,7 +303,16 @@ export async function detail(ctx, { pid, tid }) {
     loading = true;
     try {
       let page;
-      try { page = await ctx.api.history(pid, tid, { limit: 20, cursor }); } catch (error) { historyList.append(h('li', null, h('span'), h('p', { class: 'muted' }, describe(error)))); return; }
+      try {
+        if (initialHistory) {
+          const result = await initialHistory;
+          initialHistory = null;
+          if ('error' in result) throw result.error;
+          page = result.page;
+        } else {
+          page = await ctx.api.history(pid, tid, { limit: 20, cursor });
+        }
+      } catch (error) { historyList.append(h('li', null, h('span'), h('p', { class: 'muted' }, describe(error)))); return; }
       for (const e of page.items) addEntry(e);
       cursor = page.next_cursor;
       // The last fragment is continued: the rest of that body is on the next page.

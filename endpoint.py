@@ -1440,6 +1440,26 @@ READ_ONLY_ACTIONS={
     'assignment-roster':_read_only_always,
 }
 
+# The entire UTF-8 endpoint envelope, including JSON escaping and final newline.
+WEB_HISTORY_BYTES = 8 * 1024 * 1024
+
+
+def _history_wire_budget(warnings):
+    # The reply wraps pretty-printed stdout in a second JSON string. Warnings
+    # from an export are known only after the read.
+    def available():
+        empty = dict(returncode=0, stdout='', stderr=''.join(warnings))
+        return WEB_HISTORY_BYTES - len(json.dumps(empty, ensure_ascii=False).encode()) - 1
+    return available
+
+
+def _bounded_web_history(answer):
+    if len(json.dumps(answer, ensure_ascii=False).encode('utf-8')) + 1 <= WEB_HISTORY_BYTES:
+        return answer
+    return {'returncode': 0, 'stderr': '',
+            'stdout': json.dumps({'web_history_too_large': WEB_HISTORY_BYTES}) + '\n'}
+
+
 def coordination_lock_shared(request,action=None,args=None,operation=None):
     """Whether THIS request may hold the project's ``.coordination.lock`` SHARED.
 
@@ -2196,13 +2216,62 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
         if not matches:
             return {'returncode': 2, 'stdout': '', 'records_status': 403,
                     'stderr': 'JJBP staging requires the running staging wrapper.\n'}
+    overview = isinstance(request, dict) and 'overview_tasks' in request
+    if overview:
+        if (request.get('action') != 'brief' or authority_config is None or require_authority
+                or key_principal is not None or key_projects is not None or frame is not None
+                or _jjbp_wrapper is not None or 'web_history_limit' in request
+                or request.get('actor') != authority_config.service_namespace + '/read'
+                or request.get('authority') is not None or request.get('operation_id') is not None):
+            raise ValueError('Overview briefs are available only to the web service')
     import interface_lock
     try:
+        if overview:
+            return _overview_briefs(root, request, authority_config)
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
                         rows=rows,authority_state=authority_state,attention_bound=attention_bound,
                         jjbp_wrapper=_jjbp_wrapper)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
+
+
+def _overview_briefs(root, request, authority_config):
+    """One web-service process, with the ordinary pre-lock, gate and lock for each brief."""
+    from briefing import identity
+    tasks = request['overview_tasks']
+    flags = ['--json', '--no-scores', '--items-limit', '1']
+    if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 10
+            or request.get('args') != [tasks[0], *flags]):
+        raise ValueError('Expected one to ten Overview tasks')
+    import interface_lock
+    tasks = dict.fromkeys(identity(task) for task in tasks)
+    cache, replies = {}, {}
+    single = dict(request)
+    del single['overview_tasks']
+    payload = {'overview_briefs': replies}
+    for task in tasks:
+        try:
+            result = _execute(root, dict(single, args=[task, *flags]), authority_config, overview_cache=cache)
+            code = result.get('returncode')
+            if code in (75, 124) or result.get('records_status') == 503:
+                if not replies:
+                    return result
+                payload['overview_stopped'] = 'timeout' if code == 124 else 'busy'
+                break
+            if code == 0:
+                replies[task] = result['stdout']
+        except (subprocess.TimeoutExpired, TimeoutError, interface_lock.Busy) as error:
+            if not replies:
+                raise
+            payload['overview_stopped'] = 'timeout' if isinstance(error, subprocess.TimeoutExpired) else 'busy'
+            break
+        except Exception as error:
+            if configuration_fault(root, error):
+                raise
+            # A task-specific failure costs only that row its detail.
+            continue
+    return {'returncode': 0, 'stderr': '',
+            'stdout': json.dumps(payload, ensure_ascii=False) + '\n'}
 
 
 def _briefing_membership(root,authority_config=None):
@@ -2229,7 +2298,20 @@ def _briefing_membership(root,authority_config=None):
     return state if isinstance(state,dict) else None
 
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-             rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None):
+             rows=None,authority_state=None,attention_bound=None,jjbp_wrapper=None,overview_cache=None):
+    web_limit = None
+    if isinstance(request, dict) and 'web_history_limit' in request:
+        web_limit = request['web_history_limit']
+        # A caller's own checkpoint needs a live descriptor. The ordinary
+        # service read, like Overview, must use the fixed read actor.
+        caller = isinstance(request.get('authority'), dict)
+        if (authority_config is None or key_projects is not None or key_principal is not None
+                or request.get('action') != 'history' or frame is not None or jjbp_wrapper is not None
+                or request.get('operation_id') is not None
+                or type(web_limit) is not int or not 1 <= web_limit <= 10000
+                or (not caller and (require_authority or request.get('authority') is not None
+                                    or request.get('actor') != authority_config.service_namespace + '/read'))):
+            raise ValueError('Invalid web history collection')
     wake_owed_requested = isinstance(request, dict) and 'wake_owed_recipient' in request
     if wake_owed_requested and (request.get('action') != 'work' or authority_config is None or require_authority
             or key_principal is not None or key_projects is not None
@@ -3716,16 +3798,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             stdout,warnings=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
             if warnings:run_warnings.append(warnings)
             return stdout
-        def bounded(argv,max_bytes):
-            # kittrial-5bb.362: the field-history read stops reading bd's pipe at the cap.
-            completed,over=native.run_bounded(native.argv(root,path,actor,argv),environment(root),max_bytes)
-            if over:
-                import field_history
-                raise field_history.TooLarge('bd answered more than %d bytes' % max_bytes)
-            stdout,warnings=native.split(completed)
-            if warnings:run_warnings.append(warnings)
-            return stdout
-        runner=NativeRunner(run, project=path, bounded=bounded)
+        runner=NativeRunner(run, project=path)
         brief_git_obs=None
         if action=='brief' and '--no-standards' not in args:
             import review_standards
@@ -3784,12 +3857,18 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                          if authority_config is not None else None)
                 return work.scores_fold_context(state, name, brief_operators, clock)
             return {'returncode':0,'stdout':briefing_execute(root,path,name,actor,action,args,request.get('attachments',{}),runner,
+                                                             web_limit=web_limit,
+                                                             web_budget=_history_wire_budget(run_warnings),
+                                                             web_items=(action=='brief' and authority_config is not None
+                                                                        and key_projects is None and key_principal is None
+                                                                        and request.get('web_brief_items') is True),
                                                              operators=brief_operators,
                                                              verifiers=configured_verifiers(root),
                                                              independent_approval=rules['independent_approval'],
                                                              owners=brief_owners,
                                                              identity_names=assignee_display_names(root,path,authority_config),
                                                              git_observation=brief_git_obs,
+                                                             overview_cache=overview_cache,
                                                              standards_same_party_pair=std_pair,
                                                              standards_active_person=std_active,
                                                              score_scope=score_scope,
@@ -3798,9 +3877,12 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                                              # kittrial-5bb.663 r3 F1: a loader, read only where a lane is written.
                                                              authority_state=lambda: _briefing_membership(root,authority_config)),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
-            return guarded_write(root,request,journal_path(path),briefing_effect,
-                               authority_config=authority_config,
-                               require_authority=require_authority,runner=runner)
+            answer=guarded_write(root,request,journal_path(path),briefing_effect,
+                                 authority_config=authority_config,
+                                 require_authority=require_authority,runner=runner)
+        if web_limit is not None and answer.get('returncode') == 0:
+            return _bounded_web_history(answer)
+        return answer
     if action in ('assignment-roster','task-assign','task-release'):
         from http_authority import CAP_COORDINATE, CAP_TASKS, http_actor_id, server_time
         from task_assignment import AssignmentError, validate_request, apply as assignment_apply

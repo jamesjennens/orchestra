@@ -362,9 +362,9 @@ def parse_entry(body):
         return None
     rest = body[len(prefix):]
     try:
-        record = parse_json(rest)
+        record = parse_json(rest, require_canonical=True)
         validate_entry(record)
-        if canonical_bytes(record).decode('utf-8') != rest or entry_prefix_for(record) != prefix:
+        if entry_prefix_for(record) != prefix:
             return None
     except (ValueError, TypeError, KeyError, UnicodeDecodeError):
         return None

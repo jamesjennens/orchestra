@@ -28,7 +28,6 @@ This guard catches calendar clock bombs — tests or product paths that silently
 2. **`dolt` and `bd` timestamps** (`endpoint.py:209, :229, :283, :411, :568, :4024, :4154`; `native.py:206-240`): compiled Go binaries always write real-clock `created_at` (`T0`), making fresh records appear `+30` days old to shifted Python (`tests/test_waits_real_bd.py:134-140, :417`, `tests/test_lanes_real_bd.py:140-175`).
 3. **Kernel filesystem `st_mtime` vs shifted `time.time()`:**
    - `coordination.py:176, :191` (`now - info.st_mtime < min_age_seconds`)
-   - `read_cache.py:399` (`HISTORY_MAX_AGE = 24 * 3600`), `:410` (`now = time.time()`), `:418` (`st_mtime`), `:425` (`now - mtime > HISTORY_MAX_AGE`)
    - `review_standards.py:1351, :1380, :1392, :1414` (`now_val - st.st_mtime >= STAGED_TTL_SECONDS`)
    - `task_files.py:864, :875` (`info.st_mtime < cutoff`); `:1260, :1281` and `:1337, :1381, :1389` (`now_seconds - ...st_mtime > STALE_SECONDS`)
    - `admin.py:6835` (`mtime = source_json.stat().st_mtime`), `:6910` (`now = time.time()`), `:7010` (`_age_text(now - when)`)

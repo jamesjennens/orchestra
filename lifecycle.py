@@ -1452,9 +1452,10 @@ def unreadable_events(rows):
             and record_json.selected(r,types=['event'])]
 
 
-def read_event_rows(run):
-    """One export; only an unreadable row needs a complete native event-ID read."""
-    rows=record_json.loads_rows(run(['export','--all']))
+def read_event_rows(run, *, rows=None):
+    """Classify the export, including unreadable rows, then apply live host journals."""
+    if rows is None:
+        rows=record_json.loads_rows(run(['export','--all']))
     try:
         return host_snapshot(record_json.classify(rows,run,types=['event']), run=run)
     except (ValueError,OSError,subprocess.SubprocessError) as error:

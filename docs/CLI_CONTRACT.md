@@ -612,7 +612,7 @@ newest entry by anybody but the assignee, or `fields:<16 hex>`, so the agent's o
 checkpoint never moves it; it is computed even without a checkpoint. `brief` carries
 the same eight fields in its `activity` block, its `newer` block carries the same
 marker, and its `changes_since_checkpoint` section lists the entries and the changed
-fields (from `bd history`, read-only, cached per tracker generation) newest first.
+fields (from the tracker's database, one read-only client) newest first.
 `session resume` records a resume event and returns session, resume and guidance
 metadata; it returns neither task IDs nor task rows. Read `work --mine` for tasks
 and checkpoint attention. The `worker.py resume` wrapper also runs onboarding,

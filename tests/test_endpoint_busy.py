@@ -7,6 +7,7 @@ server is busy and that the request may be sent again.
 """
 import io
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -215,19 +216,16 @@ class EndpointTests(unittest.TestCase):
         source = (KIT / 'endpoint.py').read_text(encoding='utf-8')
         self.assertEqual([line.strip() for line in source.splitlines() if 'run_guarded(' in line],
                          ['return run_guarded(request,journal,effect,**options)'])
-        # Eleven call sites: the seven of kittrial-5bb.156, the two of the coordinator
-        # action (kittrial-5bb.195) - the one under the project lock and the one for a
-        # batch, whose items take the lock themselves - and the one of the
-        # assignee-followon action (kittrial-5bb.343, endpoint.py's `followon_effect`), and the
-        # task-file action (kittrial-5bb.370, `files_effect`): eleven. The twelfth is the
-        # delegation action (kittrial-5bb.407, `delegation_effect`). The thirteenth is the
-        # design-document report (kittrial-5bb.418, `ref verify`, `verify_effect`).
-        # The fourteenth is the interface write.
-        # Every one goes through guarded_write, so every one reads the configuration
-        # before it reserves.
-        # The fifteenth (kittrial-5bb.454 r2): `decision-attest`, an attestation of a decision's exact text.
-        # The sixteenth (kittrial-5bb.570): `standards` (`draft-propose`, `std_effect`).
-        self.assertEqual(source.count('return guarded_write(root,request,journal_path(path),'), 16)
+        # With root,request,journal_path(path) there are 22 calls, as on main.
+        # Returned: work, standards, ref verify, ref write, interface, capability,
+        # proposal, coordinator (per-item and project locks), delegation, decision-attest,
+        # assignee-followon, task-file, host lifecycle/coordinate/requirement, bd.
+        # Assigned: brief/history/checkpoint, assignment, web-lifecycle, web-release,
+        # web-merge-slot, wait-snooze (res), host coordinate merge-acquire.
+        start = 'guarded_write(root,request,journal_path(path),'
+        calls = re.findall(r'^\s*(?:return\s+|\w+\s*=\s*)' + re.escape(start), source, re.M)
+        self.assertEqual(len(calls), 22)
+        self.assertEqual(source.count(start), len(calls))
 
     def test_an_action_that_needs_nothing_from_the_file_is_not_stopped_by_its_damage(self):
         """Review of kittrial-5bb.156: the file was read before EVERY action, so the onboarding text could

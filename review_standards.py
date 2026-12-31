@@ -7046,10 +7046,10 @@ def endpoint_standards_read_only(args, operation=None):
     return sub in ('show', 'history', 'lint', 'draft-list', 'waivers', 'sign-off', 'notifications')
 
 
-def _load_single_issue_from_run(run_fn, task_id, path):
+def _load_single_issue_from_run(run_fn, task_id, path, *, selected=None):
     from briefing import task_row
     from lifecycle import host_snapshot, read_event_rows
-    rows = read_event_rows(run_fn)
+    rows = read_event_rows(run_fn, rows=selected)
     rows = host_snapshot(rows, run=run_fn, project=path)
     return rows, task_row(rows, task_id)
 
@@ -7463,8 +7463,10 @@ def _web_standards_action_inner(root, path, project, request, authority_config, 
                 rstate = review_workflow.project(issue, operators, path)
                 result = list_waivers_view(store, task_id, current_contribution=rstate.get('contribution'))
             else:  # sign-off
+                from briefing import _direct_task_rows
                 task_id = str(body.get('task_id') or '')
-                _, issue = _load_single_issue_from_run(run_fn, task_id, path)
+                selected = _direct_task_rows(root, project, task_id, catalogs=False)
+                _, issue = _load_single_issue_from_run(run_fn, task_id, path, selected=selected)
                 rstate = review_workflow.project(issue, operators, path)
                 contrib = rstate.get('contribution')
                 wanted_cid = body.get('contribution_id')

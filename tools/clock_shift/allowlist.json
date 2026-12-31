@@ -7,18 +7,6 @@
     "reason": "kernel st_mtime (unshifted) vs shifted time.time() in coordination.sweep_temporaries (coordination.py:176, :191); test leaves record.json.tmp-12-0123456789abcdef un-backdated without os.utime at tests/test_atomic_temporary_sweep.py:59-72",
     "added_in": "kittrial-5bb.681"
   },
-  "tests.test_changes_since_checkpoint.TheHistoryReadIsBoundedCase.test_an_aged_history_file_is_pruned_even_when_few_files_exist": {
-    "reason": "kernel st_mtime (unshifted) vs shifted time.time() against 24h HISTORY_MAX_AGE at read_cache.py:410, :418, :425; fixture leaves history-recent.json on kernel time without os.utime at tests/test_changes_since_checkpoint.py:852-854",
-    "added_in": "kittrial-5bb.681"
-  },
-  "tests.test_changes_since_checkpoint.TheHistoryReadIsBoundedCase.test_the_history_cache_is_pruned_by_age_and_count": {
-    "reason": "kernel st_mtime (unshifted) vs shifted time.time() against 24h HISTORY_MAX_AGE at read_cache.py:410, :418, :425; cached_task_history writes history file on kernel time (read_cache.py:489) and immediately calls _prune_history (:490), pruning the just-written entry at tests/test_changes_since_checkpoint.py:835-838",
-    "added_in": "kittrial-5bb.681"
-  },
-  "tests.test_changes_since_checkpoint.TheReadIsReadOnlyCase.test_the_cache_serves_one_generation_and_refuses_a_tampered_file": {
-    "reason": "kernel st_mtime (unshifted) vs shifted time.time() against 24h HISTORY_MAX_AGE at read_cache.py:410, :418, :425; cached_task_history writes history file on kernel time (read_cache.py:489) and immediately calls _prune_history (:490), pruning the just-written entry before the cache-hit read at tests/test_changes_since_checkpoint.py:510-511",
-    "added_in": "kittrial-5bb.681"
-  },
   "tests.test_coordinator_http_wait.NativeCoordinatorWaitTests.test_comment_scope_ignores_own_writes_on_native_review_and_lane_triggers": {
     "reason": "standalone parity helper at tests/test_coordinator_http_wait.py:523, :530, :582 strips PYTHONPATH for standalone client.py and its endpoint descendants, comparing their real-time fingerprint against the shifted view of native records",
     "added_in": "kittrial-5bb.681"
