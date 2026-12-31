@@ -936,6 +936,7 @@ export async function list(ctx) {
     for (const button of panelHost.querySelectorAll('button')) {
       const id = button.getAttribute('data-extend');
       if (id) button.disabled = extending || extended.has(id);
+      if (button.getAttribute('data-revoke')) button.disabled = extending;
       if (button.getAttribute('data-action') === 'revoke-old-keys') button.disabled = checkingOld || extending;
     }
   }
@@ -1070,7 +1071,7 @@ export async function list(ctx) {
         `${x.entry.agent.display_name || x.entry.agent.name} · ${x.entry.credential.id}: `,
         x.state === 'done' ? (r.kind === 'revoke' ? (x.gone ? 'already gone' : 'revoked') :
           isoOf(x.answer?.credential?.expires_at) ? ['extended to ', calendarTime(x.answer.credential.expires_at)] : 'extended')
-          : x.state === 'unanswered' ? `no answer${x.status ? ` (${x.status})` : ''}; it may have worked, look again` + serverSaid(x)
+          : x.state === 'unanswered' ? `no answer${x.status ? ` (${x.status})` : ''}; it may have worked, look again` + (x.status ? serverSaid(x) : '')   // status 0: the text is api.js's own
           : x.state === 'refused' ? x.message : 'not sent')))));
     reportHost.replaceChildren(panel);
     panel.focus();
@@ -1089,6 +1090,13 @@ export async function list(ctx) {
     for (const { name } of groups.values()) counts.set(name, (counts.get(name) || 0) + 1);
     return [...groups.values()].map(({ id, name, keys }) => ({ keys, name: counts.get(name) > 1 && id ? `${name} (${id})` : name }));
   }
+  // Asked again after every confirmation: another change can begin while the dialog is open or an agent is looked up.
+  function nothingSent(kind, targets) {
+    const why = extending ? 'another change is still running. Try again when its report is here.'
+      : kind === 'extend' && targets.some(t => extended.has(t.credential.id)) ? 'this sign-in was just extended.' : '';
+    if (why) toast('Nothing was sent: ' + why, 'crit');
+    return Boolean(why);
+  }
   async function bulkExtend(targets) {
     if (!targets.length || extending) return;
     const owners = ownersNamed(targets).map(o => o.name || 'its owner');
@@ -1098,7 +1106,7 @@ export async function list(ctx) {
         h('ul', { class: 'open-items' }, targets.map((t) => h('li', { 'data-confirm-key': t.credential.id },
           `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires `, calendarTime(t.credential.expires_at),
           t.credential.expires_soon ? h('span', { class: 'chip warn' }, ' ends soon') : null)))) });
-    if (!ok || extending) return;
+    if (!ok || nothingSent('extend', targets)) return;
     const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
     actions.append(progress);
     progress.setAttribute('tabindex', '-1');
@@ -1106,7 +1114,7 @@ export async function list(ctx) {
     return sendKeys('extend', targets, progress);
   }
   async function sendKeys(kind, targets, progress) {
-    if (extending || (kind === 'extend' && targets.some(t => extended.has(t.credential.id)))) return;
+    if (nothingSent(kind, targets)) { progress?.remove(); return; }
     showReport(null);
     extending = true;
     if (lastData) renderLoaded(lastData);
@@ -1542,7 +1550,7 @@ export async function list(ctx) {
       if (working) row.append(expiryLine(c, calendarTime));
       if (working && agent.enabled !== false && canExtendScope(c)) row.append(extensionButton(
         agent, c, () => { sendKeys('extend', [{ agent, credential: c }]); }));
-      if ((working || suspendedHeld(c)) && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
+      if ((working || suspendedHeld(c)) && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'data-revoke': c.id, 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
         if (!(await confirmDialog({ title: 'Revoke this credential?', body: 'Anything still using its secret stops working immediately.', confirmLabel: 'Revoke', danger: true }))) return;
         return sendKeys('revoke', [{ agent, credential: c }]);
       } }, 'Revoke'));
