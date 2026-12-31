@@ -47,7 +47,8 @@ def seen(case, key):
 class BulkExtend(unittest.TestCase):
     def test_extend_all_expiring_is_offered_only_when_the_installation_says_so(self):
         got = seen(self, 'setting')
-        self.assertEqual((0, 1, 1), (got['off'], got['on'], got['selectedOffered']))
+        self.assertEqual((0, 1, 0, 1), (got['off'], got['on'], got['unknown'], got['selectedOffered']))
+        self.assertEqual((1, 0, 0), (got['offNotice'], got['onNotice'], got['unknownNotice']))
         self.assertEqual('Extend all expiring (2)', got['onLabel'])
 
     def test_policy_notices_link_to_the_settings_for_superusers_even_with_no_agents(self):

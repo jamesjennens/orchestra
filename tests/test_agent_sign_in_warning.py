@@ -8,7 +8,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import http_auth
@@ -95,7 +97,8 @@ class AgentSignInWarning(AgentHarness):
                     self.assertEqual([], answer.data.get('agent_credential_warnings'))
                     self.assertIn(self.agent, [a['id'] for a in answer.data['agents']])
                 if '?' in path:
-                    self.assertIs(False, answer.data.get('extend_all_expiring'))
+                    self.assertIn('extend_all_expiring', answer.data)
+                    self.assertIsNone(answer.data['extend_all_expiring'])
                     self.assertNotIn('credential_warnings_off', answer.data)
         for method, body in (('GET', None), ('PATCH', {'agent_credential_days': 2, 'reason': 'Shorter'})):
             reply = self.request(method, '/v1/admin/agent-credential-policy', body, token=self.owner)
@@ -506,6 +509,171 @@ class AgentSignInWarning(AgentHarness):
                 self.assertIn(answer.status, (401, 403), answer.data)
                 self.assertNotIn(KEY_ENDS, answer.headers)
                 row[field] = old
+
+    def test_damaged_policy_agents_list_with_no_agents_returns_null_and_logs(self):
+        with self.store.lock:
+            self.store.state['agents'].clear()
+            self.store.state['credentials'].clear()
+            self.store.state['credential_tokens'].clear()
+            self.store.state['agent_credential_policy'] = {'schema_version': 1}
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            answer = self.request('GET', '/v1/agents?limit=10', token=self.owner)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual([], answer.data['items'])
+        self.assertIn('extend_all_expiring', answer.data)
+        self.assertIsNone(answer.data['extend_all_expiring'])
+        self.assertEqual(['Agent sign-in warnings unavailable.'], log.getvalue().splitlines())
+
+    def test_my_work_isolates_a_broken_agent_key_from_healthy_warnings(self):
+        broken_agent, _, broken_made = self.agent_secret(self.owner, name='Broken key agent', scopes=['read'])
+        broken_cred = broken_made['credential']['id']
+        self.deadline(self.credential, 2)
+        self.deadline(broken_cred, 2)
+        # An unhashable scope entry passes list() in credential_view and raises TypeError in last_working_agent_key.
+        self.store.state['credentials'][broken_cred]['scopes'] = [{}]
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            work = self.request('GET', '/v1/me/work', token=self.owner)
+        self.assertEqual(200, work.status, work.data)
+        self.assertEqual([self.agent], [row['agent_id'] for row in work.data['agent_credential_warnings']])
+        self.assertEqual(['Agent sign-in warnings unavailable.'], log.getvalue().splitlines())
+        self.assertNotIn(broken_agent, [row['agent_id'] for row in work.data['agent_credential_warnings']])
+
+    def test_my_work_damaged_policy_logs_once_across_multiple_agents(self):
+        for name in ('Second ending agent', 'Third ending agent'):
+            _, _, made = self.agent_secret(self.owner, name=name, scopes=['read'])
+            self.deadline(made['credential']['id'], 2)
+        self.deadline(self.credential, 2)
+        agents = self.service.list_agents(self.service.authenticate(self.owner))
+        self.assertEqual(3, len(agents))
+        self.damage_policy()
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), \
+                mock.patch.object(self.service, 'warning_health', wraps=self.service.warning_health) as health:
+            warnings = self.service.agent_credential_warnings(agents)
+        self.assertEqual([], warnings)
+        self.assertEqual(1, health.call_count)
+        self.assertEqual(['Agent sign-in warnings unavailable.'], log.getvalue().splitlines())
+
+    def test_unwritable_warning_log_keeps_responses_and_warnings(self):
+        self.deadline(self.credential, 2)
+        self.damage_policy()
+        broken_write = mock.Mock()
+        broken_write.write.side_effect = OSError('synthetic stderr write failure')
+        for stream in (broken_write, None):
+            self.service._warnings_failed = False
+            with contextlib.redirect_stderr(stream):
+                damaged = self.request('GET', ME, token=self.key)
+                self.assertEqual(200, damaged.status, damaged.data)
+                self.assertNotIn(KEY_ENDS, damaged.headers)
+        with self.store.lock:
+            del self.store.state['agent_credential_policy']
+        with contextlib.redirect_stderr(broken_write):
+            restored = self.request('GET', ME, token=self.key)
+        self.assertEqual(200, restored.status, restored.data)
+        self.assertIn(KEY_ENDS, restored.headers)
+
+    def test_blocking_warning_log_does_not_hold_up_a_second_warning(self):
+        self.deadline(self.credential, 2)
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingStderr:
+            def __init__(self):
+                self.lines = []
+
+            def write(self, text):
+                self.lines.append(text)
+                if 'unavailable' in text:
+                    entered.set()
+                    release.wait(timeout=5)
+                return len(text)
+
+            def flush(self):
+                pass
+
+        stream = BlockingStderr()
+        first_done = threading.Event()
+
+        def trigger_first():
+            self.service.warning_health(True)
+            first_done.set()
+
+        with contextlib.redirect_stderr(stream):
+            first = threading.Thread(target=trigger_first, daemon=True)
+            first.start()
+            try:
+                self.assertTrue(entered.wait(timeout=5), 'first warning log did not start writing')
+                acquired = self.service._warning_lock.acquire(blocking=False)
+                if acquired:
+                    self.service._warning_lock.release()
+                self.assertTrue(acquired, 'warning_lock was still held while writing to stderr')
+                second_result = {}
+
+                def run_second():
+                    second_result['answer'] = self.request('GET', ME, token=self.key)
+
+                second = threading.Thread(target=run_second, daemon=True)
+                second.start()
+                second.join(timeout=2)
+                self.assertFalse(second.is_alive(), 'second warning was held up by the blocked log')
+                self.assertEqual(200, second_result['answer'].status, second_result['answer'].data)
+                self.assertIn(KEY_ENDS, second_result['answer'].headers)
+            finally:
+                release.set()
+                first.join(timeout=5)
+        self.assertTrue(first_done.is_set())
+
+    def test_expiry_line_shows_unknown_expiry_for_unreadable_dates(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        kit = Path(__file__).resolve().parents[1]
+        script = (
+            "const [shim, lib] = process.argv.slice(1);"
+            "await import(shim);"
+            "const { expiryLine } = await import(lib);"
+            "const cases = ["
+            "  ['working', { id: 'c1', working: true, revoked: false }],"
+            "  ['expired', { id: 'c2', working: false, revoked: false }],"
+            "  ['suspended', { id: 'c3', working: false, revoked: false, suspended: { at: 'x', reason: 'y' } }],"
+            "  ['revoked', { id: 'c4', working: false, revoked: true }],"
+            "];"
+            "const badValues = [null, undefined, '', 'not-a-date', false, 0];"
+            "const out = { bad: [], good: {} };"
+            "for (const [kind, base] of cases) {"
+            "  for (const val of badValues) {"
+            "    const text = expiryLine({ ...base, expires_at: val }).textContent;"
+            "    out.bad.push({ kind, val: val === undefined ? 'undefined' : val, text });"
+            "  }"
+            "  const goodEl = expiryLine({ ...base, expires_at: '2026-12-01T00:00:00Z' });"
+            "  out.good[kind] = { text: goodEl.textContent, timeCount: goodEl.all((e) => e.tagName === 'TIME').length };"
+            "}"
+            "console.log(JSON.stringify(out));"
+        )
+        done = subprocess.run([node, '--input-type=module', '-e', script,
+                               (kit / 'tests' / 'web_dom_shim.mjs').as_uri(),
+                               (kit / 'web' / 'js' / 'credentialLifetime.js').as_uri()],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, done.returncode, done.stderr[-2000:])
+        result = json.loads(done.stdout.strip())
+        prefixes = {'working': 'Unknown expiry', 'expired': 'Expired', 'suspended': 'Suspended', 'revoked': 'Revoked'}
+        for item in result['bad']:
+            with self.subTest(kind=item['kind'], val=item['val']):
+                self.assertIn('Unknown expiry', item['text'])
+                self.assertTrue(item['text'].startswith(prefixes[item['kind']]), item['text'])
+                self.assertNotIn('1969', item['text'])
+                self.assertNotIn('1970', item['text'])
+                self.assertNotIn('not-a-date', item['text'])
+        for kind, expected_prefix in (('working', 'Expires '), ('expired', 'Expired; expiry '),
+                                      ('suspended', 'Suspended until an operator confirms it; expiry '),
+                                      ('revoked', 'Revoked; expiry ')):
+            with self.subTest(good=kind):
+                self.assertTrue(result['good'][kind]['text'].startswith(expected_prefix), result['good'][kind]['text'])
+                self.assertNotIn('Unknown expiry', result['good'][kind]['text'])
+                self.assertEqual(1, result['good'][kind]['timeCount'])
+
 
 
 if __name__ == '__main__':

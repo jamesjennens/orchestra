@@ -17151,7 +17151,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     read_extend_all=getattr(self.backend, 'get_agent_credential_extend_all', None))
             except ValueError:
                 self.service.warning_health(True)
-                policy = {'agent_credential_extend_all': False}
+                policy = {'agent_credential_extend_all': None}
             return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
                          'extend_all_expiring': policy['agent_credential_extend_all'],
                          'complete': not fallback,

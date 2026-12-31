@@ -107,7 +107,11 @@ const toggleRow = async (page, id) => { await by(page, 'data-open-row', id)[0].d
 await section('setting', async () => {
   const off = await open({ extendAll: false });
   const on = await open({ extendAll: true });
+  const unknown = await open({ extendAll: null });
   out.setting = { off: by(off, 'data-action', 'extend-all-expiring').length, on: by(on, 'data-action', 'extend-all-expiring').length,
+    unknown: by(unknown, 'data-action', 'extend-all-expiring').length,
+    offNotice: by(off, 'data-extend-all-off').length, onNotice: by(on, 'data-extend-all-off').length,
+    unknownNotice: by(unknown, 'data-extend-all-off').length,
     onLabel: (by(on, 'data-action', 'extend-all-expiring')[0] || {}).textContent || null, selectedOffered: by(off, 'data-action', 'extend-selected').length };
 });
 

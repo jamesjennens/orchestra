@@ -10,13 +10,15 @@ export function expiryWindow(credential) {
 }
 
 export function expiryLine(credential) {
-  const date = new Date(credential.expires_at);
-  const label = Number.isNaN(date.getTime()) ? (credential.expires_at || 'Unknown expiry') : date.toLocaleString();
+  const raw = typeof credential.expires_at === 'string' && credential.expires_at.trim() ? credential.expires_at : null;
+  const date = raw ? new Date(raw) : null;
+  const readable = date !== null && !Number.isNaN(date.getTime());
+  // kittrial-5bb.607 r2 (condition 4): a suspended credential is not expired; it waits for an operator.
+  const status = credential.revoked ? 'Revoked' : credential.suspended ? 'Suspended until an operator confirms it'
+    : credential.working === false ? 'Expired' : null;
   return h('span', { class: 'small', 'data-expiry': credential.id },
-    // kittrial-5bb.607 r2 (condition 4): a suspended credential is not expired; it waits for an operator.
-    credential.revoked ? 'Revoked; expiry ' : credential.suspended ? 'Suspended until an operator confirms it; expiry '
-      : credential.working === false ? 'Expired; expiry ' : 'Expires ',
-    h('time', { datetime: credential.expires_at, title: credential.expires_at }, label),
+    readable ? (status ? status + '; expiry ' : 'Expires ') : (status ? status + '; ' : ''),
+    readable ? h('time', { datetime: raw, title: raw }, date.toLocaleString()) : 'Unknown expiry',
     credential.expires_soon && credential.working !== false && !credential.revoked ?
       h('span', { class: 'chip ' + (credential.expiry_warning === 'urgent' ? 'crit' : 'warn') },
         'Within ' + expiryWindow(credential)) : null);

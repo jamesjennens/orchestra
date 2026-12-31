@@ -5059,6 +5059,14 @@ signed-in agent key also carry `Orchestra-Key-Ends: <UTC time>; level=warning` o
 for a replay. If it cannot calculate the warning, it omits the header and returns a null
 `credential_expiry` in `next` and `wait` when that field cannot be calculated. The other
 two routes omit the field in that case. The service logs the first failure and recovery.
+
+`Agent sign-in warnings unavailable.` can mean the saved `agent_credential_policy` is
+damaged; `admin.py --root RUNTIME agent-credentials-ending` says so directly. The
+service keeps running, but **it will not start again** until this is mended. To recover,
+stop the service, copy the state file, remove the `agent_credential_policy` field from
+it, start the service, and save the policy again. Until you save the policy again, the
+profile’s defaults apply.
+
 The HTTP CLI prints the warning once per command on stderr. The `401` at credential
 expiry and revocation names who can act - an owner can extend an agent credential
 before it expires, and after it expires the owner's account or a superuser issues a new

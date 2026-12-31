@@ -14260,11 +14260,11 @@ def agent_credentials_ending(root, state_path, days):
             if live or wal.exists():
                 with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
                     moment = max(raw, clock_state(db)['high_water'] or raw)
-        # Policy validation uses the same reader as the service and never constructs a Store.
-        policy = stored_agent_credential_policy(state)
     except (OSError, ValueError, RecursionError, sqlite3.Error):
         raise ValueError('Cannot read the web service state or its auth clock for agent-credentials-ending. '
                          'Check the service state path and read access.') from None
+    # Policy validation uses the same reader as the service and never constructs a Store.
+    policy = stored_agent_credential_policy(state)
 
     urgent = (AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT if policy is None
               else policy['agent_credential_urgent_days'])

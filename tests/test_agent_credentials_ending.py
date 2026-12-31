@@ -227,3 +227,49 @@ class AgentCredentialsEnding(AgentHarness):
         self.assertEqual(200, saved.status, saved.data)
         row, = self.rows_for_report()
         self.assertEqual('warning', row['level'])
+
+    def test_damaged_policy_uses_policy_reader_message_without_path_hint(self):
+        self.key_for_report()
+        self.store.state['agent_credential_policy'] = {'schema_version': 1}
+        self.store.save()
+        result = self.report()
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual('', result.stdout)
+        self.assertEqual(['ValueError: Stored agent credential policy is unreadable'],
+                         result.stderr.splitlines())
+        self.assertNotIn('path', result.stderr.lower())
+        self.assertNotIn('read access', result.stderr.lower())
+        self.assertNotIn('Traceback', result.stderr)
+
+        sentinel = 'synthetic-policy-sentinel-981'
+        self.store.state['agent_credential_policy'] = {
+            'schema_version': 1, 'profile': sentinel, 'saved_from': 'profile',
+            'agent_credential_days': 30, 'agent_credential_warning_days': 14,
+            'agent_credential_urgent_days': 3, 'agent_credential_extend_all': False,
+            'revoke_agent_credentials_on_account_change': True,
+        }
+        self.store.save()
+        bad_profile = self.report()
+        self.assertNotEqual(0, bad_profile.returncode)
+        self.assertEqual('', bad_profile.stdout)
+        self.assertEqual(['ValueError: agent_credential_profile must be home or office'],
+                         bad_profile.stderr.splitlines())
+        self.assertNotIn(sentinel, bad_profile.stderr)
+        self.assertNotIn('Traceback', bad_profile.stderr)
+
+    def test_unreadable_auth_clock_keeps_state_or_clock_message(self):
+        self.key_for_report()
+        self.store.save()
+        folder = self.tmp_path / 'bad-clock'
+        folder.mkdir(mode=0o700)
+        state_copy = folder / self.store.path.name
+        shutil.copyfile(self.store.path, state_copy)
+        (folder / self.store.records.path.name).write_bytes(b'not-a-sqlite-database')
+        result = self.report(state_copy)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual('', result.stdout)
+        self.assertEqual(
+            ['ValueError: Cannot read the web service state or its auth clock for agent-credentials-ending. '
+             'Check the service state path and read access.'],
+            result.stderr.splitlines())
+

@@ -4496,11 +4496,11 @@ class Service:
             if self._warnings_failed == failed:
                 return
             self._warnings_failed = failed
-            try:
-                print('Agent sign-in warnings unavailable.' if failed else 'Agent sign-in warnings restored.',
-                      file=sys.stderr, flush=True)
-            except Exception:
-                pass  # Logging must not cost the response either.
+        try:
+            print('Agent sign-in warnings unavailable.' if failed else 'Agent sign-in warnings restored.',
+                  file=sys.stderr, flush=True)
+        except Exception:
+            pass  # Logging must not cost the response either.
 
     def optional_warning(self, read, *args, **kwargs):
         try:
@@ -4563,35 +4563,45 @@ class Service:
 
     def agent_credential_warnings(self, agents):
         """Warn owners about an agent only when its last working key is ending."""
-        return self.optional_warning(self._agent_credential_warnings, agents) or []
+        try:
+            warnings, failed = self._agent_credential_warnings(agents)
+        except Exception:
+            self.warning_health(True)
+            return []
+        self.warning_health(failed)
+        return warnings
 
     def _agent_credential_warnings(self, agents):
         warnings = []
+        failed = False
         moment = self._request_expiry_moment()
         raw_now = self._raw_now()
         with self.store.lock:
             policy = self.agent_credential_policy()
             credentials = self.state['credentials']
             for agent in agents:
-                owner = self.state['users'].get(agent['owner'])
-                if not agent['enabled'] or not owner or owner.get('disabled'):
-                    continue
-                keys = (credentials.get(view['id']) for view in agent['credentials'])
-                keys = (key for key in keys if key and key.get('agent_id') == agent['id']
-                        and key.get('user_id') == agent['owner'] and key.get('project_id') is None)
-                key, _ = self.last_working_agent_key(keys, moment, raw_now, self.credential_ttl)
-                if key is None:
-                    continue
-                expiry = self.agent_credential_expiry_view(key, moment=moment, policy=policy,
-                                                           working=True, raw_moment=raw_now)
-                if expiry['expiry_warning']:
-                    warnings.append({
-                        'agent_id': agent['id'], 'agent_name': agent['name'],
-                        'credential_id': key['id'], 'expires_at': expiry['expires_at'],
-                        **{field: expiry[field] for field in self.AGENT_CREDENTIAL_WARNING_FIELDS},
-                    })
+                try:
+                    owner = self.state['users'].get(agent['owner'])
+                    if not agent['enabled'] or not owner or owner.get('disabled'):
+                        continue
+                    keys = (credentials.get(view['id']) for view in agent['credentials'])
+                    keys = (key for key in keys if key and key.get('agent_id') == agent['id']
+                            and key.get('user_id') == agent['owner'] and key.get('project_id') is None)
+                    key, _ = self.last_working_agent_key(keys, moment, raw_now, self.credential_ttl)
+                    if key is None:
+                        continue
+                    expiry = self.agent_credential_expiry_view(key, moment=moment, policy=policy,
+                                                               working=True, raw_moment=raw_now)
+                    if expiry['expiry_warning']:
+                        warnings.append({
+                            'agent_id': agent['id'], 'agent_name': agent['name'],
+                            'credential_id': key['id'], 'expires_at': expiry['expires_at'],
+                            **{field: expiry[field] for field in self.AGENT_CREDENTIAL_WARNING_FIELDS},
+                        })
+                except Exception:
+                    failed = True
         return sorted(warnings, key=lambda item: (item['expiry_warning'] != 'urgent', item['expires_at'],
-                                                item['agent_id']))
+                                                  item['agent_id'])), failed
 
     def credential_view(self, credential, moment=None, *, working=None, raw_moment=None):
         stamp = self._pending_activity.get(('credential', credential['id']))
