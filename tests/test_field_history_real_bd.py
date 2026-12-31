@@ -246,6 +246,25 @@ class FieldChanges(rules.RulesHelpers, unittest.TestCase):
                 self.assertEqual(('title', edits), (title['field'], title['edits']))
                 self.assertEqual(edits is None, title['changed_at'] is None)
 
+    def test_an_entry_of_another_version_with_the_zero_date_gives_no_time(self):
+        """A-SL2-01: the zero date is no date. It must not count as older than the checkpoint."""
+        task, stamp = self.new_task()
+        self.edit(task, title='Second title', description='Second intent')
+        self.sql("USE `pp`;\nINSERT INTO `events` (`id`, `issue_id`, `event_type`, `actor`, `old_value`, `new_value`, "
+                 "`created_at`) VALUES ('4f1b2c3d-0000-4000-8000-000000000201', '%s', 'updated', 'someone', '', "
+                 "'{\"title\": \"A title without a date\"}', '0000-00-00 00:00:00');\n"
+                 "CALL DOLT_COMMIT('-Am', 'an entry with the zero date');\n" % task)
+        [[stored]] = self.sql("SELECT `created_at` < '1000-01-01 00:00:00' AS zero FROM `pp`.`events` "
+                              "WHERE `issue_id` = '%s' AND `id` LIKE '4f1b2c3d-%%';" % task)
+        self.assertIn(stored['zero'], (1, True, '1'))        # the database kept the zero date as it was given
+        fields, note = self.new_way(task, stamp)
+        self.assertIsNone(note)
+        title, description = fields
+        self.assertEqual(('title', None, None), (title['field'], title['changed_at'], title['edits']))
+        self.assertEqual(('description', 1), (description['field'], description['edits']))
+        self.assertIsNotNone(description['changed_at'])
+        self.assert_as_before(task, stamp, fields)
+
     def test_no_commit_old_enough(self):
         task, _ = self.new_task()
         self.edit(task, title='Second title')

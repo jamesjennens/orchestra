@@ -521,8 +521,10 @@ class TheReadIsReadOnlyCase(unittest.TestCase):
         for word in ('INSERT', 'UPDATE', 'DELETE', 'DOLT_COMMIT'):
             self.assertNotIn(word, sql)
         # Local time marked as UTC: only asked whether an entry is more than a day older than the checkpoint.
-        self.assertEqual(3, sql.count('created_at'))
-        self.assertEqual(3, sql.count("COALESCE(`created_at` >= '2026-09-14 09:00:00', 1)"))
+        # No date and the zero date (A-SL2-01) both say that the time isn't known.
+        self.assertEqual(6, sql.count('created_at'))
+        self.assertEqual(3, sql.count("COALESCE(`created_at` >= '2026-09-14 09:00:00' "
+                                      "OR `created_at` < '1000-01-01 00:00:00', 1)"))
         for bad in ("pp-a' OR '1", 'pp-a;'):
             with self.assertRaises(ValueError):
                 field_history.query('pp', bad, datetime.now(timezone.utc))

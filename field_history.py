@@ -16,7 +16,8 @@ read-only client:
   UTC and gives no time. No entry (a change by plain SQL), or one with an id of another
   version that is not surely before the checkpoint: ``changed_at`` and ``edits`` are null
   and the change is still shown. Such an entry is surely before it when ``created_at`` is
-  more than a day before it (no time zone is further from UTC).
+  more than a day before it (no time zone is further from UTC); no date, or the zero date,
+  says nothing.
 
 What it does NOT record is WHO made a write: every commit's committer is ``beads``, so a
 field change is reported with ``author: null``, never with a guessed author. A commit at
@@ -63,7 +64,7 @@ def query(database, task, stamp):
         same = "%s = COALESCE(`to_%s`, '')" % (old, f)
         fields.append("'%s', JSON_OBJECT('same', %s, 'head', IF(%s, NULL, LEFT(%s, %d)), 'chars', CHAR_LENGTH(%s), "
                       "'escaped', IF(%s, NULL, %s))" % (f, same, same, old, VALUE_CHARS, old, same, _escaped(old)))
-    unsure = "NOT (%s) AND COALESCE(`created_at` >= '%s', 1)" % (
+    unsure = "NOT (%s) AND COALESCE(`created_at` >= '%s' OR `created_at` < '1000-01-01 00:00:00', 1)" % (
         _V7, (stamp.astimezone(timezone.utc) - timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S'))
     names = "CASE WHEN JSON_VALID(`new_value`) THEN JSON_CONTAINS_PATH(`new_value`, 'one', '$.%s') ELSE 0 END = 1"
     later = '%s AND %s > \'%s\'' % (_V7, _MOMENT, after)
