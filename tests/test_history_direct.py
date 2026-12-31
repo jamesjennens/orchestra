@@ -127,6 +127,7 @@ class ReaderTests(unittest.TestCase):
         handler.backend.task_history_entry.assert_not_called()
         self.run_sql.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux direct client')
     def test_one_read_only_process_for_one_task_and_its_events(self):
         rows = briefing._direct_history_rows(self.root, 'pp', 'pp-a')
         self.assertEqual(rows[0]['comments'][0]['text'], 'text, "quotes", \r\n零')
@@ -173,6 +174,7 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual(json.loads(result)['total_entries'], 0)
                 run.assert_called_once_with(['export', '--all'])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux direct client')
     def test_slow_client_is_reaped_at_the_limit(self):
         argv = [sys.executable, '-c', 'import time; time.sleep(20)', '--result-format', 'json']
         self.run_sql.side_effect = RUN

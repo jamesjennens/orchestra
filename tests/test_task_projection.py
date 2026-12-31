@@ -127,7 +127,11 @@ class Limits(unittest.TestCase):
         self.assertTrue(hasattr(b, '_direct_task_rows'))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
-            for enabled, platform in ((False, 'linux'), (True, 'win32'), ('yes', 'linux')):
+            cases = [(True, 'win32')]
+            if sys.platform == 'linux':
+                # Another system lacks the signals that the read asks for after the platform.
+                cases += [(False, 'linux'), ('yes', 'linux')]
+            for enabled, platform in cases:
                 (path / 'deployment.private.json').write_text(json.dumps(
                     dict(brief_direct_read=enabled, history_direct_read=True)))
                 with patch.object(sys, 'platform', platform), patch('subprocess.Popen') as client:
