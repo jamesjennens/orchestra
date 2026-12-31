@@ -198,7 +198,7 @@ EXTRA = [
     ('a comment id longer than an entry id', lambda row, _at: row['comments'].append(
         {'id': 'n' * 600, 'author': OTHER, 'created_at': '2026-09-02T00:00:00Z', 'text': 'Long id.'})),
     ('the holder asks in a comment', lambda row, _at: row['comments'].append(
-        {'id': 'ask', 'author': OWNER, 'created_at': '2026-09-02T00:00:00Z', 'text': 'QUESTION (for the coordinator): made up?'})),
+        {'id': 'ask', 'author': OWNER, 'created_at': '2026-09-02T00:00:00Z', 'text': 'Question for the coordinator: made up?'})),
 ]
 
 

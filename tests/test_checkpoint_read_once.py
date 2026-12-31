@@ -69,7 +69,7 @@ class FrozenAnswers(unittest.TestCase):
 
 
 class OneHashPerRead(unittest.TestCase):
-    """A.1: whatever the number of checkpoints, a read hashes no entry's content twice."""
+    """A.1: whatever the number of checkpoints, a snapshot's entries are hashed once in a read."""
 
     def hashes(self, read, row):
         """{entry id: how often its content was hashed} during one read."""
@@ -92,6 +92,14 @@ class OneHashPerRead(unittest.TestCase):
                 if read != 'chain':         # that one makes no snapshot
                     self.assertEqual(set(seen), {h.TASK + '-c' + comment['id'] for comment in row['comments']})
                     self.assertEqual({name: count for name, count in seen.items() if count > 1}, {})
+
+    def test_a_holders_question_costs_one_more_snapshot_and_not_one_per_checkpoint(self):
+        """The waits of a holder who asks in a comment are read from a snapshot of their own, hashed once as well."""
+        row = long_history()
+        dict(h.EXTRA)['the holder asks in a comment'](row, None)
+        for read in ('waits', 'work', 'work, attention'):
+            with self.subTest(read=read):
+                self.assertEqual(set(self.hashes(read, row).values()), {2})
 
     def test_a_resolved_direction_is_checked_without_a_second_hash(self):
         row = long_history()
