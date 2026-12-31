@@ -88,7 +88,7 @@ class TheGuard(unittest.TestCase):
         # codexrev 3: a comment moved between two closed issues left the guard unchanged.
         sql = direct._guard_query('alpha', 'alpha')
         self.assertIn('CONCAT(c.`issue_id`, CHAR(0), c.`id`', sql)
-        self.assertEqual(3, direct.INDEX_SCHEMA)
+        self.assertEqual(4, direct.INDEX_SCHEMA)          # kittrial-c3rh: `until` and `one_read`
 
 
 if __name__ == '__main__':

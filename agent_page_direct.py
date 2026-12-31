@@ -162,26 +162,38 @@ def _project_queries(pid, db, entry):
     q.append("SELECT '{p}/rows' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i JOIN ({rows}) r ON r.`id` = i.`id`;".format(
         p=pid, o=nested, d=d, rows=rows))
     # R2 and R3: the guards over the CLOSED rows' comments and labels (a count alone misses a delete plus an add).
-    q.append(_guard_query(pid, db))
+    q.append(_guard_query(pid, db, _second(entry['until']) if 'until' in entry else None))
     return q
 
 
-def _guard_query(pid, db):
+def _guard_query(pid, db, until=None):
     """R2/R3: COUNT and BIT_XOR(CRC32) of the CLOSED rows' comments and labels. Each comment counts by the issue it is
     on, its id AND its content (author, text, created_at): an in-place edit of an old comment (r7, codexrev 4) or a
-    comment moved between two closed issues (r8, codexrev 3) changes the guard. Each table is joined to the closed
-    issues ONCE (four IN-subqueries cost 0.48 s on the 9,732-row real-shape project; this form 0.10 s, same values)."""
-    pid, db = _name(pid), _name(db)
-    d = '`%s`' % db
-    return ("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
-            "(SELECT c.`cn`, c.`cx`, l.`ln`, l.`lx` FROM "
-            "(SELECT COUNT(*) AS `cn`, COALESCE(BIT_XOR(CRC32(CONCAT(c.`issue_id`, CHAR(0), c.`id`, CHAR(0), "
-            "COALESCE(c.`author`, ''), CHAR(0), "
-            "COALESCE(c.`text`, ''), CHAR(0), COALESCE(c.`created_at`, '')))), 0) AS `cx` FROM {d}.`comments` c "
-            "JOIN {d}.`issues` i ON i.`id` = c.`issue_id` WHERE i.`status` = 'closed') c, "
-            "(SELECT COUNT(*) AS `ln`, COALESCE(BIT_XOR(CRC32(CONCAT(l.`issue_id`, CHAR(0), l.`label`))), 0) AS `lx` "
-            "FROM {d}.`labels` l JOIN {d}.`issues` i ON i.`id` = l.`issue_id` WHERE i.`status` = 'closed') l) g;"
-            ).format(p=pid, d=d)
+    comment moved between two closed issues (r8, codexrev 3) changes the guard.
+
+    With an index's ``until`` (kittrial-c3rh) the same scan gives the four values a second time ('was_cn', ...), without
+    what came after it: a comment made after it, and a task closed AND updated after it. ``until`` is never before T,
+    so ``_project_queries`` reads each of those again; everything else still changes the guard."""
+    pid, d = _name(pid), '`%s`' % _name(db)
+    sides = [('', '1', '1')]                # the prefix, and which comments and labels count
+    if until is not None:
+        u = "'%s'" % _second(until)
+        stays = "NOT (COALESCE(i.`closed_at` > %s, 0) AND COALESCE(i.`updated_at` > %s, 0))" % (u, u)
+        sides.append(('was_', "NOT COALESCE(c.`created_at` > %s, 0) AND %s" % (u, stays), stays))
+
+    def scan(table, value, which, n, x):
+        # The checksum is made once a row, in a derived table, and folded once for each side.
+        folded = ', '.join("COUNT(IF(r.`{0}in`, 1, NULL)) AS `{0}{1}`, COALESCE(BIT_XOR(IF(r.`{0}in`, r.`v`, 0)), 0) AS `{0}{2}`"
+                           .format(side[0], n, x) for side in sides)
+        tests = ', '.join('(%s) AS `%sin`' % (side[which], side[0]) for side in sides)
+        return ("(SELECT {f} FROM (SELECT CRC32(CONCAT({v})) AS `v`, {t} FROM {d}.`{table}` {a} JOIN {d}.`issues` i "
+                "ON i.`id` = {a}.`issue_id` WHERE i.`status` = 'closed') r) {a}"
+                ).format(f=folded, v=value, t=tests, d=d, table=table, a=table[0])
+    comments = scan('comments', "c.`issue_id`, CHAR(0), c.`id`, CHAR(0), COALESCE(c.`author`, ''), CHAR(0), "
+                                "COALESCE(c.`text`, ''), CHAR(0), COALESCE(c.`created_at`, '')", 1, 'cn', 'cx')
+    labels = scan('labels', "l.`issue_id`, CHAR(0), l.`label`", 2, 'ln', 'lx')
+    names = ', '.join("'{0}', {1}.`{0}`".format(side[0] + field, field[0]) for side in sides for field in GUARD_FIELDS)
+    return "SELECT '%s/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT(%s)) AS j FROM %s, %s;" % (pid, names, comments, labels)
 
 
 #: The tables the export reads (r10, GLM MUST-1): an uncommitted change to any of them means the HEAD-keyed export cache
@@ -219,10 +231,12 @@ def build_guard_batch(projects):
     return '\n'.join(lines) + '\n'
 
 
-def new_index(database, clock_utc, closed_open, guard_row, fingerprint):
+def new_index(database, clock_utc, closed_open, guard_row, fingerprint, later=None):
     """An index entry: T from the database clock (V4), the kept closed rows, the guard as integers, the host
-    fingerprints. Every value is validated as read_index would."""
+    fingerprints. Every value is validated as read_index would. ``later`` is given when the rows were NOT read together
+    with the guard (the work path): the seconds from before the guard's batch to after that read."""
     entry = {'schema': INDEX_SCHEMA, 'database': _name(database), 't': index_time(clock_utc),
+             'until': index_until(clock_utc, later or 0), 'one_read': later is None,
              'closed_open': sorted(set(_ids(closed_open))),
              'guard': {f: int(str(guard_row[f])) for f in GUARD_FIELDS},
              'operators': fingerprint['operators'], 'standards': fingerprint['standards']}
@@ -485,6 +499,16 @@ def index_time(database_utc):
     return moment.strftime('%Y-%m-%d %H:%M:%S')
 
 
+def index_until(database_utc, later=0):
+    """The moment up to which an index's rows were judged (kittrial-c3rh), on the DATABASE's clock: its UTC_TIMESTAMP and
+    the seconds ``later``, both rounded up (a created_at is stored to the second, rounded). The service's own date is
+    never used, so it may differ."""
+    import math
+    from datetime import datetime, timedelta
+    moment = datetime.strptime(index_time(database_utc), '%Y-%m-%d %H:%M:%S') + timedelta(seconds=2 + math.ceil(later))
+    return moment.strftime('%Y-%m-%d %H:%M:%S')
+
+
 # -- running the batch (V3, PM a and f) ------------------------------------------------------------------------------
 class DirectReadFailed(Exception):
     """One fixed sentence: the reason stays out of the message, because dolt's own text can name a DSN or worse."""
@@ -629,7 +653,7 @@ def run_batch(root, sql, timeout=READ_TIMEOUT_SECONDS):
 
 # -- the closed_open_items index (design A', ruling R1-R5) -----------------------------------------------------------
 INDEX_NAME = '.agent-page-index.json'
-INDEX_SCHEMA = 3   # r8: the comment guard covers the comment's issue too; an r7 index (schema 2) reads as none
+INDEX_SCHEMA = 4   # kittrial-c3rh: `until` and `one_read`; an older index (schema 3) reads as none
 GUARD_FIELDS = ('cn', 'cx', 'ln', 'lx')
 #: The .standards walk stops here: a register this large is read the slow way.
 STANDARDS_MAX_ENTRIES = 20000
@@ -682,7 +706,8 @@ def read_index(project):
         if not isinstance(entry, dict) or entry.get('schema') != INDEX_SCHEMA:
             return None
         _name(entry.get('database'))
-        _second(entry.get('t'))
+        if _second(entry.get('until')) < _second(entry.get('t')) or type(entry.get('one_read')) is not bool:
+            return None
         _ids(entry.get('closed_open'))
         guard = entry.get('guard')
         if not isinstance(guard, dict) or any(type(guard.get(f)) is not int for f in GUARD_FIELDS):
@@ -701,8 +726,12 @@ ROLL_SECONDS = 300
 
 
 def index_needs_write(entry, kept, clock_utc):
-    """Whether a direct read must rewrite ``entry``: its kept closed rows changed, or T is ROLL_SECONDS old."""
+    """Whether a direct read must rewrite ``entry``: its kept closed rows changed, or T is ROLL_SECONDS old, or its rows
+    were not read together with its guard (kittrial-c3rh: the work path may have judged a comment dated past ``until``
+    that the guard never held; once removed, nothing would tell)."""
     import datetime
+    if entry.get('one_read') is False:
+        return True
     if sorted(set(kept)) != list(entry.get('closed_open') or []):
         return True
     try:
@@ -737,11 +766,16 @@ def index_usable(entry, database, fingerprint):
             and fingerprint.get('standards') is not None and entry.get('standards') == fingerprint['standards'])
 
 
-def guard_matches(entry, guard_rows):
-    """R2/R3: the batch's guard over the closed rows' comments and labels equals the index's."""
+def guard_matches(entry, guard_rows, clean=True):
+    """R2/R3: the batch's guard over the closed rows' comments and labels equals the index's: all of it, or what is left
+    without what came after the index's ``until`` (kittrial-c3rh), which the batch read again. With uncommitted changes
+    (not ``clean``) only all of it counts."""
     if not isinstance(guard_rows, list) or len(guard_rows) != 1 or not isinstance(guard_rows[0], dict):
         return False
-    try:
-        return all(int(str(guard_rows[0].get(f))) == entry['guard'][f] for f in GUARD_FIELDS)
-    except (TypeError, ValueError, KeyError):
-        return False
+
+    def same(side):
+        try:
+            return all(int(str(guard_rows[0].get(side + f))) == entry['guard'][f] for f in GUARD_FIELDS)
+        except (TypeError, ValueError, KeyError):
+            return False
+    return same('') or (clean and same('was_'))
