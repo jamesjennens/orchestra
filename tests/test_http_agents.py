@@ -2400,7 +2400,7 @@ class AgentsPageTests(RenewalScopeTests):
         self.assertEqual(first['Kestrel']['boxes'], {'read': [True, True], 'tasks': [False, False], 'records': [False, False],
                                                      'checkpoints': [False, False], 'reviews': [False, False], 'feedback': [False, False],
                                                      'proposals': [False, False]})
-        self.assertEqual([(row['working'], row['differs'], row['buttons'], 'Expired' in row['text']) for row in first['Kestrel']['rows']],
+        self.assertEqual([(row['working'], row['differs'], row['buttons'], 'Ended on ' in row['text']) for row in first['Kestrel']['rows']],
                          [('false', 'false', [], True), ('true', 'false', ['Extend existing credential', 'Revoke'], False)])
         self.assertEqual((first['Wren']['scopes'], first['Wren']['source'], first['Wren']['differ'], first['Wren']['summary']),
                          ('unknown', 'unknown', '2', 'What it may do (choose)'))
