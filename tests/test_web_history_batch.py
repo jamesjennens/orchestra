@@ -179,6 +179,8 @@ class HistoryEnvelopeTests(auth.EndpointHarness):
         for fields, options in ((dict(operation_id='op'), {}), (dict(actor='reader'), {}),
                                 (dict(action='brief'), {}), ({}, dict(frame=b'frame')),
                                 ({}, dict(key_projects={'pp'})), ({}, dict(require_authority=True)),
+                                # A-KS34-05 (M-C6, M-C7): a confined key, and a service read naming an authority.
+                                ({}, dict(key_principal='alice')), (dict(authority='bad'), {}),
                                 ({}, dict(_jjbp_wrapper=jjbp_interface_drafts.running_program_file()))):
             with self.subTest(fields=fields, options=options), self.assertRaisesRegex(ValueError, 'web history'):
                 endpoint.execute(self.root, dict(self.request, **fields), self.config, **options)

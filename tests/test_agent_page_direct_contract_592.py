@@ -25,6 +25,13 @@ DOLT_VERSION = 'dolt version 2.2.0'
 ISSUES_LEFT_OUT = {'content_hash', 'is_blocked'}
 
 
+def comparable(row):
+    """The row as JSON, its dependencies in one order (as tests/test_export_contract.py compares them)."""
+    if 'dependencies' in row:
+        row = dict(row, dependencies=sorted(row['dependencies'], key=lambda d: json.dumps(d, sort_keys=True)))
+    return json.dumps(row, sort_keys=True)
+
+
 @unittest.skipIf(rules.fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 @unittest.skipIf(rules.fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class Contract(rules.RulesHelpers, unittest.TestCase):
@@ -64,6 +71,9 @@ class Contract(rules.RulesHelpers, unittest.TestCase):
         blocked = self.task('Contract blocked on a closed blocker', assignee='worker')
         self.assertEqual(0, self.r.bd('dep', 'add', blocked, blocker).returncode)
         self.assertEqual(0, self.r.bd('close', blocker).returncode)
+        # A-KS34-01: two more blockers, so the order of the dependencies is something a list comparison could see.
+        for title in ('Contract second blocker', 'Contract third blocker'):
+            self.assertEqual(0, self.r.bd('dep', 'add', blocked, self.task(title)).returncode)
         self.assertEqual(0, self.r.bd('comments', 'add', blocked, 'A plain comment').returncode)
         self.contribute(blocked, 'worker')                    # a kit record comment, and its event row if any
         db = self.database()
@@ -84,9 +94,11 @@ class Contract(rules.RulesHelpers, unittest.TestCase):
                 self.assertEqual(other.get('status') if other else None, status, dep)
                 carried += status is not None
         self.assertGreaterEqual(carried, 1)
+        self.assertEqual(3, len(assembled[blocked]['dependencies']))
+        # Rule 23: the order of `dependencies` is not promised, so it is taken out before the rows are compared.
         for iid in sorted(exported):
             with self.subTest(row=iid):
-                self.assertEqual(json.dumps(exported[iid], sort_keys=True), json.dumps(assembled[iid], sort_keys=True))
+                self.assertEqual(comparable(exported[iid]), comparable(assembled[iid]))
         self.assertIn('contract-label', assembled[first].get('labels') or [])
         self.assertTrue(assembled[blocked].get('comments'))
 

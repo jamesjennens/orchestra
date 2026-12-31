@@ -156,6 +156,20 @@ class GroupFaultTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Overview briefs'):
             self.call()
 
+    def test_group_rejects_every_caller_field_and_route_option(self):
+        # A-KS34-05 (M-B6): each clause of the gate alone refuses the group, before any brief is read.
+        import jjbp_interface_drafts
+        cases = ((dict(authority={'session_hash': 'x'}), {}), (dict(authority='bad'), {}),
+                 (dict(operation_id='op'), {}), ({}, dict(key_projects={'pp'})),
+                 ({}, dict(key_principal='alice')), ({}, dict(frame=b'frame')),
+                 ({}, dict(_jjbp_wrapper=jjbp_interface_drafts.running_program_file())))
+        with patch.object(self.endpoint, '_execute') as read:
+            for fields, options in cases:
+                with self.subTest(fields=fields, options=options), \
+                        self.assertRaisesRegex(ValueError, 'Overview briefs'):
+                    self.endpoint.execute(Path('.'), dict(self.request, **fields), self.config, **options)
+        read.assert_not_called()
+
     def test_group_rejects_required_authority(self):
         with patch.object(self.endpoint, '_execute') as read, self.assertRaisesRegex(ValueError, 'web service'):
             self.call(require_authority=True)

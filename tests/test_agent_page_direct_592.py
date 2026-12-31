@@ -142,7 +142,10 @@ class TheRows(unittest.TestCase):
         self.assertEqual(0, row['priority'])                   # priority 0 is written by bd export: kept
         kept = direct.export_rows({'alpha/rows': [dict(base, id='alpha-1', status='open', priority=0, pinned=1,
                                                        timeout_ns=5)]}, 'alpha')[0]
-        self.assertEqual((1, 5), (kept['pinned'], kept['timeout']))
+        # A-KS34-05 (M-R7): bd exports the flag as true, not as 1, and 1 == True in Python.
+        self.assertIs(True, kept['pinned'])
+        self.assertEqual(5, kept['timeout'])
+        self.assertIs(int, type(kept['timeout']))
         self.assertNotIn('timeout_ns', kept)
 
     def test_each_project_is_two_statements_its_rows_and_its_guard(self):
