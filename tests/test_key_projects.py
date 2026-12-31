@@ -549,28 +549,37 @@ class ListingTests(unittest.TestCase):
                 for call in ast.walk(node):
                     if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
                         self.assertNotEqual(call.func.id, 'project_dir', 'a path read outside execute')
-        # The private dispatcher is reached only from the gated public entry, in
-        # its locked and unlocked branches. No other caller can bypass that gate.
-        dispatch_callers=[]
-        for function in tree.body:
-            if isinstance(function,ast.FunctionDef):
-                for call in ast.walk(function):
-                    if isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id=='_execute':
-                        dispatch_callers.append(function.name)
-        self.assertEqual(dispatch_callers,['execute'])
+        # Account for every reference, including module-level uses and aliases.
+        # Only calls in the body after the gate may enter the Overview helper.
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        private = {'_execute': [], '_overview_briefs': []}
+        for name in ast.walk(tree):
+            if not isinstance(name, ast.Name) or name.id not in private or not isinstance(name.ctx, ast.Load):
+                continue
+            call = parents[name]
+            self.assertIsInstance(call, ast.Call)
+            self.assertIs(call.func, name)
+            statement = call
+            while not isinstance(parents[statement], (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                       ast.Lambda, ast.ClassDef, ast.Module)):
+                statement = parents[statement]
+            caller = parents[statement]
+            self.assertIn(caller, (functions['execute'], functions['_overview_briefs']))
+            self.assertIn(statement, caller.body[1:] if caller is functions['execute'] else caller.body)
+            private[name.id].append(caller.name)
+        self.assertCountEqual(private['_execute'], ['execute', '_overview_briefs'])
+        self.assertEqual(private['_overview_briefs'], ['execute'])
         # Both lexical scopes are behind the public project gate. Preserve main's
         # stronger ban on every path reference outside them, including aliases
         # and attributes; the private dispatcher itself has no alternate entry.
         entries=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in ('execute','_execute')]
         inside={id(node) for entry in entries for node in ast.walk(entry)}
-        private_loads=[node for node in ast.walk(tree) if isinstance(node,ast.Name)
-                       and isinstance(node.ctx,ast.Load) and node.id=='_execute']
-        self.assertEqual(len(private_loads),1,'the private dispatcher has no alias or alternate entry')
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
                 self.assertNotEqual(node.id, 'execute_jjbp_staging', 'the staging adapter has no local caller or alias')
             if isinstance(node, ast.Attribute):
-                self.assertNotIn(node.attr, ('execute', 'execute_jjbp_staging'), 'no attribute call path into dispatch')
+                self.assertNotIn(node.attr, ('execute', 'execute_jjbp_staging', *private),
+                                 'no attribute call path into dispatch')
             if id(node) in inside:
                 continue
             if isinstance(node, ast.Name):

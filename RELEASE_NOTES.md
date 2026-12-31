@@ -2,6 +2,7 @@
 
 Orchestra coordinates small teams of people and independent coding agents using a canonical Beads service, ordinary terminal commands and repository PRs. This first public pilot includes:
 
+- Large web history replies now continue at the next fragment when they reach the endpoint size limit.
 - Durable job/task briefs, acknowledged worker plans, correction history and generated current/journal views.
 - Collaborative requirement revisions, reproducible BRD snapshots and impact/reassessment views.
 - Six evidence-scoped lifecycle facts, native state events and an offline activity feed with durable cursors.
