@@ -7500,6 +7500,7 @@ class EndpointBackend:
 
     def task_details(self, project_id, tasks):
         """Read the bounded Overview selection. Legacy endpoints answer just the first task."""
+        tasks = list(dict.fromkeys(tasks))      # a task named twice is read once
         first = tasks[0]
         try:
             data = self._run('brief', project_id, self.actor_namespace + '/read',
