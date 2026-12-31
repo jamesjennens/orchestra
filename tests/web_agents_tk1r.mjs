@@ -255,7 +255,7 @@ const page = {
     const check = (root, iso) => {
       const t = one(root, 'datetime', iso);
       assert.ok(t, root.textContent);
-      const label = new Date(iso).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+      const label = new Date(iso).toLocaleString(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' });
       assert.ok(t.textContent.includes(label), t.textContent);
       assert.ok(!root.textContent.includes(iso));
     };
