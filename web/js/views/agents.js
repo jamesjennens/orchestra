@@ -811,7 +811,7 @@ export async function list(ctx) {
     }
     const expiring = credentialsOf(a).filter((c) => c.expires_soon && works(c));
     const urgent = expiring.some((c) => c.expiry_warning === 'urgent');
-    return h('td', { class: 'col-expires', 'data-label': 'Expires' }, calendarTime(new Date(soonest).toISOString()),
+    return h('td', { class: 'col-expires', 'data-label': 'Expires' }, time(new Date(soonest).toISOString()),
       expiring.length ? [' ', h('span', { class: 'chip ' + (urgent ? 'crit' : 'warn'), 'data-expires-soon': a.id, 'data-expiry-warning': urgent ? 'urgent' : 'warning' }, urgent ? 'urgent' : 'soon')] : null);
   }
   function keysCell(a) {

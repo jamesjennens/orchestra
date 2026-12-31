@@ -267,7 +267,8 @@ const page = {
       assert.ok(!root.textContent.includes(iso));
     };
     check(summary(p), date);
-    check(cell(p, 'Elm'), date);
+    // The column of a sign-in that still works says how long, as before: it is the narrow one on a phone.
+    assert.equal(one(cell(p, 'Elm'), 'datetime', date).textContent, new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(20, 'hour'));
     await one(p, 'data-open-row').dispatch('click');
     check(one(p, 'data-credential', 'ended'), at(-1));
     check(one(p, 'data-credential', 'revoked'), at(-3));
