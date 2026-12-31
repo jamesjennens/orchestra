@@ -160,11 +160,12 @@ export function expiringSummary(shown, filtered, manages, extended) {
     if (!allowed && !manages(t.agent)) continue;
     if (t.credential.expiry_warning === 'urgent') urgent = true;
     if (!allowed) {
-      replacements.set(t.agent, (replacements.get(t.agent) || 0) + 1);
+      if (!replacements.has(t.agent)) replacements.set(t.agent, []);
+      replacements.get(t.agent).push(t.credential);
       blocked++;
       continue;
     }
-    if (!manages(t.agent)) { others.push(t.agent); continue; }
+    if (!manages(t.agent)) { others.push(t); continue; }
     targets.push(t);
     const end = stamp(t.credential.expires_at);
     if (end !== null && (first === null || end < first)) first = end;
@@ -189,7 +190,8 @@ export async function runBatch(entries, call, { kind = 'extend', onProgress = nu
     } catch (error) {
       const status = error && error.status;
       if (kind === 'revoke' && status === 404) { results.push({ entry, state: 'done', gone: true }); continue; }
-      results.push({ entry, state: status === 0 ? 'unanswered' : 'refused', status, message: (error && error.message) || 'Request failed' });
+      const unanswered = status === 0 || (status >= 500 && status < 600 && status !== 501);
+      results.push({ entry, state: unanswered ? 'unanswered' : 'refused', status, code: error?.code, message: error?.message || 'Request failed' });
       if (status === 401 || status === 403) stopped = { status, message: (error && error.message) || '' };
     }
   }

@@ -29,6 +29,7 @@ export function extensionButton(agent, credential, extend, refresh) {
       if (!(await confirmDialog({ title: 'Extend this existing credential?',
         body: 'Its existing secret keeps working. This extends the expiry without issuing or showing a secret, changing scopes, or reviving an expired or revoked key.',
         confirmLabel: 'Extend existing credential' }))) return;
+      if (!refresh) return extend(); // The Agents page owns the write, report and refresh together.
       let answer;
       try { answer = await act(event.currentTarget, extend, { success: 'Existing credential extended' }); }
       catch { return; } // Retain the row and same intent for a refused or uncertain retry.

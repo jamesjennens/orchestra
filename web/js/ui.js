@@ -219,6 +219,11 @@ export function describe(error) {
   }
 }
 
+export function serverSaid(error) {
+  const said = error.message && error.message !== error.code && error.message !== 'Request failed' ? String(error.message).trim() : '';
+  return said ? ' The server said: ' + said : '';
+}
+
 // A failed READ in the reader's words (kittrial-5bb.525 e r2). Nothing was being saved, so it never says a
 // change "may not have been saved" or "do not reload" (describe() says that, rightly, for writes). It names
 // what is true: the server did not answer, or could not be reached; nothing was changed; and the server's own
@@ -229,8 +234,7 @@ export function describeRead(error, afterWrite = false) {
   if (error.status === 0) return afterWrite ? `The server could not be reached. ${outcome}.`
     : 'The server could not be reached. Nothing was changed; check the connection, then try again.';
   if (error.status >= 500 && error.status !== 501) {
-    const said = error.message && error.message !== error.code && error.message !== 'Request failed' ? String(error.message).trim() : '';
-    return `The server did not answer (${error.status}). ${outcome}.` + (said ? ' The server said: ' + said : '');
+    return `The server did not answer (${error.status}). ${outcome}.` + serverSaid(error);
   }
   return (afterWrite ? outcome + '. ' : '') + describe(error);
 }
