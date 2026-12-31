@@ -53,7 +53,7 @@ function transport(method, path, headers, body) {
       return new Promise((resolve) => setTimeout(() => resolve(reply), state.slowAudit));
     }
     data = { items: state.items, total: state.items.length, next_cursor: null, extend_all_expiring: state.extendAll,
-      multiple_owners: new Set(state.items.map((a) => a.owner)).size > 1 };
+      credential_warnings_off: state.warningsOff, multiple_owners: new Set(state.items.map((a) => a.owner)).size > 1 };
   } else if (/^\/v1\/agents\/agt_[a-z]+$/.test(p) && method === 'GET') {
     const id = p.split('/')[3];
     data = (state.fresh && state.fresh[id]) || state.items.find((a) => a.id === id);
@@ -84,8 +84,8 @@ async function answer(label) {
   return text;
 }
 const posts = () => calls.filter((c) => c.method === 'POST');
-async function open({ su = true, items = roster(), extendAll = false, fail = {}, fresh = null, query = '', slowAudit = 0 } = {}) {
-  state = { su, items, extendAll, fail, fresh, slowAudit };
+async function open({ su = true, items = roster(), extendAll = false, fail = {}, fresh = null, query = '', slowAudit = 0, warningsOff = false } = {}) {
+  state = { su, items, extendAll, fail, fresh, slowAudit, warningsOff };
   calls = [];
   for (const d of dialogs()) d.remove();
   const ctx = { api: createApi(transport), href: (p) => '#' + p, go() {}, render() {}, refreshProjects: async () => {},
@@ -107,8 +107,22 @@ const toggleRow = async (page, id) => { await by(page, 'data-open-row', id)[0].d
 await section('setting', async () => {
   const off = await open({ extendAll: false });
   const on = await open({ extendAll: true });
+  const unknown = await open({ extendAll: null });
   out.setting = { off: by(off, 'data-action', 'extend-all-expiring').length, on: by(on, 'data-action', 'extend-all-expiring').length,
+    unknown: by(unknown, 'data-action', 'extend-all-expiring').length,
+    offNotice: by(off, 'data-extend-all-off').length, onNotice: by(on, 'data-extend-all-off').length,
+    unknownNotice: by(unknown, 'data-extend-all-off').length,
     onLabel: (by(on, 'data-action', 'extend-all-expiring')[0] || {}).textContent || null, selectedOffered: by(off, 'data-action', 'extend-selected').length };
+});
+
+await section('policyNotes', async () => {
+  const admin = await open({ items: [], warningsOff: true });
+  const member = await open({ su: false, warningsOff: true });
+  const warning = by(admin, 'data-credential-warnings-off')[0];
+  const extend = by(admin, 'data-extend-all-off')[0];
+  const link = (note) => note?.all((element) => element.tagName === 'A')[0]?.attributes.href;
+  out.policyNotes = { warningLink: link(warning), extendLink: link(extend),
+    memberNotices: by(member, 'data-credential-warnings-off').length + by(member, 'data-extend-all-off').length };
 });
 
 // -- extend selected: every working key of the ticked rows, one request each, distinct keys, a refusal does not stop it --
@@ -129,7 +143,12 @@ await section('extendSelected', async () => {
 
 // -- extend all expiring: only the expires_soon working keys of the shown rows ------------------------------------------
 await section('extendAll', async () => {
-  const page = await open({ extendAll: true });
+  const items = roster();
+  items[0].credentials.push(key('revoked', { revoked: true, expires_soon: true }),
+    key('suspended', { suspended: { at: ago(1) }, expires_soon: true }));
+  items.push(agent('agt_disabled', 'Disabled', 'usr_admin', 'Admin',
+    [key('disabled', { expires_soon: true })], { enabled: false }));
+  const page = await open({ extendAll: true, items });
   const pending = by(page, 'data-action', 'extend-all-expiring')[0].dispatch('click');
   const asked = await answer('Extend');
   await pending; await settle();

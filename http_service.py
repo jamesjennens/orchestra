@@ -767,7 +767,7 @@ class InProcessBackend:
     #: The installation switch for interview links (kittrial-5bb.672): OFF, and separate from
     #: ``invites_enabled``: an interview link is a way into a project for a person outside it.
     interview_links_enabled = False
-    agent_credential_extend_all = False   # kittrial-5bb.630: tests turn it on
+    agent_credential_extend_all = None   # no deployment switch unless set by a test
     # Disposable local installations use the same opt-in write semantics.
     review_workflow_writes = False
     lane_state_defer_writes = False
@@ -848,7 +848,7 @@ class InProcessBackend:
         return self.interview_links_enabled is True
 
     def get_agent_credential_extend_all(self):
-        return self.agent_credential_extend_all is True
+        return self.agent_credential_extend_all
 
     def get_delivery_serve_max_bytes(self):
         return int(self.delivery_serve_max_bytes)
@@ -7258,14 +7258,13 @@ class EndpointBackend:
         return value is True
 
     def get_agent_credential_extend_all(self):
-        """kittrial-5bb.630: ``agent_credential_extend_all`` from this installation's deployment.private.json, read on
-        every paged agents list (absent or not true: off; unreadable: the usual 503)."""
+        """Read the optional legacy deployment switch (unreadable: the usual 503)."""
         from admin import agent_credential_extend_all
         warnings = []
         value = self._read_deployment_setting(lambda root: agent_credential_extend_all(root, warnings=warnings))
         for line in warnings[:1]:
             print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
-        return value is True
+        return value
 
     def task_delivery_record(self, project_id, task_id, contribution_id=None):
         reply = self._endpoint(
@@ -9447,6 +9446,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         been made, or an idle keep-alive one) until the request has been read, and not while
         the service works on it. ``_dispatch`` stops it; a body is read under its own.
         """
+        self._principal = None  # A keep-alive request starts unauthenticated, including early refusals.
         if not getattr(self, '_guarded', False):
             return super().handle_one_request()
         self.server.watch(self.connection, self.server.client_seconds)
@@ -9891,7 +9891,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             # Half of a surrogate pair is valid JSON text and not valid Unicode: it cannot be hashed,
             # stored or sent on. It answered 500 on every route (kittrial-5bb.118 part 2 review).
             raise invalid('The request holds text that is not valid Unicode (half of a surrogate pair)') from None
-        self._principal = None
         self._set_cookie_token = None
         self._guest_cookie = None            # kittrial-5bb.672: the interview page's own cookie (a bind, a forget)
         auth_source = None
@@ -10012,6 +10011,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         _send_json returns; a write error raises and nothing is handed off). Then the private use observation is
         accepted ONLY for an 'answered' outcome whose exact body was sent with 200, bound to the scope that authorized
         it, and the post-reply offer tries the store lock without waiting."""
+        if status == 200:
+            response['credential_expiry'] = self._warning_expiry_view(ctx.principal)
         self._send_json(status, response)
         done, self._wait_completion = self._wait_completion, None
         if (done is not None and done[0] == 'answered' and status == 200 and done[2] is response
@@ -10021,12 +10022,26 @@ class ApiHandler(BaseHTTPRequestHandler):
             if self.service.accept_wait_activity(ctx.principal, done[1]):
                 self.service.offer_activity()
 
+    def _warning_expiry_view(self, principal, moment=None):
+        return self.service.optional_warning(self._credential_expiry_view, principal, moment=moment)
+
+    def _key_ends_header(self):
+        # Compute the optional header before starting the reply, including for a stored replay.
+        try:
+            expiry = self._warning_expiry_view(getattr(self, '_principal', None))
+            if expiry and expiry['expiry_warning'] and expiry['expires_at']:
+                return '%s; level=%s' % (expiry['expires_at'], expiry['expiry_warning'])
+        except Exception:
+            self.service.warning_health(True)
+        return None
+
     def _send_json(self, status, body):
         self._expect_100 = False            # r2 (s4c): one request's Expect ends with its answer
         # 204/304 are bodyless by definition; sending a body would desynchronize an
         # HTTP/1.1 keep-alive connection.
         payload = b'' if status in (204, 304) else \
             (json.dumps(body, ensure_ascii=False) + '\n').encode('utf-8')
+        key_ends = self._key_ends_header()
         self.send_response(status)
         if payload:
             self.send_header('Content-Type', 'application/json; charset=utf-8')
@@ -10035,6 +10050,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self._send_hsts()
+        if key_ends is not None:
+            self.send_header('Orchestra-Key-Ends', key_ends)
         self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
         # kittrial-5bb.581: the installed build on every answer (what /healthz already says to anyone), so an
         # open page can offer a reload when the installation was upgraded under it.
@@ -10575,6 +10592,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 sent = 0
                 ends = time.monotonic() + task_files.transfer_seconds(size, limit)
                 try:
+                    key_ends = self._key_ends_header()
                     self.send_response(200)
                     self.send_header('Content-Type', task_files.OPAQUE)
                     self.send_header('Content-Length', str(size))
@@ -10585,6 +10603,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self.send_header('Referrer-Policy', 'no-referrer')
                     self.send_header('X-Orchestra-SHA256', sha256)
                     self._send_hsts()
+                    if key_ends is not None:
+                        self.send_header('Orchestra-Key-Ends', key_ends)
                     self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
                     self.end_headers()
                     while sent < size:
@@ -12430,7 +12450,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     'create' if getattr(self.backend, 'PROJECT_CREATE', 'create') == 'create' else
                     'register' if principal.superuser and principal.via != 'credential' else 'operator-only')}
         if principal.credential_id:
-            expiry = self._credential_expiry_view(principal)
+            expiry = self._warning_expiry_view(principal)
             if expiry is not None:
                 body['credential_expiry'] = expiry
         # Additive (kittrial-5bb.330): a browser session also reads the installation's idle
@@ -12465,9 +12485,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         own stored deadline, capped at 366 days from the last legitimate write on read
         (item 4). This never looks at any other credential.
         """
-        credential_id = getattr(principal, 'credential_id', None)
-        credential = self.service.state['credentials'].get(credential_id) if credential_id else None
-        if credential and credential.get('agent_id'):
+        if principal is None or principal.via != 'credential' or not principal.agent_id:
+            return None
+        credential = self.service.state['credentials'].get(principal.credential_id)
+        if credential and credential.get('agent_id') == principal.agent_id:
+            if moment is None:
+                moment = self.service._request_expiry_moment()
             return self.service.agent_credential_expiry_view(credential, moment=moment)
         return None
 
@@ -14053,7 +14076,8 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/admin/agent-credential-policy')
     def agent_credential_policy(self, ctx):
-        return 200, {'policy': self.service.read_agent_credential_policy(ctx.principal)}
+        read_extend_all = getattr(self.backend, 'get_agent_credential_extend_all', None)
+        return 200, {'policy': self.service.read_agent_credential_policy(ctx.principal, read_extend_all=read_extend_all)}
 
     @route('PATCH', r'/v1/admin/agent-credential-policy')
     def agent_credential_policy_update(self, ctx):
@@ -14064,7 +14088,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         reason = changes.pop('reason', None)
         if not changes:
             raise invalid('Supply a profile or an agent credential policy setting to change')
-        policy = self.service.update_agent_credential_policy(principal, changes, reason, ctx.request_id)
+        read_extend_all = getattr(self.backend, 'get_agent_credential_extend_all', None)
+        policy = self.service.update_agent_credential_policy(principal, changes, reason, ctx.request_id,
+                                                             read_extend_all=read_extend_all)
         return 200, {'policy': policy}
 
     def _unusable(self, project_id):
@@ -15378,7 +15404,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         # extension read this route, and the read caps the stored expiry at 366 days from
         # issuance (item 4). No new disclosure: it is the caller's credential only, never
         # another credential's.
-        expiry = self._credential_expiry_view(ctx.principal, moment=moment)
+        expiry = self._warning_expiry_view(ctx.principal, moment=moment)
         if expiry is not None:
             body['credential_expiry'] = expiry
             body['expires_soon'] = bool(expiry.get('expires_soon'))
@@ -15779,6 +15805,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(agent.get('id'))
         return 200, {
             'agent': agent,
+            'credential_expiry': self._warning_expiry_view(ctx.principal, moment=moment),
             'attention': self._agent_attention_view(agent, attention),
             # The agent's own claim limit and what holds it (kittrial-5bb.276), so an
             # agent can see what is in the way without reading the queue itself.
@@ -17134,11 +17161,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             # kittrial-5bb.592 r5 (PM e): complete is false when any project on this page took the work path instead
             # of the direct read (no usable index yet, a guard that moved, or a failed read); the web page shows it.
             fallback = getattr(self, '_agents_page_fallback', None) or []
-            # kittrial-5bb.630 (C4): whether the page may offer "Extend all expiring"; unreadable is the usual 503.
-            read = getattr(self.backend, 'get_agent_credential_extend_all', None)
-            extend_all = read is not None and read() is True
-            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners, 'extend_all_expiring': extend_all,
+            try:
+                policy = self.service.agent_credential_policy(
+                    read_extend_all=getattr(self.backend, 'get_agent_credential_extend_all', None))
+            except ValueError:
+                self.service.warning_health(True)
+                policy = {'agent_credential_extend_all': None}
+            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
+                         'extend_all_expiring': policy['agent_credential_extend_all'],
                          'complete': not fallback,
+                         **({'credential_warnings_off': True}
+                            if ctx.principal.superuser and policy.get('agent_credential_warning_days') == 0 else {}),
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
                          if state['o'] + limit < total else None,
@@ -22030,6 +22063,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         from review_workflow import BUNDLE_BLOCK_BYTES
         headers_sent = False
         try:
+            key_ends = self._key_ends_header()
             self.send_response(200)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('Content-Length', str(verified['bytes']))
@@ -22043,6 +22077,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
             self._send_hsts()
+            if key_ends is not None:
+                self.send_header('Orchestra-Key-Ends', key_ends)
             self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
             if getattr(self, '_say_close', False):
                 self.send_header('Connection', 'close')
@@ -25137,6 +25173,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         safe_cid = re.sub(r'[^A-Za-z0-9_.-]+', '_', str((so or {}).get('contribution_id') or 'latest'))
         filename = '%s-%s-sign-off.md' % (safe_tid, safe_cid)
         encoded = md_text.encode('utf-8')
+        key_ends = self._key_ends_header()
         self.send_response(200)
         self.send_header('Content-Type', 'text/markdown; charset=utf-8')
         self.send_header('Content-Disposition', 'attachment; filename="%s"' % filename)
@@ -25145,6 +25182,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self._send_hsts()
+        if key_ends is not None:
+            self.send_header('Orchestra-Key-Ends', key_ends)
         self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
         self.end_headers()
         if self.command != 'HEAD':
@@ -26119,6 +26158,9 @@ def main(argv=None):
     for line in settings_lines(service):
         print(line, file=sys.stderr, flush=True)
     policy = service.agent_credential_policy()
+    if not policy['agent_credential_warning_days']:
+        print('Agent credential expiry warnings are off. To turn them on, go to Administration, '
+              'People & access, Agent credential policy.', file=sys.stderr, flush=True)
     if policy['source'] == 'stored':
         for flag, value, field in (('--agent-credential-profile', args.agent_credential_profile, 'profile'),
                                    ('--agent-credential-days', args.agent_credential_days, 'agent_credential_days')):

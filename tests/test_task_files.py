@@ -452,6 +452,26 @@ class TaskFilesHttpTests(agents.AgentHarness):
         return sorted(found)
 
     # -- the ordinary hand-off ---------------------------------------------------------------------
+    def test_task_file_download_warns_the_calling_key(self):
+        from http_auth import now_iso
+
+        _, secret, made = self.agent_secret(self.tokens['worker'], projects=[self.pid])
+        end = self.store.now() + 2 * 86400
+        key = self.service.state['credentials'][made['credential']['id']]
+        key.update(expires_at=end, agent_raw_expires_at=end)
+        task = self.create_task(self.tokens['coord'], self.pid, 'File for expiring key')
+        self.assertEqual(201, task.status, task.data)
+        tid = task.data['id']
+        claim = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (self.pid, tid), {}, token=secret)
+        self.assertEqual(200, claim.status, claim.data)
+        data = b'file for the assignee'
+        put = self.upload(self.tokens['coord'], data, task=tid)
+        self.assertEqual(201, put.status, put.data)
+        status, headers, body = self.download(secret, put.data['sha256'], task=tid)
+        self.assertEqual(200, status)
+        self.assertEqual(data, body)
+        self.assertEqual(now_iso(end) + '; level=urgent', headers.get('Orchestra-Key-Ends'))
+
     def test_coordinator_hands_a_file_to_the_assignee_who_downloads_it_with_the_safe_headers(self):
         data = os.urandom(150 * 1024)
         put = self.upload(self.tokens['coord'], data, name='Plan ünïcode.xlsx', headers={'X-Orchestra-SHA256': sha(data)},

@@ -937,7 +937,9 @@ class ProjectOwnerAgentTests(AgentHarness):
         expected = self.SAFE_FIELDS | self.WAKE_FIELDS if with_wake else self.SAFE_FIELDS
         self.assertEqual(expected, set(agent))
         for row in agent['credentials']:
-            self.assertEqual({'id', 'expires_at', 'working', 'revoked', 'expires_soon'}, set(row))
+            self.assertEqual({'id', 'expires_at', 'working', 'revoked', 'expires_soon',
+                              *Service.AGENT_CREDENTIAL_WARNING_FIELDS}, set(row))
+            self.assertEqual((14, 3, None), tuple(row[field] for field in Service.AGENT_CREDENTIAL_WARNING_FIELDS))
         self.assertNotIn('working_directory', agent)
         # "hidden" is still a disclosure that a path exists.
         self.assertNotIn('working_directory_hidden', agent)

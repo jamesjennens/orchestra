@@ -47,10 +47,13 @@ function agentCredentialPolicyPanel(ctx, readPolicy, savePolicy) {
     if (!policy) return;
     acceptedPolicy = policy;
     const profile = field({ id: 'agent-policy-profile', label: 'Profile', type: 'select', value: policy.profile,
-      options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile applies its defaults.' });
+      options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile starts with its defaults.' });
     const custom = h('fieldset', { class: 'stack' }, h('legend', null, 'Effective settings'),
       h('div', { class: 'form-row' }, dayFields.map(([name, label, min]) => h('label', { class: 'field' }, label,
         h('input', { name, type: 'number', min, max: 366, step: 1, required: true, value: String(policy[name]) })))),
+      h('p', { class: 'small muted' },
+        'When both thresholds match the defaults, they follow changes to the lifetime, even if you chose those values. ',
+        'The first save keeps any explicit Extend all setting in the host file, even across a profile change, unless you change the switch.'),
       boolFields.map(([name, label]) => {
         const fixed = name === 'revoke_agent_credentials_on_account_change' && policy.profile === 'office';
         return h('label', { class: 'toolbar' }, h('input', { name, type: 'checkbox', checked: fixed ? true : policy[name], disabled: fixed }), label);
@@ -66,7 +69,10 @@ function agentCredentialPolicyPanel(ctx, readPolicy, savePolicy) {
       const values = formValues(form);
       const changes = { profile: values['agent-policy-profile'], reason: values['agent-policy-reason'] };
       if (changes.profile === policy.profile) {
-        for (const [name] of dayFields) changes[name] = Number(values[name]);
+        for (const [name] of dayFields) {
+          const value = Number(values[name]);
+          if (name === 'agent_credential_days' || value !== policy[name]) changes[name] = value;
+        }
         for (const [name] of boolFields) {
           changes[name] = name === 'revoke_agent_credentials_on_account_change' && policy.profile === 'office' ? true : values[name] === 'on';
         }
@@ -255,13 +261,15 @@ export async function users(ctx) {
 
   const policyPanel = agentCredentialPolicyPanel(ctx, readPolicy, savePolicy);
   refreshPolicyPanel = () => policyPanel.refresh(accountPolicy);
+  const policyFirst = ctx.query?.get?.('section') === 'agent-credential-policy';
   return h('div', { class: 'stack' },
     pageHead({ title: 'People & access', lede: ['Reset passwords, disable access and manage account grants. Create new accounts on ', h('a', { href: ctx.href('/people') }, 'People'), '; project membership is managed in each project’s People section.'] }),
+    policyFirst ? policyPanel.node : null,
     h('div', { class: 'toolbar' }, filter),
     disableStatus,
     host,
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants),
-    policyPanel.node);
+    policyFirst ? null : policyPanel.node);
 }
 
 export async function account(ctx) {

@@ -258,7 +258,8 @@ class FinalExitTests(test_coordinator_grant.Grants):
         self.assertEqual('5', answer.headers.get('retry-after'))
         self.assertEqual({'schema': baseline.data['schema'], 'form': 'coordinator',
                           'agent': self.agent_id, 'fingerprint': since, 'changed': False,
-                          'wait': {'blocked': False, 'reason': 'busy'}}, self.stable(answer.data))
+                          'wait': {'blocked': False, 'reason': 'busy'},
+                          'credential_expiry': baseline.data['credential_expiry']}, self.stable(answer.data))
 
     def unchanged(self, coordinator):
         """The final check changes neither status nor serialized authorized body."""

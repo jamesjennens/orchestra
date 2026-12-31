@@ -4922,24 +4922,35 @@ An installation superuser can select and save a profile in **People & access**.
 | Setting | Home | Office |
 | --- | --- | --- |
 | `agent_credential_days` | 365 | 30, subject to an explicit legacy launch lifetime |
-| `agent_credential_warning_days` | 14 | 7 |
-| `agent_credential_urgent_days` | 3 | 0, off |
+| `agent_credential_warning_days` | 14 | 14 |
+| `agent_credential_urgent_days` | 3 | 3 |
 | `agent_credential_extend_all` | on | off |
 | `revoke_agent_credentials_on_account_change` | off | on |
 
 The saved versioned policy takes precedence. Before the first save, an explicit
 `--agent-credential-days DAYS` or Office `"agent_credential_days"` takes precedence over
-the selected profile’s lifetime. An explicit `30` is an override. A shorter legacy
-lifetime also caps its warning band. After a save, later differing launch options generate
-a startup warning. Use **People & access** or the policy PATCH to change the saved values.
+the selected profile’s lifetime. An explicit `30` is an override. Before the first save,
+both profiles use the default thresholds for the effective lifetime. After a save, differing
+launch options generate a startup warning. Use **Administration → People & access →
+Agent credential policy** or the policy PATCH to change the saved values.
 
 `GET /v1/admin/agent-credential-policy` returns the effective `policy`, including its
 profile and source. `PATCH` accepts a profile or any of the five settings with a printable
 `reason` of up to 200 characters. Only a current enabled installation superuser’s session
-can read or change the policy. Changing profile applies the selected defaults before any
-explicit settings in the same PATCH. The lifetime is a whole number from 1 through 366.
-Warnings are zero to disable or whole days up to the lifetime. An enabled urgent band
-must be below the warning band. The two switches require JSON booleans. Office always
+can read or change the policy. The lifetime is a whole number from 1 through 366.
+For a lifetime of `d` days, the default warning threshold is `min(14, d)` and the default
+urgent threshold is `min(3, max(0, warning - 1))`. A PATCH that omits both thresholds
+recalculates them for the new lifetime if the thresholds in force match the defaults.
+This also applies when you chose those exact default values yourself.
+Changing profile starts from the selected profile’s defaults and applies the same rule.
+On the first save, even when changing profile, an explicit **Extend all** setting in
+`deployment.private.json` carries over unless the request sets the switch itself.
+For example, with default thresholds, saving a lifetime of 7 days gives 7 warning days
+and 3 urgent days. Saving 45 days later gives 14 and 3 again. Custom thresholds carry over
+when the lifetime changes within a profile. A save that would make them invalid is refused.
+Warning days must be from zero through the lifetime, and nonzero urgent days must be
+below warning days. This keeps saved policies readable by the previous release.
+The two switches require JSON booleans. Office always
 revokes agent credentials on account change: PATCH refuses `profile=office` together with
 `revoke_agent_credentials_on_account_change=false` with `Office always revokes agent
 credentials on account change (decision kittrial-2cic)`. A stored Office record written
@@ -4949,8 +4960,7 @@ values together in the state and audit.
 
 Worker credentials, sessions, reset values and keys already issued keep their deadlines.
 The common issuance path applies the effective lifetime to agent creation, new keys,
-rotation and both invite flows. The shared switches supply the installation defaults
-for the Agents table and account-change controls.
+rotation and both invite flows. The account-change switch supplies the default for account-change controls.
 
 Each new agent key stores its monotone expiry and raw-clock deadline in the existing
 credential row, along with `agent_written_raw`, the raw clock of its most recent
@@ -5006,37 +5016,58 @@ within it never performs another extension. This is not an indefinite retry cont
 
 **Extend all expiring (kittrial-5bb.630).** The Agents page can extend every working key the
 server marks `expires_soon` among the agents it shows, one extend request per key through the route
-above (so the same authority, receipts and audit apply to each). It offers this only when the
-installation says so: `"agent_credential_extend_all": true` in `deployment.private.json`. Absent,
-false or any other value means off (a value that is not the JSON true or false is warned about on
-stderr); an unreadable file answers the agents list with the usual 503. The paged
-`GET /v1/agents` carries the answer as `extend_all_expiring`, read on every request, so a change
-needs no restart. "Extend selected" is always offered: it is the per-key extend, repeated. The
-setting's admin display and its change audit come with kittrial-5bb.629.
+above, with the same authority, receipts and audit for each. A saved agent credential policy
+sets **Extend all expiring**, with the `agent_credential_extend_all` key in
+`deployment.private.json` as the fallback when present and the profile default otherwise.
+The policy panel shows the same effective setting. The first policy save keeps an explicit
+file value unless the save sets the switch itself. After that save, the policy controls the
+switch and edits to the file’s key have no effect.
+The paged `GET /v1/agents` reports the effective setting in `extend_all_expiring` on every
+request. An invalid legacy value is treated as off and an unreadable file returns 503 when
+the service needs that file. Superusers can save **Allow Extend all** under
+**Administration → People & access → Agent credential policy**. **Extend selected** remains
+available for working keys of the selected agents. Both actions skip disabled agents and
+revoked or suspended keys.
 
 The Agents page and the owner’s project settings show expiry, the applicable warning
 band and **Extend existing credential**. Warnings use the earlier remaining time on the
-monotone and raw clocks. Home shows warnings at 14 days and marks them urgent at three
-days. Office retains its seven-day indicator by default. Existing credential views can
-carry `agent_credential_warning_days`, `agent_credential_urgent_days` and `expiry_warning`
-when Home, a customized saved warning policy or a shorter legacy Office lifetime is
-active. A shorter legacy Office lifetime caps the display threshold and keeps the
-Office indicator. It does not add a My work attention entry. A credential’s new
-warning fields are scoped to its own expiry. The existing owner and project-owner views carry
-their permitted expiry data in the same response.
+monotone and raw clocks. Saved warning thresholds apply as set, including 7 warning days
+and 0 urgent days. Setting warning days to zero turns off expiry warnings, which the
+service says at startup and the Agents page tells a superuser.
 
-**My work** includes the current warnings for the agent’s owner and, within existing
-installation management access, the PM signed in as a superuser. One entry is shown per
-live credential. The entry clears when extension moves it outside the warning window or
-the key stops working.
-Issuing a new secret is a separate action for the agent's own account or a
-superuser; it retains the existing scope confirmation/widening rules and the
-20 working / five retained dead credential bounds. Extension makes no new key.
-`GET /v1/sessions/current` adds `credential_expiry` for an agent credential, and so
-does `GET /v1/agents/me` for the calling credential itself (the same secret-free shape,
-plus its `expires_soon`). That new expiry field answers only the calling credential; the
-same `GET /v1/agents/me` answer's `agent.credentials` list already shows the agent's own
-sibling credentials, as it did before this field existed. The `401` at credential
+**My work** lists an agent once for its owner and for a superuser when its last working
+key is in the warning window. A key ending sooner may still warn the agent that calls
+with it. Keys limited to `nudges`, `verify`, `rooms` or `interview` count only when the
+agent has no working key with another scope. Disabled agents and owners, and revoked or
+suspended keys, are excluded from these warnings.
+A scheduled list can call `admin.py --root RUNTIME agent-credentials-ending --days 14`
+while the service runs and print one line per agent from the JSON fields `agent`, `owner`,
+`end` and `level`. The command uses the same rule for the last working key. With no
+`-wal` file, the command reads the clock without creating SQLite side files, even in
+a read-only directory. If a write-ahead log appears during that read, the command
+reads the clock again using SQLite’s normal read-only connection for a live service.
+
+Issuing a new secret is a separate action for the agent's own account or a superuser.
+It retains the existing scope confirmation rules and the bounds of 20 working and five
+retained dead credentials.
+
+`GET /v1/sessions/current`, `GET /v1/agents/me`, `GET /v1/agents/me/next` and
+`GET /v1/agents/me/wait` return the calling agent key's secret-free
+`credential_expiry`. While the calling key is in the warning window, answers to a
+signed-in agent key also carry `Orchestra-Key-Ends: <UTC time>; level=warning` or
+`level=urgent`. The service reads this warning when it sends the response, including
+for a replay. If it cannot calculate the warning, it omits the header and returns a null
+`credential_expiry` in `next` and `wait` when that field cannot be calculated. The other
+two routes omit the field in that case. The service logs the first failure and recovery.
+
+`Agent sign-in warnings unavailable.` can mean the saved `agent_credential_policy` is
+damaged; `admin.py --root RUNTIME agent-credentials-ending` says so directly. The
+service keeps running, but **it will not start again** until this is mended. To recover,
+stop the service, copy the state file, remove the `agent_credential_policy` field from
+it, start the service, and save the policy again. Until you save the policy again, the
+profile’s defaults apply.
+
+The HTTP CLI prints the warning once per command on stderr. The `401` at credential
 expiry and revocation names who can act - an owner can extend an agent credential
 before it expires, and after it expires the owner's account or a superuser issues a new
 secret - and names no other credential. A stored expiry is capped at 366 days from the
