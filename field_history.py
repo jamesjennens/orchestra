@@ -13,8 +13,10 @@ read-only client:
 - **When, and how often:** bd's own table ``events``, the entries for this task after the
   checkpoint whose ``new_value`` names the field. The time is the first 48 bits of the
   entry's id (UUID version 7: milliseconds, UTC); ``created_at`` is local time marked as
-  UTC and is not used. An id of another version, or no entry (a change by plain SQL):
-  ``changed_at`` and ``edits`` are null and the change is still shown.
+  UTC and gives no time. No entry (a change by plain SQL), or one with an id of another
+  version that is not surely before the checkpoint: ``changed_at`` and ``edits`` are null
+  and the change is still shown. Such an entry is surely before it when ``created_at`` is
+  more than a day before it (no time zone is further from UTC).
 
 What it does NOT record is WHO made a write: every commit's committer is ``beads``, so a
 field change is reported with ``author: null``, never with a guessed author. A commit at
@@ -61,12 +63,14 @@ def query(database, task, stamp):
         same = "%s = COALESCE(`to_%s`, '')" % (old, f)
         fields.append("'%s', JSON_OBJECT('same', %s, 'head', IF(%s, NULL, LEFT(%s, %d)), 'chars', CHAR_LENGTH(%s), "
                       "'escaped', IF(%s, NULL, %s))" % (f, same, same, old, VALUE_CHARS, old, same, _escaped(old)))
+    unsure = "NOT (%s) AND COALESCE(`created_at` >= '%s', 1)" % (
+        _V7, (stamp.astimezone(timezone.utc) - timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S'))
     names = "CASE WHEN JSON_VALID(`new_value`) THEN JSON_CONTAINS_PATH(`new_value`, 'one', '$.%s') ELSE 0 END = 1"
     later = '%s AND %s > \'%s\'' % (_V7, _MOMENT, after)
     entries = ' UNION ALL '.join(
-        "SELECT '%s' AS f, COUNT(CASE WHEN NOT (%s) THEN 1 END) AS o, COUNT(CASE WHEN %s THEN 1 END) AS n, "
+        "SELECT '%s' AS f, COUNT(CASE WHEN %s THEN 1 END) AS o, COUNT(CASE WHEN %s THEN 1 END) AS n, "
         "MAX(CASE WHEN %s THEN %s END) AS l FROM `events` WHERE `issue_id` = '%s' AND %s"
-        % (f, _V7, later, later, _MOMENT, task, names % f) for f in FIELDS)
+        % (f, unsure, later, later, _MOMENT, task, names % f) for f in FIELDS)
     return ('START TRANSACTION READ ONLY;\nUSE `%s`;\n' % database +
             "SET @at = COALESCE((SELECT `commit_hash` FROM `dolt_log` WHERE `date` <= '%s' "
             "ORDER BY `date` DESC LIMIT 1), 'WORKING');\n" % at +

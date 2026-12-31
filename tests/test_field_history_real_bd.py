@@ -230,6 +230,22 @@ class FieldChanges(rules.RulesHelpers, unittest.TestCase):
         self.assertEqual(('description', 1), (description['field'], description['edits']))
         self.assert_as_before(task, stamp, fields)
 
+    def test_an_older_entry_of_another_version_costs_no_time(self):
+        task, stamp = self.new_task()
+        self.edit(task, title='Second title')
+        entry = ("INSERT INTO `events` (`id`, `issue_id`, `event_type`, `actor`, `old_value`, `new_value`, `created_at`) "
+                 "VALUES ('4f1b2c3d-0000-4000-8000-0000000001%02d', '" + task + "', 'updated', 'someone', '', "
+                 "'{\"title\": \"An older title\"}', '%s');\n")
+        moment = parse_moment(stamp, 'the checkpoint')
+        for number, back, edits in ((1, timedelta(days=1, seconds=5), 1), (2, timedelta(hours=23), None)):
+            with self.subTest(back=back):
+                self.sql('USE `pp`;\n' + entry % (number, (moment - back).strftime('%Y-%m-%d %H:%M:%S'))
+                         + "CALL DOLT_COMMIT('-Am', 'an entry of version 4');\n")
+                [title], note = self.new_way(task, stamp)
+                self.assertIsNone(note)
+                self.assertEqual(('title', edits), (title['field'], title['edits']))
+                self.assertEqual(edits is None, title['changed_at'] is None)
+
     def test_no_commit_old_enough(self):
         task, _ = self.new_task()
         self.edit(task, title='Second title')
