@@ -24691,8 +24691,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                      'waiting_on_you': waiting_on_you,
                      'interview_notices': interview_notices,
                      'agents': agents, 'agent_prompts': prompts,
-                     'agent_credential_warnings': self.service.optional_warning(
-                         self.service.agent_credential_warnings, agents) or [],
+                     'agent_credential_warnings': self.service.agent_credential_warnings(agents),
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}
         if getattr(self.service, 'store', None) is not None:

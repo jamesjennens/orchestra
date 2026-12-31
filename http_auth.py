@@ -4563,6 +4563,9 @@ class Service:
 
     def agent_credential_warnings(self, agents):
         """Warn owners about an agent only when its last working key is ending."""
+        return self.optional_warning(self._agent_credential_warnings, agents) or []
+
+    def _agent_credential_warnings(self, agents):
         warnings = []
         moment = self._request_expiry_moment()
         raw_now = self._raw_now()
