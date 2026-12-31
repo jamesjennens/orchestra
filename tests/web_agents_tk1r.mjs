@@ -332,6 +332,7 @@ const page = {
     assert.ok(summary(p) === line && line.firstChild === words && tick(p) === originalTick);
     await confirm(p);
     assert.ok(summary(p) === line);
+    focused(one(p, 'data-bulk-progress'));
     assert.equal(tick(p).disabled, true);
     assert.match(summary(p).textContent, /4 sign-ins end soon/);
     assert.equal(action(p, 'extend-all-expiring').textContent, 'Extend all expiring (4)');
