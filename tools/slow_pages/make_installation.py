@@ -3,6 +3,10 @@
 Supply a NEW directory and --factor 1 or 2. Requires the pinned bd and dolt side by
 side, named by ORCHESTRA_BD_BIN. No install, service manager or external connection.
 The seed fixes the workload. The kit generates its own account IDs and secrets.
+
+A project for measuring speed needs all three, tasks, a long past and a few hundred
+record entries; a small young one shows nothing. --commits and --record-entries give
+each project its past (empty commits, made in one client) and bd's own record entries.
 """
 import argparse
 import csv
@@ -19,7 +23,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[2]
@@ -43,7 +47,27 @@ COLUMNS = {
     'dependencies': 'id issue_id depends_on_issue_id type created_at created_by',
     'labels': 'issue_id label',
     'comments': 'id issue_id author text created_at',
+    'events': 'id issue_id event_type actor old_value new_value created_at',
 }
+#: The fields a record entry names in turn; a status entry names none of the three a task page compares.
+ENTRY_FIELDS = ('description', 'title', 'acceptance_criteria', 'status')
+
+
+def record_entries(pid, count, rng):
+    """``count`` of bd's record entries over the project's first tasks, ids of UUID version 7 from their times."""
+    for n in range(count):
+        when = EPOCH - timedelta(days=6) + timedelta(minutes=n)
+        ms = int((when.replace(tzinfo=timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds() * 1000)
+        eid = '%08x-%04x-7%03x-%04x-%012x' % (ms >> 16, ms & 0xffff, rng.getrandbits(12),
+                                             0x8000 | rng.getrandbits(14), rng.getrandbits(48))
+        field = ENTRY_FIELDS[n % len(ENTRY_FIELDS)]
+        value = 'in_progress' if field == 'status' else 'Revision %d of the sample %s.' % (n, field)
+        yield (eid, task_id(pid, n % 50), 'updated', 'sample-builder', '', json.dumps({field: value}), stamp(when))
+
+
+def empty_commits(pid, count):
+    """One client's statements for ``count`` empty commits: a long past without more rows."""
+    return 'USE `%s`;\n' % pid + "CALL DOLT_COMMIT('--allow-empty', '-m', 'Sample past');\n" * count
 
 
 def stamp(t):
@@ -233,7 +257,7 @@ def reviews(tid):
         yield item['operation_id'], review_workflow.PREFIX + json.dumps(item)
 
 
-def fill(root, index, factor, agents):
+def fill(root, index, factor, agents, commits=0, entries=0):
     pid = PROJECTS[index]
     scale = factor if index == 0 else 1
     total, opened = (v * scale for v in SHAPES[index])
@@ -304,18 +328,31 @@ def fill(root, index, factor, agents):
         insert(root, pid, 'comments', notes(opened, total, 4, 65000000*scale-extra[1]))
     else:
         insert(root, pid, 'comments', notes(0, total, 3, total*1200))
+    insert(root, pid, 'events', record_entries(pid, entries, rng))
     admin.sql(root, "USE `%s`; CALL DOLT_COMMIT('-Am', 'Populate synthetic sample');" % pid, timeout=300)
+    if commits:
+        admin.sql(root, empty_commits(pid, commits), timeout=3600)
     return dict(project=pid, tasks=total, open=opened, events=len(events), labels=len(labels),
-                edges=len(deps), structured=len(special))
+                edges=len(deps), structured=len(special), commits=commits, record_entries=entries)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('root', type=Path)
     parser.add_argument('--factor', type=int, choices=(1, 2), required=True)
     parser.add_argument('--task-records', action='store_true',
                         help='Add synthetic catalog revisions, integrations and lifecycle corrections')
-    args = parser.parse_args()
+    parser.add_argument('--commits', type=int, default=0, metavar='N',
+                        help='Empty commits in the past of each project (a long past: some thousands)')
+    parser.add_argument('--record-entries', type=int, default=0, metavar='N',
+                        help="bd's own record entries per project (a few hundred)")
+    return parser
+
+
+def main():
+    args = arguments().parse_args()
+    if args.commits < 0 or args.record_entries < 0:
+        raise SystemExit('--commits and --record-entries are counts')
     os.umask(0o077)
     os.environ.update(BD_DISABLE_METRICS='1', DOLT_DISABLE_EVENT_FLUSH='1')
     root = args.root.absolute()
@@ -328,7 +365,7 @@ def main():
         manifest = []
         for i in range(len(PROJECTS)):
             checks(root, root / 'home')
-            result = fill(root, i, args.factor, agents)
+            result = fill(root, i, args.factor, agents, args.commits, args.record_entries)
             print(json.dumps(result), flush=True)
             manifest.append(result)
         shape = dict(seed=SEED, factor=args.factor, projects=manifest)
