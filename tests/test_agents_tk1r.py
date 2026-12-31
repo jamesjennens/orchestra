@@ -202,6 +202,9 @@ class SignIns(unittest.TestCase):
     def test_just_extended_speaks(self):
         self.check_case('justExtendedSpeaks')
 
+    def test_revoke_focus(self):
+        self.check_case('revokeFocus')
+
     def test_grey_revoke(self):
         self.check_case('greyRevoke')
 

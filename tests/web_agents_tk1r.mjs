@@ -300,6 +300,27 @@ const page = {
     assert.equal(sentTo()[1], '/v1/agents/Ash/credentials/one/revoke');
     assert.deepEqual(toasts(), [said, said]);
   },
+  async revokeFocus() {
+    // Two sign-ins with one label: after a fresh list the focus stays on the one it was on.
+    const roster = () => [agent('Ash', [key('one', { label: 'web: new secret' }), key('two', { label: 'web: new secret' })]),
+      agent('Elm', [key('slow')])];
+    for (const id of ['one', 'two']) {
+      let answer;
+      const p = await open(roster(), { reply: (_, path, n) => path === '/v1/agents' && n === 1
+        ? new Promise(resolve => { answer = () => resolve({ status: 200, data: { items: roster(), total: 2, multiple_owners: true } }); }) : null });
+      await choose(p, 'Elm');
+      await confirm(p);
+      await one(p, 'data-open-row', 'Ash').dispatch('click');
+      const before = one(p, 'data-revoke', id);
+      before.focus();
+      answer();
+      for (let i = 0; i < 5; i++) await settle();
+      const after = one(p, 'data-revoke', id);
+      assert.ok(after !== before, 'the panel was not built again');
+      assert.equal(document.activeElement.getAttribute('data-revoke'), id);
+      assert.ok(after === document.activeElement);
+    }
+  },
   async greyRevoke() {
     for (const [answer, read] of [[{ status: 200, data: {} }, null], [{ status: 409 }, null], [{ status: 503 }, null],
       [{ status: 0 }, null], [{ status: 200, data: {} }, 503]]) {

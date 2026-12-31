@@ -1189,7 +1189,7 @@ export async function list(ctx) {
     while (parent && parent !== host) parent = parent.parentNode;
     if (!parent) return;
     const key = ['data-select', 'data-sort', 'data-open-row', 'data-agent-filter', 'data-mine-choice',
-      'data-extend', 'data-old-key-tick', 'id', 'aria-label', 'data-action'].find(k => active.getAttribute(k));
+      'data-extend', 'data-revoke', 'data-old-key-tick', 'id', 'aria-label', 'data-action'].find(k => active.getAttribute(k));
     if (!key) return;
     return () => {
       const next = [...host.querySelectorAll(active.tagName)].find(el => el.getAttribute(key) === active.getAttribute(key));
