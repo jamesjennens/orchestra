@@ -130,6 +130,35 @@ def snapshot_index(rows):
     return {'by_id':by_id,'events_by_parent':events}
 
 
+class EntryDigests(dict):
+    """A snapshot's digests by entry id, which also know the entries they were made from.
+
+    One read asks for the same digest once per checkpoint; :meth:`of` answers from the snapshot.
+    It answers only for the very entry object that was hashed, while that entry still holds the
+    values it was hashed with; for anything else (another snapshot's entry, a copy, a changed
+    one) it hashes, as ever. A snapshot read back from a file has a plain dict, so nothing is
+    taken from a file unchecked. Nothing here outlives the snapshot.
+    """
+    def __init__(self,digests,entries=(),made=None):
+        super().__init__(digests)
+        self.entries=entries
+        self.made=({e['entry_id']:(e,tuple(e.items()),self[e['entry_id']]) for e in entries}
+                   if made is None else made)
+        self.lane_states={}
+
+    def of(self,entry):
+        found=self.made.get(entry['entry_id'])
+        if found is not None and found[0] is entry and found[1]==tuple(entry.items()):return found[2]
+        return content_hash(entry)
+
+    def without(self,dropped):
+        """The digests of the snapshot less ``dropped``, for the same entry objects."""
+        return EntryDigests({k:v for k,v in self.items() if k not in dropped},made=self.made)
+
+def entry_digest(entry,known=None):
+    """The digest of one entry as it stands: from its snapshot's ``known`` digests, else hashed."""
+    return known.of(entry) if isinstance(known,EntryDigests) else content_hash(entry)
+
 def snapshot(rows,project,task,exclude=None,normalize_ids=False,index=None):
     from reserved_comments import is_record_anchor,is_record_comment
     issue=task_row(rows,task,index=index)
@@ -162,7 +191,7 @@ def snapshot(rows,project,task,exclude=None,normalize_ids=False,index=None):
     # Per-entry provenance: content digests keyed by stable entry ID let a later
     # checkpoint/snapshot distinguish edited entries and late backdated arrivals
     # that a whole-snapshot hash or timestamp filter cannot separate.
-    digests={e['entry_id']:content_hash(e) for e in entries}
+    digests=EntryDigests({e['entry_id']:content_hash(e) for e in entries},entries)
     # kittrial-5bb.293 item 2 (rev3): field_sizes is NOT a key in the snapshot data at
     # all -- the legacy whole-data cursor shape hashes every key, so excluding it in
     # activity_cursor is not enough. It is computed beside the snapshot (the brief
@@ -538,8 +567,25 @@ def lane_state_record(comment,cid,author):
     payload=parse(comment.get('text'))
     return payload is not None and str(payload.get('checkpoint'))==str(cid)
 
+def lane_states_by_checkpoint(entries,author):
+    """``{checkpoint id: {entry id}}`` of one author's lane-state records (:func:`lane_state_record`)."""
+    from lane_state import parse
+    found={}
+    for entry in entries:
+        if entry.get('kind')!='comment' or entry.get('author')!=author:continue
+        payload=parse(entry.get('body'))
+        if payload is not None:found.setdefault(str(payload.get('checkpoint')),set()).add(entry['entry_id'])
+    return found
+
 def lane_state_entry_ids(data,cid,author):
-    """Snapshot entry ids of the lane-state records that belong to checkpoint ``cid``."""
+    """Snapshot entry ids of the lane-state records that belong to checkpoint ``cid``.
+
+    A read asks once per checkpoint, so an author's records are found once per snapshot.
+    """
+    known=data.get('entry_digests')
+    if isinstance(known,EntryDigests) and known.entries is data.get('entries') and isinstance(author,str):
+        if author not in known.lane_states:known.lane_states[author]=lane_states_by_checkpoint(known.entries,author)
+        return set(known.lane_states[author].get(str(cid),()))
     found=set()
     for entry in data.get('entries') or []:
         if entry.get('kind')!='comment':continue
@@ -559,8 +605,10 @@ def excluding_checkpoint(data,cid,author=None):
     """
     eid=data['task']+'-c'+str(cid)
     dropped={eid}|lane_state_entry_ids(data,cid,author)
+    digests=entry_digests(data)
     return dict(data,entries=[e for e in data['entries'] if e['entry_id'] not in dropped],
-                entry_digests={k:v for k,v in entry_digests(data).items() if k not in dropped})
+                entry_digests=(digests.without(dropped) if isinstance(digests,EntryDigests)
+                               else {k:v for k,v in digests.items() if k not in dropped}))
 
 def clip(value,limit):
     value=str(value or '')
@@ -1048,7 +1096,7 @@ def fields_digest(row):
     """Digest of the CURRENT title, description and acceptance of one task row."""
     return content_hash({name:str(row.get(name) or '') for name in MARKER_FIELDS})
 
-def activity_marker(newest_other,digest):
+def activity_marker(newest_other,digest,known=None):
     """The stable newer-activity marker (kittrial-5bb.351, fields folded in by kittrial-5bb.354).
 
     ``<entry_id>:<16 hex>`` names the newest other-party entry the checkpoint did not
@@ -1056,9 +1104,9 @@ def activity_marker(newest_other,digest):
     entry's current content AND the current title, description and acceptance, so a new
     other-party entry, an edit to the newest one and an edit of one of those three fields
     each move it, while a claim, a status change or the owner's own comment never does.
-    Never a timestamp.
+    Never a timestamp. ``known``: the snapshot's ``entry_digests``.
     """
-    combined=content_hash({'entry':content_hash(newest_other) if newest_other is not None else None,'fields':digest})
+    combined=content_hash({'entry':entry_digest(newest_other,known) if newest_other is not None else None,'fields':digest})
     return (newest_other['entry_id'] if newest_other is not None else 'fields')+':'+combined[:MARKER_DIGEST]
 
 def same_activity_actor(author, owner):
@@ -1108,7 +1156,7 @@ def wait_activity_marker(data,row):
              if isinstance(entry,dict) and not same_activity_actor(entry.get('author'),owner)
              and not is_wait_meta_comment(entry.get('body'))]
     newest=max(entries,key=entry_order_key) if entries else None
-    return activity_marker(newest,fields_digest(row))
+    return activity_marker(newest,fields_digest(row),data.get('entry_digests'))
 
 def comment_author_allowed(author, operators=None, owners=None, authority=None, project=None):
     """Current coordinator/owner/superuser membership or configured host operator, never history."""
@@ -1222,7 +1270,7 @@ def coordinator_comment_baseline(checkpoints, owner, caller):
     return own if own is not None else latest
 
 
-def coordinator_comment_fields(row, caller, checkpoint_at=None, coverage='unknown', entries=()):
+def coordinator_comment_fields(row, caller, checkpoint_at=None, coverage='unknown', entries=(), known=None):
     """Project just the caller-relative facts for an opted-in coordinator trigger."""
     # Native events belong to their parent task; comments written on them belong
     # to the event issue. Count and mark activity on this task alone.
@@ -1230,7 +1278,7 @@ def coordinator_comment_fields(row, caller, checkpoint_at=None, coverage='unknow
               and not same_activity_actor(entry.get('author'), caller)]
     newest = max(others, key=entry_order_key, default=None)
     digest = fields_digest(row)
-    marker = activity_marker(newest, digest)
+    marker = activity_marker(newest, digest, known)
     return {'checkpoint_at': checkpoint_at,
             'newer_activity': bool(others) if coverage != 'unknown' else None,
             'newer_activity_by_others': len(others) if coverage != 'unknown' else None,
@@ -1251,14 +1299,16 @@ def coordinator_checkpoint_fields(rows, row, caller, state=None, full=None, sele
         if full is None:
             full = checkpoint_snapshot(rows, row, state, index=snap_index)
         if baseline is None:
-            return coordinator_comment_fields(row, caller, coverage='snapshot', entries=full['entries'])
+            return coordinator_comment_fields(row, caller, coverage='snapshot', entries=full['entries'],
+                                              known=full.get('entry_digests'))
         if not state['provenance']:
             state = dict(state, provenance={cid: normalize_provenance(payload)
                                            for cid, payload in state['history']})
         index, comment = baseline
         _, _, selection = checkpoint_selection(full, state, index, comment, selection_cache)
         coverage, entries, *_ = selection
-        return coordinator_comment_fields(row, caller, comment.get('created_at'), coverage, entries)
+        return coordinator_comment_fields(row, caller, comment.get('created_at'), coverage, entries,
+                                          known=full.get('entry_digests'))
     except (ValueError, TypeError, KeyError, StopIteration):
         return coordinator_comment_fields(row, caller)
 
@@ -1595,14 +1645,15 @@ def recorded_directions(checkpoint_payload):
     """The caller-recorded request fields only (excludes server-carried entries)."""
     return list(checkpoint_payload.get('directions') or [])
 
-def classify_entry(entry,prov):
+def classify_entry(entry,prov,known=None):
     """Classify one current entry against recorded provenance.
 
     Returns 'incorporated', 'changed' or 'unverified'. `unverified` means the entry
     is covered only by the chain hash (beyond both the exact window and the
     truncated map), so its current content cannot be re-verified per entry.
+    ``known`` is the ``entry_digests`` of the snapshot the entry comes from.
     """
-    digest=content_hash(entry)
+    digest=entry_digest(entry,known)
     eid=entry['entry_id']
     if eid in prov['digests']:return 'incorporated' if prov['digests'][eid]==digest else 'changed'
     if eid in prov['older']:return 'incorporated' if prov['older'][eid]==digest[:OLDER_DIGEST] else 'changed'
@@ -1620,16 +1671,16 @@ def unincorporated(data,prov):
     # Entries the checkpoint cannot re-verify at all: covered beyond both recorded
     # bounds. When zero, a missing ID is genuinely new and can be called fresh.
     unverifiable=prov['covered']-prov['verifiable']
-    fresh=[];changed=[];unverified=0
+    fresh=[];changed=[];unverified=0;known=data.get('entry_digests')
     for e in data['entries']:
-        verdict=classify_entry(e,prov)
+        verdict=classify_entry(e,prov,known)
         if verdict=='changed':changed.append(e)
         elif verdict=='incorporated':pass
         elif unverifiable==0:fresh.append(e)
         else:unverified+=1
     return fresh+changed,fresh,changed,unverified
 
-def unresolved_directions(entries,direction_idx,owner,counted=True):
+def unresolved_directions(entries,direction_idx,owner,counted=True,known=None):
     """Directions (other-actor comments) that are not yet resolved/superseded.
 
     A direction is outstanding when it is absent from the checkpoint's
@@ -1638,7 +1689,8 @@ def unresolved_directions(entries,direction_idx,owner,counted=True):
     incorporation alone never resolves a direction; acknowledgement is distinct
     from resolution and completion. ``counted`` is False while the installation
     cannot record a disposition (kittrial-5bb.284), so nothing is reported as an
-    outstanding direction that no reader could ever resolve.
+    outstanding direction that no reader could ever resolve. ``known`` is the
+    ``entry_digests`` of the snapshot the entries come from.
     """
     if not counted:return []
     import followon
@@ -1650,7 +1702,7 @@ def unresolved_directions(entries,direction_idx,owner,counted=True):
         # disposition of the direction, not a direction of its own (kittrial-5bb.343).
         if followon.withdrawal_text(str(e.get('body',''))):continue
         d=direction_idx.get(e['entry_id'])
-        if d is None or d['state'] not in RESOLUTION_STATES or d.get('digest')!=content_hash(e):
+        if d is None or d['state'] not in RESOLUTION_STATES or d.get('digest')!=entry_digest(e,known):
             outstanding.append(e)
     return outstanding
 
@@ -1790,8 +1842,8 @@ def newer_activity_summary(data,prov,checkpoint_timestamp,owner,direction_idx=No
     marker=None
     if coverage!='unknown' and (others or marker_fields is not None):
         newest=max(others,key=entry_order_key) if others else None
-        marker=(activity_marker(newest,marker_fields) if marker_fields is not None
-                else newest['entry_id']+':'+content_hash(newest)[:MARKER_DIGEST])
+        marker=(activity_marker(newest,marker_fields,data.get('entry_digests')) if marker_fields is not None
+                else newest['entry_id']+':'+entry_digest(newest,data.get('entry_digests'))[:MARKER_DIGEST])
     refs=[{'entry_id':e['entry_id'],'kind':e['kind'],'timestamp':e['timestamp'],'author':clip(e['author'],96),
            'changed':any(c is e for c in changed_late)} for e in entries[:NEWER_MAX]]
     history='history '+data['task']
@@ -1819,7 +1871,7 @@ def newer_activity_summary(data,prov,checkpoint_timestamp,owner,direction_idx=No
             'field_changes':field_changes or [],
             'note':note}
     if direction_idx is not None:
-        outstanding=unresolved_directions(data['entries'] if direction_data is None else direction_data,direction_idx,owner,counted)
+        outstanding=unresolved_directions(data['entries'] if direction_data is None else direction_data,direction_idx,owner,counted,data.get('entry_digests'))
         result['unresolved_directions']={'total':len(outstanding),
             'items':[{'entry_id':e['entry_id'],'timestamp':e['timestamp'],'author':clip(e['author'],96),
                       'state':(direction_idx.get(e['entry_id']) or {}).get('state','unacknowledged')} for e in outstanding[:NEWER_MAX]],
@@ -2088,7 +2140,7 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
     counted,directions_off_reason=directions_counted(provenance_writes,issue.get('status'))
     if p is not None:
         dispositions=chain_dispositions(state['history'])
-        outstanding=unresolved_directions(direction_data,dispositions,context[0],counted)
+        outstanding=unresolved_directions(direction_data,dispositions,context[0],counted,data.get('entry_digests'))
         dir_out={'total':len(outstanding),
                  'items':[{'entry_id':e['entry_id'],'timestamp':e['timestamp'],'author':clip(e['author'],96),
                            'state':(dispositions.get(e['entry_id']) or {}).get('state','unacknowledged')} for e in outstanding[:NEWER_MAX]],
@@ -2842,7 +2894,7 @@ def checkpoint_queue_fields(rows,row,state=None,provenance_writes=True,full=None
                                          context[0],dispositions,direction_data,counted,_directions_off_reason,
                                          marker_fields=digest,selection=selection)
         fields=activity_fields(row,c,prov,digest,newer,
-                               len(unresolved_directions(direction_data,dispositions,context[0],counted)),
+                               len(unresolved_directions(direction_data,dispositions,context[0],counted,data.get('entry_digests'))),
                                data=full)
         fields['wait_newer_activity_marker']=wait_marker
         fields['lane_not_before']=not_before
@@ -2989,7 +3041,7 @@ def since_checkpoint_entries(data,checkpoint):
         if entry['entry_id']==checkpoint['entry_id']:continue
         after=boundary is None or index>boundary
         if entry['entry_id'] in unincorporated_ids:result.append(entry)
-        elif after and classify_entry(entry,prov)!='incorporated':result.append(entry)
+        elif after and classify_entry(entry,prov,data.get('entry_digests'))!='incorporated':result.append(entry)
     return result
 
 def checkpoint_gaps(data,checkpoint,mine=False):
@@ -3035,7 +3087,7 @@ def checkpoint_gaps(data,checkpoint,mine=False):
     # so this read hides nothing it could count.
     count=sum(1 for index,entry in enumerate(data['entries'])
               if entry['entry_id']!=checkpoint['entry_id'] and boundary is not None and index<boundary
-              and classify_entry(entry,prov)=='unverified')
+              and classify_entry(entry,prov,data.get('entry_digests'))=='unverified')
     return ('windowed',count,who+'. Retained evidence re-verifies '+str(prov['verifiable'])+' of the '+str(prov['covered'])
             +' entries this checkpoint recorded; '+str(count)+' current entries have no per-entry evidence and are only shown '
             'when they order after the checkpoint, so an edit to one of those older entries, or an arrival backdated to '
@@ -3719,7 +3771,7 @@ def direction_page(rows,project,task,offset=0,limit=50,provenance_writes=True):
     if state['invalid']:raise ValueError('Malformed checkpoint entries require correction before reading directions')
     data=snapshot(rows,project,task);context=direction_context(issue,state)
     counted,directions_off_reason=directions_counted(provenance_writes,issue.get('status'))
-    entries=unresolved_directions(direction_entries(data,context),chain_dispositions(state['history']),context[0],counted)
+    entries=unresolved_directions(direction_entries(data,context),chain_dispositions(state['history']),context[0],counted,data.get('entry_digests'))
     if offset>len(entries):raise ValueError('Direction offset exceeds total')
     page={'task':task,'activity_cursor':activity_cursor(data),'total':len(entries),
             'items':[{'id':e['entry_id'],'digest':entry_digests(data)[e['entry_id']],
