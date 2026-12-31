@@ -404,6 +404,17 @@ try {
   if (S.open) await openByCell();
   if (S.filters) await applyFilters();
   common();
+  if (S.longOwner) {
+    const line = one('[data-ending-soon]');
+    const tick = one('button', line);
+    tick.scrollIntoView({block: 'center'});
+    const r = tick.getBoundingClientRect();
+    out.hasOwner = text(line).includes(S.longOwner);
+    out.reachable = r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight
+      && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === tick;
+    tick.click();
+    out.ticked = all('[data-select]:checked').map(e => e.getAttribute('data-select'));
+  }
   if (S.name === 'default') { readDefault(); if (DATA.measure) await readSticky(); }
   if (S.open) readPanel();
   if (S.filters) readFiltered();
@@ -433,6 +444,11 @@ def harness_page(chosen, measure=True):
                          for uid, name in OWNERS.items()],
             'projects': [{'id': pid, 'name': name, 'role': 'superuser', 'archived': False, 'members': list(OWNERS)}
                          for pid, name in PROJECTS.items()]}
+    if chosen.get('longOwner'):
+        data['me']['superuser'] = False
+        for agent in data['agents']:
+            if agent['owner'] == OWNER_IDS[1]:
+                agent['owner_display_name'] = chosen['longOwner']
     page = PAGE
     for mark, value in (('@@CSS@@', CSS.as_uri()), ('@@JS@@', JS.as_uri()), ('@@NOW@@', str(int(NOW.timestamp() * 1000))),
                         ('@@DATA@@', json.dumps(data).replace('<', '\\u003c'))):
@@ -637,6 +653,16 @@ class AgentsPageMeasured(unittest.TestCase):
         folder = os.environ.get(SHOTS_ENV)
         if folder:
             capture(find_browser(), chosen, folder)
+
+    def test_long_owner_390(self):
+        chosen = dict(name='long-owner', width=390, height=844, longOwner='Brook' * 40)
+        data = run_browser(find_browser(), chosen)
+        self.assertEqual([], data['errors'])
+        self.assertEqual(390, data['viewport']['width'])
+        self.assertLessEqual(data['page']['scrollWidth'], data['page']['clientWidth'])
+        self.assertTrue(data['hasOwner'])
+        self.assertTrue(data['reachable'])
+        self.assertEqual(['agt_02', 'agt_13'], sorted(data['ticked']))
 
     def test_thirty_agents_by_default_1280(self):
         self.check('default')

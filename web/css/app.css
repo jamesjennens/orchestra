@@ -168,6 +168,9 @@ code, .mono { font-family: var(--mono); font-size: .92em; }
   display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-radius: var(--radius);
   background: var(--warn-soft); color: var(--ink); border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent); font-size: var(--t-sm);
 }
+[data-ending-soon] { flex-wrap: wrap; }
+[data-ending-soon] > span { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
+[data-agent-filter="owner"] { min-width: 0; max-width: 100%; }
 .banner.info { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
 .banner.crit { background: var(--crit-soft); border-color: color-mix(in srgb, var(--crit) 35%, transparent); }
 .upgrade-banner { position: sticky; top: 0; z-index: 30; margin: 8px; }

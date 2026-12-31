@@ -1,14 +1,14 @@
 // Personal agents: each belongs to the person who runs it. Nothing polls; when the
 // owner opens this page they see which agent has something to do and which folder to
 // open in VS Code to resume it. Agents themselves read work over the REST API.
-import { h, time, toast, copyText, copyButton, confirmDialog } from '../dom.js';
-import { pageHead, setPageKey, empty, field, setFieldError, formValues, act, errorState, describe, loading, idBadge, matchesEntityFilter } from '../ui.js';
+import { h, time, ago, toast, copyText, copyButton, confirmDialog } from '../dom.js';
+import { pageHead, setPageKey, empty, field, setFieldError, formValues, act, errorState, serverSaid, describe, loading, idBadge, matchesEntityFilter } from '../ui.js';
 import * as setupText from '../agentSetup.js';
 import { expiryLine, expiryWindow, extensionButton } from '../credentialLifetime.js';
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
 import { historyPanel } from '../agentHistory.js';
 import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection,
-  SEARCH_QUERY_MS, readAgentSort, agentsPageQuery, rowTarget } from '../agentsBulk.js';
+  works, signInState, endDate, latestEnd, expiringSummary, canExtendScope, SEARCH_QUERY_MS, readAgentSort, agentsPageQuery, rowTarget } from '../agentsBulk.js';
 
 export const ATTENTION = {
   'not-awake': ['Not awake', 'crit'],
@@ -245,9 +245,53 @@ export const SCOPES = [['read', 'Read (every agent can read)'], ['tasks', 'Claim
 const scopeNames = (scopes) => (Array.isArray(scopes) && scopes.length ? scopes.join(', ') : 'nothing beyond reading');
 const sameScopes = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((s) => b.includes(s));
 const credentialsOf = (raw) => (Array.isArray(raw.credentials) ? raw.credentials.filter((c) => c && typeof c === 'object') : []);
-// An older service sends no `working`: then a credential that is not revoked counts. A suspended one
-// (kittrial-5bb.607 r2) never works until an operator confirms it.
-const works = (c) => (c.suspended ? false : c.working === undefined ? !c.revoked : Boolean(c.working));
+const calendar = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit',
+});
+function calendarTime(value, relative = false) {
+  const iso = isoOf(value);
+  if (!iso) return 'unknown';
+  const label = calendar.format(new Date(iso));
+  return h('time', { datetime: iso, title: label }, relative ? [Date.parse(iso) <= Date.now() ? 'is due now' : ago(iso), ' (', label, ')'] : label);
+}
+
+function urgentEnd(keys) {
+  if (!keys.some(c => c.expiry_warning === 'urgent')) return '';
+  const end = soonestExpiry({ credentials: keys });
+  if (end === null) return '';
+  const when = end <= Date.now() ? 'is due now' : 'ends ' + ago(new Date(end).toISOString());
+  return (keys.length === 1 ? ' and ' : ', the first ') + when;
+}
+
+function replacementAdvice(a, keys) {
+  const name = a.display_name || a.name, n = keys.length;
+  return `${n} sign-in${n === 1 ? '' : 's'} of ${name} can't be extended${urgentEnd(keys)}. `
+    + `Whoever set ${name} up has to give it ${n === 1 ? 'a new one' : 'new ones'}.`;
+}
+
+function signInLabel(c, state = signInState(c), old = false) {
+  const chip = (text, tone = 'plain') => h('span', { class: 'chip ' + tone,
+    'data-in-use': state === 'in-use' ? c.id : null }, text);
+  const dated = (label, join, value) => {
+    const iso = isoOf(value);
+    return chip(iso ? [label + join, calendarTime(iso)] : label);
+  };
+  switch (state) {
+    case 'revoked': return dated('Revoked', ' ', c.revoked_at);
+    case 'suspended': return chip('Suspended: an operator confirms it', 'warn');
+    case 'ended': return dated('Ended', ' on ', endDate(c) === null ? null : c.expires_at);
+    case 'in-use': {
+      const iso = isoOf(c.last_used);
+      const used = calendarTime(iso);
+      used.textContent = Date.parse(iso) > Date.now() ? 'just now' : ago(iso);
+      return chip(['In use (last used ', used, ')'], old ? 'warn' : 'ok');
+    }
+    case 'idle': return dated('Not used', ' since ', c.last_used);
+    case 'never': return chip('Never used');
+    default: return chip('Last use unknown', 'warn');
+  }
+}
+
 const suspendedHeld = (c) => Boolean(c.suspended) && !c.revoked;
 // The working credentials that allow something else than the agent's scopes. With scopes unknown: every
 // working credential when they do not all allow the same.
@@ -354,6 +398,7 @@ export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
   // bare "nothing from you" Next with no chip on the agent case.
   const rest = agent.items && agent.items.length ? agent.items.slice(1) : [];
   const expiring = credentialsOf(raw).filter((credential) => credential.expires_soon && works(credential));
+  const blocked = expiring.filter(c => !canExtendScope(c));
   const warning = expiring.find((credential) => credential.expiry_warning === 'urgent') || expiring[0];
   return h('article', { class: 'agent-card' + (agent.attention === 'feedback' ? ' needs' : '') },
     h('div', { class: 'agent-head' },
@@ -375,7 +420,12 @@ export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
     lean ? null : createdByNote(raw),
     manages(ctx, raw) ? disableNotDeleteHint(raw) : null,
     warning ? h('div', { class: 'banner ' + (warning.expiry_warning === 'urgent' ? 'crit' : 'warn'), role: 'status' },
-      `A credential expires within ${expiryWindow(warning)}. Extend it under What it may do to keep the existing secret working.`) : null,
+      `A credential expires within ${expiryWindow(warning)}.`,
+      manages(ctx, raw) && raw.enabled !== false ? [
+        blocked.length ? ' ' + replacementAdvice(raw, blocked) : null,
+        !blocked.length ? ' Extend it under What it may do to keep the existing secret working.' :
+          expiring.length > blocked.length ? ` The ${expiring.length - blocked.length === 1 ? 'other one' : 'others'} can be extended under What it may do.` : null,
+      ] : null) : null,
     compact || lean ? null : scopesLine(raw),
     compact ? null : credentialCountLine(raw),
     manages(ctx, raw) ? h('div', { class: 'copy-row' },
@@ -671,6 +721,7 @@ export async function list(ctx) {
     h('div', { class: 'filters' }, searchInput),
     ctx.me && ctx.me.superuser ? h('label', { class: 'check' },
       h('input', { type: 'checkbox', 'data-filter': 'unconfirmed-scopes', onchange: (event) => {
+      showReport(null);
       unconfirmedOnly = event.target.checked;
       cursor = null;
       previous.length = 0;
@@ -695,11 +746,20 @@ export async function list(ctx) {
   const historyCache = new Map();
   const selected = new Set();
   let sort = readAgentSort(ctx.query);
-  let bulkReport = null;
+  // Keep the live region and the last report mounted while filters and rows change.
+  const controls = h('div', { class: 'stack' });
+  const reportHost = h('div', { hidden: true });
+  const ending = h('div', { role: 'status', hidden: true });
+  const buttons = h('div', { class: 'copy-row', 'data-bulk': '' });
+  const actions = h('div', { class: 'copy-row', hidden: true }, buttons);
+  const tableArea = h('div', { class: 'stack' });
+  function mount() {
+    if (controls.parentNode !== host) host.replaceChildren(controls, reportHost, ending, actions, tableArea, panelHost);
+  }
   // The "Extend" batch on its way: its progress line, which every redraw puts back, while both controls stay disabled.
   // `extended` holds the ids of the keys it has extended: until a read begun after the batch arrives, the rows still
   // say "expires soon", and none of these keys is sent a second time.
-  let extending = null;
+  let extending = false, checkingOld = false;
   const extended = new Set();
   const SORT_COLUMNS = [['name', 'Name'], ['owner', 'Owner'], ['projects', 'Projects / role'], ['machine', 'Machine'],
     ['seen', 'Last seen'], ['expires', 'Expires'], ['keys', 'Keys'], ['state', 'State']];
@@ -754,7 +814,11 @@ export async function list(ctx) {
   }
   function expiresCell(a) {
     const soonest = soonestExpiry(a);
-    if (soonest === null) return h('td', { class: 'col-expires', 'data-label': 'Expires' }, '—');
+    if (soonest === null) {
+      const ended = latestEnd(a);
+      return h('td', { class: 'col-expires', 'data-label': 'Expires' },
+        ended === null ? '—' : ['ended ', calendarTime(new Date(ended).toISOString())]);
+    }
     const expiring = credentialsOf(a).filter((c) => c.expires_soon && works(c));
     const urgent = expiring.some((c) => c.expiry_warning === 'urgent');
     return h('td', { class: 'col-expires', 'data-label': 'Expires' }, time(new Date(soonest).toISOString()),
@@ -800,7 +864,7 @@ export async function list(ctx) {
       h('td', { class: 'col-owner', 'data-label': 'Owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
       projectsCell(a),
       h('td', { class: 'col-machine', 'data-label': 'Machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
-      h('td', { class: 'col-seen', 'data-label': 'Last seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
+      h('td', { class: 'col-seen', 'data-label': 'Last seen' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
       expiresCell(a), keysCell(a),
       h('td', { class: 'col-state', 'data-label': 'State' }, attentionChip(attentionOf(a)), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
     rowParts.set(a.id, { row, button, agent: a, scorePlace, actor: typeof a.actor === 'string' ? a.actor : null });
@@ -810,18 +874,21 @@ export async function list(ctx) {
     const entries = supersededKeys(a);
     if (!entries.length) return null;
     // What the reader saw and ticked (codexrev M2): the batch is limited to it (revokeSelection).
-    const shown = new Map(entries.map((e) => [e.credential.id, { checked: e.ticked, explicit: false, inUse: e.inUse }]));
+    const shown = new Map(entries.map((e) => [e.credential.id, { checked: e.ticked, explicit: false, state: e.state, inUse: e.inUse, uncertain: e.uncertain }]));
     const line = (e) => h('li', { 'data-old-key': e.credential.id, 'data-old-kind': e.kind },
       keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Revoke ' + e.credential.id, 'data-old-key-tick': e.credential.id, checked: e.ticked ? true : null,
         onchange: (event) => Object.assign(shown.get(e.credential.id), { checked: event.target.checked, explicit: true }) }) : null, ' ',
-      h('code', null, e.credential.id), ' · created ', e.credential.created_at ? time(e.credential.created_at) : 'unknown',
-      ' · last used ', isoOf(e.credential.last_used) ? time(isoOf(e.credential.last_used)) : 'never',
-      // time() returns a <time> element: it goes in as a child, never into a template string (Neon SHOULD-1).
-      ' · ', e.kind === 'a' ? 'no longer works' : ['expires ', e.credential.expires_at ? time(e.credential.expires_at) : 'unknown'],
-      e.inUse ? h('span', { class: 'chip warn', 'data-in-use': e.credential.id }, ' in use (last used ', time(isoOf(e.credential.last_used)), ')') : null);
+      signInLabel(e.credential, e.state, true), ' ', h('code', null, e.credential.id),
+      e.kind === 'b' ? [' · created ', calendarTime(e.credential.created_at),
+        ' · expires ', calendarTime(e.credential.expires_at)] : null);
     return h('details', { class: 'deliver', 'data-old-keys': a.id }, h('summary', null, `${entries.length} old ${entries.length === 1 ? 'key' : 'keys'}`),
       h('ul', { class: 'open-items' }, entries.map(line)),
-      keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: (event) => revokeOld(a, shown, event.currentTarget) }, 'Revoke old keys') : null);
+      keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: async (event) => {
+        if (checkingOld || extending) return;
+        checkingOld = event.target.disabled = true;
+        try { await revokeOld(a, shown, event.target); }
+        finally { checkingOld = false; syncKeyButtons(); }
+      } }, 'Revoke old keys') : null);
   }
   function panel(a) {
     // Built only when it opens: the cost of the page does not grow with every agent's details. Every open is the
@@ -863,6 +930,15 @@ export async function list(ctx) {
     panelFor = a;
     panelHost.hidden = false;
     panelHost.replaceChildren(panel(a));
+    syncKeyButtons();
+  }
+  function syncKeyButtons() {
+    for (const button of panelHost.querySelectorAll('button')) {
+      const id = button.getAttribute('data-extend');
+      if (id) button.disabled = extending || extended.has(id);
+      if (button.getAttribute('data-revoke')) button.disabled = extending;
+      if (button.getAttribute('data-action') === 'revoke-old-keys') button.disabled = checkingOld || extending;
+    }
   }
   function markRows() {
     for (const [aid, parts] of rowParts) {
@@ -920,64 +996,141 @@ export async function list(ctx) {
     agentsKeydown = onKeydown;
     document.addEventListener('keydown', onKeydown);
   }
+  let extendSelected, refreshBulk, tickTargets;
+  const tickExpiring = h('button', { type: 'button', onclick: () => {
+    selected.clear();
+    for (const t of tickTargets) selected.add(t.agent.id);
+    renderLoaded(lastData);
+    extendSelected.focus();
+  } }, 'Tick these agents');
+  function endingLine({ targets, first, hidden, others, blocked, replacements, urgent }) {
+    const count = targets.length;
+    ending.hidden = !count && !others.length && !blocked;
+    if (ending.hidden) {
+      ending.removeAttribute('data-ending-soon');
+      if (ending.firstChild) ending.replaceChildren();
+      return;
+    }
+    ending.className = 'banner ' + (urgent ? 'crit' : 'warn');
+    ending.setAttribute('data-ending-soon', '');
+    const words = h('span', null, !count ? 'Sign-ins end soon. ' : null,
+      count ? [count === 1 ? '1 sign-in' : `${count} sign-ins end soon`,
+        first === null ? (count === 1 ? ' ends soon' : '') : [count > 1 ? ', the first ' : first > Date.now() ? ' ends ' : ' ',
+          calendarTime(new Date(first).toISOString(), true)], '. '] : null,
+      hidden ? `${hidden} ${count ? 'more' : 'that you can extend'} ${hidden === 1 ? 'is' : 'are'} hidden by the filters. ` : null,
+      ownersNamed(others).map(({ name, keys }) => {
+        const one = keys.length === 1;
+        return `${keys.length} ${one ? 'belongs' : 'belong'} to ${name || 'somebody else'}${urgentEnd(keys)}; `
+          + `ask ${name ? 'them' : one ? 'their owner' : 'their owners'} to extend ${one ? 'it' : 'them'}. `;
+      }),
+      [...replacements].map(([a, keys]) => replacementAdvice(a, keys) + ' '));
+    if (!ending.firstChild) ending.append(words);
+    else if (ending.firstChild.textContent !== words.textContent) ending.firstChild.replaceWith(words);
+    else if (first !== null) {
+      const stamp = ending.querySelector('time'), iso = new Date(first).toISOString();
+      if (stamp.getAttribute('datetime') !== iso) stamp.setAttribute('datetime', iso);
+    }
+    tickTargets = targets;
+    tickExpiring.disabled = Boolean(extending);
+    if (count && !ending.querySelector('button')) ending.append(tickExpiring);
+    if (!count) tickExpiring.remove();
+  }
   function bulkBar(shown) {
     const chosen = shown.filter((a) => selected.has(a.id) && keysManaged(a));
-    const expiring = extendTargets(shown.filter(keysManaged), 'expiring').filter((t) => !extended.has(t.credential.id));
-    const bar = h('div', { class: 'copy-row', 'data-bulk': '' },
-      h('button', { type: 'button', 'data-action': 'extend-selected', disabled: chosen.length && !extending ? null : true,
-        onclick: () => bulkExtend(extendTargets(chosen, 'selected').filter((t) => !extended.has(t.credential.id))) }, `Extend selected (${chosen.length})`),
+    const eligible = extendTargets(chosen, 'selected');
+    const pending = eligible.filter(t => !extended.has(t.credential.id));
+    const summary = expiringSummary(shown, loaded.items.filter(a => !shownIds.has(a.id)), keysManaged, extended);
+    const expiring = summary.targets;
+    endingLine(summary);
+    syncKeyButtons();
+    actions.hidden = !shown.length && !extending;
+    if (actions.hidden) { buttons.replaceChildren(); return; }
+    buttons.replaceChildren(...[
+      extendSelected = h('button', { type: 'button', 'data-action': 'extend-selected', disabled: pending.length && !extending ? null : true,
+        onclick: () => bulkExtend(pending) }, `Extend selected (${chosen.length})`),
       lastData && lastData.extendAllExpiring ? h('button', { type: 'button', 'data-action': 'extend-all-expiring', disabled: expiring.length && !extending ? null : true,
         onclick: () => bulkExtend(expiring) }, `Extend all expiring (${expiring.length})`) : null,
-      extending);
-    return bar;
+      chosen.length && !eligible.length && !extending ? h('span', { class: 'small' }, "None of the ticked agents' sign-ins can be extended.") : null,
+    ].filter(Boolean));
+    // Recount after each success without rebuilding the entire table during a batch.
+    refreshBulk = () => bulkBar(shown);
   }
-  function reportPanel() {
-    if (!bulkReport) return null;
-    const r = bulkReport;
-    return h('section', { class: 'panel', 'data-bulk-result': r.kind, role: 'status' }, h('div', { class: 'panel-body stack' },
+  let afterWrite = false, retryButton = null;
+  function showReport(r) {
+    afterWrite = Boolean(r);
+    reportHost.hidden = !r;
+    if (!r) return reportHost.replaceChildren();
+    const panel = h('section', { class: 'panel', 'data-bulk-result': r.kind, role: 'status', tabindex: '-1' }, h('div', { class: 'panel-body stack' },
       h('p', null, (() => {
         const gone = r.results.filter((x) => x.gone).length;
         return `${r.done - gone} ${r.kind === 'revoke' ? 'revoked' : 'extended'}` + (gone ? `, ${gone} already gone` : '')
-          + `, ${r.refused} refused` + (r.notSent ? `, ${r.notSent} not sent` : '');
+          + `, ${r.refused} refused` + (r.unanswered ? `, ${r.unanswered} no answer` : '') + (r.notSent ? `, ${r.notSent} not sent` : '');
       })()),
       r.stopped ? h('p', { class: 'small', 'data-bulk-stopped': '' }, `Stopped: ${r.stopped.message || 'not allowed'} (${r.stopped.status}). The rest were not sent.`) : null,
       h('ul', { class: 'open-items' }, r.results.map((x) => h('li', { 'data-bulk-item': x.entry.credential.id, 'data-bulk-state': x.state },
         `${x.entry.agent.display_name || x.entry.agent.name} · ${x.entry.credential.id}: `,
-        x.state === 'done' ? (r.kind === 'revoke' ? (x.gone ? 'already gone' : 'revoked') : `extended to ${x.answer && x.answer.credential && x.answer.credential.expires_at ? x.answer.credential.expires_at : 'the new expiry'}`)
+        x.state === 'done' ? (r.kind === 'revoke' ? (x.gone ? 'already gone' : 'revoked') :
+          isoOf(x.answer?.credential?.expires_at) ? ['extended to ', calendarTime(x.answer.credential.expires_at)] : 'extended')
+          : x.state === 'unanswered' ? `no answer${x.status ? ` (${x.status})` : ''}; it may have worked, look again` + (x.status ? serverSaid(x) : '')   // status 0: the text is api.js's own
           : x.state === 'refused' ? x.message : 'not sent')))));
+    reportHost.replaceChildren(panel);
+    panel.focus();
   }
-  // codexrev S3: each owner once, by id; where two owners share a display name, each is shown with its id.
-  const ownersNamed = (agents) => {
-    const byId = new Map();
-    for (const a of agents) {
-      const id = ownerId(a) || '';
-      if (!byId.has(id)) byId.set(id, a.owner_display_name || a.owner_name || id || 'its owner');
+  // Group by id when known. Keep a separate namespace for display names from partial answers.
+  function ownersNamed(entries) {
+    const groups = new Map();
+    for (const { agent: a, credential } of entries) {
+      const id = ownerId(a);
+      const name = a.owner_display_name || a.owner_name || id || '';
+      const key = id ? 'id:' + id : 'name:' + name;
+      if (!groups.has(key)) groups.set(key, { id, name, keys: [] });
+      groups.get(key).keys.push(credential);
     }
-    const count = new Map();
-    for (const name of byId.values()) count.set(name, (count.get(name) || 0) + 1);
-    return [...byId].map(([id, name]) => (count.get(name) > 1 && id ? `${name} (${id})` : name));
-  };
+    const counts = new Map();
+    for (const { name } of groups.values()) counts.set(name, (counts.get(name) || 0) + 1);
+    return [...groups.values()].map(({ id, name, keys }) => ({ keys, name: counts.get(name) > 1 && id ? `${name} (${id})` : name }));
+  }
+  // Asked again after every confirmation: another change can begin while the dialog is open or an agent is looked up.
+  function nothingSent(kind, targets) {
+    const why = extending ? 'another change is still running. Try again when its report is here.'
+      : kind === 'extend' && targets.some(t => extended.has(t.credential.id)) ? 'this sign-in was just extended.' : '';
+    if (why) toast('Nothing was sent: ' + why, 'crit');
+    return Boolean(why);
+  }
   async function bulkExtend(targets) {
     if (!targets.length || extending) return;
-    const owners = ownersNamed(targets.map((t) => t.agent));
+    const owners = ownersNamed(targets).map(o => o.name || 'its owner');
     const ok = await confirmDialog({ title: `Extend ${targets.length} ${targets.length === 1 ? 'key' : 'keys'}?`, confirmLabel: 'Extend',
       body: h('div', { class: 'stack' },
         ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owners: ${owners.join(', ')}`) : null,
         h('ul', { class: 'open-items' }, targets.map((t) => h('li', { 'data-confirm-key': t.credential.id },
-          `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires ${t.credential.expires_at || 'unknown'}`)))) });
-    if (!ok || extending) return;
-    const progress = extending = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
+          `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires `, calendarTime(t.credential.expires_at),
+          t.credential.expires_soon ? h('span', { class: 'chip warn' }, ' ends soon') : null)))) });
+    if (!ok || nothingSent('extend', targets)) return;
+    const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
+    actions.append(progress);
+    progress.setAttribute('tabindex', '-1');
+    progress.focus();
+    return sendKeys('extend', targets, progress);
+  }
+  async function sendKeys(kind, targets, progress) {
+    if (nothingSent(kind, targets)) { progress?.remove(); return; }
+    showReport(null);
+    extending = true;
     if (lastData) renderLoaded(lastData);
     const report = await runBatch(targets, async (t) => {
+      if (kind === 'revoke') return ctx.api.revokeAgentCredential(t.agent.id, t.credential.id, t.keep);
       const answer = await ctx.api.extendAgentCredential(t.agent.id, t.credential.id);
       extended.add(t.credential.id);
+      if (lastData) refreshBulk();
       return answer;
-    }, { kind: 'extend', onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
-    extending = null;
-    bulkReport = { kind: 'extend', ...report };
-    // codexrev S2: the history of every agent the batch touched has new events; read it again on the next open.
+    }, { kind, onProgress: (n, of) => { if (progress) progress.textContent = `${kind === 'extend' ? 'Extending' : 'Revoking'} ${n} of ${of}…`; } });
+    progress?.remove();
+    extending = false;
+    showReport({ kind, ...report });
     for (const t of targets) historyCache.delete(t.agent.id);
-    selected.clear();
+    if (progress && kind === 'extend') selected.clear();
+    if (lastData) renderLoaded(lastData);
     await load();
   }
   async function revokeOld(a, shown, button) {
@@ -991,19 +1144,14 @@ export async function list(ctx) {
     const ok = await confirmDialog({ title: `Revoke ${entries.length} old ${entries.length === 1 ? 'key' : 'keys'} of ${fresh.display_name || fresh.name}?`,
       confirmLabel: 'Revoke', danger: true,
       body: h('div', { class: 'stack' },
-        ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owner: ${ownersNamed([fresh]).join(', ')}`) : null,
+        ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owner: ${ownersNamed([{ agent: fresh }])[0].name || 'its owner'}`) : null,
         h('ul', { class: 'open-items' }, entries.map((e) => h('li', { 'data-confirm-key': e.credential.id },
-          `${e.credential.id} · ${e.kind === 'a' ? 'no longer works' : 'older working key'}${e.inUse ? ' · IN USE' : ''}`)))) });
+          `${e.credential.id} · ${e.state === 'suspended' ? 'suspended; an operator can still confirm it' :
+            e.kind === 'a' ? 'no longer works' : 'older working key'}${e.inUse ? ' · IN USE' : e.uncertain ? ' · last use unknown' : ''}`)))) });
     if (!ok) return;
-    if (button) button.disabled = true;
     const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'revoke' });
     if (button && button.parentNode) button.parentNode.append(progress);
-    const report = await runBatch(entries.map((e) => ({ agent: fresh, credential: e.credential, keep: e.keep || null })),
-      (t) => ctx.api.revokeAgentCredential(t.agent.id, t.credential.id, t.keep), { kind: 'revoke',
-        onProgress: (n, of) => { progress.textContent = `Revoking ${n} of ${of}…`; } });
-    bulkReport = { kind: 'revoke', ...report };
-    historyCache.delete(fresh.id);                       // codexrev S2
-    await load();
+    return sendKeys('revoke', entries.map(e => ({ agent: fresh, credential: e.credential, keep: e.keep })), progress);
   }
   // kittrial-5bb.650.4 Slice 2: ONE lazy read of the signed-in person's cross-project scores, fired
   // after the rows are drawn so the agents read itself is as fast as before; the answer is kept and put on
@@ -1034,7 +1182,23 @@ export async function list(ctx) {
     }
     return shown;
   }
+  function rememberFocus() {
+    const active = document.activeElement;
+    if (!active || !active.getAttribute) return;
+    let parent = active;
+    while (parent && parent !== host) parent = parent.parentNode;
+    if (!parent) return;
+    const key = ['data-select', 'data-sort', 'data-open-row', 'data-agent-filter', 'data-mine-choice',
+      'data-extend', 'data-revoke', 'data-old-key-tick', 'id', 'aria-label', 'data-action'].find(k => active.getAttribute(k));
+    if (!key) return;
+    return () => {
+      const next = [...host.querySelectorAll(active.tagName)].find(el => el.getAttribute(key) === active.getAttribute(key));
+      if (next && next !== active && !next.disabled) next.focus({ preventScroll: true });
+    };
+  }
   function renderLoaded(data) {
+    const restore = rememberFocus();
+    mount();
     const showFilter = mineShown();
     const shown = sortAgents(visibleItems(), sort.column, sort.direction, { machineVisible: (a) => ownedBy(ctx, a) });
     shownIds = new Set(shown.map((a) => a.id));
@@ -1062,8 +1226,11 @@ export async function list(ctx) {
       ? h('p', { class: 'small muted', 'data-extend-all-off': '' },
         'Extend all expiring is off under the installation policy. To turn it on, save Allow Extend all in ',
         policyLink(), '.') : null;
-    host.replaceChildren(...[warningsOff, extendAllOff, incomplete, showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
-      accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length || extending ? bulkBar(shown) : null,
+    controls.hidden = false;
+    controls.replaceChildren(...[warningsOff, extendAllOff, incomplete, showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
+      accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top')].filter(Boolean));
+    bulkBar(shown);
+    tableArea.replaceChildren(
       shown.length ? tableWrap = h('div', { class: 'table-wrap agent-table-wrap' }, h('table', { class: 'agent-table' },
         h('thead', null, h('tr', null, h('th', { scope: 'col', class: 'col-select' }, h('span', { class: 'visually-hidden' }, 'Select')),
           ...SORT_COLUMNS.map(([c, label]) => sortHeader(c, label)))),
@@ -1071,13 +1238,14 @@ export async function list(ctx) {
       h('div', { class: 'panel' }, searchText.trim()
         ? empty('No matching agents', 'No loaded agent matches this filter.')
         : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')),
-      countLine(data, shown, 'bottom'), panelHost].filter(Boolean));
+      countLine(data, shown, 'bottom'));
     // The table scrolls inside its own box under its header: a redraw (a tick, a sort) keeps the reader's place in it.
     if (tableWrap && tableScroll[0]) tableWrap.scrollTop = tableScroll[0];
     if (tableWrap && tableScroll[1]) tableWrap.scrollLeft = tableScroll[1];
     renderPanel();
     // A redraw draws the score lines' places again: fill them from the answer already in hand (no new read).
     fillScores();
+    if (restore) restore();
   }
   // codexrev M3: each load has a number, and only the latest one's answer, error or busy state reaches the page. An
   // earlier, slower read (the audit box turned on, then off) never replaces what a later read showed.
@@ -1098,9 +1266,21 @@ export async function list(ctx) {
       // Nothing of the read before it stays: a search or a filter would draw those rows over the error.
       lastData = null;
       loaded.items = [];
-      setPageKey(head, null); host.replaceChildren(errorState(error, load)); return;
+      setPageKey(head, null);
+      mount();
+      controls.hidden = true;
+      controls.replaceChildren();
+      bulkBar([]);
+      const focused = retryButton && document.activeElement === retryButton;
+      tableArea.replaceChildren(errorState(error, load, afterWrite));
+      retryButton = tableArea.querySelector('button');
+      if (focused) retryButton.focus();
+      return;
     } finally { if (latest()) host.removeAttribute('aria-busy'); }
     if (!latest()) return;
+    const focused = retryButton && document.activeElement === retryButton;
+    retryButton = null;
+    afterWrite = false;
     const items = data.items;
     lastData = data;
     if (!extending) extended.clear();             // the batch's own read is the last one begun, so this one came after it
@@ -1118,6 +1298,7 @@ export async function list(ctx) {
       else if (!unconfirmedOnly) pendingAgent = null;   // the audit view is part of the list: it cannot say
     }
     renderLoaded(data);
+    if (focused) (reportHost.firstChild || searchInput).focus();
     readProjectRows();
     readScores();
   }
@@ -1363,16 +1544,15 @@ export async function list(ctx) {
       const working = works(c);
       const row = h('li', { class: 'copy-row', 'data-credential': c.id, 'data-working': String(working), 'data-differs': String(other.includes(c)),
         'data-suspended': suspendedHeld(c) ? 'true' : null },
-        h('span', null, c.label || c.id, ' ', h('span', { class: 'small muted' }, 'issued ', time(c.created_at), ' · allows ', scopeNames(c.scopes))),
-        working ? (other.includes(c) ? h('span', { class: 'chip warn' }, known ? 'Allows something else' : 'Differs') : h('span', { class: 'chip ok' }, 'Works')) :
-          h('span', { class: 'chip ' + (suspendedHeld(c) ? 'warn' : 'plain') }, c.revoked ? 'Revoked' : suspendedHeld(c) ? 'Suspended: an operator confirms it' : 'Expired'));
-      row.append(expiryLine(c));
-      if (working && agent.enabled !== false) row.append(extensionButton(
-        agent, c, () => ctx.api.extendAgentCredential(agent.id, c.id), load));
-      if ((working || suspendedHeld(c)) && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
+        signInLabel(c), ' ', h('span', null, c.label || c.id, ' ', h('span', { class: 'small muted' },
+          working ? ['issued ', calendarTime(c.created_at), ' · '] : null, 'allows ', scopeNames(c.scopes))),
+        other.includes(c) ? h('span', { class: 'chip warn' }, known ? 'Allows something else' : 'Differs') : null);
+      if (working) row.append(expiryLine(c, calendarTime));
+      if (working && agent.enabled !== false && canExtendScope(c)) row.append(extensionButton(
+        agent, c, () => { sendKeys('extend', [{ agent, credential: c }]); }));
+      if ((working || suspendedHeld(c)) && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'data-revoke': c.id, 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
         if (!(await confirmDialog({ title: 'Revoke this credential?', body: 'Anything still using its secret stops working immediately.', confirmLabel: 'Revoke', danger: true }))) return;
-        try { await act(event.currentTarget, () => ctx.api.revokeAgentCredential(agent.id, c.id), { success: 'Credential revoked' }); } catch { return; }
-        load();
+        return sendKeys('revoke', [{ agent, credential: c }]);
       } }, 'Revoke'));
       return row;
     });

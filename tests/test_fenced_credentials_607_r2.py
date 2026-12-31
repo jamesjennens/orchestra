@@ -526,17 +526,20 @@ class LifecycleTests(R2Case):
         node = shutil.which('node')
         if not node:
             self.skipTest('node is not installed')
-        script = ("const [shim, lib] = process.argv.slice(1); await import(shim); const m = await import(lib);"
+        script = ("const [shim, lib, bulk] = process.argv.slice(1); await import(shim); const m = await import(lib);"
+                  " const { works } = await import(bulk);"
                   "const c = { id: 'c1', expires_at: '2026-12-01T00:00:00Z', working: false, revoked: false,"
                   " suspended: { at: 'x', reason: 'y' } };"
-                  "console.log(JSON.stringify(m.expiryLine(c).textContent));")
+                  "console.log(JSON.stringify([m.expiryLine(c).textContent, works({ ...c, working: true }), works({ ...c, working: undefined })]));")
         done = subprocess.run([node, '--input-type=module', '-e', script, (KIT / 'tests' / 'web_dom_shim.mjs').as_uri(),
-                               (KIT / 'web' / 'js' / 'credentialLifetime.js').as_uri()],
+                               (KIT / 'web' / 'js' / 'credentialLifetime.js').as_uri(),
+                               (KIT / 'web' / 'js' / 'agentsBulk.js').as_uri()],
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(0, done.returncode, done.stderr[-2000:])
-        self.assertTrue(json.loads(done.stdout.strip()).startswith('Suspended until an operator confirms it'))
+        text, *working = json.loads(done.stdout.strip())
+        self.assertTrue(text.startswith('Suspended until an operator confirms it'))
+        self.assertEqual([False, False], working)   # whatever the service says about `working`
         agents = (KIT / 'web' / 'js' / 'views' / 'agents.js').read_text(encoding='utf-8')
-        self.assertIn("const works = (c) => (c.suspended ? false :", agents)
         self.assertIn("'Suspended: an operator confirms it'", agents)
 
 

@@ -9,7 +9,7 @@ export function expiryWindow(credential) {
   return `${days} ${days === 1 ? 'day' : 'days'}`;
 }
 
-export function expiryLine(credential) {
+export function expiryLine(credential, format = null) {
   const raw = typeof credential.expires_at === 'string' && credential.expires_at.trim() ? credential.expires_at : null;
   const date = raw ? new Date(raw) : null;
   const readable = date !== null && !Number.isNaN(date.getTime());
@@ -18,7 +18,7 @@ export function expiryLine(credential) {
     : credential.working === false ? 'Expired' : null;
   return h('span', { class: 'small', 'data-expiry': credential.id },
     readable ? (status ? status + '; expiry ' : 'Expires ') : (status ? status + '; ' : ''),
-    readable ? h('time', { datetime: raw, title: raw }, date.toLocaleString()) : 'Unknown expiry',
+    !readable ? 'Unknown expiry' : format ? format(raw) : h('time', { datetime: raw, title: raw }, date.toLocaleString()),
     credential.expires_soon && credential.working !== false && !credential.revoked ?
       h('span', { class: 'chip ' + (credential.expiry_warning === 'urgent' ? 'crit' : 'warn') },
         'Within ' + expiryWindow(credential)) : null);
@@ -31,8 +31,10 @@ export function extensionButton(agent, credential, extend, refresh) {
       if (!(await confirmDialog({ title: 'Extend this existing credential?',
         body: 'Its existing secret keeps working. This extends the expiry without issuing or showing a secret, changing scopes, or reviving an expired or revoked key.',
         confirmLabel: 'Extend existing credential' }))) return;
-      try { await act(event.currentTarget, extend, { success: 'Existing credential extended' }); }
+      if (!refresh) return extend(); // The Agents page owns the write, report and refresh together.
+      let answer;
+      try { answer = await act(event.currentTarget, extend, { success: 'Existing credential extended' }); }
       catch { return; } // Retain the row and same intent for a refused or uncertain retry.
-      refresh();
+      refresh(answer);
     } }, 'Extend existing credential');
 }

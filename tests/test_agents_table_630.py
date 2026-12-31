@@ -79,9 +79,9 @@ class RevokeOldKeys(unittest.TestCase):
 
     def test_every_time_in_an_old_key_line_is_a_time_element(self):
         # Neon SHOULD-1 (r1 review): 'expires [object HTMLTimeElement]' and 'in use (last used [object ...])'.
-        # k2 (in use, older working): created, last used, expires, and last used again in the in-use chip = 4.
-        # k3 (dead): created and expires-or-no-longer-works: created only, plus 'no longer works' = 1.
-        self.assertEqual([['k2', False, 4], ['k3', False, 1]], seen(self, 'oldKeysTimes'))
+        # k2 (in use, older working): last used once, created and expires = 3.
+        # k3 (dead): ended date only = 1.
+        self.assertEqual([['k2', False, 3], ['k3', False, 1]], seen(self, 'oldKeysTimes'))
 
     def test_a_fresh_read_comes_first_and_only_the_ticked_keys_are_revoked(self):
         got = seen(self, 'revokeDefault')

@@ -219,27 +219,33 @@ export function describe(error) {
   }
 }
 
+export function serverSaid(error) {
+  const said = error.message && error.message !== error.code && error.message !== 'Request failed' ? String(error.message).trim() : '';
+  return said ? ' The server said: ' + said : '';
+}
+
 // A failed READ in the reader's words (kittrial-5bb.525 e r2). Nothing was being saved, so it never says a
 // change "may not have been saved" or "do not reload" (describe() says that, rightly, for writes). It names
 // what is true: the server did not answer, or could not be reached; nothing was changed; and the server's own
 // sentence when its body sent one (a body without one leaves only the code, or 'Request failed').
-export function describeRead(error) {
-  if (!error) return 'The page could not be read. Nothing was changed.';
-  if (error.status === 0) return 'The server could not be reached. Nothing was changed; check the connection, then try again.';
+export function describeRead(error, afterWrite = false) {
+  const outcome = afterWrite ? 'The list could not be read again' : 'Nothing was changed';
+  if (!error) return `The page could not be read. ${outcome}.`;
+  if (error.status === 0) return afterWrite ? `The server could not be reached. ${outcome}.`
+    : 'The server could not be reached. Nothing was changed; check the connection, then try again.';
   if (error.status >= 500 && error.status !== 501) {
-    const said = error.message && error.message !== error.code && error.message !== 'Request failed' ? String(error.message).trim() : '';
-    return `The server did not answer (${error.status}). Nothing was changed.` + (said ? ' The server said: ' + said : '');
+    return `The server did not answer (${error.status}). ${outcome}.` + serverSaid(error);
   }
-  return describe(error);
+  return (afterWrite ? outcome + '. ' : '') + describe(error);
 }
 
 // An error: inline where the read failed, on the crit tone with its rule and icon; what failed,
 // the server's reason in the reader's words, the request id for support, and Try again.
-export function errorState(error, retry) {
+export function errorState(error, retry, afterWrite = false) {
   return h('div', { class: 'state error', role: 'alert', 'data-state': 'error' }, stateIcon('error'),
     h('div', { class: 'state-text' },
       h('strong', null, error && error.status === 404 ? 'Not found' : error && error.status === 403 ? 'No access' : 'Could not load this page'),
-      h('p', null, describeRead(error)),
+      h('p', null, describeRead(error, afterWrite)),
       error && error.requestId ? h('p', { class: 'state-req mono' }, 'Request ' + error.requestId) : null),
     retry ? h('div', { class: 'state-act' }, h('button', { type: 'button', onclick: retry }, 'Try again')) : null);
 }
