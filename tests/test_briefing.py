@@ -174,6 +174,25 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             b.validate_checkpoint(p, TASK)
 
+    def test_dependencies_are_named_in_one_order_whatever_the_row_holds(self):
+        """A-SL2-02: the order of a row's dependencies is not promised; the first eight are picked after sorting."""
+        edges = [dict(type='blocks', depends_on_id='trial-up%d' % n) for n in range(8)]
+        edges += [dict(type=kind, depends_on_id='trial-up3') for kind in ('tracks', 'related')]
+        self.assertEqual(len(edges), 10)
+        parent = dict(type='parent-child', depends_on_id='trial-epic')
+        answers = []
+        for order in (edges, edges[::-1], edges[5:] + [parent] + edges[:5]):
+            data = rows()
+            data[0]['dependencies'] = [dict(edge) for edge in order]
+            result = b.brief(data, PROJECT, TASK)
+            answers.append((json.dumps(result, ensure_ascii=False), b.format_brief(result)))
+            self.assertEqual((10, 2), (result['dependencies']['total'], result['dependencies']['omitted']))
+            self.assertEqual([(d['depends_on_id']['text'], d['type']['text']) for d in result['dependencies']['items']],
+                             [('trial-up0', 'blocks'), ('trial-up1', 'blocks'), ('trial-up2', 'blocks'),
+                              ('trial-up3', 'blocks'), ('trial-up3', 'related'), ('trial-up3', 'tracks'),
+                              ('trial-up4', 'blocks'), ('trial-up5', 'blocks')])
+        self.assertEqual(answers[0], answers[1])
+
     def test_native_dependencies_and_six_completion_facts_are_separate(self):
         store = NativeStore().seed()
         store.record(payload('tested', 'failed', operation='test-failed'))

@@ -2229,7 +2229,9 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
     facts=next(r for r in project_facts(rows) if r['id']==task)
     items=p['open_items'] if p else []
     if offset>len(items):raise ValueError('Unresolved-item offset exceeds total')
-    deps=[d for d in (issue.get('dependencies') or []) if d.get('type')!='parent-child']
+    # The order of a row's dependencies is not promised (Rule 23): name them in one order.
+    deps=sorted((d for d in (issue.get('dependencies') or []) if d.get('type')!='parent-child'),
+                key=lambda d:(str(d.get('depends_on_id') or ''),str(d.get('type') or '')))
     from work import workflow
     from review_state import RECONCILIATION_WARNING_PREFIX, is_integration_warning, scopes_for
     from guidance import brief_block
