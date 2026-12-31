@@ -123,3 +123,69 @@ class SignIns(unittest.TestCase):
 
     def test_future_end(self):
         self.check_case('futureEnd')
+
+    def test_just_extended(self):
+        self.check_case('justExtended')
+
+    def test_busy_hint(self):
+        self.check_case('busyHint')
+
+    def test_outcomes(self):
+        self.check_case('outcomes')
+
+    def test_revoke_offline(self):
+        self.check_case('revokeOffline')
+
+    def test_change_read(self):
+        self.check_case('changeRead')
+
+    def test_next_batch(self):
+        self.check_case('nextBatch')
+
+    def test_lost_read(self):
+        self.check_case('lostRead')
+
+    def test_retry_twice(self):
+        self.check_case('retryTwice')
+
+    def test_retry_search(self):
+        self.check_case('retrySearch')
+
+    def test_single_revoke(self):
+        self.check_case('singleRevoke')
+
+    def test_urgent_groups(self):
+        self.check_case('urgentGroups')
+
+    def test_blocked_tone(self):
+        self.check_case('blockedTone')
+
+    def test_mixed_card(self):
+        self.check_case('mixedCard')
+
+    def test_panel_busy(self):
+        self.check_case('panelBusy')
+
+    def test_panel_during_batch(self):
+        self.check_case('panelDuringBatch')
+
+    def test_revoke_busy(self):
+        self.check_case('revokeBusy')
+
+    def test_single_date(self):
+        self.check_case('singleDate')
+
+    def test_single_history(self):
+        self.check_case('singleHistory')
+
+    def test_due_now(self):
+        self.check_case('dueNow')
+
+    def test_filter_focus(self):
+        self.check_case('filterFocus')
+
+    def test_same_name(self):
+        self.check_case('sameName')
+
+    def test_panel_outcomes(self):
+        self.check_case('panelOutcomes')

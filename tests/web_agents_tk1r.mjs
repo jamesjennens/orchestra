@@ -176,7 +176,273 @@ async function single(reply, wait = false) {
   assert.equal(calls.filter(([method]) => method === 'POST').length, 1);
   return p;
 }
+const posts = () => calls.filter(([method]) => method === 'POST').length;
+const dialogClick = async label => {
+  const dialog = document.body.querySelector('dialog');
+  assert.ok(dialog && button(dialog, label), label);
+  await button(dialog, label).dispatch('click');
+  await settle();
+};
+async function choose(p, id) {
+  const box = one(p, 'data-select', id);
+  box.checked = true;
+  await box.dispatch('change');
+}
+async function batch(p) {
+  await tick(p).dispatch('click');
+  await confirm(p);
+}
+async function panelClick(control, label) {
+  if (control.disabled) return; // The shim would deliver a click even to a disabled button.
+  control.dispatch('click');
+  await dialogClick(label);
+}
+const oldAgent = agent('Pine', [ended, later]);
+const freshPine = (_, path) => path === '/v1/agents/Pine' ? { status: 200, data: oldAgent } : null;
+const extension = 'Extend existing credential';
+const hint = /None of the ticked agents/;
+const urgent = (id, hours = 9) => key(id, { expiry_warning: 'urgent', expires_at: at(hours) });
+const blockedSoon = { ...urgent('locked'), scopes: fenced.scopes };
 const page = {
+  async justExtended() {
+    const p = await open([agent('Ash', [key('one')])], { wait: true });
+    await batch(p);
+    await choose(p, 'Ash');
+    assert.ok(action(p, 'extend-selected').disabled);
+    assert.doesNotMatch(one(p, 'data-bulk').textContent, hint);
+  },
+  async busyHint() {
+    const p = await open([agent('Ash', [fenced]), agent('Elm', [key('one')])],
+      { extend: true, reply: m => m === 'POST' ? new Promise(() => {}) : null });
+    await choose(p, 'Ash');
+    assert.match(p.textContent, hint);
+    action(p, 'extend-all-expiring').dispatch('click');
+    await dialogClick('Extend');
+    assert.equal(posts(), 1);
+    assert.doesNotMatch(p.textContent, hint);
+  },
+  async outcomes() {
+    const answers = [
+      { status: 502 },
+      { status: 503, data: { error: { code: 'busy', message: '  Check again later.  ' } } },
+      { status: 501 }, { status: 409 }, { status: 500, data: { error: { code: 'offline' } } },
+    ];
+    for (const kind of ['extend', 'revoke']) {
+      const a = agent('Ash', answers.map((_, i) => kind === 'extend' ? key('k' + i) : { ...ended, id: 'k' + i }));
+      const p = await open([a], { reply: (m, path) => m === 'POST' ? answers[Number(path.split('/')[5].slice(1))]
+        : path === '/v1/agents/Ash' ? { status: 200, data: a } : null });
+      if (kind === 'extend') await batch(p);
+      else {
+        await one(p, 'data-open-row').dispatch('click');
+        action(p, 'revoke-old-keys').dispatch('click');
+        await settle();
+        await dialogClick('Revoke');
+      }
+      const item = i => one(p, 'data-bulk-item', 'k' + i);
+      assert.deepEqual(answers.map((_, i) => item(i).getAttribute('data-bulk-state')),
+        ['unanswered', 'unanswered', 'refused', 'refused', 'unanswered']);
+      assert.match(result(p).textContent, /2 refused, 3 no answer/);
+      for (const i of [0, 1, 4]) {
+        const said = i === 1 ? ' The server said: Check again later.' : '';
+        assert.equal(item(i).textContent, 'Ash · k' + i + ': no answer (' + answers[i].status + '); it may have worked, look again' + said);
+      }
+    }
+  },
+  async revokeOffline() {
+    const p = await open([oldAgent], { reply: (m, path) => m === 'POST' ? { status: 0 } : freshPine(m, path) });
+    await one(p, 'data-open-row').dispatch('click');
+    action(p, 'revoke-old-keys').dispatch('click');
+    await settle();
+    await dialogClick('Revoke');
+    assert.match(result(p).textContent, /0 revoked, 0 refused, 1 no answer/);
+    assert.equal(one(p, 'data-bulk-item', 'ended').textContent, 'Pine · ended: no answer; it may have worked, look again');
+  },
+  async changeRead() {
+    const p = await open(five(), { admin: true, reply: (_, path, n) => path === '/v1/agents' && n === 2 ? { status: 503 } : null });
+    await batch(p);
+    assert.ok(result(p));
+    const box = one(p, 'data-filter', 'unconfirmed-scopes');
+    box.checked = true;
+    await box.dispatch('change');
+    await settle();
+    assert.ok(!result(p));
+    assert.match(one(p, 'data-state', 'error').textContent, /Nothing was changed/);
+    assert.doesNotMatch(p.textContent, /could not be read again/);
+  },
+  async nextBatch() {
+    let visible;
+    const p = await open([agent('Elm', [key('one')])], { reply: m => {
+      if (m === 'POST' && posts() === 2) visible = Boolean(result(p));
+    } });
+    await batch(p);
+    assert.ok(result(p));
+    await batch(p);
+    assert.equal(visible, false);
+    assert.ok(result(p));
+  },
+  async lostRead() {
+    const p = await open(five(), { reply: (_, path, n) => path === '/v1/agents' && n === 1 ? { status: 0 } : null });
+    await batch(p);
+    readError(p, '5 extended');
+  },
+  async retryTwice() {
+    const p = await open(five(), { reply: (_, path, n) => path === '/v1/agents' && (n === 1 || n === 2) ? { status: 503 } : null });
+    await batch(p);
+    const report = result(p);
+    for (let i = 0; i < 2; i++) {
+      readError(p, '5 extended');
+      const retry = button(p, 'Try again');
+      retry.focus();
+      await retry.dispatch('click');
+      assert.ok(result(p) === report);
+      assert.ok(document.activeElement === (i ? report : button(p, 'Try again')));
+    }
+    assert.ok(!button(p, 'Try again'));
+    assert.equal(posts(), 5);
+  },
+  async retrySearch() {
+    for (const move of [false, true]) {
+      let resume;
+      const p = await open([], { admin: true, reply: (_, path, n) => path !== '/v1/agents' ? null
+        : n === 0 ? { status: 503 } : new Promise(resolve => { resume = resolve; }) });
+      const retry = button(p, 'Try again');
+      retry.focus();
+      const pending = retry.dispatch('click');
+      const audit = one(p, 'data-filter', 'unconfirmed-scopes');
+      if (move) audit.focus();
+      resume({ status: 200, data: { items: [], total: 0 } });
+      await pending;
+      assert.ok(document.activeElement === (move ? audit : one(p, 'data-filter', 'agents')));
+    }
+  },
+  async panelOutcomes() {
+    for (const label of [extension, 'Revoke']) {
+      const p = await open([agent('Ash', [key('one')])], { reply: m => m === 'POST' ? { status: 503 } : null });
+      await one(p, 'data-open-row').dispatch('click');
+      await panelClick(button(p, label), label);
+      assert.ok(result(p));
+      assert.match(result(p).textContent, /0 refused, 1 no answer/);
+      assert.equal(one(p, 'data-bulk-item', 'one').textContent, 'Ash · one: no answer (503); it may have worked, look again');
+    }
+  },
+  async singleRevoke() {
+    const p = await open([agent('Ash', [key('one')])], { reply: failedRead });
+    await one(p, 'data-open-row').dispatch('click');
+    await panelClick(button(p, 'Revoke'), 'Revoke');
+    readError(p, '1 revoked, 0 refused');
+    assert.equal(posts(), 1);
+  },
+  async urgentGroups() {
+    for (const plural of [false, true]) {
+      const p = await open([agent('Elm', [key('mine')]), agent('Fir', [urgent('theirs')], 'u', 'Lake'),
+        agent('Ash', plural ? [fenced, blockedSoon] : [blockedSoon]),
+        agent('Oak', [key('hill')], 'v', 'Hill'), ...(plural ? [agent('Bay', [key('two')], 'u', 'Lake')] : [])]);
+      const text = summary(p).textContent;
+      assert.ok(text.includes(plural ? '2 belong to Lake, the first ends in 9 hours; ask them to extend them.'
+        : '1 belongs to Lake and ends in 9 hours; ask them to extend it.'), text);
+      assert.ok(text.includes(plural ? "2 sign-ins of Ash can't be extended, the first ends in 9 hours. Whoever"
+        : "1 sign-in of Ash can't be extended and ends in 9 hours. Whoever"), text);
+      assert.match(text, /1 belongs to Hill; ask them to extend it\./);
+    }
+  },
+  async blockedTone() {
+    assert.match(summary(await open([agent('Ash', [blockedSoon])])).className, /\bcrit\b/);
+  },
+  async mixedCard() {
+    for (const [keys, phrase] of [
+      [[fenced, key('one')], 'The other one can be extended under What it may do.'],
+      [[key('one'), fenced, key('two')], 'The others can be extended under What it may do.'],
+      [[key('one')], 'Extend it under What it may do'],
+    ]) {
+      const p = await open([agent('Ash', keys)]);
+      await one(p, 'data-open-row').dispatch('click');
+      const text = one(p, 'data-agent-panel').textContent;
+      assert.ok(text.includes(phrase), phrase);
+      assert.doesNotMatch(text, /\.  Extend/);
+    }
+  },
+  async panelBusy() {
+    let finish;
+    const p = await open([agent('Ash', [key('one')])], { wait: true,
+      reply: m => m === 'POST' ? new Promise(resolve => { finish = resolve; }) : null });
+    await one(p, 'data-open-row').dispatch('click');
+    const extend = () => one(p, 'data-extend');
+    await panelClick(extend(), extension);
+    await panelClick(extend(), extension);
+    assert.equal(posts(), 1);
+    assert.ok(extend().disabled);
+    finish({ status: 200, data: {} });
+    await settle();
+    assert.ok(result(p));
+    await panelClick(extend(), extension);
+    assert.equal(posts(), 1);
+    assert.ok(extend().disabled);
+  },
+  async panelDuringBatch() {
+    const p = await open([agent('Ash', [key('one')])], { reply: m => m === 'POST' ? new Promise(() => {}) : null });
+    await one(p, 'data-open-row').dispatch('click');
+    await batch(p);
+    await panelClick(one(p, 'data-extend'), extension);
+    assert.equal(posts(), 1);
+    assert.ok(one(p, 'data-extend').disabled);
+  },
+  async revokeBusy() {
+    let finish;
+    const p = await open([oldAgent], { wait: true, reply: (_, path) => path === '/v1/agents/Pine'
+      ? new Promise(resolve => { finish = () => resolve({ status: 200, data: oldAgent }); }) : null });
+    await one(p, 'data-open-row').dispatch('click');
+    const revoke = action(p, 'revoke-old-keys');
+    const click = () => { if (!revoke.disabled) revoke.dispatch('click'); };
+    click();
+    click();
+    assert.equal(calls.filter(([, path]) => path === '/v1/agents/Pine').length, 1);
+    finish();
+    await settle();
+    assert.ok(revoke.disabled);
+    await dialogClick('Cancel');
+    assert.ok(!revoke.disabled);
+    click();
+    finish();
+    await settle();
+    await dialogClick('Revoke');
+    assert.equal(posts(), 1);
+    assert.match(result(p).textContent, /1 revoked/);
+    assert.ok(!one(p, 'data-bulk-progress', 'revoke'));
+  },
+  async singleDate() {
+    const p = await single(m => m === 'POST' ? { status: 200, data: { credential: { expires_at: at(900) } } } : null);
+    assert.deepEqual(times(result(p)), [at(900)]);
+  },
+  async singleHistory() {
+    const p = await single();
+    await action(p, 'close-panel').dispatch('click');
+    await one(p, 'data-open-row').dispatch('click');
+    assert.equal(calls.filter(([, path]) => path === '/v1/agents/Pine/history').length, 2);
+  },
+  async dueNow() {
+    const p = await open([{ ...agent('Ash', [key('one', { expires_at: at(-0.1) })]), last_seen_at: at(-1) },
+      agent('Bay', [key('two'), key('three')], null, null)]);
+    assert.match(summary(p).textContent, /1 sign-in is due now \(.+\)\./);
+    assert.match(summary(p).textContent, /2 belong to somebody else; ask their owners to extend them\./);
+    assert.equal(one(p, 'data-label', 'Last seen').getAttribute('title'), null);
+  },
+  async filterFocus() {
+    const p = await open([agent('Ash', [key('one')]), agent('Bay', [key('two')], 'other')], { admin: true });
+    const online = one(p, 'data-agent-filter', 'online');
+    online.focus();
+    online.value = 'quiet';
+    await online.dispatch('change');
+    assert.ok(document.activeElement === one(p, 'data-agent-filter', 'online'));
+    const mine = one(p, 'data-mine-choice', 'Mine');
+    mine.focus();
+    await mine.dispatch('click');
+    assert.ok(document.activeElement === one(p, 'data-mine-choice', 'Mine'));
+  },
+  async sameName() {
+    const p = await open([agent('Ash', [key('a')], null, 'Lake'), agent('Bay', [key('b')], 'u', 'Lake')]);
+    assert.match(summary(p).textContent, /1 belongs to Lake; ask them/);
+    assert.match(summary(p).textContent, /1 belongs to Lake \(u\); ask them/);
+  },
   async retry() {
     const p = await open(five(), { reply: failedRead });
     await tick(p).dispatch('click');
@@ -407,14 +673,14 @@ const page = {
     }
     const p = await open([agent('Ash', [key('zero', { agent_credential_warning_days: 0, expires_soon: false })])], { off: true });
     assert.ok(!summary(p));
-    assert.match(summary(await open([agent('Ash', [key('single')])])).textContent, /1 sign-in ends soon/);
+    assert.match(summary(await open([agent('Ash', [key('single')])])).textContent, /1 sign-in ends in 2 days \(.+\)\./);
   },
   async owners() {
     const name = '<b>Lake</b>';
     const others = [agent('Oak', [key('a'), key('b')], 'u1', name), agent('Elm', [key('c')], 'u2', name)];
     const p = await open([agent('Ash', [key('mine')]), ...others]);
     const line = summary(p);
-    assert.match(line.textContent, /1 sign-in ends soon/);
+    assert.match(line.textContent, /1 sign-in ends in 2 days \(.+\)\./);
     assert.ok(line.textContent.includes('2 belong to <b>Lake</b> (u1); ask them to extend them.'));
     assert.ok(line.textContent.includes('1 belongs to <b>Lake</b> (u2); ask them to extend it.'));
     assert.equal(line.all(e => e.tagName === 'B').length, 0);
@@ -446,7 +712,7 @@ const page = {
     assert.ok(!summary(p));
     await search(p, '');
     assert.equal(action(p, 'extend-all-expiring').textContent, 'Extend all expiring (1)');
-    assert.match(summary(p).textContent, /1 sign-in ends soon/);
+    assert.match(summary(p).textContent, /1 sign-in ends in 2 days \(.+\)\./);
     await tick(p).dispatch('click');
     assert.deepEqual(checked(p), ['Elm']);
   },
