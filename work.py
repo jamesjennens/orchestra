@@ -149,7 +149,8 @@ def open_dependency_ids(row, rows, index=None):
             continue
         if status != 'closed':
             open_ids.append(str(other_id))
-    return open_ids
+    # The order of a row's dependencies is not promised (Rule 23): name them in one order.
+    return sorted(open_ids)
 
 
 def open_dependency_sentence(open_ids):
