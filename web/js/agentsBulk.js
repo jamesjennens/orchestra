@@ -10,12 +10,12 @@ export const IN_USE_HOURS = 24;      // an older working key used this recently 
 
 const credentialsOf = (raw) => (raw && Array.isArray(raw.credentials) ? raw.credentials.filter((c) => c && typeof c === 'object') : []);
 // An older service sends no `working`: then a credential that is not revoked counts.
-const works = (c) => (c.working === undefined ? !c.revoked : Boolean(c.working));
+export const works = (c) => !c.revoked && !c.suspended && (c.working === undefined || Boolean(c.working));
 const sameScopes = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((s) => b.includes(s));
 // A moment as the service sends it (codexrev M1): last_used is epoch SECONDS (a number); created_at and expires_at
 // are ISO strings. Either becomes epoch milliseconds, or null when absent or unreadable.
 export function momentOf(value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value * 1000 : null;
+  if (typeof value === 'number') return Math.abs(value) <= 8.64e12 ? value * 1000 : null;
   if (typeof value !== 'string' || !value) return null;
   const t = Date.parse(value);
   return Number.isFinite(t) ? t : null;
@@ -26,6 +26,24 @@ export function isoOf(value) {
   return t === null ? null : new Date(t).toISOString();
 }
 const stamp = momentOf;
+
+export function signInState(c, now = Date.now()) {
+  if (c.revoked) return 'revoked';
+  if (c.suspended) return 'suspended';
+  if (!works(c)) return 'ended';
+  if (c.last_used == null) return 'never';
+  const used = stamp(c.last_used);
+  if (used === null || used > now) return 'unknown';
+  return now - used < IN_USE_HOURS * 3600000 ? 'in-use' : 'idle';
+}
+
+// Mirror http_authority.has_ordinary_scopes. Unknown and malformed lists fail closed.
+export const FENCED_SCOPES = new Set(['rooms', 'interview']);
+export const ORDINARY_SCOPES = new Set(['read', 'tasks', 'records', 'checkpoints', 'reviews', 'feedback', 'proposals', 'nudges', 'verify']);
+export function canExtendScope(c) {
+  return Array.isArray(c.scopes) && c.scopes.length > 0
+    && c.scopes.every(s => !FENCED_SCOPES.has(s) && ORDINARY_SCOPES.has(s));
+}
 
 // The whole list the caller may read: limit 100 pages, following next_cursor. The cursor is an offset, so a page may
 // repeat a row another write moved (http_auth.py agents listing): rows are kept once, by id, and the result says when
@@ -61,17 +79,18 @@ export function supersededKeys(raw, now = Date.now()) {
   const working = keys.filter(works);
   const out = [];
   for (const c of keys) {
-    if (!works(c)) { out.push({ credential: c, kind: 'a', inUse: false, ticked: true }); continue; }
+    if (!works(c)) { out.push({ credential: c, state: signInState(c, now), kind: 'a', inUse: false, ticked: true }); continue; }
     const created = stamp(c.created_at);
     const newer = working.filter((n) => n !== c && sameScopes(n.scopes, c.scopes) && created !== null
       && stamp(n.created_at) !== null && stamp(n.created_at) > created);
     if (!newer.length) continue;
-    const used = stamp(c.last_used);
-    const inUse = used !== null && now - used < IN_USE_HOURS * 3600 * 1000;
+    const state = signInState(c, now);
+    const inUse = state === 'in-use';
+    const uncertain = state === 'unknown';
     // codexrev M4: the key this revoke keeps, the newest working key of the same scopes. The revoke sends it and the
     // server verifies it under its lock, so a key that stopped working meanwhile refuses the revoke (409).
     const keep = newer.reduce((best, n) => (stamp(n.created_at) > stamp(best.created_at) ? n : best));
-    out.push({ credential: c, kind: 'b', inUse, ticked: !inUse, keep: keep.id });
+    out.push({ credential: c, kind: 'b', state, inUse, uncertain, ticked: !inUse && !uncertain, keep: keep.id });
   }
   return out;
 }
@@ -81,7 +100,7 @@ export function supersededKeys(raw, now = Date.now()) {
 export function newestWorkingKeys(raw) {
   const best = new Map();
   for (const c of credentialsOf(raw).filter((k) => !k.revoked && works(k))) {
-    const key = JSON.stringify([...(c.scopes || [])].sort());
+    const key = JSON.stringify(Array.isArray(c.scopes) ? [...c.scopes].sort() : []);
     const have = best.get(key);
     if (!have || (stamp(c.created_at) || 0) > (stamp(have.created_at) || 0)) best.set(key, c);
   }
@@ -98,6 +117,7 @@ export function revokeSelection(fresh, shown) {
   return (fresh || []).filter((e) => {
     const s = shown.get(e.credential.id);
     if (!s || s.checked !== true) return false;
+    if (e.uncertain && !(s.uncertain && s.explicit)) return false;
     if (e.inUse && !(s.inUse && s.explicit)) return false;
     return true;
   });
@@ -109,17 +129,37 @@ export function revokeOrder(entries) {
 
 // The keys a bulk extend touches. 'selected': every working key of the ticked rows. 'expiring': every working key
 // the server marks expires_soon, among the rows shown.
-export function extendTargets(agents, mode) {
+function extendCandidates(agents, mode) {
   const out = [];
   for (const raw of agents || []) {
     if (raw.enabled === false) continue;
     for (const c of credentialsOf(raw)) {
-      if (c.revoked || c.suspended || !works(c)) continue;
+      if (!works(c)) continue;
       if (mode === 'expiring' && !c.expires_soon) continue;
       out.push({ agent: raw, credential: c });
     }
   }
   return out;
+}
+
+export function extendTargets(agents, mode) {
+  return extendCandidates(agents, mode).filter(t => canExtendScope(t.credential));
+}
+
+// Count keys, not rows. Only the manageable subset goes to either bulk action.
+export function expiringSummary(shown, filtered, manages, extended) {
+  const targets = [], others = [];
+  const hidden = extendTargets(filtered.filter(manages), 'expiring').filter(t => !extended.has(t.credential.id)).length;
+  let blocked = 0, first = null;
+  for (const t of extendCandidates(shown, 'expiring')) {
+    if (extended.has(t.credential.id)) continue;
+    if (!canExtendScope(t.credential)) { blocked++; continue; }
+    if (!manages(t.agent)) { others.push(t.agent); continue; }
+    targets.push(t);
+    const end = stamp(t.credential.expires_at);
+    if (end !== null && (first === null || end < first)) first = end;
+  }
+  return { targets, others, first, hidden, blocked };
 }
 
 // One request per key, in sequence. A refusal is recorded and the batch goes on, except 401/403, which would refuse
@@ -153,6 +193,12 @@ export function soonestExpiry(raw) {
   const times = credentialsOf(raw).filter(works).map((c) => stamp(c.expires_at)).filter((t) => t !== null);
   return times.length ? Math.min(...times) : null;
 }
+export function latestEnd(raw) {
+  const keys = credentialsOf(raw);
+  if (keys.some(works)) return null;
+  const ends = keys.filter(c => signInState(c) === 'ended').map(c => stamp(c.expires_at)).filter(t => t !== null);
+  return ends.length ? Math.max(...ends) : null;
+}
 // kittrial-5bb.597: State sorts by what needs the reader first, never by the server's words. Both the server's states
 // and the prototype's flat words are here; a state this page does not know reads as idle, as attentionOf does. A
 // disabled agent comes after every enabled one.
@@ -170,7 +216,7 @@ export const SORT_KEYS = {
   projects: (a) => (Array.isArray(a.projects) ? a.projects.length : 0),
   machine: (a) => (typeof a.machine === 'string' && a.machine ? a.machine.toLowerCase() : null),
   seen: (a) => stamp(a.last_seen_at),
-  expires: (a) => soonestExpiry(a),
+  expires: (a) => soonestExpiry(a) ?? latestEnd(a),
   keys: (a) => credentialsOf(a).filter(works).length,
   state: (a) => stateRank(a),
 };

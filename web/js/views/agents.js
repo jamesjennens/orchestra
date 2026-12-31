@@ -8,7 +8,7 @@ import { expiryLine, expiryWindow, extensionButton } from '../credentialLifetime
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
 import { historyPanel } from '../agentHistory.js';
 import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection,
-  SEARCH_QUERY_MS, readAgentSort, agentsPageQuery, rowTarget } from '../agentsBulk.js';
+  works, signInState, latestEnd, expiringSummary, canExtendScope, SEARCH_QUERY_MS, readAgentSort, agentsPageQuery, rowTarget } from '../agentsBulk.js';
 
 export const ATTENTION = {
   'not-awake': ['Not awake', 'crit'],
@@ -245,9 +245,28 @@ export const SCOPES = [['read', 'Read (every agent can read)'], ['tasks', 'Claim
 const scopeNames = (scopes) => (Array.isArray(scopes) && scopes.length ? scopes.join(', ') : 'nothing beyond reading');
 const sameScopes = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((s) => b.includes(s));
 const credentialsOf = (raw) => (Array.isArray(raw.credentials) ? raw.credentials.filter((c) => c && typeof c === 'object') : []);
-// An older service sends no `working`: then a credential that is not revoked counts. A suspended one
-// (kittrial-5bb.607 r2) never works until an operator confirms it.
-const works = (c) => (c.suspended ? false : c.working === undefined ? !c.revoked : Boolean(c.working));
+function calendarTime(iso) {
+  return h('time', { datetime: iso, title: iso }, new Date(iso).toLocaleString());
+}
+
+function signInLabel(c, state = signInState(c)) {
+  const chip = (text, tone = 'plain') => h('span', { class: 'chip ' + tone,
+    'data-in-use': state === 'in-use' ? c.id : null }, text);
+  const dated = (label, join, value) => {
+    const iso = isoOf(value);
+    return chip(iso ? [label + join, calendarTime(iso)] : label);
+  };
+  switch (state) {
+    case 'revoked': return dated('Revoked', ' ', c.revoked_at);
+    case 'suspended': return chip('Suspended: an operator confirms it', 'warn');
+    case 'ended': return dated('Ended', ' on ', c.expires_at);
+    case 'in-use': return chip(['In use (last used ', time(isoOf(c.last_used)), ')'], 'warn');
+    case 'idle': return dated('Not used', ' since ', c.last_used);
+    case 'never': return chip('Never used');
+    default: return chip('Last use unknown', 'warn');
+  }
+}
+
 const suspendedHeld = (c) => Boolean(c.suspended) && !c.revoked;
 // The working credentials that allow something else than the agent's scopes. With scopes unknown: every
 // working credential when they do not all allow the same.
@@ -375,7 +394,9 @@ export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
     lean ? null : createdByNote(raw),
     manages(ctx, raw) ? disableNotDeleteHint(raw) : null,
     warning ? h('div', { class: 'banner ' + (warning.expiry_warning === 'urgent' ? 'crit' : 'warn'), role: 'status' },
-      `A credential expires within ${expiryWindow(warning)}. Extend it under What it may do to keep the existing secret working.`) : null,
+      `A credential expires within ${expiryWindow(warning)}. `,
+      !canExtendScope(warning) ? 'It cannot be extended. Issue a new one.' :
+        manages(ctx, raw) && raw.enabled !== false ? 'Extend it under What it may do to keep the existing secret working.' : null) : null,
     compact || lean ? null : scopesLine(raw),
     compact ? null : credentialCountLine(raw),
     manages(ctx, raw) ? h('div', { class: 'copy-row' },
@@ -754,7 +775,11 @@ export async function list(ctx) {
   }
   function expiresCell(a) {
     const soonest = soonestExpiry(a);
-    if (soonest === null) return h('td', { class: 'col-expires', 'data-label': 'Expires' }, '—');
+    if (soonest === null) {
+      const ended = latestEnd(a);
+      return h('td', { class: 'col-expires', 'data-label': 'Expires' },
+        ended === null ? '—' : ['ended ', calendarTime(new Date(ended).toISOString())]);
+    }
     const expiring = credentialsOf(a).filter((c) => c.expires_soon && works(c));
     const urgent = expiring.some((c) => c.expiry_warning === 'urgent');
     return h('td', { class: 'col-expires', 'data-label': 'Expires' }, time(new Date(soonest).toISOString()),
@@ -810,15 +835,13 @@ export async function list(ctx) {
     const entries = supersededKeys(a);
     if (!entries.length) return null;
     // What the reader saw and ticked (codexrev M2): the batch is limited to it (revokeSelection).
-    const shown = new Map(entries.map((e) => [e.credential.id, { checked: e.ticked, explicit: false, inUse: e.inUse }]));
+    const shown = new Map(entries.map((e) => [e.credential.id, { checked: e.ticked, explicit: false, inUse: e.inUse, uncertain: e.uncertain }]));
     const line = (e) => h('li', { 'data-old-key': e.credential.id, 'data-old-kind': e.kind },
       keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Revoke ' + e.credential.id, 'data-old-key-tick': e.credential.id, checked: e.ticked ? true : null,
         onchange: (event) => Object.assign(shown.get(e.credential.id), { checked: event.target.checked, explicit: true }) }) : null, ' ',
-      h('code', null, e.credential.id), ' · created ', e.credential.created_at ? time(e.credential.created_at) : 'unknown',
-      ' · last used ', isoOf(e.credential.last_used) ? time(isoOf(e.credential.last_used)) : 'never',
-      // time() returns a <time> element: it goes in as a child, never into a template string (Neon SHOULD-1).
-      ' · ', e.kind === 'a' ? 'no longer works' : ['expires ', e.credential.expires_at ? time(e.credential.expires_at) : 'unknown'],
-      e.inUse ? h('span', { class: 'chip warn', 'data-in-use': e.credential.id }, ' in use (last used ', time(isoOf(e.credential.last_used)), ')') : null);
+      signInLabel(e.credential, e.state), ' ', h('code', null, e.credential.id),
+      e.kind === 'b' ? [' · created ', e.credential.created_at ? time(e.credential.created_at) : 'unknown',
+        ' · expires ', isoOf(e.credential.expires_at) ? time(isoOf(e.credential.expires_at)) : 'unknown'] : null);
     return h('details', { class: 'deliver', 'data-old-keys': a.id }, h('summary', null, `${entries.length} old ${entries.length === 1 ? 'key' : 'keys'}`),
       h('ul', { class: 'open-items' }, entries.map(line)),
       keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: (event) => revokeOld(a, shown, event.currentTarget) }, 'Revoke old keys') : null);
@@ -920,15 +943,44 @@ export async function list(ctx) {
     agentsKeydown = onKeydown;
     document.addEventListener('keydown', onKeydown);
   }
+  let extendSelected, refreshBulk;
+  function endingLine({ targets, first, hidden, others, blocked }) {
+    const count = targets.length;
+    if (!count && !others.length && !blocked) return null;
+    const byOwner = new Map();
+    for (const a of others) {
+      const id = ownerId(a) || '';
+      byOwner.set(id, (byOwner.get(id) || 0) + 1);
+    }
+    const names = ownersNamed(others);
+    return h('div', { class: 'banner', 'data-ending-soon': '', role: 'status' },
+      !count ? 'Sign-ins end soon. ' : null,
+      count ? [count === 1 ? '1 sign-in ends soon' : `${count} sign-ins end soon`,
+        first === null ? null : [', the first on ', calendarTime(new Date(first).toISOString())], '. '] : null,
+      hidden ? `${hidden} more ${hidden === 1 ? 'is' : 'are'} hidden by the filters. ` : null,
+      [...byOwner.values()].map((n, i) => n === 1 ? `1 belongs to ${names[i]}, who can extend it. ` :
+        `${n} belong to ${names[i]}, who can extend them. `),
+      blocked ? (blocked === 1 ? "1 can't be extended; issue a new one. " : `${blocked} can't be extended; issue new ones. `) : null,
+      count ? h('button', { type: 'button', disabled: Boolean(extending), onclick: () => {
+        selected.clear();
+        for (const t of targets) selected.add(t.agent.id);
+        renderLoaded(lastData);
+        extendSelected.focus();
+      } }, 'Tick these agents') : null);
+  }
   function bulkBar(shown) {
     const chosen = shown.filter((a) => selected.has(a.id) && keysManaged(a));
-    const expiring = extendTargets(shown.filter(keysManaged), 'expiring').filter((t) => !extended.has(t.credential.id));
-    const bar = h('div', { class: 'copy-row', 'data-bulk': '' },
-      h('button', { type: 'button', 'data-action': 'extend-selected', disabled: chosen.length && !extending ? null : true,
-        onclick: () => bulkExtend(extendTargets(chosen, 'selected').filter((t) => !extended.has(t.credential.id))) }, `Extend selected (${chosen.length})`),
+    const pending = extendTargets(chosen, 'selected').filter(t => !extended.has(t.credential.id));
+    const summary = expiringSummary(shown, loaded.items.filter(a => !shownIds.has(a.id)), keysManaged, extended);
+    const expiring = summary.targets;
+    const bar = h('div', { class: 'stack' }, endingLine(summary), h('div', { class: 'copy-row', 'data-bulk': '' },
+      extendSelected = h('button', { type: 'button', 'data-action': 'extend-selected', disabled: pending.length && !extending ? null : true,
+        onclick: () => bulkExtend(pending) }, `Extend selected (${chosen.length})`),
       lastData && lastData.extendAllExpiring ? h('button', { type: 'button', 'data-action': 'extend-all-expiring', disabled: expiring.length && !extending ? null : true,
         onclick: () => bulkExtend(expiring) }, `Extend all expiring (${expiring.length})`) : null,
-      extending);
+      extending));
+    // Recount after each success without rebuilding the entire table during a batch.
+    refreshBulk = () => bar.replaceWith(bulkBar(shown));
     return bar;
   }
   function reportPanel() {
@@ -964,13 +1016,15 @@ export async function list(ctx) {
       body: h('div', { class: 'stack' },
         ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owners: ${owners.join(', ')}`) : null,
         h('ul', { class: 'open-items' }, targets.map((t) => h('li', { 'data-confirm-key': t.credential.id },
-          `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires ${t.credential.expires_at || 'unknown'}`)))) });
+          `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires ${t.credential.expires_at || 'unknown'}`,
+          t.credential.expires_soon ? h('span', { class: 'chip warn' }, ' ends soon') : null)))) });
     if (!ok || extending) return;
     const progress = extending = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
     if (lastData) renderLoaded(lastData);
     const report = await runBatch(targets, async (t) => {
       const answer = await ctx.api.extendAgentCredential(t.agent.id, t.credential.id);
       extended.add(t.credential.id);
+      if (lastData) refreshBulk();
       return answer;
     }, { kind: 'extend', onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
     extending = null;
@@ -978,6 +1032,7 @@ export async function list(ctx) {
     // codexrev S2: the history of every agent the batch touched has new events; read it again on the next open.
     for (const t of targets) historyCache.delete(t.agent.id);
     selected.clear();
+    if (lastData) renderLoaded(lastData);
     await load();
   }
   async function revokeOld(a, shown, button) {
@@ -1363,12 +1418,16 @@ export async function list(ctx) {
       const working = works(c);
       const row = h('li', { class: 'copy-row', 'data-credential': c.id, 'data-working': String(working), 'data-differs': String(other.includes(c)),
         'data-suspended': suspendedHeld(c) ? 'true' : null },
-        h('span', null, c.label || c.id, ' ', h('span', { class: 'small muted' }, 'issued ', time(c.created_at), ' · allows ', scopeNames(c.scopes))),
-        working ? (other.includes(c) ? h('span', { class: 'chip warn' }, known ? 'Allows something else' : 'Differs') : h('span', { class: 'chip ok' }, 'Works')) :
-          h('span', { class: 'chip ' + (suspendedHeld(c) ? 'warn' : 'plain') }, c.revoked ? 'Revoked' : suspendedHeld(c) ? 'Suspended: an operator confirms it' : 'Expired'));
-      row.append(expiryLine(c));
-      if (working && agent.enabled !== false) row.append(extensionButton(
-        agent, c, () => ctx.api.extendAgentCredential(agent.id, c.id), load));
+        signInLabel(c), ' ', h('span', null, c.label || c.id, ' ', h('span', { class: 'small muted' },
+          working ? ['issued ', time(c.created_at), ' · '] : null, 'allows ', scopeNames(c.scopes))),
+        other.includes(c) ? h('span', { class: 'chip warn' }, known ? 'Allows something else' : 'Differs') : null);
+      if (working) row.append(expiryLine(c));
+      if (working && agent.enabled !== false && canExtendScope(c)) row.append(extensionButton(
+        agent, c, () => ctx.api.extendAgentCredential(agent.id, c.id), () => {
+          extended.add(c.id);
+          if (lastData) renderLoaded(lastData);
+          load();
+        }));
       if ((working || suspendedHeld(c)) && agent.enabled !== false) row.append(h('button', { type: 'button', class: 'danger', 'aria-label': 'Revoke credential ' + (c.label || c.id), onclick: async (event) => {
         if (!(await confirmDialog({ title: 'Revoke this credential?', body: 'Anything still using its secret stops working immediately.', confirmLabel: 'Revoke', danger: true }))) return;
         try { await act(event.currentTarget, () => ctx.api.revokeAgentCredential(agent.id, c.id), { success: 'Credential revoked' }); } catch { return; }

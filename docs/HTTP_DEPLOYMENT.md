@@ -5025,6 +5025,10 @@ the service needs that file. Superusers can save **Allow Extend all** under
 **Administration → People & access → Agent credential policy**. **Extend selected** remains
 available for working keys of the selected agents. Both actions skip disabled agents and
 revoked or suspended keys.
+Even with **Extend all expiring** off, **Tick these agents** selects the visible agents you can manage
+with sign-ins ending soon, and **Extend selected** marks those sign-ins while asking you to confirm
+every eligible key on those agents. Fenced keys and keys with missing, empty or unrecognized scopes
+need replacement and are excluded from both actions.
 
 The Agents page and the owner’s project settings show expiry, the applicable warning
 band and **Extend existing credential**. Warnings use the earlier remaining time on the
