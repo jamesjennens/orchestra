@@ -14264,7 +14264,10 @@ def agent_credentials_ending(root, state_path, days):
         raise ValueError('Cannot read the web service state or its auth clock for agent-credentials-ending. '
                          'Check the service state path and read access.') from None
     # Policy validation uses the same reader as the service and never constructs a Store.
-    policy = stored_agent_credential_policy(state)
+    try:
+        policy = stored_agent_credential_policy(state)
+    except ValueError as error:
+        raise ValueError("The saved agent credential policy can't be read: %s" % error) from None
 
     urgent = (AGENT_CREDENTIAL_URGENT_DAYS_DEFAULT if policy is None
               else policy['agent_credential_urgent_days'])

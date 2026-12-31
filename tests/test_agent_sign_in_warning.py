@@ -540,6 +540,34 @@ class AgentSignInWarning(AgentHarness):
         self.assertEqual(['Agent sign-in warnings unavailable.'], log.getvalue().splitlines())
         self.assertNotIn(broken_agent, [row['agent_id'] for row in work.data['agent_credential_warnings']])
 
+    def test_any_kind_of_error_stays_with_its_agent_and_a_broken_clock_costs_only_the_warnings(self):
+        broken_agent, _, broken_made = self.agent_secret(self.owner, name='Broken key agent', scopes=['read'])
+        broken_cred = broken_made['credential']['id']
+        self.deadline(self.credential, 2)
+        self.deadline(broken_cred, 2)
+        agents = self.service.list_agents(self.service.authenticate(self.owner))
+        self.assertEqual({self.agent, broken_agent}, {agent['id'] for agent in agents})
+        real = self.service.agent_credential_expiry_view
+
+        def one_raises(key, **options):
+            if key['id'] == broken_cred:
+                raise RuntimeError('synthetic failure of one credential')
+            return real(key, **options)
+
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), \
+                mock.patch.object(self.service, 'agent_credential_expiry_view', side_effect=one_raises):
+            warnings = self.service.agent_credential_warnings(agents)
+        self.assertEqual([self.agent], [row['agent_id'] for row in warnings])
+        self.assertEqual(['Agent sign-in warnings unavailable.'], log.getvalue().splitlines())
+
+        self.service._warnings_failed = False
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), \
+                mock.patch.object(self.service, '_request_expiry_moment', side_effect=RuntimeError('synthetic clock')):
+            self.assertEqual([], self.service.agent_credential_warnings(agents))
+        self.assertEqual(['Agent sign-in warnings unavailable.'], log.getvalue().splitlines())
+
     def test_my_work_damaged_policy_logs_once_across_multiple_agents(self):
         for name in ('Second ending agent', 'Third ending agent'):
             _, _, made = self.agent_secret(self.owner, name=name, scopes=['read'])
