@@ -124,9 +124,10 @@ async function open(items, { admin = false, extend = false, off = false, wait = 
   const api = createApi(async (method, path) => {
     calls.push([method, path.split('?')[0]]);
     const custom = reply(method, path.split('?')[0], reads);
+    if (path.startsWith('/v1/agents?')) reads++;
     if (custom) return custom;
     if (path.startsWith('/v1/agents?')) {
-      if (++reads > 1 && wait) return new Promise(() => {});
+      if (reads > 1 && wait) return new Promise(() => {});
       return { status: 200, data: { items, total: items.length, extend_all_expiring: extend,
         credential_warnings_off: off, multiple_owners: true } };
     }
@@ -186,6 +187,7 @@ const page = {
     assert.ok(!one(p, 'data-state', 'error'));
     assert.equal(all(p, 'data-select').length, 5);
     assert.match(result(p).textContent, /5 extended/);
+    assert.equal(calls.filter(([, path]) => path === '/v1/agents').length, 3);
     assert.equal(calls.filter(([method]) => method === 'POST').length, 5);
   },
   async session() {
@@ -244,6 +246,11 @@ const page = {
   async urgency() {
     const p = await open([agent('Elm', [key('one', { expires_at: at(20) }), key('two', { expiry_warning: 'urgent' })])]);
     assert.match(summary(p).className, /\bcrit\b/);
+    const other = agent('Oak', [key('third', { expiry_warning: 'urgent' })], 'other');
+    assert.match(summary(await open([other])).className, /\bcrit\b/);
+    const filtered = await open([other, agent('Elm', [key('fourth')])]);
+    await search(filtered, 'Elm');
+    assert.match(summary(filtered).className, /\bwarn\b/);
     assert.match(summary(p).textContent, /the first in 20 hours \(.+\)\./);
     assert.match(summary(await open([agent('Elm', [key('one')])])).className, /\bwarn\b/);
   },
@@ -301,6 +308,7 @@ const page = {
     const line = summary(p);
     const words = line.firstChild;
     const before = statuses.size;
+    const originalTick = tick(p);
     const focused = node => assert.ok(node && node === document.activeElement);
     const input = one(p, 'data-filter');
     input.focus();
@@ -321,7 +329,7 @@ const page = {
     await tick(p).dispatch('click');
     focused(action(p, 'extend-selected'));
     assert.equal(statuses.size, before);
-    assert.ok(summary(p) === line && line.firstChild === words);
+    assert.ok(summary(p) === line && line.firstChild === words && tick(p) === originalTick);
     await confirm(p);
     assert.ok(summary(p) === line);
     assert.equal(tick(p).disabled, true);
