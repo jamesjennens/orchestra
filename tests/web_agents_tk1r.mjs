@@ -204,7 +204,158 @@ const extension = 'Extend existing credential';
 const hint = /None of the ticked agents/;
 const urgent = (id, hours = 9) => key(id, { expiry_warning: 'urgent', expires_at: at(hours) });
 const blockedSoon = { ...urgent('locked'), scopes: fenced.scopes };
+const running = 'Nothing was sent: another change is still running. Try again when its report is here.';
+const toasts = () => document.body.all(e => /^toast( |$)/.test(e.className || '')).map(e => e.textContent);
+const sentTo = () => calls.filter(([method]) => method === 'POST').map(([, path]) => path);
+const dialogs = () => document.body.all(e => e.tagName === 'DIALOG');
+const answerIn = async (dialog, label) => { await button(dialog, label).dispatch('click'); await settle(); await settle(); };
+// Every POST waits until free() is called.
+function heldPosts() {
+  const waiting = [];
+  return { reply: m => m === 'POST' ? new Promise(resolve => waiting.push(resolve)) : null,
+    free: async (answer = { status: 200, data: {} }) => { for (const done of waiting.splice(0)) done(answer); for (let i = 0; i < 5; i++) await settle(); } };
+}
 const page = {
+  async revokeDuringBatch() {
+    const slow = heldPosts();
+    const p = await open([agent('Ash', [key('leaked')]), agent('Elm', [key('slow')])], { reply: slow.reply });
+    await one(p, 'data-open-row', 'Ash').dispatch('click');
+    await choose(p, 'Elm');
+    // The dialog is open before the batch begins, so the grey button can't keep this one away.
+    button(p, 'Revoke').dispatch('click');
+    const [revocation] = dialogs();
+    action(p, 'extend-selected').dispatch('click');
+    await answerIn(dialogs().find(d => d !== revocation), 'Extend');
+    assert.deepEqual(sentTo(), ['/v1/agents/Elm/credentials/slow/extend']);
+    assert.deepEqual(toasts(), []);
+    await answerIn(revocation, 'Revoke');
+    assert.deepEqual(toasts(), [running]);
+    assert.equal(posts(), 1);
+    await slow.free();
+    assert.match(result(p).textContent, /1 extended, 0 refused/);
+    assert.equal(posts(), 1);
+    // Afterwards the same revocation goes out.
+    await panelClick(button(p, 'Revoke'), 'Revoke');
+    assert.equal(sentTo()[1], '/v1/agents/Ash/credentials/leaked/revoke');
+  },
+  async oldKeysDuringBatch() {
+    const slow = heldPosts();
+    let found;
+    const p = await open([oldAgent, agent('Elm', [key('slow')])], { reply: (m, path) => path === '/v1/agents/Pine'
+      ? new Promise(resolve => { found = () => resolve({ status: 200, data: oldAgent }); }) : slow.reply(m) });
+    await one(p, 'data-open-row', 'Pine').dispatch('click');
+    action(p, 'revoke-old-keys').dispatch('click');
+    await settle();
+    await choose(p, 'Elm');
+    await confirm(p);
+    found();
+    await settle();
+    await dialogClick('Revoke');
+    assert.deepEqual(toasts(), [running]);
+    assert.ok(!one(p, 'data-bulk-progress', 'revoke'));
+    assert.equal(posts(), 1);
+    await slow.free();
+    assert.match(result(p).textContent, /1 extended, 0 refused/);
+    assert.equal(posts(), 1);
+  },
+  async selectedDuringChange() {
+    const slow = heldPosts();
+    const p = await open([agent('Ash', [key('one')]), agent('Elm', [key('two')])], { reply: slow.reply });
+    await one(p, 'data-open-row', 'Ash').dispatch('click');
+    await choose(p, 'Elm');
+    action(p, 'extend-selected').dispatch('click');
+    const [extending] = dialogs();
+    button(p, 'Revoke').dispatch('click');
+    await answerIn(dialogs().find(d => d !== extending), 'Revoke');
+    await answerIn(extending, 'Extend');
+    assert.deepEqual(toasts(), [running]);
+    assert.ok(!one(p, 'data-bulk-progress'));
+    assert.deepEqual(sentTo(), ['/v1/agents/Ash/credentials/one/revoke']);
+    await slow.free();
+    assert.match(result(p).textContent, /1 revoked, 0 refused/);
+    assert.deepEqual(checked(p), ['Elm']);
+  },
+  async justExtendedSpeaks() {
+    // The list isn't read again yet, so the page still knows the key as just extended.
+    const p = await open([agent('Ash', [key('one')])], { wait: true });
+    await one(p, 'data-open-row', 'Ash').dispatch('click');
+    await choose(p, 'Ash');
+    action(p, 'extend-selected').dispatch('click');
+    const [bulkOne] = dialogs();
+    one(p, 'data-extend', 'one').dispatch('click');
+    const single = dialogs().find(d => d !== bulkOne);
+    one(p, 'data-extend', 'one').dispatch('click');
+    const second = dialogs().find(d => d !== bulkOne && d !== single);
+    await answerIn(single, extension);
+    assert.ok(result(p));
+    const said = 'Nothing was sent: this sign-in was just extended.';
+    await answerIn(bulkOne, 'Extend');
+    assert.deepEqual(toasts(), [said]);
+    await answerIn(second, extension);
+    assert.deepEqual(toasts(), [said, said]);
+    assert.ok(!one(p, 'data-bulk-progress'));
+    assert.equal(posts(), 1);
+    // It can still be revoked.
+    await panelClick(button(p, 'Revoke'), 'Revoke');
+    assert.equal(sentTo()[1], '/v1/agents/Ash/credentials/one/revoke');
+    assert.deepEqual(toasts(), [said, said]);
+  },
+  async greyRevoke() {
+    for (const [answer, read] of [[{ status: 200, data: {} }, null], [{ status: 409 }, null], [{ status: 503 }, null],
+      [{ status: 0 }, null], [{ status: 200, data: {} }, 503]]) {
+      const slow = heldPosts();
+      const p = await open([agent('Ash', [key('one'), later]), agent('Elm', [key('slow')])],
+        { reply: (m, path, n) => read && path === '/v1/agents' && n === 1 ? { status: read } : slow.reply(m) });
+      await one(p, 'data-open-row', 'Ash').dispatch('click');
+      const grey = () => all(p, 'data-revoke').map(b => Boolean(b.disabled));
+      assert.deepEqual(grey(), [false, false]);
+      await choose(p, 'Elm');
+      await confirm(p);
+      assert.deepEqual(grey(), [true, true]);
+      assert.ok(all(p, 'data-revoke').every(b => b.textContent === 'Revoke'));
+      await slow.free(answer);
+      assert.ok(result(p));
+      if (read) {
+        await button(p, 'Try again').dispatch('click');
+        await settle();
+        if (!one(p, 'data-agent-panel')) await one(p, 'data-open-row', 'Ash').dispatch('click');
+      }
+      assert.deepEqual(grey(), [false, false], JSON.stringify([answer, read]));
+    }
+  },
+  async greyOldKeys() {
+    const slow = heldPosts();
+    const p = await open([oldAgent, agent('Elm', [key('slow')])], { reply: slow.reply });
+    await one(p, 'data-open-row', 'Pine').dispatch('click');
+    await choose(p, 'Elm');
+    await confirm(p);
+    assert.equal(action(p, 'revoke-old-keys').disabled, true);
+    await slow.free();
+    assert.equal(action(p, 'revoke-old-keys').disabled, false);
+  },
+  async ownWords() {
+    const { fetchTransport } = await import(new URL('api.js', web));
+    const { describeRead } = await import(new URL('ui.js', web));
+    for (const name of ['TypeError', 'AbortError']) {
+      globalThis.fetch = async () => { throw Object.assign(new Error('gone'), { name }); };
+      const lost = await fetchTransport('POST', '/', {}, null);
+      assert.equal(lost.status, 0);
+      assert.ok(lost.data.error.message);
+      for (const kind of ['extend', 'revoke']) {
+        const p = await open([agent('Ash', [key('one')])], { reply: (m, path, n) => m === 'POST' || (path === '/v1/agents' && n === 1) ? lost : null });
+        if (kind === 'extend') await batch(p);
+        else {
+          await one(p, 'data-open-row').dispatch('click');
+          await panelClick(button(p, 'Revoke'), 'Revoke');
+        }
+        await settle();
+        assert.equal(one(p, 'data-bulk-item', 'one').textContent, 'Ash · one: no answer; it may have worked, look again');
+        assert.match(one(p, 'data-state', 'error').textContent, /could not be reached\. The list could not be read again\./);
+        assert.doesNotMatch(p.textContent, /The server said/);
+      }
+      for (const after of [true, false]) assert.doesNotMatch(describeRead({ ...lost.data.error, status: 0 }, after), /The server said/);
+    }
+  },
   async justExtended() {
     const p = await open([agent('Ash', [key('one')])], { wait: true });
     await batch(p);
@@ -767,3 +918,4 @@ const page = {
   },
 };
 await page[scenario]();
+process.exit(0); // a message on the page would keep its timer, and this process, for seconds

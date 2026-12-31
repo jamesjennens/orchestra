@@ -189,3 +189,24 @@ class SignIns(unittest.TestCase):
 
     def test_panel_outcomes(self):
         self.check_case('panelOutcomes')
+
+    def test_revoke_during_batch(self):
+        self.check_case('revokeDuringBatch')
+
+    def test_old_keys_during_batch(self):
+        self.check_case('oldKeysDuringBatch')
+
+    def test_selected_during_change(self):
+        self.check_case('selectedDuringChange')
+
+    def test_just_extended_speaks(self):
+        self.check_case('justExtendedSpeaks')
+
+    def test_grey_revoke(self):
+        self.check_case('greyRevoke')
+
+    def test_grey_old_keys(self):
+        self.check_case('greyOldKeys')
+
+    def test_own_words(self):
+        self.check_case('ownWords')
