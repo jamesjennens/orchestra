@@ -375,7 +375,7 @@ class Guards(unittest.TestCase):
 
     def test_timeout_after_decode(self):
         with patch.object(briefing, '_decode_history', return_value=[{'id': 'pp-a'}]), \
-                patch('briefing.time.monotonic', side_effect=[0, 0, 3]):
+                patch('briefing.time.monotonic', side_effect=[0, 0, briefing.DIRECT_TASK_READ_SECONDS + 0.01]):
             self.assertIsNone(briefing._direct_history_rows(self.root, 'pp', 'pp-a'))
             self.run_sql.assert_called_once()
 

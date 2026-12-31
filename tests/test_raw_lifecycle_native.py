@@ -458,7 +458,6 @@ class NativeLifecycleTests(fixture.RealBdLabelAliasTests):
         >256 KiB of history, while keeping lifecycle refusals, non-note value-flag attachment
         refusals, and the 20,000-character note bound intact."""
         import admin
-        import field_history
         import field_limits
         target = self.target()
         # Populate >256 KiB of comments, an edited comment, and >256 KiB of history revisions.
@@ -485,7 +484,7 @@ class NativeLifecycleTests(fixture.RealBdLabelAliasTests):
             )
             self.assertEqual(updated['returncode'], 0, updated)
         hist_out = self.bd('history', target, '--limit', '50', '--json').stdout
-        self.assertGreater(len(hist_out.encode('utf-8')), field_history.HISTORY_MAX_BYTES)
+        self.assertGreater(len(hist_out.encode('utf-8')), 256 * 1024)
         shown = self.raw(['show', target, '--json'], actor='mallory')
         self.assertEqual(shown['returncode'], 0, shown)
         comments_out = self.raw(['comments', target, '--json'], actor='mallory')
