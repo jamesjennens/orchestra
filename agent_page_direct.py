@@ -147,11 +147,14 @@ def _project_queries(pid, db, entry):
     # ONE statement for the rows: each issue carries its labels, dependencies (with the other side's status),
     # comments and dependent count, by correlated subqueries on the issue_id indexes. The candidate set is
     # evaluated once per project, not once per kind.
-    dep = _json_object(DEPENDENCY_COLUMNS, 'x')[:-1] + ", 'depends_on_status', o.`status`)"
+    # kittrial-c3rh: the other side's status is a subselect of its own. As a LEFT JOIN inside this correlated subquery
+    # dolt 2.2.0 reads `issues` again for every row, and a large project never ended within READ_TIMEOUT_SECONDS.
+    dep = (_json_object(DEPENDENCY_COLUMNS, 'x')[:-1] +
+           ", 'depends_on_status', (SELECT o.`status` FROM {d}.`issues` o WHERE o.`id` = x.`depends_on_issue_id`))"
+           ).format(d=d)
     nested = (_json_object(ISSUE_COLUMNS, 'i')[:-1] +
               ", '_labels', (SELECT JSON_ARRAYAGG(l.`label`) FROM {d}.`labels` l WHERE l.`issue_id` = i.`id`)"
-              ", '_deps', (SELECT JSON_ARRAYAGG({dep}) FROM {d}.`dependencies` x LEFT JOIN {d}.`issues` o "
-              "ON o.`id` = x.`depends_on_issue_id` WHERE x.`issue_id` = i.`id`)"
+              ", '_deps', (SELECT JSON_ARRAYAGG({dep}) FROM {d}.`dependencies` x WHERE x.`issue_id` = i.`id`)"
               ", '_comments', (SELECT JSON_ARRAYAGG({com}) FROM {d}.`comments` c WHERE c.`issue_id` = i.`id`)"
               ", '_dependents', (SELECT COUNT(*) FROM {d}.`dependencies` z WHERE z.`depends_on_issue_id` = i.`id`))"
               ).format(d=d, dep=dep, com=_json_object(COMMENT_COLUMNS, 'c'))

@@ -8544,6 +8544,15 @@ class EndpointBackend:
                 if item.get('status') == 'closed' and isinstance(item.get('id'), str)]
         return light, kept
 
+    @staticmethod
+    def _direct_read_failed(started):
+        """kittrial-c3rh: one line when the agents page's one read fails, with its time and its limit and nothing else:
+        no project, no database text (DirectReadFailed keeps its cause to itself). Without it a read that always runs
+        into its limit shows only as a slow page."""
+        import agent_page_direct as direct
+        print('agents page: the direct read failed after %.1f s (limit %d s); every project takes the slower path'
+              % (time.monotonic() - started, direct.READ_TIMEOUT_SECONDS), file=sys.stderr, flush=True)
+
     def agent_page_direct(self, project_ids, prepared=None):
         """kittrial-5bb.592 r5-r7, .596 r3 F2: the authorized projects' queues in ONE read-only dolt process.
 
@@ -8572,11 +8581,13 @@ class EndpointBackend:
                 others.append((pid, database))
         if not chosen and not cold and not others:
             return results
+        started = time.monotonic()
         try:
             answer = direct.run_batch(Path(self.root), direct.build_batch(
                 chosen, index, guard_only=others, cold=cold))
             clock = direct.batch_clock(answer)
         except (direct.DirectReadFailed, KeyError, IndexError, TypeError, ValueError):
+            self._direct_read_failed(started)
             return results
 
         def prepare(pid):
@@ -8649,11 +8660,13 @@ class EndpointBackend:
         candidates = self._direct_candidates(project_ids)
         if not candidates:
             return {}
+        started = time.monotonic()
         try:
             answer = direct.run_batch(Path(self.root), direct.build_guard_batch(
                 [(pid, entry[1]) for pid, entry in candidates.items()]))
             clock = direct.batch_clock(answer)
         except (direct.DirectReadFailed, KeyError, IndexError, TypeError, ValueError):
+            self._direct_read_failed(started)
             return {}
         return {pid: (path, database, fingerprint, clock, answer.get('%s/guard' % pid))
                 for pid, (path, database, fingerprint) in candidates.items()
