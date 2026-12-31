@@ -9,14 +9,14 @@ export function expiryWindow(credential) {
   return `${days} ${days === 1 ? 'day' : 'days'}`;
 }
 
-export function expiryLine(credential) {
+export function expiryLine(credential, format = null) {
   const date = new Date(credential.expires_at);
   const label = Number.isNaN(date.getTime()) ? (credential.expires_at || 'Unknown expiry') : date.toLocaleString();
   return h('span', { class: 'small', 'data-expiry': credential.id },
     // kittrial-5bb.607 r2 (condition 4): a suspended credential is not expired; it waits for an operator.
     credential.revoked ? 'Revoked; expiry ' : credential.suspended ? 'Suspended until an operator confirms it; expiry '
       : credential.working === false ? 'Expired; expiry ' : 'Expires ',
-    h('time', { datetime: credential.expires_at, title: credential.expires_at }, label),
+    format ? format(credential.expires_at) : h('time', { datetime: credential.expires_at, title: credential.expires_at }, label),
     credential.expires_soon && credential.working !== false && !credential.revoked ?
       h('span', { class: 'chip ' + (credential.expiry_warning === 'urgent' ? 'crit' : 'warn') },
         'Within ' + expiryWindow(credential)) : null);
@@ -29,8 +29,9 @@ export function extensionButton(agent, credential, extend, refresh) {
       if (!(await confirmDialog({ title: 'Extend this existing credential?',
         body: 'Its existing secret keeps working. This extends the expiry without issuing or showing a secret, changing scopes, or reviving an expired or revoked key.',
         confirmLabel: 'Extend existing credential' }))) return;
-      try { await act(event.currentTarget, extend, { success: 'Existing credential extended' }); }
+      let answer;
+      try { answer = await act(event.currentTarget, extend, { success: 'Existing credential extended' }); }
       catch { return; } // Retain the row and same intent for a refused or uncertain retry.
-      refresh();
+      refresh(answer);
     } }, 'Extend existing credential');
 }

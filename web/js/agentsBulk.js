@@ -80,7 +80,7 @@ export function supersededKeys(raw, now = Date.now()) {
   const working = keys.filter(works);
   const out = [];
   for (const c of keys) {
-    if (!works(c)) { out.push({ credential: c, state: signInState(c, now), kind: 'a', inUse: false, ticked: true }); continue; }
+    if (!works(c)) { out.push({ credential: c, state: signInState(c, now), kind: 'a', inUse: false, ticked: !c.suspended }); continue; }
     const created = stamp(c.created_at);
     const newer = working.filter((n) => n !== c && sameScopes(n.scopes, c.scopes) && created !== null
       && stamp(n.created_at) !== null && stamp(n.created_at) > created);
@@ -118,6 +118,7 @@ export function revokeSelection(fresh, shown) {
   return (fresh || []).filter((e) => {
     const s = shown.get(e.credential.id);
     if (!s || s.checked !== true) return false;
+    if (e.state === 'suspended' && !(s.state === 'suspended' && s.explicit)) return false;
     if (e.uncertain && !(s.uncertain && s.explicit)) return false;
     if (e.inUse && !(s.inUse && s.explicit)) return false;
     return true;
@@ -151,16 +152,24 @@ export function extendTargets(agents, mode) {
 export function expiringSummary(shown, filtered, manages, extended) {
   const targets = [], others = [];
   const hidden = extendTargets(filtered.filter(manages), 'expiring').filter(t => !extended.has(t.credential.id)).length;
-  let blocked = 0, first = null;
+  const replacements = new Map();
+  let blocked = 0, first = null, urgent = false;
   for (const t of extendCandidates(shown, 'expiring')) {
     if (extended.has(t.credential.id)) continue;
-    if (!canExtendScope(t.credential)) { blocked++; continue; }
+    const allowed = canExtendScope(t.credential);
+    if (!allowed && !manages(t.agent)) continue;
+    if (t.credential.expiry_warning === 'urgent') urgent = true;
+    if (!allowed) {
+      replacements.set(t.agent, (replacements.get(t.agent) || 0) + 1);
+      blocked++;
+      continue;
+    }
     if (!manages(t.agent)) { others.push(t.agent); continue; }
     targets.push(t);
     const end = stamp(t.credential.expires_at);
     if (end !== null && (first === null || end < first)) first = end;
   }
-  return { targets, others, first, hidden, blocked };
+  return { targets, others, first, hidden, blocked, replacements, urgent };
 }
 
 // One request per key, in sequence. A refusal is recorded and the batch goes on, except 401/403, which would refuse
@@ -180,12 +189,12 @@ export async function runBatch(entries, call, { kind = 'extend', onProgress = nu
     } catch (error) {
       const status = error && error.status;
       if (kind === 'revoke' && status === 404) { results.push({ entry, state: 'done', gone: true }); continue; }
-      results.push({ entry, state: 'refused', status, message: (error && error.message) || 'Request failed' });
+      results.push({ entry, state: status === 0 ? 'unanswered' : 'refused', status, message: (error && error.message) || 'Request failed' });
       if (status === 401 || status === 403) stopped = { status, message: (error && error.message) || '' };
     }
   }
   const count = (s) => results.filter((r) => r.state === s).length;
-  return { results, done: count('done'), refused: count('refused'), notSent: count('not-sent'), stopped };
+  return { results, done: count('done'), refused: count('refused'), unanswered: count('unanswered'), notSent: count('not-sent'), stopped };
 }
 
 // Sorting. Each column reads one value; a missing value sorts last either way. Ties fall back to the name.
@@ -194,10 +203,14 @@ export function soonestExpiry(raw) {
   const times = credentialsOf(raw).filter(works).map((c) => stamp(c.expires_at)).filter((t) => t !== null);
   return times.length ? Math.min(...times) : null;
 }
+export function endDate(c, now = Date.now()) {
+  const end = stamp(c.expires_at);
+  return end !== null && end <= now ? end : null;
+}
 export function latestEnd(raw) {
   const keys = credentialsOf(raw);
-  if (keys.some(works)) return null;
-  const ends = keys.filter(c => signInState(c) === 'ended').map(c => stamp(c.expires_at)).filter(t => t !== null);
+  if (keys.some(c => works(c) || (c.suspended && !c.revoked))) return null;
+  const ends = keys.filter(c => !c.revoked).map(c => endDate(c)).filter(t => t !== null);
   return ends.length ? Math.max(...ends) : null;
 }
 // kittrial-5bb.597: State sorts by what needs the reader first, never by the server's words. Both the server's states
@@ -217,7 +230,7 @@ export const SORT_KEYS = {
   projects: (a) => (Array.isArray(a.projects) ? a.projects.length : 0),
   machine: (a) => (typeof a.machine === 'string' && a.machine ? a.machine.toLowerCase() : null),
   seen: (a) => stamp(a.last_seen_at),
-  expires: (a) => soonestExpiry(a) ?? latestEnd(a),
+  expires: soonestExpiry,
   keys: (a) => credentialsOf(a).filter(works).length,
   state: (a) => stateRank(a),
 };
@@ -228,10 +241,17 @@ export function sortAgents(items, column = 'expires', direction = 'ascending', {
   const read = column === 'machine' ? (a) => (machineVisible(a) ? key(a) : null) : key;
   const sign = direction === 'descending' ? -1 : 1;
   return [...(items || [])].sort((x, y) => {
-    const a = read(x), b = read(y);
+    let a = read(x), b = read(y);
+    let directionSign = sign;
+    // Only live dates change direction. Among the rest, recent ends precede older ends and dashes.
+    if (key === soonestExpiry && a === null && b === null) {
+      a = latestEnd(x);
+      b = latestEnd(y);
+      directionSign = -1;
+    }
     if (a === null && b !== null) return 1;
     if (b === null && a !== null) return -1;
-    if (a !== null && b !== null && a !== b) return (a < b ? -1 : 1) * sign;
+    if (a !== null && b !== null && a !== b) return (a < b ? -1 : 1) * directionSign;
     return name(x) < name(y) ? -1 : name(x) > name(y) ? 1 : 0;
   });
 }
