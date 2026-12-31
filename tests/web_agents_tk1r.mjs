@@ -81,7 +81,8 @@ const logic = {
     const hidden = [agent('Oak', [key('hidden')]), agent('Fir', [key('other')], 'other')];
     const summary = bulk.expiringSummary([own, other], hidden, a => a.owner === 'mine', new Set(['done']));
     assert.deepEqual(summary.targets.map(t => t.credential.id), ['soon']);
-    assert.deepEqual(summary.others, [other]);
+    assert.deepEqual(summary.others.map(t => t.agent), [other]);
+    assert.deepEqual(summary.others.map(t => t.credential.id), ['theirs']);
     assert.equal(summary.hidden, 1);
     assert.equal(summary.blocked, 1);
     assert.equal(summary.first, Date.parse(at(48)));
