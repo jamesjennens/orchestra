@@ -216,7 +216,11 @@ def mark_admission(project, enabled, event_id=None):
 
 def read(task, actor, run, project, *, coordinate=False, mark_writes=False,
          operators=None, owners=None, parties=None, by_agent=None):
-    rows = lifecycle.read_event_rows(run)
+    from briefing import _direct_task_rows
+    from pathlib import Path
+    path = Path(project)
+    selected = _direct_task_rows(path.parent.parent, path.name, task, catalogs=False)
+    rows = lifecycle.read_event_rows(run, rows=selected)
     issue, state = task_state(rows, task)
     scope = state['scope']
     # kittrial-5bb.297, fail closed and still readable: a review chain that exists but

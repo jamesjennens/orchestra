@@ -329,10 +329,8 @@ def parse_revision(body):
         return None
     rest = body[len(REVISION_PREFIX):]
     try:
-        record = parse_json(rest)
+        record = parse_json(rest, require_canonical=True)
         validate_revision(record)
-        if canonical_bytes(record).decode('utf-8') != rest:
-            return None
     except (ValueError, TypeError, KeyError, UnicodeDecodeError):
         return None
     return record

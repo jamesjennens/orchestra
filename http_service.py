@@ -5617,6 +5617,12 @@ class EndpointBackend:
 
     def _run(self, action, project, actor, args, attachments=None, operation_id=None,
              authority=None, require_authority=False, route=None, extra=None, timeout=None):
+        # Request the complete carry alongside the visible first page. The
+        # canonical arguments still work unchanged on an older endpoint.
+        if (action == 'brief' and extra is None and args[1:5] ==
+                ['--json', '--no-scores', '--items-limit', str(self.BRIEF_ITEMS)]
+                and '--items-offset' not in args):
+            extra = {'web_brief_items': True}
         reply = self._endpoint(action, project, actor, args, attachments,
                                operation_id=operation_id, authority=authority,
                                require_authority=require_authority, route=route, extra=extra,
@@ -7592,7 +7598,8 @@ class EndpointBackend:
             point = data['checkpoint']
             unresolved = data.get('unresolved') or {}
             pointer_items={}
-            carry = self._open_items_in_full(project_id, task_id, point.get('comment_id'), unresolved,pointer_items)
+            carry = self._open_items_in_full(project_id, task_id, point.get('comment_id'),
+                                             data.get('web_unresolved', unresolved), pointer_items)
             shown_items = [{'id': item.get('id'), 'kind': item.get('kind'),
                             'text': item.get('text'), 'source': item.get('source')}
                            for item in unresolved.get('items') or []
@@ -7806,7 +7813,7 @@ class EndpointBackend:
 
         The next checkpoint must carry each one forward unchanged, ``source`` included, so
         the checkpoint template needs all of them (kittrial-5bb.113 review). The task page
-        shows the first ten. A task with more costs ONE further ``brief`` read that asks for
+        shows the first ten. Only a legacy endpoint needs another ``brief`` read asking for
         all of them (a checkpoint holds at most 100). An endpoint older than that page size
         refuses it, and the items are then read ten at a time, at most ``OPEN_ITEM_PAGES``
         reads. A checkpoint written between two reads makes the list unusable, and the
@@ -14703,7 +14710,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             gate_val = gate_read(ctx.params['pid'])
             if gate_val is not None:
                 result['standards_gate'] = gate_val
-        result['overdue_escalations'] = self._project_overdue_summary(ctx, ctx.params['pid'])
+        # The task view consumes project settings but no project-wide waits.
+        if self.headers.get('Prefer') != 'return=minimal':
+            result['overdue_escalations'] = self._project_overdue_summary(ctx, ctx.params['pid'])
         return 200, result
 
     def _project_overdue_summary(self, ctx, project_id):

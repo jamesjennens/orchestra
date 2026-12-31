@@ -32,10 +32,11 @@ _HISTORY_CLIENT_SECONDS = 1.65
 _HISTORY_READ_SECONDS = 1.85
 
 
-def _history_query(database, task):
+def _history_query(database, task, *, commit=True):
     """Both selects use the same working set, including uncommitted SQL edits.
 
-    Emit a single safe CSV field per record. Keep the text itself OUT of the
+    Keep the body in its own CSV field to avoid a large SQL concatenation.
+    Keep the text itself OUT of the
     JSON decoder. The old hashes still need the UTF-8 of every visible body.
     """
     import agent_page_direct
@@ -62,30 +63,39 @@ def _history_query(database, task):
         "START TRANSACTION READ ONLY;\n"
         f"SELECT CONCAT('i:',HEX(CAST({issue} AS CHAR))) AS record_data FROM {d}.issues i "
         f"JOIN ({ids}) s ON s.id=i.id;\n"
-        f"SELECT CONCAT('c:',HEX(CAST({comment} AS CHAR)),':',c.text) AS record_data FROM {d}.comments c "
+        f"SELECT CONCAT('c:',HEX(CAST({comment} AS CHAR))) AS record_data,c.text AS body FROM {d}.comments c "
         f"JOIN ({ids}) s ON s.id=c.issue_id;\n"
-        "SELECT 'end' AS record_data;\nCOMMIT;\n"
+        "SELECT 'end' AS record_data;\n" + ("COMMIT;\n" if commit else "")
     )
 
 
 def _history_records(raw):
-    """One field per row. Fast path for unescaped text, including quoted commas.
+    """Read physical CSV lines, preserving newlines and handling quoted text.
 
-    Iterate by physical line without newline translation. A quote within a
-    field or a record spanning lines needs the full CSV reader, which consumes
-    as many lines from the same iterator as that one record requires.
+    The first column is a tag and hex metadata. The comment result has a
+    separate body column. Keep the previous one-column framing readable.
     """
     stream = io.BytesIO(raw)
+    separate = False
     for raw_line in stream:
+        prefix = b''
+        if raw_line.rstrip(b'\r\n') == b'record_data,body':
+            separate = True
+            continue
+        if separate and raw_line.startswith(b'c:'):
+            header, comma, raw_line = raw_line.partition(b',')
+            if not comma or not re.fullmatch(rb'c:[0-9A-Fa-f]+', header):
+                raise ValueError('Invalid comment header')
+            prefix = header + b':'
         line = raw_line.removesuffix(b'\n').removesuffix(b'\r')
-        if len(line) >= 2 and line.startswith(b'"') and line.endswith(b'"') and b'"' not in line[1:-1]:
-            yield line[1:-1].decode('utf-8')
+        if len(line) >= 2 and line.startswith(b'"') and line.endswith(b'"') and line.find(b'"', 1, -1) < 0:
+            field = line[1:-1].decode('utf-8')
         elif b'"' not in line and b',' not in line and b'\r' not in line:
-            yield line.decode('utf-8')
+            field = line.decode('utf-8')
         else:
             chunks = itertools.chain((raw_line,), stream)
             field, = next(csv.reader((part.decode('utf-8') for part in chunks), strict=True))
-            yield field
+        yield prefix.decode('ascii') + field
 
 
 def _decode_history(raw, project, task, deadline):
@@ -2201,7 +2211,7 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
           independent_approval=False,owners=None,provenance_writes=True,identity_names=None,
           field_history=None,git_observation=None,standards_same_party_pair=None,
           standards_active_person=None,include_standards=True,include_lookup_hint=False,
-          warm_scores=None,score_scope=None,score_own_actors=None):
+          warm_scores=None,score_scope=None,score_own_actors=None,web_items=False):
     if type(offset) is not int or offset<BRIEF_ITEM_OFFSET_MIN or type(limit) is not int or not BRIEF_ITEM_LIMIT_MIN<=limit<=BRIEF_ITEM_LIMIT_MAX:
         raise ValueError('Invalid unresolved-item page: --items-offset must be >= %d and --items-limit must be %d..%d' % (BRIEF_ITEM_OFFSET_MIN,BRIEF_ITEM_LIMIT_MIN,BRIEF_ITEM_LIMIT_MAX))
     issue=task_row(rows,task);state=checkpoint_state(issue);current=state['current'];invalid=state['invalid']
@@ -2562,6 +2572,20 @@ def brief(rows,project,task,offset=0,limit=5,operators=None,journal=None,verifie
         result['resolved']={'items':p['resolved'][:limit],
                             'pointer_items':pointers.item_pointers(p['resolved'][:limit],'evidence'),
                             'total':len(p['resolved']),'omitted':max(0,len(p['resolved'])-limit)}
+    if web_items and p is not None and len(items)>limit and offset==0:
+        # The web template carries all unresolved items. Keep the displayed
+        # resolved items and their pointer budget exactly as on the short page.
+        if governance is None and journal is not None and needs_requirement_governance((items,'source')):
+            import requirement_governance
+            try:
+                governance=requirement_governance.snapshot(journal,project)
+            except (ValueError,OSError):
+                pass
+        carry=ContextPointers(rows,project,operators,governance=governance)
+        if description:
+            carry.item_pointers(description,'text')
+        result['web_unresolved']=dict(items=items,next_offset=None,total=len(items),
+                                      pointer_items=carry.item_pointers(items,'source'))
     if p is not None and not counted:
         # The brief states plainly WHY no direction is outstanding (kittrial-5bb.284):
         # a reader must not infer an unacknowledged instruction from a count that the
@@ -3999,6 +4023,13 @@ def help_notes(action):
             'Only the current assignee may record direction dispositions; --directions returns full current digests in pages of 1..100.',
             'Every unresolved item must be carried forward unchanged or explicitly resolved with reason and evidence.']
 
+def _direct_task_rows(root, project, task, *, catalogs=True):
+    if sys.platform != 'linux':
+        return None
+    import task_direct
+    return task_direct.read(root, project, task, catalogs=catalogs)
+
+
 def exported_rows(run):
     """Bound rows and classify native events before briefing lifecycle facts."""
     from lifecycle import read_event_rows
@@ -4082,7 +4113,8 @@ def latest_checkpoint_read(rows,project,task,include_provenance=False):
 def execute(root,path,project,actor,action,args,attachments,run,operators=None,verifiers=None,
             independent_approval=False,owners=None,identity_names=None,git_observation=None,
             standards_same_party_pair=None,standards_active_person=None,authority_state=None,score_scope=None,
-            score_context=None,score_own_actors=None,*,web_limit=None,web_budget=None,overview_cache=None):
+            score_context=None,score_own_actors=None,*,web_limit=None,web_budget=None,web_items=False,
+            overview_cache=None):
     """Endpoint holds project coordination lock. History caches are disposable.
 
     ``score_scope`` is the lanes scope the transport decided for this caller (``'all'`` or
@@ -4186,6 +4218,11 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         direct_history=rows is not None
         if action=='brief' and overview_cache is not None:
             rows=_overview_rows(root,path,project,run,overview_cache)
+        elif action=='brief':
+            rows=_direct_task_rows(root,project,a.task)
+            if rows is not None:
+                from lifecycle import read_event_rows
+                rows=read_event_rows(run,rows=rows)
         if rows is None:rows=exported_rows(run)
         if action=='brief':
             def field_history(task_id):
@@ -4247,7 +4284,7 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
                          git_observation=git_observation,
                          standards_same_party_pair=standards_same_party_pair,
                          standards_active_person=standards_active_person,
-                         include_standards=not a.no_standards,
+                         include_standards=not a.no_standards,web_items=web_items,
                          warm_scores=warm_scores,score_scope=score_scope,score_own_actors=score_own_actors)
             return json.dumps(result,ensure_ascii=False,indent=2)+'\n' if a.json else format_brief(result)
         if action=='history':

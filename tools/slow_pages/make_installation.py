@@ -313,6 +313,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     parser.add_argument('--factor', type=int, choices=(1, 2), required=True)
+    parser.add_argument('--task-records', action='store_true',
+                        help='Add synthetic catalog revisions, integrations and lifecycle corrections')
     args = parser.parse_args()
     os.umask(0o077)
     os.environ.update(BD_DISABLE_METRICS='1', DOLT_DISABLE_EVENT_FLUSH='1')
@@ -329,7 +331,11 @@ def main():
             result = fill(root, i, args.factor, agents)
             print(json.dumps(result), flush=True)
             manifest.append(result)
-        (root / 'shape.json').write_text(json.dumps(dict(seed=SEED, factor=args.factor, projects=manifest)))
+        shape = dict(seed=SEED, factor=args.factor, projects=manifest)
+        if args.task_records:
+            from tools.slow_pages import task_records
+            shape['evidence'] = task_records.fill(root, args.factor, sys.modules[__name__])
+        (root / 'shape.json').write_text(json.dumps(shape))
 
 
 if __name__ == '__main__':

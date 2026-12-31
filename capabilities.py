@@ -531,7 +531,7 @@ def safe_relpath(value):
         return None
     if '\\' in value or re.match(r'[A-Za-z]:', value) or value.startswith('/'):
         return None
-    if any(unicodedata.category(ch)[0] in 'CZ' and ch != ' ' for ch in value):
+    if not value.isprintable():
         return None
     if any(part in ('', '.', '..') for part in value.split('/')):
         return None
