@@ -278,7 +278,8 @@ class OnRealBd(svc.DirectPage):
                 deadline = time.monotonic() + 60
                 while True:
                     self.sql("UPDATE `comments` SET `created_at` = UTC_TIMESTAMP() WHERE `id` = '%s'" % first)
-                    self.commit()
+                    # A second try can fall into the same second: then there is nothing new to commit.
+                    self.sql("CALL DOLT_COMMIT('--allow-empty', '-Am', 'the comment at this second')")
                     (self.project / direct.INDEX_NAME).unlink(missing_ok=True)
                     self.assertIs(True, self.page()[0]['complete'])
                     entry = direct.read_index(self.project)
