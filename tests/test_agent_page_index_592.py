@@ -36,8 +36,8 @@ class Index(unittest.TestCase):
     def entry(self, **over):
         fp = direct.context_fingerprint(self.root, self.project)
         value = {'schema': direct.INDEX_SCHEMA, 'database': 'alpha', 't': '2026-12-03 16:00:00',
-                 'closed_open': ['alpha-s00001'], 'guard': dict(GUARD), 'operators': fp['operators'],
-                 'standards': fp['standards']}
+                 'until': '2026-12-03 16:00:02', 'one_read': True, 'closed_open': ['alpha-s00001'],
+                 'guard': dict(GUARD), 'operators': fp['operators'], 'standards': fp['standards']}
         value.update(over)
         return value
 
@@ -105,6 +105,7 @@ class Rebuild(unittest.TestCase):
         entry = direct.new_index('alpha', '2026-12-03 16:21:32.147162', ['alpha-s00004'],
                                  {'cn': '3', 'cx': '17', 'ln': '0', 'lx': '0'}, {'operators': 'o' * 64, 'standards': 's' * 64})
         self.assertEqual({'schema': direct.INDEX_SCHEMA, 'database': 'alpha', 't': '2026-12-03 16:21:31',
+                          'until': '2026-12-03 16:21:33', 'one_read': True,
                           'closed_open': ['alpha-s00004'], 'guard': {'cn': 3, 'cx': 17, 'ln': 0, 'lx': 0},
                           'operators': 'o' * 64, 'standards': 's' * 64}, entry)
         direct.write_index(project, entry)
