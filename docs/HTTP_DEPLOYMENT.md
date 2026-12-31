@@ -5063,9 +5063,11 @@ two routes omit the field in that case. The service logs the first failure and r
 `Agent sign-in warnings unavailable.` can mean the saved `agent_credential_policy` is
 damaged; `admin.py --root RUNTIME agent-credentials-ending` says so directly. The
 service keeps running, but **it will not start again** until this is mended. To recover,
-stop the service, copy the state file, remove the `agent_credential_policy` field from
-it, start the service, and save the policy again. Until you save the policy again, the
-profile’s defaults apply.
+stop the service, copy the state file, and remove the `agent_credential_policy` field
+from it. Editing the file suspends every `rooms` and `interview` credential, so run
+`admin.py --root RUNTIME fenced-credentials confirm` before you start the service (or
+`fenced-credentials revoke`, if they are to end). Then start the service and save the
+policy again. Until you save it, the launch options or the profile’s defaults apply.
 
 The HTTP CLI prints the warning once per command on stderr. The `401` at credential
 expiry and revocation names who can act - an owner can extend an agent credential

@@ -235,7 +235,8 @@ class AgentCredentialsEnding(AgentHarness):
         result = self.report()
         self.assertNotEqual(0, result.returncode)
         self.assertEqual('', result.stdout)
-        self.assertEqual(['ValueError: Stored agent credential policy is unreadable'],
+        self.assertEqual(["ValueError: The saved agent credential policy can't be read: "
+                          'Stored agent credential policy is unreadable'],
                          result.stderr.splitlines())
         self.assertNotIn('path', result.stderr.lower())
         self.assertNotIn('read access', result.stderr.lower())
@@ -252,7 +253,8 @@ class AgentCredentialsEnding(AgentHarness):
         bad_profile = self.report()
         self.assertNotEqual(0, bad_profile.returncode)
         self.assertEqual('', bad_profile.stdout)
-        self.assertEqual(['ValueError: agent_credential_profile must be home or office'],
+        self.assertEqual(["ValueError: The saved agent credential policy can't be read: "
+                          'agent_credential_profile must be home or office'],
                          bad_profile.stderr.splitlines())
         self.assertNotIn(sentinel, bad_profile.stderr)
         self.assertNotIn('Traceback', bad_profile.stderr)
