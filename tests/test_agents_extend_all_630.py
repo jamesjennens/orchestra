@@ -97,6 +97,23 @@ class AgentsListCarriesTheSettingTests(unittest.TestCase):
                                  {'agent_credential_extend_all': value, 'reason': 'Test effective switch'})
         self.assertEqual(200, status, body)
 
+    def test_explicit_first_save_never_reads_the_file(self):
+        self.marker.write_text('{broken', encoding='utf-8')
+        with mock.patch.object(self.backend, 'get_agent_credential_extend_all',
+                               wraps=self.backend.get_agent_credential_extend_all) as read:
+            self.save_switch(True)
+            read.assert_not_called()
+        self.assertTrue(self.effective())
+
+    def test_later_save_keeps_stored_switch_over_file(self):
+        self.save_switch(True)
+        self.write_file_switch(False)
+        status, body = self.call('PATCH', '/v1/admin/agent-credential-policy',
+                                 {'agent_credential_days': 45, 'reason': 'Change lifetime only'})
+        self.assertEqual(200, status, body)
+        self.assertIs(True, body['policy']['agent_credential_extend_all'])
+        self.assertTrue(self.effective())
+
     def test_file_alone_overrides_the_profile_for_either_boolean(self):
         self.assertIs(self.effective(), False)
         self.write_file_switch(True)

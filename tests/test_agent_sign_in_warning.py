@@ -14,7 +14,6 @@ from unittest import mock
 import http_auth
 import http_client
 import http_service
-from client import agent_key_ends_line
 from test_http_agents import AgentHarness, Response
 
 DAY = 86400
@@ -72,6 +71,119 @@ class AgentSignInWarning(AgentHarness):
         self.assertEqual(200, work.status, work.data)
         warning, = work.data['agent_credential_warnings']
         self.assertEqual((end, 'urgent'), (warning['expires_at'], warning['expiry_warning']))
+
+    def damage_policy(self):
+        with self.store.lock:
+            self.store.state['agent_credential_policy'] = {'schema_version': 1}
+
+    def test_damaged_policy_keeps_agent_and_owner_reads(self):
+        project = self.create_project(self.owner, 'Project credentials')
+        aid, _, _ = self.agent_secret(self.owner, name='Project agent', projects=[project])
+        self.deadline(self.credential, 2)
+        self.damage_policy()
+        for path, token in (('/v1/sessions/current', self.key), (ME, self.key),
+                            (ME + '/next', self.key), (ME + '/wait', self.key),
+                            ('/v1/me/work', self.owner), ('/v1/agents', self.owner),
+                            ('/v1/agents?limit=10', self.owner),
+                            (f'/v1/projects/{project}/agents/{aid}', self.owner)):
+            with self.subTest(path=path):
+                answer = self.request('GET', path, token=token)
+                self.assertEqual(200, answer.status, answer.data)
+                self.assertNotIn(KEY_ENDS, answer.headers)
+                self.assertIsNone(answer.data.get('credential_expiry'))
+                if path == '/v1/me/work':
+                    self.assertEqual([], answer.data.get('agent_credential_warnings'))
+                    self.assertIn(self.agent, [a['id'] for a in answer.data['agents']])
+                if '?' in path:
+                    self.assertIs(False, answer.data.get('extend_all_expiring'))
+                    self.assertNotIn('credential_warnings_off', answer.data)
+        for method, body in (('GET', None), ('PATCH', {'agent_credential_days': 2, 'reason': 'Shorter'})):
+            reply = self.request(method, '/v1/admin/agent-credential-policy', body, token=self.owner)
+            self.assertGreaterEqual(reply.status, 400)
+        self.assertEqual({'schema_version': 1}, self.service.state['agent_credential_policy'])
+
+    def test_warning_log_only_on_failure_and_recovery(self):
+        self.deadline(self.credential, 2)
+        self.damage_policy()
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            for path, token in (('/v1/projects', self.key), ('/v1/projects', self.owner),
+                                ('/v1/agents/' + self.agent, self.owner), ('/v1/projects', self.key)):
+                self.request('GET', path, token=token)
+            self.assertEqual(['Agent sign-in warnings unavailable.'], log.getvalue().splitlines())
+            with self.store.lock:
+                del self.store.state['agent_credential_policy']
+            for _ in range(2):
+                self.assertIn(KEY_ENDS, self.request('GET', ME, token=self.key).headers)
+        self.assertEqual(['Agent sign-in warnings unavailable.', 'Agent sign-in warnings restored.'],
+                         log.getvalue().splitlines())
+
+    def test_damaged_policy_preserves_key_status(self):
+        held, gone = self.issue_second_key()['id'], self.issue_second_key()['id']
+        records = self.store.state['credentials']
+        records[held]['suspended'] = {'reason': 'Review'}
+        records[gone]['revoked'] = True
+        self.deadline(self.credential, 2)
+        self.damage_policy()
+        for path, token in (('/v1/agents/' + self.agent, self.owner), (ME, self.key)):
+            with self.subTest(path=path):
+                answer = self.request('GET', path, token=token)
+                self.assertEqual(200, answer.status, answer.data)
+                agent = answer.data.get('agent', answer.data)
+                rows = {row['id']: row for row in agent['credentials']}
+                for key in (held, gone, self.credential):
+                    row = rows[key]
+                    self.assertIs(key == self.credential, row.get('working'))
+                    self.assertIs(key == gone, row.get('revoked'))
+                    self.assertIs(key == held, bool(row.get('suspended')))
+                    self.assertIs(False, row.get('expires_soon'))
+                    self.assertIsNone(row.get('expiry_warning'))
+
+    def test_inactive_keys_show_the_earlier_deadline(self):
+        record = self.store.state['credentials'][self.credential]
+        for field, value, days in (('suspended', {'reason': 'Review'}, 2), ('revoked', True, 1),
+                                   ('revoked', False, -1)):
+            with self.subTest(field=field, days=days):
+                record.pop('suspended', None)
+                record[field] = value
+                record.update(expires_at=self.now + 20 * DAY, agent_raw_expires_at=self.now + days * DAY)
+                answer = self.request('GET', '/v1/agents/' + self.agent, token=self.owner)
+                self.assertEqual(200, answer.status, answer.data)
+                row, = answer.data['credentials']
+                self.assertFalse(row['working'])
+                self.assertEqual(http_auth.now_iso(self.now + days * DAY), row['expires_at'])
+
+    def test_invalid_sibling_deadlines_are_null(self):
+        sibling = self.store.state['credentials'][self.issue_second_key()['id']]
+        sibling['revoked'] = True
+        for field, bad in (('expires_at', 'broken'), ('agent_raw_expires_at', False),
+                           ('agent_raw_expires_at', None), ('expires_at', None)):
+            sibling.update(expires_at=self.now + DAY, agent_raw_expires_at=self.now + DAY)
+            sibling[field] = bad
+            for path, token in ((ME, self.key), (ME + '/next', self.key), ('/v1/agents/' + self.agent, self.owner)):
+                with self.subTest(field=field, value=bad, path=path):
+                    answer = self.request('GET', path, token=token)
+                    self.assertEqual(200, answer.status, answer.data)
+                    rows = answer.data.get('agent', answer.data)['credentials']
+                    row = next(row for row in rows if row['id'] == sibling['id'])
+                    self.assertIn('expires_at', row)
+                    self.assertIsNone(row['expires_at'])
+                    self.assertFalse(row['working'])
+
+    def test_unprintable_legacy_deadline_does_not_change_liveness(self):
+        record = self.store.state['credentials'][self.credential]
+        for field in ('agent_written_raw', 'agent_issued_raw', 'issued_raw', 'agent_raw_expires_at'):
+            record.pop(field, None)
+        record['expires_at'] = 1e20
+        for path in (ME, ME + '/next', ME + '/wait', '/v1/sessions/current'):
+            with self.subTest(path=path):
+                reply = self.request('GET', path, token=self.key)
+                self.assertEqual(200, reply.status, reply.data)
+                self.assertNotIn(KEY_ENDS, reply.headers)
+                expiry = reply.data.get('credential_expiry')
+                self.assertIsInstance(expiry, dict)
+                self.assertTrue(expiry['working'])
+                self.assertIsNone(expiry['expires_at'])
 
     def test_my_work_omits_agents_of_disabled_owners(self):
         owner = self.create_account(self.owner, 'warning-owner', 'warning-owner-password-1')
@@ -282,7 +394,7 @@ class AgentSignInWarning(AgentHarness):
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             self.assertEqual(0, http_client.main(args))
         self.assertEqual(json.dumps(who.data, indent=2) + '\n', stdout.getvalue())
-        self.assertEqual(agent_key_ends_line(end, 'urgent') + '\n', stderr.getvalue())
+        self.assertEqual(f'Agent sign-in ends at {end} (urgent).' + '\n', stderr.getvalue())
 
         self.deadline(self.credential, 15)
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -337,7 +449,22 @@ class AgentSignInWarning(AgentHarness):
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertEqual(json.dumps(expected.data, indent=2) + '\n', proc.stdout)
-        self.assertEqual(agent_key_ends_line(end, 'urgent') + '\n', proc.stderr)
+        self.assertEqual(f'Agent sign-in ends at {end} (urgent).' + '\n', proc.stderr)
+
+    def test_client_rejects_trailing_header_data(self):
+        valid = '2026-12-31T17:00:00Z; level=urgent'
+        args = ['--base-url', 'http://127.0.0.1:%d' % self.port, '--token=' + self.key, 'whoami']
+        for suffix in ('\x1b[31m', ' ', ', ' + valid):
+            def whoami(client):
+                client.on_key_ends(valid + suffix)
+                return {'fixture': True}
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.subTest(suffix=suffix), mock.patch.object(http_client.Client, 'whoami', whoami), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                self.assertEqual(0, http_client.main(args))
+                self.assertEqual({'fixture': True}, json.loads(stdout.getvalue()))
+                self.assertEqual('', stderr.getvalue())
 
     def test_client_ignores_malformed_warning_headers(self):
         args = ['--base-url', 'http://127.0.0.1:%d' % self.port, '--token=' + self.key, 'whoami']

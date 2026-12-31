@@ -1,9 +1,15 @@
 """Host reporting against disposable state while the HTTP service is running."""
+import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
+
+import admin
+import http_authority
 
 from http_auth import now_iso
 from test_http_agents import ADMIN, ROOT, AgentHarness
@@ -99,6 +105,93 @@ class AgentCredentialsEnding(AgentHarness):
         result = self.report(days=days)
         self.assertEqual(0, result.returncode, result.stderr)
         return json.loads(result.stdout)
+
+    def test_clean_clock_needs_no_write_access_or_side_files(self):
+        self.key_for_report()
+        self.store.save()
+        for readonly in (False, True):
+            with self.subTest(readonly=readonly):
+                folder = self.tmp_path / ('readonly' if readonly else 'stopped')
+                folder.mkdir(mode=0o700)
+                for source in (self.store.path, self.store.records.path):
+                    copy = folder / source.name
+                    shutil.copyfile(source, copy)
+                    if readonly:
+                        copy.chmod(0o400)
+                before = set(folder.iterdir())
+                if readonly:
+                    folder.chmod(0o500)
+                try:
+                    result = self.report(folder / self.store.path.name)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(before, set(folder.iterdir()))
+                    self.assertEqual(['Ending work key'], [r['agent'] for r in json.loads(result.stdout)])
+                finally:
+                    folder.chmod(0o700)
+
+    def test_report_rechecks_clock_when_writer_starts_during_read(self):
+        _, now, key = self.key_for_report()
+        self.store.save()
+        records = self.store.records
+        before = set(self.tmp_path.iterdir())
+        wal = records.path.with_name(records.path.name + '-wal')
+        self.assertNotIn(wal, before)
+        read = http_authority.clock_state
+        with contextlib.ExitStack() as stack:
+            def start_writer(db):
+                snapshot = read(db)
+                if not writer.called:
+                    writer()
+                return snapshot
+
+            def write():
+                stack.enter_context(records._connection())
+                records.monotonic_now(key['expires_at'] + DAY)
+
+            writer = mock.Mock(side_effect=write)
+            with mock.patch.object(http_authority, 'clock_state', start_writer):
+                rows = admin.agent_credentials_ending(self.tmp_path, str(self.store.path), 14)
+            self.assertTrue(wal.exists())
+            self.assertEqual([], rows)
+        self.assertEqual(before, set(self.tmp_path.iterdir()))
+
+    def test_running_writer_clock_is_visible_and_file_list_is_stable(self):
+        _, now, key = self.key_for_report()
+        self.store.save()
+        records = self.store.records
+        read = http_authority.clock_state
+        with records._connection():
+            records.monotonic_now(now + DAY)
+            before = set(self.tmp_path.iterdir())
+            self.assertIn(records.path.with_name(records.path.name + '-wal'), before)
+
+            def write_then_read(db):
+                records.monotonic_now(key['expires_at'] + DAY)
+                return read(db)
+
+            with mock.patch.object(http_authority, 'clock_state', write_then_read):
+                rows = admin.agent_credentials_ending(self.tmp_path, str(self.store.path), 14)
+            self.assertEqual([], rows)
+            self.assertEqual(before, set(self.tmp_path.iterdir()))
+
+    def test_missing_key_id_has_one_line_refusal(self):
+        _, _, key = self.key_for_report()
+        del key['id']
+        self.store.save()
+        result = self.report()
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual('', result.stdout)
+        self.assertEqual(['ValueError: Cannot read credentials in the web service state'],
+                         result.stderr.splitlines())
+
+    def test_days_refusal_names_option(self):
+        for days in (0, 367, 'bad'):
+            with self.subTest(days=days):
+                result = self.report(days=days)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual('', result.stdout)
+                self.assertIn('--days', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
 
     def test_host_reports_the_earlier_raw_deadline(self):
         _, now, key = self.key_for_report()

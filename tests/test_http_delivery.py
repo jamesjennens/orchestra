@@ -54,7 +54,7 @@ import admin
 import client as cli_client
 import http_client
 import review_workflow as rw
-from http_auth import Service, Store
+from http_auth import Service, Store, now_iso
 from http_service import MAX_BODY_BYTES, InProcessBackend, create_server
 
 try:
@@ -538,6 +538,19 @@ class HttpDeliveryTests(unittest.TestCase):
         bundle = self._req('GET', '/v1/projects/%s/tasks/%s/delivery/bundle' % (self.alpha_id, remote_tid), token=self.contrib_token)
         self.assertEqual(bundle.status, 422, bundle.data)
         self.assertEqual(bundle.data['error']['message'], rw.DELIVERY_REMOTE_NO_BUNDLE)
+
+    def test_bundle_download_warns_for_calling_agent(self):
+        created = self._req('POST', '/v1/agents', {'name': 'Delivery reader', 'projects': [self.alpha_id],
+                            'working_directory': '/synthetic/delivery', 'scopes': ['reviews']}, token=self.contrib_token)
+        self.assertEqual(201, created.status, created.data)
+        key = created.data['credential']
+        end = self.store.now() + 86400
+        self.store.state['credentials'][key['id']].update(expires_at=end, agent_raw_expires_at=end)
+        path = '/v1/projects/%s/tasks/%s/delivery/bundle' % (self.alpha_id, self.task_id)
+        reply = self._req('GET', path, token=key['secret'])
+        self.assertEqual(200, reply.status, reply.data)
+        self.assertEqual(self.fixture['bundle1_bytes'], reply.body)
+        self.assertEqual(now_iso(end) + '; level=urgent', reply.headers.get('orchestra-key-ends'))
 
     def test_missing_file_410(self):
         """8. missing bundle file answers 410 with the fixed sentence."""
