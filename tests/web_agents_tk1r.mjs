@@ -122,14 +122,14 @@ const page = {
     await one(p, 'data-mine-choice', 'Mine').dispatch('click');
     assert.match(summary(p).textContent, /1 more is hidden/);
     await search(p, 'absent');
-    assert.equal(summary(p), undefined);
+    assert.ok(!summary(p));
   },
   async quiet() {
     for (const keys of [[], [later, revoked, held, ended], [key('old', { working: undefined, expires_soon: undefined })]]) {
-      assert.equal(summary(await open([agent('Ash', keys)])), undefined);
+      assert.ok(!summary(await open([agent('Ash', keys)])));
     }
     const p = await open([agent('Ash', [key('zero', { agent_credential_warning_days: 0, expires_soon: false })])], { off: true });
-    assert.equal(summary(p), undefined);
+    assert.ok(!summary(p));
     assert.match(summary(await open([agent('Ash', [key('single')])])).textContent, /1 sign-in ends soon/);
   },
   async owners() {
@@ -145,11 +145,11 @@ const page = {
     assert.deepEqual(checked(p), ['Ash']);
     const otherOnly = await open(others);
     assert.ok(summary(otherOnly).textContent.includes('belongs to'));
-    assert.equal(tick(otherOnly), undefined);
+    assert.ok(!tick(otherOnly));
   },
   async tick() {
     const p = await open([agent('Pine', [key('first'), later, fenced, ended]), agent('Beech', [key('far', { expires_soon: false })])]);
-    assert.equal(action(p, 'extend-all-expiring'), undefined);
+    assert.ok(!action(p, 'extend-all-expiring'));
     const before = one(p, 'data-select', 'Beech');
     before.checked = true;
     await before.dispatch('change');
@@ -166,7 +166,7 @@ const page = {
     await search(p, 'Pine');
     await tick(p).dispatch('click');
     await confirm(p);
-    assert.equal(summary(p), undefined);
+    assert.ok(!summary(p));
     await search(p, '');
     assert.equal(action(p, 'extend-all-expiring').textContent, 'Extend all expiring (1)');
     assert.match(summary(p).textContent, /1 sign-in ends soon/);
@@ -176,10 +176,10 @@ const page = {
   async replace() {
     const p = await open([agent('Pine', [fenced])], { extend: true });
     assert.match(summary(p).textContent, /1 can't be extended; issue a new one\./);
-    assert.equal(tick(p), undefined);
+    assert.ok(!tick(p));
     assert.equal(action(p, 'extend-all-expiring').disabled, true);
     await one(p, 'data-open-row', 'Pine').dispatch('click');
-    assert.equal(one(p, 'data-extend'), undefined);
+    assert.ok(!one(p, 'data-extend'));
     assert.ok(!p.textContent.includes('Extend it under'));
   },
   async status() {
