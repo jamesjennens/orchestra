@@ -1733,7 +1733,7 @@ class _RecordsScenarioMixin:
         for ag in (agent1, agent3):
             g = harness.request('PUT', f'/v1/projects/{pid}/agents/{ag["id"]}/coordinator', {}, token=self.owner_token)
             self.assertEqual(g.status, 200, g.data)
-        today = datetime.date.today().isoformat()
+        today = datetime.date(*time.gmtime()[:3]).isoformat()
 
         def attested_body(key, title):
             body = _valid_ref_propose(key, title=title)
@@ -1927,7 +1927,7 @@ class _RecordsScenarioMixin:
 
     def _setup_probe_drafts(self, harness, people):
         import datetime
-        today = datetime.date.today().isoformat()
+        today = datetime.date(*time.gmtime()[:3]).isoformat()
         other_ref = _valid_ref_propose('probe.narrow-ref2', title='Probe Narrow Ref2')
         other_ref['authority'] = {'type': 'attestation', 'basis': 'host-check', 'by': 'person:maintainer',
                                   'observed': today, 'how': 'Checked the live board before proposing.'}
@@ -1990,7 +1990,7 @@ class _RecordsScenarioMixin:
             g = harness.request('PUT', f'/v1/projects/{pid}/agents/{ag["id"]}/coordinator', {},
                                 token=self.owner_token)
             self.assertEqual(g.status, 200, g.data)
-        today = datetime.date.today().isoformat()
+        today = datetime.date(*time.gmtime()[:3]).isoformat()
         delegation = self._delegate(harness, title='Independent approval session-owners delegation')
         # coord2 proposes: a DIFFERENT party from agent1's owner (coord1), so
         # only the session-owner sameness (independent_hold) can refuse. If
