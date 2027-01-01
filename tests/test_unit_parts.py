@@ -20,7 +20,220 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / 'tests'
-WORKFLOW = ROOT / '.github' / 'workflows' / 'tests.yml'
+WORKFLOWS_DIR = ROOT / '.github' / 'workflows'
+WORKFLOW = WORKFLOWS_DIR / 'tests.yml'
+
+_YAML_BLOCK_SCALAR_HEADER_RE = re.compile(r'^[|>](?:[+-]|\d+[+-]?|[+-]\d+)?(?:\s+#.*)?$')
+_YAML_MAPPING_ENTRY_RE = re.compile(
+    r"""^((?:'(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|[^:#\s](?:[^:]|:(?![ \t]|$))*)):(?:[ \t]+(.*)|[ \t]*)$"""
+)
+_YAML_PLAIN_FORBIDDEN_START = frozenset(',[]{}#&*!|>\'"%@`')
+_YAML_PLAIN_SPACE_FORBIDDEN_START = ('-', '?', ':')
+_YAML_FLOW_FORBIDDEN_CHARS = frozenset(',[]{}')
+
+
+def _load_pyyaml():
+    """Return the ``yaml`` module if installed, or ``None``."""
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        return None
+    return yaml
+
+
+def _is_valid_single_quoted_yaml(value):
+    if not value.startswith("'"):
+        return False
+    i = 1
+    n = len(value)
+    while i < n:
+        if value[i] == "'":
+            if i + 1 < n and value[i + 1] == "'":
+                i += 2
+                continue
+            rest = value[i + 1:]
+            return rest == '' or (rest[0] in (' ', '\t') and rest.lstrip(' \t').startswith('#'))
+        i += 1
+    return False
+
+
+def _is_valid_double_quoted_yaml(value):
+    if not value.startswith('"'):
+        return False
+    i = 1
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if ch == '\\':
+            if i + 1 >= n:
+                return False
+            i += 2
+            continue
+        if ch == '"':
+            rest = value[i + 1:]
+            return rest == '' or (rest[0] in (' ', '\t') and rest.lstrip(' \t').startswith('#'))
+        i += 1
+    return False
+
+
+def _split_yaml_flow_sequence(value):
+    """If *value* is a closed single-line flow sequence ``[...]``, return its raw items; else ``None``."""
+    if not value.startswith('['):
+        return None
+    items = []
+    buf = []
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and value[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == '\\':
+                if i + 1 >= n:
+                    return None
+                buf.append(value[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == '[':
+            depth += 1
+            if depth > 1:
+                buf.append(ch)
+        elif ch == ']':
+            depth -= 1
+            if depth == 0:
+                rest = value[i + 1:]
+                if rest and not (rest[0] in (' ', '\t') and rest.lstrip(' \t').startswith('#')):
+                    return None
+                tail = ''.join(buf).strip()
+                if tail:
+                    items.append(tail)
+                return items
+            buf.append(ch)
+        elif ch == ',' and depth == 1:
+            items.append(''.join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    return None
+
+
+def _check_plain_yaml_scalar(value, *, in_flow=False):
+    """Return an error reason if *value* is an invalid or ambiguous plain YAML scalar, else ``None``."""
+    if not value:
+        return None
+    if value[0] in _YAML_PLAIN_FORBIDDEN_START:
+        return f'plain value begins with reserved YAML indicator {value[0]!r}'
+    if value[0] in _YAML_PLAIN_SPACE_FORBIDDEN_START and (len(value) == 1 or value[1] in (' ', '\t')):
+        return f'plain value begins with reserved YAML indicator {value[0]!r}'
+    if ': ' in value or ':\t' in value or value.endswith(':'):
+        return "plain value contains ': ' (or trailing ':') outside quotes/block scalar"
+    if ' #' in value or '\t#' in value:
+        return "plain value contains ' #' outside quotes/block scalar"
+    if in_flow and any(ch in _YAML_FLOW_FORBIDDEN_CHARS for ch in value):
+        return 'plain flow value contains reserved YAML flow indicator'
+    return None
+
+
+def _validate_yaml_value(value, *, in_flow=False):
+    """Validate one extracted YAML value (quoted, flow sequence, or plain); return reason or ``None``."""
+    if not value:
+        return None
+    if _is_valid_single_quoted_yaml(value) or _is_valid_double_quoted_yaml(value):
+        return None
+    flow_items = _split_yaml_flow_sequence(value)
+    if flow_items is not None:
+        for item in flow_items:
+            err = _validate_yaml_value(item, in_flow=True)
+            if err is not None:
+                return err
+        return None
+    if value == '{}':
+        return None
+    return _check_plain_yaml_scalar(value, in_flow=in_flow)
+
+
+def _validate_workflow_yaml_plain_values(text, filename='<workflow>'):
+    """Check every plain (unquoted, not block) value in a workflow YAML file without third-party packages."""
+    errors = []
+    in_block = False
+    block_parent_indent = -1
+
+    for line_no, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        indent = len(raw) - len(raw.lstrip(' '))
+        if in_block:
+            if indent > block_parent_indent:
+                continue
+            in_block = False
+            block_parent_indent = -1
+        if stripped.startswith('#'):
+            continue
+        if '\t' in raw[:indent + 1]:
+            errors.append(f'{filename}:{line_no}: tab character in indentation')
+            continue
+
+        body = stripped
+        key_col = indent
+        while body == '-' or body.startswith('- '):
+            if body == '-':
+                body = ''
+                break
+            after_dash = body[1:]
+            spaces = len(after_dash) - len(after_dash.lstrip(' '))
+            key_col += 1 + spaces
+            body = after_dash[spaces:]
+
+        if not body or body.startswith('#'):
+            continue
+
+        match = _YAML_MAPPING_ENTRY_RE.match(body)
+        if match:
+            val = (match.group(2) or '').strip()
+            if not val:
+                continue
+            if _YAML_BLOCK_SCALAR_HEADER_RE.match(val):
+                in_block = True
+                block_parent_indent = key_col
+                continue
+            err = _validate_yaml_value(val)
+            if err is not None:
+                errors.append(f'{filename}:{line_no}: {err}: {raw.strip()}')
+        else:
+            if _YAML_BLOCK_SCALAR_HEADER_RE.match(body):
+                in_block = True
+                block_parent_indent = key_col
+                continue
+            err = _validate_yaml_value(body)
+            if err is not None:
+                errors.append(f'{filename}:{line_no}: {err}: {raw.strip()}')
+
+    return errors
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -1139,17 +1352,31 @@ class UnitPartsCompletenessTests(unittest.TestCase):
         try:
             p1_file.unlink()
             os.link(real_copy, p1_file)
-        except OSError:
+        except OSError as exc:
+            print(
+                f'Skipping live hard-link merge check: os.link unavailable on this filesystem ({exc}).',
+                file=sys.stderr,
+                flush=True,
+            )
             if not p1_file.exists():
                 p1_file.write_bytes(real_copy.read_bytes())
         else:
-            self.assertGreater(os.stat(p1_file).st_nlink, 1)
-            res_hardlink = self._merge(folder, parts_dir, shards=3, prefix=prefix, expected_sha=head)
-            self.assertNotEqual(res_hardlink.returncode, 0)
-            self.assertIn('is a hard link (2 links), not an ordinary file', res_hardlink.stderr)
-            self.assertFalse((folder / 'dist' / 'test-results.json').exists())
-            p1_file.unlink()
-            p1_file.write_bytes(real_copy.read_bytes())
+            try:
+                nlink = os.stat(p1_file).st_nlink
+                if nlink <= 1:
+                    print(
+                        f'Skipping live hard-link merge check: filesystem reports st_nlink={nlink} after os.link (no useful link count).',
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    res_hardlink = self._merge(folder, parts_dir, shards=3, prefix=prefix, expected_sha=head)
+                    self.assertNotEqual(res_hardlink.returncode, 0)
+                    self.assertIn(f'is a hard link ({nlink} links), not an ordinary file', res_hardlink.stderr)
+                    self.assertFalse((folder / 'dist' / 'test-results.json').exists())
+            finally:
+                p1_file.unlink()
+                p1_file.write_bytes(real_copy.read_bytes())
 
         # (c3) Link count is read from the OPENED descriptor (os.fstat), not by path (lstat),
         # and a system reporting st_nlink == 0 (no useful count) does not falsely reject an ordinary file.
@@ -1164,7 +1391,7 @@ class UnitPartsCompletenessTests(unittest.TestCase):
                 ))
             return _wrapped
 
-        self.assertEqual(p1_file.lstat().st_nlink, 1)
+        self.assertLessEqual(p1_file.lstat().st_nlink, 1)
         with mock.patch.object(run_ci.os, 'fstat', side_effect=_fstat_with_nlink(2)), \
                 contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(run_ci.CompletenessError) as ctx:
@@ -1516,6 +1743,91 @@ class WorkflowContractTests(unittest.TestCase):
     def test_unit_part_and_unit_job_blocks_whole_contract(self):
         """Exact job-level and per-step keys and values for both unit-part and unit."""
         self._assert_unit_jobs_exact(WORKFLOW.read_text(encoding='utf-8'))
+
+    def _check_all_workflow_files_yaml(self):
+        workflow_files = sorted(p for p in WORKFLOWS_DIR.iterdir() if p.is_file())
+        self.assertIn(WORKFLOW, workflow_files)
+
+        all_errors = []
+        texts = {}
+        for path in workflow_files:
+            text = path.read_text(encoding='utf-8')
+            texts[path] = text
+            all_errors.extend(_validate_workflow_yaml_plain_values(text, path.name))
+        self.assertEqual(all_errors, [], '\n'.join(all_errors))
+
+        yaml_mod = _load_pyyaml()
+        if yaml_mod is None:
+            print(
+                'PyYAML is not installed; skipping yaml.safe_load cross-check (stdlib plain-value check ran).',
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+
+        for path, text in texts.items():
+            doc = yaml_mod.safe_load(text)
+            self.assertIsInstance(doc, dict, f'{path.name} did not parse to a YAML mapping')
+            if path == WORKFLOW:
+                small_jobs = _split_workflow_jobs(text)
+                for job_name in ('unit-part', 'unit'):
+                    small_steps = _parse_job_block(small_jobs[job_name])['steps']
+                    pyyaml_steps = doc['jobs'][job_name]['steps']
+                    self.assertEqual(
+                        pyyaml_steps,
+                        small_steps,
+                        f'{path.name} job {job_name!r} steps differ between PyYAML safe_load and small reader',
+                    )
+
+    def test_workflow_yaml_plain_values_and_optional_pyyaml_crosscheck(self):
+        """Every file in .github/workflows/ passes plain-value YAML checks, plus PyYAML cross-check if present."""
+        self._check_all_workflow_files_yaml()
+
+    def test_plain_yaml_validator_rejects_ambiguous_values_and_runs_without_pyyaml(self):
+        """Plain-value validator catches ': ', ' #', and YAML-reserved starts; still runs when PyYAML is absent."""
+        bad_samples = (
+            ('colon space', 'jobs:\n  u:\n    steps:\n      - run: python -c "f = lambda m: m"\n'),
+            ('trailing colon', 'jobs:\n  u:\n    steps:\n      - name: broken:\n'),
+            ('space hash', 'jobs:\n  u:\n    steps:\n      - id: parts # inline comment\n'),
+            ('leading star', 'jobs:\n  u:\n    steps:\n      - name: *alias\n'),
+            ('leading amp', 'jobs:\n  u:\n    steps:\n      - name: &anchor\n'),
+            ('leading bang', 'jobs:\n  u:\n    steps:\n      - name: !tag\n'),
+            ('leading at', 'jobs:\n  u:\n    steps:\n      - name: @reserved\n'),
+            ('leading percent', 'jobs:\n  u:\n    steps:\n      - name: %directive\n'),
+            ('leading brace', 'jobs:\n  u:\n    steps:\n      - name: {{ matrix.os }}\n'),
+            ('unclosed bracket', 'jobs:\n  u:\n    steps:\n      - name: [unclosed\n'),
+            ('unterminated quote', "jobs:\n  u:\n    steps:\n      - name: 'unterminated\n"),
+            ('leading dash space', 'jobs:\n  u:\n    steps:\n      - name: - item\n'),
+            ('leading question space', 'jobs:\n  u:\n    steps:\n      - name: ? key\n'),
+            ('leading colon space', 'jobs:\n  u:\n    steps:\n      - name: : val\n'),
+            ('bad block header', 'jobs:\n  u:\n    steps:\n      - run: |-bad\n'),
+        )
+        for label, sample in bad_samples:
+            with self.subTest(bad=label):
+                errs = _validate_workflow_yaml_plain_values(sample, f'{label}.yml')
+                self.assertTrue(errs, f'expected plain-value error for {label!r}')
+
+        good_sample = (
+            'name: Demo\n'
+            'on:\n'
+            '  push:\n'
+            "    tags: ['v*']\n"
+            'jobs:\n'
+            '  u:\n'
+            '    runs-on: ${{ matrix.os }}\n'
+            '    steps:\n'
+            '      - name: Block run\n'
+            '        run: |-\n'
+            '          python -c "f = lambda m: m # safe inside block"\n'
+            "      - name: 'Quoted: safe # too'\n"
+            '        run: "echo *safe: ok # fine"\n'
+        )
+        self.assertEqual(_validate_workflow_yaml_plain_values(good_sample, 'good.yml'), [])
+
+        buf = io.StringIO()
+        with mock.patch(f'{__name__}._load_pyyaml', return_value=None), contextlib.redirect_stderr(buf):
+            self._check_all_workflow_files_yaml()
+        self.assertIn('PyYAML is not installed', buf.getvalue())
 
     def test_workflow_contract_rejects_extra_step_and_job_keys(self):
         """Adding if/continue-on-error/timeout-minutes/env/shell/working-directory to any step or job fails."""
