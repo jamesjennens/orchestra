@@ -1763,5 +1763,17 @@ def main(argv=None):
         return 1
 
 
+def trial_fault():
+    """TRIAL BRANCH ONLY, never for main: one part ends red after its complete result file, on attempt 1."""
+    return (os.environ.get('GITHUB_RUN_ATTEMPT') == '1'
+            and Path(os.environ.get('GITHUB_WORKSPACE') or os.devnull).resolve() == Path(ROOT).resolve()
+            and sys.version_info[:2] == (3, 13)
+            and sys.argv[1:] == ['--shard', '4', '--shards', '4', '--weights', 'tests/unit_shard_weights.json'])
+
+
 if __name__ == '__main__':
-    raise SystemExit(main())
+    code = main()
+    if trial_fault():
+        print(f'TRIAL: this part finished with exit code {code} and now fails on purpose (attempt 1)', flush=True)
+        code = 1
+    raise SystemExit(code)
