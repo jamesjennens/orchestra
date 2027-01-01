@@ -851,6 +851,13 @@ def _read_part_result(path, part_label, *, base_root=None, evidence_mod=None):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             _fail_completeness(f'result file for {part_label} is not an ordinary file ({path})')
+        # Read link count from the opened file (fstat), not by path. On a system or filesystem
+        # that gives no useful count (st_nlink == 0 or always 1), hard links cannot be detected
+        # and this check does not reject the file; on Linux and Windows NTFS, st_nlink is exact.
+        if st.st_nlink > 1:
+            _fail_completeness(
+                f'result file for {part_label} is a hard link ({st.st_nlink} links), not an ordinary file ({path})'
+            )
         if st.st_size > max_bytes:
             _fail_completeness(
                 f'result file for {part_label} exceeds {max_bytes >> 20} MiB reader limit ({st.st_size} bytes)'
@@ -1019,7 +1026,7 @@ def merge_part_results(
     """Verify completeness across all split unit parts and write ONE merged ``test-results-v1`` file.
 
     Fails loudly (leaving no merged result file) when any part file is missing, corrupt,
-    a symlink, accompanied by unexpected entries, from another commit/run/OS/Python,
+    a symlink or hard link, accompanied by unexpected entries, from another commit/run/OS/Python,
     ended early (``not-run`` or missing/invalid timestamp), contains a duplicate test ID,
     omits/adds any test relative to deterministic discovery & sharding, or fails the
     ``run_evidence.read_results`` reader contract.
@@ -1485,6 +1492,8 @@ def run_recorded(suite, *, result_file, started_at, tested_sha, tree_clean, init
     try:
         result = unittest.TextTestRunner(verbosity=2, resultclass=recorder).run(suite)
     finally:
+        # Checks Python stream object identity only; redirecting the underlying file descriptor
+        # while keeping the same sys.stdout/sys.stderr object is not detected.
         if sys.stdout is not stdout_before:
             stream_leaks.append(('sys.stdout', repr(sys.stdout)))
             sys.stdout = stdout_before

@@ -1,7 +1,9 @@
 """Tests for split CI unit jobs, OS-specific weight tables, and completeness merge verification."""
 import collections
+import contextlib
 import hashlib
 import importlib
+import io
 import json
 import os
 import platform
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / 'tests'
@@ -129,7 +132,7 @@ def _split_workflow_jobs(text):
 
 
 def _parse_job_block(block_text):
-    """Parse one job block from ``tests.yml`` (top-level keys, matrix + includes, and all steps)."""
+    """Parse one job block from ``tests.yml`` (all job keys, strategy/matrix/include, and every step key/value)."""
     lines = block_text.splitlines()
     job = {'top': {}, 'matrix': {}, 'include': [], 'steps': [], 'comments': []}
     section = None
@@ -137,7 +140,7 @@ def _parse_job_block(block_text):
     in_include = False
     current_inc = None
     current_step = None
-    in_with = False
+    nested_step_key = None
     in_run_block = False
 
     for raw in lines[1:]:
@@ -159,80 +162,124 @@ def _parse_job_block(block_text):
             in_include = False
             current_inc = None
             current_step = None
-            in_with = False
-            key, _, val = stripped.partition(':')
+            nested_step_key = None
+            key, sep, val = stripped.partition(':')
+            if not sep:
+                raise ValueError(f'unexpected job line: {raw!r}')
             key = key.strip()
             val = val.strip()
+            if key in job['top']:
+                raise ValueError(f'duplicate job key: {key!r}')
             section = key
-            if val:
-                job['top'][key] = _parse_scalar(val)
-            else:
-                job['top'][key] = None
+            job['top'][key] = _parse_scalar(val) if val else None
             continue
 
         if section == 'strategy':
             if indent == 6:
                 in_include = False
                 current_inc = None
-                key, _, val = stripped.partition(':')
+                key, sep, val = stripped.partition(':')
+                if not sep:
+                    raise ValueError(f'unexpected strategy line: {raw!r}')
                 key = key.strip()
                 val = val.strip()
                 if key == 'matrix':
                     in_matrix = True
                 else:
                     in_matrix = False
-                    job['top'][f'strategy.{key}'] = _parse_scalar(val)
+                    full_key = f'strategy.{key}'
+                    if full_key in job['top']:
+                        raise ValueError(f'duplicate strategy key: {key!r}')
+                    job['top'][full_key] = _parse_scalar(val) if val else None
             elif indent == 8 and in_matrix:
-                key, _, val = stripped.partition(':')
+                key, sep, val = stripped.partition(':')
+                if not sep:
+                    raise ValueError(f'unexpected matrix line: {raw!r}')
                 key = key.strip()
                 val = val.strip()
                 if key == 'include':
                     in_include = True
                 else:
                     in_include = False
-                    job['matrix'][key] = _parse_scalar(val)
+                    if key in job['matrix']:
+                        raise ValueError(f'duplicate matrix key: {key!r}')
+                    job['matrix'][key] = _parse_scalar(val) if val else None
             elif indent >= 10 and in_include:
                 if stripped.startswith('- '):
                     current_inc = {}
                     job['include'].append(current_inc)
                     rest = stripped[2:].strip()
-                    k, _, v = rest.partition(':')
+                    k, sep, v = rest.partition(':')
+                    if not sep:
+                        raise ValueError(f'unexpected matrix include item: {raw!r}')
                     current_inc[k.strip()] = _parse_scalar(v)
                 elif current_inc is not None:
-                    k, _, v = stripped.partition(':')
+                    k, sep, v = stripped.partition(':')
+                    if not sep:
+                        raise ValueError(f'unexpected matrix include line: {raw!r}')
                     current_inc[k.strip()] = _parse_scalar(v)
+                else:
+                    raise ValueError(f'unexpected matrix include line: {raw!r}')
+            else:
+                raise ValueError(f'unexpected line in strategy section: {raw!r}')
             continue
 
         if section == 'steps':
             if indent == 6 and stripped.startswith('- '):
-                in_with = False
-                current_step = {'with': {}}
+                nested_step_key = None
+                current_step = {}
                 job['steps'].append(current_step)
                 rest = stripped[2:].strip()
-                k, _, v = rest.partition(':')
+                k, sep, v = rest.partition(':')
+                if not sep:
+                    raise ValueError(f'unexpected step line: {raw!r}')
                 k = k.strip()
                 v = v.strip()
-                if k == 'run' and v == '|':
+                if k == 'run' and v in ('|', '|-', '|+', '>', '>-', '>+'):
                     current_step['run'] = ''
                     in_run_block = True
+                elif v == '':
+                    current_step[k] = {}
+                    nested_step_key = k
                 else:
                     current_step[k] = _parse_scalar(v)
             elif indent == 8 and current_step is not None:
-                k, _, v = stripped.partition(':')
+                k, sep, v = stripped.partition(':')
+                if not sep:
+                    raise ValueError(f'unexpected step field: {raw!r}')
                 k = k.strip()
                 v = v.strip()
-                if k == 'with':
-                    in_with = True
-                elif k == 'run' and v == '|':
-                    in_with = False
+                if k in current_step:
+                    raise ValueError(f'duplicate step key: {k!r}')
+                if k == 'run' and v in ('|', '|-', '|+', '>', '>-', '>+'):
+                    nested_step_key = None
                     current_step['run'] = ''
                     in_run_block = True
+                elif v == '':
+                    current_step[k] = {}
+                    nested_step_key = k
                 else:
-                    in_with = False
+                    nested_step_key = None
                     current_step[k] = _parse_scalar(v)
-            elif indent == 10 and current_step is not None and in_with:
-                k, _, v = stripped.partition(':')
-                current_step['with'][k.strip()] = _parse_scalar(v)
+            elif indent >= 10 and current_step is not None and nested_step_key is not None:
+                k, sep, v = stripped.partition(':')
+                if not sep:
+                    raise ValueError(f'unexpected nested step line: {raw!r}')
+                k = k.strip()
+                if k in current_step[nested_step_key]:
+                    raise ValueError(f'duplicate nested step key: {nested_step_key}.{k}')
+                current_step[nested_step_key][k] = _parse_scalar(v)
+            else:
+                raise ValueError(f'unexpected line in steps section: {raw!r}')
+            continue
+
+        if section is not None and indent >= 6:
+            if job['top'][section] is None:
+                job['top'][section] = []
+            job['top'][section].append((indent, stripped))
+            continue
+
+        raise ValueError(f'unexpected line in job block: {raw!r}')
 
     return job
 
@@ -1088,6 +1135,46 @@ class UnitPartsCompletenessTests(unittest.TestCase):
             p1_file.unlink()
             p1_file.write_bytes(real_copy.read_bytes())
 
+        # (c2) Hard link replacing a part file (more than one name -> st_nlink > 1 from fstat) is refused.
+        try:
+            p1_file.unlink()
+            os.link(real_copy, p1_file)
+        except OSError:
+            if not p1_file.exists():
+                p1_file.write_bytes(real_copy.read_bytes())
+        else:
+            self.assertGreater(os.stat(p1_file).st_nlink, 1)
+            res_hardlink = self._merge(folder, parts_dir, shards=3, prefix=prefix, expected_sha=head)
+            self.assertNotEqual(res_hardlink.returncode, 0)
+            self.assertIn('is a hard link (2 links), not an ordinary file', res_hardlink.stderr)
+            self.assertFalse((folder / 'dist' / 'test-results.json').exists())
+            p1_file.unlink()
+            p1_file.write_bytes(real_copy.read_bytes())
+
+        # (c3) Link count is read from the OPENED descriptor (os.fstat), not by path (lstat),
+        # and a system reporting st_nlink == 0 (no useful count) does not falsely reject an ordinary file.
+        real_fstat = os.fstat
+
+        def _fstat_with_nlink(nlink_val):
+            def _wrapped(fd):
+                orig = real_fstat(fd)
+                return os.stat_result((
+                    orig.st_mode, orig.st_ino, orig.st_dev, nlink_val,
+                    orig.st_uid, orig.st_gid, orig.st_size, orig.st_atime, orig.st_mtime, orig.st_ctime,
+                ))
+            return _wrapped
+
+        self.assertEqual(p1_file.lstat().st_nlink, 1)
+        with mock.patch.object(run_ci.os, 'fstat', side_effect=_fstat_with_nlink(2)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(run_ci.CompletenessError) as ctx:
+                run_ci._read_part_result(p1_file, 'part 1/3', base_root=parts_dir.resolve())
+        self.assertIn('is a hard link (2 links), not an ordinary file', str(ctx.exception))
+
+        with mock.patch.object(run_ci.os, 'fstat', side_effect=_fstat_with_nlink(0)):
+            doc_zero = run_ci._read_part_result(p1_file, 'part 1/3', base_root=parts_dir.resolve())
+        self.assertEqual(doc_zero['kind'], 'test-results-v1')
+
         # (d) Extra numbered part artifact directory.
         extra_dir = parts_dir / f'{prefix}4'
         extra_dir.mkdir()
@@ -1106,9 +1193,305 @@ class UnitPartsCompletenessTests(unittest.TestCase):
         self.assertNotEqual(done_run.returncode, 0)
         self.assertIn('run_id mismatch', done_run.stderr)
 
+    def test_point_9_fresh_parts_folder_step_makes_unique_dir_and_fails_with_one_sentence(self):
+        """Fresh parts folder step makes a unique dir in RUNNER_TEMP, never reuses/deletes, fails clearly."""
+        jobs = _split_workflow_jobs(WORKFLOW.read_text(encoding='utf-8'))
+        prep_step = _parse_job_block(jobs['unit'])['steps'][2]
+        self.assertEqual(prep_step.get('id'), 'parts')
+        argv = shlex.split(prep_step['run'])
+        self.assertEqual(argv[0], 'python')
+        argv[0] = sys.executable
+
+        folder, head = self._make_kit()
+        prefix = _host_prefix()
+        src_parts = self._run_all_parts(folder, shards=3, prefix=prefix)
+
+        runner_temp = folder.parent / 'runner_temp'
+        runner_temp.mkdir()
+        # Plant a non-removable 0555 leftover directory (review R9 reproduction).
+        locked = runner_temp / 'unit-parts' / 'locked'
+        locked.mkdir(parents=True)
+        (locked / 'stray.txt').write_text('leftover', encoding='utf-8')
+        if os.name == 'posix':
+            locked.chmod(0o555)
+            (runner_temp / 'unit-parts').chmod(0o555)
+        try:
+            gh_out1 = folder.parent / 'gh_out_1.txt'
+            env1 = dict(os.environ, RUNNER_TEMP=str(runner_temp), GITHUB_OUTPUT=str(gh_out1))
+            r1 = subprocess.run(argv, cwd=str(folder), env=env1, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            out_lines1 = gh_out1.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(out_lines1), 1)
+            self.assertTrue(out_lines1[0].startswith('dir='))
+            dir1 = Path(out_lines1[0].split('=', 1)[1])
+            self.assertTrue(dir1.is_dir())
+            self.assertEqual(dir1.parent.resolve(), runner_temp.resolve())
+            self.assertEqual(list(dir1.iterdir()), [])
+            self.assertTrue((locked / 'stray.txt').exists(), 'old leftover must not be deleted or reused')
+
+            # Copying fresh passing parts into the new unique dir merges green.
+            for idx in range(1, 4):
+                shutil.copytree(src_parts / f'{prefix}{idx}', dir1 / f'{prefix}{idx}')
+            merged_ok = self._merge(folder, dir1, shards=3, prefix=prefix, expected_sha=head)
+            self.assertEqual(merged_ok.returncode, 0, merged_ok.stdout + merged_ok.stderr)
+
+            # A second invocation creates a brand-new distinct directory (no reuse).
+            gh_out2 = folder.parent / 'gh_out_2.txt'
+            env2 = dict(os.environ, RUNNER_TEMP=str(runner_temp), GITHUB_OUTPUT=str(gh_out2))
+            r2 = subprocess.run(argv, cwd=str(folder), env=env2, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            dir2 = Path(gh_out2.read_text(encoding='utf-8').strip().split('=', 1)[1])
+            self.assertTrue(dir2.is_dir())
+            self.assertNotEqual(dir2.resolve(), dir1.resolve())
+        finally:
+            if os.name == 'posix':
+                (runner_temp / 'unit-parts').chmod(0o755)
+                locked.chmod(0o755)
+
+        # Uncreatable folder (missing RUNNER_TEMP, nonexistent path, and unwritable 0555 dir) -> red with one sentence.
+        gh_out_bad = folder.parent / 'gh_out_bad.txt'
+        missing_temp = folder.parent / 'does_not_exist_temp'
+        bad_cases = [
+            ('nonexistent RUNNER_TEMP', dict(os.environ, RUNNER_TEMP=str(missing_temp), GITHUB_OUTPUT=str(gh_out_bad))),
+            ('empty RUNNER_TEMP', dict(os.environ, RUNNER_TEMP='', GITHUB_OUTPUT=str(gh_out_bad))),
+            ('empty GITHUB_OUTPUT', dict(os.environ, RUNNER_TEMP=str(runner_temp), GITHUB_OUTPUT='')),
+        ]
+        if os.name == 'posix' and os.geteuid() != 0:
+            ro_temp = folder.parent / 'readonly_temp'
+            ro_temp.mkdir()
+            ro_temp.chmod(0o555)
+            bad_cases.append(('readonly RUNNER_TEMP', dict(os.environ, RUNNER_TEMP=str(ro_temp), GITHUB_OUTPUT=str(gh_out_bad))))
+        else:
+            ro_temp = None
+        try:
+            for label, bad_env in bad_cases:
+                with self.subTest(case=label):
+                    if gh_out_bad.exists():
+                        gh_out_bad.unlink()
+                    res = subprocess.run(argv, cwd=str(folder), env=bad_env, capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(res.returncode, 0, label)
+                    err_lines = [line for line in res.stderr.splitlines() if line.strip()]
+                    self.assertEqual(len(err_lines), 1, f'expected one sentence for {label}, got {res.stderr!r}')
+                    self.assertIn('Could not create fresh unit parts folder:', err_lines[0])
+                    self.assertNotIn('Traceback', res.stderr)
+                    self.assertFalse(gh_out_bad.exists())
+        finally:
+            if ro_temp is not None and ro_temp.exists():
+                ro_temp.chmod(0o755)
+
+
+EXPECTED_PREPARE_PARTS_RUN = (
+    'python -X utf8 -c "import os, sys, tempfile; '
+    "fail = lambda m: (print('::error::' + m, flush=True), print(m, file=sys.stderr, flush=True)); "
+    "sys.excepthook = lambda t, e, tb: fail('Could not create fresh unit parts folder: ' + str(e) + '.'); "
+    "root = os.environ.get('RUNNER_TEMP', ''); "
+    "(root.strip() and chr(10) not in root and chr(13) not in root) or "
+    "(fail('Could not create fresh unit parts folder: RUNNER_TEMP is unset or invalid.'), sys.exit(1)); "
+    "out = os.environ.get('GITHUB_OUTPUT', ''); "
+    "out.strip() or (fail('Could not create fresh unit parts folder: GITHUB_OUTPUT is unset or empty.'), sys.exit(1)); "
+    "path = tempfile.mkdtemp(prefix='unit-parts-', dir=root); "
+    "f = open(out, 'a', encoding='utf-8'); f.write('dir=' + path + chr(10)); f.close()\""
+)
+EXPECTED_UNIT_PART_RUN = (
+    'python -X utf8 tests/run_ci.py '
+    '--shard "${{ matrix.part }}" '
+    '--shards "${{ matrix.os == \'windows-latest\' && 5 || 4 }}" '
+    '--weights "${{ matrix.os == \'windows-latest\' && \'tests/unit_windows_shard_weights.json\' || \'tests/unit_shard_weights.json\' }}"'
+)
+EXPECTED_UNIT_MERGE_RUN = (
+    'python -X utf8 tests/run_ci.py '
+    '--merge-parts "${{ steps.parts.outputs.dir }}" '
+    '--part-prefix "test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-" '
+    '--shards "${{ matrix.os == \'windows-latest\' && 5 || 4 }}" '
+    '--weights "${{ matrix.os == \'windows-latest\' && \'tests/unit_windows_shard_weights.json\' || \'tests/unit_shard_weights.json\' }}" '
+    '--expected-os "${{ matrix.os }}" '
+    '--expected-python "${{ matrix.python }}" '
+    '--expected-sha "${{ github.sha }}" '
+    '--expected-run-id "ci:${{ github.run_id }}"'
+)
+EXPECTED_UNIT_GATE_RUN = (
+    'python -X utf8 -c "import sys; msg = \'unit-part did not succeed (result=${{ needs.unit-part.result }})\'; '
+    "print('::error::' + msg); sys.exit(msg)\""
+)
+
 
 class WorkflowContractTests(unittest.TestCase):
     """Pin workflow triggers, permissions, action pins, whole unit-part/unit job blocks, and exact job counts."""
+
+    def _assert_unit_jobs_exact(self, workflow_text):
+        """Assert exact job-level keys/values and exact per-step keys/values for unit-part and unit."""
+        jobs = _split_workflow_jobs(workflow_text)
+        self.assertEqual(set(jobs), {'unit-part', 'unit', 'clock-shift', 'release', 'native'})
+
+        # --- unit-part whole block (exact job keys/values + exact step keys/values) ---
+        up = _parse_job_block(jobs['unit-part'])
+        self.assertEqual(
+            up['top'],
+            {
+                'strategy': None,
+                'strategy.fail-fast': False,
+                'runs-on': '${{ matrix.os }}',
+                'steps': None,
+            },
+        )
+        self.assertEqual(
+            up['matrix'],
+            {
+                'os': ['ubuntu-latest', 'windows-latest'],
+                'python': ['3.10', '3.13'],
+                'part': [1, 2, 3, 4],
+            },
+        )
+        self.assertEqual(
+            up['include'],
+            [
+                {'os': 'windows-latest', 'python': '3.10', 'part': 5},
+                {'os': 'windows-latest', 'python': '3.13', 'part': 5},
+            ],
+        )
+
+        up_cells = _expand_matrix_cells(up)
+        up_tuples = [(c['os'], c['python'], c['part']) for c in up_cells]
+        expected_up = (
+            [('ubuntu-latest', '3.10', p) for p in (1, 2, 3, 4)]
+            + [('ubuntu-latest', '3.13', p) for p in (1, 2, 3, 4)]
+            + [('windows-latest', '3.10', p) for p in (1, 2, 3, 4, 5)]
+            + [('windows-latest', '3.13', p) for p in (1, 2, 3, 4, 5)]
+        )
+        self.assertEqual(len(up_tuples), len(set(up_tuples)), 'duplicate cell in unit-part matrix')
+        self.assertEqual(set(up_tuples), set(expected_up), 'expanded unit-part matrix mismatch')
+
+        expected_up_steps = [
+            {
+                'uses': 'actions/checkout@v7',
+                'with': {'persist-credentials': False, 'fetch-depth': 0},
+            },
+            {
+                'uses': 'actions/setup-python@v7',
+                'with': {'python-version': '${{ matrix.python }}'},
+            },
+            {
+                'name': "Run unit part ${{ matrix.part }} of ${{ matrix.os == 'windows-latest' && 5 || 4 }}",
+                'run': EXPECTED_UNIT_PART_RUN,
+            },
+            {
+                'uses': 'actions/upload-artifact@v6',
+                'if': 'always()',
+                'with': {
+                    'name': 'test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-${{ matrix.part }}',
+                    'path': 'dist/test-results.json',
+                    'if-no-files-found': 'error',
+                },
+            },
+        ]
+        self.assertEqual(up['steps'], expected_up_steps)
+        self.assertEqual(
+            shlex.split(up['steps'][2]['run']),
+            [
+                'python', '-X', 'utf8', 'tests/run_ci.py',
+                '--shard', '${{ matrix.part }}',
+                '--shards', "${{ matrix.os == 'windows-latest' && 5 || 4 }}",
+                '--weights',
+                "${{ matrix.os == 'windows-latest' && 'tests/unit_windows_shard_weights.json' || 'tests/unit_shard_weights.json' }}",
+            ],
+        )
+
+        # --- unit whole block (exact job keys/values + exact step keys/values) ---
+        unit = _parse_job_block(jobs['unit'])
+        self.assertEqual(
+            unit['top'],
+            {
+                'needs': ['unit-part'],
+                'if': '${{ !cancelled() }}',
+                'strategy': None,
+                'strategy.fail-fast': False,
+                'runs-on': '${{ matrix.os }}',
+                'steps': None,
+            },
+        )
+        self.assertEqual(
+            unit['matrix'],
+            {
+                'os': ['ubuntu-latest', 'windows-latest'],
+                'python': ['3.10', '3.13'],
+            },
+        )
+        self.assertEqual(unit['include'], [])
+
+        # Point 3 (round 2): workflow comments explain why partial rerun reuse + needs.unit-part.result is right.
+        comment_text = ' '.join(unit['comments'])
+        self.assertIn('Re-run failed jobs', comment_text)
+        self.assertIn('needs.unit-part.result', comment_text)
+
+        unit_cells = [(c['os'], c['python']) for c in _expand_matrix_cells(unit)]
+        self.assertEqual(
+            set(unit_cells),
+            {
+                ('ubuntu-latest', '3.10'),
+                ('ubuntu-latest', '3.13'),
+                ('windows-latest', '3.10'),
+                ('windows-latest', '3.13'),
+            },
+        )
+        self.assertEqual(len(unit_cells), 4)
+
+        expected_unit_steps = [
+            {
+                'uses': 'actions/checkout@v7',
+                'with': {'persist-credentials': False, 'fetch-depth': 0},
+            },
+            {
+                'uses': 'actions/setup-python@v7',
+                'with': {'python-version': '${{ matrix.python }}'},
+            },
+            {
+                'name': 'Prepare fresh parts folder',
+                'id': 'parts',
+                'run': EXPECTED_PREPARE_PARTS_RUN,
+            },
+            {
+                'uses': 'actions/download-artifact@v6',
+                'with': {
+                    'pattern': 'test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-*',
+                    'path': '${{ steps.parts.outputs.dir }}',
+                },
+            },
+            {
+                'name': 'Verify completeness and merge unit parts',
+                'id': 'merge',
+                'run': EXPECTED_UNIT_MERGE_RUN,
+            },
+            {
+                'uses': 'actions/upload-artifact@v6',
+                'if': "${{ always() && steps.merge.outputs.wrote_result == 'true' }}",
+                'with': {
+                    'name': 'test-results-${{ matrix.os }}-${{ matrix.python }}',
+                    'path': 'dist/test-results.json',
+                    'if-no-files-found': 'error',
+                },
+            },
+            {
+                'name': 'Require all unit parts to succeed',
+                'if': "${{ !cancelled() && needs.unit-part.result != 'success' }}",
+                'run': EXPECTED_UNIT_GATE_RUN,
+            },
+        ]
+        self.assertEqual(unit['steps'], expected_unit_steps)
+        self.assertEqual(
+            shlex.split(unit['steps'][4]['run']),
+            [
+                'python', '-X', 'utf8', 'tests/run_ci.py',
+                '--merge-parts', '${{ steps.parts.outputs.dir }}',
+                '--part-prefix', 'test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-',
+                '--shards', "${{ matrix.os == 'windows-latest' && 5 || 4 }}",
+                '--weights',
+                "${{ matrix.os == 'windows-latest' && 'tests/unit_windows_shard_weights.json' || 'tests/unit_shard_weights.json' }}",
+                '--expected-os', '${{ matrix.os }}',
+                '--expected-python', '${{ matrix.python }}',
+                '--expected-sha', '${{ github.sha }}',
+                '--expected-run-id', 'ci:${{ github.run_id }}',
+            ],
+        )
 
     def test_triggers_permissions_secrets_and_action_pins_unchanged(self):
         text = WORKFLOW.read_text(encoding='utf-8')
@@ -1131,140 +1514,66 @@ class WorkflowContractTests(unittest.TestCase):
         )
 
     def test_unit_part_and_unit_job_blocks_whole_contract(self):
-        """Point 7: read unit-part and unit job blocks whole (expanded parts, runner, args, conditions, transfers)."""
-        jobs = _split_workflow_jobs(WORKFLOW.read_text(encoding='utf-8'))
-        self.assertEqual(set(jobs), {'unit-part', 'unit', 'clock-shift', 'release', 'native'})
+        """Exact job-level and per-step keys and values for both unit-part and unit."""
+        self._assert_unit_jobs_exact(WORKFLOW.read_text(encoding='utf-8'))
 
-        # --- unit-part whole block ---
-        up = _parse_job_block(jobs['unit-part'])
-        self.assertEqual(up['top'].get('strategy.fail-fast'), False)
-        self.assertEqual(up['top'].get('runs-on'), '${{ matrix.os }}')
-        self.assertNotIn('needs', up['top'])
-        self.assertNotIn('if', up['top'])
-
-        up_cells = _expand_matrix_cells(up)
-        up_tuples = [(c['os'], c['python'], c['part']) for c in up_cells]
-        expected_up = (
-            [('ubuntu-latest', '3.10', p) for p in (1, 2, 3, 4)]
-            + [('ubuntu-latest', '3.13', p) for p in (1, 2, 3, 4)]
-            + [('windows-latest', '3.10', p) for p in (1, 2, 3, 4, 5)]
-            + [('windows-latest', '3.13', p) for p in (1, 2, 3, 4, 5)]
+    def test_workflow_contract_rejects_extra_step_and_job_keys(self):
+        """Adding if/continue-on-error/timeout-minutes/env/shell/working-directory to any step or job fails."""
+        base = WORKFLOW.read_text(encoding='utf-8')
+        # Planted faults from review + all required step-level keys on every step of both jobs.
+        step_extras = (
+            ("if: false", "        if: false\n"),
+            ("continue-on-error: true", "        continue-on-error: true\n"),
+            ("timeout-minutes: 5", "        timeout-minutes: 5\n"),
+            ("env block", "        env:\n          EXTRA: '1'\n"),
+            ("shell: bash", "        shell: bash\n"),
+            ("working-directory: sub", "        working-directory: sub\n"),
         )
-        self.assertEqual(len(up_tuples), len(set(up_tuples)), 'duplicate cell in unit-part matrix')
-        self.assertEqual(set(up_tuples), set(expected_up), 'expanded unit-part matrix mismatch')
+        jobs_blocks = _split_workflow_jobs(base)
+        for job_name in ('unit-part', 'unit'):
+            block = jobs_blocks[job_name]
+            step_lines = [line for line in block.splitlines(keepends=True) if line.startswith('      - ')]
+            self.assertTrue(step_lines, job_name)
+            for idx, step_header in enumerate(step_lines):
+                for extra_label, extra in step_extras:
+                    # Insert right after the idx-th step header in this job block.
+                    pos = -1
+                    search_from = 0
+                    for seen_idx, candidate in enumerate(step_lines):
+                        found = block.index(candidate, search_from)
+                        search_from = found + len(candidate)
+                        if seen_idx == idx:
+                            pos = found
+                            break
+                    mutated_block = block[:pos + len(step_header)] + extra + block[pos + len(step_header):]
+                    mutated = base.replace(block, mutated_block, 1)
+                    self.assertNotEqual(mutated, base)
+                    with self.subTest(job=job_name, step_index=idx, extra=extra_label):
+                        with self.assertRaises((AssertionError, ValueError)):
+                            self._assert_unit_jobs_exact(mutated)
 
-        self.assertEqual(len(up['steps']), 4, 'unit-part must have exactly 4 steps')
-        self.assertEqual(up['steps'][0].get('uses'), 'actions/checkout@v7')
-        self.assertEqual(up['steps'][0]['with'], {'persist-credentials': False, 'fetch-depth': 0})
-        self.assertEqual(up['steps'][1].get('uses'), 'actions/setup-python@v7')
-        self.assertEqual(up['steps'][1]['with'], {'python-version': '${{ matrix.python }}'})
-
-        up_run_argv = shlex.split(up['steps'][2]['run'])
-        self.assertEqual(
-            up_run_argv,
-            [
-                'python', '-X', 'utf8', 'tests/run_ci.py',
-                '--shard', '${{ matrix.part }}',
-                '--shards', "${{ matrix.os == 'windows-latest' && 5 || 4 }}",
-                '--weights',
-                "${{ matrix.os == 'windows-latest' && 'tests/unit_windows_shard_weights.json' || 'tests/unit_shard_weights.json' }}",
-            ],
+        # Job-level extra keys on both unit-part and unit.
+        job_anchors = (
+            ("unit-part job", "  unit-part:\n"),
+            ("unit job", "  unit:\n"),
         )
-
-        up_upload = up['steps'][3]
-        self.assertEqual(up_upload.get('uses'), 'actions/upload-artifact@v6')
-        self.assertEqual(up_upload.get('if'), 'always()')
-        self.assertEqual(
-            up_upload['with'],
-            {
-                'name': 'test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-${{ matrix.part }}',
-                'path': 'dist/test-results.json',
-                'if-no-files-found': 'error',
-            },
+        job_extras = (
+            ("if: false", "    if: false\n"),
+            ("continue-on-error: true", "    continue-on-error: true\n"),
+            ("timeout-minutes: 5", "    timeout-minutes: 5\n"),
+            ("env block", "    env:\n      EXTRA: '1'\n"),
+            ("shell: bash", "    shell: bash\n"),
+            ("working-directory: sub", "    working-directory: sub\n"),
+            ("defaults block", "    defaults:\n      run:\n        shell: bash\n"),
         )
-
-        # --- unit whole block ---
-        unit = _parse_job_block(jobs['unit'])
-        self.assertEqual(unit['top'].get('needs'), ['unit-part'])
-        self.assertEqual(unit['top'].get('if'), '${{ !cancelled() }}')
-        self.assertEqual(unit['top'].get('strategy.fail-fast'), False)
-        self.assertEqual(unit['top'].get('runs-on'), '${{ matrix.os }}')
-
-        # Point 3: workflow carries a comment explaining why partial rerun reuse + needs.unit-part.result is right.
-        comment_text = ' '.join(unit['comments'])
-        self.assertIn('Re-run failed jobs', comment_text)
-        self.assertIn('needs.unit-part.result', comment_text)
-
-        unit_cells = [(c['os'], c['python']) for c in _expand_matrix_cells(unit)]
-        self.assertEqual(
-            set(unit_cells),
-            {
-                ('ubuntu-latest', '3.10'),
-                ('ubuntu-latest', '3.13'),
-                ('windows-latest', '3.10'),
-                ('windows-latest', '3.13'),
-            },
-        )
-        self.assertEqual(len(unit_cells), 4)
-
-        self.assertEqual(len(unit['steps']), 7, 'unit must have exactly 7 steps')
-        self.assertEqual(unit['steps'][0].get('uses'), 'actions/checkout@v7')
-        self.assertEqual(unit['steps'][0]['with'], {'persist-credentials': False, 'fetch-depth': 0})
-        self.assertEqual(unit['steps'][1].get('uses'), 'actions/setup-python@v7')
-        self.assertEqual(unit['steps'][1]['with'], {'python-version': '${{ matrix.python }}'})
-
-        # Step 3: fresh runner-owned parts folder.
-        self.assertIn('RUNNER_TEMP', unit['steps'][2]['run'])
-        self.assertIn('unit-parts', unit['steps'][2]['run'])
-
-        # Step 4: download-artifact into fresh runner folder with exact part-* pattern.
-        dl = unit['steps'][3]
-        self.assertEqual(dl.get('uses'), 'actions/download-artifact@v6')
-        self.assertEqual(
-            dl['with'],
-            {
-                'pattern': 'test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-*',
-                'path': '${{ runner.temp }}/unit-parts',
-            },
-        )
-
-        # Step 5: completeness merge step with every required argument.
-        merge_step = unit['steps'][4]
-        self.assertEqual(merge_step.get('id'), 'merge')
-        merge_argv = shlex.split(merge_step['run'])
-        self.assertEqual(
-            merge_argv,
-            [
-                'python', '-X', 'utf8', 'tests/run_ci.py',
-                '--merge-parts', '${{ runner.temp }}/unit-parts',
-                '--part-prefix', 'test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-',
-                '--shards', "${{ matrix.os == 'windows-latest' && 5 || 4 }}",
-                '--weights',
-                "${{ matrix.os == 'windows-latest' && 'tests/unit_windows_shard_weights.json' || 'tests/unit_shard_weights.json' }}",
-                '--expected-os', '${{ matrix.os }}',
-                '--expected-python', '${{ matrix.python }}',
-                '--expected-sha', '${{ github.sha }}',
-                '--expected-run-id', 'ci:${{ github.run_id }}',
-            ],
-        )
-
-        # Step 6: upload only the freshly written merged file, under the exact existing artifact name.
-        upload = unit['steps'][5]
-        self.assertEqual(upload.get('uses'), 'actions/upload-artifact@v6')
-        self.assertEqual(upload.get('if'), "${{ always() && steps.merge.outputs.wrote_result == 'true' }}")
-        self.assertEqual(
-            upload['with'],
-            {
-                'name': 'test-results-${{ matrix.os }}-${{ matrix.python }}',
-                'path': 'dist/test-results.json',
-                'if-no-files-found': 'error',
-            },
-        )
-
-        # Step 7: explicit failure unless needs.unit-part.result == 'success'.
-        gate = unit['steps'][6]
-        self.assertEqual(gate.get('if'), "${{ !cancelled() && needs.unit-part.result != 'success' }}")
-        self.assertIn('needs.unit-part.result', gate['run'])
+        for job_label, anchor in job_anchors:
+            self.assertIn(anchor, base, job_label)
+            for extra_label, extra in job_extras:
+                mutated = base.replace(anchor, anchor + extra, 1)
+                self.assertNotEqual(mutated, base)
+                with self.subTest(target=job_label, extra=extra_label):
+                    with self.assertRaises((AssertionError, ValueError)):
+                        self._assert_unit_jobs_exact(mutated)
 
     def test_total_ci_job_count_stays_within_ci_jobs_max(self):
         """Point 11: 31 CI jobs (18 unit-part + 4 unit + 8 native + 1 clock-shift) + 1 release = 32 in all."""
