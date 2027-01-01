@@ -37,23 +37,37 @@ import run_ci  # noqa: E402
 IS_LINUX_X86_64 = platform.system() == 'Linux' and platform.machine() in ('x86_64', 'amd64')
 
 # Split unit-part + unit completeness-merge contract: unit-part runs portable shards per OS/Python
-# and unit merges all parts into the single test-results-${{ matrix.os }}-${{ matrix.python }} artifact.
+# and unit merges all parts on the matching OS/Python into test-results-${{ matrix.os }}-${{ matrix.python }}.
 _EXPECTED_UNIT_PART_SNIPPETS = (
     b"os: [ubuntu-latest, windows-latest]",
     b"python: ['3.10', '3.13']",
     b"part: [1, 2, 3, 4]",
-    b"tests/run_ci.py --shard ",
+    b"part: 5",
+    b"runs-on: ${{ matrix.os }}",
+    b"python-version: ${{ matrix.python }}",
+    b'tests/run_ci.py --shard "${{ matrix.part }}"',
     b"tests/unit_shard_weights.json",
     b"tests/unit_windows_shard_weights.json",
     b"name: test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-${{ matrix.part }}",
 )
 _EXPECTED_UNIT_MERGE_SNIPPETS = (
     b"needs: [unit-part]",
+    b"if: ${{ !cancelled() }}",
     b"os: [ubuntu-latest, windows-latest]",
     b"python: ['3.10', '3.13']",
-    b"tests/run_ci.py --merge-parts dist/unit-parts",
+    b"runs-on: ${{ matrix.os }}",
+    b"python-version: ${{ matrix.python }}",
+    b"pattern: test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-*",
+    b"path: ${{ runner.temp }}/unit-parts",
+    b'tests/run_ci.py --merge-parts "${{ runner.temp }}/unit-parts"',
+    b'--expected-os "${{ matrix.os }}"',
+    b'--expected-python "${{ matrix.python }}"',
+    b'--expected-sha "${{ github.sha }}"',
+    b'--expected-run-id "ci:${{ github.run_id }}"',
+    b"if: ${{ always() && steps.merge.outputs.wrote_result == 'true' }}",
     b"name: test-results-${{ matrix.os }}-${{ matrix.python }}",
     b"path: dist/test-results.json",
+    b"if: ${{ !cancelled() && needs.unit-part.result != 'success' }}",
 )
 
 
@@ -725,13 +739,15 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
         self.assertIn('native', jobs)
         self.assertIn('release', jobs)
 
-        # Split unit-part + unit completeness-merge jobs stay portable (no setup-node).
+        # Split unit-part + unit completeness-merge jobs stay portable (no setup-node) and match full contract.
         for snippet in _EXPECTED_UNIT_PART_SNIPPETS:
             self.assertIn(snippet, jobs['unit-part'])
         for snippet in _EXPECTED_UNIT_MERGE_SNIPPETS:
             self.assertIn(snippet, jobs['unit'])
         self.assertNotIn(b'setup-node', jobs['unit-part'])
         self.assertNotIn(b'setup-node', jobs['unit'])
+        import test_unit_parts
+        test_unit_parts.WorkflowContractTests('test_unit_part_and_unit_job_blocks_whole_contract').test_unit_part_and_unit_job_blocks_whole_contract()
 
         native_text = jobs['native'].decode('utf-8')
         checkout_match = re.search(r'^\s*-\s+uses:\s+actions/checkout@(v\d+)\s*$', native_text, re.MULTILINE)

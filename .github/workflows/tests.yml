@@ -49,12 +49,15 @@ jobs:
   unit:
     needs: [unit-part]
     if: ${{ !cancelled() }}
+    # "Re-run failed jobs" may reuse passing part artifacts from an earlier attempt of this
+    # same run; if any part fails in the newest attempt, needs.unit-part.result is not 'success'
+    # and the final step below makes this required unit check red.
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ['3.10', '3.13']
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,20 +65,26 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          python-version: ${{ matrix.python }}
+      - name: Prepare fresh parts folder
+        run: python -X utf8 -c "import os, pathlib, shutil; p = pathlib.Path(os.environ['RUNNER_TEMP']) / 'unit-parts'; p.unlink() if p.is_symlink() else shutil.rmtree(p, ignore_errors=True); p.mkdir(parents=True, exist_ok=True)"
       - uses: actions/download-artifact@v6
         with:
           pattern: test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-*
-          path: dist/unit-parts
+          path: ${{ runner.temp }}/unit-parts
       - name: Verify completeness and merge unit parts
-        run: python -X utf8 tests/run_ci.py --merge-parts dist/unit-parts --part-prefix "test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-" --shards "${{ matrix.os == 'windows-latest' && 5 || 4 }}" --weights "${{ matrix.os == 'windows-latest' && 'tests/unit_windows_shard_weights.json' || 'tests/unit_shard_weights.json' }}" --expected-sha "${{ github.sha }}" --expected-run-id "ci:${{ github.run_id }}"
+        id: merge
+        run: python -X utf8 tests/run_ci.py --merge-parts "${{ runner.temp }}/unit-parts" --part-prefix "test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-" --shards "${{ matrix.os == 'windows-latest' && 5 || 4 }}" --weights "${{ matrix.os == 'windows-latest' && 'tests/unit_windows_shard_weights.json' || 'tests/unit_shard_weights.json' }}" --expected-os "${{ matrix.os }}" --expected-python "${{ matrix.python }}" --expected-sha "${{ github.sha }}" --expected-run-id "ci:${{ github.run_id }}"
       # The per-test result file (kittrial-2lqz), kept for a failed run too: an approval names it.
       - uses: actions/upload-artifact@v6
-        if: always()
+        if: ${{ always() && steps.merge.outputs.wrote_result == 'true' }}
         with:
           name: test-results-${{ matrix.os }}-${{ matrix.python }}
           path: dist/test-results.json
           if-no-files-found: error
+      - name: Require all unit parts to succeed
+        if: ${{ !cancelled() && needs.unit-part.result != 'success' }}
+        run: python -X utf8 -c "import sys; msg = 'unit-part did not succeed (result=${{ needs.unit-part.result }})'; print('::error::' + msg); sys.exit(msg)"
   clock-shift:
     runs-on: ubuntu-latest
     timeout-minutes: 15
