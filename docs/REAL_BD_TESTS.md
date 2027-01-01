@@ -1,10 +1,12 @@
 # Native bd test coverage
 
-The [Tests workflow](../.github/workflows/tests.yml) runs
-`python -X utf8 tests/run_ci.py` on Ubuntu and Windows with Python 3.10 and 3.13.
-All four jobs use portable discovery. The workflow supplies neither `bd` nor
-`ORCHESTRA_BD_BIN`, so report the classes below as skipped in CI. The Linux
-operator run supplies the tracker and its sibling `dolt` executable.
+The [Tests workflow](../.github/workflows/tests.yml) splits each portable unit job
+(`python -X utf8 tests/run_ci.py --shard ...` on Ubuntu in 4 parts and Windows in 5 parts,
+with Python 3.10 and 3.13) across `unit-part`, then merges and proves completeness in the
+four `unit` jobs (`test-results-<os>-<python>`). All unit parts use portable discovery.
+The unit jobs supply neither `bd` nor `ORCHESTRA_BD_BIN`, so report the classes below as
+skipped in portable unit runs (while the separate 8-shard `native` job provisions `bd` and
+`dolt`). The Linux operator run supplies the tracker and its sibling `dolt` executable.
 
 The inventory on the 12-03 batch base `422065bc` has 108 classes and one
 individually guarded method, across 87 modules. Four of those classes and the
