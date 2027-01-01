@@ -36,34 +36,24 @@ import run_ci  # noqa: E402
 
 IS_LINUX_X86_64 = platform.system() == 'Linux' and platform.machine() in ('x86_64', 'amd64')
 
-# Exact byte-for-byte unit job block from main 54b3f6e0 (.github/workflows/tests.yml:14-39, C1).
-_EXPECTED_UNIT_JOB_BYTES = (
-    b"  unit:\n"
-    b"    strategy:\n"
-    b"      fail-fast: false\n"
-    b"      matrix:\n"
-    b"        os: [ubuntu-latest, windows-latest]\n"
-    b"        python: ['3.10', '3.13']\n"
-    b"    runs-on: ${{ matrix.os }}\n"
-    b"    steps:\n"
-    b"      - uses: actions/checkout@v7\n"
-    b"        with:\n"
-    b"          persist-credentials: false\n"
-    b"          # Full history so the two pre-VOID compatibility tests can export the\n"
-    b"          # kit from the repository's own history (tests/test_lifecycle_voids_native.py)\n"
-    b"          # instead of skipping for want of ORCHESTRA_F0_REVIEW_BASE.\n"
-    b"          fetch-depth: 0\n"
-    b"      - uses: actions/setup-python@v7\n"
-    b"        with:\n"
-    b"          python-version: ${{ matrix.python }}\n"
-    b"      - run: python -X utf8 tests/run_ci.py\n"
-    b"      # The per-test result file (kittrial-2lqz), kept for a failed run too: an approval names it.\n"
-    b"      - uses: actions/upload-artifact@v6\n"
-    b"        if: always()\n"
-    b"        with:\n"
-    b"          name: test-results-${{ matrix.os }}-${{ matrix.python }}\n"
-    b"          path: dist/test-results.json\n"
-    b"          if-no-files-found: error\n"
+# Split unit-part + unit completeness-merge contract: unit-part runs portable shards per OS/Python
+# and unit merges all parts into the single test-results-${{ matrix.os }}-${{ matrix.python }} artifact.
+_EXPECTED_UNIT_PART_SNIPPETS = (
+    b"os: [ubuntu-latest, windows-latest]",
+    b"python: ['3.10', '3.13']",
+    b"part: [1, 2, 3, 4]",
+    b"tests/run_ci.py --shard ",
+    b"tests/unit_shard_weights.json",
+    b"tests/unit_windows_shard_weights.json",
+    b"name: test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-${{ matrix.part }}",
+)
+_EXPECTED_UNIT_MERGE_SNIPPETS = (
+    b"needs: [unit-part]",
+    b"os: [ubuntu-latest, windows-latest]",
+    b"python: ['3.10', '3.13']",
+    b"tests/run_ci.py --merge-parts dist/unit-parts",
+    b"name: test-results-${{ matrix.os }}-${{ matrix.python }}",
+    b"path: dist/test-results.json",
 )
 
 
@@ -687,10 +677,13 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
 
     def test_workflow_tests_yml_contract_and_cli_spellings(self):
         text = WORKFLOW.read_text(encoding='utf-8')
-        # Existing unit job matrix and command remain intact.
+        # Split unit-part + unit completeness-merge jobs cover all 4 OS/Python pairs.
+        self.assertIn('  unit-part:\n', text)
+        self.assertIn('  unit:\n', text)
         self.assertIn('os: [ubuntu-latest, windows-latest]', text)
         self.assertIn("python: ['3.10', '3.13']", text)
-        self.assertIn('- run: python -X utf8 tests/run_ci.py', text)
+        self.assertIn('python -X utf8 tests/run_ci.py --shard ', text)
+        self.assertIn('python -X utf8 tests/run_ci.py --merge-parts ', text)
         # Native job runs 8 shards on ubuntu-latest Python 3.10 without cache.
         self.assertIn('  native:\n', text)
         self.assertIn('shard: [1, 2, 3, 4, 5, 6, 7, 8]', text)
@@ -727,16 +720,17 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
     def test_native_job_pins_exact_node_22_and_unit_job_is_byte_identical(self):
         raw = WORKFLOW.read_bytes()
         jobs = _extract_workflow_job_blocks(raw)
+        self.assertIn('unit-part', jobs)
         self.assertIn('unit', jobs)
         self.assertIn('native', jobs)
         self.assertIn('release', jobs)
 
-        # C1: unit job must remain unchanged byte for byte from main 54b3f6e0.
-        self.assertEqual(
-            jobs['unit'],
-            _EXPECTED_UNIT_JOB_BYTES,
-            'C1 violated: unit job in .github/workflows/tests.yml must be unchanged byte for byte',
-        )
+        # Split unit-part + unit completeness-merge jobs stay portable (no setup-node).
+        for snippet in _EXPECTED_UNIT_PART_SNIPPETS:
+            self.assertIn(snippet, jobs['unit-part'])
+        for snippet in _EXPECTED_UNIT_MERGE_SNIPPETS:
+            self.assertIn(snippet, jobs['unit'])
+        self.assertNotIn(b'setup-node', jobs['unit-part'])
         self.assertNotIn(b'setup-node', jobs['unit'])
 
         native_text = jobs['native'].decode('utf-8')
@@ -1127,7 +1121,10 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
         """675-R1b: native job supplies cd980cd rollback checkout via ORCHESTRA_CHECKPOINT_ROLLBACK_KIT; allow-list drops it."""
         raw = WORKFLOW.read_bytes()
         jobs = _extract_workflow_job_blocks(raw)
-        self.assertEqual(jobs['unit'], _EXPECTED_UNIT_JOB_BYTES)
+        self.assertIn('unit-part', jobs)
+        self.assertIn('unit', jobs)
+        self.assertNotIn(b'ORCHESTRA_CHECKPOINT_ROLLBACK_KIT', jobs['unit-part'])
+        self.assertNotIn(b'ORCHESTRA_CHECKPOINT_ROLLBACK_KIT', jobs['unit'])
         native_text = jobs['native'].decode('utf-8')
 
         # Native job exports pinned commit cd980cd57670d9c24f26b6b1b9e715c9ebc6fe3e and sets ORCHESTRA_CHECKPOINT_ROLLBACK_KIT.

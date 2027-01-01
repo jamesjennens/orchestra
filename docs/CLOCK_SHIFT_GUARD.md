@@ -53,7 +53,7 @@ Separately, **4** modules perform **indirect service-clock comparisons** (`indir
 
 ## CI Job
 
-`.github/workflows/tests.yml` runs a dedicated Linux job `clock-shift` beside `unit` (and `release` requires `needs: [unit, clock-shift]`):
+`.github/workflows/tests.yml` runs a dedicated Linux job `clock-shift` beside the split `unit-part` / `unit` jobs and 8-shard `native` job (and `release` requires `needs: [unit, native, clock-shift]`):
 
 ```sh
 python -X utf8 tools/clock_shift_run.py --days 30 --tier fast --portable --module-timeout 240 --total-budget 600
@@ -78,7 +78,7 @@ OMP_NUM_THREADS=1 HEAVY_RUN_DIR=<your slot directory> bash helper/heavy-run.sh \
 ### Release Checklist (Wall-Clock Shift Gate)
 
 Before cutting or tagging a release:
-1. Confirm GitHub Actions `unit` (all 4 OS/Python matrix jobs) and `clock-shift` (Linux Tier 1 portable) are green.
+1. Confirm GitHub Actions `unit` (all 4 OS/Python completeness-merge jobs covering all 18 `unit-part` shards), `native` (all 8 shards), and `clock-shift` (Linux Tier 1 portable) are green.
 2. Run the full `+30`-day shift sweep (`--tier full`) through `HEAVY_RUN_DIR=<your slot directory> bash helper/heavy-run.sh` with `ORCHESTRA_BD_BIN` pointing at the pinned `bd` binary (and isolated `HOME`/`TMPDIR`).
 3. Verify zero `SHIM_NOT_ACTIVE`, `CONFIRMATION_FAILED`, `TIMEOUT`, `BUDGET_EXCEEDED`, `STALE_ALLOWLIST`, or `PREEXISTING_FAILURE` statuses.
 4. Triage every `CLOCK_BOMB`: fix real date-window bugs before release, or record verified kernel-`st_mtime` / real-`bd` false positives with exact method IDs, `reason`, and task ID in `tools/clock_shift/allowlist.json`.

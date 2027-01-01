@@ -11,12 +11,20 @@ on:
 permissions:
   contents: read
 jobs:
-  unit:
+  unit-part:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ['3.10', '3.13']
+        part: [1, 2, 3, 4]
+        include:
+          - os: windows-latest
+            python: '3.10'
+            part: 5
+          - os: windows-latest
+            python: '3.13'
+            part: 5
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -29,7 +37,38 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: python -X utf8 tests/run_ci.py
+      - name: Run unit part ${{ matrix.part }} of ${{ matrix.os == 'windows-latest' && 5 || 4 }}
+        run: python -X utf8 tests/run_ci.py --shard "${{ matrix.part }}" --shards "${{ matrix.os == 'windows-latest' && 5 || 4 }}" --weights "${{ matrix.os == 'windows-latest' && 'tests/unit_windows_shard_weights.json' || 'tests/unit_shard_weights.json' }}"
+      # Each part uploads its own per-test result file, kept for failed runs too.
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-${{ matrix.part }}
+          path: dist/test-results.json
+          if-no-files-found: error
+  unit:
+    needs: [unit-part]
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.13']
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-*
+          path: dist/unit-parts
+      - name: Verify completeness and merge unit parts
+        run: python -X utf8 tests/run_ci.py --merge-parts dist/unit-parts --part-prefix "test-results-unit-${{ matrix.os }}-${{ matrix.python }}-part-" --shards "${{ matrix.os == 'windows-latest' && 5 || 4 }}" --weights "${{ matrix.os == 'windows-latest' && 'tests/unit_windows_shard_weights.json' || 'tests/unit_shard_weights.json' }}" --expected-sha "${{ github.sha }}" --expected-run-id "ci:${{ github.run_id }}"
       # The per-test result file (kittrial-2lqz), kept for a failed run too: an approval names it.
       - uses: actions/upload-artifact@v6
         if: always()

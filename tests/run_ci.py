@@ -47,6 +47,14 @@ PRIORITY_MODULES = ('test_coordinator_rules_endpoint',)
 #: Checked-in per-module measured native CI runtime table (rounded seconds).
 SHARD_WEIGHTS_PATH = Path(__file__).resolve().with_name('native_shard_weights.json')
 
+#: Checked-in per-module portable unit CI runtime tables (rounded seconds).
+UNIT_SHARD_WEIGHTS_PATH = Path(__file__).resolve().with_name('unit_shard_weights.json')
+UNIT_WINDOWS_SHARD_WEIGHTS_PATH = Path(__file__).resolve().with_name('unit_windows_shard_weights.json')
+
+#: Closed schema key sets for ``test-results-v1`` validation (matches ``run_evidence.py``).
+_RESULT_REQUIRED_KEYS = ('schema_version', 'kind', 'run_id', 'tested_sha', 'tree_clean', 'tests', 'modules')
+_RESULT_OPTIONAL_KEYS = ('platform', 'python', 'started_at', 'finished_at')
+
 #: Cross-platform errno values representing "address not available" on bind().
 _ADDR_NOT_AVAIL_ERRNOS = frozenset(
     code
@@ -248,6 +256,10 @@ class NativePrerequisiteError(RuntimeError):
     """Raised when a native CI prerequisite, shard, or coverage check fails."""
 
 
+class CompletenessError(RuntimeError):
+    """Raised when merging split unit part results fails a completeness check."""
+
+
 def _emit_ci_error(message):
     if os.environ.get('GITHUB_ACTIONS') == 'true':
         escaped = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
@@ -259,6 +271,13 @@ def _fail_prerequisite(message):
     print(line, file=sys.stderr, flush=True)
     _emit_ci_error(line)
     raise NativePrerequisiteError(line)
+
+
+def _fail_completeness(message):
+    line = 'COMPLETENESS FAILED: ' + message
+    print(line, file=sys.stderr, flush=True)
+    _emit_ci_error(line)
+    raise CompletenessError(line)
 
 
 def detect_node_version():
@@ -546,7 +565,11 @@ def discover_module_groups(start_dir, *, fail_on_load_error=False, shard_weights
         for case in cases:
             if isinstance(case, unittest.loader._FailedTest):
                 failed_tests.append(test_id(case))
-        mods = list(dict.fromkeys(case.__class__.__module__ for case in cases))
+        unloaded_names = [unloaded(case) for case in cases]
+        if all(name is not None for name in unloaded_names):
+            mods = list(dict.fromkeys(unloaded_names))
+        else:
+            mods = list(dict.fromkeys(case.__class__.__module__ for case in cases))
         raw_groups.append((mods, cases, top))
 
     if fail_on_load_error and (load_errors or failed_tests):
@@ -577,6 +600,7 @@ def discover_module_groups(start_dir, *, fail_on_load_error=False, shard_weights
             'name': name,
             'modules': tuple(mods),
             'weight': weight,
+            'weighted': name in weights,
             'case_count': len(cases),
             'case_ids': case_ids,
             'suite': top,
@@ -686,6 +710,326 @@ def select_shard(groups, shard_index, shard_count):
     if not selected or sum(group['case_count'] for group in selected) == 0:
         _fail_prerequisite(f'empty shard: shard {shard_index}/{shard_count} received 0 test cases')
     return selected
+
+
+def unweighted_modules(groups):
+    """Return sorted names of discovered module groups absent from the shard weight table."""
+    return sorted(group['name'] for group in groups if not group.get('weighted', True))
+
+
+def report_unweighted_modules(groups, weights, *, stream=None):
+    """Name every discovered module that fell back to the weight-table median."""
+    missing = unweighted_modules(groups)
+    if missing:
+        med = shard_weight_median(weights)
+        out = sys.stdout if stream is None else stream
+        print(f'Unweighted module(s) using median weight ({med}s): ' + ', '.join(missing), file=out, flush=True)
+    return missing
+
+
+def _unique_json_pairs(pairs):
+    """Reject duplicate JSON object keys (matches ``run_evidence.read_results``)."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f'duplicate JSON key {key!r}')
+        obj[key] = value
+    return obj
+
+
+def _read_part_result(path, part_label):
+    """Read and strictly validate one part's ``test-results-v1`` JSON file."""
+    path = Path(path)
+    if not path.is_file():
+        _fail_completeness(f'missing result file for {part_label} ({path})')
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        _fail_completeness(f'unreadable result file for {part_label} ({path}): {exc}')
+    if not raw:
+        _fail_completeness(f'empty result file for {part_label} ({path})')
+    try:
+        doc = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_json_pairs)
+    except UnicodeDecodeError:
+        _fail_completeness(f'result file for {part_label} is not UTF-8 ({path})')
+    except (json.JSONDecodeError, ValueError) as exc:
+        _fail_completeness(f'invalid JSON in {part_label} ({path}): {exc}')
+    if not isinstance(doc, dict):
+        _fail_completeness(f'result file for {part_label} is not a JSON object ({path})')
+    missing = [key for key in _RESULT_REQUIRED_KEYS if key not in doc]
+    if missing:
+        _fail_completeness(f'result file for {part_label} lacks required field(s): {", ".join(missing)}')
+    unknown = sorted(set(doc) - set(_RESULT_REQUIRED_KEYS) - set(_RESULT_OPTIONAL_KEYS))
+    if unknown:
+        _fail_completeness(f'result file for {part_label} has unknown field(s): {", ".join(unknown)}')
+    if type(doc['schema_version']) is not int or doc['schema_version'] != 1:
+        _fail_completeness(f'result file for {part_label} has unsupported schema_version {doc["schema_version"]!r}')
+    if doc['kind'] != junit_results.KIND:
+        _fail_completeness(f'result file for {part_label} has kind {doc["kind"]!r}, expected {junit_results.KIND!r}')
+    if doc['run_id'] is not None and (not isinstance(doc['run_id'], str) or not junit_results.is_ci_run(doc['run_id'])):
+        _fail_completeness(f'result file for {part_label} has invalid run_id {doc["run_id"]!r}')
+    if not isinstance(doc['tested_sha'], str) or not junit_results.COMMIT.fullmatch(doc['tested_sha'].lower()):
+        _fail_completeness(f'result file for {part_label} has invalid tested_sha {doc["tested_sha"]!r}')
+    if type(doc['tree_clean']) is not bool:
+        _fail_completeness(f'result file for {part_label} has non-boolean tree_clean {doc["tree_clean"]!r}')
+    for opt in _RESULT_OPTIONAL_KEYS:
+        if doc.get(opt) is not None and not isinstance(doc[opt], str):
+            _fail_completeness(f'result file for {part_label} has non-string {opt}')
+    for stamp in ('started_at', 'finished_at'):
+        if not doc.get(stamp):
+            _fail_completeness(f'{part_label} ended early or is incomplete (missing {stamp})')
+    for table in ('tests', 'modules'):
+        if not isinstance(doc[table], dict):
+            _fail_completeness(f'result file for {part_label} has non-object {table}')
+        for name, entry in doc[table].items():
+            if (
+                not isinstance(entry, dict)
+                or not set(entry) <= {'outcome', 'reason'}
+                or entry.get('outcome') not in junit_results.WORST_FIRST
+                or not isinstance(entry.get('reason', ''), str)
+            ):
+                _fail_completeness(f'result file for {part_label} has invalid {table} entry for {name!r}')
+    return doc
+
+
+def _collect_part_paths(parts_dir, shard_count, *, part_prefix='', part_files=None):
+    """Resolve the ordered ``{1: path, ..., shard_count: path}`` mapping for ``merge_part_results``."""
+    if part_files is not None:
+        if len(part_files) != shard_count:
+            _fail_completeness(f'expected {shard_count} part file(s), got {len(part_files)}')
+        return {idx: Path(p) for idx, p in enumerate(part_files, 1)}
+    base = Path(parts_dir)
+    if not base.is_dir():
+        _fail_completeness(f'parts directory does not exist: {base}')
+    expected_suffixes = {str(idx) for idx in range(1, shard_count + 1)}
+    if part_prefix:
+        extras = []
+        for entry in sorted(base.iterdir()):
+            if entry.name.startswith(part_prefix):
+                suffix = entry.name[len(part_prefix):]
+                if suffix not in expected_suffixes:
+                    extras.append(entry.name)
+        if extras:
+            _fail_completeness(f'unexpected extra part artifact(s) in {base}: {", ".join(extras)}')
+        return {idx: base / f'{part_prefix}{idx}' / 'test-results.json' for idx in range(1, shard_count + 1)}
+    mapping = {}
+    for idx in range(1, shard_count + 1):
+        nested = base / f'part-{idx}' / 'test-results.json'
+        flat = base / f'part-{idx}.json'
+        mapping[idx] = nested if nested.is_file() or not flat.is_file() else flat
+    return mapping
+
+
+def merge_part_results(
+    *,
+    parts_dir=None,
+    part_files=None,
+    part_prefix='',
+    shard_count,
+    start_dir,
+    weights_path=None,
+    result_file=RESULT,
+    expected_sha=None,
+    expected_run_id=None,
+):
+    """Verify completeness across all split unit parts and write ONE merged ``test-results-v1`` file.
+
+    Fails loudly (leaving no merged result file) when any part file is missing, corrupt,
+    from another commit or run, ended early (``not-run`` or missing timestamp), contains a
+    duplicate test ID, or omits/adds any test relative to deterministic discovery & sharding.
+    When completeness holds, writes the merged file atomically and returns ``(merged_doc, ok)``
+    where ``ok`` is True iff no test or module failed.
+    """
+    result_path = Path(result_file)
+    if not discard_result(result_path):
+        _fail_completeness(f'cannot remove older result file ({result_path})')
+    if shard_count < 1:
+        _fail_completeness(f'invalid shard count {shard_count} (must be >= 1)')
+
+    weights = load_shard_weights(weights_path)
+    groups, _ = discover_module_groups(start_dir, fail_on_load_error=False, shard_weights=weights)
+    report_unweighted_modules(groups, weights)
+    shards = assign_shards(groups, shard_count)
+
+    expected_tests_by_part = {}
+    expected_modules_by_part = {}
+    for idx, shard in enumerate(shards, 1):
+        exp_t = set()
+        exp_m = set()
+        for group in shard:
+            for case in iter_cases(group['suite']):
+                mod = unloaded(case)
+                if mod is None:
+                    exp_t.add(test_id(case))
+                else:
+                    exp_m.add(mod)
+        expected_tests_by_part[idx] = exp_t
+        expected_modules_by_part[idx] = exp_m
+
+    if expected_sha is None:
+        head, _ = junit_results.checkout_state(ROOT)
+        if not head:
+            _fail_completeness('cannot determine checkout HEAD for commit check (pass --expected-sha)')
+        expected_sha = head
+    expected_sha = expected_sha.lower()
+    if not junit_results.COMMIT.fullmatch(expected_sha):
+        _fail_completeness(f'invalid --expected-sha {expected_sha!r}')
+
+    if expected_run_id is not None:
+        if expected_run_id == '':
+            expected_run_id = None
+        elif not junit_results.is_ci_run(expected_run_id):
+            _fail_completeness(f'invalid --expected-run-id {expected_run_id!r}')
+
+    part_paths = _collect_part_paths(parts_dir, shard_count, part_prefix=part_prefix, part_files=part_files)
+    part_docs = {}
+    for idx in range(1, shard_count + 1):
+        part_docs[idx] = _read_part_result(part_paths[idx], f'part {idx}/{shard_count}')
+
+    # 1. Commit, run_id, platform family, and Python version agreement across parts.
+    first_doc = part_docs[1]
+    agreed_run_id = first_doc['run_id']
+    agreed_python = first_doc.get('python')
+    agreed_os_family = (first_doc.get('platform') or '').split('-', 1)[0]
+    for idx in range(1, shard_count + 1):
+        doc = part_docs[idx]
+        if doc['tested_sha'].lower() != expected_sha:
+            _fail_completeness(
+                f'commit mismatch in part {idx}/{shard_count}: tested_sha={doc["tested_sha"]}, expected={expected_sha}'
+            )
+        if expected_run_id is not None and doc['run_id'] != expected_run_id:
+            _fail_completeness(
+                f'run_id mismatch in part {idx}/{shard_count}: got {doc["run_id"]!r}, expected {expected_run_id!r}'
+            )
+        if doc['run_id'] != agreed_run_id:
+            _fail_completeness(
+                f'run_id mismatch across parts: part 1 has {agreed_run_id!r}, part {idx} has {doc["run_id"]!r}'
+            )
+        if doc.get('python') != agreed_python:
+            _fail_completeness(
+                f'python version mismatch across parts: part 1 has {agreed_python!r}, part {idx} has {doc.get("python")!r}'
+            )
+        os_family = (doc.get('platform') or '').split('-', 1)[0]
+        if os_family != agreed_os_family:
+            _fail_completeness(
+                f'platform mismatch across parts: part 1 has {first_doc.get("platform")!r}, '
+                f'part {idx} has {doc.get("platform")!r}'
+            )
+
+    # 2. Ended-early / killed-in-the-middle check: zero not-run outcomes allowed.
+    for idx in range(1, shard_count + 1):
+        doc = part_docs[idx]
+        not_run_t = sorted(name for name, entry in doc['tests'].items() if entry['outcome'] == 'not-run')
+        not_run_m = sorted(name for name, entry in doc['modules'].items() if entry['outcome'] == 'not-run')
+        if not_run_t or not_run_m:
+            sample = ', '.join((not_run_t + not_run_m)[:5])
+            _fail_completeness(
+                f'part {idx}/{shard_count} ended early ({len(not_run_t)} not-run test(s), '
+                f'{len(not_run_m)} not-run module(s)): {sample}'
+            )
+
+    # 3. Duplicate test / module check across parts.
+    seen_tests = {}
+    seen_modules = {}
+    dup_tests = []
+    dup_modules = []
+    for idx in range(1, shard_count + 1):
+        doc = part_docs[idx]
+        for name in sorted(doc['tests']):
+            if name in seen_tests:
+                dup_tests.append((name, seen_tests[name], idx))
+            else:
+                seen_tests[name] = idx
+        for name in sorted(doc['modules']):
+            if name in seen_modules:
+                dup_modules.append((name, seen_modules[name], idx))
+            else:
+                seen_modules[name] = idx
+    if dup_tests:
+        sample = '; '.join(f'{name} (parts {p1} and {p2})' for name, p1, p2 in dup_tests[:5])
+        _fail_completeness(f'duplicate test(s) across parts ({len(dup_tests)}): {sample}')
+    if dup_modules:
+        sample = '; '.join(f'{name} (parts {p1} and {p2})' for name, p1, p2 in dup_modules[:5])
+        _fail_completeness(f'duplicate module(s) across parts ({len(dup_modules)}): {sample}')
+
+    # 4. Exact per-part completeness against deterministic shard plan (catches missing tests & exit-0 partial runs).
+    for idx in range(1, shard_count + 1):
+        doc = part_docs[idx]
+        got_tests = set(doc['tests'])
+        got_mods = set(doc['modules'])
+        exp_tests = expected_tests_by_part[idx]
+        exp_mods = expected_modules_by_part[idx]
+        missing_t = sorted(exp_tests - got_tests)
+        extra_t = sorted(got_tests - exp_tests)
+        missing_m = sorted(exp_mods - got_mods)
+        extra_m = sorted(got_mods - exp_mods)
+        if missing_t:
+            sample = ', '.join(missing_t[:5])
+            _fail_completeness(
+                f'part {idx}/{shard_count} is missing {len(missing_t)} expected test(s) '
+                f'(incomplete or ended without running everything): {sample}'
+            )
+        if extra_t:
+            sample = ', '.join(extra_t[:5])
+            _fail_completeness(
+                f'part {idx}/{shard_count} contains {len(extra_t)} unexpected test(s): {sample}'
+            )
+        if missing_m:
+            sample = ', '.join(missing_m[:5])
+            _fail_completeness(
+                f'part {idx}/{shard_count} is missing {len(missing_m)} expected unloaded module(s): {sample}'
+            )
+        if extra_m:
+            sample = ', '.join(extra_m[:5])
+            _fail_completeness(
+                f'part {idx}/{shard_count} contains {len(extra_m)} unexpected unloaded module(s): {sample}'
+            )
+
+    # 5. Merge into ONE closed-schema test-results-v1 document.
+    merged_tests = {}
+    merged_modules = {}
+    for idx in range(1, shard_count + 1):
+        merged_tests.update(part_docs[idx]['tests'])
+        merged_modules.update(part_docs[idx]['modules'])
+    merged_doc = {
+        'schema_version': 1,
+        'kind': junit_results.KIND,
+        'run_id': agreed_run_id,
+        'tested_sha': expected_sha,
+        'tree_clean': all(part_docs[idx]['tree_clean'] is True for idx in range(1, shard_count + 1)),
+        'platform': first_doc.get('platform'),
+        'python': agreed_python,
+        'started_at': min(part_docs[idx]['started_at'] for idx in range(1, shard_count + 1)),
+        'finished_at': max(part_docs[idx]['finished_at'] for idx in range(1, shard_count + 1)),
+        'tests': merged_tests,
+        'modules': merged_modules,
+    }
+    try:
+        junit_results.write(result_path, merged_doc)
+    except OSError as exc:
+        _fail_completeness(f'could not write merged result file ({result_path}): {exc}')
+
+    counts = collections.Counter(entry['outcome'] for entry in merged_tests.values())
+    failed_tests = sorted(name for name, entry in merged_tests.items() if entry['outcome'] == 'failed')
+    failed_mods = sorted(name for name, entry in merged_modules.items() if entry['outcome'] == 'failed')
+    print(
+        f'Merge summary: parts={shard_count}/{shard_count} tests={len(merged_tests)} '
+        f'passed={counts["passed"]} skipped={counts["skipped"]} '
+        f'expected_failure={counts["expected-failure"]} failed={len(failed_tests)} '
+        f'modules_failed={len(failed_mods)} sha={expected_sha[:12]} '
+        f'tree_clean={str(merged_doc["tree_clean"]).lower()}',
+        flush=True,
+    )
+    if failed_tests or failed_mods:
+        sample = ', '.join((failed_tests + failed_mods)[:5])
+        msg = (
+            f'Merged unit results complete but failed: {len(failed_tests)} failed test(s), '
+            f'{len(failed_mods)} failed module(s): {sample}'
+        )
+        print(msg, file=sys.stderr, flush=True)
+        _emit_ci_error(msg)
+        return merged_doc, False
+    return merged_doc, True
 
 
 def now():
@@ -837,20 +1181,27 @@ def run_recorded(suite, *, result_file, started_at, tested_sha, tree_clean):
         return recorders[-1]
 
     written = False
+    not_run_count = 0
     try:
         result = unittest.TextTestRunner(verbosity=2, resultclass=recorder).run(suite)
     finally:
         if recorders:
+            outcomes = recorders[-1].document()
+            not_run_count = (
+                sum(1 for entry in outcomes.tests.values() if entry['outcome'] == 'not-run')
+                + sum(1 for entry in outcomes.modules.values() if entry['outcome'] == 'not-run')
+            )
             run = os.environ.get('GITHUB_RUN_ID', '')
             try:
                 junit_results.write(result_file, junit_results.document(
-                    recorders[-1].document(), run_id='ci:' + run if junit_results.is_ci_run('ci:' + run) else None,
+                    outcomes, run_id='ci:' + run if junit_results.is_ci_run('ci:' + run) else None,
                     tested_sha=tested_sha, tree_clean=tree_clean, platform=platform.platform(),
                     python=platform.python_version(), started_at=started_at, finished_at=now()))
                 written = True
             except OSError as error:
                 # main() then does not end with 0: a passing run without its file must be noticed.
                 print('The result file was not written: %s' % error, file=sys.stderr)
+    result.not_run_count = not_run_count
     return result, written
 
 
@@ -866,10 +1217,16 @@ def _build_parser():
     parser.add_argument('--bootstrap-script', metavar='PATH', help='Path to bootstrap.py (default: repo root bootstrap.py).')
     parser.add_argument('--github-env', metavar='PATH', help='Append ORCHESTRA_BD_BIN=<abs path> to this file after provisioning.')
     parser.add_argument('--shard', type=int, help='1-based shard index (requires --shards).')
-    parser.add_argument('--shards', type=int, help='Total number of shards (requires --shard).')
+    parser.add_argument('--shards', type=int, help='Total number of shards (requires --shard, unless --list-shards or --merge-parts).')
+    parser.add_argument('--weights', metavar='PATH', help='Path to per-module shard weights JSON (default: tests/native_shard_weights.json).')
     parser.add_argument('--start-dir', metavar='DIR', help='Test discovery directory (default: tests/).')
     parser.add_argument('--result-file', metavar='PATH', help='Write the per-test result file here (default: dist/test-results.json).')
     parser.add_argument('--list-shards', action='store_true', help='Print deterministic shard assignments and exit.')
+    parser.add_argument('--merge-parts', metavar='DIR', help='Verify completeness and merge all part result files from DIR into --result-file.')
+    parser.add_argument('--part-prefix', default='', metavar='PREFIX', help='Artifact subfolder prefix inside --merge-parts DIR (expects <PREFIX><N>/test-results.json).')
+    parser.add_argument('--part-file', action='append', metavar='PATH', help='Explicit part result file (repeatable, in part order 1..N; alternative to --merge-parts DIR).')
+    parser.add_argument('--expected-sha', metavar='SHA', help='Expected tested_sha for --merge-parts (default: checkout HEAD).')
+    parser.add_argument('--expected-run-id', metavar='RUN_ID', help='Expected run_id (ci:NUMBER) for --merge-parts.')
     return parser
 
 
@@ -887,17 +1244,39 @@ def main(argv=None):
         if stop.code:
             discard_result(RESULT)
         raise
-    if not (args.provision_only or args.list_shards or args.start_dir or args.shards):
+    merging = bool(args.merge_parts or args.part_file)
+    if not (args.provision_only or args.list_shards or args.start_dir or args.shards or merging):
         warn_outside_slot(os.environ, sys.stderr)
     # Absolute now: a test may change the working directory.
     result_file = Path(os.path.abspath(args.result_file)) if args.result_file else RESULT
-    if not (args.provision_only or args.list_shards) and not discard_result(result_file):
+    if not (args.provision_only or args.list_shards or merging) and not discard_result(result_file):
         return 1
 
-    if not args.list_shards and (args.shard is None) != (args.shards is None):
+    if merging:
+        if args.shards is None:
+            parser.error('--merge-parts / --part-file requires --shards')
+        if args.shard is not None:
+            parser.error('--shard cannot be combined with --merge-parts / --part-file')
+    elif not args.list_shards and (args.shard is None) != (args.shards is None):
         parser.error('--shard and --shards must be given together')
 
     try:
+        if merging:
+            start_dir = Path(args.start_dir).expanduser().resolve() if args.start_dir else (ROOT / 'tests')
+            _ensure_sys_path()
+            _, ok = merge_part_results(
+                parts_dir=args.merge_parts,
+                part_files=args.part_file,
+                part_prefix=args.part_prefix,
+                shard_count=args.shards,
+                start_dir=start_dir,
+                weights_path=args.weights,
+                result_file=result_file,
+                expected_sha=args.expected_sha,
+                expected_run_id=args.expected_run_id,
+            )
+            return 0 if ok else 1
+
         if args.provision:
             bd, _ = provision_native_binaries(
                 args.provision,
@@ -930,7 +1309,12 @@ def main(argv=None):
         started_at = now()
         tested_sha, tree_clean = junit_results.checkout_state(ROOT)
         if args.native or args.shards is not None or args.list_shards:
-            groups, full_suite = discover_module_groups(start_dir, fail_on_load_error=args.native)
+            shard_weights = load_shard_weights(args.weights)
+            groups, full_suite = discover_module_groups(
+                start_dir, fail_on_load_error=args.native, shard_weights=shard_weights,
+            )
+            if args.shards is not None or args.list_shards:
+                report_unweighted_modules(groups, shard_weights)
             if args.list_shards:
                 count = args.shards or 1
                 shards = assign_shards(groups, count)
@@ -1028,8 +1412,14 @@ def main(argv=None):
                     f'({len(other_unlisted)}) detected: {sample}'
                 )
 
-        return 0 if result.wasSuccessful() and written else 1
-    except NativePrerequisiteError:
+        not_run_count = getattr(result, 'not_run_count', 0)
+        if not_run_count:
+            line = f'Incomplete run: {not_run_count} planned test(s)/module(s) ended as not-run'
+            print(line, file=sys.stderr, flush=True)
+            _emit_ci_error(line)
+
+        return 0 if result.wasSuccessful() and written and not not_run_count else 1
+    except (NativePrerequisiteError, CompletenessError):
         return 1
 
 
