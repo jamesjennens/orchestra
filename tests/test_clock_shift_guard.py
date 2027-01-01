@@ -796,17 +796,14 @@ class ClockShiftGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='cs-r1-') as tmp:
             allow_path = Path(tmp) / 'allowlist.json'
             _write_file(allow_path, '{}')
+            today_iso = dt_mod.datetime.now(dt_mod.timezone.utc).isoformat()
             _write_file(
                 Path(tmp) / 'disposable_r1_bomb.py',
-                'from datetime import datetime, timezone\nimport unittest\n'
-                'class R1Bomb(unittest.TestCase):\n'
-                '    def test_bomb(self):\n'
-                '        self.assertLess(datetime.now(timezone.utc).year, 2027)\n' if dt_mod.datetime.now(dt_mod.timezone.utc).year == 2026 else
                 'from datetime import datetime, timezone, timedelta\nimport unittest\n'
-                'BASE = datetime.now(timezone.utc).replace(microsecond=0)\n'
+                'BASE = datetime.fromisoformat(%r)\n'
                 'class R1Bomb(unittest.TestCase):\n'
                 '    def test_bomb(self):\n'
-                '        self.assertLess(datetime.now(timezone.utc) - BASE, timedelta(days=14))\n',
+                '        self.assertLess(datetime.now(timezone.utc) - BASE, timedelta(days=14))\n' % today_iso,
             )
             gh_env = {'GITHUB_ACTIONS': 'true'}
             proc_json = _run_runner(
